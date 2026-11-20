@@ -34,6 +34,17 @@ type CheckKey = tuple[str, str, str]
 """Location, address and asset of the wallet bucket a check belongs to."""
 
 
+class AdjustmentReason(StrEnum):
+    ACCRUED_INTEREST = 'accrued_interest'
+
+
+@dataclass(frozen=True)
+class BalanceAdjustment:
+    """An independently calculated change since the last recorded balance."""
+    amount: FVal
+    reason: AdjustmentReason
+
+
 @dataclass(frozen=True)
 class BucketBalanceCheck:
     """The last comparison of a wallet bucket's derived balance with its observed balance.
@@ -67,10 +78,26 @@ class BucketBalanceCheck:
     can share an observed_at second, so the saved identity is what detects that one replaced
     the other. None is a check written before identities were stored, where only observed_at
     can decide."""
+    adjustment: BalanceAdjustment | None = None
+
+    @property
+    def accrued_interest(self) -> FVal | None:
+        if (
+            self.adjustment is not None and
+            self.adjustment.reason == AdjustmentReason.ACCRUED_INTEREST
+        ):
+            return self.adjustment.amount
+        return None
 
     @property
     def key(self) -> CheckKey:
         return self.location, self.location_label, self.asset
+
+    @property
+    def expected_balance(self) -> FVal:
+        return self.derived_balance if self.adjustment is None else (
+            self.derived_balance + self.adjustment.amount
+        )
 
 
 def get_balance_checks(cursor: DBCursor) -> dict[CheckKey, BucketBalanceCheck]:
@@ -86,12 +113,17 @@ def get_balance_checks(cursor: DBCursor) -> dict[CheckKey, BucketBalanceCheck]:
             observed_at=Timestamp(observed_at),
             compared_at=Timestamp(compared_at),
             observation_id=observation_id,
+            adjustment=None if amount is None else BalanceAdjustment(
+                amount=FVal(amount),
+                reason=AdjustmentReason(reason),
+            ),
         ) for (
             location, label, asset, derived_balance, observed_balance,
-            latest_event_identifier, observed_at, compared_at, observation_id,
+            latest_event_identifier, observed_at, compared_at, observation_id, amount, reason,
         ) in cursor.execute(
             'SELECT location, location_label, asset, derived_balance, observed_balance, '
-            'latest_event_identifier, observed_at, compared_at, observation_id '
+            'latest_event_identifier, observed_at, compared_at, observation_id, '
+            'adjustment_amount, adjustment_reason '
             'FROM bucket_balance_checks',
         )
     }
@@ -102,7 +134,8 @@ def save_balance_check(write_cursor: DBCursor, check: BucketBalanceCheck) -> Non
     write_cursor.execute(
         'INSERT OR REPLACE INTO bucket_balance_checks(location, location_label, asset, '
         'derived_balance, observed_balance, latest_event_identifier, observed_at, compared_at, '
-        'observation_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'observation_id, adjustment_amount, adjustment_reason) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (
             *check.key,
             str(check.derived_balance),
@@ -111,6 +144,8 @@ def save_balance_check(write_cursor: DBCursor, check: BucketBalanceCheck) -> Non
             check.observed_at,
             check.compared_at,
             check.observation_id,
+            None if check.adjustment is None else str(check.adjustment.amount),
+            None if check.adjustment is None else check.adjustment.reason,
         ),
     )
 
@@ -140,6 +175,9 @@ class BucketReason(StrEnum):
     ASSET_COVERAGE_MISSING = 'asset_coverage_missing'
     OBSERVATION_MISSING = 'observation_missing'
     OBSERVATION_STALE = 'observation_stale'
+    # why accrued interest cannot be projected for an index-accruing token
+    INTEREST_INDEX_MISSING = 'interest_index_missing'
+    INTEREST_ANCHOR_UNAVAILABLE = 'interest_anchor_unavailable'
     # why the history side is not ready
     HISTORY_NOT_SYNCED = 'history_not_synced'
     HISTORY_PENDING_DECODING = 'history_pending_decoding'
@@ -188,6 +226,7 @@ def classify_bucket(
         tolerance: FVal,
         latest_observation_id: int | None = None,
         pending_reasons: Collection[BucketReason] = (),
+        expected_adjustment: BalanceAdjustment | None = None,
 ) -> BucketClassification:
     """Classify a bucket that is in scope. Ignored assets and untracked accounts are left out
     before this, and the first rule that matches decides the status:
@@ -216,18 +255,24 @@ def classify_bucket(
     if check is None:
         reasons.append(BucketReason.NEVER_COMPARED)
     else:
-        if derived is None or (
-            derived.balance != check.derived_balance or
-            derived.latest_event_identifier != check.latest_event_identifier
-        ):
-            reasons.append(BucketReason.DERIVED_SNAPSHOT_CHANGED)
-        if (
+        observation_superseded = (
             (latest_observed_at is not None and latest_observed_at > check.observed_at) or
             (
                 latest_observation_id is not None and
                 latest_observation_id != check.observation_id
             )
+        )
+        if derived is None or (
+            derived.balance != check.derived_balance or
+            derived.latest_event_identifier != check.latest_event_identifier
+        ) or (
+            not observation_superseded and
+            len(pending_reasons) == 0 and
+            len(unsupported) == 0 and
+            check.adjustment != expected_adjustment
         ):
+            reasons.append(BucketReason.DERIVED_SNAPSHOT_CHANGED)
+        if observation_superseded:
             # The identity catches a replacement within the same second, which the timestamp
             # alone can't see.
             reasons.append(BucketReason.OBSERVATION_SUPERSEDED)
@@ -247,7 +292,7 @@ def classify_bucket(
     return BucketClassification(
         status=(
             BucketStatus.RECONCILED
-            if balances_match(check.derived_balance, check.observed_balance, tolerance)
+            if balances_match(check.expected_balance, check.observed_balance, tolerance)
             else BucketStatus.MISMATCH
         ),
         reasons=(),

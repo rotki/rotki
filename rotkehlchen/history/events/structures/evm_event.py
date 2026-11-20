@@ -87,6 +87,9 @@ class BridgeExtraData(TypedDict, total=False):
 
 class EvmEvent(OnchainEvent[EVMTxHash, ChecksumEvmAddress]):  # hash in superclass
 
+    # Decoder evidence for reconciliation, kept separate from user-editable event data.
+    interest_index: int | None = None
+
     @staticmethod
     def _calculate_group_identifier(tx_ref: EVMTxHash, location: LocationIdentifier) -> str:
         return f'{location_to_chain_id(location)}{tx_ref!s}'

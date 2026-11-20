@@ -163,6 +163,30 @@ describe('bucketTraceDrawer', () => {
     vi.resetAllMocks();
   });
 
+  it('should show interest and no unexplained difference for an interest-adjusted match', async () => {
+    fetchBucketTrace.mockResolvedValueOnce(traceResponse());
+    const wrapper = mountDrawer({
+      ...TARGET,
+      bucket: {
+        ...TARGET.bucket,
+        check: {
+          accruedInterest: bigNumberify('5'),
+          comparedAt: 100,
+          delta: bigNumberify('0'),
+          derivedBalance: bigNumberify('100'),
+          observedAt: 100,
+          observedBalance: bigNumberify('105'),
+        },
+        status: 'reconciled',
+      },
+    });
+    await flushPromises();
+
+    const summary = wrapper.get('[data-testid="bucket-trace-summary"]');
+    expect(summary.find('[keypath="data_issues.accrued_interest"]').exists()).toBe(true);
+    expect(summary.find('.text-rui-warning').exists()).toBe(false);
+  });
+
   it('should render chronological trace rows with localized statuses, protocol label, mismatch tone, and event links', async () => {
     fetchBucketTrace.mockResolvedValueOnce(traceResponse({
       summary: { ...traceResponse().summary, rebasingAsset: true },
@@ -171,7 +195,7 @@ describe('bucketTraceDrawer', () => {
       ...TARGET,
       bucket: {
         ...TARGET.bucket,
-        check: { comparedAt: 100, delta: bigNumberify('-5'), derivedBalance: bigNumberify('10'), observedAt: 100, observedBalance: bigNumberify('5') },
+        check: { accruedInterest: null, comparedAt: 100, delta: bigNumberify('-5'), derivedBalance: bigNumberify('10'), observedAt: 100, observedBalance: bigNumberify('5') },
         protocol: 'aave-v3',
         status: 'mismatch',
       },

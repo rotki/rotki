@@ -21,6 +21,14 @@ fit a signed 64-bit integer. They reject validator filters combined with
 transaction references, addresses or protocols other than ETH2. Data Issues accepts
 ``pnl_event_filters`` with ``pnl_report_scope=true`` to trace issues for a filtered report.
 
+Lending balance reconciliation
+------------------------------
+
+Wallet reconciliation checks and current balance mismatch payloads can include
+``accrued_interest`` for Aave v3 and Spark Lend. The difference excludes this interest.
+The wallet observation stores the reserve index from the balance query. Checks store the
+adjustment separately from the historical balance.
+
 EVM explorer CSV imports
 ------------------------
 

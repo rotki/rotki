@@ -58,15 +58,15 @@ const {
 } = useBucketTrace(open, () => refreshing || refreshFailure !== undefined ? undefined : target);
 
 const amounts = computed<BucketAmounts>(() =>
-  target ? amountsFor(target.bucket) : { comparedAt: null, delta: null, derived: null, observed: null, observedAt: null });
+  target ? amountsFor(target.bucket) : { accruedInterest: null, comparedAt: null, delta: null, derived: null, observed: null, observedAt: null });
 
-/** Signed observed minus derived difference, computed even while a bucket awaits re-checking. */
+/** Signed observed minus expected difference, computed even while a bucket awaits re-checking. */
 const effectiveDelta = computed<BigNumber | null>(() => {
   const current = get(amounts);
   if (current.delta !== null)
     return current.delta;
   return current.derived !== null && current.observed !== null
-    ? current.observed.minus(current.derived)
+    ? current.observed.minus(current.derived).minus(current.accruedInterest ?? 0)
     : null;
 });
 
@@ -201,6 +201,19 @@ function eventTypeLabel(row: BucketTraceRow): string {
             :amount="amounts.derived"
             :asset="target.bucket.asset"
           />
+          <i18n-t
+            v-if="amounts.accruedInterest?.gt(0)"
+            keypath="data_issues.accrued_interest"
+            scope="global"
+            tag="span"
+          >
+            <template #amount>
+              <ReconciliationAmount
+                :amount="amounts.accruedInterest"
+                signed
+              />
+            </template>
+          </i18n-t>
         </div>
         <div class="flex flex-col gap-0.5">
           <span class="text-rui-text-secondary">{{ t('data_issues.reconciliation.table.on_chain') }}</span>

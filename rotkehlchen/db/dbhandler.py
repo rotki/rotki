@@ -1782,6 +1782,7 @@ class DBHandler:
             queried_nfts: Mapping[ChecksumEvmAddress, Collection[str]],
             unknown_nfts: Mapping[ChecksumEvmAddress, Collection[str]],
             observed_at: Timestamp,
+            observation_indices_per_address: Mapping[ChecksumEvmAddress, Mapping[str, int]] | None = None,  # noqa: E501
     ) -> None:
         """Replace the cached token balances of the addresses with the detected ones.
 
@@ -1851,6 +1852,10 @@ class DBHandler:
                 previous_assets=tuple(token.identifier for token in previous_tokens),
                 queried_assets={*queried_assets, *queried_nfts.get(address, ())},
                 observed_at=observed_at,
+                observation_indices=(
+                    observation_indices_per_address.get(address)
+                    if observation_indices_per_address is not None else None
+                ),
             )
 
         if len(rows) == 0:

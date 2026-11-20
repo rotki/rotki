@@ -3,12 +3,13 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rotkehlchen.assets.asset import Asset, EvmToken
+from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.assets.utils import asset_normalized_value, get_single_underlying_token
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.aave.common import Commonv2v3LikeDecoder
-from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3, MINT
+from rotkehlchen.chain.evm.decoding.aave.constants import BALANCE_TRANSFER, CPT_AAVE_V3, MINT
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
     EvmDecodingOutput,
@@ -33,6 +34,7 @@ from .constants import (
     STABLE_DEBT_MINT,
     SWAPPED,
 )
+from .interest import variable_debt_flag
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -157,6 +159,53 @@ class Aavev3LikeCommonDecoder(Commonv2v3LikeDecoder):
            receive/return amount, because the interest event is created separately.
 
         Returns the final list of the decoded events."""
+        events = self._decode_position_events(decoded_events, transaction, all_logs)
+        self._attach_position_indices(events, all_logs)
+        return events
+
+    def _attach_position_indices(
+            self,
+            events: list[EvmEvent],
+            logs: list[EvmTxReceiptLog],
+    ) -> None:
+        """Attach the closing index to each account's last position event in this transaction.
+
+        Mint indexes the beneficiary, Burn the owner, and BalanceTransfer both parties.
+        An interest mint can precede the actual transfer. The balance metric covers both.
+        """
+        indices: dict[tuple[ChecksumEvmAddress, ChecksumEvmAddress], int] = {}
+        for entry in logs:
+            if len(entry.topics) != 3:
+                continue
+
+            if (topic := entry.topics[0]) == BALANCE_TRANSFER and len(entry.data) == 64:
+                users = entry.topics[1:3]
+            elif topic in (MINT, BURN) and len(entry.data) == 96:
+                users = [entry.topics[2 if topic == MINT else 1]]
+            else:
+                continue
+
+            for user in users:
+                if len(user) == 32:
+                    indices[entry.address, bytes_to_address(user)] = int.from_bytes(
+                        entry.data[-32:],
+                    )
+
+        for event in sorted(events, key=lambda e: e.sequence_index, reverse=True):
+            if len(indices) == 0:
+                break
+            if event.location_label is None or not isinstance(event.asset, EvmToken):
+                continue
+            key = (event.asset.evm_address, cast('ChecksumEvmAddress', event.location_label))
+            if (index := indices.pop(key, 0)) > 0 and self._token_is_aave_contract(event.asset):
+                event.interest_index = index
+
+    def _decode_position_events(
+            self,
+            decoded_events: list[EvmEvent],
+            transaction: EvmTransaction,
+            all_logs: list[EvmTxReceiptLog],
+    ) -> list[EvmEvent]:
         self._decode_debt_interest(
             decoded_events=decoded_events,
             transaction=transaction,
@@ -568,7 +617,7 @@ class Aavev3LikeCommonDecoder(Commonv2v3LikeDecoder):
                 continue
 
             for tx_log in all_logs:
-                if tx_log.address != debt_token.evm_address:
+                if tx_log.address != debt_token.evm_address or len(tx_log.topics) < 3:
                     continue
                 if tx_log.topics[0] == MINT:  # variable debt token
                     balance_increase_raw = tx_log.data[32:64]
@@ -583,7 +632,7 @@ class Aavev3LikeCommonDecoder(Commonv2v3LikeDecoder):
                         amount=int.from_bytes(tx_log.data[:32]),
                         asset=debt_token,
                     ) == event.amount and
-                    self._minted_by_own_pool(mint_log=tx_log, all_logs=all_logs)
+                    (reserve := self._debt_reserve(tx_log, all_logs)) is not None
                 ):
                     interest = asset_normalized_value(
                         amount=int.from_bytes(balance_increase_raw),
@@ -592,6 +641,20 @@ class Aavev3LikeCommonDecoder(Commonv2v3LikeDecoder):
                     break
             else:
                 continue
+
+            if debt_token.protocol in (None, '', self.counterparty):
+                if debt_token.protocol != self.counterparty:
+                    GlobalDBHandler.set_tokens_protocol_if_missing([debt_token], self.counterparty)
+                    event.asset = debt_token = debt_token.resolve_to_evm_token()
+
+                GlobalDBHandler.set_asset_flag(
+                    identifier=debt_token.identifier,
+                    flag=(
+                        variable_debt_flag(debt_token.chain_id, reserve)
+                        if tx_log.topics[0] == MINT else AssetFlag.UNSUPPORTED_INTEREST
+                    ),
+                    enabled=True,
+                )
 
             event.counterparty = self.counterparty
             if (principal := event.amount - interest) >= ZERO:
@@ -619,11 +682,11 @@ class Aavev3LikeCommonDecoder(Commonv2v3LikeDecoder):
 
         decoded_events.extend(new_events)
 
-    def _minted_by_own_pool(
+    def _debt_reserve(
             self,
             mint_log: EvmTxReceiptLog,
             all_logs: list[EvmTxReceiptLog],
-    ) -> bool:
+    ) -> ChecksumEvmAddress | None:
         """The pool that mints debt emits ReserveDataUpdated right after. This tells an AAVE
         debt token from a Spark one when both protocols are used in the same transaction."""
         for tx_log in all_logs:
@@ -632,9 +695,15 @@ class Aavev3LikeCommonDecoder(Commonv2v3LikeDecoder):
                 len(tx_log.topics) != 0 and
                 tx_log.topics[0] == RESERVE_DATA_UPDATED
             ):
-                return tx_log.address in self.pool_addresses
+                if (
+                    tx_log.address not in self.pool_addresses or
+                    len(tx_log.topics) != 2 or len(tx_log.topics[1]) != 32
+                ):
+                    return None
 
-        return False
+                return bytes_to_address(tx_log.topics[1])
+
+        return None
 
     @staticmethod
     def _get_interest_amount_for_event(

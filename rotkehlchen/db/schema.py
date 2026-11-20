@@ -1020,14 +1020,27 @@ CREATE TABLE IF NOT EXISTS bucket_balance_checks (
     observed_at INTEGER NOT NULL,
     compared_at INTEGER NOT NULL,
     observation_id INTEGER,
+    adjustment_amount TEXT,
+    adjustment_reason TEXT,
     PRIMARY KEY (location, location_label, asset)
 ) WITHOUT ROWID;
+"""
+
+# Only the final event for a position carries the reserve index. Store it as text because
+# the protocol uses 27 decimal places, which exceeds the SQLite integer range.
+DB_CREATE_EVENT_INTEREST_INDICES = """
+CREATE TABLE IF NOT EXISTS event_interest_indices (
+    event_identifier INTEGER PRIMARY KEY REFERENCES history_events(identifier) ON DELETE CASCADE,
+    interest_index TEXT NOT NULL
+);
 """
 
 # Asset-specific observations written by the successful balance queries. A row exists only for
 # an asset a query covered, and its amount can be zero: that is a certified zero. A missing row
 # is unknown coverage, never zero. observation_id comes from a monotonic counter so replacing a
 # row gives the new observation a greater identity even when both happened in the same second.
+# observation_index is the optional same-block reserve index (integer ray string, 1e27) for
+# index-accruing tokens such as Aave v3 / Spark Lend aTokens and variable debt tokens.
 DB_CREATE_WALLET_BALANCE_OBSERVATIONS = """
 CREATE TABLE IF NOT EXISTS wallet_balance_observations (
     blockchain TEXT NOT NULL,
@@ -1037,6 +1050,7 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
     observed_at INTEGER NOT NULL,
     source TEXT NOT NULL,
     observation_id INTEGER NOT NULL,
+    observation_index TEXT,
     PRIMARY KEY (blockchain, address, asset)
 ) WITHOUT ROWID;
 """
@@ -1289,6 +1303,7 @@ BEGIN TRANSACTION;
 {DB_CREATE_COST_BASIS_CHECKPOINTS}
 {DB_CREATE_BUCKET_PROCESSING_STOPS}
 {DB_CREATE_BUCKET_BALANCE_CHECKS}
+{DB_CREATE_EVENT_INTEREST_INDICES}
 {DB_CREATE_WALLET_BALANCE_OBSERVATIONS}
 {DB_CREATE_REMEDIATION_PLANS}
 {DB_CREATE_REMEDIATION_PLAN_AUDIT}

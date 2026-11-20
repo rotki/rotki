@@ -5303,6 +5303,10 @@ def test_upgrade_db_53_to_54(
             "SELECT \"table\", \"to\" FROM pragma_foreign_key_list('event_cost_basis') ORDER BY id",  # noqa: E501
         ).fetchall() == [('locations', 'identifier'), ('history_events', 'identifier')]
         assert column_exists(cursor, 'bucket_balance_checks', 'observation_id')
+        assert column_exists(cursor, 'bucket_balance_checks', 'adjustment_amount')
+        assert column_exists(cursor, 'bucket_balance_checks', 'adjustment_reason')
+        assert column_exists(cursor, 'event_interest_indices', 'interest_index')
+        assert column_exists(cursor, 'wallet_balance_observations', 'observation_index')
         assert cursor.execute(  # processing is asked to run again to find the stopped buckets
             'SELECT value FROM key_value_cache WHERE name=?',
             (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
