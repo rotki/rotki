@@ -44,6 +44,7 @@ function createIssue(): DataIssue {
     asset: TOKEN,
     autoRemediationAttempts: [],
     createdAt: 1710000100,
+    eventIdentifier: null,
     groupIdentifier: 'grp-1',
     id: 1,
     kind: IssueKind.NEGATIVE_BALANCE,
@@ -54,6 +55,7 @@ function createIssue(): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
+    suggestedActions: [],
     tsEnd: 1710000000,
     tsStart: 1710000000,
   };
