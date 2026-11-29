@@ -40,11 +40,14 @@ export function useAddressBookDeletion(
     }
   };
 
+  /**
+   * Deleting without a chain removes every name of the address, not only the multi-chain one, so
+   * that row's question has to say the chain-specific names go too.
+   */
   const deleteConfirm = (item: AddressBookEntry): RowDeleteQuestion => ({
-    message: t('address_book.actions.delete.dialog.message', {
-      address: item.address,
-      chain: item.blockchain ?? t('common.multi_chain'),
-    }),
+    message: item.blockchain
+      ? t('address_book.actions.delete.dialog.message', { address: item.address, chain: item.blockchain })
+      : t('address_book.actions.delete.dialog.message_multi_chain', { address: item.address }),
     title: t('address_book.actions.delete.dialog.title'),
   });
 

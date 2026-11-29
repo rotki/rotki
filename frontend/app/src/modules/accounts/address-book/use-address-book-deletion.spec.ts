@@ -57,9 +57,9 @@ describe('useAddressBookDeletion', () => {
     });
   });
 
-  it('should ask about an entry for every chain as multi-chain', () => {
+  it('should warn that deleting a multi-chain entry also deletes the chain specific names', () => {
     const { deleteConfirm } = useAddressBookDeletion('global');
     expect(deleteConfirm(createMock<AddressBookEntry>({ address: '0xdef', blockchain: null })).message)
-      .toBe('address_book.actions.delete.dialog.message::0xdef, common.multi_chain');
+      .toBe('address_book.actions.delete.dialog.message_multi_chain::0xdef');
   });
 });

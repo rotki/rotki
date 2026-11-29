@@ -1015,6 +1015,7 @@
       "delete": {
         "dialog": {
           "message": "Are you sure you want to delete address book entry for {address} ({chain})?",
+          "message_multi_chain": "Are you sure you want to delete the multi chain address book entry for {address}? This also deletes the names this address has on specific chains.",
           "title": "Delete the address book entry"
         },
         "error": {
