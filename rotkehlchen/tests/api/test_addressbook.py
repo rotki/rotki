@@ -30,6 +30,7 @@ from rotkehlchen.types import (
     AddressbookType,
     BTCAddress,
     ChainType,
+    ChecksumEvmAddress,
     OptionalChainAddress,
     SolanaAddress,
     SupportedBlockchain,
@@ -963,6 +964,43 @@ def test_insert_into_addressbook_no_blockchain(
             result = cursor.fetchall()
 
     assert result == [(test_address, f'{ADDRESSBOOK_BLOCKCHAIN_GROUP_PREFIX}EVMLIKE', 'my address')]  # noqa: E501
+
+
+@pytest.mark.parametrize('ethereum_accounts', [['0x9d5b3e3a1a9CC1c6dF0A1E1b2F0E7f8bf3A6C0d4']])
+def test_chain_label_overrides_ecosystem_name(
+        rotkehlchen_api_server: APIServer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Regression test for a single chain account label edit not being shown when the
+    address also had a name for all its ecosystem's chains. The ecosystem name won because
+    the name query sorted on the blockchain value, and TYPE_EVMLIKE sorts after ETH."""
+    db_addressbook = DBAddressbook(rotkehlchen_api_server.rest_api.rotkehlchen.data.db)
+    with db_addressbook.write_ctx(book_type=AddressbookType.PRIVATE) as write_cursor:
+        db_addressbook.add_or_update_addressbook_entries(
+            write_cursor=write_cursor,
+            entries=[AddressbookEntry(
+                address=(address := ethereum_accounts[0]),
+                name=(old_name := 'old name'),
+                blockchain=SupportedBlockchain.ETHEREUM,
+            )],
+        )
+    db_addressbook.maybe_make_entry_name_multichain(address=address)  # as evm account detection does  # noqa: E501
+
+    assert_proper_sync_response_with_result(requests.patch(
+        api_url_for(rotkehlchen_api_server, 'blockchainsaccountsresource', blockchain='ETH'),
+        json={'accounts': [{'address': address, 'label': (new_name := 'new name')}]},
+    ))
+    result = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'allnamesresource'),
+        json={'addresses': [
+            {'address': address, 'blockchain': SupportedBlockchain.ETHEREUM.serialize()},
+            {'address': address, 'blockchain': SupportedBlockchain.OPTIMISM.serialize()},
+        ]},
+    ))
+    assert {(x['blockchain'], x['name']) for x in result} == {
+        (SupportedBlockchain.ETHEREUM.serialize(), new_name),
+        (SupportedBlockchain.OPTIMISM.serialize(), old_name),  # ecosystem name is the fallback
+    }
 
 
 def test_edit_multichain_address_label(rotkehlchen_api_server: APIServer) -> None:
