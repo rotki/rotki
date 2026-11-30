@@ -17,7 +17,7 @@ from rotkehlchen.serialization.deserialize import (
     deserialize_fval_or_zero,
     deserialize_timestamp_from_date,
 )
-from rotkehlchen.types import DEFAULT_TIMEZONE, AssetAmount, Location, Timezone
+from rotkehlchen.types import DEFAULT_TIMEZONE, AssetAmount, Location, TimestampMS, Timezone
 from rotkehlchen.utils.misc import ts_sec_to_ms
 
 if TYPE_CHECKING:
@@ -50,6 +50,9 @@ class UpholdTransactionsImporter(BaseExchangeImporter):
         - DeserializationError
         - KeyError
         """
+        if (status := csv_row.get('Status', 'completed')).lower() != 'completed':
+            raise SkippedCSVEntry(f'Uphold transaction status is {status}.')  # e.g. failed
+
         timestamp = deserialize_timestamp_from_date(
             date=csv_row['Date'],
             formatstr=timestamp_format,
@@ -133,7 +136,7 @@ Activity from uphold with uphold transaction id:
                         event_subtype=HistoryEventSubType.FEE,
                     ))
                 self.add_history_events(write_cursor, events)
-            elif origin_amount > 0:  # Trades (sell)
+            elif origin_amount > 0:  # Converted on the way out: a trade, then a withdrawal
                 self.add_history_events(
                     write_cursor=write_cursor,
                     history_events=create_swap_events(
@@ -146,6 +149,14 @@ Activity from uphold with uphold transaction id:
                         group_identifier=f'{UPHOLD_PREFIX}{hash_csv_row(csv_row)}',
                     ),
                 )
+                # 1ms after the trade so the withdrawal is ordered after it
+                self.add_history_events(write_cursor, [AssetMovement(
+                    location=Location.UPHOLD,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    timestamp=TimestampMS(ts_sec_to_ms(timestamp) + 1),
+                    asset=destination_asset,
+                    amount=destination_amount,
+                )])
             else:
                 raise SkippedCSVEntry(f'Trade origin amount is {origin_amount}.')
 

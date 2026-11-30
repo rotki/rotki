@@ -3,6 +3,7 @@ Changelog
 =========
 
 * :bug:`-` Renaming an EVM account that is tracked on a single chain will now show the new name in the accounts table, even if the account previously had a name applying to all EVM chains.
+* :bug:`13779` Uphold CSV imports now skip transactions that did not complete. Crypto sent out of Uphold as a different asset, such as BAT sent as LTC, is now also recorded as a withdrawal.
 * :bug:`-` When editing a history event, deposits and withdrawals are now offered as CEX deposit or CEX withdrawal for exchange locations and as account deposit or withdrawal elsewhere, matching how the event is shown. Before, picking CEX deposit or CEX withdrawal was ignored.
 * :bug:`13758` When editing a history event, you can now pick the exact type and subtype of actions that cover several, such as a receive versus a wrapped-token receive. The stored type and subtype are shown in the edit dialog. Picking Receive now stores a plain receive instead of a wrapped-token receive.
 * :bug:`-` Velora (ParaSwap) swaps from delegated wallets are now decoded when the wallet sends the input token directly to the swap executor.

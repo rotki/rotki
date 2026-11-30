@@ -1319,7 +1319,11 @@ Trade from ShapeShift with ShapeShift Deposit Address:
 
 
 def assert_uphold_transactions_import_results(rotki: Rotkehlchen):
-    """A utility function to help assert on correctness of importing trades data from uphold"""
+    """A utility function to help assert on correctness of importing trades data from uphold.
+
+    The failed row is skipped, a row converted on the way out gives a trade and a withdrawal
+    of the converted asset, and a crypto withdrawal without a conversion gives only a withdrawal.
+    """
     with rotki.data.db.conn.read_ctx() as cursor:
         history_db = DBHistoryEvents(rotki.data.db)
         events = history_db.get_history_events_internal(
@@ -1366,8 +1370,16 @@ Activity from uphold with uphold transaction id:
 """
     assert len(errors) == 0
     assert len(warnings) == 0
-    expected_events = [HistoryEvent(
-        identifier=12,
+    expected_events = [AssetMovement(
+        identifier=15,
+        group_identifier='2db71a412540799519f2eb370198a0d11565e97509ed67c96caeb62a611fcc92',
+        location=Location.UPHOLD,
+        event_subtype=HistoryEventSubType.SPEND,
+        timestamp=TimestampMS(1573806600000),  # BTC sent out to the bitcoin network, not converted
+        asset=A_BTC,
+        amount=FVal('0.0105'),
+    ), HistoryEvent(
+        identifier=14,
         group_identifier='UPH_55d4d58869d96ad9adf18929bf89caaae87e657482ea20ae4c8c66b8ab34f4e2',
         sequence_index=0,
         timestamp=TimestampMS(1576780809000),
@@ -1378,7 +1390,7 @@ Activity from uphold with uphold transaction id:
         event_subtype=HistoryEventSubType.NONE,
         notes=notes5,
     ), SwapEvent(
-        identifier=10,
+        identifier=12,
         group_identifier='UPH_ca138ecb5850b20ada7cbc02916f98c452496bf678f0230f68520f817821658b',
         location=Location.UPHOLD,
         timestamp=TimestampMS(1581426837000),
@@ -1387,7 +1399,7 @@ Activity from uphold with uphold transaction id:
         notes=notes1,
         amount=FVal('25'),
     ), SwapEvent(
-        identifier=11,
+        identifier=13,
         group_identifier='UPH_ca138ecb5850b20ada7cbc02916f98c452496bf678f0230f68520f817821658b',
         location=Location.UPHOLD,
         timestamp=TimestampMS(1581426837000),
@@ -1395,7 +1407,7 @@ Activity from uphold with uphold transaction id:
         asset=A_BTC,
         amount=FVal('0.00331961'),
     ), SwapEvent(
-        identifier=8,
+        identifier=10,
         group_identifier='UPH_bfec53b1f8968eed54806c887dbf93da46d17bb31ee8da90b2ca028fbeb6fd64',
         location=Location.UPHOLD,
         timestamp=TimestampMS(1585484504000),
@@ -1404,7 +1416,7 @@ Activity from uphold with uphold transaction id:
         notes=notes2,
         amount=FVal('0.00421'),
     ), SwapEvent(
-        identifier=9,
+        identifier=11,
         group_identifier='UPH_bfec53b1f8968eed54806c887dbf93da46d17bb31ee8da90b2ca028fbeb6fd64',
         location=Location.UPHOLD,
         timestamp=TimestampMS(1585484504000),
@@ -1412,7 +1424,7 @@ Activity from uphold with uphold transaction id:
         asset=A_GBP,
         amount=FVal('24.65'),
     ), AssetMovement(
-        identifier=7,
+        identifier=9,
         group_identifier='14d5caae922138d0d81187fecb8863f332fb6407b349f95613b948e206f6e60b',
         location=Location.UPHOLD,
         event_subtype=HistoryEventSubType.SPEND,
@@ -1420,7 +1432,7 @@ Activity from uphold with uphold transaction id:
         asset=symbol_to_asset_or_token('GBP'),
         amount=FVal('24.65'),
     ), SwapEvent(
-        identifier=4,
+        identifier=5,
         group_identifier='UPH_643f948173b4829e6a933e5102fe8cf9d35fde3da830da488da7d05b2c4e8972',
         location=Location.UPHOLD,
         timestamp=TimestampMS(1589940026000),
@@ -1429,7 +1441,7 @@ Activity from uphold with uphold transaction id:
         amount=FVal('133.362002'),
         notes=notes3,
     ), SwapEvent(
-        identifier=5,
+        identifier=6,
         group_identifier='UPH_643f948173b4829e6a933e5102fe8cf9d35fde3da830da488da7d05b2c4e8972',
         location=Location.UPHOLD,
         timestamp=TimestampMS(1589940026000),
@@ -1437,13 +1449,21 @@ Activity from uphold with uphold transaction id:
         asset=A_LTC,
         amount=FVal('1.26155562'),
     ), SwapEvent(
-        identifier=6,
+        identifier=7,
         group_identifier='UPH_643f948173b4829e6a933e5102fe8cf9d35fde3da830da488da7d05b2c4e8972',
         location=Location.UPHOLD,
         timestamp=TimestampMS(1589940026000),
         event_subtype=HistoryEventSubType.FEE,
         asset=A_NANO,
         amount=FVal('0.111123'),
+    ), AssetMovement(
+        identifier=8,
+        group_identifier='cbb6e60d2f000c7cf9c787a9c95e51b10f6c738fe6d8cd715666123108a49bd5',
+        location=Location.UPHOLD,
+        event_subtype=HistoryEventSubType.SPEND,
+        timestamp=TimestampMS(1589940026001),  # the converted LTC leaves just after the trade
+        asset=A_LTC,
+        amount=FVal('1.26155562'),
     ), SwapEvent(
         identifier=1,
         location=Location.UPHOLD,
@@ -1469,6 +1489,14 @@ Activity from uphold with uphold transaction id:
         event_subtype=HistoryEventSubType.FEE,
         asset=A_BTC,
         amount=FVal('0.0000021'),
+    ), AssetMovement(
+        identifier=4,
+        group_identifier='0c05c07811eb1019e3d805b945a84115e3b10e3c5dfc3d3206d32b56f0583693',
+        location=Location.UPHOLD,
+        event_subtype=HistoryEventSubType.SPEND,
+        timestamp=TimestampMS(1590516388001),  # the converted XRP leaves just after the trade
+        asset=A_XRP,
+        amount=FVal('314.642101'),
     )]
     assert events == expected_events
 
