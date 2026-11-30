@@ -1067,8 +1067,10 @@ class FrontendBuilder:
             self.__mac.import_signing_certificates()
             sign_env = self.__env.macos_sign_env()
 
+        # build:app is the vite build alone. `pnpm run build` adds a vue-tsc typecheck, which the
+        # PR checks already run and which took 1-3 minutes of every packaging job.
         logger.info('Calling build')
-        ret_code = subprocess.call('pnpm run build', shell=True, env=frontend_env)
+        ret_code = subprocess.call('pnpm run build:app', shell=True, env=frontend_env)
         if ret_code != 0:
             logger.error('build failed')
             sys.exit(1)
