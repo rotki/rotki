@@ -62,7 +62,6 @@ from rotkehlchen.concurrency.cancellation import (
 )
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import (
-    A_1INCH,
     A_AAVE,
     A_AVAX,
     A_BNB,
@@ -1012,26 +1011,24 @@ def test_special_price_cached_for_non_usd_target(inquirer: Inquirer) -> None:
     assert second[token] == first[token]
 
 
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
-def test_find_asset_with_no_api_oracles(inquirer_defi):
-    """
-    Test that uniswap oracles correctly query USD price of assets
-    """
-    price = inquirer_defi.find_usd_price(A_1INCH, ignore_cache=True)
-    inquirer_defi.set_oracles_order(
-        oracles=[CurrentPriceOracle.UNISWAPV2, CurrentPriceOracle.CRYPTOCOMPARE],
-    )
-    price_uni_v2 = inquirer_defi.find_usd_price(A_1INCH, ignore_cache=True)
-    inquirer_defi.set_oracles_order(
-        oracles=[CurrentPriceOracle.UNISWAPV3, CurrentPriceOracle.CRYPTOCOMPARE],
-    )
-    price_uni_v3 = inquirer_defi.find_usd_price(A_1INCH, ignore_cache=True)
+def test_find_asset_with_no_api_oracles(inquirer_defi: Inquirer) -> None:
+    """Test that uniswap oracles correctly query USD price of assets."""
+    price = inquirer_defi.find_usd_price(A_LINK, ignore_cache=True)
+    inquirer_defi.set_oracles_order(oracles=[CurrentPriceOracle.UNISWAPV2])
+    price_uni_v2 = inquirer_defi.find_usd_price(A_LINK, ignore_cache=True)
+    inquirer_defi.set_oracles_order(oracles=[CurrentPriceOracle.UNISWAPV3])
+    price_uni_v3 = inquirer_defi.find_usd_price(A_LINK, ignore_cache=True)
 
     assert price != ZERO_PRICE
+    assert price_uni_v2 != ZERO_PRICE
+    assert price_uni_v3 != ZERO_PRICE
     assert price != price_uni_v2
-    assert price.is_close(price_uni_v2, max_diff='0.05')
-    assert price.is_close(price_uni_v3, max_diff='0.05')
+    assert price != price_uni_v3
+    assert abs(price - price_uni_v2) / price < FVal('0.05')
+    assert abs(price - price_uni_v3) / price < FVal('0.05')
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
