@@ -8,10 +8,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
-env:
-  PYTHON_MACOS: 11
-  CYPRESS_INSTALL_BINARY: 0
-
 permissions: { }
 
 jobs:
@@ -126,187 +122,20 @@ jobs:
             exit 1
           fi
 
-  linux:
-    name: 'Build linux binary'
-    env:
-      CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30  # observed max 14m
+  package:
+    name: Package
     needs: create_draft
+    uses: $/.github/workflows/task_package.yml
+    with:
+      release: true
     permissions:
       id-token: write  # sign the build provenance attestation
       attestations: write  # store the attestation
       contents: write  # upload the binaries to the draft release
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
-      - name: Setup Rust
-        run: rustup toolchain install --no-self-update
-
-      - name: Get Release Version
-        run: echo "RELEASE_VERSION=${GITHUB_REF#refs/*/}" >> "$GITHUB_ENV"
-
-      - name: Setup python and uv
-        uses: $/.github/actions/setup-python-uv
-        with:
-          cache: 'false'
-
-      - name: Setup frontend
-        uses: $/.github/actions/setup-frontend
-        with:
-          install: 'false'
-          cache: 'false'
-
-      - name: Package
-        id: packaging
-        run: |
-          echo "::group::packaging dependencies"
-          pip3 install --upgrade uv=="${UV_VERSION}"
-          uv sync --locked --no-dev --group packaging
-          echo "::endgroup::"
-          uv run --no-sync ./package.py --build full
-
-      - name: Upload to release
-        env:
-          GH_REPO: ${{ github.repository }}
-        run: |
-          shopt -s failglob
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512 dist/rotki-core-*-linux.zip
-
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-path: |
-            dist/rotki-core-*-linux.zip
-            dist/*.deb
-            dist/*.AppImage
-            dist/*.tar.xz
-  
-
-  macos:
-    name: 'Build macOS binary ${{ matrix.os.arch }}'
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - runner: macos-15
-            arch: 'arm64'
-            target: 11
-            platform: macosx-11.0-arm64
-            uv-platform: aarch64-apple-darwin
-          - runner: macos-15-intel
-            arch: 'x86_64'
-            target: 11
-            platform: macosx-11.0-x86_64
-            uv-platform: x86_64-apple-darwin
-    env:
-      CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      ARCHFLAGS: -arch ${{ matrix.os.arch }}
-      _PYTHON_HOST_PLATFORM: ${{ matrix.os.platform }}
-      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.os.target }}
-      # uv otherwise picks wheels for the runner's macOS, e.g. a numpy that needs macOS 14
-      UV_TARGET_PLATFORM: ${{ matrix.os.uv-platform }}
-      # pyyaml builds from source and would link Homebrew's libyaml, built for the runner's macOS
-      PYYAML_FORCE_LIBYAML: 0
-      CMAKE_OSX_ARCHITECTURES: ${{ matrix.os.arch }}
-      NODE_OPTIONS: --max-old-space-size=4096
-    environment: macos_sign
-    runs-on: ${{ matrix.os.runner }}
-    # observed max: arm64 34m, x86_64 58m, over a 26-58m spread. Release builds
-    # deliberately run without the dependency cache, and the whole gap against
-    # the nightly build lands inside the Package step. Signing waits on Apple
-    # services on top of that, so keep the headroom generous.
-    timeout-minutes: 120
-    needs: create_draft
-    permissions:
-      id-token: write  # sign the build provenance attestation
-      attestations: write  # store the attestation
-      contents: write  # upload the binaries to the draft release
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
-      - name: Setup Rust
-        run: rustup toolchain install --no-self-update
-
-      - name: Add rust target for building deps
-        if: ${{ matrix.os.arch == 'arm64' }}
-        run: rustup target add aarch64-apple-darwin
-
-      # Loads .github/.env.ci (the python pkg cache key below needs it) and installs uv. Python
-      # itself comes from the python.org framework build the next steps install.
-      - name: Setup uv
-        uses: $/.github/actions/setup-python-uv
-        with:
-          python: 'false'
-          cache: 'false'
-
-      - name: Cache python pkg  # zizmor: ignore[cache-poisoning] setup-macos-python.sh checks the pkg's SHA-256 before installing
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: ~/python*.pkg
-          key: ${{ runner.os }}-python-${{ env.PYTHON_VERSION }}-${{ env.PYTHON_MACOS }}
-
-      - name: Set up python
-        run: packaging/setup-macos-python.sh "${PYTHON_VERSION}" "${PYTHON_MACOS}"
-
-      - name: Setup frontend
-        uses: $/.github/actions/setup-frontend
-        with:
-          install: 'false'
-          cache: 'false'
-
-      - name: Package
-        id: packaging
-        run: |
-          echo "::group::packaging dependencies"
-          uv sync --locked --no-dev --group packaging --python-platform "${UV_TARGET_PLATFORM}"
-          echo "::endgroup::"
-          uv run --no-sync ./package.py --build full
-        env:
-          CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
-          CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
-          IDENTITY: ${{ secrets.IDENTITY }}
-          APPLEID: ${{ secrets.APPLEID }}
-          APPLEIDPASS: ${{ secrets.APPLEIDPASS }}
-
-      - name: Append architecture to latest-mac.yml
-        env:
-          ARCH: ${{ matrix.os.arch }}
-        run: mv dist/latest-mac.yml "dist/latest-mac-${ARCH}.yml"
-
-      - name: upload latest-mac.yml
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: latest-mac-${{ matrix.os.arch }}
-          path: dist/latest-mac-*.yml
-
-      - name: Upload to release
-        env:
-          GH_REPO: ${{ github.repository }}
-        run: |
-          shopt -s failglob
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512 dist/rotki-core-*-macos-*.zip
-
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-path: |
-            dist/*.zip
-            dist/*.dmg
 
   macos_updater:
     name: Merge latest-mac.yml
-    needs: macos
+    needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 15  # observed max 42s
     permissions:
@@ -342,70 +171,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: gh release upload "$GITHUB_REF_NAME" --clobber latest-mac.yml
 
-  windows:
-    name: 'Build windows binary'
-    env:
-      CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    runs-on: windows-latest
-    timeout-minutes: 60  # observed max 33m; signing waits on a timestamp server
-    environment: windows_sign
-    needs: create_draft
-    permissions:
-      id-token: write  # sign the build provenance attestation
-      attestations: write  # store the attestation
-      contents: write  # upload the binaries to the draft release
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
-      - name: Setup Rust
-        run: rustup toolchain install --no-self-update
-
-      - name: Get Release Version
-        run: echo "RELEASE_VERSION=${GITHUB_REF#refs/*/}" >> "$GITHUB_ENV"
-
-      - name: Setup python and uv
-        uses: $/.github/actions/setup-python-uv
-        with:
-          cache: 'false'
-
-      - name: Setup frontend
-        uses: $/.github/actions/setup-frontend
-        with:
-          install: 'false'
-          cache: 'false'
-
-      - name: Build rotki
-        id: packaging
-        run: |
-          echo ::group::"packaging dependencies"
-          uv sync --locked --no-dev --group packaging
-          echo ::endgroup::
-          uv run --no-sync .\package.py --build full
-        shell: powershell
-
-      - name: Upload to release
-        shell: bash
-        env:
-          GH_REPO: ${{ github.repository }}
-        run: |
-          shopt -s failglob
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512 dist/rotki-core-*-windows.zip
-
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-path: |
-            dist/*.exe
-            dist/rotki-core-*-windows.zip
-
   verify_assets:
     name: Verify release assets
-    needs: [linux, macos, macos_updater, windows]
+    needs: [package, macos_updater]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
