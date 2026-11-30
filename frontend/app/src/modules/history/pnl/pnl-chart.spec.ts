@@ -1,21 +1,16 @@
 import type { PnlBreakdownRow } from '@/modules/history/pnl/types';
 import { BigNumber, Zero } from '@rotki/common';
+import { makePnlBreakdownRow } from '@test/fixtures/pnl-report';
 import { describe, expect, it } from 'vitest';
 import { buildPnlChartBars, computeTaxableSplit } from '@/modules/history/pnl/pnl-chart';
 
 function row(key: string, realized: string, taxfree = '0', numEvents = 1): PnlBreakdownRow {
-  const realizedPnl = BigNumber(realized);
-  const taxfreePnl = BigNumber(taxfree);
-  return {
-    basisRemoved: Zero,
+  return makePnlBreakdownRow({
     key,
     numEvents,
-    numUnpricedEvents: 0,
-    proceeds: Zero,
-    realizedPnl,
-    taxfreePnl,
-    totalPnl: realizedPnl.plus(taxfreePnl),
-  };
+    realizedPnl: BigNumber(realized),
+    taxfreePnl: BigNumber(taxfree),
+  });
 }
 
 describe('pnl chart helpers', () => {
@@ -52,6 +47,20 @@ describe('pnl chart helpers', () => {
     expect(bars[0].numEvents).toBe(18);
     expect(bars[1].totalPnl.toString()).toBe('-810');
     expect(bars[1].isPositive).toBe(false);
+  });
+
+  it('should include two-digit year suffixes when monthly bars span multiple years and handle empty input', () => {
+    expect(buildPnlChartBars([])).toEqual({ bars: [], groupedByYear: false });
+
+    const { bars, groupedByYear } = buildPnlChartBars([
+      row('2024-12', '250'),
+      row('2025-01', '-125'),
+    ]);
+    expect(groupedByYear).toBe(false);
+    expect(bars.map(b => ({ label: b.label, shortLabel: b.shortLabel }))).toEqual([
+      { label: 'Dec 2024', shortLabel: 'Dec \'24' },
+      { label: 'Jan 2025', shortLabel: 'Jan \'25' },
+    ]);
   });
 
   it('should compute taxable vs tax-free percentage split and return null when tax-free is zero', () => {

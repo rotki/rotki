@@ -13,18 +13,16 @@ import { useInterop } from '@/modules/shell/app/use-electron-interop';
 
 interface ExportFileMeta {
   descriptionKey: MessageKey;
-  filename: string;
   optional?: boolean;
 }
 
 const open = defineModel<boolean>({ required: true });
 
-const { exportCounts, fromTimestamp, method, periodLabel, periodSlug, profitCurrency, toTimestamp } = defineProps<{
+const { exportCounts, fromTimestamp, method, periodLabel, profitCurrency, toTimestamp } = defineProps<{
   exportCounts: PnlExportCounts;
   profitCurrency: string;
   method: CostBasisMethod;
   periodLabel: string;
-  periodSlug: string;
   fromTimestamp?: number;
   toTimestamp?: number;
 }>();
@@ -32,23 +30,18 @@ const { exportCounts, fromTimestamp, method, periodLabel, periodSlug, profitCurr
 const EXPORT_FILE_META: Record<PnlExportFile, ExportFileMeta> = {
   [PnlExportFile.PNL_EVENTS]: {
     descriptionKey: msg.$t('history.pnl.export.files.pnl_events.description'),
-    filename: 'pnl_events.csv',
   },
   [PnlExportFile.LOT_DISPOSALS]: {
     descriptionKey: msg.$t('history.pnl.export.files.lot_disposals.description'),
-    filename: 'lot_disposals.csv',
   },
   [PnlExportFile.SUMMARY]: {
     descriptionKey: msg.$t('history.pnl.export.files.summary.description'),
-    filename: 'summary.csv',
   },
   [PnlExportFile.RULES_AND_SETTINGS]: {
     descriptionKey: msg.$t('history.pnl.export.files.rules_and_settings.description'),
-    filename: 'rules_and_settings.csv',
   },
   [PnlExportFile.ACQUISITIONS_AND_TRANSFERS]: {
     descriptionKey: msg.$t('history.pnl.export.files.acquisitions_and_transfers.description'),
-    filename: 'acquisitions_and_transfers.csv',
     optional: true,
   },
 };
@@ -58,10 +51,12 @@ const { notifyError, notifyInfo } = useNotifications();
 const { appSession, openDirectory } = useInterop();
 const { downloadPnlReport, exportPnlReportToDirectory } = usePnlReportApi();
 
-const selectedFiles = ref<PnlExportFile[]>([...DEFAULT_PNL_EXPORT_FILES]);
+const selectedSet = ref<Set<PnlExportFile>>(new Set(DEFAULT_PNL_EXPORT_FILES));
 const isExporting = ref<boolean>(false);
 
-const selectedSet = computed<Set<PnlExportFile>>(() => new Set(get(selectedFiles)));
+const selectedFiles = computed<PnlExportFile[]>(() =>
+  ALL_PNL_EXPORT_FILES.filter(candidate => get(selectedSet).has(candidate)));
+
 const periodSummary = computed<string>(() => `${periodLabel} · ${method.toUpperCase()} · ${profitCurrency}`);
 
 const outputFilename = computed<string>(() => {
@@ -71,9 +66,10 @@ const outputFilename = computed<string>(() => {
 
   return buildPnlExportFilename({
     files,
+    fromTimestamp,
     method,
-    periodSlug,
     profitCurrency,
+    toTimestamp,
   });
 });
 
@@ -86,18 +82,13 @@ const exportButtonLabel = computed<string>(() => {
     : t('history.pnl.export.actions.download_zip');
 });
 
-function isSelected(file: PnlExportFile): boolean {
-  return get(selectedSet).has(file);
-}
-
 function toggleFile(file: PnlExportFile, checked: boolean): void {
-  const next = new Set(get(selectedFiles));
+  const next = new Set(get(selectedSet));
   if (checked)
     next.add(file);
   else
     next.delete(file);
-
-  set(selectedFiles, ALL_PNL_EXPORT_FILES.filter(candidate => next.has(candidate)));
+  set(selectedSet, next);
 }
 
 async function handleExport(): Promise<void> {
@@ -105,13 +96,16 @@ async function handleExport(): Promise<void> {
   if (files.length === 0 || get(isExporting))
     return;
 
+  let directory: string | undefined;
   if (appSession) {
-    const directory = await openDirectory(t('common.select_directory'));
+    directory = await openDirectory(t('common.select_directory'));
     if (!directory)
       return;
+  }
 
-    set(isExporting, true);
-    try {
+  set(isExporting, true);
+  try {
+    if (directory) {
       const response = await exportPnlReportToDirectory({
         directoryPath: directory,
         files,
@@ -120,27 +114,18 @@ async function handleExport(): Promise<void> {
       });
       notifyInfo(
         t('history.pnl.export.success_title'),
-        t('history.pnl.export.success_directory', { count: response.files.length, directory }),
+        t('history.pnl.export.success_directory', { count: response.files.length, directory }, response.files.length),
       );
       set(open, false);
+      return;
     }
-    catch (error: unknown) {
-      notifyError(t('history.pnl.export.error_title'), getErrorMessage(error));
-    }
-    finally {
-      set(isExporting, false);
-    }
-    return;
-  }
 
-  set(isExporting, true);
-  try {
     const result = await downloadPnlReport(
       { files, fromTimestamp, toTimestamp },
       get(outputFilename),
     );
     if (!result.success) {
-      notifyError(t('history.pnl.export.error_title'), result.message ?? t('history.pnl.export.download_failed'));
+      notifyError(t('history.pnl.export.error_title'), result.message || t('history.pnl.export.download_failed'));
       return;
     }
     set(open, false);
@@ -155,7 +140,7 @@ async function handleExport(): Promise<void> {
 
 watch(open, (isOpen) => {
   if (isOpen)
-    set(selectedFiles, [...DEFAULT_PNL_EXPORT_FILES]);
+    set(selectedSet, new Set(DEFAULT_PNL_EXPORT_FILES));
 });
 </script>
 
@@ -190,36 +175,34 @@ watch(open, (isOpen) => {
           <div
             v-for="file in ALL_PNL_EXPORT_FILES"
             :key="file"
-            class="flex items-start gap-2.5 p-3"
+            class="flex items-start justify-between gap-2.5 p-3"
             :data-testid="`pnl-export-row-${file}`"
           >
             <RuiCheckbox
-              :model-value="isSelected(file)"
+              :model-value="selectedSet.has(file)"
               :disabled="isExporting"
               color="primary"
               details="hidden"
-              :aria-label="EXPORT_FILE_META[file].filename"
+              class="flex-1 min-w-0"
               :data-testid="`pnl-export-checkbox-${file}`"
               @update:model-value="toggleFile(file, $event)"
-            />
-            <div class="flex flex-1 flex-col gap-0.5 min-w-0">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="font-mono text-sm font-medium text-rui-text">
-                  {{ EXPORT_FILE_META[file].filename }}
-                </span>
+            >
+              <span class="flex flex-wrap items-center gap-1.5 font-mono text-sm font-medium text-rui-text">
+                {{ `${file}.csv` }}
                 <RuiChip
                   v-if="EXPORT_FILE_META[file].optional"
                   size="xs"
                   variant="tonal"
                   color="grey"
+                  class="font-sans"
                 >
-                  {{ t('history.pnl.export.optional') }}
+                  {{ t('common.optional') }}
                 </RuiChip>
-              </div>
-              <span class="text-xs text-rui-text-secondary">
+              </span>
+              <span class="block mt-0.5 text-xs text-rui-text-secondary">
                 {{ t(EXPORT_FILE_META[file].descriptionKey) }}
               </span>
-            </div>
+            </RuiCheckbox>
             <span
               class="shrink-0 text-xs font-medium text-rui-text-secondary tabular-nums whitespace-nowrap"
               :data-testid="`pnl-export-count-${file}`"
@@ -231,7 +214,7 @@ watch(open, (isOpen) => {
 
         <div
           v-if="selectedFiles.length > 0"
-          class="flex items-center gap-2 rounded-lg bg-rui-grey-50 dark:bg-white/[0.04] px-3 py-2 text-xs text-rui-text-secondary"
+          class="flex items-center gap-2 rounded-lg bg-rui-grey-50 dark:bg-rui-grey-900 px-3 py-2 text-xs text-rui-text-secondary"
           data-testid="pnl-export-output-info"
         >
           <RuiIcon

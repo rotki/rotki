@@ -2,8 +2,10 @@ import { server } from '@test/setup-files/server';
 import { type DefaultBodyType, http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { downloadFileByBlob } from '@/modules/core/common/file/download';
+import { getQuarterUtcBounds } from '@/modules/history/pnl/pnl-period';
 import { PnlExportFile } from '@/modules/history/pnl/types';
 import { buildPnlExportFilename, usePnlReportApi } from '@/modules/history/pnl/use-pnl-report-api';
+import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 
 vi.mock('@/modules/core/common/file/download', () => ({
@@ -123,20 +125,40 @@ const summaryWireResponse = {
 describe('buildPnlExportFilename', () => {
   it('should use the file name directly when exporting a single CSV', () => {
     expect(buildPnlExportFilename({
+      ...getQuarterUtcBounds(2025, Quarter.ALL),
       files: [PnlExportFile.LOT_DISPOSALS],
       method: CostBasisMethod.FIFO,
-      periodSlug: '2025',
       profitCurrency: 'USD',
     })).toBe('lot_disposals.csv');
   });
 
-  it('should build a zip archive name with period, currency, and method for multiple files', () => {
+  it('should build backend-compatible zip archive names for full year, quarter, all-time, and open-ended bounds', () => {
     expect(buildPnlExportFilename({
+      ...getQuarterUtcBounds(2025, Quarter.ALL),
+      files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
+      method: CostBasisMethod.FIFO,
+      profitCurrency: 'USD',
+    })).toBe('rotki_pnl_2025_usd_fifo.zip');
+
+    expect(buildPnlExportFilename({
+      ...getQuarterUtcBounds(2025, Quarter.Q1),
       files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
       method: CostBasisMethod.HIFO,
-      periodSlug: '2025-Q1',
       profitCurrency: 'EUR',
-    })).toBe('rotki_pnl_2025-q1_eur_hifo.zip');
+    })).toBe('rotki_pnl_20250101_to_20250331_eur_hifo.zip');
+
+    expect(buildPnlExportFilename({
+      files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
+      method: CostBasisMethod.FIFO,
+      profitCurrency: 'USD',
+    })).toBe('rotki_pnl_all_time_usd_fifo.zip');
+
+    expect(buildPnlExportFilename({
+      files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
+      fromTimestamp: Math.floor(Date.UTC(2025, 2, 15) / 1000),
+      method: CostBasisMethod.LIFO,
+      profitCurrency: 'GBP',
+    })).toBe('rotki_pnl_from_20250315_gbp_lifo.zip');
   });
 });
 

@@ -54,21 +54,23 @@ describe('pnl period helpers', () => {
     expect(resolvePeriodFilter('2025', Quarter.Q4)).toEqual(getQuarterUtcBounds(2025, Quarter.Q4));
   });
 
-  it('should format UTC range labels and return null when unbounded', () => {
+  it('should format UTC range labels for bounded, half-open, and unbounded periods', () => {
     const bounds = getQuarterUtcBounds(2025, Quarter.ALL);
     expect(formatUtcRangeLabel(bounds.fromTimestamp, bounds.toTimestamp)).toBe('Jan 1, 2025 – Dec 31, 2025 · UTC');
+    expect(formatUtcRangeLabel(bounds.fromTimestamp, undefined)).toBe('Jan 1, 2025 – … · UTC');
+    expect(formatUtcRangeLabel(undefined, bounds.toTimestamp)).toBe('… – Dec 31, 2025 · UTC');
     expect(formatUtcRangeLabel(undefined, undefined)).toBeNull();
   });
 
-  it('should build clean export period slugs for every selection mode', () => {
-    expect(buildPeriodSlug(ALL_TIME_YEAR, Quarter.ALL)).toBe('all-time');
-    expect(buildPeriodSlug('2025', Quarter.ALL)).toBe('2025');
-    expect(buildPeriodSlug('2025', Quarter.Q3)).toBe('2025-q3');
-    expect(buildPeriodSlug(
-      CUSTOM_YEAR,
-      Quarter.ALL,
-      Math.floor(Date.UTC(2025, 0, 10) / 1000),
-      Math.floor(Date.UTC(2025, 5, 20) / 1000),
-    )).toBe('2025-01-10_2025-06-20');
+  it('should build backend-compatible export period slugs from UTC bounds', () => {
+    const customStart = Math.floor(Date.UTC(2025, 0, 10) / 1000);
+    const customEnd = Math.floor(Date.UTC(2025, 5, 20) / 1000);
+
+    expect(buildPeriodSlug({})).toBe('all_time');
+    expect(buildPeriodSlug(getQuarterUtcBounds(2025, Quarter.ALL))).toBe('2025');
+    expect(buildPeriodSlug(getQuarterUtcBounds(2025, Quarter.Q3))).toBe('20250701_to_20250930');
+    expect(buildPeriodSlug({ fromTimestamp: customStart, toTimestamp: customEnd })).toBe('20250110_to_20250620');
+    expect(buildPeriodSlug({ fromTimestamp: customStart })).toBe('from_20250110');
+    expect(buildPeriodSlug({ toTimestamp: customEnd })).toBe('until_20250620');
   });
 });

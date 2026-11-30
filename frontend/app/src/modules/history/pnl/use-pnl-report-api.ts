@@ -3,6 +3,7 @@ import type { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { api } from '@/modules/core/api/rotki-api';
 import { downloadFileByBlob } from '@/modules/core/common/file/download';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
+import { buildPeriodSlug } from '@/modules/history/pnl/pnl-period';
 import {
   type PnlExportDirectoryRequest,
   type PnlExportDirectoryResponse,
@@ -14,10 +15,9 @@ import {
   type PnlSummaryFilter,
 } from '@/modules/history/pnl/types';
 
-export interface PnlExportFilenameOptions {
+export interface PnlExportFilenameOptions extends PnlSummaryFilter {
   files: readonly PnlExportFile[];
   method: CostBasisMethod;
-  periodSlug: string;
   profitCurrency: string;
 }
 
@@ -25,12 +25,18 @@ export interface PnlExportFilenameOptions {
  * Computes the download filename matching the backend `Content-Disposition` convention:
  * a single CSV uses `<file>.csv`, while multiple files use `rotki_pnl_<period>_<ccy>_<method>.zip`.
  */
-export function buildPnlExportFilename({ files, method, periodSlug, profitCurrency }: PnlExportFilenameOptions): string {
+export function buildPnlExportFilename({
+  files,
+  fromTimestamp,
+  method,
+  profitCurrency,
+  toTimestamp,
+}: PnlExportFilenameOptions): string {
   if (files.length === 1)
     return `${files[0]}.csv`;
 
-  const sanitizedPeriod = periodSlug.replace(/[^a-z0-9_-]/gi, '_').toLowerCase() || 'all_time';
-  return `rotki_pnl_${sanitizedPeriod}_${profitCurrency.toLowerCase()}_${method.toLowerCase()}.zip`;
+  const periodSlug = buildPeriodSlug({ fromTimestamp, toTimestamp });
+  return `rotki_pnl_${periodSlug}_${profitCurrency.toLowerCase()}_${method.toLowerCase()}.zip`;
 }
 
 interface UsePnlReportApiReturn {

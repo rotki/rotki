@@ -1,22 +1,14 @@
 import { BigNumber } from '@rotki/common';
+import { makePnlAppliedRule, makePnlSettings } from '@test/fixtures/pnl-report';
+import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
 import { defineComponent } from 'vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
-import { type PnlAppliedRule, type PnlCostBasisSettings, PnlRuleScope } from '@/modules/history/pnl/types';
-import { CostBasisMethod } from '@/modules/settings/types/user-settings';
+import { type PnlAppliedRule, PnlRuleScope } from '@/modules/history/pnl/types';
+import { AccountingTreatment } from '@/modules/settings/types/accounting';
 import { createRuiPlugin } from '@/plugins/rui';
-
-const FiatDisplayStub = defineComponent({
-  name: 'FiatDisplay',
-  props: {
-    currency: { default: undefined, type: String },
-    pnl: { default: false, type: Boolean },
-    value: { default: undefined, type: Object },
-  },
-  template: '<span data-testid="fiat-display" :data-currency="currency" :data-pnl="String(pnl)">{{ value?.toFixed?.() ?? "" }}</span>',
-});
 
 const AccountingRuleEventCellStub = defineComponent({
   name: 'AccountingRuleEventCell',
@@ -36,56 +28,17 @@ const CounterpartyDisplayStub = defineComponent({
   template: '<span data-testid="counterparty-display">{{ counterparty }}</span>',
 });
 
-const RouterLinkStub = defineComponent({
-  name: 'RouterLink',
-  props: {
-    to: { required: true, type: [String, Object] },
-  },
-  template: '<a data-testid="router-link"><slot /></a>',
-});
-
-function makeSettings(overrides: Partial<PnlCostBasisSettings> = {}): PnlCostBasisSettings {
-  return {
-    costBasisMethod: CostBasisMethod.FIFO,
-    ethStakingTaxableAfterWithdrawalEnabled: true,
-    includeCrypto2crypto: true,
-    includeFeesInCostBasis: false,
-    includeGasCosts: true,
-    mainCurrency: 'EUR',
-    taxfreeAfterPeriod: 365 * 86400,
-    treatEth2AsEth: false,
-    ...overrides,
-  };
-}
-
-function makeRule(overrides: Partial<PnlAppliedRule> & { identifier: number }): PnlAppliedRule {
-  return {
-    accountingTreatment: null,
-    countCostBasisPnl: true,
-    countEntireAmountSpend: false,
-    counterparty: null,
-    eventIds: null,
-    eventSubtype: 'spend',
-    eventType: 'trade',
-    matchedEvents: 3,
-    pnlImpact: new BigNumber('250.5'),
-    scope: PnlRuleScope.DEFAULT,
-    taxable: true,
-    ...overrides,
-  };
-}
-
 function makeSampleRules(): PnlAppliedRule[] {
   return [
-    makeRule({
-      accountingTreatment: 'swap',
+    makePnlAppliedRule({
+      accountingTreatment: AccountingTreatment.SWAP,
       identifier: 1,
       matchedEvents: 5,
       pnlImpact: new BigNumber('1200'),
       scope: PnlRuleScope.DEFAULT,
       taxable: true,
     }),
-    makeRule({
+    makePnlAppliedRule({
       accountingTreatment: null,
       countCostBasisPnl: false,
       countEntireAmountSpend: true,
@@ -98,8 +51,8 @@ function makeSampleRules(): PnlAppliedRule[] {
       scope: PnlRuleScope.PROTOCOL,
       taxable: true,
     }),
-    makeRule({
-      accountingTreatment: 'basis transfer',
+    makePnlAppliedRule({
+      accountingTreatment: AccountingTreatment.BASIS_TRANSFER,
       countCostBasisPnl: false,
       countEntireAmountSpend: false,
       eventIds: [4821],
@@ -129,7 +82,12 @@ function mountSection(props: Partial<InstanceType<typeof PnlRulesAndSettingsSect
     props: {
       appliedRules: makeSampleRules(),
       profitCurrency: 'EUR',
-      settings: makeSettings(),
+      settings: makePnlSettings({
+        ethStakingTaxableAfterWithdrawalEnabled: true,
+        includeFeesInCostBasis: false,
+        mainCurrency: 'EUR',
+        taxfreeAfterPeriod: 365 * 86400,
+      }),
       unruledEventsCount: 0,
       ...props,
     },
@@ -137,24 +95,24 @@ function mountSection(props: Partial<InstanceType<typeof PnlRulesAndSettingsSect
 }
 
 describe('pnlRulesAndSettingsSection', () => {
-  it('should render all 8 COST_BASIS_SETTINGS and the accounting settings link', () => {
+  it('should render all 8 COST_BASIS_SETTINGS via AccountingSettingsDisplay and the accounting settings link', () => {
     const wrapper = mountSection();
 
     expect(wrapper.get('[data-testid="pnl-setting-main_currency"]').text()).toContain('EUR');
     expect(wrapper.get('[data-testid="pnl-setting-cost_basis_method"]').text()).toContain('FIFO');
-    expect(wrapper.get('[data-testid="pnl-setting-taxfree_after_period"]').text()).toContain('history.pnl.settings.taxfree_days');
-    expect(wrapper.get('[data-testid="pnl-setting-include_crypto2crypto"]').text()).toContain('history.pnl.settings.yes');
-    expect(wrapper.get('[data-testid="pnl-setting-include_gas_costs"]').text()).toContain('history.pnl.settings.yes');
-    expect(wrapper.get('[data-testid="pnl-setting-include_fees_in_cost_basis"]').text()).toContain('history.pnl.settings.no');
-    expect(wrapper.get('[data-testid="pnl-setting-eth_staking_taxable_after_withdrawal_enabled"]').text()).toContain('history.pnl.settings.yes');
-    expect(wrapper.get('[data-testid="pnl-setting-treat_eth2_as_eth"]').text()).toContain('history.pnl.settings.no');
+    expect(wrapper.get('[data-testid="pnl-setting-taxfree_after_period"]').text()).toContain('account_settings_display.days::365');
+    expect(wrapper.get('[data-testid="pnl-setting-include_crypto2crypto"]').text()).toContain('account_settings_display.yes');
+    expect(wrapper.get('[data-testid="pnl-setting-include_gas_costs"]').text()).toContain('account_settings_display.yes');
+    expect(wrapper.get('[data-testid="pnl-setting-include_fees_in_cost_basis"]').text()).toContain('account_settings_display.no');
+    expect(wrapper.get('[data-testid="pnl-setting-eth_staking_taxable_after_withdrawal_enabled"]').text()).toContain('account_settings_display.yes');
+    expect(wrapper.get('[data-testid="pnl-setting-treat_eth2_as_eth"]').text()).toContain('account_settings_display.no');
 
     const link = wrapper.getComponent(RouterLinkStub);
     expect(link.props('to')).toEqual({ name: '/settings/accounting/' });
   });
 
   it('should show disabled text when taxfreeAfterPeriod is null', () => {
-    const wrapper = mountSection({ settings: makeSettings({ taxfreeAfterPeriod: null }) });
+    const wrapper = mountSection({ settings: makePnlSettings({ taxfreeAfterPeriod: null }) });
 
     expect(wrapper.get('[data-testid="pnl-setting-taxfree_after_period"]').text()).toContain('history.pnl.settings.disabled');
   });
@@ -200,7 +158,7 @@ describe('pnlRulesAndSettingsSection', () => {
   });
 
   it('should collapse applied rules by default when there are more than 15 rules and toggle open on click', async () => {
-    const sixteenRules = Array.from({ length: 16 }, (_, idx) => makeRule({ identifier: idx + 1 }));
+    const sixteenRules = Array.from({ length: 16 }, (_, idx) => makePnlAppliedRule({ identifier: idx + 1 }));
     const wrapper = mountSection({ appliedRules: sixteenRules });
 
     expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
@@ -211,6 +169,25 @@ describe('pnlRulesAndSettingsSection', () => {
     expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="pnl-rules-toggle"]').attributes('aria-expanded')).toBe('true');
     expect(wrapper.findAll('[data-testid="pnl-rule-scope-chip"]')).toHaveLength(16);
+  });
+
+  it('should reset expansion state when appliedRules changes across period switches', async () => {
+    const wrapper = mountSection({ appliedRules: makeSampleRules() });
+    expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(true);
+
+    const sixteenRules = Array.from({ length: 16 }, (_, idx) => makePnlAppliedRule({ identifier: idx + 1 }));
+    await wrapper.setProps({ appliedRules: sixteenRules });
+
+    expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-rules-toggle"]').attributes('aria-expanded')).toBe('false');
+
+    // Manually expand, then switch to another period with <= 15 rules and back to > 15 rules
+    await wrapper.get('[data-testid="pnl-rules-toggle"]').trigger('click');
+    expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(true);
+
+    const twentyRules = Array.from({ length: 20 }, (_, idx) => makePnlAppliedRule({ identifier: idx + 100 }));
+    await wrapper.setProps({ appliedRules: twentyRules });
+    expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
   });
 
   it('should filter rules by All, Taxable, and Event Overrides', async () => {
@@ -233,7 +210,7 @@ describe('pnlRulesAndSettingsSection', () => {
   it('should format multi-event overrides using the plural event count label', () => {
     const wrapper = mountSection({
       appliedRules: [
-        makeRule({
+        makePnlAppliedRule({
           eventIds: [10, 20, 30],
           identifier: 99,
           scope: PnlRuleScope.EVENT_OVERRIDE,

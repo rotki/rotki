@@ -1,18 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ALL_PNL_EXPORT_FILES,
-  DEFAULT_PNL_EXPORT_FILES,
   PnlEventCategory,
   PnlExportFile,
   PnlReportSummarySchema,
   PnlRuleScope,
 } from '@/modules/history/pnl/types';
+import { AccountingTreatment } from '@/modules/settings/types/accounting';
 import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 
 const baseRawSummary = {
   appliedRules: [
     {
-      accountingTreatment: 'swap',
+      accountingTreatment: AccountingTreatment.SWAP,
       countCostBasisPnl: true,
       countEntireAmountSpend: false,
       counterparty: 'uniswap_v3',
@@ -115,7 +114,7 @@ describe('pnl report summary schema', () => {
     expect(parsed.exportCounts[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]).toBe(8);
   });
 
-  it('should reject an unknown cost basis method or rule scope', () => {
+  it('should reject an unknown cost basis method, rule scope, or accounting treatment', () => {
     const badMethod = { ...baseRawSummary, method: 'unknown' };
     expect(() => PnlReportSummarySchema.parse(badMethod)).toThrow();
 
@@ -124,18 +123,11 @@ describe('pnl report summary schema', () => {
       appliedRules: [{ ...baseRawSummary.appliedRules[0], scope: 'global' }],
     };
     expect(() => PnlReportSummarySchema.parse(badScope)).toThrow();
-  });
 
-  it('should default export files to the four core CSVs and list acquisitions_and_transfers as optional fifth', () => {
-    expect(DEFAULT_PNL_EXPORT_FILES).toEqual([
-      PnlExportFile.PNL_EVENTS,
-      PnlExportFile.LOT_DISPOSALS,
-      PnlExportFile.SUMMARY,
-      PnlExportFile.RULES_AND_SETTINGS,
-    ]);
-    expect(ALL_PNL_EXPORT_FILES).toEqual([
-      ...DEFAULT_PNL_EXPORT_FILES,
-      PnlExportFile.ACQUISITIONS_AND_TRANSFERS,
-    ]);
+    const badTreatment = {
+      ...baseRawSummary,
+      appliedRules: [{ ...baseRawSummary.appliedRules[0], accountingTreatment: 'invalid_treatment' }],
+    };
+    expect(() => PnlReportSummarySchema.parse(badTreatment)).toThrow();
   });
 });

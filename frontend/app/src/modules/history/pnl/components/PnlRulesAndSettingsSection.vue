@@ -9,12 +9,14 @@ import {
   type TablePaginationData,
 } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { type MessageKey, msg } from '@/message-key';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { onePage } from '@/modules/core/table/pagination-filter-utils';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
-import PnlCalculationSettingsGrid from '@/modules/history/pnl/components/PnlCalculationSettingsGrid.vue';
 import { type PnlAppliedRule, type PnlCostBasisSettings, PnlRuleScope } from '@/modules/history/pnl/types';
+import AccountingSettingsDisplay, { type DisplayableAccountingSettings } from '@/modules/reports/AccountingSettingsDisplay.vue';
 import AccountingRuleEventCell from '@/modules/settings/accounting/rule/AccountingRuleEventCell.vue';
 import AccountingTreatmentChip from '@/modules/settings/accounting/rule/AccountingTreatmentChip.vue';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
@@ -34,12 +36,52 @@ const RulesFilter = {
 
 type RulesFilter = typeof RulesFilter[keyof typeof RulesFilter];
 
+interface ScopeMeta {
+  color: 'grey' | 'info' | 'warning';
+  labelKey: MessageKey;
+}
+
+const SCOPE_META: Record<PnlRuleScope, ScopeMeta> = {
+  [PnlRuleScope.DEFAULT]: {
+    color: 'grey',
+    labelKey: msg.$t('history.pnl.rules.scope.default'),
+  },
+  [PnlRuleScope.EVENT_OVERRIDE]: {
+    color: 'warning',
+    labelKey: msg.$t('history.pnl.rules.scope.event_override'),
+  },
+  [PnlRuleScope.PROTOCOL]: {
+    color: 'info',
+    labelKey: msg.$t('history.pnl.rules.scope.protocol'),
+  },
+};
+
+const RULE_FILTER_TABS: readonly { labelKey: MessageKey; testId: string; value: RulesFilter }[] = [
+  { labelKey: msg.$t('history.pnl.rules.filters.all'), testId: 'pnl-rules-filter-all', value: RulesFilter.ALL },
+  { labelKey: msg.$t('history.pnl.rules.filters.taxable'), testId: 'pnl-rules-filter-taxable', value: RulesFilter.TAXABLE },
+  { labelKey: msg.$t('history.pnl.rules.filters.event_overrides'), testId: 'pnl-rules-filter-overrides', value: RulesFilter.EVENT_OVERRIDES },
+];
+
 const RULES_AUTO_EXPAND_LIMIT = 15;
 
 const { t } = useI18n({ useScope: 'global' });
 
-const isRulesExpanded = ref<boolean>(appliedRules.length <= RULES_AUTO_EXPAND_LIMIT);
+const userExpanded = ref<boolean | null>(null);
 const activeFilter = ref<RulesFilter>(RulesFilter.ALL);
+
+const isRulesExpanded = computed<boolean>(() =>
+  get(userExpanded) ?? appliedRules.length <= RULES_AUTO_EXPAND_LIMIT);
+
+const displaySettings = computed<DisplayableAccountingSettings>(() => ({
+  costBasisMethod: settings.costBasisMethod,
+  ethStakingTaxableAfterWithdrawalEnabled: settings.ethStakingTaxableAfterWithdrawalEnabled,
+  includeCrypto2crypto: settings.includeCrypto2crypto,
+  includeFeesInCostBasis: settings.includeFeesInCostBasis,
+  includeGasCosts: settings.includeGasCosts,
+  profitCurrency: settings.mainCurrency,
+  taxfreeAfterPeriod: settings.taxfreeAfterPeriod,
+  treatEth2AsEth: settings.treatEth2AsEth,
+}));
 
 const eventOverridesCount = computed<number>(() =>
   appliedRules.filter(rule => rule.scope === PnlRuleScope.EVENT_OVERRIDE).length);
@@ -61,12 +103,7 @@ const filteredRules = computed<PnlAppliedRule[]>(() => {
   }
 });
 
-/** Single page covering every rendered row so RuiDataTable does not clip past 10 rows. */
-const wholeTable = computed<TablePaginationData>(() => ({
-  limit: Math.max(get(filteredRules).length, 1),
-  page: 1,
-  total: get(filteredRules).length,
-}));
+const wholeTable = computed<TablePaginationData>(() => onePage(get(filteredRules).length));
 
 const ruleCols = computed<DataTableColumn<PnlAppliedRule>[]>(() => [
   { class: 'whitespace-nowrap w-px', key: 'scope', label: t('history.pnl.rules.columns.scope') },
@@ -77,31 +114,7 @@ const ruleCols = computed<DataTableColumn<PnlAppliedRule>[]>(() => [
 ]);
 
 function toggleRules(): void {
-  set(isRulesExpanded, !get(isRulesExpanded));
-}
-
-function scopeChipColor(scope: PnlRuleScope): 'grey' | 'info' | 'warning' {
-  switch (scope) {
-    case PnlRuleScope.PROTOCOL:
-      return 'info';
-    case PnlRuleScope.EVENT_OVERRIDE:
-      return 'warning';
-    case PnlRuleScope.DEFAULT:
-    default:
-      return 'grey';
-  }
-}
-
-function scopeLabel(scope: PnlRuleScope): string {
-  switch (scope) {
-    case PnlRuleScope.PROTOCOL:
-      return t('history.pnl.rules.scope.protocol');
-    case PnlRuleScope.EVENT_OVERRIDE:
-      return t('history.pnl.rules.scope.event_override');
-    case PnlRuleScope.DEFAULT:
-    default:
-      return t('history.pnl.rules.scope.default');
-  }
+  set(userExpanded, !get(isRulesExpanded));
 }
 
 function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
@@ -113,6 +126,10 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
 
   return t('history.pnl.rules.event_ids_multiple', { count: rule.eventIds.length });
 }
+
+watch(() => appliedRules, () => {
+  set(userExpanded, null);
+});
 </script>
 
 <template>
@@ -120,7 +137,27 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
     class="flex flex-col gap-6"
     data-testid="pnl-rules-and-settings-section"
   >
-    <PnlCalculationSettingsGrid :settings="settings" />
+    <AccountingSettingsDisplay
+      :accounting-settings="displaySettings"
+      round-taxfree-days
+      :taxfree-disabled-label="t('history.pnl.settings.disabled')"
+      test-id-prefix="pnl-setting"
+      data-testid="pnl-calculation-settings"
+    >
+      <template #header-action>
+        <RouterLink
+          :to="{ name: '/settings/accounting/' }"
+          class="inline-flex items-center gap-1 text-sm font-medium text-rui-primary hover:underline whitespace-nowrap"
+          data-testid="pnl-edit-rules-settings-link"
+        >
+          {{ t('history.pnl.rules.edit_rules_and_settings') }}
+          <RuiIcon
+            name="lu-arrow-up-right"
+            size="16"
+          />
+        </RouterLink>
+      </template>
+    </AccountingSettingsDisplay>
 
     <TableFrame data-testid="pnl-applied-rules-card">
       <template #toolbar>
@@ -166,22 +203,12 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
             data-testid="pnl-rules-filters"
           >
             <RuiTab
-              :value="RulesFilter.ALL"
-              data-testid="pnl-rules-filter-all"
+              v-for="tab in RULE_FILTER_TABS"
+              :key="tab.value"
+              :value="tab.value"
+              :data-testid="tab.testId"
             >
-              {{ t('history.pnl.rules.filters.all') }}
-            </RuiTab>
-            <RuiTab
-              :value="RulesFilter.TAXABLE"
-              data-testid="pnl-rules-filter-taxable"
-            >
-              {{ t('history.pnl.rules.filters.taxable') }}
-            </RuiTab>
-            <RuiTab
-              :value="RulesFilter.EVENT_OVERRIDES"
-              data-testid="pnl-rules-filter-overrides"
-            >
-              {{ t('history.pnl.rules.filters.event_overrides') }}
+              {{ t(tab.labelKey) }}
             </RuiTab>
           </RuiTabs>
         </div>
@@ -202,11 +229,11 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
           <RuiChip
             size="xs"
             variant="tonal"
-            :color="scopeChipColor(row.scope)"
+            :color="SCOPE_META[row.scope].color"
             class="whitespace-nowrap"
             data-testid="pnl-rule-scope-chip"
           >
-            {{ scopeLabel(row.scope) }}
+            {{ t(SCOPE_META[row.scope].labelKey) }}
           </RuiChip>
         </template>
 
@@ -223,7 +250,7 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
               class="whitespace-nowrap"
             />
             <span
-              v-if="overrideEventsLabel(row)"
+              v-if="row.scope === PnlRuleScope.EVENT_OVERRIDE && row.eventIds?.length"
               class="text-xs font-medium text-rui-text-secondary tabular-nums"
               data-testid="pnl-rule-override-events"
             >

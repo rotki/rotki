@@ -1,5 +1,6 @@
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
+import { AccountingTreatment } from '@/modules/settings/types/accounting';
 import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 
 export const PnlEventCategory = {
@@ -42,11 +43,8 @@ export const ALL_PNL_EXPORT_FILES: readonly PnlExportFile[] = [
 ] as const;
 
 const CostBasisMethodSchema = z.enum(CostBasisMethod);
-const PnlRuleScopeSchema = z.enum([
-  PnlRuleScope.DEFAULT,
-  PnlRuleScope.PROTOCOL,
-  PnlRuleScope.EVENT_OVERRIDE,
-]);
+const PnlRuleScopeSchema = z.enum(PnlRuleScope);
+const AccountingTreatmentSchema = z.enum(AccountingTreatment);
 
 const PnlTotalsSchema = z.object({
   basisRemoved: NumericString,
@@ -116,7 +114,7 @@ const PnlCostBasisSettingsSchema = z.object({
 export type PnlCostBasisSettings = z.infer<typeof PnlCostBasisSettingsSchema>;
 
 const PnlAppliedRuleSchema = z.object({
-  accountingTreatment: z.string().nullable(),
+  accountingTreatment: AccountingTreatmentSchema.nullable(),
   countCostBasisPnl: z.boolean(),
   countEntireAmountSpend: z.boolean(),
   counterparty: z.string().nullable(),

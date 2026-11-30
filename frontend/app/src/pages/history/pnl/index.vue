@@ -13,6 +13,7 @@ import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue'
 import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
 import PnlPeriodBar from '@/modules/history/pnl/components/PnlPeriodBar.vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
+import { PnlExportFile } from '@/modules/history/pnl/types';
 import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
@@ -44,10 +45,10 @@ const {
   modelCustomStart,
   modelQuarter,
   modelYear,
-  periodSlug,
   processingFailure,
   processingState,
   processNow,
+  reprocessCostBasis,
   summary,
   utcRangeLabel,
 } = usePnlReport();
@@ -66,7 +67,9 @@ const exportDisabledReason = computed<string | null>(() => {
   const current = get(summary);
   if (current?.health.stale)
     return t('history.pnl.actions.export_disabled_stale');
-  if (!current || current.totals.numEvents === 0)
+  const hasExportableRows = current !== undefined
+    && (current.totals.numEvents > 0 || current.exportCounts[PnlExportFile.ACQUISITIONS_AND_TRANSFERS] > 0);
+  if (!hasExportableRows)
     return t('history.pnl.actions.export_disabled_empty');
   return null;
 });
@@ -113,9 +116,35 @@ function openExportDialog(): void {
       </RouterLink>
 
       <RuiTooltip
+        :open-delay="200"
+        :class-names="{ tooltip: 'max-w-64' }"
+        data-testid="pnl-recalculate-tooltip"
+      >
+        <template #activator>
+          <RuiButton
+            variant="outlined"
+            :loading="isProcessing"
+            :disabled="isProcessing"
+            data-testid="pnl-recalculate-button"
+            @click="reprocessCostBasis()"
+          >
+            <template #prepend>
+              <RuiIcon
+                name="lu-refresh-cw"
+                size="16"
+              />
+            </template>
+            {{ t('history.pnl.actions.recalculate') }}
+          </RuiButton>
+        </template>
+        {{ t('history.pnl.actions.recalculate_tooltip') }}
+      </RuiTooltip>
+
+      <RuiTooltip
         :disabled="!exportDisabledReason"
         :open-delay="200"
         :class-names="{ tooltip: 'max-w-64' }"
+        data-testid="pnl-export-csv-tooltip"
       >
         <template #activator>
           <RuiButton
@@ -168,6 +197,13 @@ function openExportDialog(): void {
         />
       </div>
 
+      <RuiProgress
+        v-if="loading && summary"
+        variant="indeterminate"
+        color="primary"
+        data-testid="pnl-report-reloading"
+      />
+
       <template v-if="summary">
         <PnlHealthAlerts
           :health="summary.health"
@@ -213,6 +249,7 @@ function openExportDialog(): void {
 
           <PnlBreakdownSection
             :breakdowns="summary.breakdowns"
+            :totals="summary.totals"
             :profit-currency="summary.profitCurrency"
             :from-timestamp="filter.fromTimestamp"
             :to-timestamp="filter.toTimestamp"
@@ -232,7 +269,6 @@ function openExportDialog(): void {
           :profit-currency="summary.profitCurrency"
           :method="summary.method"
           :period-label="activePeriodLabel"
-          :period-slug="periodSlug"
           :from-timestamp="filter.fromTimestamp"
           :to-timestamp="filter.toTimestamp"
         />

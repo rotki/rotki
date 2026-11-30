@@ -98,7 +98,6 @@ function mountDialog(props: Partial<InstanceType<typeof PnlExportDialog>['$props
       method: CostBasisMethod.FIFO,
       modelValue: true,
       periodLabel: 'Jan 1, 2025 – Dec 31, 2025 · UTC',
-      periodSlug: '2025',
       profitCurrency: 'USD',
       toTimestamp: 1767225599,
       ...props,
@@ -137,7 +136,14 @@ describe('pnlExportDialog', () => {
     for (const file of ALL_PNL_EXPORT_FILES)
       expect(wrapper.get(`[data-testid="pnl-export-count-${file}"]`).text()).toBe(`history.pnl.export.rows_count::${counts[file]}`);
 
-    expect(wrapper.get('[data-testid="pnl-export-output-info"]').text()).toContain('rotki_pnl_2025_usd_fifo.zip');
+    const outputInfo = wrapper.get('[data-testid="pnl-export-output-info"]');
+    expect(outputInfo.text()).toContain('rotki_pnl_2025_usd_fifo.zip');
+    expect(outputInfo.classes()).toContain('dark:bg-rui-grey-900');
+
+    // Filename & description live inside RuiCheckbox's label so clicking row text toggles the checkbox
+    const checkboxLabel = wrapper.get(`[data-testid="pnl-export-checkbox-${PnlExportFile.PNL_EVENTS}"] label`);
+    expect(checkboxLabel.text()).toContain('pnl_events.csv');
+    expect(wrapper.get(`[data-testid="pnl-export-row-${PnlExportFile.ACQUISITIONS_AND_TRANSFERS}"]`).text()).toContain('common.optional');
   });
 
   it('should disable export when no files are selected and switch filename to single CSV when one file is selected', async () => {
@@ -183,14 +189,27 @@ describe('pnlExportDialog', () => {
     expect(notifyError).not.toHaveBeenCalled();
   });
 
-  it('should notify with the exact error message and keep the dialog open when web download fails', async () => {
-    downloadPnlReport.mockResolvedValue({ message: 'Cost basis is stale', success: false });
-
+  it('should notify with exact error message, fallback message, or thrown error when web download fails', async () => {
+    downloadPnlReport.mockResolvedValueOnce({ message: 'Cost basis is stale', success: false });
     const wrapper = mountDialog();
+
     await wrapper.get('[data-testid="pnl-export-submit"]').trigger('click');
     await flushPromises();
 
     expect(notifyError).toHaveBeenCalledWith('history.pnl.export.error_title', 'Cost basis is stale');
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined();
+
+    downloadPnlReport.mockResolvedValueOnce({ message: '', success: false });
+    await wrapper.get('[data-testid="pnl-export-submit"]').trigger('click');
+    await flushPromises();
+
+    expect(notifyError).toHaveBeenLastCalledWith('history.pnl.export.error_title', 'history.pnl.export.download_failed');
+
+    downloadPnlReport.mockRejectedValueOnce(new Error('Network interrupted'));
+    await wrapper.get('[data-testid="pnl-export-submit"]').trigger('click');
+    await flushPromises();
+
+    expect(notifyError).toHaveBeenLastCalledWith('history.pnl.export.error_title', 'Network interrupted');
     expect(wrapper.emitted('update:modelValue')).toBeUndefined();
   });
 
@@ -244,13 +263,16 @@ describe('pnlExportDialog', () => {
     expect(wrapper.emitted('update:modelValue')).toBeUndefined();
   });
 
-  it('should reset selected files back to defaults whenever the dialog re-opens', async () => {
+  it('should close when cancel is clicked and reset selected files back to defaults whenever re-opened', async () => {
     const wrapper = mountDialog({ modelValue: true });
     await setFileChecked(wrapper, PnlExportFile.ACQUISITIONS_AND_TRANSFERS, true);
     await setFileChecked(wrapper, PnlExportFile.SUMMARY, false);
 
     expect(isFileChecked(wrapper, PnlExportFile.ACQUISITIONS_AND_TRANSFERS)).toBe(true);
     expect(isFileChecked(wrapper, PnlExportFile.SUMMARY)).toBe(false);
+
+    await wrapper.get('[data-testid="pnl-export-cancel"]').trigger('click');
+    expect(wrapper.emitted('update:modelValue')).toContainEqual([false]);
 
     await wrapper.setProps({ modelValue: false });
     await wrapper.setProps({ modelValue: true });

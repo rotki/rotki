@@ -6,6 +6,7 @@ import { useHistoricalBalances } from '@/modules/history/balances/use-historical
 
 const runTaskMock = vi.fn();
 const processHistoricalBalancesMock = vi.fn(async () => ({ taskId: 1 }));
+const reprocessCostBasisMock = vi.fn(async () => ({ taskId: 2 }));
 
 vi.mock('@/modules/core/tasks/use-task-handler', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
@@ -23,17 +24,22 @@ vi.mock('@/modules/core/tasks/use-task-handler', async (importOriginal) => {
 vi.mock('@/modules/balances/api/use-historical-balances-api', () => ({
   useHistoricalBalancesApi: vi.fn(() => ({
     processHistoricalBalances: processHistoricalBalancesMock,
+    reprocessCostBasis: reprocessCostBasisMock,
   })),
 }));
 
 describe('useHistoricalBalances', () => {
   let trigger: ReturnType<typeof useHistoricalBalances>['triggerHistoricalBalancesProcessing'];
+  let triggerCostBasis: ReturnType<typeof useHistoricalBalances>['triggerCostBasisReprocessing'];
 
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
     vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
-    ({ triggerHistoricalBalancesProcessing: trigger } = useHistoricalBalances());
+    ({
+      triggerCostBasisReprocessing: triggerCostBasis,
+      triggerHistoricalBalancesProcessing: trigger,
+    } = useHistoricalBalances());
   });
 
   afterEach(() => {
@@ -73,5 +79,14 @@ describe('useHistoricalBalances', () => {
     runTaskMock.mockResolvedValue(err(Cancelled({ message: 'cancelled' })));
 
     await expect(trigger()).resolves.toBe(false);
+  });
+
+  it('should reprocess cost basis through the orchestrator', async () => {
+    runTaskMock.mockResolvedValue(ok(true));
+
+    await expect(triggerCostBasis()).resolves.toBe(true);
+
+    expect(reprocessCostBasisMock).toHaveBeenCalledOnce();
+    expect(processHistoricalBalancesMock).not.toHaveBeenCalled();
   });
 });

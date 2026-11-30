@@ -288,6 +288,7 @@
     "subtitle": "The settings this report was generated with",
     "tax_free_period": "Tax free period",
     "title": "Accounting settings",
+    "treat_eth2_as_eth": "Treat staked ETH (ETH2) as ETH",
     "yes": "Yes"
   },
   "accounting_overlay": {
@@ -4912,12 +4913,14 @@
       "actions": {
         "accounting_settings": "Accounting settings",
         "export_csv": "Export CSV",
-        "export_disabled_empty": "No realized events in the selected period to export.",
+        "export_disabled_empty": "No events in the selected period to export.",
         "export_disabled_error": "Fix or retry the failed report load before exporting.",
         "export_disabled_invalid_range": "Choose a valid start and end date before exporting.",
         "export_disabled_loading": "Wait for the report to finish loading before exporting.",
         "export_disabled_processing": "Cost basis processing is currently running. Wait for it to finish before exporting.",
-        "export_disabled_stale": "Cost basis is out of date. Run processing before exporting CSV files."
+        "export_disabled_stale": "Cost basis is out of date. Run processing before exporting CSV files.",
+        "recalculate": "Recalculate",
+        "recalculate_tooltip": "Clear materialized cost basis data and recalculate PnL from history events."
       },
       "breakdown": {
         "categories": {
@@ -4939,12 +4942,8 @@
           }
         },
         "columns": {
-          "asset": "Asset",
-          "category": "Category",
           "cost_basis": "Cost Basis",
-          "events": "Events",
           "inspect": "Inspect",
-          "location": "Location",
           "month": "Month",
           "proceeds": "Proceeds",
           "taxable_pnl": "Taxable PnL",
@@ -4952,16 +4951,13 @@
           "total_pnl": "Total PnL"
         },
         "empty": "No breakdown entries for this period.",
-        "inspect_events": "Events",
         "tabs": {
           "by_asset": "By Asset",
           "by_category": "By Category",
           "by_location": "By Location",
           "by_month": "By Month"
         },
-        "title": "Breakdown",
-        "total": "Total",
-        "unpriced_count": "{count} unpriced"
+        "title": "Breakdown"
       },
       "empty": {
         "description": "No taxable disposals, income, or deductible fees occurred in the selected period. Try choosing a different time range or reviewing your accounting rules.",
@@ -4994,10 +4990,9 @@
             "description": "Overview totals by category, asset, location, month, and grand total"
           }
         },
-        "optional": "Optional",
         "rows_count": "0 rows | 1 row | {count} rows",
         "subtitle": "Select the normalized, formula-free CSV files to include in your export.",
-        "success_directory": "Exported {count} file(s) to {directory}",
+        "success_directory": "Exported 1 file to {directory} | Exported {count} files to {directory}",
         "success_title": "PnL report exported",
         "title": "Export PnL Report CSV"
       },
@@ -5086,20 +5081,7 @@
         "unruled_note": "(1 event in period had no matching rule and realized 0) | ({count} events in period had no matching rule and realized 0)"
       },
       "settings": {
-        "cost_basis_method": "Cost basis method",
-        "disabled": "Disabled",
-        "eth_staking_taxable_after_withdrawal_enabled": "ETH staking deferred to withdrawals",
-        "include_crypto2crypto": "Crypto-to-crypto trades",
-        "include_fees_in_cost_basis": "Fees in cost basis",
-        "include_gas_costs": "Include gas costs",
-        "no": "No",
-        "profit_currency": "Profit currency",
-        "subtitle": "Active calculation settings used for these figures",
-        "taxfree_after_period": "Tax-free holding period",
-        "taxfree_days": "{days} days",
-        "title": "Calculation Settings",
-        "treat_eth2_as_eth": "Treat staked ETH (ETH2) as ETH",
-        "yes": "Yes"
+        "disabled": "Disabled"
       }
     }
   },

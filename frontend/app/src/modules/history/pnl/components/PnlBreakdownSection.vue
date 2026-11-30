@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
-import type { PnlBreakdownRow, PnlBreakdowns } from '@/modules/history/pnl/types';
+import type { PnlBreakdownRow, PnlBreakdowns, PnlTotals } from '@/modules/history/pnl/types';
 import { toHumanReadable } from '@rotki/common';
 import {
   type DataTableColumn,
@@ -16,21 +16,24 @@ import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
+import { onePage } from '@/modules/core/table/pagination-filter-utils';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
 import {
+  BREAKDOWN_TABS,
+  type BreakdownTabConfig,
   buildBreakdownInspectRoute,
   CATEGORY_META,
   formatMonthKey,
   isPnlEventCategory,
+  MONEY_COLUMNS,
   PnlBreakdownTab,
-  type PnlBreakdownTotals,
-  sumBreakdownRows,
 } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
-const { breakdowns, fromTimestamp, profitCurrency, toTimestamp } = defineProps<{
+const { breakdowns, fromTimestamp, profitCurrency, totals, toTimestamp } = defineProps<{
   breakdowns: PnlBreakdowns;
   profitCurrency: string;
+  totals: PnlTotals;
   fromTimestamp?: number;
   toTimestamp?: number;
 }>();
@@ -39,60 +42,27 @@ const { t } = useI18n({ useScope: 'global' });
 
 const activeTab = ref<PnlBreakdownTab>(PnlBreakdownTab.CATEGORY);
 
-const activeRows = computed<readonly PnlBreakdownRow[]>(() => {
-  switch (get(activeTab)) {
-    case PnlBreakdownTab.ASSET:
-      return breakdowns.byAsset;
-    case PnlBreakdownTab.LOCATION:
-      return breakdowns.byLocation;
-    case PnlBreakdownTab.MONTH:
-      return breakdowns.byMonth;
-    case PnlBreakdownTab.CATEGORY:
-    default:
-      return breakdowns.byCategory;
-  }
-});
+const activeTabConfig = computed<BreakdownTabConfig>(() =>
+  BREAKDOWN_TABS.find(entry => entry.tab === get(activeTab)) ?? BREAKDOWN_TABS[0]);
 
-const totals = computed<PnlBreakdownTotals>(() => sumBreakdownRows(get(activeRows)));
+const activeRows = computed<readonly PnlBreakdownRow[]>(() => breakdowns[get(activeTabConfig).field]);
 
-/** Single page covering every rendered row so RuiDataTable does not clip past 10 rows. */
-const wholeTable = computed<TablePaginationData>(() => ({
-  limit: Math.max(get(activeRows).length, 1),
-  page: 1,
-  total: get(activeRows).length,
-}));
-
-const keyColumnLabel = computed<string>(() => {
-  switch (get(activeTab)) {
-    case PnlBreakdownTab.ASSET:
-      return t('history.pnl.breakdown.columns.asset');
-    case PnlBreakdownTab.LOCATION:
-      return t('history.pnl.breakdown.columns.location');
-    case PnlBreakdownTab.MONTH:
-      return t('history.pnl.breakdown.columns.month');
-    case PnlBreakdownTab.CATEGORY:
-    default:
-      return t('history.pnl.breakdown.columns.category');
-  }
-});
+const wholeTable = computed<TablePaginationData>(() => onePage(get(activeRows).length));
 
 const cols = computed<DataTableColumn<PnlBreakdownRow>[]>(() => [
-  { class: 'min-w-48', key: 'key', label: get(keyColumnLabel) },
-  { align: 'end', class: 'whitespace-nowrap', key: 'numEvents', label: t('history.pnl.breakdown.columns.events') },
-  { align: 'end', class: 'whitespace-nowrap', key: 'proceeds', label: t('history.pnl.breakdown.columns.proceeds') },
-  { align: 'end', class: 'whitespace-nowrap', key: 'basisRemoved', label: t('history.pnl.breakdown.columns.cost_basis') },
-  { align: 'end', class: 'whitespace-nowrap', key: 'taxfreePnl', label: t('history.pnl.breakdown.columns.taxfree_pnl') },
-  { align: 'end', class: 'whitespace-nowrap', key: 'realizedPnl', label: t('history.pnl.breakdown.columns.taxable_pnl') },
-  { align: 'end', class: 'whitespace-nowrap', key: 'totalPnl', label: t('history.pnl.breakdown.columns.total_pnl') },
+  { class: 'min-w-48', key: 'key', label: t(get(activeTabConfig).columnLabelKey) },
+  { align: 'end', class: 'whitespace-nowrap', key: 'numEvents', label: t('common.events') },
+  ...MONEY_COLUMNS.map<DataTableColumn<PnlBreakdownRow>>(column => ({
+    align: 'end',
+    class: 'whitespace-nowrap',
+    key: column.rowKey,
+    label: t(column.labelKey),
+  })),
   { align: 'end', class: 'whitespace-nowrap w-px', key: 'inspect', label: t('history.pnl.breakdown.columns.inspect') },
 ]);
 
 function categoryTitle(key: string): string {
   return isPnlEventCategory(key) ? t(CATEGORY_META[key].titleKey) : toHumanReadable(key, 'sentence');
-}
-
-function categoryDescription(key: string): string | undefined {
-  return isPnlEventCategory(key) ? t(CATEGORY_META[key].descriptionKey) : undefined;
 }
 
 function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
@@ -123,28 +93,12 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
             data-testid="pnl-breakdown-tabs"
           >
             <RuiTab
-              :value="PnlBreakdownTab.CATEGORY"
-              data-testid="pnl-breakdown-tab-category"
+              v-for="entry in BREAKDOWN_TABS"
+              :key="entry.tab"
+              :value="entry.tab"
+              :data-testid="entry.testId"
             >
-              {{ t('history.pnl.breakdown.tabs.by_category') }}
-            </RuiTab>
-            <RuiTab
-              :value="PnlBreakdownTab.ASSET"
-              data-testid="pnl-breakdown-tab-asset"
-            >
-              {{ t('history.pnl.breakdown.tabs.by_asset') }}
-            </RuiTab>
-            <RuiTab
-              :value="PnlBreakdownTab.LOCATION"
-              data-testid="pnl-breakdown-tab-location"
-            >
-              {{ t('history.pnl.breakdown.tabs.by_location') }}
-            </RuiTab>
-            <RuiTab
-              :value="PnlBreakdownTab.MONTH"
-              data-testid="pnl-breakdown-tab-month"
-            >
-              {{ t('history.pnl.breakdown.tabs.by_month') }}
+              {{ t(entry.tabLabelKey) }}
             </RuiTab>
           </RuiTabs>
         </div>
@@ -170,10 +124,10 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
                 {{ categoryTitle(row.key) }}
               </span>
               <span
-                v-if="categoryDescription(row.key)"
+                v-if="isPnlEventCategory(row.key)"
                 class="text-xs text-rui-text-secondary truncate"
               >
-                {{ categoryDescription(row.key) }}
+                {{ t(CATEGORY_META[row.key].descriptionKey) }}
               </span>
             </div>
 
@@ -209,7 +163,7 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
               class="shrink-0"
               data-testid="pnl-breakdown-unpriced-chip"
             >
-              {{ t('history.pnl.breakdown.unpriced_count', { count: row.numUnpricedEvents }) }}
+              {{ t('history.pnl.kpi.unpriced_count', { count: row.numUnpricedEvents }) }}
             </RuiChip>
           </div>
         </template>
@@ -220,46 +174,17 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
           </span>
         </template>
 
-        <template #item.proceeds="{ row }">
+        <template
+          v-for="column in MONEY_COLUMNS"
+          :key="column.rowKey"
+          #[`item.${column.rowKey}`]="{ row }"
+        >
           <FiatDisplay
-            :value="row.proceeds"
+            :value="row[column.rowKey]"
             :currency="profitCurrency"
+            :pnl="column.pnl"
             class="tabular-nums"
-          />
-        </template>
-
-        <template #item.basisRemoved="{ row }">
-          <FiatDisplay
-            :value="row.basisRemoved"
-            :currency="profitCurrency"
-            class="tabular-nums"
-          />
-        </template>
-
-        <template #item.taxfreePnl="{ row }">
-          <FiatDisplay
-            :value="row.taxfreePnl"
-            :currency="profitCurrency"
-            pnl
-            class="tabular-nums"
-          />
-        </template>
-
-        <template #item.realizedPnl="{ row }">
-          <FiatDisplay
-            :value="row.realizedPnl"
-            :currency="profitCurrency"
-            pnl
-            class="tabular-nums font-medium"
-          />
-        </template>
-
-        <template #item.totalPnl="{ row }">
-          <FiatDisplay
-            :value="row.totalPnl"
-            :currency="profitCurrency"
-            pnl
-            class="tabular-nums font-medium"
+            :class="{ 'font-medium': column.bold }"
           />
         </template>
 
@@ -269,7 +194,7 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
             class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
             data-testid="pnl-breakdown-inspect-link"
           >
-            {{ t('history.pnl.breakdown.inspect_events') }}
+            {{ t('common.events') }}
             <RuiIcon
               name="lu-arrow-up-right"
               size="14"
@@ -291,11 +216,11 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
           #tfoot
         >
           <tr
-            class="sticky bottom-0 border-t border-rui-divider bg-rui-grey-50 dark:bg-white/[0.04] font-semibold"
+            class="sticky bottom-0 border-t border-rui-divider bg-rui-grey-50 dark:bg-rui-grey-900 font-semibold"
             data-testid="pnl-breakdown-total-row"
           >
             <td class="text-rui-text">
-              {{ t('history.pnl.breakdown.total') }}
+              {{ t('common.total') }}
             </td>
             <td
               class="text-right tabular-nums text-rui-text"
@@ -304,56 +229,17 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
               {{ totals.numEvents }}
             </td>
             <td
+              v-for="column in MONEY_COLUMNS"
+              :key="column.rowKey"
               class="text-right"
-              data-testid="pnl-breakdown-total-proceeds"
+              :data-testid="column.footerTestId"
             >
               <FiatDisplay
-                :value="totals.proceeds"
+                :value="totals[column.totalKey]"
                 :currency="profitCurrency"
+                :pnl="column.pnl"
                 class="tabular-nums"
-              />
-            </td>
-            <td
-              class="text-right"
-              data-testid="pnl-breakdown-total-cost-basis"
-            >
-              <FiatDisplay
-                :value="totals.basisRemoved"
-                :currency="profitCurrency"
-                class="tabular-nums"
-              />
-            </td>
-            <td
-              class="text-right"
-              data-testid="pnl-breakdown-total-taxfree"
-            >
-              <FiatDisplay
-                :value="totals.taxfreePnl"
-                :currency="profitCurrency"
-                pnl
-                class="tabular-nums"
-              />
-            </td>
-            <td
-              class="text-right"
-              data-testid="pnl-breakdown-total-taxable"
-            >
-              <FiatDisplay
-                :value="totals.realizedPnl"
-                :currency="profitCurrency"
-                pnl
-                class="tabular-nums font-medium"
-              />
-            </td>
-            <td
-              class="text-right"
-              data-testid="pnl-breakdown-total-pnl"
-            >
-              <FiatDisplay
-                :value="totals.totalPnl"
-                :currency="profitCurrency"
-                pnl
-                class="tabular-nums font-medium"
+                :class="{ 'font-medium': column.bold }"
               />
             </td>
             <td />

@@ -1,9 +1,11 @@
 import type { PnlBreakdownRow } from '@/modules/history/pnl/types';
 import { type BigNumber, Zero } from '@rotki/common';
+import { UTC_MONTH_SHORT } from '@/modules/history/pnl/pnl-period';
 
 const YEAR_AGGREGATION_THRESHOLD = 24;
 const MIN_NON_ZERO_BAR_PERCENT = 4;
-const UTC_MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+type ChartBucket = Pick<PnlBreakdownRow, 'key' | 'numEvents' | 'realizedPnl' | 'taxfreePnl' | 'totalPnl'>;
 
 interface PnlChartBar {
   heightPercent: number;
@@ -27,20 +29,8 @@ export interface TaxableSplit {
   taxfreePercent: number;
 }
 
-function aggregateByYear(rows: readonly PnlBreakdownRow[]): Array<{
-  key: string;
-  numEvents: number;
-  realizedPnl: BigNumber;
-  taxfreePnl: BigNumber;
-  totalPnl: BigNumber;
-}> {
-  const byYear = new Map<string, {
-    key: string;
-    numEvents: number;
-    realizedPnl: BigNumber;
-    taxfreePnl: BigNumber;
-    totalPnl: BigNumber;
-  }>();
+function aggregateByYear(rows: readonly PnlBreakdownRow[]): ChartBucket[] {
+  const byYear = new Map<string, ChartBucket>();
 
   for (const row of rows) {
     const year = row.key.slice(0, 4);
@@ -76,7 +66,7 @@ export function buildPnlChartBars(byMonth: readonly PnlBreakdownRow[]): PnlChart
   const groupedByYear = byMonth.length > YEAR_AGGREGATION_THRESHOLD;
   const buckets = groupedByYear ? aggregateByYear(byMonth) : byMonth;
 
-  const yearsSpanned = new Set(byMonth.map(row => row.key.slice(0, 4))).size;
+  const yearsSpanned = groupedByYear ? 0 : new Set(byMonth.map(row => row.key.slice(0, 4))).size;
 
   let maxAbs: BigNumber = Zero;
   for (const bucket of buckets) {
@@ -128,11 +118,7 @@ export function computeTaxableSplit(taxablePnl: BigNumber, taxfreePnl: BigNumber
     return null;
 
   const absTaxable = taxablePnl.abs();
-  const absTaxfree = taxfreePnl.abs();
-  const total = absTaxable.plus(absTaxfree);
-  if (total.isZero())
-    return null;
-
+  const total = absTaxable.plus(taxfreePnl.abs());
   const taxablePercent = Math.round(absTaxable.dividedBy(total).multipliedBy(100).toNumber());
   return {
     taxablePercent,

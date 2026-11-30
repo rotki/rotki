@@ -1,19 +1,15 @@
 import type { PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 
-const UTC_MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+export const UTC_MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
 function formatUtcShortDate(unixSeconds: number): string {
   const date = new Date(unixSeconds * 1000);
   return `${UTC_MONTH_SHORT[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()}`;
 }
 
-function formatUtcIsoDate(unixSeconds: number): string {
-  const date = new Date(unixSeconds * 1000);
-  const year = date.getUTCFullYear();
-  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(date.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+function formatUtcCompactDate(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toISOString().slice(0, 10).replaceAll('-', '');
 }
 
 export const ALL_TIME_YEAR = 'all-time';
@@ -117,21 +113,22 @@ export function formatUtcRangeLabel(fromTimestamp?: number, toTimestamp?: number
   return `${startLabel} – ${endLabel} · UTC`;
 }
 
-export function buildPeriodSlug(
-  year: string,
-  quarter: Quarter,
-  customStart?: number,
-  customEnd?: number,
-): string {
-  if (year === ALL_TIME_YEAR)
-    return ALL_TIME_YEAR;
-
-  if (year === CUSTOM_YEAR) {
-    if (customStart !== undefined && customEnd !== undefined) {
-      return `${formatUtcIsoDate(customStart)}_${formatUtcIsoDate(customEnd)}`;
-    }
-    return CUSTOM_YEAR;
+/**
+ * Formats a period slug from UTC timestamp bounds matching backend `_format_period_slug`:
+ * `all_time`, `YYYY` (exact UTC full year), `YYYYMMDD_to_YYYYMMDD`, `from_YYYYMMDD`, or `until_YYYYMMDD`.
+ */
+export function buildPeriodSlug({ fromTimestamp, toTimestamp }: PnlSummaryFilter): string {
+  if (fromTimestamp !== undefined && toTimestamp !== undefined) {
+    const year = new Date(fromTimestamp * 1000).getUTCFullYear();
+    const fullYear = getQuarterUtcBounds(year, Quarter.ALL);
+    if (fullYear.fromTimestamp === fromTimestamp && fullYear.toTimestamp === toTimestamp)
+      return String(year);
+    return `${formatUtcCompactDate(fromTimestamp)}_to_${formatUtcCompactDate(toTimestamp)}`;
   }
 
-  return quarter === Quarter.ALL ? year : `${year}-${quarter.toLowerCase()}`;
+  if (fromTimestamp !== undefined)
+    return `from_${formatUtcCompactDate(fromTimestamp)}`;
+  if (toTimestamp !== undefined)
+    return `until_${formatUtcCompactDate(toTimestamp)}`;
+  return 'all_time';
 }

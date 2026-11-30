@@ -1,13 +1,13 @@
 import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
-import { BigNumber, Zero } from '@rotki/common';
+import type { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
+import { makePnlSummary, makePnlTotals } from '@test/fixtures/pnl-report';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { RuiTooltipStub } from '@test/stubs/RuiTooltip';
 import { mount, type VueWrapper } from '@vue/test-utils';
-import { set } from '@vueuse/shared';
+import { get, set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { computed, defineComponent, type VNodeChild } from 'vue';
+import { computed, defineComponent, readonly, type VNodeChild } from 'vue';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
-import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 import PnlReportPage from '@/pages/history/pnl/index.vue';
 
@@ -23,10 +23,14 @@ const {
   processingFailureRef,
   processingStateRef,
   processNow,
+  refresh,
+  reprocessCostBasis,
   summaryRef,
   utcRangeLabelRef,
 } = await vi.hoisted(async () => {
   const { ref: vueRef } = await import('vue');
+  const { Quarter: QuarterEnum } = await import('@/modules/settings/types/frontend-settings');
+  const { ProcessingState: ProcessingStateConst } = await import('@/modules/statistics/historical-balances/use-historical-balances-processing');
   return {
     errorRef: vueRef<string | undefined>(),
     filterRef: vueRef<PnlSummaryFilter>({ fromTimestamp: 1735689600, toTimestamp: 1767225599 }),
@@ -34,33 +38,35 @@ const {
     loadingRef: vueRef<boolean>(false),
     modelCustomEnd: vueRef<number | undefined>(),
     modelCustomStart: vueRef<number | undefined>(),
-    modelQuarter: vueRef<string>('all'),
+    modelQuarter: vueRef<Quarter>(QuarterEnum.ALL),
     modelYear: vueRef<string>('2025'),
     processingFailureRef: vueRef<string | undefined>(),
-    processingStateRef: vueRef<string>('idle'),
+    processingStateRef: vueRef<ProcessingState>(ProcessingStateConst.IDLE),
     processNow: vi.fn<() => Promise<void>>(),
+    refresh: vi.fn<() => Promise<void>>(),
+    reprocessCostBasis: vi.fn<() => Promise<void>>(),
     summaryRef: vueRef<PnlReportSummary | undefined>(),
     utcRangeLabelRef: vueRef<string | null>('Jan 1, 2025 – Dec 31, 2025 · UTC'),
   };
 });
 
 vi.mock('@/modules/history/pnl/use-pnl-report', () => ({
-  usePnlReport: (): Record<string, unknown> => ({
-    error: errorRef,
-    filter: filterRef,
-    isInvalidCustomRange: isInvalidCustomRangeRef,
-    loading: loadingRef,
+  usePnlReport: (): ReturnType<typeof usePnlReport> => ({
+    error: readonly(errorRef),
+    filter: computed<PnlSummaryFilter>(() => get(filterRef)),
+    isInvalidCustomRange: computed<boolean>(() => get(isInvalidCustomRangeRef)),
+    loading: readonly(loadingRef),
     modelCustomEnd,
     modelCustomStart,
     modelQuarter,
     modelYear,
-    periodSlug: computed(() => '2025'),
-    processingFailure: processingFailureRef,
-    processingState: processingStateRef,
+    processingFailure: readonly(processingFailureRef),
+    processingState: readonly(processingStateRef),
     processNow,
-    refresh: vi.fn(),
-    summary: summaryRef,
-    utcRangeLabel: utcRangeLabelRef,
+    refresh,
+    reprocessCostBasis,
+    summary: computed<PnlReportSummary | undefined>(() => get(summaryRef)),
+    utcRangeLabel: computed<string | null>(() => get(utcRangeLabelRef)),
   }),
 }));
 
@@ -69,8 +75,9 @@ const RuiButtonStub = defineComponent({
   name: 'RuiButton',
   props: {
     disabled: { default: false, type: Boolean },
+    loading: { default: false, type: Boolean },
   },
-  template: '<button v-bind="$attrs" :disabled="disabled"><slot /></button>',
+  template: '<button v-bind="$attrs" :disabled="disabled" :data-loading="String(loading)"><slot /></button>',
 });
 
 const RouterLinkStub = defineComponent({
@@ -86,6 +93,22 @@ const RouterLinkStub = defineComponent({
   },
 });
 
+const PnlBreakdownSectionStub = defineComponent({
+  inheritAttrs: false,
+  name: 'PnlBreakdownSection',
+  props: {
+    totals: { required: true, type: Object },
+  },
+  template: '<div data-testid="pnl-breakdown-stub" />',
+});
+
+const PnlHealthAlertsStub = defineComponent({
+  emits: ['process-now'],
+  inheritAttrs: false,
+  name: 'PnlHealthAlerts',
+  template: '<button data-testid="pnl-health-stub" @click="$emit(\'process-now\')" />',
+});
+
 const PnlExportDialogStub = defineComponent({
   name: 'PnlExportDialog',
   props: {
@@ -93,54 +116,6 @@ const PnlExportDialogStub = defineComponent({
   },
   template: '<div data-testid="pnl-export-dialog-stub" :data-open="String(modelValue)" />',
 });
-
-function makeSummary(overrides: Partial<PnlReportSummary> = {}): PnlReportSummary {
-  return {
-    appliedRules: [],
-    breakdowns: { byAsset: [], byCategory: [], byLocation: [], byMonth: [] },
-    exportCounts: {
-      acquisitions_and_transfers: 2,
-      lot_disposals: 2,
-      pnl_events: 2,
-      rules_and_settings: 10,
-      summary: 5,
-    },
-    health: {
-      openDataIssues: { byKind: {}, total: 0 },
-      stale: false,
-      unprocessedFromTs: null,
-    },
-    insights: { deductibleFees: Zero, largestLoss: null, topGainer: null },
-    method: CostBasisMethod.FIFO,
-    profitCurrency: 'USD',
-    settings: {
-      costBasisMethod: CostBasisMethod.FIFO,
-      ethStakingTaxableAfterWithdrawalEnabled: false,
-      includeCrypto2crypto: true,
-      includeFeesInCostBasis: true,
-      includeGasCosts: true,
-      mainCurrency: 'USD',
-      taxfreeAfterPeriod: null,
-      treatEth2AsEth: false,
-    },
-    totals: {
-      basisRemoved: BigNumber('100'),
-      disposalsTaxablePnl: BigNumber('50'),
-      feesTaxablePnl: Zero,
-      incomeTaxablePnl: Zero,
-      lotsConsumedCount: 1,
-      numEvents: 2,
-      numUnpricedEvents: 0,
-      proceeds: BigNumber('150'),
-      taxablePnl: BigNumber('50'),
-      taxfreeLotsCount: 0,
-      taxfreePnl: Zero,
-      totalPnl: BigNumber('50'),
-    },
-    unruledEventsCount: 0,
-    ...overrides,
-  };
-}
 
 describe('history pnl report page', () => {
   beforeEach(() => {
@@ -151,17 +126,19 @@ describe('history pnl report page', () => {
     set(modelQuarter, Quarter.ALL);
     set(processingFailureRef, undefined);
     set(processingStateRef, ProcessingState.IDLE);
-    set(summaryRef, makeSummary());
+    set(summaryRef, makePnlSummary());
     processNow.mockReset().mockResolvedValue(undefined);
+    refresh.mockReset().mockResolvedValue(undefined);
+    reprocessCostBasis.mockReset().mockResolvedValue(undefined);
   });
 
   function mountPage(): VueWrapper {
     return mount(PnlReportPage, {
       global: {
         stubs: {
-          PnlBreakdownSection: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-breakdown-stub" />' }),
+          PnlBreakdownSection: PnlBreakdownSectionStub,
           PnlExportDialog: PnlExportDialogStub,
-          PnlHealthAlerts: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-health-stub" />' }),
+          PnlHealthAlerts: PnlHealthAlertsStub,
           PnlInsightsRow: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-insights-stub" />' }),
           PnlKpiCards: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-kpi-stub" />' }),
           PnlPeriodBar: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-period-stub" />' }),
@@ -169,7 +146,7 @@ describe('history pnl report page', () => {
           RouterLink: RouterLinkStub,
           RuiAlert: RuiAlertStub,
           RuiButton: RuiButtonStub,
-          RuiProgress: defineComponent({ inheritAttrs: false, template: '<div data-testid="rui-progress-stub" />' }),
+          RuiProgress: defineComponent({ inheritAttrs: false, template: '<div v-bind="$attrs" />' }),
           RuiTooltip: RuiTooltipStub,
           TablePageLayout: defineComponent({
             inheritAttrs: false,
@@ -181,17 +158,35 @@ describe('history pnl report page', () => {
     });
   }
 
-  it('should render all report sections and open export dialog when healthy with realized events', async () => {
+  async function exportTooltipText(wrapper: VueWrapper): Promise<string> {
+    const tooltip = wrapper.get('[data-testid="pnl-export-csv-tooltip"]');
+    await tooltip.trigger('mouseover');
+    return tooltip.text();
+  }
+
+  it('should render all report sections, forward totals and processNow, and open export dialog when healthy', async () => {
+    const summary = makePnlSummary();
+    set(summaryRef, summary);
     const wrapper = mountPage();
 
     expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-insights-stub"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(true);
+    expect(wrapper.getComponent(PnlBreakdownSectionStub).props('totals')).toEqual(summary.totals);
     expect(wrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
 
     const settingsLink = wrapper.getComponent(RouterLinkStub);
     expect(settingsLink.props('to')).toEqual({ name: '/settings/accounting/' });
+
+    await wrapper.get('[data-testid="pnl-health-stub"]').trigger('click');
+    expect(processNow).toHaveBeenCalledTimes(1);
+
+    const recalculateBtn = wrapper.get('[data-testid="pnl-recalculate-button"]');
+    expect(recalculateBtn.attributes('disabled')).toBeUndefined();
+    expect(recalculateBtn.attributes('data-loading')).toBe('false');
+    await recalculateBtn.trigger('click');
+    expect(reprocessCostBasis).toHaveBeenCalledTimes(1);
 
     const exportBtn = wrapper.get('[data-testid="pnl-export-csv-button"]');
     expect(exportBtn.attributes('disabled')).toBeUndefined();
@@ -201,45 +196,75 @@ describe('history pnl report page', () => {
     expect(wrapper.get('[data-testid="pnl-export-dialog-stub"]').attributes('data-open')).toBe('true');
   });
 
-  it('should disable export CSV when cost basis is stale or processing', () => {
-    set(summaryRef, makeSummary({
+  it('should disable export CSV with specific tooltip reasons when cost basis is stale or processing', async () => {
+    set(summaryRef, makePnlSummary({
       health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: 1700000000000 },
     }));
     const staleWrapper = mountPage();
     expect(staleWrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeDefined();
+    expect(await exportTooltipText(staleWrapper)).toContain('history.pnl.actions.export_disabled_stale');
 
-    set(summaryRef, makeSummary());
+    set(summaryRef, makePnlSummary());
     set(processingStateRef, ProcessingState.RUNNING);
     const processingWrapper = mountPage();
+    expect(processingWrapper.get('[data-testid="pnl-recalculate-button"]').attributes('disabled')).toBeDefined();
+    expect(processingWrapper.get('[data-testid="pnl-recalculate-button"]').attributes('data-loading')).toBe('true');
     expect(processingWrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeDefined();
+    expect(await exportTooltipText(processingWrapper)).toContain('history.pnl.actions.export_disabled_processing');
   });
 
-  it('should render empty state and disable export CSV when period has zero realized events and is not stale', () => {
-    const base = makeSummary();
-    set(summaryRef, makeSummary({
-      totals: { ...base.totals, numEvents: 0 },
+  it('should keep export CSV enabled when realized events are zero but acquisitions exist, and disable when both are zero', async () => {
+    set(summaryRef, makePnlSummary({
+      exportCounts: {
+        acquisitions_and_transfers: 3,
+        lot_disposals: 0,
+        pnl_events: 0,
+        rules_and_settings: 17,
+        summary: 0,
+      },
+      totals: makePnlTotals({ numEvents: 0 }),
     }));
-    const wrapper = mountPage();
+    const acquisitionsOnlyWrapper = mountPage();
 
-    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeDefined();
+    expect(acquisitionsOnlyWrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(true);
+    expect(acquisitionsOnlyWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
+    expect(acquisitionsOnlyWrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeUndefined();
+
+    set(summaryRef, makePnlSummary({
+      exportCounts: {
+        acquisitions_and_transfers: 0,
+        lot_disposals: 0,
+        pnl_events: 0,
+        rules_and_settings: 17,
+        summary: 0,
+      },
+      totals: makePnlTotals({ numEvents: 0 }),
+    }));
+    const fullyEmptyWrapper = mountPage();
+
+    expect(fullyEmptyWrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeDefined();
+    expect(await exportTooltipText(fullyEmptyWrapper)).toContain('history.pnl.actions.export_disabled_empty');
   });
 
-  it('should disable export CSV when reloading, custom range is invalid, or reload fails while prior summary is mounted', () => {
+  it('should show reloading indicator and disable export CSV when reloading, custom range is invalid, or reload fails', async () => {
     set(loadingRef, true);
     const reloadingWrapper = mountPage();
+    expect(reloadingWrapper.find('[data-testid="pnl-report-reloading"]').exists()).toBe(true);
+    expect(reloadingWrapper.find('[data-testid="pnl-report-loading"]').exists()).toBe(false);
     expect(reloadingWrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeDefined();
+    expect(await exportTooltipText(reloadingWrapper)).toContain('history.pnl.actions.export_disabled_loading');
 
     set(loadingRef, false);
     set(isInvalidCustomRangeRef, true);
     const invalidRangeWrapper = mountPage();
     expect(invalidRangeWrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeDefined();
+    expect(await exportTooltipText(invalidRangeWrapper)).toContain('history.pnl.actions.export_disabled_invalid_range');
 
     set(isInvalidCustomRangeRef, false);
     set(errorRef, 'Period query failed');
     const errorWithSummaryWrapper = mountPage();
     expect(errorWithSummaryWrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeDefined();
+    expect(await exportTooltipText(errorWithSummaryWrapper)).toContain('history.pnl.actions.export_disabled_error');
     expect(errorWithSummaryWrapper.get('[data-testid="pnl-report-error"]').text()).toContain('Period query failed');
   });
 
@@ -248,6 +273,7 @@ describe('history pnl report page', () => {
     set(loadingRef, true);
     const loadingWrapper = mountPage();
     expect(loadingWrapper.find('[data-testid="pnl-report-loading"]').exists()).toBe(true);
+    expect(loadingWrapper.find('[data-testid="pnl-report-reloading"]').exists()).toBe(false);
 
     set(loadingRef, false);
     set(errorRef, 'Backend offline');

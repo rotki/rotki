@@ -24,4 +24,12 @@ describe('useDataIssuesFormat', () => {
     const { kindLabel } = useDataIssuesFormat();
     expect(kindLabel(kind)).toBe(expectedKey);
   });
+
+  it.each([
+    ['missing_cost_basis', 'Missing cost basis'],
+    ['missing_price', 'Missing price'],
+  ])('should humanize unrecognized persisted kind %s', (kind, expectedLabel) => {
+    const { kindLabel } = useDataIssuesFormat();
+    expect(kindLabel(kind)).toBe(expectedLabel);
+  });
 });

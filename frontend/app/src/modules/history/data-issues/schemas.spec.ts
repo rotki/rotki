@@ -112,4 +112,61 @@ describe('invalid event amount schema', () => {
     expect(payload.eventIdentifier).toBe(42);
     expect(payload.amount.toString()).toBe('-0.05');
   });
+
+  it('should accept legacy or unrecognized issue kinds without failing the whole collection response', () => {
+    const parsed = DataIssuesCollectionResponse.parse({
+      entries: [
+        {
+          asset: 'ETH',
+          autoRemediationAttempts: [],
+          createdAt: 1,
+          id: 10,
+          kind: 'missing_cost_basis',
+          location: 'ethereum',
+          locationLabel: null,
+          payload: {},
+          protocol: null,
+          resolvedAt: null,
+          severity: IssueSeverity.WARNING,
+          state: IssueState.OPEN,
+          tsEnd: 1735689600000,
+          tsStart: 1735689600000,
+        },
+        {
+          asset: 'USDC',
+          autoRemediationAttempts: [],
+          createdAt: 2,
+          id: 11,
+          kind: 'missing_price',
+          location: 'kraken',
+          locationLabel: null,
+          payload: {},
+          protocol: null,
+          resolvedAt: null,
+          severity: IssueSeverity.WARNING,
+          state: IssueState.OPEN,
+          tsEnd: 1735689600000,
+          tsStart: 1735689600000,
+        },
+      ],
+      entriesFound: 2,
+    });
+
+    expect(parsed.entries.map(entry => entry.kind)).toEqual(['missing_cost_basis', 'missing_price']);
+    expect(() => DataIssue.parse({
+      asset: 'ETH',
+      autoRemediationAttempts: [],
+      createdAt: 1,
+      id: 12,
+      kind: '',
+      location: 'ethereum',
+      locationLabel: null,
+      protocol: null,
+      resolvedAt: null,
+      severity: IssueSeverity.WARNING,
+      state: IssueState.OPEN,
+      tsEnd: 1,
+      tsStart: 1,
+    })).toThrow();
+  });
 });

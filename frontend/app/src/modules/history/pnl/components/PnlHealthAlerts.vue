@@ -4,9 +4,9 @@ import type { PnlHealth } from '@/modules/history/pnl/types';
 import { RuiAlert, RuiButton, RuiIcon } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { type MessageKey, msg } from '@/message-key';
-import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
-import { IssueKind } from '@/modules/history/data-issues/constants';
+import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
+import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 const {
@@ -29,43 +29,37 @@ const emit = defineEmits<{
   'process-now': [];
 }>();
 
-const ISSUE_KIND_KEYS: Record<IssueKind, MessageKey> = {
-  [IssueKind.CURRENT_BALANCE_MISMATCH]: msg.$t('data_issues.kind.current_balance_mismatch'),
-  [IssueKind.INVALID_EVENT_AMOUNT]: msg.$t('data_issues.kind.invalid_event_amount'),
-  [IssueKind.NEGATIVE_BALANCE]: msg.$t('data_issues.kind.negative_balance'),
-  [IssueKind.REBASING_TOKEN]: msg.$t('data_issues.kind.rebasing_token'),
-  [IssueKind.UNMATCHED_BRIDGE]: msg.$t('data_issues.kind.unmatched_bridge'),
-};
-
 const { t } = useI18n({ useScope: 'global' });
+const { kindLabel } = useDataIssuesFormat();
 
 const showIncompleteInputs = computed<boolean>(() =>
   !health.stale && (numUnpricedEvents > 0 || health.openDataIssues.total > 0));
 
-const isKnownIssueKind = (kind: string): kind is IssueKind => kind in ISSUE_KIND_KEYS;
+const showStandaloneProcessingFeedback = computed<boolean>(() =>
+  !health.stale && (processingState === ProcessingState.NOT_STARTED || processingState === ProcessingState.FAILED));
 
 const issueBreakdownText = computed<string>(() =>
   Object.entries(health.openDataIssues.byKind)
     .filter(([, count]) => count > 0)
-    .map(([kind, count]) => {
-      const label = isKnownIssueKind(kind) ? t(ISSUE_KIND_KEYS[kind]) : kind.replaceAll('_', ' ');
-      return `${count} ${label}`;
-    })
+    .map(([kind, count]) => `${count} ${kindLabel(kind)}`)
     .join(', '));
 
-const unpricedEventsRoute = computed<RouteLocationRaw>(() => ({
-  name: '/history/events/',
-  query: {
-    overlay: OverlayMode.COST_BASIS,
-    ...(fromTimestamp !== undefined ? { fromTimestamp: String(fromTimestamp) } : {}),
-    ...(toTimestamp !== undefined ? { toTimestamp: String(toTimestamp) } : {}),
-  },
-}));
+const unpricedEventsRoute = computed<RouteLocationRaw>(() =>
+  buildCostBasisEventsRoute({ fromTimestamp, toTimestamp }));
 
-const dataIssuesRoute: RouteLocationRaw = {
-  name: '/history/data-issues/[[tab]]',
-  params: { tab: 'issues' },
-};
+const dataIssuesRoute = computed<RouteLocationRaw>(() => {
+  const query: Record<string, string> = {};
+  if (fromTimestamp !== undefined)
+    query[DataIssuesFilterKeys.START] = String(fromTimestamp);
+  if (toTimestamp !== undefined)
+    query[DataIssuesFilterKeys.END] = String(toTimestamp);
+
+  return {
+    name: '/history/data-issues/[[tab]]',
+    params: { tab: 'issues' },
+    ...(Object.keys(query).length > 0 ? { query } : {}),
+  };
+});
 </script>
 
 <template>
@@ -106,7 +100,28 @@ const dataIssuesRoute: RouteLocationRaw = {
   </RuiAlert>
 
   <RuiAlert
-    v-else-if="showIncompleteInputs"
+    v-if="showStandaloneProcessingFeedback"
+    :type="processingState === ProcessingState.FAILED ? 'error' : 'warning'"
+    data-testid="pnl-processing-status-alert"
+  >
+    <div
+      v-if="processingState === ProcessingState.NOT_STARTED"
+      class="text-sm"
+      data-testid="pnl-process-not-started"
+    >
+      {{ t('history.pnl.health.process_not_started') }}
+    </div>
+    <div
+      v-else
+      class="text-sm"
+      data-testid="pnl-process-failed"
+    >
+      {{ t('history.pnl.health.process_failed', { message: processingFailure }) }}
+    </div>
+  </RuiAlert>
+
+  <RuiAlert
+    v-if="showIncompleteInputs"
     type="warning"
     data-testid="pnl-incomplete-alert"
   >

@@ -18,7 +18,6 @@ import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import {
   ALL_TIME_YEAR,
-  buildPeriodSlug,
   CUSTOM_YEAR,
   formatUtcRangeLabel,
   isQuarterInFuture,
@@ -40,11 +39,11 @@ interface UsePnlReportReturn {
   modelCustomStart: Ref<number | undefined>;
   modelQuarter: Ref<Quarter>;
   modelYear: Ref<string>;
-  periodSlug: ComputedRef<string>;
   processingFailure: DeepReadonly<Ref<string | undefined>>;
   processingState: DeepReadonly<Ref<ProcessingState>>;
   processNow: () => Promise<void>;
   refresh: () => Promise<void>;
+  reprocessCostBasis: () => Promise<void>;
   summary: ComputedRef<PnlReportSummary | undefined>;
   utcRangeLabel: ComputedRef<string | null>;
 }
@@ -72,6 +71,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   const {
     failure: processingFailure,
     processNow,
+    reprocessCostBasis,
     state: processingState,
   } = useHistoricalBalancesProcessing();
 
@@ -87,9 +87,6 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
 
   const filter = computed<PnlSummaryFilter>(() =>
     resolvePeriodFilter(get(modelYear), get(modelQuarter), get(modelCustomStart), get(modelCustomEnd)));
-
-  const periodSlug = computed<string>(() =>
-    buildPeriodSlug(get(modelYear), get(modelQuarter), get(modelCustomStart), get(modelCustomEnd)));
 
   const utcRangeLabel = computed<string | null>(() => {
     const active = get(filter);
@@ -150,16 +147,19 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   }
 
   watch(
-    filter,
-    (activeFilter) => {
+    [(): number | undefined => get(filter).fromTimestamp, (): number | undefined => get(filter).toTimestamp],
+    ([fromTimestamp, toTimestamp]) => {
       if (get(isInvalidCustomRange))
         return;
-      startPromise(load(activeFilter));
+      startPromise(load({
+        ...(fromTimestamp !== undefined ? { fromTimestamp } : {}),
+        ...(toTimestamp !== undefined ? { toTimestamp } : {}),
+      }));
       onWatcherCleanup(() => {
         activeController?.abort();
       });
     },
-    { deep: true, immediate: true },
+    { immediate: true },
   );
 
   watch(historicalBalanceProcessingCompleted, () => {
@@ -175,11 +175,11 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
     modelCustomStart,
     modelQuarter,
     modelYear,
-    periodSlug,
     processingFailure,
     processingState,
     processNow,
     refresh,
+    reprocessCostBasis,
     summary: computed<PnlReportSummary | undefined>(() => get(summary)),
     utcRangeLabel,
   };

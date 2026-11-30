@@ -33,12 +33,12 @@ const {
 
 const { t } = useI18n({ useScope: 'global' });
 
-const recentYears = computed<string[]>(() => getRecentYears());
-const olderYears = computed<string[]>(() => getOlderYears());
+const recentYears: string[] = getRecentYears();
+const olderYears: string[] = getOlderYears();
 const isAllTime = computed<boolean>(() => get(year) === ALL_TIME_YEAR);
 const isCustom = computed<boolean>(() => get(year) === CUSTOM_YEAR);
 const isSpecificYear = computed<boolean>(() => !get(isAllTime) && !get(isCustom));
-const isOlderYearSelected = computed<boolean>(() => get(olderYears).includes(get(year)));
+const isOlderYearSelected = computed<boolean>(() => olderYears.includes(get(year)));
 
 const rangeLabel = computed<string>(() => utcRangeLabel ?? t('history.pnl.period.all_time_utc'));
 
@@ -60,7 +60,7 @@ const subPeriods = computed<Array<{ disabled: boolean; id: Quarter; label: strin
 });
 
 const recentYearModel = computed<string | undefined>({
-  get: () => (get(recentYears).includes(get(year)) ? get(year) : undefined),
+  get: () => (recentYears.includes(get(year)) ? get(year) : undefined),
   set: (value) => {
     if (value)
       set(year, value);

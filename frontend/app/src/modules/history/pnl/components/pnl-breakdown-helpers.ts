@@ -1,9 +1,8 @@
 import type { RouteLocationRaw } from 'vue-router';
-import { type BigNumber, Zero } from '@rotki/common';
 import { type MessageKey, msg } from '@/message-key';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
-import { type PnlBreakdownRow, PnlEventCategory } from '@/modules/history/pnl/types';
+import { type PnlBreakdownRow, type PnlBreakdowns, PnlEventCategory } from '@/modules/history/pnl/types';
 
 export const PnlBreakdownTab = {
   ASSET: 'asset',
@@ -14,14 +13,91 @@ export const PnlBreakdownTab = {
 
 export type PnlBreakdownTab = typeof PnlBreakdownTab[keyof typeof PnlBreakdownTab];
 
-export interface PnlBreakdownTotals {
-  basisRemoved: BigNumber;
-  numEvents: number;
-  proceeds: BigNumber;
-  realizedPnl: BigNumber;
-  taxfreePnl: BigNumber;
-  totalPnl: BigNumber;
+export interface BreakdownTabConfig {
+  columnLabelKey: MessageKey;
+  field: keyof PnlBreakdowns;
+  tab: PnlBreakdownTab;
+  tabLabelKey: MessageKey;
+  testId: string;
 }
+
+export interface MoneyColumnConfig {
+  bold?: boolean;
+  footerTestId: string;
+  labelKey: MessageKey;
+  pnl?: boolean;
+  rowKey: 'basisRemoved' | 'proceeds' | 'realizedPnl' | 'taxfreePnl' | 'totalPnl';
+  totalKey: 'basisRemoved' | 'proceeds' | 'taxablePnl' | 'taxfreePnl' | 'totalPnl';
+}
+
+export const BREAKDOWN_TABS: readonly BreakdownTabConfig[] = [
+  {
+    columnLabelKey: msg.$t('common.category'),
+    field: 'byCategory',
+    tab: PnlBreakdownTab.CATEGORY,
+    tabLabelKey: msg.$t('history.pnl.breakdown.tabs.by_category'),
+    testId: 'pnl-breakdown-tab-category',
+  },
+  {
+    columnLabelKey: msg.$t('common.asset'),
+    field: 'byAsset',
+    tab: PnlBreakdownTab.ASSET,
+    tabLabelKey: msg.$t('history.pnl.breakdown.tabs.by_asset'),
+    testId: 'pnl-breakdown-tab-asset',
+  },
+  {
+    columnLabelKey: msg.$t('common.location'),
+    field: 'byLocation',
+    tab: PnlBreakdownTab.LOCATION,
+    tabLabelKey: msg.$t('history.pnl.breakdown.tabs.by_location'),
+    testId: 'pnl-breakdown-tab-location',
+  },
+  {
+    columnLabelKey: msg.$t('history.pnl.breakdown.columns.month'),
+    field: 'byMonth',
+    tab: PnlBreakdownTab.MONTH,
+    tabLabelKey: msg.$t('history.pnl.breakdown.tabs.by_month'),
+    testId: 'pnl-breakdown-tab-month',
+  },
+];
+
+export const MONEY_COLUMNS: readonly MoneyColumnConfig[] = [
+  {
+    footerTestId: 'pnl-breakdown-total-proceeds',
+    labelKey: msg.$t('history.pnl.breakdown.columns.proceeds'),
+    rowKey: 'proceeds',
+    totalKey: 'proceeds',
+  },
+  {
+    footerTestId: 'pnl-breakdown-total-cost-basis',
+    labelKey: msg.$t('history.pnl.breakdown.columns.cost_basis'),
+    rowKey: 'basisRemoved',
+    totalKey: 'basisRemoved',
+  },
+  {
+    footerTestId: 'pnl-breakdown-total-taxfree',
+    labelKey: msg.$t('history.pnl.breakdown.columns.taxfree_pnl'),
+    pnl: true,
+    rowKey: 'taxfreePnl',
+    totalKey: 'taxfreePnl',
+  },
+  {
+    bold: true,
+    footerTestId: 'pnl-breakdown-total-taxable',
+    labelKey: msg.$t('history.pnl.breakdown.columns.taxable_pnl'),
+    pnl: true,
+    rowKey: 'realizedPnl',
+    totalKey: 'taxablePnl',
+  },
+  {
+    bold: true,
+    footerTestId: 'pnl-breakdown-total-pnl',
+    labelKey: msg.$t('history.pnl.breakdown.columns.total_pnl'),
+    pnl: true,
+    rowKey: 'totalPnl',
+    totalKey: 'totalPnl',
+  },
+];
 
 export interface CategoryMeta {
   descriptionKey: MessageKey;
@@ -87,27 +163,39 @@ export function formatMonthKey(monthKey: string): string {
   return UTC_MONTH_FORMATTER.format(new Date(range.start * 1000));
 }
 
+export interface CostBasisEventsRouteOptions {
+  asset?: string;
+  fromTimestamp?: number;
+  location?: string;
+  toTimestamp?: number;
+}
+
 /**
- * Sums breakdown rows using exact `BigNumber` arithmetic so the total footer reconciles with backend figures.
+ * Builds the `/history/events/` route location with `overlay=cost_basis` and optional period/slice query params.
  */
-export function sumBreakdownRows(rows: readonly PnlBreakdownRow[]): PnlBreakdownTotals {
-  let numEvents = 0;
-  let proceeds: BigNumber = Zero;
-  let basisRemoved: BigNumber = Zero;
-  let taxfreePnl: BigNumber = Zero;
-  let realizedPnl: BigNumber = Zero;
-  let totalPnl: BigNumber = Zero;
+export function buildCostBasisEventsRoute({
+  asset,
+  fromTimestamp,
+  location,
+  toTimestamp,
+}: CostBasisEventsRouteOptions): RouteLocationRaw {
+  const query: Record<string, string> = {
+    overlay: OverlayMode.COST_BASIS,
+  };
 
-  for (const row of rows) {
-    numEvents += row.numEvents;
-    proceeds = proceeds.plus(row.proceeds);
-    basisRemoved = basisRemoved.plus(row.basisRemoved);
-    taxfreePnl = taxfreePnl.plus(row.taxfreePnl);
-    realizedPnl = realizedPnl.plus(row.realizedPnl);
-    totalPnl = totalPnl.plus(row.totalPnl);
-  }
+  if (fromTimestamp !== undefined)
+    query[HistoryEventFilterKeys.START] = String(fromTimestamp);
+  if (toTimestamp !== undefined)
+    query[HistoryEventFilterKeys.END] = String(toTimestamp);
+  if (asset !== undefined)
+    query[HistoryEventFilterKeys.ASSET] = asset;
+  if (location !== undefined)
+    query[HistoryEventFilterKeys.LOCATION] = location;
 
-  return { basisRemoved, numEvents, proceeds, realizedPnl, taxfreePnl, totalPnl };
+  return {
+    name: '/history/events/',
+    query,
+  };
 }
 
 export interface BreakdownInspectRouteOptions {
@@ -132,33 +220,22 @@ function resolveInspectTimestamps({
 
   const clampedStart = fromTimestamp !== undefined ? Math.max(monthRange.start, fromTimestamp) : monthRange.start;
   const clampedEnd = toTimestamp !== undefined ? Math.min(monthRange.end, toTimestamp) : monthRange.end;
-  return clampedStart < clampedEnd
+  return clampedStart <= clampedEnd
     ? { end: clampedEnd, start: clampedStart }
     : monthRange;
 }
 
 /**
- * Builds the `/history/events/` route location with `overlay=cost_basis` and matching period/slice query params.
+ * Builds the `/history/events/` route location for a breakdown row with matching period and slice filters.
  */
 export function buildBreakdownInspectRoute(options: BreakdownInspectRouteOptions): RouteLocationRaw {
   const { row, tab } = options;
   const { end, start } = resolveInspectTimestamps(options);
-  const query: Record<string, string> = {
-    overlay: OverlayMode.COST_BASIS,
-  };
 
-  if (start !== undefined)
-    query[HistoryEventFilterKeys.START] = String(start);
-  if (end !== undefined)
-    query[HistoryEventFilterKeys.END] = String(end);
-
-  if (tab === PnlBreakdownTab.ASSET)
-    query[HistoryEventFilterKeys.ASSET] = row.key;
-  else if (tab === PnlBreakdownTab.LOCATION)
-    query[HistoryEventFilterKeys.LOCATION] = row.key;
-
-  return {
-    name: '/history/events/',
-    query,
-  };
+  return buildCostBasisEventsRoute({
+    asset: tab === PnlBreakdownTab.ASSET ? row.key : undefined,
+    fromTimestamp: start,
+    location: tab === PnlBreakdownTab.LOCATION ? row.key : undefined,
+    toTimestamp: end,
+  });
 }

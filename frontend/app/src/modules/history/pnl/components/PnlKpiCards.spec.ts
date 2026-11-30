@@ -1,36 +1,26 @@
 import type { PnlTotals } from '@/modules/history/pnl/types';
 import { BigNumber, Zero } from '@rotki/common';
+import { makePnlTotals } from '@test/fixtures/pnl-report';
+import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
-import { defineComponent } from 'vue';
 import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
 
-const FiatDisplayStub = defineComponent({
-  name: 'FiatDisplay',
-  props: {
-    currency: { default: '', type: String },
-    pnl: { default: false, type: Boolean },
-    value: { default: undefined, type: Object },
-  },
-  template: '<span :data-currency="currency" :data-pnl="String(pnl)">{{ value?.toString() }}</span>',
-});
-
-function makeTotals(overrides: Partial<PnlTotals> = {}): PnlTotals {
-  return {
+function makeCardTotals(overrides: Partial<PnlTotals> = {}): PnlTotals {
+  return makePnlTotals({
     basisRemoved: BigNumber('1000'),
     disposalsTaxablePnl: BigNumber('400'),
     feesTaxablePnl: Zero,
     incomeTaxablePnl: BigNumber('50'),
     lotsConsumedCount: 5,
     numEvents: 7,
-    numUnpricedEvents: 0,
     proceeds: BigNumber('1450'),
     taxablePnl: BigNumber('450'),
     taxfreeLotsCount: 2,
     taxfreePnl: BigNumber('120'),
     totalPnl: BigNumber('570'),
     ...overrides,
-  };
+  });
 }
 
 describe('pnl kpi cards', () => {
@@ -50,7 +40,7 @@ describe('pnl kpi cards', () => {
   }
 
   it('should render all four KPI headlines in the report currency', () => {
-    const wrapper = mountCards(makeTotals());
+    const wrapper = mountCards(makeCardTotals());
 
     expect(wrapper.get('[data-testid="pnl-kpi-taxable-value"]').text()).toBe('450');
     expect(wrapper.get('[data-testid="pnl-kpi-taxable-value"]').attributes('data-currency')).toBe('EUR');
@@ -64,7 +54,7 @@ describe('pnl kpi cards', () => {
 
   it('should show fees subtext, disabled tax-free state, and unpriced warning when present', () => {
     const wrapper = mountCards(
-      makeTotals({
+      makeCardTotals({
         feesTaxablePnl: BigNumber('-15.5'),
         numUnpricedEvents: 3,
       }),

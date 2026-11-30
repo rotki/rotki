@@ -4,6 +4,7 @@ import { RuiIcon } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
 
 const {
   profitCurrency,
@@ -15,7 +16,6 @@ const {
   totals: PnlTotals;
 }>();
 
-const SECONDS_PER_DAY = 86400;
 const SEPARATOR = '·';
 
 const { t } = useI18n({ useScope: 'global' });

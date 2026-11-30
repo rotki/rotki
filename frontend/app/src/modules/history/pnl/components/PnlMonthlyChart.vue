@@ -1,0 +1,135 @@
+<script setup lang="ts">
+import type { PnlBreakdownRow } from '@/modules/history/pnl/types';
+import { RuiIcon, RuiTooltip } from '@rotki/ui-library';
+import { computed } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { buildPnlChartBars, type PnlChartData } from '@/modules/history/pnl/pnl-chart';
+
+const {
+  byMonth,
+  profitCurrency,
+  shouldShowAmount,
+} = defineProps<{
+  byMonth: PnlBreakdownRow[];
+  profitCurrency: string;
+  shouldShowAmount: boolean;
+}>();
+
+const { t } = useI18n({ useScope: 'global' });
+
+const chartData = computed<PnlChartData>(() => buildPnlChartBars(byMonth));
+</script>
+
+<template>
+  <section
+    class="lg:col-span-2 flex flex-col gap-3 rounded-rui-card border border-rui-divider bg-rui-surface p-4"
+    data-testid="pnl-monthly-chart"
+  >
+    <div class="flex items-center justify-between gap-2">
+      <h2 class="text-sm font-semibold text-rui-text">
+        {{ chartData.groupedByYear ? t('history.pnl.insights.yearly_chart_title') : t('history.pnl.insights.monthly_chart_title') }}
+      </h2>
+      <span class="text-xs text-rui-text-secondary">
+        {{ t('history.pnl.insights.chart_subtitle') }}
+      </span>
+    </div>
+
+    <div
+      v-if="chartData.bars.length === 0"
+      class="flex items-center justify-center h-44 text-sm text-rui-text-secondary"
+      data-testid="pnl-chart-empty"
+    >
+      {{ t('history.pnl.insights.chart_empty') }}
+    </div>
+
+    <div
+      v-else-if="!shouldShowAmount"
+      class="flex items-center justify-center h-44 text-rui-text-secondary"
+      data-testid="pnl-chart-private"
+    >
+      <RuiIcon
+        name="lu-eye-off"
+        size="24"
+      />
+    </div>
+
+    <div
+      v-else
+      class="mt-2 flex flex-col gap-1.5 overflow-x-auto"
+      data-testid="pnl-chart-bars"
+    >
+      <div class="relative flex items-center gap-1.5">
+        <div
+          class="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-px bg-rui-divider"
+          aria-hidden="true"
+          data-testid="pnl-chart-zero-baseline"
+        />
+        <div
+          v-for="bar in chartData.bars"
+          :key="bar.key"
+          class="relative z-10 flex-1 min-w-7 flex justify-center"
+          :data-testid="`pnl-chart-bar-${bar.key}`"
+        >
+          <RuiTooltip :open-delay="100">
+            <template #activator>
+              <div
+                class="h-36 w-6 sm:w-7 grid grid-rows-2 justify-items-center cursor-default"
+                data-testid="pnl-chart-bar-track"
+              >
+                <div
+                  v-if="bar.isPositive && bar.heightPercent > 0"
+                  class="row-start-1 self-end w-full rounded-t bg-rui-success/80 transition-all"
+                  :style="{ height: `${bar.heightPercent}%` }"
+                  data-testid="pnl-bar-positive"
+                />
+                <div
+                  v-if="!bar.isPositive && bar.heightPercent > 0"
+                  class="row-start-2 self-start w-full rounded-b bg-rui-error/80 transition-all"
+                  :style="{ height: `${bar.heightPercent}%` }"
+                  data-testid="pnl-bar-negative"
+                />
+              </div>
+            </template>
+            <div class="flex flex-col gap-1 text-xs tabular-nums">
+              <div class="font-semibold">
+                {{ bar.label }}
+              </div>
+              <div class="flex items-center justify-between gap-3">
+                <span>{{ t('history.pnl.insights.tooltip_taxable') }}</span>
+                <FiatDisplay
+                  :value="bar.realizedPnl"
+                  :currency="profitCurrency"
+                  pnl
+                />
+              </div>
+              <div
+                v-if="!bar.taxfreePnl.isZero()"
+                class="flex items-center justify-between gap-3"
+              >
+                <span>{{ t('history.pnl.insights.tooltip_taxfree') }}</span>
+                <FiatDisplay
+                  :value="bar.taxfreePnl"
+                  :currency="profitCurrency"
+                  pnl
+                />
+              </div>
+              <div class="text-rui-text-secondary">
+                {{ t('history.pnl.insights.tooltip_events', { count: bar.numEvents }, bar.numEvents) }}
+              </div>
+            </div>
+          </RuiTooltip>
+        </div>
+      </div>
+      <div class="flex items-start gap-1.5">
+        <span
+          v-for="bar in chartData.bars"
+          :key="bar.key"
+          class="flex-1 min-w-7 text-center text-xs text-rui-text-secondary truncate"
+        >
+          {{ bar.shortLabel }}
+        </span>
+      </div>
+    </div>
+  </section>
+</template>

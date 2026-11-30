@@ -13,7 +13,7 @@ const DateTimeRangePickerStub = defineComponent({
     end: { default: undefined, type: Number },
     start: { default: undefined, type: Number },
   },
-  template: '<div data-testid="date-range-picker-stub" />',
+  template: '<div data-testid="date-range-picker-stub" :data-disabled="String(disabled)" />',
 });
 
 const RuiMenuStub = defineComponent({
@@ -64,6 +64,19 @@ describe('pnl period bar', () => {
     expect(wrapper.get('[data-testid="pnl-calculation-badge"]').text()).toBe('FIFO · USD');
   });
 
+  it('should hide the calculation badge when method or profitCurrency is omitted and propagate disabled state', () => {
+    const wrapper = mountBar({
+      disabled: true,
+      method: undefined,
+      profitCurrency: undefined,
+      year: CUSTOM_YEAR,
+    });
+
+    expect(wrapper.find('[data-testid="pnl-calculation-badge"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-period-older"]').attributes('disabled')).toBeDefined();
+    expect(wrapper.get('[data-testid="date-range-picker-stub"]').attributes('data-disabled')).toBe('true');
+  });
+
   it('should disable future quarters for the current year and enable all quarters for past years', () => {
     const current = mountBar({ year: '2025' });
     expect(current.get('[data-testid="pnl-quarter-q1"]').attributes('disabled')).toBeUndefined();
@@ -75,14 +88,20 @@ describe('pnl period bar', () => {
     expect(past.get('[data-testid="pnl-quarter-q4"]').attributes('disabled')).toBeUndefined();
   });
 
-  it('should emit year updates when selecting an older year or All time', async () => {
+  it('should emit year and quarter updates when selecting recent years, older years, All time, or quarters', async () => {
     const wrapper = mountBar();
 
+    await wrapper.get('[data-testid="pnl-year-2024"]').trigger('click');
+    expect(wrapper.emitted('update:year')?.[0]).toEqual(['2024']);
+
+    await wrapper.get('[data-testid="pnl-quarter-q1"]').trigger('click');
+    expect(wrapper.emitted('update:quarter')?.[0]).toEqual([Quarter.Q1]);
+
     await wrapper.get('[data-testid="pnl-older-year-2019"]').trigger('click');
-    expect(wrapper.emitted('update:year')?.[0]).toEqual(['2019']);
+    expect(wrapper.emitted('update:year')?.[1]).toEqual(['2019']);
 
     await wrapper.get('[data-testid="pnl-period-all-time"]').trigger('click');
-    expect(wrapper.emitted('update:year')?.[1]).toEqual([ALL_TIME_YEAR]);
+    expect(wrapper.emitted('update:year')?.[2]).toEqual([ALL_TIME_YEAR]);
   });
 
   it('should show custom range picker only in Custom mode and hide quarters in All time / Custom', () => {
