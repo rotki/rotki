@@ -340,9 +340,6 @@ class Environment:
     def is_windows(self) -> bool:
         return self.os == 'Windows'
 
-    def is_mac_runner(self) -> bool:
-        return self.is_mac() and self.is_ci()
-
     def is_x86_64(self) -> bool:
         return self.arch in {'x86_64', 'AMD64'}
 
@@ -662,59 +659,6 @@ class BackendBuilder:
             logger.error(f'could not run "uv pip install {what}"')
             sys.exit(1)
 
-    def __build_pyinstaller_bootloader(self, tag_version: str) -> None:
-        """
-        Clones PyInstaller from source, checks out a specific version
-        and builds the bootloader.
-
-        This is required for architectures other than x86_64 that do not
-        have prebuilt bootloaders.
-
-        :param tag_version: The version of PyInstaller to check out
-        """
-        build_directory = self.__storage.build_directory
-        build_directory.mkdir(exist_ok=True)
-        os.chdir(build_directory)
-        git_clone_ret_code = subprocess.call(
-            f'git clone --depth 1 --branch v{tag_version} https://github.com/pyinstaller/pyinstaller.git',
-            shell=True,
-        )
-        if git_clone_ret_code != 0:
-            logger.error('could not clone pyinstaller')
-            sys.exit(1)
-
-        pyinstaller_directory = build_directory / 'pyinstaller'
-        os.chdir(pyinstaller_directory)
-
-        checkout_ret_code = subprocess.call(f'git checkout v{tag_version}', shell=True)
-        if checkout_ret_code != 0:
-            logger.error(f'failed to checkout pyinstaller v{tag_version} tag')
-            sys.exit(1)
-
-        bootloader_directory = pyinstaller_directory / 'bootloader'
-        os.chdir(bootloader_directory)
-
-        cc = f'clang -arch {self.__env.target_arch}'
-        if self.__debug_symbols:
-            cc += ' -g'
-
-        build_ret_code = subprocess.call(
-            f'CC="{cc}" ./waf --no-universal2 all',
-            shell=True,
-        )
-        if build_ret_code != 0:
-            logger.error('failed to build pyinstaller bootloader')
-            sys.exit(1)
-
-        os.chdir(pyinstaller_directory)
-        install_ret_code = subprocess.call(
-            f'uv pip install --python "{sys.executable}" "pyinstaller @ ."',
-            shell=True,
-        )
-        if install_ret_code != 0:
-            logger.error('failed to install pyinstaller')
-            sys.exit(1)
-
     def __sanity_check(self) -> None:
         os.chdir(self.__storage.working_directory)
         ret_code = subprocess.call(
@@ -999,23 +943,15 @@ class BackendBuilder:
 
     @log_group('Pyinstaller')
     def __install_pyinstaller(self) -> None:
-        """
-        Installs PyInstaller.
+        """Installs PyInstaller from its wheel.
 
-        On x86_64 systems except the macOS CI runner it will install
-        from pip since it already contains pre-built bootloaders for the systems.
-
-        For other systems it will checkout from source and build the bootloader
-        for the system in question.
+        The wheels carry prebuilt bootloaders for every platform packaging supports: linux and
+        windows x86_64, linux aarch64 and a macOS universal2 one (macOS 10.13 and later) that
+        serves both arm64 and x86_64. Debug-symbol builds therefore get a stripped bootloader.
         """
-        if self.__env.is_x86_64() and not self.__env.is_mac_runner():
-            if self.__debug_symbols:
-                logger.info(
-                    'using prebuilt pyinstaller bootloader; rust debug symbols are enabled',
-                )
-            self.pip_install(f'pyinstaller=={pyinstaller_version}')
-        else:
-            self.__build_pyinstaller_bootloader(pyinstaller_version)
+        if self.__debug_symbols:
+            logger.info('using prebuilt pyinstaller bootloader; rust debug symbols are enabled')
+        self.pip_install(f'pyinstaller=={pyinstaller_version}')
 
 
 class FrontendBuilder:
