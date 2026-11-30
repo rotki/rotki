@@ -199,13 +199,14 @@ class DBAddressbook:
     ) -> str | None:
         """
         Returns the name for the specified address and blockchain.
-        It will search for the pair of address and the exact blockchain (or null).
-        If it's not found, it will search for the pair of address
-        with blockchain=NULL (meaning, for all chains).
+        It will search for the pair of address and the exact blockchain.
+        If it's not found, it will search for the pair of address with the
+        ecosystem key as blockchain (meaning, for all chains of that ecosystem).
         Otherwise, it will return None.
 
-        The `ORDER BY` part on the query is to prioritize the one with exact blockchain
-        instead of the NULL one.
+        The `ORDER BY` part on the query prioritizes the exact blockchain entry over the
+        ecosystem one. It must not sort on the blockchain value itself, since the ecosystem
+        key (TYPE_EVMLIKE etc.) sorts alphabetically after most chain values.
         """
         with self.read_ctx(book_type) as read_cursor:
             try:
@@ -217,10 +218,11 @@ class DBAddressbook:
                 return None
 
             read_cursor.execute(
-                'SELECT name FROM address_book WHERE address=? AND (blockchain IS ? OR blockchain IS ?) ORDER BY blockchain DESC',  # noqa: E501
+                'SELECT name FROM address_book WHERE address=? AND (blockchain IS ? OR blockchain IS ?) ORDER BY blockchain IS ? ASC',  # noqa: E501
                 (
                     chain_address.address,
                     chain_address.blockchain.value if chain_address.blockchain is not None else ecosystem_key,  # noqa: E501
+                    ecosystem_key,
                     ecosystem_key,
                 ),
             )
