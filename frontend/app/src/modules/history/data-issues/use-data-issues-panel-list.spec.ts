@@ -23,6 +23,10 @@ vi.mock(import('@/modules/assets/api/use-asset-spam-prediction-api'), async impo
   useAssetSpamPredictionApi: (): { predictSpam: typeof predictSpam } => ({ predictSpam }),
 }));
 
+vi.mock('@/modules/assets/spam/use-spam-token-trust', async () => ({
+  useSpamTokenTrust: (await import('@test/utils/mocks/spam-token-trust')).createSpamTokenTrustMock().useSpamTokenTrust,
+}));
+
 vi.mock('@/modules/history/data-issues/use-data-issues', () => ({
   useDataIssues: (): Record<string, unknown> => ({ fetchData }),
 }));

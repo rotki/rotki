@@ -1,10 +1,12 @@
 import type { AssetWithResolutionStatus } from '@/modules/assets/use-asset-info-retrieval';
 import { createMock } from '@test/utils/create-mock';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ref } from 'vue';
 import { isCuratedAssetInfo, useSpamTokenTrust } from './use-spam-token-trust';
 
-const { getAssetInfo, isAssetWhitelisted } = vi.hoisted(() => ({
+const { getAssetInfo, isAssetInfoLoading, isAssetWhitelisted } = vi.hoisted(() => ({
   getAssetInfo: vi.fn<(identifier: string | undefined) => AssetWithResolutionStatus | null>(),
+  isAssetInfoLoading: vi.fn<(identifier: string) => boolean>(),
   isAssetWhitelisted: vi.fn<(identifier: string) => boolean>(),
 }));
 
@@ -13,7 +15,7 @@ vi.mock('@/modules/assets/use-assets-store', () => ({
 }));
 
 vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
-  useAssetInfoRetrieval: (): object => ({ getAssetInfo }),
+  useAssetInfoRetrieval: (): object => ({ getAssetInfo, isAssetInfoLoading }),
 }));
 
 function assetInfo(overrides: Partial<AssetWithResolutionStatus> = {}): AssetWithResolutionStatus {
@@ -53,6 +55,7 @@ describe('useSpamTokenTrust', () => {
     vi.clearAllMocks();
     isAssetWhitelisted.mockReturnValue(false);
     getAssetInfo.mockReturnValue(null);
+    isAssetInfoLoading.mockReturnValue(false);
   });
 
   it.each([undefined, null, ''])('should return false without querying stores when identifier is %s', (identifier) => {
@@ -94,5 +97,77 @@ describe('useSpamTokenTrust', () => {
     const { isTrustedForSpamDisplay } = useSpamTokenTrust();
 
     expect(isTrustedForSpamDisplay('eip155:1/erc20:0xUncurated')).toBe(false);
+  });
+
+  describe('useTokensToAssess', () => {
+    const WHITELISTED = 'eip155:1/erc20:0xWhitelisted';
+    const CURATED = 'eip155:1/erc20:0xCurated';
+    const UNCURATED = 'eip155:1/erc20:0xUncurated';
+    const UNKNOWN = 'eip155:1/erc20:0xUnknown';
+    const LOADING_A = 'eip155:1/erc20:0xLoadingA';
+    const LOADING_B = 'eip155:1/erc20:0xLoadingB';
+
+    const loading = ref<Set<string>>(new Set());
+
+    beforeEach(() => {
+      loading.value = new Set();
+      isAssetWhitelisted.mockImplementation(identifier => identifier === WHITELISTED);
+      getAssetInfo.mockImplementation((identifier) => {
+        if (identifier === CURATED)
+          return assetInfo({ coingecko: 'aave', identifier });
+        if (identifier === UNCURATED)
+          return assetInfo({ identifier });
+        return assetInfo({ identifier, resolved: false });
+      });
+      isAssetInfoLoading.mockImplementation(identifier => loading.value.has(identifier));
+    });
+
+    it('should select untrusted tokens, including one whose lookup settled without metadata', () => {
+      const { useTokensToAssess } = useSpamTokenTrust();
+      const tokens = useTokensToAssess([
+        { identifier: WHITELISTED },
+        { identifier: CURATED },
+        { identifier: UNCURATED },
+        { identifier: UNKNOWN },
+      ]);
+
+      expect(tokens.value).toStrictEqual([{ identifier: UNCURATED }, { identifier: UNKNOWN }]);
+    });
+
+    it('should check every candidate while loading, so all lookups are queued together', () => {
+      loading.value = new Set([LOADING_A, LOADING_B]);
+      const { useTokensToAssess } = useSpamTokenTrust();
+      const tokens = useTokensToAssess([{ identifier: LOADING_A }, { identifier: LOADING_B }]);
+
+      expect(tokens.value).toStrictEqual([]);
+      expect(isAssetInfoLoading).toHaveBeenCalledWith(LOADING_A);
+      expect(isAssetInfoLoading).toHaveBeenCalledWith(LOADING_B);
+    });
+
+    it('should hold the previous selection while a newly added candidate is loading', () => {
+      const candidates = ref<{ identifier: string }[]>([{ identifier: UNCURATED }]);
+      const { useTokensToAssess } = useSpamTokenTrust();
+      const tokens = useTokensToAssess(candidates);
+
+      expect(tokens.value).toStrictEqual([{ identifier: UNCURATED }]);
+
+      loading.value = new Set([LOADING_A]);
+      candidates.value = [...candidates.value, { identifier: LOADING_A }];
+
+      expect(tokens.value).toStrictEqual([{ identifier: UNCURATED }]);
+
+      loading.value = new Set();
+
+      expect(tokens.value).toStrictEqual([{ identifier: UNCURATED }, { identifier: LOADING_A }]);
+    });
+
+    it('should not wait on a loading token that is already whitelisted', () => {
+      isAssetWhitelisted.mockReturnValue(true);
+      loading.value = new Set([LOADING_A]);
+      const { useTokensToAssess } = useSpamTokenTrust();
+
+      expect(useTokensToAssess([{ identifier: LOADING_A }]).value).toStrictEqual([]);
+      expect(isAssetInfoLoading).not.toHaveBeenCalled();
+    });
   });
 });

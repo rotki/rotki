@@ -16,24 +16,21 @@ import ReconciliationTable from '@/modules/history/reconciliation/components/Rec
 import { accountKeyOf } from '@/modules/history/reconciliation/use-reconciliation-rows';
 import { createRuiPlugin } from '@/plugins/rui';
 
-const { predictSpam, trustedAssets } = await vi.hoisted(async () => {
-  const { ref } = await import('vue');
+const { predictSpam, trust } = await vi.hoisted(async () => {
+  const { createSpamTokenTrustMock } = await import('@test/utils/mocks/spam-token-trust');
   return {
     predictSpam: vi.fn<(tokens: SpamPredictionToken[]) => Promise<SpamPredictionResponse>>(),
-    trustedAssets: ref<Set<string>>(new Set()),
+    trust: createSpamTokenTrustMock(),
   };
 });
+const { pending: pendingAssets, trusted: trustedAssets } = trust;
 
 vi.mock(import('@/modules/assets/api/use-asset-spam-prediction-api'), async importOriginal => ({
   ...await importOriginal(),
   useAssetSpamPredictionApi: (): { predictSpam: typeof predictSpam } => ({ predictSpam }),
 }));
 
-vi.mock('@/modules/assets/spam/use-spam-token-trust', () => ({
-  useSpamTokenTrust: (): { isTrustedForSpamDisplay: (asset?: string | null) => boolean } => ({
-    isTrustedForSpamDisplay: (asset?: string | null): boolean => Boolean(asset && trustedAssets.value.has(asset)),
-  }),
-}));
+vi.mock('@/modules/assets/spam/use-spam-token-trust', () => ({ useSpamTokenTrust: trust.useSpamTokenTrust }));
 
 vi.mock('@/modules/history/events/mapping/use-history-event-counterparty-mappings', () => ({
   useHistoryEventCounterpartyMappings: (): ReturnType<typeof useHistoryEventCounterpartyMappings> =>
@@ -106,6 +103,7 @@ describe('reconciliationTable', () => {
     predictSpam.mockReset();
     predictSpam.mockResolvedValue({});
     trustedAssets.value = new Set();
+    pendingAssets.value = new Set();
   });
 
   afterEach(() => {
@@ -234,9 +232,10 @@ describe('reconciliationTable', () => {
     expect(wrapper.emitted('expand')?.[1]).toStrictEqual([account]);
   });
 
-  it('should assess expanded ERC-20 buckets in quiet mode and render a dash for native or trusted assets', async () => {
+  it('should flag only untrusted ERC-20 buckets the model flags, inside the asset cell', async () => {
     beginSession();
     const token = 'eip155:1/erc20:0x6df1';
+    const notFlaggedToken = 'eip155:1/erc20:0x6df4';
     const trustedToken = 'eip155:1/erc20:0xaaaa';
     trustedAssets.value = new Set([trustedToken]);
     const prediction: SpamPrediction = {
@@ -246,14 +245,22 @@ describe('reconciliationTable', () => {
       spamProbability: 0.89,
       threshold: 0.5,
     };
-    predictSpam.mockResolvedValueOnce({ [token]: prediction });
+    predictSpam.mockResolvedValueOnce({
+      [notFlaggedToken]: { ...prediction, flagged: false, spamProbability: 0.2 },
+      [token]: prediction,
+    });
 
     const account = makeAccount(1);
     const detail: AccountDetailState = {
-      buckets: [makeBucket(token), makeBucket(trustedToken), makeBucket('ETH')],
+      buckets: [
+        makeBucket(token),
+        makeBucket(notFlaggedToken),
+        makeBucket(trustedToken),
+        makeBucket('ETH'),
+      ],
       loaded: true,
       loading: false,
-      pagination: { limit: 50, offset: 0, total: 3 },
+      pagination: { limit: 50, offset: 0, total: 4 },
       statusKey: 'all',
     };
 
@@ -279,15 +286,16 @@ describe('reconciliationTable', () => {
     });
     await flushPromises();
 
-    expect(predictSpam).toHaveBeenCalledExactlyOnceWith([{ identifier: token }]);
+    expect(predictSpam).toHaveBeenCalledExactlyOnceWith([{ identifier: token }, { identifier: notFlaggedToken }]);
+    expect(wrapper.findAll('th').map(th => th.text())).not.toContain('spam_estimate.label');
     const hints = wrapper.findAllComponents(SpamAssessmentHint);
     expect(hints).toHaveLength(1);
     expect(hints[0].props('assessment')).toStrictEqual({ prediction, status: 'ready' });
+    expect(hints[0].props('standalone')).toBe(true);
     expect(hints[0].props('quiet')).toBe(true);
-    expect(wrapper.text()).toContain('data_issues.reconciliation.no_value');
   });
 
-  it('should show an unavailable notice and dashes when spam predictions fail, and keep unsupported hints visible', async () => {
+  it('should show an unavailable notice and no chips when spam predictions fail or are unsupported', async () => {
     beginSession();
     const unsupportedToken = 'eip155:1/erc20:0x6df2';
     const unavailableToken = 'eip155:1/erc20:0x6df3';
@@ -334,9 +342,9 @@ describe('reconciliationTable', () => {
     });
     await flushPromises();
 
+    expect(predictSpam).toHaveBeenCalledExactlyOnceWith([{ identifier: unsupportedToken }]);
     expect(wrapper.find('[data-testid="reconciliation-spam-unavailable"]').exists()).toBe(false);
-    expect(wrapper.findComponent(SpamAssessmentHint).props('assessment')).toStrictEqual({ status: 'unsupported' });
-    expect(wrapper.findComponent(SpamAssessmentHint).props('quiet')).toBe(true);
+    expect(wrapper.findAllComponents(SpamAssessmentHint)).toHaveLength(0);
 
     await wrapper.setProps({
       accounts: [account2],
@@ -347,6 +355,5 @@ describe('reconciliationTable', () => {
 
     expect(wrapper.get('[data-testid="reconciliation-spam-unavailable"]').text()).toBe('spam_estimate.unavailable_notice');
     expect(wrapper.findAllComponents(SpamAssessmentHint)).toHaveLength(0);
-    expect(wrapper.text()).toContain('data_issues.reconciliation.no_value');
   });
 });

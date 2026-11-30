@@ -67,10 +67,8 @@ interface UseDataIssuesSpamAssessmentsReturn {
 export function useDataIssuesSpamAssessments(
   issues: MaybeRefOrGetter<readonly DataIssue[]>,
 ): UseDataIssuesSpamAssessmentsReturn {
-  const { isTrustedForSpamDisplay } = useSpamTokenTrust();
-  const spamTokens = computed<SpamPredictionToken[]>(() =>
-    toDataIssueSpamTokens(toValue(issues)).filter(token => !isTrustedForSpamDisplay(token.identifier)),
-  );
+  const { isTrustedForSpamDisplay, useTokensToAssess } = useSpamTokenTrust();
+  const spamTokens = useTokensToAssess(() => toDataIssueSpamTokens(toValue(issues)));
   const { assessments: rawAssessments, status } = useSpamAssessments(spamTokens);
 
   const assessments = computed<Record<string, SpamAssessment>>(() =>

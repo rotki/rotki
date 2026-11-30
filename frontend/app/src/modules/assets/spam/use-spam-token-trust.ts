@@ -1,3 +1,4 @@
+import { computed, type ComputedRef, type MaybeRefOrGetter, toValue } from 'vue';
 import { type AssetWithResolutionStatus, useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 
@@ -16,6 +17,7 @@ export function isCuratedAssetInfo(info: AssetWithResolutionStatus | null | unde
 
 interface UseSpamTokenTrustReturn {
   isTrustedForSpamDisplay: (identifier?: string | null) => boolean;
+  useTokensToAssess: <T extends { identifier: string }>(candidates: MaybeRefOrGetter<readonly T[]>) => ComputedRef<T[]>;
 }
 
 /**
@@ -28,7 +30,7 @@ interface UseSpamTokenTrustReturn {
  */
 export function useSpamTokenTrust(): UseSpamTokenTrustReturn {
   const assetsStore = useAssetsStore();
-  const { getAssetInfo } = useAssetInfoRetrieval();
+  const { getAssetInfo, isAssetInfoLoading } = useAssetInfoRetrieval();
 
   const isTrustedForSpamDisplay = (identifier?: string | null): boolean => {
     if (!identifier)
@@ -37,5 +39,33 @@ export function useSpamTokenTrust(): UseSpamTokenTrustReturn {
     return assetsStore.isAssetWhitelisted(identifier) || isCuratedAssetInfo(getAssetInfo(identifier));
   };
 
-  return { isTrustedForSpamDisplay };
+  /**
+   * The untrusted candidates to send to the spam model, held at the previous selection while any
+   * candidate's metadata is still loading.
+   *
+   * @remarks
+   * Trust comes from asset metadata, which loads asynchronously and settles one key at a time.
+   * Selecting tokens as they settle would score curated tokens before the trust check can exclude
+   * them, and would send a growing request per settled key. Every candidate is still checked on
+   * each pass, so all of their lookups are queued in one batch. A lookup that settled without
+   * metadata counts as settled. Holding the previous selection keeps a row that arrives later from
+   * clearing the scores already shown.
+   */
+  function useTokensToAssess<T extends { identifier: string }>(candidates: MaybeRefOrGetter<readonly T[]>): ComputedRef<T[]> {
+    return computed<T[]>((previous) => {
+      const selected: T[] = [];
+      let loading = false;
+      for (const token of toValue(candidates)) {
+        if (isTrustedForSpamDisplay(token.identifier))
+          continue;
+        if (isAssetInfoLoading(token.identifier))
+          loading = true;
+        else
+          selected.push(token);
+      }
+      return loading ? previous ?? [] : selected;
+    });
+  }
+
+  return { isTrustedForSpamDisplay, useTokensToAssess };
 }

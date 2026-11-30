@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
-import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { type DataTableColumn, RuiButton, RuiDataTable, RuiIcon, RuiTooltip, type TablePaginationData } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
+import { isPotentialSpam, type SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import DataIssueCardActions from '@/modules/history/data-issues/components/DataIssueCardActions.vue';
@@ -59,9 +59,8 @@ function eventRouteFor(issue: DataIssue): RouteLocationRaw | undefined {
   return relatedEventRoute(issue.kind, describeIssue(issue).eventIdentifier, issue.groupIdentifier, issue.asset);
 }
 
-function isPotentialSpam(asset?: string | null): boolean {
-  const assessment = asset ? spamAssessments?.[asset] : undefined;
-  return assessment?.status === 'ready' && assessment.prediction.flagged;
+function isPotentialSpamAsset(asset?: string | null): boolean {
+  return isPotentialSpam(asset ? spamAssessments?.[asset] : undefined);
 }
 
 const headers = computed<DataTableColumn<DataIssue>[]>(() => [
@@ -110,7 +109,7 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => [
         >
           <AssetDetails :asset="row.asset" />
           <SpamAssessmentHint
-            v-if="isPotentialSpam(row.asset)"
+            v-if="isPotentialSpamAsset(row.asset)"
             :assessment="spamAssessments?.[row.asset]"
             standalone
             quiet

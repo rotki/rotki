@@ -94,6 +94,7 @@ interface UseAssetInfoRetrievalReturn {
   getAssetContractInfo: PlainAssetContractInfoReturn;
   getAssetField: (identifier: string | undefined, field: AssetStringField, options?: AssetResolutionOptions) => string;
   getAssetInfo: PlainAssetInfoReturn;
+  isAssetInfoLoading: (identifier: string) => boolean;
   refetchAssetInfo: (key: string) => void;
   useAssetContractInfo: AssetContractInfoReturn;
   useAssetField: (identifier: MaybeRefOrGetter<string | undefined>, field: AssetStringField, options?: MaybeRefOrGetter<AssetResolutionOptions>) => ComputedRef<string>;
@@ -103,7 +104,7 @@ interface UseAssetInfoRetrievalReturn {
 export function useAssetInfoRetrieval(): UseAssetInfoRetrievalReturn {
   const { t } = useI18n({ useScope: 'global' });
   const { assetSearch: assetSearchCaller, erc20details } = useAssetInfoApi();
-  const { fetchedAssetCollections, queueIdentifier, resolve: resolveAsset } = useAssetInfoCache();
+  const { fetchedAssetCollections, getIsPending, queueIdentifier, resolve: resolveAsset } = useAssetInfoCache();
   const { cancelActivity, submitTask } = useNativeTask();
   const { cancelTaskById } = useTaskHandler();
 
@@ -141,6 +142,18 @@ export function useAssetInfoRetrieval(): UseAssetInfoRetrievalReturn {
       identifier: key,
       resolved: !!data,
     };
+  };
+
+  /**
+   * Whether the asset's info is still being fetched, as opposed to cached or settled without data.
+   *
+   * @remarks
+   * Reads the cache under the same associated key `getAssetInfo` uses, and queues the lookup if it
+   * is not cached yet, so a first call on a cold key answers `true`.
+   */
+  const isAssetInfoLoading = (identifier: string): boolean => {
+    const info = getAssetInfo(identifier);
+    return !info?.resolved && getIsPending(info?.identifier ?? identifier);
   };
 
   const useAssetInfo: AssetInfoReturn = (
@@ -312,6 +325,7 @@ export function useAssetInfoRetrieval(): UseAssetInfoRetrievalReturn {
     getAssetContractInfo,
     getAssetField,
     getAssetInfo,
+    isAssetInfoLoading,
     refetchAssetInfo: queueIdentifier,
     useAssetContractInfo,
     useAssetField,

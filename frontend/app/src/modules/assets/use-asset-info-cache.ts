@@ -20,6 +20,7 @@ interface UseAssetInfoCacheReturn {
   deleteCacheKey: (key: string) => void;
   fetchedAssetCollections: ShallowRef<Record<string, AssetCollection>>;
   getAssetMappingHandler: (identifiers: string[]) => Promise<AssetMap | undefined>;
+  getIsPending: ReturnType<typeof createItemCache<AssetInfo>>['getIsPending'];
   isPending: ReturnType<typeof createItemCache<AssetInfo>>['isPending'];
   queueIdentifier: (key: string) => void;
   reset: () => void;
@@ -86,7 +87,7 @@ export const useAssetInfoCache = createSharedComposable((): UseAssetInfoCacheRet
     }
   };
 
-  const { cache, deleteCacheKey, isPending, queueIdentifier, reset, resolve } = createItemCache<AssetInfo>(
+  const { cache, deleteCacheKey, getIsPending, isPending, queueIdentifier, reset, resolve } = createItemCache<AssetInfo>(
     async (keys: string[]) => {
       const response = await fetchForCache(keys);
       return function* (): Generator<{ item: AssetInfo; key: string }, void> {
@@ -118,6 +119,7 @@ export const useAssetInfoCache = createSharedComposable((): UseAssetInfoCacheRet
     deleteCacheKey,
     fetchedAssetCollections,
     getAssetMappingHandler,
+    getIsPending,
     isPending,
     queueIdentifier,
     reset,

@@ -7,24 +7,21 @@ import { beginSession, endSession } from '@/modules/core/session/session-lifecyc
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import { toDataIssueSpamTokens, useDataIssuesSpamAssessments } from '@/modules/history/data-issues/use-data-issues-spam-assessments';
 
-const { predictSpam, trustedAssets } = await vi.hoisted(async () => {
-  const { ref: vueRef } = await import('vue');
+const { predictSpam, trust } = await vi.hoisted(async () => {
+  const { createSpamTokenTrustMock } = await import('@test/utils/mocks/spam-token-trust');
   return {
     predictSpam: vi.fn<(tokens: SpamPredictionToken[]) => Promise<SpamPredictionResponse>>(),
-    trustedAssets: vueRef<Set<string>>(new Set()),
+    trust: createSpamTokenTrustMock(),
   };
 });
+const { pending: pendingAssets, trusted: trustedAssets } = trust;
 
 vi.mock(import('@/modules/assets/api/use-asset-spam-prediction-api'), async importOriginal => ({
   ...await importOriginal(),
   useAssetSpamPredictionApi: (): { predictSpam: typeof predictSpam } => ({ predictSpam }),
 }));
 
-vi.mock('@/modules/assets/spam/use-spam-token-trust', () => ({
-  useSpamTokenTrust: (): { isTrustedForSpamDisplay: (asset?: string | null) => boolean } => ({
-    isTrustedForSpamDisplay: (asset?: string | null): boolean => Boolean(asset && trustedAssets.value.has(asset)),
-  }),
-}));
+vi.mock('@/modules/assets/spam/use-spam-token-trust', () => ({ useSpamTokenTrust: trust.useSpamTokenTrust }));
 
 const TOKEN_A = 'eip155:1/erc20:0x1111111111111111111111111111111111111111';
 const TOKEN_B = 'eip155:137/erc20:0x2222222222222222222222222222222222222222';
@@ -94,6 +91,7 @@ describe('useDataIssuesSpamAssessments', () => {
     beginSession();
     predictSpam.mockReset();
     trustedAssets.value = new Set();
+    pendingAssets.value = new Set();
   });
 
   afterEach(() => {
@@ -145,5 +143,57 @@ describe('useDataIssuesSpamAssessments', () => {
 
     expect(assessments.value).toStrictEqual({});
     expect(getSpamAssessment(TOKEN_B)).toBeUndefined();
+  });
+
+  it('should hold back tokens whose metadata is still loading and send only those that settle untrusted', async () => {
+    pendingAssets.value = new Set([TOKEN_A, TOKEN_B]);
+    predictSpam.mockResolvedValueOnce({ [TOKEN_B]: FLAGGED_PREDICTION });
+    const issues = ref<DataIssue[]>([
+      createIssue({ asset: TOKEN_A, id: 1 }),
+      createIssue({ asset: TOKEN_B, id: 2 }),
+    ]);
+
+    const scope = effectScope();
+    scopes.push(scope);
+    const { getSpamAssessment } = scope.run(() => useDataIssuesSpamAssessments(issues))!;
+    await flushPromises();
+
+    expect(predictSpam).not.toHaveBeenCalled();
+
+    trustedAssets.value = new Set([TOKEN_A]);
+    pendingAssets.value = new Set();
+    await flushPromises();
+
+    expect(predictSpam).toHaveBeenCalledExactlyOnceWith([{ identifier: TOKEN_B }]);
+    expect(getSpamAssessment(TOKEN_A)).toBeUndefined();
+    expect(getSpamAssessment(TOKEN_B)).toStrictEqual({ prediction: FLAGGED_PREDICTION, status: 'ready' });
+  });
+
+  it('should keep shown scores while a newly added token is still loading, then send only that token', async () => {
+    predictSpam.mockResolvedValueOnce({ [TOKEN_A]: FLAGGED_PREDICTION });
+    const issues = ref<DataIssue[]>([createIssue({ asset: TOKEN_A, id: 1 })]);
+
+    const scope = effectScope();
+    scopes.push(scope);
+    const { getSpamAssessment } = scope.run(() => useDataIssuesSpamAssessments(issues))!;
+    await flushPromises();
+
+    expect(predictSpam).toHaveBeenCalledTimes(1);
+
+    pendingAssets.value = new Set([TOKEN_B]);
+    issues.value = [...issues.value, createIssue({ asset: TOKEN_B, id: 2 })];
+    await flushPromises();
+
+    expect(predictSpam).toHaveBeenCalledTimes(1);
+    expect(getSpamAssessment(TOKEN_A)).toStrictEqual({ prediction: FLAGGED_PREDICTION, status: 'ready' });
+
+    predictSpam.mockResolvedValueOnce({ [TOKEN_B]: FLAGGED_PREDICTION });
+    pendingAssets.value = new Set();
+    await flushPromises();
+
+    expect(predictSpam).toHaveBeenCalledTimes(2);
+    expect(predictSpam).toHaveBeenLastCalledWith([{ identifier: TOKEN_B }]);
+    expect(getSpamAssessment(TOKEN_A)).toStrictEqual({ prediction: FLAGGED_PREDICTION, status: 'ready' });
+    expect(getSpamAssessment(TOKEN_B)).toStrictEqual({ prediction: FLAGGED_PREDICTION, status: 'ready' });
   });
 });
