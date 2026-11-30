@@ -128,6 +128,12 @@ jobs:
     uses: $/.github/workflows/task_package.yml
     with:
       release: true
+    secrets:
+      CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
+      CERTIFICATE_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
+      IDENTITY: ${{ secrets.IDENTITY }}
+      APPLEID: ${{ secrets.APPLEID }}
+      APPLEIDPASS: ${{ secrets.APPLEIDPASS }}
     permissions:
       id-token: write  # sign the build provenance attestation
       attestations: write  # store the attestation

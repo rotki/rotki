@@ -13,6 +13,22 @@ on:
           workflow artifacts.
         type: boolean
         default: false
+    # The macOS signing secrets live on the macos_sign environment. A called workflow only sees
+    # the secrets its caller passes, so without these the macOS job built unsigned and skipped
+    # notarization. The callers pass them from their own context, where they are empty because
+    # the caller job has no environment; the macos job's `environment: macos_sign` then supplies
+    # the real values, since an environment secret takes precedence over a passed one.
+    secrets:
+      CERTIFICATE_OSX_APPLICATION:
+        required: false
+      CERTIFICATE_PASSWORD:
+        required: false
+      IDENTITY:
+        required: false
+      APPLEID:
+        required: false
+      APPLEIDPASS:
+        required: false
 
 # No permissions block, here or on the jobs: they take the calling job's grant, which is read-only
 # for dev builds and adds the release upload and attestation scopes for a release. A block here
