@@ -644,7 +644,10 @@ class BackendBuilder:
 
         :param what: anything that goes after uv pip install
         """
-        base_command = 'uv pip install '
+        # Install into the environment running this script, the one `uv sync --locked` filled.
+        # Without --python, uv pip follows UV_PYTHON, which the macOS CI points at the framework
+        # Python, and resolves every dependency there afresh, ignoring uv.lock.
+        base_command = f'uv pip install --python "{sys.executable}" '
         if use_pep_517 is False:
             base_command += '--no-use-pep517 '
         if (uv_platform := self.__env.uv_python_platform()) is not None:
@@ -704,7 +707,10 @@ class BackendBuilder:
             sys.exit(1)
 
         os.chdir(pyinstaller_directory)
-        install_ret_code = subprocess.call('uv pip install "pyinstaller @ ."', shell=True)
+        install_ret_code = subprocess.call(
+            f'uv pip install --python "{sys.executable}" "pyinstaller @ ."',
+            shell=True,
+        )
         if install_ret_code != 0:
             logger.error('failed to install pyinstaller')
             sys.exit(1)
