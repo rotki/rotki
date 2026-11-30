@@ -266,6 +266,9 @@ describe('history pnl report page', () => {
     expect(errorWithSummaryWrapper.get('[data-testid="pnl-export-csv-button"]').attributes('disabled')).toBeDefined();
     expect(await exportTooltipText(errorWithSummaryWrapper)).toContain('history.pnl.actions.export_disabled_error');
     expect(errorWithSummaryWrapper.get('[data-testid="pnl-report-error"]').text()).toContain('Period query failed');
+    expect(errorWithSummaryWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
+    expect(errorWithSummaryWrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(false);
+    expect(errorWithSummaryWrapper.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
   });
 
   it('should show error alert with message content when summary fails to load and loading indicator before first summary arrives', () => {
@@ -274,11 +277,13 @@ describe('history pnl report page', () => {
     const loadingWrapper = mountPage();
     expect(loadingWrapper.find('[data-testid="pnl-report-loading"]').exists()).toBe(true);
     expect(loadingWrapper.find('[data-testid="pnl-report-reloading"]').exists()).toBe(false);
+    expect(loadingWrapper.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
 
     set(loadingRef, false);
     set(errorRef, 'Backend offline');
     const errorWrapper = mountPage();
     expect(errorWrapper.get('[data-testid="pnl-report-error"]').text()).toContain('history.pnl.error');
     expect(errorWrapper.get('[data-testid="pnl-report-error"]').text()).toContain('Backend offline');
+    expect(errorWrapper.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
   });
 });

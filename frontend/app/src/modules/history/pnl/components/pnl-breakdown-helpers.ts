@@ -131,7 +131,7 @@ const UTC_MONTH_FORMATTER = new Intl.DateTimeFormat('en', {
 });
 
 export function isPnlEventCategory(value: string): value is PnlEventCategory {
-  return value in CATEGORY_META;
+  return Object.hasOwn(CATEGORY_META, value);
 }
 
 /**

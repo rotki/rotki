@@ -23,6 +23,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     RuleResolver,
     classify_pnl_event_category,
     format_rule_label,
+    get_disposal_lots_and_amount,
     get_missing_lot_remainder,
     includes_lot_disposals,
     is_acquisition_or_transfer_row,
@@ -256,49 +257,15 @@ def _decode_tx_hash(
 
 
 def _get_disposal_lots_and_amount(row: CostBasisEventRow) -> tuple[list[dict[str, Any]], FVal]:
-    """Return `(disposal_lots, disposal_amount)` for a taxable spend row.
-
-    ETH2 slashing/exit-loss spends pack `loss_result.consumed` followed by `moved` principal lots
-    into `lots_consumed_json` while `proceeds`/`realized_pnl` cover only the lost ETH.
-    """
-    if (
-        row.entry_type != HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT or
-        row.direction != CostBasisDirection.SPEND.value or
-        row.is_taxable != 1 or
-        row.realized_pnl is None
-    ):
-        return row.lots_consumed, row.amount
-
-    target_loss_basis = -(
-        FVal(row.realized_pnl) + (ZERO if row.taxfree_pnl is None else FVal(row.taxfree_pnl))
+    return get_disposal_lots_and_amount(
+        entry_type=row.entry_type,
+        direction=row.direction,
+        is_taxable=row.is_taxable,
+        realized_pnl=row.realized_pnl,
+        taxfree_pnl=row.taxfree_pnl,
+        amount=row.amount,
+        lots_consumed=row.lots_consumed,
     )
-    lot_metrics = [
-        (lot, amt := FVal(lot['amount_consumed']), amt * FVal(lot['basis_per_unit']))
-        for lot in row.lots_consumed
-    ]
-    total_consumed = sum((amt for _, amt, _ in lot_metrics), start=ZERO)
-    expected_loss_amount = total_consumed - row.amount if total_consumed > row.amount else None
-
-    loss_lots: list[dict[str, Any]] = []
-    acc_basis = ZERO
-    acc_amount = ZERO
-    for idx, (lot, lot_amount, lot_basis) in enumerate(lot_metrics):
-        loss_lots.append(lot)
-        acc_basis += lot_basis
-        acc_amount += lot_amount
-        next_has_basis = idx + 1 < len(lot_metrics) and lot_metrics[idx + 1][2] > ZERO
-        basis_reached = (
-            acc_basis >= target_loss_basis if target_loss_basis > ZERO else True
-        )
-        if basis_reached and (
-            expected_loss_amount is None or
-            acc_amount >= expected_loss_amount or
-            (target_loss_basis > ZERO and next_has_basis)
-        ):
-            break
-
-    disposal_amount = acc_amount if acc_amount > ZERO else (expected_loss_amount or row.amount)
-    return loss_lots, disposal_amount
 
 
 def _compute_tax_status(
@@ -944,7 +911,9 @@ def export_pnl_report(
             download_name=zip_name,
             mimetype='application/zip',
         )
-    except OSError as e:
+    except BaseException as e:
         if temp_dir is not None:
             shutil.rmtree(temp_dir, ignore_errors=True)
-        raise CSVWriteError(f'Failed to export PnL report CSV: {e!s}') from e
+        if isinstance(e, OSError):
+            raise CSVWriteError(f'Failed to export PnL report CSV: {e!s}') from e
+        raise

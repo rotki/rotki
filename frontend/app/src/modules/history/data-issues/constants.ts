@@ -86,7 +86,7 @@ export const KIND_META: Record<IssueKind, KindMeta> = {
 const FALLBACK_KIND_META: KindMeta = { color: 'grey', icon: 'lu-circle-alert' };
 
 export function isKnownIssueKind(kind: string): kind is IssueKind {
-  return kind in KIND_META;
+  return Object.hasOwn(KIND_META, kind);
 }
 
 export function getKindMeta(kind: DataIssueKind): KindMeta {

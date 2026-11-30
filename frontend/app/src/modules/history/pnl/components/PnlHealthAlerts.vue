@@ -2,6 +2,7 @@
 import type { RouteLocationRaw } from 'vue-router';
 import type { PnlHealth } from '@/modules/history/pnl/types';
 import { RuiAlert, RuiButton, RuiIcon } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
@@ -12,14 +13,14 @@ import { ProcessingState } from '@/modules/statistics/historical-balances/use-hi
 const {
   fromTimestamp,
   health,
-  numUnpricedEvents,
+  numUnpricedEvents = 0,
   processingFailure,
   processingState,
   toTimestamp,
 } = defineProps<{
   fromTimestamp?: number;
-  health: PnlHealth;
-  numUnpricedEvents: number;
+  health?: PnlHealth;
+  numUnpricedEvents?: number;
   processingFailure?: string;
   processingState: ProcessingState;
   toTimestamp?: number;
@@ -32,14 +33,17 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' });
 const { kindLabel } = useDataIssuesFormat();
 
+const isStale = computed<boolean>(() => Boolean(health?.stale));
+const openDataIssuesTotal = computed<number>(() => health?.openDataIssues.total ?? 0);
+
 const showIncompleteInputs = computed<boolean>(() =>
-  !health.stale && (numUnpricedEvents > 0 || health.openDataIssues.total > 0));
+  Boolean(health && !health.stale && (numUnpricedEvents > 0 || health.openDataIssues.total > 0)));
 
 const showStandaloneProcessingFeedback = computed<boolean>(() =>
-  !health.stale && (processingState === ProcessingState.NOT_STARTED || processingState === ProcessingState.FAILED));
+  !get(isStale) && (processingState === ProcessingState.NOT_STARTED || processingState === ProcessingState.FAILED));
 
 const issueBreakdownText = computed<string>(() =>
-  Object.entries(health.openDataIssues.byKind)
+  Object.entries(health?.openDataIssues.byKind ?? {})
     .filter(([, count]) => count > 0)
     .map(([kind, count]) => `${count} ${kindLabel(kind)}`)
     .join(', '));
@@ -64,7 +68,7 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
 
 <template>
   <RuiAlert
-    v-if="health.stale"
+    v-if="isStale"
     type="warning"
     data-testid="pnl-stale-alert"
   >
@@ -150,12 +154,12 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
         </div>
 
         <div
-          v-if="health.openDataIssues.total > 0"
+          v-if="openDataIssuesTotal > 0"
           class="flex flex-wrap items-center justify-between gap-2"
           data-testid="pnl-data-issues-row"
         >
           <span>
-            {{ t('history.pnl.health.open_data_issues', { breakdown: issueBreakdownText, count: health.openDataIssues.total }, health.openDataIssues.total) }}
+            {{ t('history.pnl.health.open_data_issues', { breakdown: issueBreakdownText, count: openDataIssuesTotal }, openDataIssuesTotal) }}
           </span>
           <RouterLink
             :to="dataIssuesRoute"

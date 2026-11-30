@@ -350,6 +350,60 @@ def _is_fiat_asset(asset_identifier: str, cache: dict[str, bool]) -> bool:
     return is_fiat
 
 
+def get_disposal_lots_and_amount(
+        entry_type: HistoryBaseEntryType,
+        direction: str,
+        is_taxable: int,
+        realized_pnl: str | None,
+        taxfree_pnl: str | None,
+        amount: FVal,
+        lots_consumed: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], FVal]:
+    """Return `(disposal_lots, disposal_amount)` for a taxable spend row.
+
+    ETH2 slashing/exit-loss spends pack `loss_result.consumed` followed by `moved` principal lots
+    into `lots_consumed_json` while `proceeds`/`realized_pnl` cover only the lost ETH.
+    """
+    if (
+        entry_type != HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT or
+        direction != CostBasisDirection.SPEND.value or
+        is_taxable != 1 or
+        realized_pnl is None
+    ):
+        return lots_consumed, amount
+
+    target_loss_basis = -(
+        FVal(realized_pnl) + (ZERO if taxfree_pnl is None else FVal(taxfree_pnl))
+    )
+    lot_metrics = [
+        (lot, amt := FVal(lot['amount_consumed']), amt * FVal(lot['basis_per_unit']))
+        for lot in lots_consumed
+    ]
+    total_consumed = sum((amt for _, amt, _ in lot_metrics), start=ZERO)
+    expected_loss_amount = total_consumed - amount if total_consumed > amount else None
+
+    loss_lots: list[dict[str, Any]] = []
+    acc_basis = ZERO
+    acc_amount = ZERO
+    for idx, (lot, lot_amount, lot_basis) in enumerate(lot_metrics):
+        loss_lots.append(lot)
+        acc_basis += lot_basis
+        acc_amount += lot_amount
+        next_has_basis = idx + 1 < len(lot_metrics) and lot_metrics[idx + 1][2] > ZERO
+        basis_reached = (
+            acc_basis >= target_loss_basis if target_loss_basis > ZERO else True
+        )
+        if basis_reached and (
+            expected_loss_amount is None or
+            acc_amount >= expected_loss_amount or
+            (target_loss_basis > ZERO and next_has_basis)
+        ):
+            break
+
+    disposal_amount = acc_amount if acc_amount > ZERO else (expected_loss_amount or amount)
+    return loss_lots, disposal_amount
+
+
 def get_missing_lot_remainder(
         asset_identifier: str,
         event_amount: FVal,
@@ -790,29 +844,45 @@ def query_pnl_report_summary(
                     consumed_lots = (
                         json.loads(row.lots_consumed_or_json) if row.lots_consumed_or_json else []
                     )
-                lots_consumed_count += len(consumed_lots)
-                taxfree_lots_count += sum(
-                    1 for lot in consumed_lots if not lot.get('taxable', True)
+                event_amount = (
+                    row.amount_or_raw
+                    if isinstance(row.amount_or_raw, FVal) else FVal(row.amount_or_raw)
                 )
-                if not is_unpriced and includes_lot_disposals(
-                    rule=rule,
-                    proceeds=row.proceeds_raw,
+                disposal_lots, _ = get_disposal_lots_and_amount(
+                    entry_type=row.entry_type,
+                    direction=row.direction,
+                    is_taxable=row.is_taxable,
                     realized_pnl=row.realized_pnl_raw,
                     taxfree_pnl=row.taxfree_pnl_raw,
-                    basis_removed=row.basis_removed_raw,
-                ):
-                    lot_disposals_count += len(consumed_lots)
-                    event_amount = (
-                        row.amount_or_raw
-                        if isinstance(row.amount_or_raw, FVal) else FVal(row.amount_or_raw)
-                    )
-                    missing_remainder = get_missing_lot_remainder(
-                        asset_identifier=row.asset,
-                        event_amount=event_amount,
-                        consumed_lots=consumed_lots,
+                    amount=event_amount,
+                    lots_consumed=consumed_lots,
+                )
+                lots_consumed_count += len(disposal_lots)
+                taxfree_lots_count += sum(
+                    1 for lot in disposal_lots if not lot.get('taxable', True)
+                )
+                if (
+                    not is_unpriced and
+                    row.proceeds_raw is not None and
+                    includes_lot_disposals(
                         rule=rule,
-                        fiat_cache=fiat_cache,
-                        counts_cost_basis=True,
+                        proceeds=row.proceeds_raw,
+                        realized_pnl=row.realized_pnl_raw,
+                        taxfree_pnl=row.taxfree_pnl_raw,
+                        basis_removed=row.basis_removed_raw,
+                    )
+                ):
+                    lot_disposals_count += len(disposal_lots)
+                    missing_remainder = (
+                        ZERO if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT
+                        else get_missing_lot_remainder(
+                            asset_identifier=row.asset,
+                            event_amount=event_amount,
+                            consumed_lots=disposal_lots,
+                            rule=rule,
+                            fiat_cache=fiat_cache,
+                            counts_cost_basis=True,
+                        )
                     )
                     if missing_remainder > ZERO:
                         lot_disposals_count += 1

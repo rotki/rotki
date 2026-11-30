@@ -204,17 +204,17 @@ function openExportDialog(): void {
         data-testid="pnl-report-reloading"
       />
 
-      <template v-if="summary">
-        <PnlHealthAlerts
-          :health="summary.health"
-          :num-unpriced-events="summary.totals.numUnpricedEvents"
-          :processing-state="processingState"
-          :processing-failure="processingFailure"
-          :from-timestamp="filter.fromTimestamp"
-          :to-timestamp="filter.toTimestamp"
-          @process-now="processNow()"
-        />
+      <PnlHealthAlerts
+        :health="error ? undefined : summary?.health"
+        :num-unpriced-events="error ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
+        :processing-state="processingState"
+        :processing-failure="processingFailure"
+        :from-timestamp="filter.fromTimestamp"
+        :to-timestamp="filter.toTimestamp"
+        @process-now="processNow()"
+      />
 
+      <template v-if="summary && !error">
         <div
           v-if="isEmptyPeriod"
           class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
