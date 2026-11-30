@@ -700,8 +700,15 @@ class BackendBuilder:
 
     @log_group('backend_build')
     def build(self) -> None:
+        """Builds the python backend and the rust binaries, then checks them together."""
+        self.build_python()
+        self.build_rust()
+        self.check_binaries()
+
+    @log_group('python build')
+    def build_python(self) -> None:
         """
-        Packages the backend using PyInstaller and creates the rust binary
+        Packages the backend with PyInstaller and zips it into dist/
         """
         # When packaging on macOS one of the dependencies will try to access
         # GITHUB_REF during pip install and will throw an error. For this reason
@@ -717,7 +724,6 @@ class BackendBuilder:
         win = self.__win
         if win is not None:
             win.setup_miniupnpc()
-        macos_target = self.__env.macos_deployment_target() if mac is not None else None
 
         os.chdir(self.__storage.working_directory)
         self.pip_install('.', use_pep_517=True)
@@ -728,21 +734,31 @@ class BackendBuilder:
         if mac is not None:
             mac.import_signing_certificates()
 
-        self.__create_rust_binary()
-        self.__create_starling_binary()
         self.__install_pyinstaller()
         self.__sanity_check()
         self.__package()
-
-        if mac is not None and macos_target is not None:
-            self.__check_macos_floor(macos_target)
-
-        if win is not None:
-            self.__check_windows_resources()
-
         self.__move_to_dist()
+
+    @log_group('rust build')
+    def build_rust(self) -> None:
+        """
+        Builds the colibri and starling binaries and copies them to dist/
+        """
+        self.__env.sanity_check()
+        self.__create_rust_binary()
+        self.__create_starling_binary()
         self._move_colibri_to_dist()
         self._move_starling_to_dist()
+
+    def check_binaries(self) -> None:
+        """
+        Runs the platform checks that need the backend, colibri and starling side by side
+        """
+        if self.__mac is not None:
+            self.__check_macos_floor(self.__env.macos_deployment_target())
+
+        if self.__win is not None:
+            self.__check_windows_resources()
 
     @staticmethod
     def __rust_add_target(target: str) -> None:
@@ -961,12 +977,14 @@ class FrontendBuilder:
             env: Environment,
             mac: MacPackaging | None,
             win: WindowsPackaging | None,
+            prebuilt: bool = False,
     ):
         self.__storage = storage
         self.__frontend_directory = storage.working_directory / 'frontend'
         self.__env = env
         self.__mac = mac
         self.__win = win
+        self.__prebuilt = prebuilt
 
     def __ensure_backend_executable(self) -> None:
         backend_directory = self.__storage.backend_directory
@@ -1003,13 +1021,22 @@ class FrontendBuilder:
             self.__mac.import_signing_certificates()
             sign_env = self.__env.macos_sign_env()
 
-        # build:app is the vite build alone. `pnpm run build` adds a vue-tsc typecheck, which the
-        # PR checks already run and which took 1-3 minutes of every packaging job.
-        logger.info('Calling build')
-        ret_code = subprocess.call('pnpm run build:app', shell=True, env=frontend_env)
-        if ret_code != 0:
-            logger.error('build failed')
-            sys.exit(1)
+        if self.__prebuilt:
+            # CI builds the vite output once and hands it to every platform's packaging job,
+            # since it does not depend on the platform.
+            app_dist = self.__frontend_directory / 'app' / 'dist'
+            if not app_dist.is_dir() or not any(app_dist.iterdir()):
+                logger.error('--prebuilt-frontend was given but %s is missing or empty', app_dist)
+                sys.exit(1)
+            logger.info('using the prebuilt frontend in %s', app_dist)
+        else:
+            # build:app is the vite build alone. `pnpm run build` adds a vue-tsc typecheck,
+            # which the PR checks already run and which took 1-3 minutes of every packaging job.
+            logger.info('Calling build')
+            ret_code = subprocess.call('pnpm run build:app', shell=True, env=frontend_env)
+            if ret_code != 0:
+                logger.error('build failed')
+                sys.exit(1)
 
         package_ret_code = subprocess.call(
             'pnpm run electron:package',
@@ -1069,7 +1096,22 @@ def main() -> None:
     storage = Storage()
 
     parser = argparse.ArgumentParser(description='Build rotki')
-    parser.add_argument('--build', choices=['backend', 'frontend', 'full'], default='full')
+    parser.add_argument(
+        '--build',
+        choices=['backend', 'frontend', 'full', 'python', 'rust'],
+        default='full',
+        help=(
+            'backend is python and rust together; python and rust build one half each and do '
+            'not clean, so CI can run them as separate jobs. frontend packages the app from '
+            'whatever build/ holds.'
+        ),
+    )
+    parser.add_argument(
+        '--prebuilt-frontend',
+        action='store_true',
+        default=False,
+        help='Package frontend/app/dist as an earlier `pnpm run build:app` left it',
+    )
     parser.add_argument(
         '--clean',
         action='store_true',
@@ -1083,6 +1125,9 @@ def main() -> None:
         help='Build backend with debug symbol settings (opt-in, test builds only)',
     )
     args = parser.parse_args()
+    if args.prebuilt_frontend and args.build != 'frontend':
+        # full cleans first, which removes the prebuilt frontend/app/dist
+        parser.error('--prebuilt-frontend only works with --build frontend')
     debug_symbols = args.debug_symbols or env_var_to_bool(
         os.environ.get(BACKEND_DEBUG_SYMBOLS_ENV),
     )
@@ -1099,19 +1144,34 @@ def main() -> None:
     if environment.is_windows():
         win = WindowsPackaging(storage)
 
+    builder = BackendBuilder(
+        storage=storage,
+        env=environment,
+        mac=mac,
+        win=win,
+        debug_symbols=debug_symbols,
+    )
     if args.build in {'backend', 'full'}:
-        builder = BackendBuilder(
-            storage=storage,
-            env=environment,
-            mac=mac,
-            win=win,
-            debug_symbols=debug_symbols,
-        )
         builder.clean()
         builder.build()
+    elif args.build == 'python':
+        builder.build_python()
+    elif args.build == 'rust':
+        builder.build_rust()
+
+    if args.build == 'frontend':
+        # The backend and rust binaries may come from separate builds, so check them together
+        # here; backend and full builds already did.
+        builder.check_binaries()
 
     if args.build in {'full', 'frontend'}:
-        frontend_builder = FrontendBuilder(storage, environment, mac, win)
+        frontend_builder = FrontendBuilder(
+            storage,
+            environment,
+            mac,
+            win,
+            prebuilt=args.prebuilt_frontend,
+        )
         frontend_builder.build()
 
 
