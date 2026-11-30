@@ -2,13 +2,22 @@ import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments'
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
-import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
+import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
 import { createRuiPlugin } from '@/plugins/rui';
+
+const { markedAssets } = vi.hoisted(() => ({ markedAssets: new Set<string>() }));
+
+vi.mock('@/modules/assets/spam/use-spam-token-trust', () => ({
+  useSpamTokenTrust: (): object => ({
+    isMarkedAsSpam: (asset?: string | null): boolean => Boolean(asset && markedAssets.has(asset)),
+    isTrustedForSpamDisplay: (): boolean => false,
+  }),
+}));
 
 function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
   return {
@@ -41,6 +50,13 @@ const RuiMenu = defineComponent({
   </div>`,
 });
 
+/** Renders the slot after the symbol, where the table puts the spam label. */
+const AssetDetails = defineComponent({
+  name: 'AssetDetails',
+  props: ['asset', 'display'],
+  template: `<div><slot name="title-suffix" /></div>`,
+});
+
 function createWrapper(
   rows: DataIssue[],
   spamAssessments?: Record<string, SpamAssessment>,
@@ -50,7 +66,7 @@ function createWrapper(
     global: {
       plugins: [createPinia(), createRuiPlugin({})],
       stubs: {
-        AssetDetails: true,
+        AssetDetails,
         CounterpartyDisplay: true,
         DataIssueKindChip: true,
         DataIssueStateChip: true,
@@ -58,7 +74,7 @@ function createWrapper(
         HistoryEventAccount: true,
         LocationDisplay: true,
         RuiMenu,
-        SpamAssessmentHint: true,
+        SpamLabel: true,
       },
     },
     props: {
@@ -74,6 +90,7 @@ function createWrapper(
 describe('data-issues table', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    markedAssets.clear();
   });
 
   it('should render the protocol column between account and state', () => {
@@ -126,10 +143,12 @@ describe('data-issues table', () => {
     expect(headers).not.toContain('spam_estimate.label');
   });
 
-  it('should render an inline standalone quiet spam badge only for flagged ready assessments', () => {
+  it('should ring and label flagged estimates as likely spam and marked tokens as spam', () => {
     const flaggedToken = 'eip155:1/erc20:0x1111111111111111111111111111111111111111';
     const cleanToken = 'eip155:1/erc20:0x2222222222222222222222222222222222222222';
     const loadingToken = 'eip155:1/erc20:0x3333333333333333333333333333333333333333';
+    const markedToken = 'eip155:1/erc20:0x4444444444444444444444444444444444444444';
+    markedAssets.add(markedToken);
     const flagged: SpamAssessment = {
       prediction: {
         flagged: true,
@@ -157,6 +176,7 @@ describe('data-issues table', () => {
         createIssue({ asset: loadingToken, id: 3 }),
         createIssue({ asset: 'ETH', id: 4 }),
         createIssue({ asset: null, id: 5 }),
+        createIssue({ asset: markedToken, id: 6 }),
       ],
       {
         [cleanToken]: clean,
@@ -165,11 +185,20 @@ describe('data-issues table', () => {
       },
     );
 
-    const hints = wrapper.findAllComponents(SpamAssessmentHint);
-    expect(hints).toHaveLength(1);
-    expect(hints[0].props('assessment')).toStrictEqual(flagged);
-    expect(hints[0].props('standalone')).toBe(true);
-    expect(hints[0].props('quiet')).toBe(true);
+    const labels = wrapper.findAllComponents(SpamLabel).map(label => [label.props('assessment'), label.props('marked')]);
+    expect(labels).toStrictEqual([
+      [flagged, false],
+      [undefined, true],
+    ]);
+
+    const rings = wrapper.findAllComponents(AssetDetails).map(details => [details.props('asset'), details.props('display')?.ring]);
+    expect(rings).toStrictEqual([
+      [flaggedToken, 'warning'],
+      [cleanToken, undefined],
+      [loadingToken, undefined],
+      ['ETH', undefined],
+      [markedToken, 'error'],
+    ]);
   });
 
   it('should show a calm unavailable notice when spam prediction is unavailable', () => {

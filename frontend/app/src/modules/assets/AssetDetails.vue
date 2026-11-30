@@ -27,6 +27,10 @@ const emit = defineEmits<{
   refresh: [];
 }>();
 
+defineSlots<{
+  'title-suffix'?: () => any;
+}>();
+
 const { useAssetInfo } = useAssetInfoRetrieval();
 
 const assetDetails = useAssetInfo(() => asset, computed<AssetResolutionOptions>(() => ({
@@ -48,5 +52,12 @@ const currentAsset = computed<AssetInfoWithId>(() => ({
     :actions="actions"
     :resolution="resolution"
     @refresh="emit('refresh')"
-  />
+  >
+    <template
+      v-if="$slots['title-suffix']"
+      #title-suffix
+    >
+      <slot name="title-suffix" />
+    </template>
+  </AssetDetailsBase>
 </template>

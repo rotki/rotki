@@ -4,6 +4,7 @@ import { RuiButton, RuiIcon } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useAssetSpamEstimate } from '@/modules/assets/spam/use-asset-spam-estimate';
 import { isSpammableAssetType } from '@/modules/assets/types';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { useAssetPageNavigation } from '@/modules/assets/use-asset-page-navigation';
@@ -41,6 +42,21 @@ const isIgnoredAsset = useIsAssetIgnored(() => asset.identifier);
 const { refetchAssetInfo, useAssetContractInfo } = useAssetInfoRetrieval();
 
 const contractInfo = useAssetContractInfo(() => asset.identifier);
+
+/**
+ * Asked for only while "Mark as spam" is on offer. The menu renders lazily, so opening it is what
+ * triggers the request.
+ */
+const offersMarkAsSpam = computed<boolean>(() =>
+  !hideActions && !asset.isSpam && !get(isIgnoredAsset) && isSpammableAssetType(asset.assetType),
+);
+const { assessment: spamAssessment } = useAssetSpamEstimate(() => (get(offersMarkAsSpam) ? asset.identifier : ''));
+const spamEstimate = computed<{ flagged: boolean; percentage: number } | undefined>(() => {
+  const current = get(spamAssessment);
+  if (current?.status !== 'ready')
+    return undefined;
+  return { flagged: current.prediction.flagged, percentage: Math.round(current.prediction.spamProbability * 100) };
+});
 
 const priceUpdateTrigger = injectEventPriceUpdate();
 const canUpdatePrice = computed<boolean>(() => timestamp !== undefined && priceUpdateTrigger !== null);
@@ -216,6 +232,14 @@ defineExpose({
               />
             </template>
             {{ t('assets.action.mark_as_spam') }}
+            <span
+              v-if="spamEstimate"
+              class="ms-auto ps-3 text-caption"
+              :class="spamEstimate.flagged ? 'text-rui-warning' : 'text-rui-text-secondary'"
+              data-testid="asset-menu-spam-estimate"
+            >
+              {{ t('spam_estimate.menu_score', { percentage: spamEstimate.percentage }) }}
+            </span>
           </RuiButton>
         </template>
       </template>

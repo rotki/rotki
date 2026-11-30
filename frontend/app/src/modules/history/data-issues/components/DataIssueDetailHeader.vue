@@ -6,6 +6,8 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
+import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
+import { type SpamMarker, useSpamMarker } from '@/modules/assets/spam/use-spam-marker';
 import DataIssueKindChip from '@/modules/history/data-issues/components/DataIssueKindChip.vue';
 import DataIssueStateChip from '@/modules/history/data-issues/components/DataIssueStateChip.vue';
 import HistoryEventAccount from '@/modules/history/events/HistoryEventAccount.vue';
@@ -24,6 +26,9 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+
+const { spamMarker } = useSpamMarker();
+const marker = computed<SpamMarker | undefined>(() => (issue.asset ? spamMarker(issue.asset, spamAssessment) : undefined));
 
 const showSpamEstimate = computed<boolean>(() =>
   Boolean(issue.asset && spamAssessment && (spamAssessment.status === 'ready' || spamAssessment.status === 'unsupported')),
@@ -88,8 +93,18 @@ const showSpamEstimate = computed<boolean>(() =>
         <span class="sr-only">{{ t('common.asset') }}</span>
         <AssetDetails
           :asset="issue.asset"
-          :display="{ dense: true, inline: true, size: '20px' }"
-        />
+          :display="{ dense: true, inline: true, size: '20px', ring: marker?.ring }"
+        >
+          <template
+            v-if="marker"
+            #title-suffix
+          >
+            <SpamLabel
+              :assessment="spamAssessment"
+              :marked="marker.marked"
+            />
+          </template>
+        </AssetDetails>
       </span>
       <span
         v-if="showSpamEstimate"

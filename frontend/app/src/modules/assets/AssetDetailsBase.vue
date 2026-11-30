@@ -6,7 +6,7 @@ import { startPromise } from '@shared/utils';
 import { createReusableTemplate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { omit } from 'es-toolkit';
-import { computed, type HTMLAttributes, ref, useTemplateRef, watch } from 'vue';
+import { computed, type HTMLAttributes, onBeforeUpdate, ref, shallowRef, useTemplateRef, type VNode, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetailsMenuContent from '@/modules/assets/AssetDetailsMenuContent.vue';
 import { useAssetInfoCache } from '@/modules/assets/use-asset-info-cache';
@@ -37,6 +37,38 @@ const {
 const emit = defineEmits<{
   refresh: [];
 }>();
+
+/**
+ * Read through the returned object: the list items render inside reusable templates, where
+ * `$slots` resolves to the template's own (empty) slots, not this component's.
+ */
+const slots = defineSlots<{
+  /** Goes after the symbol, for a short status word that pairs with `display.ring`. */
+  'title-suffix'?: () => VNode[];
+}>();
+
+/**
+ * Counts this component's re-renders, so the title notices a suffix slot that arrives later.
+ *
+ * @remarks
+ * The list item renders inside the menu's activator slot, which does not re-render, and slots are
+ * not reactive. A suffix added after the first render (a spam estimate that loads late) would never
+ * show. Reading this counter in `TitleSuffix` gives the title a reactive dependency that changes
+ * whenever the parent hands over new slots.
+ */
+const renders = shallowRef<number>(0);
+onBeforeUpdate(() => {
+  set(renders, get(renders) + 1);
+});
+
+/**
+ * Renders the suffix slot through one stable component. The slot function itself is a new closure
+ * on every parent render; used as a component it would remount the suffix each time, closing a
+ * popover the user has open.
+ */
+function TitleSuffix(): VNode[] | undefined {
+  return get(renders) >= 0 ? slots['title-suffix']?.() : undefined;
+}
 
 const { t } = useI18n({ useScope: 'global' });
 
@@ -74,6 +106,7 @@ const subtitle = computed<string>(() => {
 const { navigateToDetails } = useAssetPageNavigation(() => asset.identifier, () => get(isCollectionParent));
 
 const [DefineImage, ReuseImage] = createReusableTemplate();
+const [DefineTitle, ReuseTitle] = createReusableTemplate();
 const [DefineActivator, ReuseActivator] = createReusableTemplate<{ attrs: Record<string, unknown> }>();
 
 function openMenuHandler(event: MouseEvent): void {
@@ -113,8 +146,15 @@ watch(menuOpened, (menuOpened) => {
       :show-chain="showChain"
       :force-chain="forceChain"
       :optimize-for-virtual-scroll="optimizeForVirtualScroll"
+      :ring="display?.ring"
     />
   </DefineImage>
+  <DefineTitle>
+    <span class="flex items-baseline gap-1.5 min-w-0">
+      <span class="truncate">{{ title }}</span>
+      <TitleSuffix />
+    </span>
+  </DefineTitle>
   <DefineActivator #default="{ attrs }">
     <ReuseImage
       v-if="iconOnly"
@@ -139,6 +179,9 @@ watch(menuOpened, (menuOpened) => {
       >
         <template #avatar>
           <ReuseImage />
+        </template>
+        <template #title>
+          <ReuseTitle />
         </template>
       </ListItem>
 
@@ -179,6 +222,9 @@ watch(menuOpened, (menuOpened) => {
   >
     <template #avatar>
       <ReuseImage />
+    </template>
+    <template #title>
+      <ReuseTitle />
     </template>
   </ListItem>
   <RuiMenu

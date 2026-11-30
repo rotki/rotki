@@ -10,7 +10,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent } from 'vue';
-import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
+import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import ReconciliationTable from '@/modules/history/reconciliation/components/ReconciliationTable.vue';
 import { accountKeyOf } from '@/modules/history/reconciliation/use-reconciliation-rows';
@@ -23,7 +23,7 @@ const { predictSpam, trust } = await vi.hoisted(async () => {
     trust: createSpamTokenTrustMock(),
   };
 });
-const { pending: pendingAssets, trusted: trustedAssets } = trust;
+const { marked: markedAssets, pending: pendingAssets, trusted: trustedAssets } = trust;
 
 vi.mock(import('@/modules/assets/api/use-asset-spam-prediction-api'), async importOriginal => ({
   ...await importOriginal(),
@@ -50,6 +50,13 @@ vi.mock('@/modules/core/common/use-supported-chains', () => ({
     matchChain: (location: string) => (location === 'ethereum' ? Blockchain.ETH : undefined),
   }),
 }));
+
+/** Renders the slot after the symbol, where the table puts the spam label. */
+const AssetDetails = defineComponent({
+  name: 'AssetDetails',
+  props: ['asset', 'display'],
+  template: '<div><slot name="title-suffix" /></div>',
+});
 
 const RouterLinkStub = defineComponent({
   name: 'RouterLink',
@@ -103,6 +110,7 @@ describe('reconciliationTable', () => {
     predictSpam.mockReset();
     predictSpam.mockResolvedValue({});
     trustedAssets.value = new Set();
+    markedAssets.value = new Set();
     pendingAssets.value = new Set();
   });
 
@@ -116,7 +124,7 @@ describe('reconciliationTable', () => {
       global: {
         plugins: [createPinia(), createRuiPlugin({})],
         stubs: {
-          AssetDetails: true,
+          AssetDetails,
           CounterpartyDisplay: true,
           HashLink: true,
           RouterLink: RouterLinkStub,
@@ -147,7 +155,7 @@ describe('reconciliationTable', () => {
       global: {
         plugins: [createPinia(), createRuiPlugin({})],
         stubs: {
-          AssetDetails: true,
+          AssetDetails,
           CounterpartyDisplay: true,
           HashLink: true,
           ReconciliationAmount: true,
@@ -178,7 +186,7 @@ describe('reconciliationTable', () => {
       global: {
         plugins: [createPinia(), createRuiPlugin({})],
         stubs: {
-          AssetDetails: true,
+          AssetDetails,
           CounterpartyDisplay: true,
           HashLink: true,
           RouterLink: RouterLinkStub,
@@ -208,7 +216,7 @@ describe('reconciliationTable', () => {
       global: {
         plugins: [createPinia(), createRuiPlugin({})],
         stubs: {
-          AssetDetails: true,
+          AssetDetails,
           CounterpartyDisplay: true,
           HashLink: true,
           ReconciliationAmount: true,
@@ -232,12 +240,14 @@ describe('reconciliationTable', () => {
     expect(wrapper.emitted('expand')?.[1]).toStrictEqual([account]);
   });
 
-  it('should flag only untrusted ERC-20 buckets the model flags, inside the asset cell', async () => {
+  it('should ring and label flagged untrusted buckets as likely spam and marked ones as spam', async () => {
     beginSession();
     const token = 'eip155:1/erc20:0x6df1';
     const notFlaggedToken = 'eip155:1/erc20:0x6df4';
     const trustedToken = 'eip155:1/erc20:0xaaaa';
+    const markedToken = 'eip155:1/erc20:0xbbbb';
     trustedAssets.value = new Set([trustedToken]);
+    markedAssets.value = new Set([markedToken]);
     const prediction: SpamPrediction = {
       flagged: true,
       modelReasons: [],
@@ -257,10 +267,11 @@ describe('reconciliationTable', () => {
         makeBucket(notFlaggedToken),
         makeBucket(trustedToken),
         makeBucket('ETH'),
+        makeBucket(markedToken),
       ],
       loaded: true,
       loading: false,
-      pagination: { limit: 50, offset: 0, total: 4 },
+      pagination: { limit: 50, offset: 0, total: 5 },
       statusKey: 'all',
     };
 
@@ -268,12 +279,12 @@ describe('reconciliationTable', () => {
       global: {
         plugins: [createPinia(), createRuiPlugin({})],
         stubs: {
-          AssetDetails: true,
+          AssetDetails,
           CounterpartyDisplay: true,
           HashLink: true,
           ReconciliationAmount: true,
           RouterLink: RouterLinkStub,
-          SpamAssessmentHint: true,
+          SpamLabel: true,
           TimeAgoDisplay: true,
         },
       },
@@ -288,11 +299,19 @@ describe('reconciliationTable', () => {
 
     expect(predictSpam).toHaveBeenCalledExactlyOnceWith([{ identifier: token }, { identifier: notFlaggedToken }]);
     expect(wrapper.findAll('th').map(th => th.text())).not.toContain('spam_estimate.label');
-    const hints = wrapper.findAllComponents(SpamAssessmentHint);
-    expect(hints).toHaveLength(1);
-    expect(hints[0].props('assessment')).toStrictEqual({ prediction, status: 'ready' });
-    expect(hints[0].props('standalone')).toBe(true);
-    expect(hints[0].props('quiet')).toBe(true);
+    const labels = wrapper.findAllComponents(SpamLabel).map(label => [label.props('assessment'), label.props('marked')]);
+    expect(labels).toStrictEqual([
+      [{ prediction, status: 'ready' }, false],
+      [undefined, true],
+    ]);
+    const rings = wrapper.findAllComponents(AssetDetails).map(details => [details.props('asset'), details.props('display')?.ring]);
+    expect(rings).toStrictEqual([
+      [token, 'warning'],
+      [notFlaggedToken, undefined],
+      [trustedToken, undefined],
+      [markedToken, 'error'],
+      ['ETH', undefined],
+    ]);
   });
 
   it('should show an unavailable notice and no chips when spam predictions fail or are unsupported', async () => {
@@ -324,12 +343,12 @@ describe('reconciliationTable', () => {
       global: {
         plugins: [createPinia(), createRuiPlugin({})],
         stubs: {
-          AssetDetails: true,
+          AssetDetails,
           CounterpartyDisplay: true,
           HashLink: true,
           ReconciliationAmount: true,
           RouterLink: RouterLinkStub,
-          SpamAssessmentHint: true,
+          SpamLabel: true,
           TimeAgoDisplay: true,
         },
       },
@@ -344,7 +363,7 @@ describe('reconciliationTable', () => {
 
     expect(predictSpam).toHaveBeenCalledExactlyOnceWith([{ identifier: unsupportedToken }]);
     expect(wrapper.find('[data-testid="reconciliation-spam-unavailable"]').exists()).toBe(false);
-    expect(wrapper.findAllComponents(SpamAssessmentHint)).toHaveLength(0);
+    expect(wrapper.findAllComponents(SpamLabel)).toHaveLength(0);
 
     await wrapper.setProps({
       accounts: [account2],
@@ -354,6 +373,6 @@ describe('reconciliationTable', () => {
     await flushPromises();
 
     expect(wrapper.get('[data-testid="reconciliation-spam-unavailable"]').text()).toBe('spam_estimate.unavailable_notice');
-    expect(wrapper.findAllComponents(SpamAssessmentHint)).toHaveLength(0);
+    expect(wrapper.findAllComponents(SpamLabel)).toHaveLength(0);
   });
 });

@@ -72,6 +72,8 @@ const {
         :contract-info="contractInfo"
         :is-custom-asset="isCustomAsset"
         :is-collection-parent="isCollectionParent"
+        :spam-loading="loadingSpam"
+        @toggle-spam="toggleSpam()"
       />
       <div class="flex items-center gap-3">
         <BalanceViewPicker

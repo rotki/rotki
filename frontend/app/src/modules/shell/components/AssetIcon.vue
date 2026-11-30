@@ -13,6 +13,7 @@ import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import { useSetting } from '@/modules/settings/use-setting';
 import {
   assetChain,
+  type AssetIconRing,
   assetTooltip,
   type AssetTooltip,
   badgeCutoutMask,
@@ -42,6 +43,11 @@ interface AssetIconProps {
    * lists. The tooltip still opens on hover, but will not recalculate its position during scroll.
    */
   optimizeForVirtualScroll?: boolean;
+  /**
+   * Draws a status ring just outside the icon. It sits outside the layout box, so the icon keeps
+   * its size; pair it with a text cue, since colour alone does not say what it means.
+   */
+  ring?: AssetIconRing;
 }
 
 const {
@@ -54,6 +60,7 @@ const {
   optimizeForVirtualScroll = false,
   padding = '2px',
   resolutionOptions = {},
+  ring,
   showChain = true,
   size,
 } = defineProps<AssetIconProps>();
@@ -165,7 +172,13 @@ const { copied, copy } = useCopy(() => identifier);
     <template #activator>
       <div
         class="relative"
+        :class="{
+          'rounded-full outline-2 outline-offset-2': ring,
+          'outline-rui-warning': ring === 'warning',
+          'outline-rui-error': ring === 'error',
+        }"
         :style="placeholderStyle"
+        :data-ring="ring"
         @click="emit('click')"
       >
         <div
