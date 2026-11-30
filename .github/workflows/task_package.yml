@@ -18,9 +18,6 @@ on:
 # for dev builds and adds the release upload and attestation scopes for a release. A block here
 # could only narrow that, and the two callers need different scopes.
 
-env:
-  PYTHON_MACOS: 11
-
 jobs:
   linux:
     name: Build linux binary
