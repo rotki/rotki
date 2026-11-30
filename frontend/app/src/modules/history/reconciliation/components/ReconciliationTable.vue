@@ -9,7 +9,7 @@ import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
-import { isErc20TokenIdentifier, type SpamAssessment, useSpamAssessments } from '@/modules/assets/spam/use-spam-assessments';
+import { isErc20TokenIdentifier, isPotentialSpam, type SpamAssessment, useSpamAssessments } from '@/modules/assets/spam/use-spam-assessments';
 import { useSpamTokenTrust } from '@/modules/assets/spam/use-spam-token-trust';
 import { useHistoryEventCounterpartyMappings } from '@/modules/history/events/mapping/use-history-event-counterparty-mappings';
 import { MAX_ACCOUNT_BUCKETS } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
@@ -78,7 +78,7 @@ const { t } = useI18n({ useScope: 'global' });
 const expandedKeys = ref<string[]>([]);
 
 const { getBaseCounterpartyData } = useHistoryEventCounterpartyMappings();
-const { isTrustedForSpamDisplay } = useSpamTokenTrust();
+const { isTrustedForSpamDisplay, useTokensToAssess } = useSpamTokenTrust();
 
 const expandedSet = computed<Set<string>>(() => new Set(get(expandedKeys)));
 const accountByKey = computed<Record<string, ReconciliationAccount>>(() =>
@@ -86,25 +86,24 @@ const accountByKey = computed<Record<string, ReconciliationAccount>>(() =>
 
 const rows = computed<Row[]>(() => accounts.flatMap(rowsForAccount));
 
-const spamTokens = computed<SpamPredictionToken[]>(() => {
+const spamCandidates = computed<SpamPredictionToken[]>(() => {
   const seen = new Set<string>();
   const tokens: SpamPredictionToken[] = [];
   for (const row of get(rows)) {
-    if (
-      row.kind !== 'bucket'
-      || !isErc20TokenIdentifier(row.bucket.asset)
-      || isTrustedForSpamDisplay(row.bucket.asset)
-      || seen.has(row.bucket.asset)
-    ) {
+    if (row.kind !== 'bucket' || !isErc20TokenIdentifier(row.bucket.asset) || seen.has(row.bucket.asset))
       continue;
-    }
     seen.add(row.bucket.asset);
     tokens.push({ identifier: row.bucket.asset });
   }
   return tokens;
 });
 
-const { assessments: spamAssessments, status: spamStatus } = useSpamAssessments(spamTokens);
+const { assessments: spamAssessments, status: spamStatus } = useSpamAssessments(useTokensToAssess(spamCandidates));
+
+/** Flagged estimates of untrusted tokens, the only ones that get a chip, as in the data-issues table. */
+const potentialSpam = computed<Record<string, SpamAssessment>>(() =>
+  Object.fromEntries(Object.entries(get(spamAssessments))
+    .filter(([asset, assessment]) => isPotentialSpam(assessment) && !isTrustedForSpamDisplay(asset))));
 
 /** Single page covering every rendered row so RuiDataTable does not clip past 10 rows. */
 const wholeTable = computed<TablePaginationData>(() => ({
@@ -126,11 +125,10 @@ const collapsedRows = computed<Row[]>(() =>
 
 const cols = computed<DataTableColumn<Row>[]>(() => [
   { class: 'min-w-40 w-[22%]', key: 'asset', label: t('common.asset') },
-  { class: 'whitespace-nowrap w-[10%]', key: 'spam', label: t('spam_estimate.label') },
   { align: 'end', class: 'text-no-wrap w-[11%]', key: 'fromHistory', label: t('data_issues.reconciliation.table.from_history') },
   { align: 'end', class: 'text-no-wrap w-[11%]', key: 'onChain', label: t('data_issues.reconciliation.table.on_chain') },
   { align: 'end', class: 'text-no-wrap w-[10%]', key: 'difference', label: t('data_issues.reconciliation.table.difference') },
-  { class: 'min-w-80 w-[36%]', key: 'status', label: t('data_issues.reconciliation.table.status') },
+  { class: 'min-w-80 w-[46%]', key: 'status', label: t('data_issues.reconciliation.table.status') },
 ]);
 
 const emptyDescription = computed<string>(() => (view === 'attention'
@@ -243,13 +241,6 @@ function amountsOf(row: BucketRow): ReturnType<typeof amountsFor> {
   return amountsFor(row.bucket);
 }
 
-function visibleSpamAssessment(asset: string): SpamAssessment | undefined {
-  if (isTrustedForSpamDisplay(asset))
-    return undefined;
-  const assessment = get(spamAssessments)[asset];
-  return assessment?.status === 'ready' || assessment?.status === 'unsupported' ? assessment : undefined;
-}
-
 watch(
   [() => autoExpand, () => accounts.map(accountKeyOf).join('\n')],
   () => syncExpandedAccounts(),
@@ -301,7 +292,15 @@ watch(
           v-if="row.kind === 'bucket'"
           class="flex flex-col gap-1 min-w-0 py-1"
         >
-          <AssetDetails :asset="row.bucket.asset" />
+          <div class="flex flex-wrap items-center gap-1.5">
+            <AssetDetails :asset="row.bucket.asset" />
+            <SpamAssessmentHint
+              v-if="potentialSpam[row.bucket.asset]"
+              :assessment="potentialSpam[row.bucket.asset]"
+              standalone
+              quiet
+            />
+          </div>
           <div
             v-if="row.bucket.protocol"
             class="flex items-center gap-1.5 pl-13 -mt-1 text-xs text-rui-text-secondary whitespace-nowrap"
@@ -344,22 +343,6 @@ watch(
                 : t('data_issues.reconciliation.table.empty_placeholder') }}
           </span>
         </div>
-      </template>
-
-      <template #item.spam="{ row }">
-        <template v-if="row.kind === 'bucket'">
-          <SpamAssessmentHint
-            v-if="visibleSpamAssessment(row.bucket.asset)"
-            :assessment="visibleSpamAssessment(row.bucket.asset)"
-            quiet
-          />
-          <span
-            v-else
-            class="text-rui-text-disabled"
-          >
-            {{ t('data_issues.reconciliation.no_value') }}
-          </span>
-        </template>
       </template>
 
       <template #item.fromHistory="{ row }">

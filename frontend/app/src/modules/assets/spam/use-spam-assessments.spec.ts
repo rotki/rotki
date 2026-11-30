@@ -4,7 +4,7 @@ import { get, set } from '@vueuse/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type EffectScope, effectScope, type Ref, ref } from 'vue';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
-import { isErc20TokenIdentifier, useSpamAssessments } from './use-spam-assessments';
+import { isErc20TokenIdentifier, isPotentialSpam, useSpamAssessments } from './use-spam-assessments';
 
 const { predictSpam } = vi.hoisted(() => ({
   predictSpam: vi.fn<(tokens: SpamPredictionToken[]) => Promise<SpamPredictionResponse>>(),
@@ -309,5 +309,29 @@ describe('isErc20TokenIdentifier', () => {
     'solana/token:So11111111111111111111111111111111111111112',
   ])('should reject non-ERC-20 identifier %s', (identifier) => {
     expect(isErc20TokenIdentifier(identifier)).toBe(false);
+  });
+});
+
+describe('isPotentialSpam', () => {
+  const prediction: SpamPrediction = {
+    flagged: true,
+    modelReasons: [],
+    observedSignals: [],
+    spamProbability: 0.9,
+    threshold: 0.5,
+  };
+
+  it('should accept a ready estimate the model flags', () => {
+    expect(isPotentialSpam({ prediction, status: 'ready' })).toBe(true);
+  });
+
+  it.each([
+    { label: 'an unflagged ready estimate', value: { prediction: { ...prediction, flagged: false }, status: 'ready' } as const },
+    { label: 'a loading estimate', value: { status: 'loading' } as const },
+    { label: 'an unsupported token', value: { status: 'unsupported' } as const },
+    { label: 'an unavailable estimate', value: { status: 'unavailable' } as const },
+    { label: 'no estimate', value: undefined },
+  ])('should reject $label', ({ value }) => {
+    expect(isPotentialSpam(value)).toBe(false);
   });
 });

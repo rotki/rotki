@@ -14,6 +14,16 @@ export type SpamAssessment =
 
 type SpamAssessmentStatus = 'idle' | 'loading' | 'ready' | 'unavailable';
 
+/**
+ * Whether the model flags the token, the only estimate the data-issue and reconciliation surfaces
+ * call out with a chip.
+ */
+export function isPotentialSpam(
+  assessment?: SpamAssessment,
+): assessment is Extract<SpamAssessment, { status: 'ready' }> {
+  return assessment?.status === 'ready' && assessment.prediction.flagged;
+}
+
 interface UseSpamAssessmentsReturn {
   assessments: Readonly<Ref<Record<string, SpamAssessment>>>;
   status: Readonly<Ref<SpamAssessmentStatus>>;

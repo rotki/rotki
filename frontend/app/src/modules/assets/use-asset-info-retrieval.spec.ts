@@ -65,6 +65,7 @@ describe('useAssetRetrieval', () => {
     vi.clearAllMocks();
     setActivePinia(createPinia());
     assetInfoCache = useAssetInfoCache();
+    vi.spyOn(assetInfoCache, 'getIsPending');
     vi.spyOn(assetInfoCache, 'isPending');
     vi.spyOn(assetInfoCache, 'resolve');
     assetInfoRetrieval = useAssetInfoRetrieval();
@@ -309,6 +310,32 @@ describe('useAssetRetrieval', () => {
 
       expect(assetInfoRetrieval.getAssetField(identifier, 'name')).toEqual(fallbackName);
       expect(assetInfoRetrieval.getAssetField(identifier, 'symbol')).toEqual(fallbackName);
+    });
+  });
+
+  describe('isAssetInfoLoading', () => {
+    const identifier = 'eip155:1/erc20:0x12BB890508c125661E03b09EC06E404bc9289040';
+
+    it('should report an uncached asset whose lookup is pending as loading', () => {
+      vi.mocked(assetInfoCache.resolve).mockReturnValue(null);
+      vi.mocked(assetInfoCache.getIsPending).mockReturnValue(true);
+
+      expect(assetInfoRetrieval.isAssetInfoLoading(identifier)).toBe(true);
+      expect(assetInfoCache.getIsPending).toHaveBeenCalledWith(identifier);
+    });
+
+    it('should not report an asset whose lookup settled without data as loading', () => {
+      vi.mocked(assetInfoCache.resolve).mockReturnValue(null);
+      vi.mocked(assetInfoCache.getIsPending).mockReturnValue(false);
+
+      expect(assetInfoRetrieval.isAssetInfoLoading(identifier)).toBe(false);
+    });
+
+    it('should not report a cached asset as loading while it refreshes', () => {
+      vi.mocked(assetInfoCache.resolve).mockReturnValue({ name: 'Radio Caca', symbol: 'RACA' });
+      vi.mocked(assetInfoCache.getIsPending).mockReturnValue(true);
+
+      expect(assetInfoRetrieval.isAssetInfoLoading(identifier)).toBe(false);
     });
   });
 
