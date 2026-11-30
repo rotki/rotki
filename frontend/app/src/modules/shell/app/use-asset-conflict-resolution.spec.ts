@@ -1,5 +1,5 @@
-import type { SupportedAsset } from '@rotki/common';
 import type { AssetUpdateConflictResult } from '@/modules/assets/types';
+import { EvmTokenKind, type SupportedAsset, type UnderlyingToken } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
 import { describe, expect, it } from 'vitest';
 import { ref } from 'vue';
@@ -235,5 +235,17 @@ describe('isDiff', () => {
 
   it('should report no difference when the values match', () => {
     expect(isDiff(conflict('eth', { name: 'Ether' }, { name: 'Ether' }), 'name')).toBe(false);
+  });
+
+  it('should compare underlying tokens by content', () => {
+    const token = (): UnderlyingToken => ({ address: '0x1', tokenKind: EvmTokenKind.ERC20, weight: '50' });
+
+    expect(isDiff(conflict('lp', { underlyingTokens: [token()] }, { underlyingTokens: [token()] }), 'underlyingTokens')).toBe(false);
+    expect(isDiff(conflict('lp', { underlyingTokens: [token()] }, { underlyingTokens: [{ ...token(), weight: '60' }] }), 'underlyingTokens')).toBe(true);
+  });
+
+  it('should treat a missing, null and empty value as the same', () => {
+    expect(isDiff(conflict('eth', { protocol: undefined }, { protocol: null }), 'protocol')).toBe(false);
+    expect(isDiff(conflict('eth', { protocol: '' }, { protocol: null }), 'protocol')).toBe(false);
   });
 });
