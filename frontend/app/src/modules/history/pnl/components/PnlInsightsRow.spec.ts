@@ -1,0 +1,141 @@
+import type { PnlBreakdownRow, PnlInsights, PnlTotals } from '@/modules/history/pnl/types';
+import { BigNumber, Zero } from '@rotki/common';
+import { RuiTooltipStub } from '@test/stubs/RuiTooltip';
+import { mount, type VueWrapper } from '@vue/test-utils';
+import { describe, expect, it, vi } from 'vitest';
+import { defineComponent } from 'vue';
+import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue';
+
+vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
+  useAssetInfoRetrieval: (): { getAssetInfo: (id: string) => { symbol: string } | undefined } => ({
+    getAssetInfo: (id: string) => (id === 'eip155:1/erc20:0xA0b8' ? { symbol: 'USDC' } : undefined),
+  }),
+}));
+
+const FiatDisplayStub = defineComponent({
+  name: 'FiatDisplay',
+  props: {
+    currency: { default: '', type: String },
+    pnl: { default: false, type: Boolean },
+    value: { default: undefined, type: Object },
+  },
+  template: '<span>{{ value?.toString() }} {{ currency }}</span>',
+});
+
+const baseTotals: PnlTotals = {
+  basisRemoved: BigNumber('1000'),
+  disposalsTaxablePnl: BigNumber('300'),
+  feesTaxablePnl: BigNumber('-10'),
+  incomeTaxablePnl: BigNumber('10'),
+  lotsConsumedCount: 3,
+  numEvents: 4,
+  numUnpricedEvents: 0,
+  proceeds: BigNumber('1300'),
+  taxablePnl: BigNumber('300'),
+  taxfreeLotsCount: 1,
+  taxfreePnl: BigNumber('100'),
+  totalPnl: BigNumber('400'),
+};
+
+const baseMonths: PnlBreakdownRow[] = [
+  {
+    basisRemoved: BigNumber('500'),
+    key: '2025-01',
+    numEvents: 2,
+    numUnpricedEvents: 0,
+    proceeds: BigNumber('900'),
+    realizedPnl: BigNumber('300'),
+    taxfreePnl: BigNumber('100'),
+    totalPnl: BigNumber('400'),
+  },
+  {
+    basisRemoved: BigNumber('200'),
+    key: '2025-02',
+    numEvents: 1,
+    numUnpricedEvents: 0,
+    proceeds: BigNumber('100'),
+    realizedPnl: BigNumber('-100'),
+    taxfreePnl: Zero,
+    totalPnl: BigNumber('-100'),
+  },
+];
+
+describe('pnl insights row', () => {
+  function mountRow(props: {
+    byMonth?: PnlBreakdownRow[];
+    insights?: PnlInsights;
+    totals?: PnlTotals;
+  } = {}): VueWrapper {
+    return mount(PnlInsightsRow, {
+      global: {
+        stubs: {
+          FiatDisplay: FiatDisplayStub,
+          RuiTooltip: RuiTooltipStub,
+        },
+      },
+      props: {
+        byMonth: baseMonths,
+        insights: {
+          deductibleFees: BigNumber('-10'),
+          largestLoss: { asset: 'SOL', totalPnl: BigNumber('-100') },
+          topGainer: { asset: 'eip155:1/erc20:0xA0b8', totalPnl: BigNumber('400') },
+        },
+        profitCurrency: 'USD',
+        totals: baseTotals,
+        ...props,
+      },
+    });
+  }
+
+  it('should render positive and negative zero-baseline bars with hover tooltips', async () => {
+    const wrapper = mountRow();
+
+    expect(wrapper.find('[data-testid="pnl-chart-zero-baseline"]').exists()).toBe(true);
+
+    const jan = wrapper.get('[data-testid="pnl-chart-bar-2025-01"]');
+    expect(jan.find('[data-testid="pnl-chart-bar-track"]').exists()).toBe(true);
+    const janBar = jan.get('[data-testid="pnl-bar-positive"]');
+    expect(janBar.attributes('style')).toContain('height: 100%');
+    expect(jan.find('[data-testid="pnl-bar-negative"]').exists()).toBe(false);
+
+    const feb = wrapper.get('[data-testid="pnl-chart-bar-2025-02"]');
+    expect(feb.find('[data-testid="pnl-chart-bar-track"]').exists()).toBe(true);
+    const febBar = feb.get('[data-testid="pnl-bar-negative"]');
+    expect(febBar.attributes('style')).toContain('height: 25%');
+    expect(feb.find('[data-testid="pnl-bar-positive"]').exists()).toBe(false);
+
+    await jan.findComponent(RuiTooltipStub).trigger('mouseover');
+    expect(jan.text()).toContain('Jan 2025');
+    expect(jan.text()).toContain('300 USD');
+    expect(jan.text()).toContain('100 USD');
+  });
+
+  it('should render top gainer, largest loss, deductible fees, and taxable split when tax-free PnL is non-zero', () => {
+    const wrapper = mountRow();
+
+    expect(wrapper.get('[data-testid="pnl-insight-top-gainer"]').text()).toContain('USDC');
+    expect(wrapper.get('[data-testid="pnl-insight-top-gainer"]').text()).toContain('400 USD');
+    expect(wrapper.get('[data-testid="pnl-insight-largest-loss"]').text()).toContain('SOL');
+    expect(wrapper.get('[data-testid="pnl-insight-largest-loss"]').text()).toContain('-100 USD');
+    expect(wrapper.get('[data-testid="pnl-insight-deductible-fees"]').text()).toContain('-10 USD');
+    expect(wrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(true);
+  });
+
+  it('should hide taxable split when tax-free PnL is zero and render dashes when no gainer or loss', () => {
+    const wrapper = mountRow({
+      byMonth: [],
+      insights: {
+        deductibleFees: Zero,
+        largestLoss: null,
+        topGainer: null,
+      },
+      totals: { ...baseTotals, taxfreePnl: Zero },
+    });
+
+    expect(wrapper.find('[data-testid="pnl-chart-empty"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-chart-zero-baseline"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-insight-top-gainer"]').text()).toContain('-');
+    expect(wrapper.get('[data-testid="pnl-insight-largest-loss"]').text()).toContain('-');
+    expect(wrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(false);
+  });
+});
