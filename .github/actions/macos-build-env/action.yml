@@ -1,0 +1,35 @@
+name: macOS build environment
+description: >-
+  Export the variables a macOS packaging job builds with, for one architecture. They are set
+  through GITHUB_ENV in a macOS-only step rather than on the job, because the packaging jobs share
+  one matrix with linux and windows, and some of them (_PYTHON_HOST_PLATFORM above all) change the
+  build even when set to an empty string.
+
+inputs:
+  arch:
+    description: Target architecture, arm64 or x86_64.
+    required: true
+  target:
+    description: The macOS deployment target, e.g. 11.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Export the build variables
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        {
+          echo "ARCHFLAGS=-arch ${ARCH}"
+          echo "_PYTHON_HOST_PLATFORM=macosx-${TARGET}.0-${ARCH}"
+          echo "MACOSX_DEPLOYMENT_TARGET=${TARGET}"
+          # uv otherwise picks wheels for the runner's macOS, e.g. a numpy that needs macOS 14
+          echo "UV_TARGET_PLATFORM=${ARCH/arm64/aarch64}-apple-darwin"
+          # pyyaml builds from source and would link Homebrew's libyaml, built for the runner's macOS
+          echo "PYYAML_FORCE_LIBYAML=0"
+          echo "CMAKE_OSX_ARCHITECTURES=${ARCH}"
+          echo "NODE_OPTIONS=--max-old-space-size=4096"
+        } >> "$GITHUB_ENV"
