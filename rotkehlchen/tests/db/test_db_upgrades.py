@@ -182,6 +182,12 @@ def _init_db_with_target_version(
         stack.enter_context(no_tables_created_after_init)
         if target_version <= 50:
             stack.enter_context(mock_dbhandler_update_owned_assets())
+        if target_version < 53:
+            # sync_globaldb_assets() calls ignore_multiple_assets(), which deletes persisted
+            # data issues for spam tokens. The data_issues table is created in v53, so
+            # older schema versions tested here (with DB_SCRIPT_CREATE_TABLES patched out)
+            # do not have it yet. In production, DBHandler._connect() upgrades to the latest
+            # schema version before sync_globaldb_assets() runs.
             stack.enter_context(mock_dbhandler_sync_globaldb_assets())
         if target_version < 54:  # the non syncing setting refers to connections since v54
             stack.enter_context(patch.object(DBHandler, '_check_settings'))
