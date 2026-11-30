@@ -15,6 +15,7 @@ from marshmallow.exceptions import ValidationError
 from werkzeug.datastructures import FileStorage
 
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy
+from rotkehlchen.accounting.cost_basis.report import DEFAULT_PNL_EXPORT_FILES, PnlExportFile
 from rotkehlchen.accounting.structures.balance import BalanceType
 from rotkehlchen.accounting.types import SchemaEventType
 from rotkehlchen.assets.asset import (
@@ -917,6 +918,22 @@ class RealizedPnlSchema(HistoryEventFilterSchema):
 
 class PnlReportSummarySchema(HistoryEventFilterSchema):
     """Schema for querying the history-based PnL report summary."""
+
+
+class PnlReportExportSchema(HistoryEventFilterSchema):
+    """Schema for exporting normalized CSV/ZIP files for the history-based PnL report."""
+    files = fields.List(
+        StrEnumField(enum_class=PnlExportFile),
+        load_default=lambda: list(DEFAULT_PNL_EXPORT_FILES),
+        validate=validate.Length(min=1),
+    )
+    directory_path = DirectoryField(load_default=None)
+
+    def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'files': set(data['files']),
+            'directory_path': data['directory_path'],
+        }
 
 
 class EventsCostBasisSchema(Schema):

@@ -1,4 +1,5 @@
 """History-based PnL report summary queries and shared classification/rule helpers."""
+import contextlib
 import json
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -230,6 +231,32 @@ def get_missing_lot_remainder(
     return max(ZERO, remainder)
 
 
+def includes_lot_disposals(
+        rule: BaseEventSettings | None,
+        proceeds: str | None,
+        realized_pnl: str | None,
+        taxfree_pnl: str | None,
+        basis_removed: str | None,
+) -> bool:
+    """Whether a priced taxable spend row belongs in `lot_disposals.csv`.
+
+    Expense-only spends whose rule has `count_cost_basis_pnl=False` realize no cost-basis
+    gain/loss (just like fiat fees) and are excluded unless swap-fee pricing overrode them
+    to realize `-basis_removed`.
+    """
+    if rule is None or rule.count_cost_basis_pnl:
+        return True
+    if proceeds is None or realized_pnl is None:
+        return False
+
+    event_proceeds = FVal(proceeds)
+    event_basis = ZERO if basis_removed is None else FVal(basis_removed)
+    expected_total = FVal(realized_pnl) + (
+        ZERO if taxfree_pnl is None else FVal(taxfree_pnl)
+    )
+    return expected_total == -event_basis and event_basis != event_proceeds
+
+
 @dataclass
 class _BreakdownAccumulator:
     realized_pnl: FVal = ZERO
@@ -312,9 +339,12 @@ def _month_key_utc(timestamp_ms: int) -> str:
 def query_pnl_report_summary(
         database: DBHandler,
         filter_query: HistoryBaseEntryFilterQuery,
+        cursor: DBCursor | None = None,
 ) -> dict[str, Any]:
     """Compute the full history-based PnL report summary in a single read transaction.
 
+    When `cursor` is provided, reuses the caller's read transaction so composite callers
+    such as CSV/ZIP export observe a single consistent database snapshot.
     All monetary totals are accumulated in Python using `FVal` to preserve exact precision.
     """
     filters, bindings = filter_query.prepare(with_pagination=False, with_order=False)
@@ -347,23 +377,27 @@ def query_pnl_report_summary(
     active_bucket_prefixes: set[tuple[str, str, str]] = set()
     fiat_cache: dict[str, bool] = {}
 
-    with database.conn.read_ctx() as cursor:
+    cursor_ctx = (
+        database.conn.read_ctx()
+        if cursor is None else contextlib.nullcontext(cursor)
+    )
+    with cursor_ctx as read_cursor:
         stale_from_ts, last_processing_ts = database.get_static_caches(
-            cursor=cursor,
+            cursor=read_cursor,
             names=(
                 DBCacheStatic.STALE_COST_BASIS_FROM_TS,
                 DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
             ),
         )
-        unprocessed_from_ts = get_unprocessed_from_ts(cursor=cursor, database=database)
-        settings = database.get_settings(cursor)
+        unprocessed_from_ts = get_unprocessed_from_ts(cursor=read_cursor, database=database)
+        settings = database.get_settings(read_cursor)
         profit_currency = settings.main_currency.serialize()
         method = settings.cost_basis_method.serialize()
         serialized_settings = {
             key: serialize_db_setting(getattr(settings, key), key, is_modifiable=False)
             for key in COST_BASIS_SETTINGS
         }
-        rules = RuleResolver(database=database, cursor=cursor)
+        rules = RuleResolver(database=database, cursor=read_cursor)
 
         for (
             event_id,
@@ -385,7 +419,7 @@ def query_pnl_report_summary(
             raw_event_subtype,
             raw_event_amount,
             counterparty,
-        ) in cursor.execute(
+        ) in read_cursor.execute(
             'SELECT '
             'cost_basis.event_identifier, cost_basis.location, cost_basis.location_label, '
             'cost_basis.protocol, cost_basis.asset, cost_basis.timestamp, cost_basis.direction, '
@@ -479,7 +513,13 @@ def query_pnl_report_summary(
                 taxfree_lots_count += sum(
                     1 for lot in consumed_lots if not lot.get('taxable', True)
                 )
-                if not is_unpriced:
+                if not is_unpriced and includes_lot_disposals(
+                    rule=None if rule_info is None else rule_info.rule,
+                    proceeds=proceeds_raw,
+                    realized_pnl=realized_pnl_raw,
+                    taxfree_pnl=taxfree_pnl_raw,
+                    basis_removed=basis_removed_raw,
+                ):
                     lot_disposals_count += len(consumed_lots)
                     missing_remainder = get_missing_lot_remainder(
                         asset_identifier=asset,
@@ -543,7 +583,7 @@ def query_pnl_report_summary(
         filtered_wallet_prefixes: set[tuple[str, str]] = set()
         filtered_protocol_buckets: set[tuple[str, str, str, str]] = set()
         filtered_protocol_prefixes: set[tuple[str, str, str]] = set()
-        for ev_location, ev_label, ev_counterparty, ev_asset in cursor.execute(
+        for ev_location, ev_label, ev_counterparty, ev_asset in read_cursor.execute(
             'SELECT DISTINCT '
             "history_events.location, COALESCE(history_events.location_label, ''), "
             "COALESCE(chain_events_info.counterparty, ''), history_events.asset "
@@ -565,7 +605,7 @@ def query_pnl_report_summary(
             issue_protocol,
             issue_asset,
             matches_filtered_event,
-        ) in cursor.execute(
+        ) in read_cursor.execute(
             'SELECT data_issues.kind, data_issues.location, data_issues.location_label, '
             'data_issues.protocol, data_issues.asset, '
             'CASE WHEN data_issues.event_identifier IS NOT NULL '
