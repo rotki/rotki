@@ -2,6 +2,7 @@ import type { SupportedAsset, Writeable } from '@rotki/common';
 import type { AssetUpdateConflictResult, ConflictResolution } from '@/modules/assets/types';
 import type { ConflictResolutionStrategy } from '@/modules/core/common/common-types';
 import { get, set } from '@vueuse/shared';
+import { isEqual } from 'es-toolkit';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue } from 'vue';
 import { objectKeys } from '@/modules/core/common/data/array';
 import { uniqueObjects, uniqueStrings } from '@/modules/core/common/data/data';
@@ -58,15 +59,23 @@ export function getConflictFields(conflict: AssetUpdateConflictResult): AssetKey
   return [...remote, ...local].filter(uniqueStrings);
 }
 
+/** A missing, null or empty value all read as a dash, so they count as the same value. */
+function normalize(value: SupportedAsset[AssetKey]): SupportedAsset[AssetKey] {
+  return value === undefined || value === '' ? null : value;
+}
+
 /**
  * Whether the two sides disagree on a field, which is what the row highlights.
+ *
+ * @remarks
+ * Lists such as `underlyingTokens` compare by content, since each side parses into its own array.
  *
  * @param conflict - the asset as it exists locally and remotely
  * @param field - the key being compared
  * @returns whether the values differ
  */
 export function isDiff(conflict: AssetUpdateConflictResult, field: AssetKey): boolean {
-  return conflict.local[field] !== conflict.remote[field];
+  return !isEqual(normalize(conflict.local[field]), normalize(conflict.remote[field]));
 }
 
 /**

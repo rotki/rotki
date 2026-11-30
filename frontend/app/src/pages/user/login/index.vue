@@ -53,7 +53,7 @@ onMounted(startLoginScreen);
 </script>
 
 <template>
-  <section class="w-full flex flex-col flex-1 overflow-auto">
+  <section class="w-full flex flex-col flex-1 overflow-auto [scrollbar-gutter:stable]">
     <div class="h-full grow flex flex-col">
       <RotkiLogo
         class="my-5 lg:hidden w-full max-w-120 mx-auto max-[512px]:px-4 max-[512px]:max-w-full"

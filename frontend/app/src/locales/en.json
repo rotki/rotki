@@ -2553,11 +2553,34 @@
       "top": "Local changes have been detected. You have two options:"
     },
     "duplicate_warn": "Assets with the following identifier(s) {identifiers} appear multiple times in the conflict data, which indicates a problem. If the conflict resolution fails please contact the team.",
+    "fields": {
+      "active": "Active",
+      "address": "Address",
+      "asset_type": "Asset type",
+      "coingecko": "CoinGecko ID",
+      "collectible_id": "Collectible ID",
+      "cryptocompare": "CryptoCompare ID",
+      "custom_asset_type": "Custom asset type",
+      "decimals": "Decimals",
+      "ended": "Ended",
+      "evm_chain": "Chain",
+      "forked": "Forked from",
+      "identifier": "Identifier",
+      "is_rebasing": "Rebasing",
+      "name": "Name",
+      "protocol": "Protocol",
+      "started": "Started",
+      "swapped_for": "Swapped for",
+      "symbol": "Symbol",
+      "token_kind": "Token kind",
+      "underlying_tokens": "Underlying tokens"
+    },
     "keep_local": "Keep All Local",
     "keep_local_tooltip": "No affected assets will be updated. Manual updates may be necessary.",
     "keep_remote": "Keep All Remote",
     "keep_remote_tooltip": "Update all assets. No further action necessary.",
     "manage": "Manage Conflicts",
+    "not_set": "Not set",
     "subtitle": "{conflicts} asset entries cannot be automatically updated. {remaining} remaining entry/ies require user input.",
     "table": {
       "headers": {
@@ -2566,7 +2589,8 @@
         "remote": "Remote"
       }
     },
-    "title": "Conflicts detected"
+    "title": "Conflicts detected",
+    "token_weight": "{weight}%"
   },
   "connection_failure": {
     "default": "Connect to default",
@@ -8259,11 +8283,16 @@
           "remote_hint": "Your edits to these assets are replaced by the update. Nothing else needs doing."
         },
         "review": {
+          "choice_label": "Version of {name} to keep",
           "field": "Field",
           "keep_local": "Keep mine",
           "local": "Your version",
+          "matching": "{matching} of {total} conflicting asset | {matching} of {total} conflicting assets",
+          "no_match": "No asset matches your search.",
           "remote": "Update",
+          "search": "Find an asset by name, symbol or identifier",
           "summary": "Keeping your version of {local}, using the update for {remote}",
+          "total": "{total} conflicting asset | {total} conflicting assets",
           "use_remote": "Use update"
         },
         "subtitle": "You edited {count} asset that v{version} also changes. | You edited {count} assets that v{version} also changes.",
