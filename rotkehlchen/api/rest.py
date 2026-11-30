@@ -3809,6 +3809,27 @@ class RestAPI:
             filter_query=filter_query,
         )))
 
+    @staticmethod
+    def _send_temp_export_file(
+            path: Path,
+            mimetype: str,
+            download_name: str,
+    ) -> Response:
+        try:
+            response = send_file(
+                path_or_file=path,
+                mimetype=mimetype,
+                as_attachment=True,
+                download_name=download_name,
+            )
+            return register_post_download_cleanup(response, path)
+        except FileNotFoundError:
+            return api_response(FailResult(
+                'No file was found',
+                HTTPStatus.NOT_FOUND,
+                FailureCause.NOT_FOUND,
+            ))
+
     @accounting_update_required(
         'PnL report export from history events is disabled',
         response=True,
@@ -3851,20 +3872,11 @@ class RestAPI:
             }))
 
         assert export_result.download_path is not None
-        try:
-            response = send_file(
-                path_or_file=export_result.download_path,
-                mimetype=export_result.mimetype,
-                as_attachment=True,
-                download_name=export_result.download_name,
-            )
-            return register_post_download_cleanup(response, export_result.download_path)
-        except FileNotFoundError:
-            return api_response(FailResult(
-                'No file was found',
-                HTTPStatus.NOT_FOUND,
-                FailureCause.NOT_FOUND,
-            ))
+        return self._send_temp_export_file(
+            path=export_result.download_path,
+            mimetype=export_result.mimetype,
+            download_name=export_result.download_name,
+        )
 
     @accounting_update_required('Cost basis of history events is disabled', response=True)
     def get_events_cost_basis(self, event_identifiers: list[int]) -> Response:
@@ -3955,20 +3967,11 @@ class RestAPI:
             return api_response(FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.LOCAL_DB))
 
         if directory_path is None:
-            try:
-                response = send_file(
-                    path_or_file=exportpath,
-                    mimetype='text/csv',
-                    as_attachment=True,
-                    download_name=FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV,
-                )
-                return register_post_download_cleanup(response, exportpath)
-            except FileNotFoundError:
-                return api_response(FailResult(
-                    'No file was found',
-                    HTTPStatus.NOT_FOUND,
-                    FailureCause.NOT_FOUND,
-                ))
+            return self._send_temp_export_file(
+                path=exportpath,
+                mimetype='text/csv',
+                download_name=FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV,
+            )
         else:
             return api_response(OkResult(True))
 
@@ -4717,11 +4720,21 @@ class RestAPI:
             task_manager.trigger_historical_balance_processing(),
         )
 
+    @accounting_update_required('Cost basis reprocessing is disabled')
+    def _trigger_cost_basis_reprocessing(self) -> ApiResult:
+        return OkResult(
+            # task_manager is None if logout races us
+            (task_manager := self.rotkehlchen.task_manager) is not None and
+            task_manager.trigger_cost_basis_reprocessing(),
+        )
+
     @async_api_call()
     def trigger_task(self, task: TaskName) -> ApiResult:
         """Trigger the specified async task."""
         if task == TaskName.HISTORICAL_BALANCE_PROCESSING:
             return self._trigger_historical_balance_processing()
+        elif task == TaskName.COST_BASIS_REPROCESSING:
+            return self._trigger_cost_basis_reprocessing()
         elif task == TaskName.DATA_ISSUE_REMEDIATION:
             if not __debug__ or is_accounting_update_enabled() is False:
                 return FailResult(

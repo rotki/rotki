@@ -33,6 +33,7 @@ class ModuleWithStats(SerializableEnumNameMixin):
 
 class TaskName(SerializableEnumNameMixin):
     HISTORICAL_BALANCE_PROCESSING = auto()
+    COST_BASIS_REPROCESSING = auto()
     ASSET_MOVEMENT_MATCHING = auto()
     BRIDGE_MATCHING = auto()
     DATA_ISSUE_REMEDIATION = auto()

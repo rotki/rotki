@@ -139,6 +139,7 @@ from rotkehlchen.api.v1.schemas import (
     HistoricalPerAssetBalanceSchema,
     HistoricalPriceDeleteSchema,
     HistoricalPricesPerAssetSchema,
+    HistoryEventFilterSchema,
     HistoryEventSchema,
     HistoryEventsDeletionSchema,
     HistoryProcessingExportSchema,
@@ -183,7 +184,6 @@ from rotkehlchen.api.v1.schemas import (
     PatchFrontendSettingsSchema,
     PendingTransactionDecodingSchema,
     PnlReportExportSchema,
-    PnlReportSummarySchema,
     QueriedAddressesSchema,
     QueryAddressbookSchema,
     QueryCalendarSchema,
@@ -3659,7 +3659,7 @@ class RealizedPnlResource(BaseMethodView):
 
 
 class PnlReportSummaryResource(BaseMethodView):
-    post_schema = PnlReportSummarySchema()
+    post_schema = HistoryEventFilterSchema()
 
     @require_loggedin_user()
     @use_kwargs(post_schema, location='json')

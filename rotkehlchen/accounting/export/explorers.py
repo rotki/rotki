@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Final
 from rotkehlchen.locations.chains import EVM_EVMLIKE_LOCATIONS, location_to_chain
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
-    EVM_CHAINS_WITH_TRANSACTIONS,
+    EVM_EVMLIKE_CHAINS_WITH_TRANSACTIONS,
     SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE,
     SupportedBlockchain,
 )
@@ -64,7 +64,7 @@ def get_transaction_explorers(
     if not isinstance(configured_explorers, dict):
         return explorers
 
-    for chain in EVM_CHAINS_WITH_TRANSACTIONS:
+    for chain in EVM_EVMLIKE_CHAINS_WITH_TRANSACTIONS:
         chain_key = chain.serialize()
         if (
             isinstance((chain_config := configured_explorers.get(chain_key)), dict) and
@@ -96,4 +96,4 @@ def build_explorer_tx_url(
     if not tx_hash or (base_url := get_explorer_tx_base_url(location, explorers)) is None:
         return ''
 
-    return f'{base_url}{tx_hash}'
+    return f'{base_url.rstrip("/")}/{tx_hash}'

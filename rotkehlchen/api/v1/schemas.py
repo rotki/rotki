@@ -916,10 +916,6 @@ class RealizedPnlSchema(HistoryEventFilterSchema):
         return {'group_by': data['group_by']}
 
 
-class PnlReportSummarySchema(HistoryEventFilterSchema):
-    """Schema for querying the history-based PnL report summary."""
-
-
 class PnlReportExportSchema(HistoryEventFilterSchema):
     """Schema for exporting normalized CSV/ZIP files for the history-based PnL report."""
     files = fields.List(

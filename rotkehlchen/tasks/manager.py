@@ -720,6 +720,31 @@ class TaskManager:
         self._spawn_historical_balance_processing(from_ts=None)
         return True
 
+    def trigger_cost_basis_reprocessing(self) -> bool:
+        """Wipe materialized cost basis and start a cost-basis-only reprocessing pass.
+
+        Returns True when a fresh cost basis pass was started, so a
+        HISTORICAL_BALANCE_PROCESSING_COMPLETED message will follow. Returns False when
+        nothing started, because the feature is disabled, a processing pass is already
+        running, or history is being fetched.
+        """
+        return self._preempting_current_balance_detection(self._admit_cost_basis_reprocessing)
+
+    @_admitting_balance_work
+    def _admit_cost_basis_reprocessing(self) -> bool | None:
+        if (
+            is_accounting_update_enabled() is False or
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME)
+        ):
+            return False
+        if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
+            return None
+        with self.database.user_write() as write_cursor:
+            self.database.wipe_cost_basis(write_cursor)
+        self._spawn_historical_balance_processing(from_ts=None, skip_balances=True)
+        return True
+
     def retry_data_issue_auto_remediation(
             self,
             issue_id: int,

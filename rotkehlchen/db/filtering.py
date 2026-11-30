@@ -2811,12 +2811,14 @@ class DataIssuesFilterQuery(DBFilterQuery):
             filters.append(DBTimestampFilter(
                 and_op=True,
                 from_ts=from_ts,
+                scaling_factor=FVal(1000),  # ts_end is stored in MS
                 timestamp_field='ts_end',
             ))
         if to_ts is not None:
             filters.append(DBTimestampFilter(
                 and_op=True,
                 to_ts=to_ts,
+                scaling_factor=FVal(1000),  # ts_start is stored in MS
                 timestamp_field='ts_start',
             ))
 
