@@ -25,6 +25,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
     query_realized_pnl,
 )
+from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
 from rotkehlchen.accounting.export.csv import (
     FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV,
     CSVWriteError,
@@ -3789,6 +3790,19 @@ class RestAPI:
             database=self.rotkehlchen.data.db,
             filter_query=filter_query,
             group_by=group_by,
+        )))
+
+    @accounting_update_required(
+        'PnL report summary from history events is disabled',
+        response=True,
+    )
+    def get_pnl_report_summary(
+            self,
+            filter_query: HistoryBaseEntryFilterQuery,
+    ) -> Response:
+        return api_response(OkResult(query_pnl_report_summary(
+            database=self.rotkehlchen.data.db,
+            filter_query=filter_query,
         )))
 
     @accounting_update_required('Cost basis of history events is disabled', response=True)

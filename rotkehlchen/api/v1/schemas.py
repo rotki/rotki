@@ -915,6 +915,10 @@ class RealizedPnlSchema(HistoryEventFilterSchema):
         return {'group_by': data['group_by']}
 
 
+class PnlReportSummarySchema(HistoryEventFilterSchema):
+    """Schema for querying the history-based PnL report summary."""
+
+
 class EventsCostBasisSchema(Schema):
     """Schema for querying the cost basis materialized for a page of history events."""
     event_identifiers = fields.List(
