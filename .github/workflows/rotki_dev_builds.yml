@@ -34,37 +34,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Load env
-        uses: rotki/action-env@45dbd98dd8cfb0213b1a6dbefe37710bddf78679  # v4.0.2
-        with:
-          env_file: .github/.env.ci
-
       # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
       - name: Setup Rust
         run: rustup toolchain install --no-self-update
 
-      - name: Setup python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - name: Setup python and uv
+        uses: $/.github/actions/setup-python-uv
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          freethreaded: true
+          cache: 'false'
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - name: Setup frontend
+        uses: $/.github/actions/setup-frontend
         with:
-          enable-cache: false
-          version: ${{ env.UV_VERSION }}
-          cache-dependency-glob: "uv.lock"
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413  # v6.1.0
-        with:
-          package_json_file: frontend/package.json
-
-      - name: Setup node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
-        with:
-          node-version-file: 'frontend/.nvmrc'
+          install: 'false'
+          cache: 'false'
 
       - name: Package
         id: packaging
@@ -126,11 +109,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Load env
-        uses: rotki/action-env@45dbd98dd8cfb0213b1a6dbefe37710bddf78679  # v4.0.2
-        with:
-          env_file: .github/.env.ci
-
       # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
       - name: Setup Rust
         run: rustup toolchain install --no-self-update
@@ -138,6 +116,14 @@ jobs:
       - name: Add rust target for building deps
         if: ${{ matrix.os.arch == 'arm64' }}
         run: rustup target add aarch64-apple-darwin
+
+      # Loads .github/.env.ci (the python pkg cache key below needs it) and installs uv. Python
+      # itself comes from the python.org framework build the next steps install.
+      - name: Setup uv
+        uses: $/.github/actions/setup-python-uv
+        with:
+          python: 'false'
+          cache: 'false'
 
       - name: Cache python pkg
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -148,22 +134,11 @@ jobs:
       - name: Set up python
         run: packaging/setup-macos-python.sh "${PYTHON_VERSION}" "${PYTHON_MACOS}"
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - name: Setup frontend
+        uses: $/.github/actions/setup-frontend
         with:
-          enable-cache: false
-          version: ${{ env.UV_VERSION }}
-          cache-dependency-glob: "uv.lock"
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413  # v6.1.0
-        with:
-          package_json_file: frontend/package.json
-
-      - name: Setup node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
-        with:
-          node-version-file: 'frontend/.nvmrc'
+          install: 'false'
+          cache: 'false'
 
       - name: Package
         id: packaging
@@ -212,37 +187,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Load env
-        uses: rotki/action-env@45dbd98dd8cfb0213b1a6dbefe37710bddf78679  # v4.0.2
-        with:
-          env_file: .github/.env.ci
-
       # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
       - name: Setup Rust
         run: rustup toolchain install --no-self-update
 
-      - name: Set up python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - name: Setup python and uv
+        uses: $/.github/actions/setup-python-uv
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          freethreaded: true
+          cache: 'false'
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - name: Setup frontend
+        uses: $/.github/actions/setup-frontend
         with:
-          enable-cache: false
-          version: ${{ env.UV_VERSION }}
-          cache-dependency-glob: "uv.lock"
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413  # v6.1.0
-        with:
-          package_json_file: frontend/package.json
-
-      - name: Setup node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
-        with:
-          node-version-file: 'frontend/.nvmrc'
+          install: 'false'
+          cache: 'false'
 
       - name: Build rotki
         id: packaging

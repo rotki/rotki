@@ -33,23 +33,8 @@ jobs:
           fetch-depth: 0  # compare needs the merge-base and a worktree of it
           persist-credentials: false
 
-      - name: Load env
-        uses: rotki/action-env@45dbd98dd8cfb0213b1a6dbefe37710bddf78679  # v4.0.2
-        with:
-          env_file: .github/.env.ci
-
-      - name: Setup python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          freethreaded: true
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
-        with:
-          enable-cache: true
-          version: ${{ env.UV_VERSION }}
-          cache-dependency-glob: "uv.lock"
+      - name: Setup python and uv
+        uses: $/.github/actions/setup-python-uv
 
       - name: Cache scenario profiles
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -126,26 +111,11 @@ jobs:
         # skip gracefully on branches the framework has not been merged into yet
         run: echo "present=$([ -d tools/bench ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      - name: Load env
+      # $/ resolves the action from this workflow's commit, not the matrix branch checked out
+      # above; it still loads that branch's .github/.env.ci from the workspace.
+      - name: Setup python and uv
         if: steps.harness.outputs.present == 'true'
-        uses: rotki/action-env@45dbd98dd8cfb0213b1a6dbefe37710bddf78679  # v4.0.2
-        with:
-          env_file: .github/.env.ci
-
-      - name: Setup python
-        if: steps.harness.outputs.present == 'true'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          freethreaded: true
-
-      - name: Install uv
-        if: steps.harness.outputs.present == 'true'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
-        with:
-          enable-cache: true
-          version: ${{ env.UV_VERSION }}
-          cache-dependency-glob: "uv.lock"
+        uses: $/.github/actions/setup-python-uv
 
       - name: Cache scenario profiles
         if: steps.harness.outputs.present == 'true'
@@ -244,26 +214,11 @@ jobs:
         # skip gracefully on branches the micro suite has not been merged into yet
         run: echo "present=$([ -d rotkehlchen/tests/benchmarks ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      - name: Load env
+      # $/ resolves the action from this workflow's commit, not the matrix branch checked out
+      # above; it still loads that branch's .github/.env.ci from the workspace.
+      - name: Setup python and uv
         if: steps.suite.outputs.present == 'true'
-        uses: rotki/action-env@45dbd98dd8cfb0213b1a6dbefe37710bddf78679  # v4.0.2
-        with:
-          env_file: .github/.env.ci
-
-      - name: Setup python
-        if: steps.suite.outputs.present == 'true'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          freethreaded: true
-
-      - name: Install uv
-        if: steps.suite.outputs.present == 'true'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
-        with:
-          enable-cache: true
-          version: ${{ env.UV_VERSION }}
-          cache-dependency-glob: "uv.lock"
+        uses: $/.github/actions/setup-python-uv
 
       - name: Install dependencies
         if: steps.suite.outputs.present == 'true'

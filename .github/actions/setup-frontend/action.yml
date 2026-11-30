@@ -1,0 +1,36 @@
+name: Setup frontend
+description: >-
+  Install pnpm and the Node version frontend/.nvmrc pins, then optionally install the frontend
+  dependencies.
+
+inputs:
+  install:
+    description: Run `pnpm install --frozen-lockfile` in ./frontend.
+    default: 'true'
+  cache:
+    description: >-
+      Cache the pnpm store keyed on frontend/pnpm-lock.yaml. The packaging jobs pass 'false' so
+      release artifacts never build from a restored cache.
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Setup pnpm
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413  # v6.1.0
+      with:
+        package_json_file: frontend/package.json
+
+    - name: Setup node
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      with:
+        node-version-file: frontend/.nvmrc
+        cache: ${{ inputs.cache == 'true' && 'pnpm' || '' }}
+        cache-dependency-path: frontend/pnpm-lock.yaml
+        package-manager-cache: ${{ inputs.cache }}
+
+    - name: Install dependencies
+      if: inputs.install == 'true'
+      shell: bash
+      working-directory: ./frontend
+      run: pnpm install --frozen-lockfile

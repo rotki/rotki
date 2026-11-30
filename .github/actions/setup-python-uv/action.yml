@@ -1,0 +1,50 @@
+name: Setup Python and uv
+description: >-
+  Load the pinned versions from .github/.env.ci, install the free-threaded Python they name and
+  install uv. Dependencies stay with the caller, since each job syncs different groups.
+
+inputs:
+  python:
+    description: >-
+      Install Python with actions/setup-python. The macOS packaging jobs pass 'false' because
+      they install the python.org framework build themselves.
+    default: 'true'
+  cache:
+    description: >-
+      Enable the uv cache. The packaging jobs pass 'false' so release artifacts never build
+      from a restored cache.
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Load env
+      uses: rotki/action-env@45dbd98dd8cfb0213b1a6dbefe37710bddf78679  # v4.0.2
+      with:
+        env_file: .github/.env.ci
+
+    # The steps below read the versions through the env context. If they ever arrived empty,
+    # setup-python would fall back to the runner's Python and setup-uv to whatever uv it
+    # resolves, both with only a warning.
+    - name: Check versions
+      shell: bash
+      env:
+        PYTHON_VERSION: ${{ env.PYTHON_VERSION }}
+        UV_VERSION: ${{ env.UV_VERSION }}
+      run: |
+        : "${PYTHON_VERSION:?PYTHON_VERSION is empty, check .github/.env.ci}"
+        : "${UV_VERSION:?UV_VERSION is empty, check .github/.env.ci}"
+
+    - name: Setup python
+      if: inputs.python == 'true'
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+        freethreaded: true
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      with:
+        enable-cache: ${{ inputs.cache }}
+        version: ${{ env.UV_VERSION }}
+        cache-dependency-glob: uv.lock
