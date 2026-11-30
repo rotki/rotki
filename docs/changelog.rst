@@ -126,9 +126,12 @@ Changelog
 * :feature:`12914` Beets pool joins and exits on Sonic are now decoded, and gauge balances for Beets v2 and v3 pools are queried.
 * :feature:`9110` Sonic is now a fully supported EVM chain. Transactions and balances can be tracked on it.
 * :feature:`13089` Venice.ai is now supported. VVV, sVVV and DIEM balances will be queried and events involving VVV and DIEM are now decoded.
+* :bug:`-` Renaming an EVM account that is tracked on a single chain will now show the new name in the accounts table, even if the account previously had a name applying to all EVM chains.
+* :bug:`13779` Uphold CSV imports now skip transactions that did not complete. Crypto sent out of Uphold as a different asset, such as BAT sent as LTC, is now also recorded as a withdrawal.
 * :bug:`-` When editing a history event, deposits and withdrawals are now offered as CEX deposit or CEX withdrawal for exchange locations and as account deposit or withdrawal elsewhere, matching how the event is shown. Before, picking CEX deposit or CEX withdrawal was ignored.
 * :bug:`13758` When editing a history event, you can now pick the exact type and subtype of actions that cover several, such as a receive versus a wrapped-token receive. The stored type and subtype are shown in the edit dialog. Picking Receive now stores a plain receive instead of a wrapped-token receive.
 * :bug:`-` Velora (ParaSwap) swaps from delegated wallets are now decoded when the wallet sends the input token directly to the swap executor.
+* :bug:`-` Ethereum balances no longer fail to load for accounts with a leveraged crvUSD loan that used ETH as collateral. Curve loan collateral is also no longer queried as a Curve gauge.
 * :bug:`-` NFT balances no longer spend half a minute retrying and then fail when no OpenSea API key is set. OpenSea now needs your own key, which can be added in the API keys settings.
 * :bug:`-` The ETH staking page no longer takes minutes to load while querying block productions.
 * :bug:`-` In the desktop app, a website open in your browser can no longer make rotki delete files from the system temp directory, or write a balance snapshot or PnL report export into a folder of its choosing.
