@@ -4,19 +4,24 @@ import { PasswordManager } from './password-manager';
 
 const ENCODING = 'latin1';
 
-const { isEncryptionAvailable, encryptString, decryptString, backing } = vi.hoisted(() => {
+interface DecryptResult {
+  result: string;
+  shouldReEncrypt: boolean;
+}
+
+const { isAsyncEncryptionAvailable, encryptStringAsync, decryptStringAsync, backing } = vi.hoisted(() => {
   const backing: { data: Record<string, string> } = { data: {} };
   return {
-    isEncryptionAvailable: vi.fn<() => boolean>(),
-    encryptString: vi.fn<(value: string) => Buffer>(),
-    decryptString: vi.fn<(buffer: Buffer) => string>(),
+    isAsyncEncryptionAvailable: vi.fn<() => Promise<boolean>>(),
+    encryptStringAsync: vi.fn<(value: string) => Promise<Buffer>>(),
+    decryptStringAsync: vi.fn<(buffer: Buffer) => Promise<DecryptResult>>(),
     backing,
   };
 });
 
 vi.mock('electron', () => ({
   app: { getPath: vi.fn<() => string>(() => '/tmp/rotki-test-user-data') },
-  safeStorage: { isEncryptionAvailable, encryptString, decryptString },
+  safeStorage: { isAsyncEncryptionAvailable, encryptStringAsync, decryptStringAsync },
 }));
 
 vi.mock('@electron/main/password-store', () => ({
@@ -53,8 +58,8 @@ describe('passwordManager', () => {
       const password = await manager.retrievePassword('alice');
 
       expect(password).toBe('');
-      expect(isEncryptionAvailable).not.toHaveBeenCalled();
-      expect(decryptString).not.toHaveBeenCalled();
+      expect(isAsyncEncryptionAvailable).not.toHaveBeenCalled();
+      expect(decryptStringAsync).not.toHaveBeenCalled();
     });
 
     it('should not touch safeStorage when a different user has a stored password', async () => {
@@ -63,52 +68,67 @@ describe('passwordManager', () => {
       const password = await manager.retrievePassword('alice');
 
       expect(password).toBe('');
-      expect(isEncryptionAvailable).not.toHaveBeenCalled();
-      expect(decryptString).not.toHaveBeenCalled();
+      expect(isAsyncEncryptionAvailable).not.toHaveBeenCalled();
+      expect(decryptStringAsync).not.toHaveBeenCalled();
     });
 
     it('should decrypt the stored password when one exists', async () => {
       backing.data.alice = 'encrypted-blob';
-      isEncryptionAvailable.mockReturnValue(true);
-      decryptString.mockReturnValue('s3cret');
+      isAsyncEncryptionAvailable.mockResolvedValue(true);
+      decryptStringAsync.mockResolvedValue({ result: 's3cret', shouldReEncrypt: false });
 
       const password = await manager.retrievePassword('alice');
 
       expect(password).toBe('s3cret');
-      expect(isEncryptionAvailable).toHaveBeenCalledOnce();
-      expect(decryptString).toHaveBeenCalledWith(Buffer.from('encrypted-blob', ENCODING));
+      expect(isAsyncEncryptionAvailable).toHaveBeenCalledOnce();
+      expect(decryptStringAsync).toHaveBeenCalledWith(Buffer.from('encrypted-blob', ENCODING));
+      expect(encryptStringAsync).not.toHaveBeenCalled();
+      expect(backing.data.alice).toBe('encrypted-blob');
+    });
+
+    it('should save the password again when its key was rotated', async () => {
+      backing.data.alice = 'old-blob';
+      isAsyncEncryptionAvailable.mockResolvedValue(true);
+      decryptStringAsync.mockResolvedValue({ result: 's3cret', shouldReEncrypt: true });
+      encryptStringAsync.mockResolvedValue(Buffer.from('new-blob', ENCODING));
+
+      const password = await manager.retrievePassword('alice');
+
+      expect(password).toBe('s3cret');
+      expect(encryptStringAsync).toHaveBeenCalledWith('s3cret');
+      expect(backing.data.alice).toBe('new-blob');
     });
 
     it('should not decrypt when encryption is unavailable even if a password is stored', async () => {
       backing.data.alice = 'encrypted-blob';
-      isEncryptionAvailable.mockReturnValue(false);
+      isAsyncEncryptionAvailable.mockResolvedValue(false);
 
       const password = await manager.retrievePassword('alice');
 
       expect(password).toBe('');
-      expect(decryptString).not.toHaveBeenCalled();
+      expect(decryptStringAsync).not.toHaveBeenCalled();
     });
   });
 
   describe('storePassword', () => {
     it('should encrypt and store the password when encryption is available', async () => {
-      isEncryptionAvailable.mockReturnValue(true);
-      encryptString.mockReturnValue(Buffer.from('encrypted', ENCODING));
+      isAsyncEncryptionAvailable.mockResolvedValue(true);
+      encryptStringAsync.mockResolvedValue(Buffer.from('encrypted', ENCODING));
 
       const success = await manager.storePassword({ username: 'alice', password: 's3cret' });
 
       expect(success).toBe(true);
-      expect(encryptString).toHaveBeenCalledWith('s3cret');
+      expect(encryptStringAsync).toHaveBeenCalledWith('s3cret');
       expect(backing.data.alice).toBe('encrypted');
     });
 
     it('should not store the password when encryption is unavailable', async () => {
-      isEncryptionAvailable.mockReturnValue(false);
+      isAsyncEncryptionAvailable.mockResolvedValue(false);
 
       const success = await manager.storePassword({ username: 'alice', password: 's3cret' });
 
       expect(success).toBe(false);
-      expect(encryptString).not.toHaveBeenCalled();
+      expect(encryptStringAsync).not.toHaveBeenCalled();
       expect(backing.data.alice).toBeUndefined();
     });
   });
@@ -117,7 +137,7 @@ describe('passwordManager', () => {
     it('should not touch safeStorage when there is nothing stored', async () => {
       await manager.clearPasswords();
 
-      expect(isEncryptionAvailable).not.toHaveBeenCalled();
+      expect(isAsyncEncryptionAvailable).not.toHaveBeenCalled();
     });
 
     it('should clear stored passwords when present', async () => {
