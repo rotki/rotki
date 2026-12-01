@@ -56,7 +56,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 0  # setuptools-scm derives the version from the tags and history
           persist-credentials: false
+
+      - name: Setup python and uv
+        uses: $/.github/actions/setup-python-uv
+        with:
+          cache: 'false'
+
+      # The version package.py hands electron-builder as ROTKI_VERSION, e.g. 1.44.4.dev12+gabc1234
+      # on a nightly and the tag's version on a release. Without it the app reports the
+      # package.json version, which only changes on release.
+      - name: Resolve the version
+        id: version
+        run: |
+          uv sync --locked --only-group packaging
+          version="$(uv run --no-sync python -m setuptools_scm)"
+          echo "rotki version: ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Setup frontend
         uses: $/.github/actions/setup-frontend
@@ -67,6 +84,8 @@ jobs:
       # the PR checks already ran.
       - name: Build
         working-directory: ./frontend
+        env:
+          ROTKI_VERSION: ${{ steps.version.outputs.version }}
         run: pnpm run build:app
 
       # Uploaded as is: unlike the rust and python handoffs, it has no executables or symlinks.

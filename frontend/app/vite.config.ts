@@ -22,8 +22,22 @@ import { backendIconsCachePlugin } from './scripts/extract-backend-icons.ts';
 const PACKAGE_ROOT = import.meta.dirname;
 const PROJECT_ROOT = resolve(PACKAGE_ROOT, '../..');
 
-/** Read from the manifest: `npm_package_version` is the workspace root's unless pnpm ran vite directly. */
-const appVersion: string = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).version;
+/**
+ * The version packaging builds for, which package.py and CI pass as ROTKI_VERSION, e.g. the
+ * setuptools-scm `1.44.4.dev12+gabc1234` of a nightly. The manifest only changes on release, so it
+ * is the fallback for dev servers and tests. Read from the file: `npm_package_version` is the
+ * workspace root's unless pnpm ran vite directly. A release's Docker build passes the tag, so a
+ * leading `v` is dropped to match what the backend reports. An empty value, as a Docker build
+ * without the argument sets, counts as unset.
+ */
+function resolveAppVersion(): string {
+  const fromEnv = process.env.ROTKI_VERSION?.replace(/^v/, '');
+  if (fromEnv)
+    return fromEnv;
+  return JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).version;
+}
+
+const appVersion = resolveAppVersion();
 
 /**
  * Under `pnpm dev` the process forwarder already prefixes every line with its own
