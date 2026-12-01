@@ -5,14 +5,19 @@ import type { IssueGroup } from '@/modules/reports/use-report-readiness';
 import { RuiChip, RuiProgress } from '@rotki/ui-library';
 import { useI18n } from 'vue-i18n';
 import DataIssueKindChip from '@/modules/history/data-issues/components/DataIssueKindChip.vue';
+import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import ReportReadinessIssueRow from '@/modules/reports/ReportReadinessIssueRow.vue';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
-const { busy = false, error, groups, loading = false } = defineProps<{
+const { activeRequest, busy = false, error, groups, loading = false, toTimestamp } = defineProps<{
+  activeRequest?: RemediationRequest;
   groups: IssueGroup[];
   loading?: boolean;
   busy?: boolean;
   error?: unknown;
+  /** Optional upper period bound in unix seconds to preserve on group "View all" links. */
+  toTimestamp?: number;
 }>();
 
 const emit = defineEmits<{
@@ -23,11 +28,10 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' });
 
 function kindIssuesRoute(kind: IssueGroup['kind']): RouteLocationRaw {
-  return {
-    name: '/history/data-issues/[[tab]]',
-    params: { tab: 'issues' },
-    query: { kind },
-  };
+  return dataIssuesRoute({
+    kind,
+    ...(toTimestamp !== undefined && toTimestamp > 0 ? { [DataIssuesFilterKeys.END]: toTimestamp.toString() } : {}),
+  });
 }
 </script>
 
@@ -78,13 +82,14 @@ function kindIssuesRoute(kind: IssueGroup['kind']): RouteLocationRaw {
       </div>
       <ul
         v-if="group.issues.length > 0"
-        class="divide-y divide-rui-divider"
+        class="divide-y divide-rui-divider list-none pl-0 m-0"
       >
         <ReportReadinessIssueRow
           v-for="issue in group.issues"
           :key="issue.id"
           :issue="issue"
           :busy="busy"
+          :active-action="activeRequest?.issue.id === issue.id ? activeRequest.action : undefined"
           @action="emit('action', $event)"
         />
       </ul>

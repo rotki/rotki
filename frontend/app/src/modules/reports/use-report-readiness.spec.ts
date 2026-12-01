@@ -21,6 +21,7 @@ const spies = vi.hoisted(() => {
     fetchReportReadiness: vi.fn(),
     listIssues: vi.fn(),
     refreshSummary: vi.fn().mockResolvedValue(undefined),
+    triggerHistoricalBalancesProcessing: vi.fn().mockResolvedValue(true),
     useDataIssuesAutoReload: vi.fn((callback: () => Promise<void>) => {
       autoReload.callback = callback;
     }),
@@ -29,6 +30,12 @@ const spies = vi.hoisted(() => {
 
 vi.mock('@/modules/core/common/feature-flags', () => ({
   isAccountingUpdateEnabled: (): boolean => spies.enabled,
+}));
+
+vi.mock('@/modules/history/balances/use-historical-balances', () => ({
+  useHistoricalBalances: (): Record<string, unknown> => ({
+    triggerHistoricalBalancesProcessing: spies.triggerHistoricalBalancesProcessing,
+  }),
 }));
 
 vi.mock('@/modules/reports/use-reports-api', () => ({
@@ -72,7 +79,6 @@ function createDeferred<T>(): Deferred<T> {
 function createReadiness(overrides: Partial<ReportReadiness> = {}): ReportReadiness {
   return {
     evaluatedThroughTs: 200000,
-    numUnpricedEvents: 0,
     numUnruledEvents: 0,
     openIssuesByKind: {},
     openIssuesCount: 0,
@@ -98,7 +104,6 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000000,
     tsStart: 1710000000000,
     ...overrides,
@@ -128,12 +133,15 @@ function mountComposable(startTs?: number, endTs?: number): MountedReadiness {
 describe('useReportReadiness', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    window.history.replaceState(null, '');
     vi.clearAllMocks();
     spies.fetchReportReadiness.mockReset();
     spies.listIssues.mockReset();
     spies.autoReload.callback = undefined;
     spies.enabled = true;
     spies.refreshSummary.mockResolvedValue(undefined);
+    spies.triggerHistoricalBalancesProcessing.mockReset();
+    spies.triggerHistoricalBalancesProcessing.mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -151,26 +159,69 @@ describe('useReportReadiness', () => {
     expect(spies.useDataIssuesAutoReload).not.toHaveBeenCalled();
   });
 
-  it('should fetch readiness on mount and lazily load grouped open issues when expanded', async () => {
+  it('should fetch readiness on mount and lazily load per-kind capped open issues sorted by severity and recency when expanded', async () => {
     const readiness = createReadiness({
       evaluatedThroughTs: 200000,
-      numUnpricedEvents: 1,
       numUnruledEvents: 3,
-      openIssuesByKind: { [IssueKind.MISSING_COST_BASIS]: 1, [IssueKind.MISSING_PRICE]: 2 },
-      openIssuesCount: 3,
+      openIssuesByKind: {
+        [IssueKind.MISSING_COST_BASIS]: 1,
+        [IssueKind.MISSING_PRICE]: 2,
+        [IssueKind.UNMATCHED_EXCHANGE_TRANSFER]: 111,
+      },
+      openIssuesCount: 114,
       ready: false,
     });
     spies.fetchReportReadiness.mockResolvedValue(readiness);
-    spies.listIssues.mockResolvedValue(ok({
-      data: [
-        createIssue({ id: 1, kind: IssueKind.MISSING_PRICE, payload: { amount: '2', direction: 'spend', eventIdentifier: 1, groupIdentifier: 'g', toAsset: 'USD' } }),
-        createIssue({ id: 2, kind: IssueKind.MISSING_PRICE, payload: { amount: '10', direction: 'spend', eventIdentifier: 2, groupIdentifier: 'g', toAsset: 'USD' } }),
-        createIssue({ id: 3, kind: IssueKind.MISSING_COST_BASIS, payload: { coveredAmount: '0', eventIdentifier: 3, fallbackBasis: '0', groupIdentifier: 'g', requestedAmount: '5', uncoveredAmount: '5' } }),
-      ],
-      found: 3,
-      limit: 100,
-      total: 3,
-    }));
+    spies.listIssues.mockImplementation(async (query: { kind?: string[] }) => {
+      const kind = query.kind?.[0];
+      if (kind === IssueKind.MISSING_PRICE) {
+        return ok({
+          data: [
+            createIssue({
+              asset: 'SHIB',
+              id: 1,
+              kind: IssueKind.MISSING_PRICE,
+              payload: { amount: '1000000', direction: 'spend', eventIdentifier: 1, groupIdentifier: 'g', toAsset: 'USD' },
+              severity: IssueSeverity.WARNING,
+              tsEnd: 1710000000000,
+            }),
+            createIssue({
+              asset: 'ETH',
+              id: 2,
+              kind: IssueKind.MISSING_PRICE,
+              payload: { amount: '10', direction: 'spend', eventIdentifier: 2, groupIdentifier: 'g', toAsset: 'USD' },
+              severity: IssueSeverity.WARNING,
+              tsEnd: 1710000050000,
+            }),
+          ],
+          found: 2,
+          limit: 5,
+          total: 2,
+        });
+      }
+      if (kind === IssueKind.MISSING_COST_BASIS) {
+        return ok({
+          data: [
+            createIssue({
+              id: 3,
+              kind: IssueKind.MISSING_COST_BASIS,
+              payload: { coveredAmount: '0', eventIdentifier: 3, fallbackBasis: '0', groupIdentifier: 'g', requestedAmount: '5', uncoveredAmount: '5' },
+            }),
+          ],
+          found: 1,
+          limit: 5,
+          total: 1,
+        });
+      }
+      return ok({
+        data: [
+          createIssue({ id: 4, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }),
+        ],
+        found: 111,
+        limit: 5,
+        total: 111,
+      });
+    });
 
     const { state } = mountComposable(100, 200);
     await flushPromises();
@@ -182,13 +233,62 @@ describe('useReportReadiness', () => {
     set(state.modelExpanded, true);
     await flushPromises();
 
+    expect(spies.listIssues).toHaveBeenCalledTimes(3);
     expect(spies.listIssues).toHaveBeenCalledWith(expect.objectContaining({
+      kind: [IssueKind.MISSING_PRICE],
+      limit: 5,
+      toTimestamp: 200000,
+    }));
+    expect(spies.listIssues).toHaveBeenCalledWith(expect.objectContaining({
+      kind: [IssueKind.MISSING_COST_BASIS],
+      limit: 5,
+      toTimestamp: 200000,
+    }));
+    expect(spies.listIssues).toHaveBeenCalledWith(expect.objectContaining({
+      kind: [IssueKind.UNMATCHED_EXCHANGE_TRANSFER],
+      limit: 5,
       toTimestamp: 200000,
     }));
     const groups = get(state.groupedIssues);
-    expect(groups.map(group => group.kind)).toStrictEqual([IssueKind.MISSING_PRICE, IssueKind.MISSING_COST_BASIS]);
-    // Higher impact item (amount 10) sorted before smaller item (amount 2)
+    expect(groups.map(group => ({ count: group.totalCount, kind: group.kind, shown: group.issues.length }))).toStrictEqual([
+      { count: 2, kind: IssueKind.MISSING_PRICE, shown: 2 },
+      { count: 1, kind: IssueKind.MISSING_COST_BASIS, shown: 1 },
+      { count: 111, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER, shown: 1 },
+    ]);
+    // More recent ETH issue (id 2) ranks ahead of older high-nominal-quantity SHIB issue (id 1).
     expect(groups[0]?.issues.map(issue => issue.id)).toStrictEqual([2, 1]);
+  });
+
+  it('should cap each group at 5 rows and persist expanded state across remounts', async () => {
+    spies.fetchReportReadiness.mockResolvedValue(createReadiness({
+      evaluatedThroughTs: 200000,
+      openIssuesByKind: { [IssueKind.MISSING_PRICE]: 12 },
+      openIssuesCount: 12,
+      ready: false,
+    }));
+    spies.listIssues.mockResolvedValue(ok({
+      data: Array.from({ length: 7 }, (_, index) => createIssue({ id: index + 1, tsEnd: 1710000000000 + index })),
+      found: 12,
+      limit: 5,
+      total: 12,
+    }));
+
+    const firstMount = mountComposable(100, 200);
+    await flushPromises();
+    set(firstMount.state.modelExpanded, true);
+    await flushPromises();
+
+    expect(get(firstMount.state.groupedIssues)[0]?.issues).toHaveLength(5);
+    expect(get(firstMount.state.groupedIssues)[0]?.totalCount).toBe(12);
+
+    // Remounting (as happens after Back navigation) restores expanded state and loads checklist rows automatically.
+    spies.listIssues.mockClear();
+    const secondMount = mountComposable(100, 200);
+    expect(get(secondMount.state.modelExpanded)).toBe(true);
+    await flushPromises();
+
+    expect(spies.listIssues).toHaveBeenCalledTimes(1);
+    expect(get(secondMount.state.groupedIssues)[0]?.issues).toHaveLength(5);
   });
 
   it('should convert endTs seconds to milliseconds when evaluatedThroughTs is null', async () => {
@@ -332,7 +432,7 @@ describe('useReportReadiness', () => {
     expect(spies.listIssues).toHaveBeenCalledTimes(1);
   });
 
-  it('should clear stale issues immediately when the period range changes without calling refreshSummary', async () => {
+  it('should clear stale readiness and issues immediately when the period range changes without calling refreshSummary', async () => {
     vi.useFakeTimers();
     spies.fetchReportReadiness
       .mockResolvedValueOnce(createReadiness({
@@ -351,13 +451,13 @@ describe('useReportReadiness', () => {
       .mockResolvedValueOnce(ok({
         data: [createIssue({ id: 1, kind: IssueKind.MISSING_PRICE })],
         found: 1,
-        limit: 100,
+        limit: 5,
         total: 1,
       }))
       .mockResolvedValueOnce(ok({
         data: [createIssue({ id: 2, kind: IssueKind.MISSING_COST_BASIS })],
         found: 1,
-        limit: 100,
+        limit: 5,
         total: 1,
       }));
 
@@ -365,16 +465,19 @@ describe('useReportReadiness', () => {
     await flushPromises();
     set(state.modelExpanded, true);
     await flushPromises();
+    expect(get(state.readiness)?.evaluatedThroughTs).toBe(200000);
     expect(get(state.groupedIssues).map(group => group.kind)).toStrictEqual([IssueKind.MISSING_PRICE]);
 
-    // Switching the period clears prior-period rows immediately before the debounce fires.
+    // Switching the period clears prior-period verdict and rows immediately before the debounce fires.
     set(end, 300);
     await flushPromises();
+    expect(get(state.readiness)).toBeUndefined();
     expect(get(state.groupedIssues)).toStrictEqual([]);
 
     vi.advanceTimersByTime(250);
     await flushPromises();
 
+    expect(get(state.readiness)?.evaluatedThroughTs).toBe(300000);
     expect(get(state.groupedIssues).map(group => group.kind)).toStrictEqual([IssueKind.MISSING_COST_BASIS]);
     expect(spies.refreshSummary).not.toHaveBeenCalled();
   });
@@ -425,7 +528,7 @@ describe('useReportReadiness', () => {
     expect(get(state.issuesLoading)).toBe(false);
   });
 
-  it('should emit groups for every non-zero openIssuesByKind even when omitted from the 100-issue page', async () => {
+  it('should fetch each non-zero kind independently so large kinds cannot hide smaller kinds', async () => {
     spies.fetchReportReadiness.mockResolvedValue(createReadiness({
       evaluatedThroughTs: 200000,
       openIssuesByKind: {
@@ -435,12 +538,19 @@ describe('useReportReadiness', () => {
       openIssuesCount: 125,
       ready: false,
     }));
-    spies.listIssues.mockResolvedValue(ok({
-      data: [createIssue({ id: 1, kind: IssueKind.MISSING_PRICE })],
-      found: 125,
-      limit: 100,
-      total: 125,
-    }));
+    spies.listIssues
+      .mockResolvedValueOnce(ok({
+        data: [createIssue({ id: 1, kind: IssueKind.MISSING_PRICE })],
+        found: 120,
+        limit: 5,
+        total: 120,
+      }))
+      .mockResolvedValueOnce(ok({
+        data: [createIssue({ id: 2, kind: IssueKind.MISSING_COST_BASIS })],
+        found: 5,
+        limit: 5,
+        total: 5,
+      }));
 
     const { state } = mountComposable(100, 200);
     await flushPromises();
@@ -450,7 +560,7 @@ describe('useReportReadiness', () => {
     const groups = get(state.groupedIssues);
     expect(groups.map(group => ({ count: group.totalCount, kind: group.kind, shown: group.issues.length }))).toStrictEqual([
       { count: 120, kind: IssueKind.MISSING_PRICE, shown: 1 },
-      { count: 5, kind: IssueKind.MISSING_COST_BASIS, shown: 0 },
+      { count: 5, kind: IssueKind.MISSING_COST_BASIS, shown: 1 },
     ]);
   });
 
@@ -534,7 +644,7 @@ describe('useReportReadiness', () => {
     expect(isUnreachable(issuesError)).toBe(true);
   });
 
-  it('should skip fetching and clear loading, error, and issues when the custom range is inverted', async () => {
+  it('should skip fetching and clear loading, error, readiness, and issues when the custom range is inverted', async () => {
     vi.useFakeTimers();
     spies.fetchReportReadiness.mockResolvedValueOnce(createReadiness({
       evaluatedThroughTs: 200000,
@@ -545,7 +655,7 @@ describe('useReportReadiness', () => {
     spies.listIssues.mockResolvedValueOnce(ok({
       data: [createIssue({ id: 1 })],
       found: 1,
-      limit: 100,
+      limit: 5,
       total: 1,
     }));
 
@@ -553,11 +663,13 @@ describe('useReportReadiness', () => {
     await flushPromises();
     set(state.modelExpanded, true);
     await flushPromises();
+    expect(get(state.readiness)).toBeDefined();
     expect(get(state.groupedIssues)).toHaveLength(1);
 
     set(start, 300);
     await flushPromises();
     expect(get(state.loading)).toBe(true);
+    expect(get(state.readiness)).toBeUndefined();
     expect(get(state.groupedIssues)).toStrictEqual([]);
 
     vi.advanceTimersByTime(250);
@@ -566,6 +678,27 @@ describe('useReportReadiness', () => {
     expect(spies.fetchReportReadiness).toHaveBeenCalledTimes(1);
     expect(get(state.loading)).toBe(false);
     expect(get(state.error)).toBeUndefined();
+    expect(get(state.readiness)).toBeUndefined();
     expect(get(state.groupedIssues)).toStrictEqual([]);
+  });
+
+  it('should trigger historical balance processing on updateCostBasis and surface errors', async () => {
+    spies.fetchReportReadiness.mockResolvedValue(createReadiness({ ready: false, stale: true }));
+    const { state } = mountComposable(100, 200);
+    await flushPromises();
+
+    expect(get(state.isCostBasisRunning)).toBe(false);
+    await state.updateCostBasis();
+
+    expect(spies.triggerHistoricalBalancesProcessing).toHaveBeenCalledTimes(1);
+    expect(spies.fetchReportReadiness).toHaveBeenCalledTimes(2);
+    expect(get(state.updateCostBasisError)).toBeUndefined();
+
+    spies.triggerHistoricalBalancesProcessing.mockRejectedValueOnce(new Error('Processing conflict'));
+    await state.updateCostBasis();
+    expect(get(state.updateCostBasisError)).toBeInstanceOf(Error);
+
+    state.clearUpdateCostBasisError();
+    expect(get(state.updateCostBasisError)).toBeUndefined();
   });
 });

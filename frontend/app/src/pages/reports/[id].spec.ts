@@ -10,7 +10,6 @@ import ExportReportCsv from '@/modules/reports/ExportReportCsv.vue';
 import ProfitLossOverview from '@/modules/reports/ProfitLossOverview.vue';
 import ReportActionable from '@/modules/reports/ReportActionable.vue';
 import ReportHeader from '@/modules/reports/ReportHeader.vue';
-import ReportReadinessBanner from '@/modules/reports/ReportReadinessBanner.vue';
 import ReportDetailPage from '@/pages/reports/[id].vue';
 
 type ReportDetail = ReturnType<typeof useReportDetail>;
@@ -18,7 +17,6 @@ type ReportDetail = ReturnType<typeof useReportDetail>;
 const regenerateReport = vi.fn(async (): Promise<void> => {});
 
 const detailState = vi.hoisted(() => ({
-  accountingUpdateEnabled: true,
   eventsSkipped: 0,
   latest: true,
   loading: false,
@@ -27,10 +25,6 @@ const detailState = vi.hoisted(() => ({
   rateLimitedPrices: 0,
   showCompletenessWarning: false,
   showStaleDetails: false,
-}));
-
-vi.mock('@/modules/core/common/feature-flags', () => ({
-  isAccountingUpdateEnabled: (): boolean => detailState.accountingUpdateEnabled,
 }));
 
 vi.mock('@/pages/reports/use-report-detail', () => ({
@@ -69,7 +63,6 @@ describe('pages/reports/[id]', () => {
           ProfitLossOverview: { props: ['report', 'symbol', 'loading'], template: '<div data-testid="overview-stub" />' },
           ReportActionable: { emits: ['regenerate'], props: ['report', 'initialOpen'], template: '<div data-testid="actionable-stub" />' },
           ReportHeader: { props: ['period'], template: '<div data-testid="header-stub" />' },
-          ReportReadinessBanner: { props: ['startTs', 'endTs'], template: '<div data-testid="readiness-stub" />' },
         },
       },
     });
@@ -78,7 +71,6 @@ describe('pages/reports/[id]', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
-    detailState.accountingUpdateEnabled = true;
     detailState.eventsSkipped = 0;
     detailState.latest = true;
     detailState.loading = false;
@@ -168,23 +160,9 @@ describe('pages/reports/[id]', () => {
     expect(wrapper.find('[data-testid=completeness-warning]').text()).toContain('rate_limited_hint');
   });
 
-  it('should render ReportReadinessBanner with the selected report bounds when accounting update is enabled', () => {
+  it('should not render live report readiness on an already-generated historical report', () => {
     wrapper = mountPage();
 
-    const banner = wrapper.findComponent(ReportReadinessBanner);
-    expect(banner.exists()).toBe(true);
-    expect(banner.props()).toStrictEqual({ endTs: 456, startTs: 123 });
-  });
-
-  it('should hide ReportReadinessBanner when accounting update is disabled or while loading', () => {
-    detailState.accountingUpdateEnabled = false;
-    wrapper = mountPage();
-    expect(wrapper.findComponent(ReportReadinessBanner).exists()).toBe(false);
-    wrapper.unmount();
-
-    detailState.accountingUpdateEnabled = true;
-    detailState.loading = true;
-    wrapper = mountPage();
-    expect(wrapper.findComponent(ReportReadinessBanner).exists()).toBe(false);
+    expect(wrapper.find('[data-testid="report-readiness-banner"]').exists()).toBe(false);
   });
 });

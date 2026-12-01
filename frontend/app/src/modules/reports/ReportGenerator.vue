@@ -115,11 +115,18 @@ onMounted(async () => {
         <div class="whitespace-break-spaces">
           {{ t('profit_loss_report.binance_markets_alert', { exchanges: binanceExchangesWithoutMarkets.map(item => `- ${item}`).join('\n') }) }}
         </div>
-        <RouterLink :to="exchangeSettingsRoute">
+        <RouterLink
+          #default="{ href, navigate }"
+          :to="exchangeSettingsRoute"
+          custom
+        >
           <RuiButton
+            tag="a"
+            :href="href"
             size="sm"
             color="primary"
             variant="outlined"
+            @click="navigate($event)"
           >
             {{ t('profit_loss_report.go_to_exchanges') }}
           </RuiButton>

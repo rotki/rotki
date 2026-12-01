@@ -52,11 +52,18 @@ const selectedRange = ref<{ start: number | undefined; end: number | undefined }
 <template>
   <TablePageLayout :title="[t('navigation_menu.profit_loss_report')]">
     <template #buttons>
-      <RouterLink :to="accountingSettingsRoute">
+      <RouterLink
+        #default="{ href, navigate }"
+        :to="accountingSettingsRoute"
+        custom
+      >
         <RuiButton
+          tag="a"
+          :href="href"
           variant="outlined"
           color="primary"
           data-testid="report-accounting-settings"
+          @click="navigate($event)"
         >
           <template #prepend>
             <RuiIcon name="lu-settings" />

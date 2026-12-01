@@ -402,7 +402,6 @@ describe('composables/api/reports/index', () => {
       });
       expect(readiness).toStrictEqual({
         evaluatedThroughTs: 1700100000000,
-        numUnpricedEvents: 1,
         numUnruledEvents: 4,
         openIssuesByKind: { missing_price: 1 },
         openIssuesCount: 1,

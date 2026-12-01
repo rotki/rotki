@@ -6,8 +6,16 @@ import { get, set } from '@vueuse/shared';
 import { computed, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
+import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
+import { useIssueFailureSlot } from '@/modules/history/data-issues/use-data-issue-detail-actions';
 import { useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
+import {
+  READINESS_STATUS_PRESENTATION,
+  type ReadinessPresentationKey,
+  type ReadinessStatus,
+  type ReadinessStatusPresentation,
+} from '@/modules/reports/readiness-types';
 import ReportReadinessChecklist from '@/modules/reports/ReportReadinessChecklist.vue';
 import { useReportReadiness } from '@/modules/reports/use-report-readiness';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
@@ -20,39 +28,47 @@ const { endTs, startTs } = defineProps<{
 const { t } = useI18n({ useScope: 'global' });
 
 const {
+  clearUpdateCostBasisError,
   enabled,
   error,
   groupedIssues,
+  isCostBasisRunning,
   issuesError,
   issuesLoading,
   loading,
   modelExpanded,
   readiness,
   refresh,
+  updateCostBasis,
+  updateCostBasisError,
 } = useReportReadiness({
   endTs: () => endTs,
   startTs: () => startTs,
 });
-
 const { refreshSummary } = useDataIssuesSummary();
 
 async function refreshAfterRemediation(): Promise<void> {
   await Promise.all([refresh(), refreshSummary()]);
 }
 
+const failureSlot = useIssueFailureSlot();
+
 const {
   actionFailure,
+  activeRequest,
   busy: actionBusy,
-  clearFailure,
   modelEventForm,
   modelMatchingOpen,
   modelPriceUpdate,
   modelSubModalOpen,
-  onModalSaved,
   runRemediation,
-} = useDataIssueRemediationActions(refreshAfterRemediation);
+} = useDataIssueRemediationActions(refreshAfterRemediation, { failureSlot });
 
-type ReadinessStatus = 'loading' | 'ready' | 'stale' | 'blocked';
+const accountingRulesRoute: RouteLocationRaw = { name: '/settings/accounting/' };
+const allIssuesRoute: RouteLocationRaw = dataIssuesRoute();
+const confirmedIssuesRoute: RouteLocationRaw = dataIssuesRoute({ manualOnly: 'true' });
+
+const visible = computed<boolean>(() => enabled && (Boolean(get(error)) || get(loading) || get(readiness) !== undefined));
 
 const status = computed<ReadinessStatus>(() => {
   const current = get(readiness);
@@ -68,47 +84,89 @@ const status = computed<ReadinessStatus>(() => {
 const openIssuesCount = computed<number>(() => get(readiness)?.openIssuesCount ?? 0);
 const numUnruledEvents = computed<number>(() => get(readiness)?.numUnruledEvents ?? 0);
 
-const accountingRulesRoute: RouteLocationRaw = { name: '/settings/accounting/' };
-const allIssuesRoute: RouteLocationRaw = { name: '/history/data-issues/[[tab]]', params: { tab: 'issues' } };
-const confirmedIssuesRoute: RouteLocationRaw = {
-  name: '/history/data-issues/[[tab]]',
-  params: { tab: 'issues' },
-  query: { manualOnly: 'true' },
-};
+const presentation = computed<ReadinessStatusPresentation>(() => {
+  const currentStatus = get(status);
+  const key: ReadinessPresentationKey = currentStatus === 'stale' && get(isCostBasisRunning) ? 'stale-running' : currentStatus;
+  return READINESS_STATUS_PRESENTATION[key];
+});
 
-const BANNER_BORDER_CLASSES: Record<ReadinessStatus, string> = {
-  blocked: 'border-rui-warning/50 bg-rui-warning/5',
-  loading: 'border-rui-divider bg-rui-surface',
-  ready: 'border-rui-success/40 bg-rui-success/5',
-  stale: 'border-rui-warning/40 bg-rui-warning/5',
-};
+const badgeText = computed<string>(() => {
+  const { badgeKey } = get(presentation);
+  if (get(status) === 'blocked')
+    return t(badgeKey, { count: get(openIssuesCount) }, get(openIssuesCount));
+  return t(badgeKey);
+});
 
-const bannerBorderClass = computed<string>(() => BANNER_BORDER_CLASSES[get(status)]);
+const periodEndSeconds = computed<number | undefined>(() => {
+  const evaluatedThroughTs = get(readiness)?.evaluatedThroughTs;
+  if (evaluatedThroughTs !== null && evaluatedThroughTs !== undefined && evaluatedThroughTs > 0)
+    return Math.floor(evaluatedThroughTs / 1000);
+  return endTs !== undefined && endTs > 0 ? endTs : undefined;
+});
+
+const inlineFailure = computed<{ failure: unknown; title: string } | undefined>(() => {
+  const remediationError = get(actionFailure);
+  if (remediationError)
+    return remediationError;
+  const costBasisError = get(updateCostBasisError);
+  if (costBasisError)
+    return { failure: costBasisError, title: t('profit_loss_report.readiness.update_cost_basis_error') };
+  return undefined;
+});
+
+function clearFailures(): void {
+  failureSlot.clear();
+  clearUpdateCostBasisError();
+}
 
 function handleRefresh(): void {
-  clearFailure();
+  clearFailures();
   startPromise(refresh());
+}
+
+function handleUpdateCostBasis(): void {
+  clearFailures();
+  startPromise(updateCostBasis());
 }
 
 function toggleChecklist(): void {
   set(modelExpanded, !get(modelExpanded));
 }
 
+function setCollapseStyle(el: Element, maxHeight: string, opacity: string, reflow = false): void {
+  if (!(el instanceof HTMLElement))
+    return;
+  if (reflow)
+    el.getBoundingClientRect();
+  el.style.maxHeight = maxHeight;
+  el.style.opacity = opacity;
+}
+
+function onChecklistEnter(el: Element): void {
+  if (el instanceof HTMLElement)
+    setCollapseStyle(el, `${el.scrollHeight}px`, '1', true);
+}
+
+function onChecklistBeforeLeave(el: Element): void {
+  if (el instanceof HTMLElement)
+    setCollapseStyle(el, `${el.scrollHeight}px`, '1');
+}
+
 watch([() => startTs, () => endTs], () => {
-  clearFailure();
+  clearFailures();
 });
 
 watch(openIssuesCount, (count) => {
   if (count === 0)
-    clearFailure();
+    failureSlot.clear();
 });
 </script>
 
 <template>
   <section
-    v-if="enabled"
+    v-if="visible"
     class="rounded-rui-card border p-4 transition-colors"
-    :class="bannerBorderClass"
+    :class="presentation.borderClass"
     data-testid="report-readiness-banner"
     :data-status="status"
   >
@@ -124,61 +182,30 @@ watch(openIssuesCount, (count) => {
       v-else
       class="flex flex-col gap-2"
     >
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-2 min-w-0">
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div class="flex flex-1 flex-wrap items-center gap-x-2.5 gap-y-1.5 min-w-[260px]">
           <RuiChip
-            v-if="status === 'ready'"
-            color="success"
+            :color="presentation.color"
             variant="tonal"
             size="sm"
             data-testid="report-readiness-badge"
           >
             <div class="flex items-center gap-1.5">
               <RuiIcon
-                name="lu-shield-check"
+                :name="presentation.icon"
                 size="14"
+                :class="presentation.spin ? 'animate-spin' : undefined"
               />
-              <span>{{ t('profit_loss_report.readiness.ready_badge') }}</span>
+              <span :class="status === 'blocked' ? 'tabular-nums' : undefined">{{ badgeText }}</span>
             </div>
           </RuiChip>
+
           <RuiChip
-            v-else-if="status === 'loading'"
-            color="grey"
-            variant="tonal"
-            size="sm"
-            data-testid="report-readiness-badge"
-          >
-            <div class="flex items-center gap-1.5">
-              <RuiIcon
-                name="lu-loader-circle"
-                size="14"
-                class="animate-spin"
-              />
-              <span>{{ t('profit_loss_report.readiness.loading_badge') }}</span>
-            </div>
-          </RuiChip>
-          <RuiChip
-            v-else-if="status === 'stale'"
+            v-if="status === 'stale' && openIssuesCount > 0"
             color="warning"
-            variant="tonal"
+            variant="outlined"
             size="sm"
-            data-testid="report-readiness-badge"
-          >
-            <div class="flex items-center gap-1.5">
-              <RuiIcon
-                name="lu-loader-circle"
-                size="14"
-                class="animate-spin"
-              />
-              <span>{{ t('profit_loss_report.readiness.stale_badge') }}</span>
-            </div>
-          </RuiChip>
-          <RuiChip
-            v-else
-            color="warning"
-            variant="tonal"
-            size="sm"
-            data-testid="report-readiness-badge"
+            data-testid="report-readiness-stale-open-issues"
           >
             <div class="flex items-center gap-1.5">
               <RuiIcon
@@ -192,18 +219,7 @@ watch(openIssuesCount, (count) => {
           </RuiChip>
 
           <span class="text-sm text-rui-text-secondary">
-            <template v-if="status === 'ready'">
-              {{ t('profit_loss_report.readiness.ready_hint') }}
-            </template>
-            <template v-else-if="status === 'loading'">
-              {{ t('profit_loss_report.readiness.loading_hint') }}
-            </template>
-            <template v-else-if="status === 'stale'">
-              {{ t('profit_loss_report.readiness.stale_hint') }}
-            </template>
-            <template v-else>
-              {{ t('profit_loss_report.readiness.blocked_hint') }}
-            </template>
+            {{ t(presentation.hintKey) }}
           </span>
 
           <RouterLink
@@ -231,25 +247,51 @@ watch(openIssuesCount, (count) => {
           </RouterLink>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2 shrink-0">
-          <RouterLink :to="confirmedIssuesRoute">
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          <RouterLink
+            #default="{ href, navigate }"
+            :to="confirmedIssuesRoute"
+            custom
+          >
             <RuiButton
+              tag="a"
+              :href="href"
               variant="text"
               size="sm"
               data-testid="report-readiness-confirmed-link"
+              @click="navigate($event)"
             >
               {{ t('profit_loss_report.readiness.view_confirmed') }}
             </RuiButton>
           </RouterLink>
-          <RouterLink :to="allIssuesRoute">
+          <RouterLink
+            #default="{ href, navigate }"
+            :to="allIssuesRoute"
+            custom
+          >
             <RuiButton
+              tag="a"
+              :href="href"
               variant="text"
               size="sm"
               data-testid="report-readiness-inbox-link"
+              @click="navigate($event)"
             >
               {{ t('data_issues.panel.view_all') }}
             </RuiButton>
           </RouterLink>
+          <RuiButton
+            v-if="status === 'stale'"
+            variant="outlined"
+            color="primary"
+            size="sm"
+            :loading="isCostBasisRunning"
+            :disabled="isCostBasisRunning"
+            data-testid="report-readiness-update-cost-basis"
+            @click="handleUpdateCostBasis()"
+          >
+            {{ t('profit_loss_report.readiness.update_cost_basis') }}
+          </RuiButton>
           <RuiButton
             v-if="openIssuesCount > 0"
             variant="outlined"
@@ -285,21 +327,34 @@ watch(openIssuesCount, (count) => {
       </div>
 
       <FailureStrip
-        v-if="actionFailure"
-        :title="actionFailure.title"
-        :failure="actionFailure.failure"
+        v-if="inlineFailure"
+        :title="inlineFailure.title"
+        :failure="inlineFailure.failure"
         data-testid="report-readiness-action-failure"
       />
 
-      <ReportReadinessChecklist
-        v-if="modelExpanded && openIssuesCount > 0"
-        :groups="groupedIssues"
-        :loading="loading || issuesLoading"
-        :busy="actionBusy"
-        :error="issuesError"
-        @action="runRemediation($event)"
-        @retry="handleRefresh()"
-      />
+      <Transition
+        enter-active-class="overflow-hidden transition-[max-height,opacity] duration-200 ease-out"
+        leave-active-class="overflow-hidden transition-[max-height,opacity] duration-200 ease-in"
+        @before-enter="setCollapseStyle($event, '0px', '0')"
+        @enter="onChecklistEnter($event)"
+        @after-enter="setCollapseStyle($event, '', '')"
+        @before-leave="onChecklistBeforeLeave($event)"
+        @leave="setCollapseStyle($event, '0px', '0', true)"
+        @after-leave="setCollapseStyle($event, '', '')"
+      >
+        <ReportReadinessChecklist
+          v-if="modelExpanded && openIssuesCount > 0"
+          :active-request="activeRequest"
+          :groups="groupedIssues"
+          :loading="loading || issuesLoading"
+          :busy="actionBusy"
+          :error="issuesError"
+          :to-timestamp="periodEndSeconds"
+          @action="runRemediation($event)"
+          @retry="handleRefresh()"
+        />
+      </Transition>
     </div>
 
     <DataIssueRemediationModals
@@ -307,7 +362,7 @@ watch(openIssuesCount, (count) => {
       v-model:event-form="modelEventForm"
       v-model:matching-open="modelMatchingOpen"
       v-model:sub-modal-open="modelSubModalOpen"
-      @saved="onModalSaved()"
+      @saved="startPromise(refreshAfterRemediation())"
     />
   </section>
 </template>

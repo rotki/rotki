@@ -2,20 +2,20 @@
 import type { RouteLocationRaw } from 'vue-router';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { IssueDescription } from '@/modules/history/data-issues/types';
-import type { RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import { RuiButton } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import DataIssueDescription from '@/modules/history/data-issues/components/DataIssueDescription.vue';
 import DataIssueInlineActions from '@/modules/history/data-issues/components/DataIssueInlineActions.vue';
-import { describeIssue, relatedEventRoute } from '@/modules/history/data-issues/transforms';
+import { dataIssuesRoute, describeIssue, relatedEventRoute } from '@/modules/history/data-issues/transforms';
 import HistoryEventAccount from '@/modules/history/events/HistoryEventAccount.vue';
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 
-const { busy = false, issue } = defineProps<{
+const { activeAction, busy = false, issue } = defineProps<{
+  activeAction?: InlineRemediationAction;
   issue: DataIssue;
   busy?: boolean;
 }>();
@@ -27,19 +27,13 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' });
 
 const description = computed<IssueDescription>(() => describeIssue(issue));
-const eventRoute = computed<RouteLocationRaw | undefined>(() =>
-  relatedEventRoute(issue.kind, get(description).eventIdentifier, issue.groupIdentifier, issue.asset),
-);
-const issueDetailRoute = computed<RouteLocationRaw>(() => ({
-  name: '/history/data-issues/[[tab]]',
-  params: { tab: 'issues' },
-  query: { issue: issue.id.toString() },
-}));
+const eventRoute = computed<RouteLocationRaw | undefined>(() => relatedEventRoute(issue));
+const issueDetailRoute = computed<RouteLocationRaw>(() => dataIssuesRoute({ issue: issue.id.toString() }));
 </script>
 
 <template>
   <li
-    class="flex flex-col gap-2 py-3 px-3 border-t border-rui-divider first:border-t-0"
+    class="flex flex-col gap-2 py-3 px-3"
     data-testid="report-readiness-issue-row"
     :data-issue-id="issue.id"
   >
@@ -72,22 +66,34 @@ const issueDetailRoute = computed<RouteLocationRaw>(() => ({
       <div class="flex items-center gap-1 shrink-0">
         <RouterLink
           v-if="eventRoute"
+          #default="{ href, navigate }"
           :to="eventRoute"
+          custom
         >
           <RuiButton
+            tag="a"
+            :href="href"
             variant="text"
             size="xs"
             color="primary"
             data-testid="report-readiness-open-event"
+            @click="navigate($event)"
           >
             {{ t('data_issues.panel.goto_event') }}
           </RuiButton>
         </RouterLink>
-        <RouterLink :to="issueDetailRoute">
+        <RouterLink
+          #default="{ href, navigate }"
+          :to="issueDetailRoute"
+          custom
+        >
           <RuiButton
+            tag="a"
+            :href="href"
             variant="text"
             size="xs"
             data-testid="report-readiness-open-detail"
+            @click="navigate($event)"
           >
             {{ t('data_issues.view_details') }}
           </RuiButton>
@@ -105,6 +111,7 @@ const issueDetailRoute = computed<RouteLocationRaw>(() => ({
     <DataIssueInlineActions
       :issue="issue"
       :busy="busy"
+      :active-action="activeAction"
       compact
       @action="emit('action', $event)"
     />
