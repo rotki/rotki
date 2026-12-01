@@ -37,6 +37,8 @@ const SpamSignal = z.object({
     'not_in_packaged_globaldb',
     'in_collection',
     'not_in_collection',
+    'collection_symbol_conflict',
+    'collection_name_conflict',
   ]),
   field: z.enum(['name', 'symbol', 'context']),
   value: z.number().optional(),

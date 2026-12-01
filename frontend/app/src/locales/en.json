@@ -7074,6 +7074,8 @@
     "observed_signals": "What we noticed",
     "score": "{percentage}%",
     "traits": {
+      "collection_name_conflict": "Name matches an asset collection that already has another token on this network. This alone does not confirm spam.",
+      "collection_symbol_conflict": "Symbol matches an asset collection that already has another token on this network. This alone does not confirm spam.",
       "common_symbol": "Uses a common token symbol. This does not confirm it is the real token.",
       "in_collection": "Listed in an asset collection. This is not a safety check.",
       "in_database": "Listed in rotki's built-in asset database. This is not a safety check.",
