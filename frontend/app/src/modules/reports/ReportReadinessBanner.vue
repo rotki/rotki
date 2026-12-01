@@ -6,6 +6,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
 import { useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 import ReportReadinessChecklist from '@/modules/reports/ReportReadinessChecklist.vue';
 import { useReportReadiness } from '@/modules/reports/use-report-readiness';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
@@ -32,6 +33,12 @@ const {
   startTs: () => startTs,
 });
 
+const { refreshSummary } = useDataIssuesSummary();
+
+async function refreshAfterRemediation(): Promise<void> {
+  await Promise.all([refresh(), refreshSummary()]);
+}
+
 const {
   actionFailure,
   busy: actionBusy,
@@ -41,12 +48,14 @@ const {
   modelSubModalOpen,
   onModalSaved,
   runRemediation,
-} = useDataIssueRemediationActions(refresh);
+} = useDataIssueRemediationActions(refreshAfterRemediation);
 
-const status = computed<'ready' | 'stale' | 'blocked'>(() => {
+type ReadinessStatus = 'loading' | 'ready' | 'stale' | 'blocked';
+
+const status = computed<ReadinessStatus>(() => {
   const current = get(readiness);
   if (!current)
-    return 'stale';
+    return get(loading) ? 'loading' : 'stale';
   if (current.stale)
     return 'stale';
   if (current.openIssuesCount > 0 || !current.ready)
@@ -65,8 +74,9 @@ const confirmedIssuesRoute: RouteLocationRaw = {
   query: { manualOnly: 'true' },
 };
 
-const BANNER_BORDER_CLASSES: Record<'ready' | 'stale' | 'blocked', string> = {
+const BANNER_BORDER_CLASSES: Record<ReadinessStatus, string> = {
   blocked: 'border-rui-warning/50 bg-rui-warning/5',
+  loading: 'border-rui-divider bg-rui-surface',
   ready: 'border-rui-success/40 bg-rui-success/5',
   stale: 'border-rui-warning/40 bg-rui-warning/5',
 };
@@ -116,6 +126,22 @@ function toggleChecklist(): void {
             </div>
           </RuiChip>
           <RuiChip
+            v-else-if="status === 'loading'"
+            color="grey"
+            variant="tonal"
+            size="sm"
+            data-testid="report-readiness-badge"
+          >
+            <div class="flex items-center gap-1.5">
+              <RuiIcon
+                name="lu-loader-circle"
+                size="14"
+                class="animate-spin"
+              />
+              <span>{{ t('profit_loss_report.readiness.loading_badge') }}</span>
+            </div>
+          </RuiChip>
+          <RuiChip
             v-else-if="status === 'stale'"
             color="warning"
             variant="tonal"
@@ -152,6 +178,9 @@ function toggleChecklist(): void {
           <span class="text-sm text-rui-text-secondary">
             <template v-if="status === 'ready'">
               {{ t('profit_loss_report.readiness.ready_hint') }}
+            </template>
+            <template v-else-if="status === 'loading'">
+              {{ t('profit_loss_report.readiness.loading_hint') }}
             </template>
             <template v-else-if="status === 'stale'">
               {{ t('profit_loss_report.readiness.stale_hint') }}
@@ -249,7 +278,7 @@ function toggleChecklist(): void {
       <ReportReadinessChecklist
         v-if="modelExpanded && openIssuesCount > 0"
         :groups="groupedIssues"
-        :loading="issuesLoading"
+        :loading="loading || issuesLoading"
         :busy="actionBusy"
         :error="issuesError"
         @action="runRemediation($event)"

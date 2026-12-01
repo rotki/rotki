@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { RouteLocationRaw } from 'vue-router';
 import type { RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { IssueGroup } from '@/modules/reports/use-report-readiness';
 import { RuiChip, RuiProgress } from '@rotki/ui-library';
@@ -20,6 +21,14 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+
+function kindIssuesRoute(kind: IssueGroup['kind']): RouteLocationRaw {
+  return {
+    name: '/history/data-issues/[[tab]]',
+    params: { tab: 'issues' },
+    query: { kind },
+  };
+}
 </script>
 
 <template>
@@ -67,7 +76,10 @@ const { t } = useI18n({ useScope: 'global' });
           {{ group.totalCount }}
         </RuiChip>
       </div>
-      <ul class="divide-y divide-rui-divider">
+      <ul
+        v-if="group.issues.length > 0"
+        class="divide-y divide-rui-divider"
+      >
         <ReportReadinessIssueRow
           v-for="issue in group.issues"
           :key="issue.id"
@@ -76,6 +88,23 @@ const { t } = useI18n({ useScope: 'global' });
           @action="emit('action', $event)"
         />
       </ul>
+      <div
+        v-if="group.issues.length < group.totalCount"
+        class="flex items-center justify-between gap-2 px-3 py-2 text-xs text-rui-text-secondary bg-rui-grey-50/60 dark:bg-rui-grey-900/60"
+        :class="group.issues.length > 0 ? 'border-t border-rui-divider' : ''"
+        data-testid="report-readiness-group-truncated"
+      >
+        <span class="tabular-nums">
+          {{ t('profit_loss_report.readiness.showing_of_total', { shown: group.issues.length, total: group.totalCount }) }}
+        </span>
+        <RouterLink
+          :to="kindIssuesRoute(group.kind)"
+          class="font-medium text-rui-primary hover:underline"
+          data-testid="report-readiness-group-view-all"
+        >
+          {{ t('data_issues.panel.view_all') }}
+        </RouterLink>
+      </div>
     </div>
   </div>
 </template>

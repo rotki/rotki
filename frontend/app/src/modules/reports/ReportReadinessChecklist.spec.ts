@@ -48,7 +48,7 @@ describe('reportReadinessChecklist', () => {
           DateDisplay: true,
           HistoryEventAccount: true,
           LocationDisplay: true,
-          RouterLink: { template: '<a><slot /></a>' },
+          RouterLink: { props: ['to'], template: '<a :data-to="JSON.stringify(to)"><slot /></a>' },
         },
       },
       props: { groups },
@@ -58,9 +58,43 @@ describe('reportReadinessChecklist', () => {
     expect(renderedGroups).toHaveLength(2);
     expect(renderedGroups[0]?.attributes('data-kind')).toBe(IssueKind.MISSING_PRICE);
     expect(renderedGroups[0]?.get('[data-testid="report-readiness-group-count"]').text()).toBe('3');
+    expect(renderedGroups[0]?.find('[data-testid="report-readiness-group-truncated"]').exists()).toBe(true);
+    expect(renderedGroups[0]?.get('[data-testid="report-readiness-group-view-all"]').attributes('data-to')).toBe(JSON.stringify({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: { kind: IssueKind.MISSING_PRICE },
+    }));
+    expect(renderedGroups[1]?.find('[data-testid="report-readiness-group-truncated"]').exists()).toBe(false);
 
     await wrapper.get('[data-testid="data-issue-inline-set_manual_price"]').trigger('click');
     expect(wrapper.emitted('action')?.[0]).toStrictEqual([{ action: 'set_manual_price', issue }]);
+  });
+
+  it('should render a truncation footer with a kind-filtered link for omitted 0-row groups', () => {
+    const groups: IssueGroup[] = [
+      { issues: [], kind: IssueKind.MISSING_COST_BASIS, totalCount: 5 },
+    ];
+
+    const wrapper = mount(ReportReadinessChecklist, {
+      global: {
+        plugins: [createPinia(), createRuiPlugin({})],
+        stubs: {
+          DataIssueKindChip: true,
+          RouterLink: { props: ['to'], template: '<a :data-to="JSON.stringify(to)"><slot /></a>' },
+        },
+      },
+      props: { groups },
+    });
+
+    const group = wrapper.get('[data-testid="report-readiness-group"]');
+    expect(group.find('ul').exists()).toBe(false);
+    expect(group.get('[data-testid="report-readiness-group-count"]').text()).toBe('5');
+    expect(group.get('[data-testid="report-readiness-group-truncated"]').text()).toContain('profit_loss_report.readiness.showing_of_total');
+    expect(group.get('[data-testid="report-readiness-group-view-all"]').attributes('data-to')).toBe(JSON.stringify({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: { kind: IssueKind.MISSING_COST_BASIS },
+    }));
   });
 
   it('should show an error strip with retry when loading issues failed', async () => {

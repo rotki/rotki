@@ -1,7 +1,7 @@
 import type { ReportReadiness } from '@/modules/reports/readiness-types';
 import type { IssueGroup } from '@/modules/reports/use-report-readiness';
 import { mount, type VueWrapper } from '@vue/test-utils';
-import { get, set } from '@vueuse/core';
+import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref, shallowRef } from 'vue';
@@ -11,13 +11,17 @@ import { createRuiPlugin } from '@/plugins/rui';
 
 const state = await vi.hoisted(async () => {
   const { ref: refFn, shallowRef: shallowRefFn } = await import('vue');
+  const remediation: { reload?: () => Promise<void> } = {};
   return {
     enabled: true,
     error: shallowRefFn<unknown>(),
     groupedIssues: refFn<IssueGroup[]>([]),
+    loading: shallowRefFn<boolean>(false),
     modelExpanded: shallowRefFn<boolean>(false),
     readiness: refFn<ReportReadiness | undefined>(),
     refresh: vi.fn().mockResolvedValue(undefined),
+    refreshSummary: vi.fn().mockResolvedValue(undefined),
+    remediation,
     runRemediation: vi.fn().mockResolvedValue(undefined),
   };
 });
@@ -29,26 +33,35 @@ vi.mock('@/modules/reports/use-report-readiness', () => ({
     groupedIssues: state.groupedIssues,
     issuesError: shallowRef(undefined),
     issuesLoading: shallowRef(false),
-    loading: shallowRef(false),
+    loading: state.loading,
     modelExpanded: state.modelExpanded,
     readiness: state.readiness,
     refresh: state.refresh,
   }),
 }));
 
-vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () => ({
-  useDataIssueRemediationActions: (): Record<string, unknown> => ({
-    actionFailure: shallowRef(undefined),
-    busy: shallowRef(false),
-    clearFailure: vi.fn(),
-    hasModalOpen: shallowRef(false),
-    modelEventForm: ref(undefined),
-    modelMatchingOpen: shallowRef(false),
-    modelPriceUpdate: ref(undefined),
-    modelSubModalOpen: shallowRef(false),
-    onModalSaved: vi.fn(),
-    runRemediation: state.runRemediation,
+vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
+  useDataIssuesSummary: (): Record<string, unknown> => ({
+    refreshSummary: state.refreshSummary,
   }),
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () => ({
+  useDataIssueRemediationActions: (reload: () => Promise<void>): Record<string, unknown> => {
+    state.remediation.reload = reload;
+    return {
+      actionFailure: shallowRef(undefined),
+      busy: shallowRef(false),
+      clearFailure: vi.fn(),
+      hasModalOpen: shallowRef(false),
+      modelEventForm: ref(undefined),
+      modelMatchingOpen: shallowRef(false),
+      modelPriceUpdate: ref(undefined),
+      modelSubModalOpen: shallowRef(false),
+      onModalSaved: vi.fn(),
+      runRemediation: state.runRemediation,
+    };
+  },
 }));
 
 function mountBanner(): VueWrapper<InstanceType<typeof ReportReadinessBanner>> {
@@ -70,8 +83,10 @@ describe('reportReadinessBanner', () => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
     state.enabled = true;
+    state.remediation.reload = undefined;
     set(state.error, undefined);
     set(state.groupedIssues, []);
+    set(state.loading, false);
     set(state.modelExpanded, false);
     set(state.readiness, {
       evaluatedThroughTs: 1710000000000,
@@ -91,6 +106,16 @@ describe('reportReadinessBanner', () => {
     expect(wrapper.get('[data-testid="report-readiness-badge"]').text()).toContain('profit_loss_report.readiness.ready_badge');
     expect(wrapper.find('[data-testid="report-readiness-toggle"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="report-readiness-unruled-pill"]').exists()).toBe(false);
+  });
+
+  it('should render a neutral loading status while initial readiness is being fetched', () => {
+    set(state.readiness, undefined);
+    set(state.loading, true);
+    const wrapper = mountBanner();
+
+    expect(wrapper.get('[data-testid="report-readiness-banner"]').attributes('data-status')).toBe('loading');
+    expect(wrapper.get('[data-testid="report-readiness-badge"]').text()).toContain('profit_loss_report.readiness.loading_badge');
+    expect(wrapper.text()).toContain('profit_loss_report.readiness.loading_hint');
   });
 
   it('should show stale status when cost basis is stale even if openIssuesCount is 0', () => {
@@ -156,5 +181,14 @@ describe('reportReadinessBanner', () => {
       params: { tab: 'issues' },
       query: { manualOnly: 'true' },
     }));
+  });
+
+  it('should refresh both report readiness and the shared data-issues summary after remediation', async () => {
+    mountBanner();
+
+    await state.remediation.reload?.();
+
+    expect(state.refresh).toHaveBeenCalledTimes(1);
+    expect(state.refreshSummary).toHaveBeenCalledTimes(1);
   });
 });

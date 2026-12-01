@@ -3,12 +3,14 @@ import type { ReportReadiness } from '@/modules/reports/readiness-types';
 import { startPromise } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, onMounted, readonly, ref, type Ref, shallowReadonly, shallowRef, toValue, watch } from 'vue';
+import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { watchDebounced } from '@/modules/core/common/async/scoped-timers';
 import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-issues-api';
 import { IssueKind, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
 import { sortIssuesByImpact } from '@/modules/history/data-issues/pnl-transforms';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
+import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 import { useReportsApi } from '@/modules/reports/use-reports-api';
 
 const CHECKLIST_ISSUE_LIMIT = 100;
@@ -59,16 +61,32 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
   const enabled = isAccountingUpdateEnabled();
   const { fetchReportReadiness } = useReportsApi();
   const { listIssues } = useDataIssuesApi();
+  const { refreshSummary } = useDataIssuesSummary();
 
   const readiness = ref<ReportReadiness>();
   const issues = ref<DataIssue[]>([]);
-  const loading = shallowRef<boolean>(false);
+  const issuesLoaded = shallowRef<boolean>(false);
+  const loading = shallowRef<boolean>(enabled);
   const issuesLoading = shallowRef<boolean>(false);
   const error = shallowRef<unknown>();
   const issuesError = shallowRef<unknown>();
   const modelExpanded = shallowRef<boolean>(false);
 
+  let readinessRequestSeq = 0;
+  let issuesRequestSeq = 0;
+
+  function clearIssues(): void {
+    ++issuesRequestSeq;
+    set(issues, []);
+    set(issuesLoaded, false);
+    set(issuesError, undefined);
+    set(issuesLoading, false);
+  }
+
   const groupedIssues = computed<IssueGroup[]>(() => {
+    if (!get(issuesLoaded))
+      return [];
+
     const byKind = new Map<IssueKind, DataIssue[]>();
     for (const issue of get(issues)) {
       const existing = byKind.get(issue.kind);
@@ -81,12 +99,13 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     const counts = get(readiness)?.openIssuesByKind ?? {};
     const groups: IssueGroup[] = [];
     for (const kind of KIND_DISPLAY_ORDER) {
-      const list = byKind.get(kind);
-      if (list && list.length > 0) {
+      const list = byKind.get(kind) ?? [];
+      const totalCount = Math.max(counts[kind] ?? 0, list.length);
+      if (totalCount > 0) {
         groups.push({
           issues: sortIssuesByImpact(list),
           kind,
-          totalCount: counts[kind] ?? list.length,
+          totalCount,
         });
       }
     }
@@ -97,6 +116,7 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     if (!enabled)
       return;
 
+    const seq = ++issuesRequestSeq;
     set(issuesLoading, true);
     set(issuesError, undefined);
     const endTs = toValue(options.endTs);
@@ -108,36 +128,50 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
       state: [...NON_TERMINAL_STATES],
       ...(toTimestamp !== undefined ? { toTimestamp } : {}),
     });
+    if (seq !== issuesRequestSeq)
+      return;
+
     set(issuesLoading, false);
 
     if (result.ok) {
       set(issues, result.value.data);
+      set(issuesLoaded, true);
     }
-    else {
+    else if (!isRequestCancellation(result.error.cause)) {
       set(issuesError, result.error);
     }
   }
 
-  async function loadReadiness(): Promise<void> {
+  async function loadReadiness(): Promise<boolean> {
     if (!enabled)
-      return;
+      return false;
 
+    const seq = ++readinessRequestSeq;
     set(loading, true);
     set(error, undefined);
     try {
+      const previousEvaluatedThroughTs = get(readiness)?.evaluatedThroughTs;
       const result = await fetchReportReadiness({
         fromTimestamp: toValue(options.startTs),
         toTimestamp: toValue(options.endTs),
       });
+      if (seq !== readinessRequestSeq)
+        return false;
+
       set(readiness, result);
-      if (result.openIssuesCount === 0)
-        set(issues, []);
+      if (result.openIssuesCount === 0 || result.evaluatedThroughTs !== previousEvaluatedThroughTs)
+        clearIssues();
+      return true;
     }
     catch (error_: unknown) {
+      if (seq !== readinessRequestSeq || isRequestCancellation(error_))
+        return false;
       set(error, error_);
+      return false;
     }
     finally {
-      set(loading, false);
+      if (seq === readinessRequestSeq)
+        set(loading, false);
     }
   }
 
@@ -145,25 +179,39 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     if (!enabled)
       return;
 
-    await loadReadiness();
-    if (get(modelExpanded) && (get(readiness)?.openIssuesCount ?? 0) > 0)
+    const loaded = await loadReadiness();
+    if (loaded && get(modelExpanded) && (get(readiness)?.openIssuesCount ?? 0) > 0)
       await loadIssues();
   }
+
+  async function refreshWithSummary(): Promise<void> {
+    await Promise.all([refresh(), refreshSummary()]);
+  }
+
+  const rangeSource = [
+    (): number | undefined => toValue(options.startTs),
+    (): number | undefined => toValue(options.endTs),
+  ] as const;
 
   watch(modelExpanded, (expanded) => {
     if (expanded && (get(readiness)?.openIssuesCount ?? 0) > 0)
       startPromise(loadIssues());
   });
 
+  watch(rangeSource, () => {
+    clearIssues();
+  });
+
   watchDebounced(
-    [(): number | undefined => toValue(options.startTs), (): number | undefined => toValue(options.endTs)],
+    rangeSource,
     () => {
       startPromise(refresh());
     },
     { debounce: 200 },
   );
 
-  useDataIssuesAutoReload(refresh);
+  if (enabled)
+    useDataIssuesAutoReload(refreshWithSummary);
 
   onMounted(() => {
     startPromise(refresh());
