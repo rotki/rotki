@@ -848,6 +848,21 @@ class CexOnchainMatchingStrategy(BaseRemediationStrategy):
             movement.identifier for movement in matched_movements
             if movement.identifier is not None
         }
+        if len(matched_ids) != 0:
+            sorted_ids = sorted(matched_ids)
+            placeholders = ','.join('?' * len(sorted_ids))
+            for left_id, right_id in cursor.execute(
+                'SELECT left_event_id, right_event_id FROM history_event_links '
+                f'WHERE link_type = ? AND (left_event_id IN ({placeholders}) '
+                f'OR right_event_id IN ({placeholders}))',
+                (
+                    HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+                    *sorted_ids,
+                    *sorted_ids,
+                ),
+            ):
+                matched_ids.add(left_id)
+                matched_ids.add(right_id)
         if len(affected_buckets) == 0 and len(matched_ids) == 0:
             return set()
 

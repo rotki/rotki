@@ -1498,3 +1498,100 @@ def test_retry_unmatched_exchange_transfer_recovers_from_cancellation(database: 
     failed = manager.get_issue(uet_id)
     assert failed.state == IssueState.UNRESOLVED
     assert failed.auto_remediation_attempts[-1]['reason'] == 'processing_cancelled'
+
+
+def test_cex_to_cex_match_resolves_both_unmatched_exchange_transfer_issues(
+        database: DBHandler,
+) -> None:
+    """Matching one side of a CEX-to-CEX transfer records pending verification on both sides'
+    UNMATCHED_EXCHANGE_TRANSFER issues so both resolve in the same remediation run."""
+    withdrawal_ts = TimestampMS(ONCHAIN_TS)
+    deposit_ts = TimestampMS(ONCHAIN_TS + 60_000)
+    with database.user_write() as write_cursor:
+        events_db = DBHistoryEvents(database)
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='kraken-cex-funding',
+                sequence_index=0,
+                timestamp=TimestampMS(withdrawal_ts - 1000),
+                location=LOCATION_KRAKEN,
+                location_label='Kraken',
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('2'),
+            ),
+        )
+        withdrawal_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='kraken-to-binance-out',
+                timestamp=withdrawal_ts,
+                location=LOCATION_KRAKEN,
+                location_label='Kraken',
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+        deposit_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='kraken-to-binance-in',
+                timestamp=deposit_ts,
+                location=LOCATION_BINANCE,
+                location_label='Binance',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+    assert withdrawal_id is not None and deposit_id is not None
+
+    manager = DataIssuesManager(database)
+    withdrawal_issue_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': withdrawal_id,
+            'group_identifier': 'kraken-to-binance-out',
+            'subtype': 'spend',
+            'amount': '1',
+        },
+        ts_start=withdrawal_ts,
+        ts_end=withdrawal_ts,
+    )
+    deposit_issue_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_BINANCE,
+        location_label='Binance',
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': deposit_id,
+            'group_identifier': 'kraken-to-binance-in',
+            'subtype': 'receive',
+            'amount': '1',
+        },
+        ts_start=deposit_ts,
+        ts_end=deposit_ts,
+    )
+
+    run_data_issue_remediation(database, MagicMock())
+
+    resolved_withdrawal = manager.get_issue(withdrawal_issue_id)
+    resolved_deposit = manager.get_issue(deposit_issue_id)
+    assert resolved_withdrawal.state == IssueState.RESOLVED
+    assert _attributions(resolved_withdrawal) == [
+        'reprocessing_pending',
+        ATTRIBUTION_MATCHED_WITHDRAWAL,
+    ]
+    assert resolved_deposit.state == IssueState.RESOLVED
+    assert _attributions(resolved_deposit) == [
+        'reprocessing_pending',
+        ATTRIBUTION_MATCHED_DEPOSIT,
+    ]

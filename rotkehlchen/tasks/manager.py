@@ -705,7 +705,8 @@ class TaskManager:
 
         Returns True when a run was started or one is already running, so a
         HISTORICAL_BALANCE_PROCESSING_COMPLETED message will follow. Returns False
-        when nothing started, because the feature is disabled or a PnL report is gathering history.
+        when nothing started, because the feature is disabled, a PnL report is gathering
+        history, or data issue remediation is running.
         A running current balance detection is cancelled to let the run start.
         """
         return self._preempting_current_balance_detection(self._admit_manual_processing)
@@ -716,7 +717,8 @@ class TaskManager:
             return True
         if (
             is_accounting_update_enabled() is False or
-            self.history_processing_coordinator.is_history_fetching()
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
             return False
         if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
@@ -749,7 +751,8 @@ class TaskManager:
     ) -> bool | None:
         if (
             self.history_processing_coordinator.is_history_fetching() or
-            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME)
+            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME) or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
             return False
         if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
@@ -758,7 +761,7 @@ class TaskManager:
         if kind == IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
             self.task_supervisor.spawn_and_track(
                 after_seconds=None,
-                task_name=f'{HISTORICAL_BALANCE_PROCESSING_TASK_NAME} for data issue {issue_id}',
+                task_name=f'{DATA_ISSUE_REMEDIATION_TASK_NAME} for data issue {issue_id}',
                 exception_is_error=True,
                 kind=BackgroundTaskKind.HISTORICAL_BALANCES,
                 method=retry_unmatched_exchange_transfer_issue,
