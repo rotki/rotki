@@ -1,6 +1,5 @@
 import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import type { AssetWithResolutionStatus } from '@/modules/assets/use-asset-info-retrieval';
-import { createMock } from '@test/utils/create-mock';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed } from 'vue';
@@ -33,7 +32,7 @@ function flagged(): SpamAssessment {
 }
 
 function mountHeading(isSpam = false): VueWrapper<InstanceType<typeof AssetDetailHeading>> {
-  const asset = createMock<AssetWithResolutionStatus>({ isSpam, name: 'ETH Gift Rewards', resolved: true, symbol: 'ETHG' });
+  const asset: AssetWithResolutionStatus = { identifier: IDENTIFIER, isCustomAsset: false, isSpam, name: 'ETH Gift Rewards', resolved: true, symbol: 'ETHG' };
   return mount(AssetDetailHeading, {
     global: {
       stubs: {
