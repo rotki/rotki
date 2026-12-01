@@ -16,8 +16,13 @@ RUN --mount=type=cache,target=/pnpm-store \
     npm install -g corepack@latest && \
     corepack enable && \
     pnpm config set store-dir /pnpm-store && \
-    pnpm install --frozen-lockfile && \
-    pnpm run docker:build
+    pnpm install --frozen-lockfile
+
+# The version the image is built for, which the frontend shows as its own; without it vite falls
+# back to package.json, which only changes on release. Declared after the install so a new
+# version, every nightly, does not redo it.
+ARG ROTKI_VERSION
+RUN pnpm run docker:build
 
 # The base image only provides rustup; the version comes from rust-toolchain.toml,
 # installed here and made the default so cargo outside /app uses it as well.
