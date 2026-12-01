@@ -6,7 +6,6 @@ import time
 import traceback
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
-from urllib.parse import urlsplit
 
 import uvicorn
 from flask import Blueprint, Flask, Response, abort, g, jsonify, request
@@ -16,6 +15,7 @@ from webargs.flaskparser import parser
 from werkzeug.exceptions import NotFound
 
 from rotkehlchen.api.asgi import create_asgi_app
+from rotkehlchen.api.request_guards import host_is_loopback, origin_is_allowed
 from rotkehlchen.api.rest import RestAPI, api_response, wrap_in_fail_result
 from rotkehlchen.api.session_token import (
     MCP_BACKEND_PROOF_HEADER,
@@ -575,9 +575,15 @@ class APIServer:
             rest_api: RestAPI,
             ws_notifier: RotkiNotifier,
             cors_domain_list: list[str] | None = None,
+            loopback_hosts_only: bool = False,
     ) -> None:
         flask_app = Flask(__name__)
         self.cors_origins = cors_origin_patterns(cors_domain_list or [])
+        # Refuse any request whose Host is not a loopback name. Set by the desktop
+        # app, where a DNS-rebinding page would otherwise reach this port with its
+        # own hostname and pass the Origin check as same-origin. Off for docker and
+        # for backends a user runs themselves, which are reached by other names.
+        self.loopback_hosts_only = loopback_hosts_only
         if self.cors_origins:
             CORS(flask_app, origins=self.cors_origins)
         blueprint = create_blueprint(self._api_prefix)
@@ -621,6 +627,12 @@ class APIServer:
         Returning a Response short-circuits the request; returning None lets it
         proceed as normal.
         """
+        if self.loopback_hosts_only and not host_is_loopback(request.host):
+            return api_response(
+                wrap_in_fail_result('Requests to this host are not allowed'),
+                HTTPStatus.FORBIDDEN,
+            )
+
         if (
                 request.method not in ('GET', 'HEAD', 'OPTIONS') and
                 (origin := request.headers.get('Origin')) is not None and
@@ -737,32 +749,22 @@ class APIServer:
         )
 
     def _is_allowed_origin(self, origin: str) -> bool:
-        """Return whether a request's origin can access this API.
+        """Return whether the current request's origin can access this API."""
+        return origin_is_allowed(origin=origin, host=request.host, cors_origins=self.cors_origins)
 
-        An origin passes when it matches the same `--api-cors` patterns flask-cors
-        uses, or when it names the API's own host and port.
+    def admits_websocket(self, host: str | None, origin: str | None) -> bool:
+        """Return whether a /ws handshake may proceed, by the rules the REST hook uses.
+
+        A browser always sends Origin on a websocket handshake and CORS does not apply
+        to websockets, so any page could otherwise subscribe to the app's broadcasts.
+        A handshake without Origin comes from a non-browser client and passes.
         """
-        if any(pattern.match(origin) for pattern in self.cors_origins):
-            return True
-
-        parsed_origin = urlsplit(origin)
-        if (
-                parsed_origin.scheme.casefold() not in ('http', 'https') or
-                parsed_origin.path or
-                parsed_origin.query or
-                parsed_origin.fragment
-        ):
+        if self.loopback_hosts_only and not host_is_loopback(host):
             return False
-
-        parsed_host = urlsplit(f'//{request.host}')
-        is_https = parsed_origin.scheme.casefold() == 'https'
-        origin_port = parsed_origin.port or (443 if is_https else 80)
-        host_port = parsed_host.port or (443 if is_https else 80)
-        origin_host = (parsed_origin.hostname or '').casefold()
-        request_host = (parsed_host.hostname or '').casefold()
-        return (
-            origin_host == request_host and
-            origin_port == host_port
+        return origin is None or origin_is_allowed(
+            origin=origin,
+            host=host,
+            cors_origins=self.cors_origins,
         )
 
     def after_request_callback(self, response: Response) -> Response:
@@ -838,6 +840,7 @@ class APIServer:
                 flask_app=self.flask_app,
                 rotki_notifier=self.rotki_notifier,
                 rest_api=self.rest_api,
+                admits_websocket=self.admits_websocket,
             ),
             host=host,
             port=rest_port,
