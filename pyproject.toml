@@ -141,6 +141,8 @@ docs = [
 ]
 
 packaging = [
+    # package.py checks the Windows exe resources with it, also where PyInstaller is absent
+    "pefile==2024.8.26; sys_platform == 'win32'",
     "setuptools==84.2.1",
     "setuptools-scm==7.1.0",
     "wheel==0.48.0",
