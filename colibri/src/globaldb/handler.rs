@@ -1,8 +1,9 @@
 use crate::blockchain::{RpcNode, SupportedBlockchain};
+use crate::spam_detection::canonical_skeleton;
 use crate::types::{PriceOracle, SerializableDBEnum};
 use rusqlite::{types::Type, types::Value, Connection, Result};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -10,9 +11,64 @@ use tokio::sync::Mutex;
 /// SQLite bind-parameter ceiling we stay under when chunking `IN (...)` lists.
 const SQLITE_SAFE_VARIABLE_LIMIT: usize = 900;
 
+/// In-memory index of curated asset collections for same-chain conflict lookups.
+#[derive(Debug, Default)]
+pub struct SpamCollectionIndex {
+    collection_members: HashMap<i64, HashSet<(u32, String)>>,
+    by_chain_symbol: HashMap<(u32, String), HashSet<i64>>,
+    by_chain_name: HashMap<(u32, String), HashSet<i64>>,
+}
+
+impl SpamCollectionIndex {
+    /// Return `(symbol_conflict, name_conflict)` for an EVM token on `chain_id`.
+    ///
+    /// A conflict is `Some(true)` only when a curated collection matching the token's
+    /// normalized symbol/name already contains a different EVM contract on `chain_id`,
+    /// while `(chain_id, address)` is not a member of any matching collection.
+    pub fn conflicts(
+        &self,
+        chain_id: u32,
+        address: &str,
+        name: Option<&str>,
+        symbol: Option<&str>,
+    ) -> (Option<bool>, Option<bool>) {
+        let token_key = (chain_id, address.to_ascii_lowercase());
+        let symbol_conflict = symbol.map(|raw| {
+            let key = canonical_skeleton(raw);
+            if key.is_empty() {
+                return false;
+            }
+            self.by_chain_symbol.get(&(chain_id, key)).is_some_and(|cids| {
+                !cids.iter().any(|cid| {
+                    self.collection_members
+                        .get(cid)
+                        .is_some_and(|members| members.contains(&token_key))
+                })
+            })
+        });
+        let name_conflict = name.map(|raw| {
+            let key = canonical_skeleton(raw);
+            if key.is_empty() {
+                return false;
+            }
+            self.by_chain_name.get(&(chain_id, key)).is_some_and(|cids| {
+                !cids.iter().any(|cid| {
+                    self.collection_members
+                        .get(cid)
+                        .is_some_and(|members| members.contains(&token_key))
+                })
+            })
+        });
+        (symbol_conflict, name_conflict)
+    }
+}
+
+type CollectionIndexCache = Option<((i64, i64), Arc<SpamCollectionIndex>)>;
+
 #[derive(Clone)]
 pub struct GlobalDB {
     pub conn: Arc<Mutex<Connection>>,
+    collection_index_cache: Arc<Mutex<CollectionIndexCache>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -61,7 +117,132 @@ impl GlobalDB {
         let conn = Connection::open(path)?;
         let conn = Arc::new(Mutex::new(conn));
 
-        Ok(GlobalDB { conn })
+        Ok(GlobalDB {
+            conn,
+            collection_index_cache: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Build or return the cached same-chain asset collection conflict index.
+    pub async fn get_spam_collection_index(&self) -> Result<Arc<SpamCollectionIndex>> {
+        let conn = self.conn.lock().await;
+        let version: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM asset_collections), (SELECT COUNT(*) FROM multiasset_mappings)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        {
+            let cache = self.collection_index_cache.lock().await;
+            if let Some((cached_version, index)) = cache.as_ref() {
+                if *cached_version == version {
+                    return Ok(Arc::clone(index));
+                }
+            }
+        }
+
+        let mut collection_members: HashMap<i64, HashSet<(u32, String)>> = HashMap::new();
+        let mut chains_by_cid: HashMap<i64, HashSet<u32>> = HashMap::new();
+        let mut symbols_by_cid: HashMap<i64, HashSet<String>> = HashMap::new();
+        let mut names_by_cid: HashMap<i64, HashSet<String>> = HashMap::new();
+
+        {
+            let mut stmt = conn.prepare("SELECT id, name, symbol FROM asset_collections")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let cid: i64 = row.get(0)?;
+                let col_name: Option<String> = row.get(1)?;
+                let col_symbol: Option<String> = row.get(2)?;
+                collection_members.entry(cid).or_default();
+                if let Some(symbol) = col_symbol {
+                    let key = canonical_skeleton(&symbol);
+                    if !key.is_empty() {
+                        symbols_by_cid.entry(cid).or_default().insert(key);
+                    }
+                }
+                if let Some(name) = col_name {
+                    let key = canonical_skeleton(&name);
+                    if !key.is_empty() {
+                        names_by_cid.entry(cid).or_default().insert(key);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT u.cid, e.chain, e.address, a.name, d.symbol
+                 FROM (
+                     SELECT id AS cid, main_asset AS asset FROM asset_collections
+                     UNION
+                     SELECT collection_id AS cid, asset FROM multiasset_mappings
+                 ) u
+                 LEFT JOIN evm_tokens e ON e.identifier = u.asset COLLATE NOCASE
+                 LEFT JOIN assets a ON a.identifier = u.asset COLLATE NOCASE
+                 LEFT JOIN common_asset_details d ON d.identifier = u.asset COLLATE NOCASE",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let cid: i64 = row.get(0)?;
+                if !collection_members.contains_key(&cid) {
+                    continue;
+                }
+                let chain: Option<u32> = row.get(1)?;
+                let address: Option<String> = row.get(2)?;
+                let asset_name: Option<String> = row.get(3)?;
+                let asset_symbol: Option<String> = row.get(4)?;
+                if let (Some(chain_id), Some(addr)) = (chain, address) {
+                    collection_members
+                        .entry(cid)
+                        .or_default()
+                        .insert((chain_id, addr.to_ascii_lowercase()));
+                    chains_by_cid.entry(cid).or_default().insert(chain_id);
+                }
+                if let Some(symbol) = asset_symbol {
+                    let key = canonical_skeleton(&symbol);
+                    if !key.is_empty() {
+                        symbols_by_cid.entry(cid).or_default().insert(key);
+                    }
+                }
+                if let Some(name) = asset_name {
+                    let key = canonical_skeleton(&name);
+                    if !key.is_empty() {
+                        names_by_cid.entry(cid).or_default().insert(key);
+                    }
+                }
+            }
+        }
+
+        let mut by_chain_symbol: HashMap<(u32, String), HashSet<i64>> = HashMap::new();
+        let mut by_chain_name: HashMap<(u32, String), HashSet<i64>> = HashMap::new();
+        for (cid, chains) in chains_by_cid {
+            let empty_set = HashSet::new();
+            let symbols = symbols_by_cid.get(&cid).unwrap_or(&empty_set);
+            let names = names_by_cid.get(&cid).unwrap_or(&empty_set);
+            for chain_id in chains {
+                for symbol_key in symbols {
+                    by_chain_symbol
+                        .entry((chain_id, symbol_key.clone()))
+                        .or_default()
+                        .insert(cid);
+                }
+                for name_key in names {
+                    by_chain_name
+                        .entry((chain_id, name_key.clone()))
+                        .or_default()
+                        .insert(cid);
+                }
+            }
+        }
+
+        let index = Arc::new(SpamCollectionIndex {
+            collection_members,
+            by_chain_symbol,
+            by_chain_name,
+        });
+        let mut cache = self.collection_index_cache.lock().await;
+        *cache = Some((version, Arc::clone(&index)));
+        Ok(index)
     }
 
     /// Returns the coingecko id of the asset, if it has one. The globaldb stores an empty

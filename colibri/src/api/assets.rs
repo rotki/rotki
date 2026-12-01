@@ -698,17 +698,41 @@ pub async fn get_spam_predictions(
         }
     };
 
+    let collection_index = match state.globaldb.get_spam_collection_index().await {
+        Ok(index) => Some(index),
+        Err(e) => {
+            log::error!("Failed to build spam collection conflict index: {e}");
+            None
+        }
+    };
+
     let predictions: HashMap<String, Option<SpamPrediction>> = identifiers
         .into_iter()
         .map(|identifier| {
             let prediction = metadata
                 .remove(&identifier)
                 .zip(contexts.remove(&identifier))
-                .and_then(|(token, context)| {
+                .and_then(|(token, mut context)| {
                     let name = usable_token_text(token.name, &token.identifier, &token.address);
                     let symbol = usable_token_text(token.symbol, &token.identifier, &token.address);
                     if name.is_empty() && symbol.is_empty() {
                         return None;
+                    }
+                    if let Some(index) = collection_index.as_deref() {
+                        let (symbol_conflict, name_conflict) = index.conflicts(
+                            token.chain,
+                            &token.address,
+                            (!name.is_empty()).then_some(name.as_str()),
+                            (!symbol.is_empty()).then_some(symbol.as_str()),
+                        );
+                        context.insert(
+                            "collection_symbol_conflict".to_string(),
+                            symbol_conflict.map(|flag| if flag { 1.0 } else { 0.0 }),
+                        );
+                        context.insert(
+                            "collection_name_conflict".to_string(),
+                            name_conflict.map(|flag| if flag { 1.0 } else { 0.0 }),
+                        );
                     }
                     Some(predict_spam(&SpamRecord {
                         name,
@@ -1538,5 +1562,80 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_spam_predict_flags_link_and_dai_impersonations_without_flagging_members() {
+        let (state, _tmp_dirs) = create_test_state().await;
+        let fake_link = "eip155:1/erc20:0x213B67b2b7a0Bfa1b6dCF99C1BD0768b9D96A5f9";
+        let fake_dai_1 = "eip155:1/erc20:0x6DE67a4274a6b1d4FEEd6C749e6F58D350A703b7";
+        let fake_dai_2 = "eip155:1/erc20:0x6018F419d314483fe725B5833B8D80d9E43770B6";
+        let real_link = "eip155:1/erc20:0x514910771AF9Ca656af840dff83E8264EcF986CA";
+        let real_dai = "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F";
+
+        {
+            let conn = state.globaldb.conn.lock().await;
+            let token_type = AssetType::EvmToken.serialize_for_db();
+            for (ident, name, symbol) in [
+                (fake_link, "ChainLink Token", "LINK"),
+                (fake_dai_1, "Dai Stablecoin", "DAI"),
+                (fake_dai_2, "Dai Stablecoin", "DAI"),
+            ] {
+                let address = ident.rsplit(':').next().unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO assets(identifier, name, type) VALUES (?, ?, ?)",
+                    rusqlite::params![ident, name, token_type],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO common_asset_details(identifier, symbol) VALUES (?, ?)",
+                    rusqlite::params![ident, symbol],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO evm_tokens(identifier, token_kind, chain, address, decimals)
+                     VALUES (?, 'A', 1, ?, 18)",
+                    rusqlite::params![ident, address],
+                )
+                .unwrap();
+            }
+        }
+
+        let (status, body) = call_predictions(
+            state,
+            vec![
+                (fake_link.to_string(), None),
+                (fake_dai_1.to_string(), None),
+                (fake_dai_2.to_string(), None),
+                (real_link.to_string(), None),
+                (real_dai.to_string(), None),
+            ],
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        for fake in [fake_link, fake_dai_1, fake_dai_2] {
+            let prediction = &body["result"][fake];
+            assert_eq!(
+                prediction["flagged"], true,
+                "expected {fake} to be flagged: {prediction}"
+            );
+            let signals = prediction["observed_signals"].as_array().unwrap();
+            assert!(signals.contains(&serde_json::json!({
+                "field": "context",
+                "code": "collection_symbol_conflict",
+            })));
+            assert!(signals.contains(&serde_json::json!({
+                "field": "context",
+                "code": "collection_name_conflict",
+            })));
+        }
+        for real in [real_link, real_dai] {
+            let prediction = &body["result"][real];
+            assert_eq!(
+                prediction["flagged"], false,
+                "expected real {real} not to be flagged: {prediction}"
+            );
+        }
     }
 }

@@ -58,7 +58,11 @@
     "context_in_packaged_globaldb_value",
     "context_in_packaged_globaldb_missing",
     "context_in_collection_value",
-    "context_in_collection_missing"
+    "context_in_collection_missing",
+    "context_collection_symbol_conflict_value",
+    "context_collection_symbol_conflict_missing",
+    "context_collection_name_conflict_value",
+    "context_collection_name_conflict_missing"
   ],
   "cases": [
     {
@@ -143,7 +147,11 @@
         1.0,
         0.0,
         1.0,
-        0.0
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0
       ],
       "feature_values": [
         2.1972245773362196,
@@ -204,6 +212,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -235,9 +247,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.06044920184603042,
+        "spam_probability": 0.038416592847373116,
         "flagged": false,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "symbol",
@@ -270,27 +282,27 @@
           {
             "feature": "context_max_token_transfer_count_value",
             "value": 4.948759890378168,
-            "probability_delta": 0.04762589279625732
+            "probability_delta": 0.035117086068493945
           },
           {
             "feature": "symbol_canonical_match",
             "value": 1.0,
-            "probability_delta": 0.045153678070527635
+            "probability_delta": 0.022109408232714286
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.021977623291387402
           },
           {
             "feature": "context_mean_token_transfer_count_value",
             "value": 1.4431572230144338,
-            "probability_delta": 0.029554320765397945
+            "probability_delta": 0.021217899226170542
           },
           {
-            "feature": "context_outgoing_fraction_missing",
-            "value": 0.0,
-            "probability_delta": 0.02010951749500478
-          },
-          {
-            "feature": "name_length_log1p",
-            "value": 2.1972245773362196,
-            "probability_delta": 0.007866013564363089
+            "feature": "context_collection_symbol_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.02103161609515159
           }
         ]
       }
@@ -366,6 +378,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "feature_values": [
@@ -427,6 +443,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -456,9 +476,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9965984920431727,
+        "spam_probability": 0.9807136768415339,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -489,22 +509,27 @@
           {
             "feature": "symbol_confusable_canonical_match",
             "value": 1.0,
-            "probability_delta": 0.23386304359636856
+            "probability_delta": 0.3656300675052303
           },
           {
-            "feature": "name_script_count",
-            "value": 2.0,
-            "probability_delta": 0.0033477106934669543
-          },
-          {
-            "feature": "name_skeleton_changed",
+            "feature": "name_mixed_scripts",
             "value": 1.0,
-            "probability_delta": 0.002886687313714109
+            "probability_delta": 0.03718598239528659
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.01606269411338368
+          },
+          {
+            "feature": "symbol_mixed_scripts",
+            "value": 1.0,
+            "probability_delta": 0.013054190850137704
           },
           {
             "feature": "name_nonascii_fraction",
             "value": 0.1,
-            "probability_delta": 0.001138762626341272
+            "probability_delta": 0.009369212071850042
           }
         ]
       }
@@ -580,6 +605,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "feature_values": [
@@ -641,6 +670,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -662,9 +695,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9999996631338803,
+        "spam_probability": 0.999999915789588,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -761,7 +794,11 @@
         0.0,
         0.0,
         1.0,
-        0.0
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0
       ],
       "feature_values": [
         2.302585092994046,
@@ -822,6 +859,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -851,9 +892,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.8857764725769157,
+        "spam_probability": 0.816981307975736,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -882,29 +923,29 @@
         ],
         "model_reasons": [
           {
-            "feature": "name_skeleton_changed",
-            "value": 1.0,
-            "probability_delta": 0.3818180798318984
-          },
-          {
             "feature": "name_nonascii_fraction",
             "value": 0.4444444444444444,
-            "probability_delta": 0.1702334777554919
+            "probability_delta": 0.274387877094872
+          },
+          {
+            "feature": "name_skeleton_changed",
+            "value": 1.0,
+            "probability_delta": 0.14433752775645003
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.0873504598674193
+          },
+          {
+            "feature": "symbol_skeleton_changed",
+            "value": 1.0,
+            "probability_delta": 0.07108343201698697
           },
           {
             "feature": "name_nfkc_changed",
             "value": 1.0,
-            "probability_delta": 0.07634034811692125
-          },
-          {
-            "feature": "symbol_length_log1p",
-            "value": 1.791759469228055,
-            "probability_delta": 0.028765831112952833
-          },
-          {
-            "feature": "decimals_scaled",
-            "value": 0.0,
-            "probability_delta": 0.014465092393819212
+            "probability_delta": 0.044919936925229886
           }
         ]
       }
@@ -991,7 +1032,11 @@
         1.0,
         0.0,
         0.0,
-        0.0
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0
       ],
       "feature_values": [
         2.302585092994046,
@@ -1052,6 +1097,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -1095,9 +1144,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.10806543448621171,
-        "flagged": false,
-        "threshold": 0.8441724085965705,
+        "spam_probability": 0.9917395879110406,
+        "flagged": true,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -1140,29 +1189,29 @@
         ],
         "model_reasons": [
           {
-            "feature": "context_mean_token_transfer_count_value",
-            "value": 13.122365377402328,
-            "probability_delta": 0.10805351407983604
-          },
-          {
             "feature": "context_max_token_transfer_count_value",
             "value": 13.815511557963774,
-            "probability_delta": 0.10799981016711077
+            "probability_delta": 0.9396191156371249
           },
           {
-            "feature": "name_script_count",
-            "value": 2.0,
-            "probability_delta": 0.09202478154650291
+            "feature": "context_mean_token_transfer_count_value",
+            "value": 13.122365377402328,
+            "probability_delta": 0.9296626987779671
           },
           {
             "feature": "context_min_prior_tx_gap_seconds_value",
             "value": 19.569910101585812,
-            "probability_delta": 0.08136899297266788
+            "probability_delta": 0.06227470466198237
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.01724838155036945
           },
           {
             "feature": "name_nonascii_fraction",
             "value": 0.3333333333333333,
-            "probability_delta": 0.06848554013557037
+            "probability_delta": 0.011467330321743519
           }
         ]
       }
@@ -1238,6 +1287,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "feature_values": [
@@ -1299,6 +1352,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -1308,9 +1365,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.021577044096067737,
+        "spam_probability": 0.03937183220565533,
         "flagged": false,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "context",
@@ -1321,17 +1378,27 @@
           {
             "feature": "symbol_script_count",
             "value": 0.0,
-            "probability_delta": 0.02128724411859523
+            "probability_delta": 0.02951154350417524
           },
           {
             "feature": "name_length_log1p",
             "value": 0.0,
-            "probability_delta": 0.015825933382122993
+            "probability_delta": 0.023288893262214963
+          },
+          {
+            "feature": "context_collection_symbol_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.019705050245313608
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.016870746072347512
           },
           {
             "feature": "decimals_scaled",
             "value": 0.0,
-            "probability_delta": 0.006764654402926633
+            "probability_delta": 0.0062071439981120705
           }
         ]
       }
@@ -1418,7 +1485,11 @@
         0.0,
         0.0,
         0.0,
-        0.0
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0
       ],
       "feature_values": [
         1.0986122886681098,
@@ -1479,6 +1550,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -1506,9 +1581,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9457555297676725,
+        "spam_probability": 0.7644443558545908,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "symbol",
@@ -1537,27 +1612,27 @@
           {
             "feature": "symbol_canonical_match",
             "value": 1.0,
-            "probability_delta": 0.6069578146993886
+            "probability_delta": 0.5434814761961938
           },
           {
-            "feature": "symbol_whitespace_fraction",
-            "value": 0.4,
-            "probability_delta": 0.06024889347845308
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.21008987594978723
           },
           {
-            "feature": "name_length_log1p",
-            "value": 1.0986122886681098,
-            "probability_delta": 0.04242938305973254
+            "feature": "context_collection_symbol_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.17095553517597706
           },
           {
             "feature": "name_whitespace_fraction",
             "value": 1.0,
-            "probability_delta": 0.032050786968513045
+            "probability_delta": 0.15138276177944565
           },
           {
-            "feature": "context_outgoing_fraction_missing",
-            "value": 0.0,
-            "probability_delta": 0.022219029093538456
+            "feature": "symbol_whitespace_fraction",
+            "value": 0.4,
+            "probability_delta": 0.14043487178080072
           }
         ]
       }
@@ -1637,6 +1712,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "feature_values": [
@@ -1698,6 +1777,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -1727,9 +1810,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9998684967111207,
+        "spam_probability": 0.9990139961054442,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -1758,19 +1841,24 @@
         ],
         "model_reasons": [
           {
-            "feature": "name_exclamation_count",
-            "value": 3.0,
-            "probability_delta": 0.004103097506449882
-          },
-          {
             "feature": "name_has_url",
             "value": 1.0,
-            "probability_delta": 0.0013680756681716533
+            "probability_delta": 0.017217316903868074
           },
           {
-            "feature": "name_has_promotion",
+            "feature": "name_exclamation_count",
+            "value": 3.0,
+            "probability_delta": 0.011127187044944864
+          },
+          {
+            "feature": "symbol_confusable_canonical_match",
             "value": 1.0,
-            "probability_delta": 0.0011960773237121858
+            "probability_delta": 0.009974850921924405
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.0010227940227649501
           }
         ]
       }
@@ -1850,7 +1938,11 @@
         0.0,
         1.0,
         1.0,
-        0.0
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0
       ],
       "feature_values": [
         2.772588722239781,
@@ -1911,6 +2003,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -1950,9 +2046,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9986440903389489,
+        "spam_probability": 0.9830165838496073,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -1991,24 +2087,29 @@
         ],
         "model_reasons": [
           {
-            "feature": "name_has_promotion",
-            "value": 1.0,
-            "probability_delta": 0.018401539407035594
-          },
-          {
             "feature": "symbol_canonical_match",
             "value": 1.0,
-            "probability_delta": 0.01779247481269386
+            "probability_delta": 0.15562792980305196
           },
           {
             "feature": "name_skeleton_changed",
             "value": 1.0,
-            "probability_delta": 0.004072959246960606
+            "probability_delta": 0.03911461606515654
           },
           {
-            "feature": "name_script_count",
-            "value": 2.0,
-            "probability_delta": 0.0012762459531333592
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.01325669259105866
+          },
+          {
+            "feature": "context_collection_symbol_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.00834640666440356
+          },
+          {
+            "feature": "context_max_token_transfer_count_missing",
+            "value": 0.0,
+            "probability_delta": 0.007167695298887278
           }
         ]
       }
@@ -2084,6 +2185,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "feature_values": [
@@ -2145,6 +2250,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -2166,9 +2275,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9956025374385735,
+        "spam_probability": 0.9850336976270615,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -2191,27 +2300,27 @@
           {
             "feature": "symbol_confusable_canonical_match",
             "value": 1.0,
-            "probability_delta": 0.3728421285492848
+            "probability_delta": 0.21772956956656686
           },
           {
             "feature": "name_nonascii_fraction",
             "value": 1.0,
-            "probability_delta": 0.1222810273252638
+            "probability_delta": 0.1470148200645267
           },
           {
             "feature": "name_skeleton_changed",
             "value": 1.0,
-            "probability_delta": 0.02530327013290634
+            "probability_delta": 0.018123352351759214
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.012408507820972026
           },
           {
             "feature": "name_length_log1p",
             "value": 1.6094379124341003,
-            "probability_delta": 0.0029815138705860944
-          },
-          {
-            "feature": "symbol_skeleton_changed",
-            "value": 1.0,
-            "probability_delta": 0.0018759417798659417
+            "probability_delta": 0.0060955693761104435
           }
         ]
       }
@@ -2287,6 +2396,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "feature_values": [
@@ -2329,6 +2442,10 @@
         1.0,
         0.023529411764705882,
         0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
         0.0,
         1.0,
         0.0,
@@ -2393,9 +2510,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9999121976650973,
+        "spam_probability": 0.9975229045896017,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -2442,17 +2559,27 @@
           {
             "feature": "symbol_confusable_canonical_match",
             "value": 1.0,
-            "probability_delta": 0.007851640806818772
-          },
-          {
-            "feature": "name_script_count",
-            "value": 4.0,
-            "probability_delta": 0.0029738972091918336
+            "probability_delta": 0.07670890457197754
           },
           {
             "feature": "name_nonascii_fraction",
             "value": 1.0,
-            "probability_delta": 0.0015041132548392344
+            "probability_delta": 0.06589766594145041
+          },
+          {
+            "feature": "name_mixed_scripts",
+            "value": 1.0,
+            "probability_delta": 0.006070222391872937
+          },
+          {
+            "feature": "symbol_mixed_scripts",
+            "value": 1.0,
+            "probability_delta": 0.003252924642038302
+          },
+          {
+            "feature": "name_skeleton_changed",
+            "value": 1.0,
+            "probability_delta": 0.0030850215837475714
           }
         ]
       }
@@ -2528,6 +2655,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "feature_values": [
@@ -2589,6 +2720,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -2610,9 +2745,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9353081408929729,
+        "spam_probability": 0.9381772640174929,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -2635,17 +2770,27 @@
           {
             "feature": "symbol_confusable_canonical_match",
             "value": 1.0,
-            "probability_delta": 0.846496167882915
+            "probability_delta": 0.5998916490449318
           },
           {
             "feature": "name_nonascii_fraction",
             "value": 0.6666666666666666,
-            "probability_delta": 0.385235756704964
+            "probability_delta": 0.29317517312571906
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.04696649767873218
           },
           {
             "feature": "name_length_log1p",
             "value": 1.3862943611198906,
-            "probability_delta": 0.04421950498694116
+            "probability_delta": 0.03008525034952436
+          },
+          {
+            "feature": "context_collection_symbol_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.009302609839959008
           }
         ]
       }
@@ -2721,6 +2866,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "feature_values": [
@@ -2782,6 +2931,10 @@
         0.0,
         1.0,
         0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
         1.0
       ],
       "evidence": [
@@ -2799,9 +2952,9 @@
         }
       ],
       "prediction": {
-        "spam_probability": 0.9958005796784375,
+        "spam_probability": 0.9876465405263513,
         "flagged": true,
-        "threshold": 0.8441724085965705,
+        "threshold": 0.567241232248331,
         "observed_signals": [
           {
             "field": "name",
@@ -2818,19 +2971,1165 @@
         ],
         "model_reasons": [
           {
-            "feature": "name_skeleton_changed",
-            "value": 1.0,
-            "probability_delta": 0.21591694586447296
-          },
-          {
             "feature": "name_has_url",
             "value": 1.0,
-            "probability_delta": 0.17211866918713903
+            "probability_delta": 0.5999012468013063
+          },
+          {
+            "feature": "name_skeleton_changed",
+            "value": 1.0,
+            "probability_delta": 0.0645778097944717
+          },
+          {
+            "feature": "context_collection_name_conflict_missing",
+            "value": 1.0,
+            "probability_delta": 0.017008600576557065
+          },
+          {
+            "feature": "name_nonascii_fraction",
+            "value": 0.07692307692307693,
+            "probability_delta": 0.004307786729749186
           },
           {
             "feature": "decimals_scaled",
             "value": 0.0,
-            "probability_delta": 0.0010665537904220868
+            "probability_delta": 0.0032229686721562123
+          }
+        ]
+      }
+    },
+    {
+      "label": "fake_link_collection_conflict",
+      "record": {
+        "name": "ChainLink Token",
+        "symbol": "LINK",
+        "decimals": 18,
+        "context": {
+          "collection_symbol_conflict": true,
+          "collection_name_conflict": true
+        }
+      },
+      "skeleton": {
+        "name": "chainlink token",
+        "symbol": "link"
+      },
+      "vector": [
+        2.772588722239781,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.06666666666666667,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.6094379124341003,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "feature_values": [
+        2.772588722239781,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.06666666666666667,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.6094379124341003,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "evidence": [
+        {
+          "field": "symbol",
+          "code": "common_symbol"
+        },
+        {
+          "field": "context",
+          "code": "known_origin_unavailable"
+        },
+        {
+          "field": "context",
+          "code": "collection_symbol_conflict"
+        },
+        {
+          "field": "context",
+          "code": "collection_name_conflict"
+        }
+      ],
+      "prediction": {
+        "spam_probability": 0.9931761247304298,
+        "flagged": true,
+        "threshold": 0.567241232248331,
+        "observed_signals": [
+          {
+            "field": "symbol",
+            "code": "common_symbol"
+          },
+          {
+            "field": "context",
+            "code": "known_origin_unavailable"
+          },
+          {
+            "field": "context",
+            "code": "collection_symbol_conflict"
+          },
+          {
+            "field": "context",
+            "code": "collection_name_conflict"
+          }
+        ],
+        "model_reasons": [
+          {
+            "feature": "symbol_canonical_match",
+            "value": 1.0,
+            "probability_delta": 0.4245067541311367
+          },
+          {
+            "feature": "context_collection_name_conflict_value",
+            "value": 1.0,
+            "probability_delta": 0.1683441498770406
+          },
+          {
+            "feature": "context_collection_symbol_conflict_value",
+            "value": 1.0,
+            "probability_delta": 0.10862101098173382
+          }
+        ]
+      }
+    },
+    {
+      "label": "fake_dai_collection_conflict",
+      "record": {
+        "name": "Dai Stablecoin",
+        "symbol": "DAI",
+        "decimals": 18,
+        "context": {
+          "collection_symbol_conflict": true,
+          "collection_name_conflict": true
+        }
+      },
+      "skeleton": {
+        "name": "dai stablecoin",
+        "symbol": "dai"
+      },
+      "vector": [
+        2.70805020110221,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.07142857142857142,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.3862943611198906,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "feature_values": [
+        2.70805020110221,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.07142857142857142,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.3862943611198906,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "evidence": [
+        {
+          "field": "symbol",
+          "code": "common_symbol"
+        },
+        {
+          "field": "context",
+          "code": "known_origin_unavailable"
+        },
+        {
+          "field": "context",
+          "code": "collection_symbol_conflict"
+        },
+        {
+          "field": "context",
+          "code": "collection_name_conflict"
+        }
+      ],
+      "prediction": {
+        "spam_probability": 0.9911358994486402,
+        "flagged": true,
+        "threshold": 0.567241232248331,
+        "observed_signals": [
+          {
+            "field": "symbol",
+            "code": "common_symbol"
+          },
+          {
+            "field": "context",
+            "code": "known_origin_unavailable"
+          },
+          {
+            "field": "context",
+            "code": "collection_symbol_conflict"
+          },
+          {
+            "field": "context",
+            "code": "collection_name_conflict"
+          }
+        ],
+        "model_reasons": [
+          {
+            "feature": "symbol_canonical_match",
+            "value": 1.0,
+            "probability_delta": 0.4745088111730399
+          },
+          {
+            "feature": "context_collection_name_conflict_value",
+            "value": 1.0,
+            "probability_delta": 0.22060765953948924
+          },
+          {
+            "feature": "context_collection_symbol_conflict_value",
+            "value": 1.0,
+            "probability_delta": 0.14930437744407832
+          }
+        ]
+      }
+    },
+    {
+      "label": "real_link_collection_member",
+      "record": {
+        "name": "ChainLink Token",
+        "symbol": "LINK",
+        "decimals": 18,
+        "context": {
+          "in_collection": true,
+          "collection_symbol_conflict": false,
+          "collection_name_conflict": false
+        }
+      },
+      "skeleton": {
+        "name": "chainlink token",
+        "symbol": "link"
+      },
+      "vector": [
+        2.772588722239781,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.06666666666666667,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.6094379124341003,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "feature_values": [
+        2.772588722239781,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.06666666666666667,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.6094379124341003,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "evidence": [
+        {
+          "field": "symbol",
+          "code": "common_symbol"
+        },
+        {
+          "field": "context",
+          "code": "known_origin_unavailable"
+        },
+        {
+          "field": "context",
+          "code": "in_collection"
+        }
+      ],
+      "prediction": {
+        "spam_probability": 0.20087664870151767,
+        "flagged": false,
+        "threshold": 0.567241232248331,
+        "observed_signals": [
+          {
+            "field": "symbol",
+            "code": "common_symbol"
+          },
+          {
+            "field": "context",
+            "code": "known_origin_unavailable"
+          },
+          {
+            "field": "context",
+            "code": "in_collection"
+          }
+        ],
+        "model_reasons": [
+          {
+            "feature": "symbol_canonical_match",
+            "value": 1.0,
+            "probability_delta": 0.14818406620063862
+          }
+        ]
+      }
+    },
+    {
+      "label": "curve_fi_lp_not_url",
+      "record": {
+        "name": "Curve.fi yDAI/yUSDC/yUSDT/yBUSD",
+        "symbol": "yDAI+yUSDC+yUSDT+yBUSD",
+        "decimals": 18,
+        "context": {
+          "collection_symbol_conflict": false,
+          "collection_name_conflict": false
+        }
+      },
+      "skeleton": {
+        "name": "curve.fi ydai/yusdc/yusdt/ybusd",
+        "symbol": "ydai+yusdc+yusdt+ybusd"
+      },
+      "vector": [
+        3.4657359027997265,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.12903225806451613,
+        0.03225806451612903,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        3.1354942159291497,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "feature_values": [
+        3.4657359027997265,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.12903225806451613,
+        0.03225806451612903,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        3.1354942159291497,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "evidence": [
+        {
+          "field": "context",
+          "code": "known_origin_unavailable"
+        }
+      ],
+      "prediction": {
+        "spam_probability": 0.05864217932835084,
+        "flagged": false,
+        "threshold": 0.567241232248331,
+        "observed_signals": [
+          {
+            "field": "context",
+            "code": "known_origin_unavailable"
+          }
+        ],
+        "model_reasons": [
+          {
+            "feature": "symbol_length_log1p",
+            "value": 3.1354942159291497,
+            "probability_delta": 0.019136513343906356
+          },
+          {
+            "feature": "name_punctuation_fraction",
+            "value": 0.12903225806451613,
+            "probability_delta": 0.008988232237272124
+          },
+          {
+            "feature": "name_whitespace_fraction",
+            "value": 0.03225806451612903,
+            "probability_delta": 0.001253498405432714
+          }
+        ]
+      }
+    },
+    {
+      "label": "yearn_finance_not_url",
+      "record": {
+        "name": "yearn.finance",
+        "symbol": "YFI",
+        "decimals": 18,
+        "context": {
+          "collection_symbol_conflict": false,
+          "collection_name_conflict": false
+        }
+      },
+      "skeleton": {
+        "name": "yearn.finance",
+        "symbol": "yfi"
+      },
+      "vector": [
+        2.6390573296152584,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.07692307692307693,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.3862943611198906,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "feature_values": [
+        2.6390573296152584,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.07692307692307693,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.3862943611198906,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "evidence": [
+        {
+          "field": "context",
+          "code": "known_origin_unavailable"
+        }
+      ],
+      "prediction": {
+        "spam_probability": 0.05189988925661473,
+        "flagged": false,
+        "threshold": 0.567241232248331,
+        "observed_signals": [
+          {
+            "field": "context",
+            "code": "known_origin_unavailable"
+          }
+        ],
+        "model_reasons": [
+          {
+            "feature": "name_punctuation_fraction",
+            "value": 0.07692307692307693,
+            "probability_delta": 0.003119655295261259
+          }
+        ]
+      }
+    },
+    {
+      "label": "site_tld_spam_url",
+      "record": {
+        "name": "ApeDao.site",
+        "symbol": "apedao.site",
+        "decimals": 18,
+        "context": {
+          "collection_symbol_conflict": false,
+          "collection_name_conflict": false
+        }
+      },
+      "skeleton": {
+        "name": "apedao.site",
+        "symbol": "apedao.site"
+      },
+      "vector": [
+        2.4849066497880004,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.09090909090909091,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        2.4849066497880004,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.09090909090909091,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "feature_values": [
+        2.4849066497880004,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.09090909090909091,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        2.4849066497880004,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.09090909090909091,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.07058823529411765,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "evidence": [
+        {
+          "field": "name",
+          "code": "url"
+        },
+        {
+          "field": "symbol",
+          "code": "url"
+        },
+        {
+          "field": "context",
+          "code": "known_origin_unavailable"
+        }
+      ],
+      "prediction": {
+        "spam_probability": 0.9998921574247076,
+        "flagged": true,
+        "threshold": 0.567241232248331,
+        "observed_signals": [
+          {
+            "field": "name",
+            "code": "url"
+          },
+          {
+            "field": "symbol",
+            "code": "url"
+          },
+          {
+            "field": "context",
+            "code": "known_origin_unavailable"
+          }
+        ],
+        "model_reasons": [
+          {
+            "feature": "name_has_url",
+            "value": 1.0,
+            "probability_delta": 0.024817449078044618
+          },
+          {
+            "feature": "symbol_has_url",
+            "value": 1.0,
+            "probability_delta": 0.013017217993122387
           }
         ]
       }

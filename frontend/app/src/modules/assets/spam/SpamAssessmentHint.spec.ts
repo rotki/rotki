@@ -78,6 +78,20 @@ describe('spamAssessmentHint', () => {
     expect(wrapper.get('[data-testid=spam-signals]').text()).toBe(mockT('spam_estimate.traits.origin'));
   });
 
+  it('should describe same-chain collection conflicts without presenting them as proof of spam', () => {
+    const wrapper = mountHint(ready({
+      observedSignals: [
+        { code: 'collection_symbol_conflict', field: 'context' },
+        { code: 'collection_name_conflict', field: 'context' },
+      ],
+    }));
+
+    const signals = wrapper.get('[data-testid=spam-signals]');
+    expect(signals.text()).toContain(mockT('spam_estimate.traits.collection_symbol_conflict'));
+    expect(signals.text()).toContain(mockT('spam_estimate.traits.collection_name_conflict'));
+    expect(signals.findAll('svg').map(icon => icon.attributes('data-icon'))).toEqual(['lu-layers', 'lu-layers']);
+  });
+
   it('should explain when no token details are available', () => {
     const wrapper = mountHint(ready({ observedSignals: [] }));
 

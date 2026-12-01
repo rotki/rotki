@@ -17,6 +17,8 @@ export function useSpamSignal(): Describe {
   }
 
   const descriptions: Record<SpamSignal['code'], Describe> = {
+    collection_name_conflict: () => ({ icon: 'lu-layers', text: t('spam_estimate.traits.collection_name_conflict') }),
+    collection_symbol_conflict: () => ({ icon: 'lu-layers', text: t('spam_estimate.traits.collection_symbol_conflict') }),
     combining_marks: ({ field }) => ({ icon: 'lu-type', text: t('spam_estimate.traits.marks', { source: source(field) }) }),
     common_symbol: () => ({ icon: 'lu-copy', text: t('spam_estimate.traits.common_symbol') }),
     in_collection: () => ({ icon: 'lu-layers', text: t('spam_estimate.traits.in_collection') }),
