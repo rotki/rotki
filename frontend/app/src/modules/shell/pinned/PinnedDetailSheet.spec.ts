@@ -128,4 +128,30 @@ describe('pinnedDetailSheet', () => {
     });
     expect(shortSheet.find('[data-testid=pinned-detail-sheet]').attributes('style')).toContain('height: 60%');
   });
+
+  it('should ignore Escape, scrim clicks, and Tab focus trapping while suspended', async () => {
+    const externalButton = document.createElement('button');
+    document.body.append(externalButton);
+
+    const wrapper = mount(PinnedDetailSheet, {
+      attachTo: document.body,
+      global: { plugins: [createRuiPlugin({})] },
+      props: { label: 'Issue details', modelValue: true, suspended: true },
+      slots: {
+        default: '<div><button data-testid="first">first</button><button data-testid="last">last</button></div>',
+      },
+    });
+    await nextTick();
+
+    externalButton.focus();
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await wrapper.find('[data-testid=pinned-detail-sheet-scrim]').trigger('click');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true }));
+    await nextTick();
+
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined();
+    expect(document.activeElement).toBe(externalButton);
+    externalButton.remove();
+  });
 });

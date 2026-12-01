@@ -96,25 +96,31 @@ describe('useDataIssueRemediationActions', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
-  it('should confirm zero basis with disposition confirm_zero_basis and reload on success', async () => {
+  it('should confirm zero basis with disposition confirm_zero_basis, report the resolved issue, and reload on success', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
-    spies.resolveManually.mockResolvedValue(ok(createIssue({ state: IssueState.RESOLVED })));
-    const { runRemediation } = useDataIssueRemediationActions(reload);
+    const onIssueResolved = vi.fn();
+    const resolved = createIssue({ id: 15, kind: IssueKind.MISSING_COST_BASIS, state: IssueState.RESOLVED });
+    spies.resolveManually.mockResolvedValue(ok(resolved));
+    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueResolved });
 
     await runRemediation({ action: 'confirm_zero_basis', issue: createIssue({ id: 15, kind: IssueKind.MISSING_COST_BASIS }) });
 
     expect(spies.resolveManually).toHaveBeenCalledWith(15, undefined, 'confirm_zero_basis');
+    expect(onIssueResolved).toHaveBeenCalledExactlyOnceWith(resolved);
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it('should dismiss an incomplete swap as standalone with disposition dismiss_as_standalone', async () => {
+  it('should dismiss an incomplete swap as standalone with disposition dismiss_as_standalone and report the resolved issue', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
-    spies.resolveManually.mockResolvedValue(ok(createIssue({ state: IssueState.RESOLVED })));
-    const { runRemediation } = useDataIssueRemediationActions(reload);
+    const onIssueResolved = vi.fn();
+    const resolved = createIssue({ id: 22, kind: IssueKind.INCOMPLETE_SWAP, state: IssueState.RESOLVED });
+    spies.resolveManually.mockResolvedValue(ok(resolved));
+    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueResolved });
 
     await runRemediation({ action: 'dismiss_as_standalone', issue: createIssue({ id: 22, kind: IssueKind.INCOMPLETE_SWAP }) });
 
     expect(spies.resolveManually).toHaveBeenCalledWith(22, undefined, 'dismiss_as_standalone');
+    expect(onIssueResolved).toHaveBeenCalledExactlyOnceWith(resolved);
     expect(reload).toHaveBeenCalledOnce();
   });
 
@@ -217,5 +223,58 @@ describe('useDataIssueRemediationActions', () => {
     expect(get(hasModalOpen)).toBe(false);
     set(modelSubModalOpen, true);
     expect(get(hasModalOpen)).toBe(true);
+  });
+
+  it('should pass the updated issue to onIssueUpdated when auto_match_exchange_transfer succeeds', async () => {
+    const reload = vi.fn().mockResolvedValue(undefined);
+    const onIssueUpdated = vi.fn();
+    const updated = createIssue({ id: 5, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER, state: IssueState.AUTO_REMEDIATING });
+    spies.retry.mockResolvedValue(ok(updated));
+    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueUpdated });
+
+    await runRemediation({ action: 'auto_match_exchange_transfer', issue: createIssue({ id: 5, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) });
+
+    expect(onIssueUpdated).toHaveBeenCalledExactlyOnceWith(updated);
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('should track failedIssueId on remediation failure, invoke onStart, and clear both via clearFailure', async () => {
+    const onStart = vi.fn();
+    spies.retry.mockResolvedValue(err({ cause: new Error('already running'), message: 'already running', type: 'conflict' }));
+    const { actionFailure, clearFailure, failedIssueId, runRemediation } = useDataIssueRemediationActions(vi.fn(), { onStart });
+
+    await runRemediation({ action: 'auto_match_exchange_transfer', issue: createIssue({ id: 33, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) });
+
+    expect(onStart).toHaveBeenCalledOnce();
+    expect(get(failedIssueId)).toBe(33);
+    expect(get(actionFailure)?.title).toBe('data_issues.action.retry.error');
+    expect(get(actionFailure)?.failure).toMatchObject({ message: 'already running' });
+
+    clearFailure();
+
+    expect(get(actionFailure)).toBeUndefined();
+    expect(get(failedIssueId)).toBeUndefined();
+  });
+
+  it('should delegate edit_event navigation to onNavigate when provided, or push via router otherwise', async () => {
+    const issue = createIssue({ asset: 'ETH', eventIdentifier: 91, groupIdentifier: 'swap-1', kind: IssueKind.INCOMPLETE_SWAP });
+    const onNavigate = vi.fn().mockResolvedValue(undefined);
+    const withCallback = useDataIssueRemediationActions(vi.fn(), { onNavigate });
+
+    await withCallback.runRemediation({ action: 'edit_event', issue });
+
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith({
+      name: '/history/events/',
+      query: { asset: 'ETH', highlightedNegativeBalanceEvent: '91', targetGroupIdentifier: 'swap-1' },
+    });
+    expect(spies.push).not.toHaveBeenCalled();
+
+    const withoutCallback = useDataIssueRemediationActions(vi.fn());
+    await withoutCallback.runRemediation({ action: 'edit_event', issue });
+
+    expect(spies.push).toHaveBeenCalledExactlyOnceWith({
+      name: '/history/events/',
+      query: { asset: 'ETH', highlightedNegativeBalanceEvent: '91', targetGroupIdentifier: 'swap-1' },
+    });
   });
 });

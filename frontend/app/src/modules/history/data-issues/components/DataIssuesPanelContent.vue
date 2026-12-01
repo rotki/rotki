@@ -283,6 +283,7 @@ onMounted(() => {
     <PinnedDetailSheet
       v-model="modelDrawerOpen"
       :label="t('data_issues.detail.title')"
+      :suspended="remediationModalOpen || modelResolveOpen"
     >
       <DataIssueDetailContent
         :issue="modelSelectedIssue"

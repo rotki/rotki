@@ -279,4 +279,26 @@ describe('useDataIssueDetailActions', () => {
     expect(get(actionFailure)).toStrictEqual({ failure: failure('conflict'), title: 'data_issues.action.reopen.error' });
     expect(reload).not.toHaveBeenCalled();
   });
+
+  it('should invoke onActionStart before running an action and clear failure via clearActionFailure', async () => {
+    const onActionStart = vi.fn();
+    retry.mockResolvedValue(err(failure('conflict')));
+    const { actionFailure, clearActionFailure, onRetry, openDetail, selectedIssueFailure } = useDataIssueDetailActions(
+      vi.fn(),
+      () => [],
+      { onActionStart },
+    );
+    openDetail(createIssue({ id: 4 }));
+
+    await onRetry(4);
+
+    expect(onActionStart).toHaveBeenCalledOnce();
+    expect(get(actionFailure)?.title).toBe('data_issues.action.retry.error');
+    expect(get(selectedIssueFailure)?.title).toBe('data_issues.action.retry.error');
+
+    clearActionFailure();
+
+    expect(get(actionFailure)).toBeUndefined();
+    expect(get(selectedIssueFailure)).toBeUndefined();
+  });
 });

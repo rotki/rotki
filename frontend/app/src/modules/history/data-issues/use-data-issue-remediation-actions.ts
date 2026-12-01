@@ -3,7 +3,7 @@ import type { GroupEventData, StandaloneEventData } from '@/modules/history/mana
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, readonly, ref, type Ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useRouter } from 'vue-router';
+import { type RouteLocationRaw, useRouter } from 'vue-router';
 import { useIgnoredAssetOperations } from '@/modules/assets/use-ignored-asset-operations';
 import { useAssetMovementMatchingApi } from '@/modules/history/api/events/use-asset-movement-matching-api';
 import { useHistoryIgnoringApi } from '@/modules/history/api/use-history-ignoring-api';
@@ -35,10 +35,23 @@ export interface RemediationRequest {
   readonly issue: DataIssue;
 }
 
+export interface UseDataIssueRemediationActionsOptions {
+  /** Called with the updated issue when an inline remediation mutates it without closing it (e.g. auto-match retry). */
+  readonly onIssueUpdated?: (issue: DataIssue) => void;
+  /** Called with the resolved issue when an inline disposition resolves it (confirm zero basis, process standalone). */
+  readonly onIssueResolved?: (issue: DataIssue) => void;
+  /** Called instead of `router.push` when `edit_event` navigates, so callers can close a drawer or highlight the event. */
+  readonly onNavigate?: (target: RouteLocationRaw) => Promise<void> | void;
+  /** Called when a remediation starts, so callers can clear sibling failure slots. */
+  readonly onStart?: () => void;
+}
+
 interface UseDataIssueRemediationActionsReturn {
   actionFailure: Readonly<Ref<NamedFailure | undefined>>;
   busy: Readonly<Ref<boolean>>;
   clearFailure: () => void;
+  /** The issue the last failed inline remediation ran on, so detail surfaces only show an issue's own error. */
+  failedIssueId: Readonly<Ref<number | undefined>>;
   hasModalOpen: ComputedRef<boolean>;
   modelEventForm: Ref<GroupEventData | StandaloneEventData | undefined>;
   modelMatchingOpen: Ref<boolean>;
@@ -80,6 +93,7 @@ function unmatchedTransferEventId(issue: DataIssue): number | undefined {
  */
 export function useDataIssueRemediationActions(
   reload: () => Promise<void>,
+  options: UseDataIssueRemediationActionsOptions = {},
 ): UseDataIssueRemediationActionsReturn {
   const { t } = useI18n({ useScope: 'global' });
   const router = useRouter();
@@ -94,7 +108,18 @@ export function useDataIssueRemediationActions(
   const modelEventForm = ref<GroupEventData | StandaloneEventData>();
   const modelMatchingOpen = shallowRef<boolean>(false);
   const modelSubModalOpen = shallowRef<boolean>(false);
-  const { clear: clearFailure, failure: actionFailure, report: reportFailure } = useFailureSlot();
+  const failedIssueId = shallowRef<number>();
+  const { clear: clearFailureSlot, failure: actionFailure, report: reportFailure } = useFailureSlot();
+
+  function clearFailure(): void {
+    clearFailureSlot();
+    set(failedIssueId, undefined);
+  }
+
+  function recordFailure(issueId: number, title: string, error: unknown): void {
+    reportFailure(title, error);
+    set(failedIssueId, issueId);
+  }
 
   const hasModalOpen = computed<boolean>(
     () => get(modelPriceUpdate) !== undefined
@@ -103,7 +128,7 @@ export function useDataIssueRemediationActions(
       || get(modelSubModalOpen),
   );
 
-  async function withBusy(title: string, work: () => Promise<boolean>): Promise<void> {
+  async function withBusy(issueId: number, title: string, work: () => Promise<boolean>): Promise<void> {
     set(busy, true);
     clearFailure();
     try {
@@ -111,7 +136,7 @@ export function useDataIssueRemediationActions(
         await reload();
     }
     catch (error: unknown) {
-      reportFailure(title, error);
+      recordFailure(issueId, title, error);
     }
     finally {
       set(busy, false);
@@ -119,12 +144,13 @@ export function useDataIssueRemediationActions(
   }
 
   async function runDisposition(issue: DataIssue, disposition: string, errorTitle: string): Promise<void> {
-    await withBusy(errorTitle, async () => {
+    await withBusy(issue.id, errorTitle, async () => {
       const result = await resolveManually(issue.id, undefined, disposition);
       if (!result.ok) {
-        reportFailure(errorTitle, result.error);
+        recordFailure(issue.id, errorTitle, result.error);
         return false;
       }
+      options.onIssueResolved?.(result.value);
       return true;
     });
   }
@@ -135,12 +161,13 @@ export function useDataIssueRemediationActions(
     },
     auto_match_exchange_transfer: async (issue) => {
       const title = t('data_issues.action.retry.error');
-      await withBusy(title, async () => {
+      await withBusy(issue.id, title, async () => {
         const result = await retry(issue.id);
         if (!result.ok) {
-          reportFailure(title, result.error);
+          recordFailure(issue.id, title, result.error);
           return false;
         }
+        options.onIssueUpdated?.(result.value);
         return true;
       });
     },
@@ -152,18 +179,23 @@ export function useDataIssueRemediationActions(
     },
     edit_event: async (issue) => {
       const link = relatedEventRoute(issue.kind, issueEventId(issue), issueGroupId(issue), issue.asset);
-      if (link)
-        await router.push(link);
+      if (!link)
+        return;
+      if (options.onNavigate) {
+        await options.onNavigate(link);
+        return;
+      }
+      await router.push(link);
     },
     ignore_asset: async (issue) => {
       if (!issue.asset)
         return;
       const asset = issue.asset;
       const title = t('data_issues.inline_actions.error.ignore_asset');
-      await withBusy(title, async () => {
+      await withBusy(issue.id, title, async () => {
         const outcome = await ignoreAsset(asset);
         if (!outcome.success) {
-          reportFailure(title, outcome.message ?? '');
+          recordFailure(issue.id, title, outcome.message ?? '');
           return false;
         }
         return true;
@@ -173,7 +205,7 @@ export function useDataIssueRemediationActions(
       const groupId = issueGroupId(issue);
       if (!groupId)
         return;
-      await withBusy(t('data_issues.inline_actions.error.ignore_group'), async () => {
+      await withBusy(issue.id, t('data_issues.inline_actions.error.ignore_group'), async () => {
         await ignoreActions({ data: [groupId] });
         return true;
       });
@@ -187,7 +219,7 @@ export function useDataIssueRemediationActions(
       const eventId = unmatchedTransferEventId(issue);
       if (eventId === undefined)
         return;
-      await withBusy(t('data_issues.inline_actions.error.resolve_as_external'), async () => {
+      await withBusy(issue.id, t('data_issues.inline_actions.error.resolve_as_external'), async () => {
         await matchAssetMovements(eventId, undefined, true);
         return true;
       });
@@ -202,10 +234,10 @@ export function useDataIssueRemediationActions(
       if (assets.length === 0)
         return;
       const title = t('data_issues.inline_actions.error.unignore_asset');
-      await withBusy(title, async () => {
+      await withBusy(issue.id, title, async () => {
         const outcome = await unignoreAsset(assets);
         if (!outcome.success) {
-          reportFailure(title, outcome.message ?? '');
+          recordFailure(issue.id, title, outcome.message ?? '');
           return false;
         }
         return true;
@@ -219,6 +251,7 @@ export function useDataIssueRemediationActions(
 
   async function runRemediation({ action, issue }: RemediationRequest): Promise<void> {
     clearFailure();
+    options.onStart?.();
     await handlers[action](issue);
   }
 
@@ -226,6 +259,7 @@ export function useDataIssueRemediationActions(
     actionFailure,
     busy: readonly(busy),
     clearFailure,
+    failedIssueId: readonly(failedIssueId),
     hasModalOpen,
     modelEventForm,
     modelMatchingOpen,

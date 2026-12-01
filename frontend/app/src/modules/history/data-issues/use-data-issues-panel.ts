@@ -3,18 +3,13 @@ import type { RequestFailure } from '@/modules/core/api/request-result';
 import type { FieldDef } from '@/modules/core/table/pill/core/types';
 import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
-import type { DataIssueError } from '@/modules/history/data-issues/types';
-import type { EventPriceUpdatePayload } from '@/modules/history/events/prices/use-event-price-update-trigger';
-import type { GroupEventData, StandaloneEventData } from '@/modules/history/management/forms/form-types';
-import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { startPromise } from '@shared/utils';
 import { useScroll, useVirtualList, type UseVirtualListReturn } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, watch } from 'vue';
 import { panelFilterFields } from '@/modules/history/data-issues/data-issues-panel-utils';
-import { useDataIssueDetailActions } from '@/modules/history/data-issues/use-data-issue-detail-actions';
 import { useDataIssueFields } from '@/modules/history/data-issues/use-data-issue-fields';
-import { type RemediationRequest, useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import { useDataIssueSurfaceActions, type UseDataIssueSurfaceActionsReturn } from '@/modules/history/data-issues/use-data-issue-surface-actions';
 import { type PanelRow, useDataIssuesPanelList } from '@/modules/history/data-issues/use-data-issues-panel-list';
 import { useDataIssuesPanelPolling } from '@/modules/history/data-issues/use-data-issues-panel-polling';
 import { useDataIssuesPanelSelection } from '@/modules/history/data-issues/use-data-issues-panel-selection';
@@ -28,7 +23,7 @@ const ROW_GAP = 8;
 /** The height of one virtual list row: a card plus the gap below it. */
 export const ITEM_HEIGHT = CARD_HEIGHT + ROW_GAP;
 
-interface UseDataIssuesPanelReturn {
+interface UseDataIssuesPanelReturn extends UseDataIssueSurfaceActionsReturn {
   /** The last load's failure, cleared when the next load starts. */
   error: Readonly<Ref<RequestFailure | undefined>>;
   isEmpty: ComputedRef<boolean>;
@@ -37,29 +32,6 @@ interface UseDataIssuesPanelReturn {
   panelFields: FieldDef[];
   refreshList: () => Promise<void>;
   reloadAll: () => Promise<void>;
-  /** Why the last dismiss, retry, or remediation failed, on whichever issue. */
-  combinedActionFailure: ComputedRef<NamedFailure | undefined>;
-  detailBusy: ComputedRef<boolean>;
-  detailFailure: ComputedRef<NamedFailure | undefined>;
-  modelActionBusy: Ref<boolean>;
-  modelDrawerOpen: Ref<boolean>;
-  modelEventForm: Ref<GroupEventData | StandaloneEventData | undefined>;
-  modelMatchingOpen: Ref<boolean>;
-  modelPriceUpdate: Ref<EventPriceUpdatePayload | undefined>;
-  modelResolveOpen: Ref<boolean>;
-  modelSelectedIssue: Ref<DataIssue | undefined>;
-  modelSubModalOpen: Ref<boolean>;
-  onDismiss: (id: number) => Promise<void>;
-  onModalSaved: () => Promise<void>;
-  onReopen: (id: number) => Promise<void>;
-  onResolveConfirm: (note: string | undefined) => Promise<void>;
-  onResolveRequest: () => void;
-  onRetry: (id: number) => Promise<void>;
-  openDetail: (issue: DataIssue) => void;
-  remediationModalOpen: ComputedRef<boolean>;
-  /** Why the last manual resolve failed, for the resolve dialog. */
-  resolveFailure: Readonly<Ref<DataIssueError | undefined>>;
-  runRemediation: (request: RemediationRequest) => Promise<void>;
   selectedSpamAssessment: ComputedRef<PanelRow['spamAssessment']>;
   clearSelection: () => Promise<void>;
   goToEvent: (target: RouteLocationRaw) => Promise<void>;
@@ -94,46 +66,18 @@ export function useDataIssuesPanel(panelFilters: MaybeRefOrGetter<Filters>): Use
     rows,
   } = useDataIssuesPanelList(panelFilters);
 
-  const {
-    actionFailure,
-    modelActionBusy,
-    modelDrawerOpen,
-    modelResolveOpen,
-    modelSelectedIssue,
-    onDismiss,
-    onReopen,
-    onResolveConfirm,
-    onResolveRequest,
-    onRetry,
-    openDetail,
-    resolveFailure,
-    selectedIssueFailure,
-  } = useDataIssueDetailActions(
+  const { clearSelection, goToEvent, hasActiveSelection, isActiveRow } = useDataIssuesPanelSelection();
+
+  const surfaceActions = useDataIssueSurfaceActions(
     reloadAll,
     () => get(rows).map(({ issue }) => issue),
+    goToEvent,
   );
 
   const selectedSpamAssessment = computed<PanelRow['spamAssessment']>(() => {
-    const selected = get(modelSelectedIssue);
+    const selected = get(surfaceActions.modelSelectedIssue);
     return selected ? get(rows).find(row => row.issue.id === selected.id)?.spamAssessment : undefined;
   });
-
-  const {
-    actionFailure: remediationFailure,
-    busy: remediationBusy,
-    hasModalOpen: remediationModalOpen,
-    modelEventForm,
-    modelMatchingOpen,
-    modelPriceUpdate,
-    modelSubModalOpen,
-    onModalSaved,
-    runRemediation,
-  } = useDataIssueRemediationActions(reloadAll);
-
-  const combinedActionFailure = computed(() => get(remediationFailure) ?? get(actionFailure));
-  const detailFailure = computed(() => get(remediationFailure) ?? get(selectedIssueFailure));
-  const detailBusy = computed<boolean>(() => get(modelActionBusy) || get(remediationBusy));
-  const { clearSelection, goToEvent, hasActiveSelection, isActiveRow } = useDataIssuesPanelSelection();
 
   useDataIssuesPanelPolling(hasRemediatingRows, reloadAll);
 
@@ -146,8 +90,8 @@ export function useDataIssuesPanel(panelFilters: MaybeRefOrGetter<Filters>): Use
    * round opens it on whatever was selected before, or on nothing at all.
    */
   function onResolveFromCard(issue: DataIssue): void {
-    set(modelSelectedIssue, issue);
-    onResolveRequest();
+    set(surfaceActions.modelSelectedIssue, issue);
+    surfaceActions.onResolveRequest();
   }
 
   // Only the visible window mounts: every card resolves an asset icon and runs its own observers.
@@ -172,11 +116,9 @@ export function useDataIssuesPanel(panelFilters: MaybeRefOrGetter<Filters>): Use
   watch(() => arrivedState.bottom, loadMoreAtBottom);
 
   return {
+    ...surfaceActions,
     clearSelection,
-    combinedActionFailure,
     containerProps,
-    detailBusy,
-    detailFailure,
     error,
     goToEvent,
     hasActiveSelection,
@@ -184,28 +126,10 @@ export function useDataIssuesPanel(panelFilters: MaybeRefOrGetter<Filters>): Use
     isEmpty,
     loading,
     loadingMore,
-    modelActionBusy,
-    modelDrawerOpen,
-    modelEventForm,
-    modelMatchingOpen,
-    modelPriceUpdate,
-    modelResolveOpen,
-    modelSelectedIssue,
-    modelSubModalOpen,
-    onDismiss,
-    onModalSaved,
-    onReopen,
-    onResolveConfirm,
     onResolveFromCard,
-    onResolveRequest,
-    onRetry,
-    openDetail,
     panelFields,
     refreshList,
     reloadAll,
-    remediationModalOpen,
-    resolveFailure,
-    runRemediation,
     selectedSpamAssessment,
     visibleRows,
     wrapperProps,

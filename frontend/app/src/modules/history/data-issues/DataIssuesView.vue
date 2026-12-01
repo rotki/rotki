@@ -11,7 +11,6 @@ import DataIssuesHeaderButtons from '@/modules/history/data-issues/components/Da
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
 import ResolveManuallyDialog from '@/modules/history/data-issues/components/ResolveManuallyDialog.vue';
-import { useDataIssueDetailActions } from '@/modules/history/data-issues/use-data-issue-detail-actions';
 import { useDataIssuesDeepLink } from '@/modules/history/data-issues/use-data-issues-deep-link';
 import { useDataIssuesPageList } from '@/modules/history/data-issues/use-data-issues-page-list';
 import { useDataIssuesSpamAssessments } from '@/modules/history/data-issues/use-data-issues-spam-assessments';
@@ -34,6 +33,7 @@ const {
   activeStates,
   clearFilters,
   collection: state,
+  combinedActionFailure,
   confirmedActive,
   confirmedCount,
   counts,
@@ -41,44 +41,39 @@ const {
   detectFailure,
   detecting,
   dismissInlinePanels,
+  drawerBusy,
+  drawerFailure,
   fetchIssue,
   fields,
   hasActiveFilters,
   isAllClear,
   isEmpty,
+  modelActionBusy,
+  modelDrawerOpen,
   modelEventForm,
   modelFilters,
   modelMatchingOpen,
   modelPagination,
   modelPriceUpdate,
+  modelResolveOpen,
+  modelSelectedIssue,
   modelSubModalOpen,
+  onDismiss,
   onModalSaved,
+  onReopen,
+  onResolveConfirm,
+  onResolveRequest,
+  onRetry,
+  openDetail,
   reloadAll,
-  remediationBusy,
-  remediationFailure,
   remediationModalOpen,
+  resolveFailure,
   runRemediation,
   selectConfirmed,
   selectState,
   showLoading,
   summaryFailed,
 } = useDataIssuesPageList(() => mainPage);
-
-const {
-  actionFailure,
-  modelActionBusy,
-  modelDrawerOpen,
-  modelResolveOpen,
-  modelSelectedIssue,
-  onDismiss,
-  onReopen,
-  onResolveConfirm,
-  onResolveRequest,
-  onRetry,
-  openDetail,
-  resolveFailure,
-  selectedIssueFailure,
-} = useDataIssueDetailActions(reloadAll, () => get(state).data);
 
 const { clearIssueQuery, deepLinkError } = useDataIssuesDeepLink({
   drawerOpen: modelDrawerOpen,
@@ -99,10 +94,6 @@ const assessedIssues = computed<ListedDataIssue[]>(() => {
 });
 
 const { assessments: spamAssessments, getSpamAssessment, status: spamStatus } = useDataIssuesSpamAssessments(assessedIssues);
-
-const combinedActionFailure = computed(() => get(remediationFailure) ?? get(actionFailure));
-const drawerFailure = computed(() => get(remediationFailure) ?? get(selectedIssueFailure));
-const drawerBusy = computed<boolean>(() => get(modelActionBusy) || get(remediationBusy));
 
 const emptyDescription = computed<string>(() =>
   get(hasActiveFilters)
@@ -239,7 +230,7 @@ onMounted(async () => {
       :issue="modelSelectedIssue"
       :spam-assessment="getSpamAssessment(modelSelectedIssue?.asset)"
       :busy="drawerBusy"
-      :modal-open="remediationModalOpen"
+      :modal-open="remediationModalOpen || modelResolveOpen"
       :failure="drawerFailure"
       @dismiss="onDismiss($event)"
       @remediate="runRemediation($event)"

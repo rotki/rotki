@@ -6,6 +6,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { canResolveManually, canRetry, IssueKind } from '@/modules/history/data-issues/constants';
 import { type DataIssue, IncompleteSwapPayload } from '@/modules/history/data-issues/schemas';
+import { describeIssue } from '@/modules/history/data-issues/transforms';
 import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
 
 const { busy = false, compact = false, issue } = defineProps<{
@@ -68,8 +69,9 @@ function incompleteSwapButtons(target: DataIssue): ActionButtonSpec[] {
     list.push({ action: 'unignore_asset', icon: 'lu-eye', label: t('data_issues.inline_actions.unignore_asset'), primary: true });
   if (groupIdentifierOf(target))
     list.push({ action: 'ignore_group', icon: 'lu-archive', label: t('data_issues.inline_actions.ignore_group'), primary: !canUnignore });
+  if (target.eventIdentifier !== null || describeIssue(target).eventIdentifier !== undefined)
+    list.push({ action: 'edit_event', icon: 'lu-pencil', label: t('data_issues.inline_actions.edit_event') });
   list.push(
-    { action: 'edit_event', icon: 'lu-pencil', label: t('data_issues.inline_actions.edit_event') },
     { action: 'dismiss_as_standalone', icon: 'lu-check', label: t('data_issues.inline_actions.process_standalone') },
   );
   return list;

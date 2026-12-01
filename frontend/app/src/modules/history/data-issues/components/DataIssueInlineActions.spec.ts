@@ -143,4 +143,37 @@ describe('dataIssueInlineActions', () => {
     await button.trigger('click');
     expect(wrapper.emitted('action')).toBeUndefined();
   });
+
+  it('should hide edit_event on incomplete_swap when no eventIdentifier exists on the issue or payload', () => {
+    const withoutEventId = mount(DataIssueInlineActions, {
+      global: { plugins: [createRuiPlugin({})] },
+      props: {
+        issue: createIssue({
+          eventIdentifier: null,
+          kind: IssueKind.INCOMPLETE_SWAP,
+          payload: {},
+        }),
+      },
+    });
+    expect(withoutEventId.find('[data-testid="data-issue-inline-edit_event"]').exists()).toBe(false);
+
+    const withPayloadEventId = mount(DataIssueInlineActions, {
+      global: { plugins: [createRuiPlugin({})] },
+      props: {
+        issue: createIssue({
+          eventIdentifier: null,
+          kind: IssueKind.INCOMPLETE_SWAP,
+          payload: {
+            eventIdentifier: 77,
+            eventIdentifiers: [77],
+            excludedAssets: [],
+            groupIdentifier: 'grp-1',
+            missingOrExcludedReason: 'missing_counterpart_leg',
+            presentLegs: [],
+          },
+        }),
+      },
+    });
+    expect(withPayloadEventId.find('[data-testid="data-issue-inline-edit_event"]').exists()).toBe(true);
+  });
 });

@@ -1,5 +1,6 @@
 import type { SpamPrediction, SpamPredictionResponse, SpamPredictionToken } from '@/modules/assets/api/use-asset-spam-prediction-api';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { UseDataIssueRemediationActionsOptions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { DetectionResult } from '@/modules/history/data-issues/use-data-issues-detection';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
@@ -120,19 +121,44 @@ vi.mock('@/modules/history/data-issues/use-data-issues', () => ({
   }),
 }));
 
+interface RemediationMock {
+  actionFailure?: Ref<NamedFailure | undefined>;
+  clearFailure?: Mock;
+  failedIssueId?: Ref<number | undefined>;
+  hasModalOpen?: Ref<boolean>;
+  options?: UseDataIssueRemediationActionsOptions;
+}
+
+const remediation = vi.hoisted((): RemediationMock => ({}));
+
 vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () => ({
-  useDataIssueRemediationActions: (): Record<string, unknown> => ({
-    actionFailure: ref(undefined),
-    busy: ref(false),
-    clearFailure: vi.fn(),
-    hasModalOpen: ref(false),
-    modelEventForm: ref(undefined),
-    modelMatchingOpen: ref(false),
-    modelPriceUpdate: ref(undefined),
-    modelSubModalOpen: ref(false),
-    onModalSaved: vi.fn(),
-    runRemediation: vi.fn(),
-  }),
+  useDataIssueRemediationActions: (_reload: unknown, options?: UseDataIssueRemediationActionsOptions): Record<string, unknown> => {
+    const actionFailure = ref<NamedFailure>();
+    const failedIssueId = ref<number>();
+    const hasModalOpen = ref<boolean>(false);
+    const clearFailure = vi.fn(() => {
+      actionFailure.value = undefined;
+      failedIssueId.value = undefined;
+    });
+    remediation.actionFailure = actionFailure;
+    remediation.clearFailure = clearFailure;
+    remediation.failedIssueId = failedIssueId;
+    remediation.hasModalOpen = hasModalOpen;
+    remediation.options = options;
+    return {
+      actionFailure,
+      busy: ref(false),
+      clearFailure,
+      failedIssueId,
+      hasModalOpen,
+      modelEventForm: ref(undefined),
+      modelMatchingOpen: ref(false),
+      modelPriceUpdate: ref(undefined),
+      modelSubModalOpen: ref(false),
+      onModalSaved: vi.fn(),
+      runRemediation: vi.fn(),
+    };
+  },
 }));
 
 vi.mock('@/modules/history/data-issues/use-data-issues-detection', () => ({
@@ -328,6 +354,92 @@ describe('data-issues view failures', () => {
     expect(strip.text()).toContain('nope');
     expect(strip.find('[data-testid="failure-strip-retry"]').exists()).toBe(false);
     expect(wrapper.findComponent(DataIssueDetailDrawer).props('failure')).toBeUndefined();
+  });
+
+  it('should scope remediation failures to the failed issue, clear them on close or switch, and unmask footer failures', async () => {
+    const issue1 = createIssue(1, IssueState.OPEN);
+    const issue2 = createIssue(2, IssueState.OPEN);
+    state.rows = [issue1, issue2];
+    spies.dismiss.mockResolvedValue(err({ cause: new Error('dismiss failed'), message: 'dismiss failed', type: 'conflict' }));
+    const wrapper = await createWrapper();
+
+    wrapper.findComponent(DataIssuesTable).vm.$emit('open', issue1);
+    await nextTick();
+
+    mounted(remediation.actionFailure).value = { failure: new Error('remediation boom'), title: 'remediation.error' };
+    mounted(remediation.failedIssueId).value = 99;
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('failure')).toBeUndefined();
+
+    mounted(remediation.failedIssueId).value = 1;
+    await nextTick();
+
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('failure')).toMatchObject({ title: 'remediation.error' });
+
+    // Switching to another issue must not leak issue 1's remediation failure.
+    wrapper.findComponent(DataIssuesTable).vm.$emit('open', issue2);
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('failure')).toBeUndefined();
+
+    // Closing the drawer clears remediation failure so it does not leak onto the page strip.
+    mounted(remediation.actionFailure).value = { failure: new Error('remediation boom'), title: 'remediation.error' };
+    mounted(remediation.failedIssueId).value = 2;
+    await nextTick();
+    wrapper.findComponent(DataIssueDetailDrawer).vm.$emit('update:modelValue', false);
+    await nextTick();
+    expect(wrapper.find('[data-testid="data-issues-action-failure"]').exists()).toBe(false);
+
+    // Starting a footer action clears remediation failure so the footer error is surfaced unmasked.
+    wrapper.findComponent(DataIssuesTable).vm.$emit('open', issue2);
+    await nextTick();
+    mounted(remediation.actionFailure).value = { failure: new Error('stale remediation'), title: 'remediation.error' };
+    mounted(remediation.failedIssueId).value = 2;
+    await nextTick();
+
+    wrapper.findComponent(DataIssueDetailDrawer).vm.$emit('dismiss', 2);
+    await flushPromises();
+
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('failure')).toMatchObject({
+      failure: { message: 'dismiss failed' },
+      title: 'data_issues.action.dismiss.error',
+    });
+  });
+
+  it('should update or close the drawer on inline remediation callbacks and keep the drawer stateless while resolve dialog is open', async () => {
+    const issue = createIssue(11, IssueState.OPEN);
+    state.rows = [issue];
+    const wrapper = await createWrapper();
+
+    wrapper.findComponent(DataIssuesTable).vm.$emit('open', issue);
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('modelValue')).toBe(true);
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('modalOpen')).toBe(false);
+
+    // Opening ResolveManuallyDialog marks the drawer modalOpen so it stays stateless.
+    wrapper.findComponent(DataIssueDetailDrawer).vm.$emit('resolve', 11);
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('modalOpen')).toBe(true);
+
+    // Updating the issue in place updates the selected issue while keeping the drawer open.
+    const remediating = createIssue(11, IssueState.AUTO_REMEDIATING);
+    mounted(remediation.options).onIssueUpdated?.(remediating);
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('issue')).toStrictEqual(remediating);
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('modelValue')).toBe(true);
+
+    // Resolving the issue via inline disposition updates it and closes the drawer.
+    const resolved = createIssue(11, IssueState.RESOLVED);
+    mounted(remediation.options).onIssueResolved?.(resolved);
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('issue')).toStrictEqual(resolved);
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('modelValue')).toBe(false);
+
+    // Navigating via edit_event closes the drawer before pushing the route.
+    wrapper.findComponent(DataIssuesTable).vm.$emit('open', issue);
+    await nextTick();
+    await mounted(remediation.options).onNavigate?.({ name: '/history/events/', query: {} });
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailDrawer).props('modelValue')).toBe(false);
   });
 });
 

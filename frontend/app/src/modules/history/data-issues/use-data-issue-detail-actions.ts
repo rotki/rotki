@@ -9,6 +9,11 @@ import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesInboxStore } from '@/modules/history/data-issues/use-data-issues-inbox-store';
 import { type NamedFailure, useFailureSlot } from '@/modules/shell/components/named-failure';
 
+interface UseDataIssueDetailActionsOptions {
+  /** Called before a detail action runs, so sibling remediation failure slots can clear. */
+  readonly onActionStart?: () => void;
+}
+
 interface UseDataIssueDetailActionsReturn {
   modelSelectedIssue: Ref<DataIssue | undefined>;
   modelDrawerOpen: Ref<boolean>;
@@ -20,6 +25,8 @@ interface UseDataIssueDetailActionsReturn {
   selectedIssueFailure: ComputedRef<NamedFailure | undefined>;
   /** Why the last manual resolve failed, for the resolve dialog; cleared when it opens or resolves again. */
   resolveFailure: Readonly<Ref<DataIssueError | undefined>>;
+  /** Drops the last detail action failure (e.g. when a sibling remediation starts). */
+  clearActionFailure: () => void;
   openDetail: (issue: DataIssue) => void;
   onDismiss: (id: number) => Promise<void>;
   onReopen: (id: number) => Promise<void>;
@@ -42,6 +49,7 @@ interface UseDataIssueDetailActionsReturn {
 export function useDataIssueDetailActions(
   reload: () => Promise<void>,
   issues: MaybeRefOrGetter<DataIssue[]> = () => [],
+  options: UseDataIssueDetailActionsOptions = {},
 ): UseDataIssueDetailActionsReturn {
   const { t } = useI18n({ useScope: 'global' });
   const { dismiss, reopen, resolveManually, retry } = useDataIssues();
@@ -51,12 +59,19 @@ export function useDataIssueDetailActions(
   const modelDrawerOpen = shallowRef<boolean>(false);
   const modelResolveOpen = shallowRef<boolean>(false);
   const modelActionBusy = shallowRef<boolean>(false);
-  const { clear: clearActionFailure, failure: actionFailure, report: reportActionFailure } = useFailureSlot();
+  const { clear: clearFailureSlot, failure: actionFailure, report: reportActionFailure } = useFailureSlot();
   /** The issue the last failed action ran on, kept beside the failure rather than inside it. */
   const failedIssueId = shallowRef<number>();
-  const selectedIssueFailure = computed<NamedFailure | undefined>(() =>
-    get(failedIssueId) === get(modelSelectedIssue)?.id ? get(actionFailure) : undefined);
+  const selectedIssueFailure = computed<NamedFailure | undefined>(() => {
+    const selectedId = get(modelSelectedIssue)?.id;
+    return selectedId !== undefined && get(failedIssueId) === selectedId ? get(actionFailure) : undefined;
+  });
   const resolveFailure = shallowRef<DataIssueError>();
+
+  function clearActionFailure(): void {
+    clearFailureSlot();
+    set(failedIssueId, undefined);
+  }
 
   function openDetail(issue: DataIssue): void {
     set(modelSelectedIssue, issue);
@@ -77,7 +92,7 @@ export function useDataIssueDetailActions(
   ): Promise<void> {
     set(modelActionBusy, true);
     clearActionFailure();
-    set(failedIssueId, undefined);
+    options.onActionStart?.();
     try {
       const result = await action;
       if (result.ok) {
@@ -131,6 +146,7 @@ export function useDataIssueDetailActions(
       return;
     set(modelActionBusy, true);
     set(resolveFailure, undefined);
+    options.onActionStart?.();
     try {
       const result = await resolveManually(issue.id, note);
       if (!result.ok) {
@@ -168,6 +184,7 @@ export function useDataIssueDetailActions(
 
   return {
     actionFailure,
+    clearActionFailure,
     modelActionBusy,
     modelDrawerOpen,
     modelResolveOpen,
