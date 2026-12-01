@@ -991,11 +991,28 @@ class DBHistoryEvents:
         if len(events_to_restore) == 0:
             return
 
+        # Mark stale from the earliest surviving matched event timestamp even if it has no
+        # backup row (e.g., an exchange AssetMovement whose onchain counterpart is purged).
+        min_surviving_ts: int | None = None
+        for chunk, placeholders in get_query_chunks(list(events_to_restore)):
+            if (ts_row := write_cursor.execute(
+                f'SELECT MIN(timestamp) FROM history_events WHERE identifier IN ({placeholders})',
+                chunk,
+            ).fetchone()) is not None and ts_row[0] is not None:
+                min_surviving_ts = (
+                    ts_row[0] if min_surviving_ts is None else min(min_surviving_ts, ts_row[0])
+                )
+
         # put each surviving event back to its pre-match state
         self.maybe_restore_history_events_from_backup(
             write_cursor=write_cursor,
             identifiers=list(events_to_restore),
         )
+        if min_surviving_ts is not None:
+            mark_stale_from_ts(
+                write_cursor=write_cursor,
+                from_ts=TimestampMS(min_surviving_ts),
+            )
 
         # and drop their MATCHED mappings in one go
         for chunk, placeholders in get_query_chunks(list(events_to_restore)):

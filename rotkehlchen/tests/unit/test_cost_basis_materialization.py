@@ -3268,3 +3268,306 @@ def test_query_realized_pnl_filtered_swap_receive_not_counted_unruled(database: 
         group_by=None,
     )
     assert filtered['num_unruled_events'] == 0
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_unmatched_exchange_transfer_skips_fiat_and_auto_ignored_movements(
+        database: DBHandler,
+) -> None:
+    """Fiat and auto-ignored exchange movements (e.g. Coinbase Pro, unsupported chains) must
+    not emit UNMATCHED_EXCHANGE_TRANSFER issues or block report readiness."""
+    from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
+    from rotkehlchen.constants.assets import A_EUR
+    from rotkehlchen.db.filtering import HistoryEventFilterQuery
+    from rotkehlchen.history.events.structures.asset_movement import AssetMovement
+    from rotkehlchen.locations.constants import LOCATION_COINBASEPRO
+
+    fiat_dep = AssetMovement(
+        unique_id='kraken-eur-dep',
+        timestamp=_ts_ms(1),
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_EUR,
+        amount=FVal(1000),
+    )
+    fiat_wd = AssetMovement(
+        unique_id='kraken-usd-wd',
+        timestamp=_ts_ms(2),
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_USD,
+        amount=FVal(500),
+    )
+    cbpro_dep = AssetMovement(
+        unique_id='cbpro-eth-dep',
+        timestamp=_ts_ms(3),
+        location=LOCATION_COINBASEPRO,
+        location_label='Coinbase Pro',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal(1),
+    )
+    unsupported_chain_dep = AssetMovement(
+        unique_id='kraken-unsupported-dep',
+        timestamp=_ts_ms(4),
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal(1),
+        extra_data={'blockchain': 'unsupported_chain_xyz'},
+    )
+    _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[fiat_dep, fiat_wd, cbpro_dep, unsupported_chain_dep],
+    )
+    manager = DataIssuesManager(database)
+    assert manager.list_issues(DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER)) == []
+    readiness = query_realized_pnl(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(),
+        group_by=None,
+    )['report_readiness']
+    assert readiness['ready'] is True
+
+    # A real unmatched crypto movement on Kraken still emits UNMATCHED_EXCHANGE_TRANSFER.
+    with database.user_write() as write_cursor:
+        crypto_dep_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                unique_id='kraken-eth-dep',
+                timestamp=_ts_ms(5),
+                location=LOCATION_KRAKEN,
+                location_label='Kraken',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount=FVal(1),
+            ),
+        )
+    assert crypto_dep_id is not None
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER))
+    assert [issue.event_identifier for issue in issues] == [crypto_dep_id]
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_all_ignored_assets_swap_skips_silently_without_incomplete_swap_issue(
+        database: DBHandler,
+) -> None:
+    """When every leg of a swap uses an ignored asset, the swap is skipped silently without
+    creating an OPEN INCOMPLETE_SWAP issue on an ignored asset."""
+    from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
+    from rotkehlchen.db.filtering import HistoryEventFilterQuery
+
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor, A_ETH)
+        database.add_to_ignored_assets(write_cursor, A_DAI)
+
+    tx_ref = make_evm_tx_hash()
+    _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[
+            _event(
+                at=2,
+                amount='1',
+                asset=A_ETH,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_ref,
+                sequence_index=0,
+            ),
+            _event(
+                at=2,
+                amount='2000',
+                asset=A_DAI,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                tx_ref=tx_ref,
+                sequence_index=1,
+            ),
+        ],
+    )
+    assert _rows(database, 'event_identifier') == []
+    manager = DataIssuesManager(database)
+    assert manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP)) == []
+    readiness = query_realized_pnl(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(),
+        group_by=None,
+    )['report_readiness']
+    assert readiness['ready'] is True
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_eth2_slashed_exit_missing_cost_basis_emits_single_combined_issue_and_keeps_confirmation(
+        database: DBHandler,
+) -> None:
+    """An ETH2 exit with both slashing loss and principal return on an underfunded validator
+    must emit a single combined MISSING_COST_BASIS issue so manual confirm_zero_basis survives
+    subsequent cost basis reruns."""
+    from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
+    from rotkehlchen.db.eth2 import DBEth2
+    from rotkehlchen.history.events.structures.eth2 import EthDepositEvent
+    from rotkehlchen.types import Eth2PubKey
+
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[BlockchainAccountData(
+                chain=SupportedBlockchain.ETHEREUM,
+                address=TEST_ADDR1,
+            )],
+        )
+        DBEth2(database).add_or_update_validators(
+            write_cursor=write_cursor,
+            validators=[ValidatorDetails(
+                validator_index=42,
+                public_key=Eth2PubKey(f'0x{42:096x}'),
+                validator_type=ValidatorType.DISTRIBUTING,
+                ownership_proportion=FVal(1),
+                withdrawal_address=TEST_ADDR1,
+                activation_timestamp=Timestamp(SHAPPELA_TIMESTAMP - 10_000),
+            )],
+        )
+
+    _buy, _dep, exit_id = _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[
+            _event(at=1, amount='5', event_type=HistoryEventType.RECEIVE),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=42,
+                sequence_index=0,
+                timestamp=_ts_ms(2),
+                amount=FVal('5'),
+                depositor=TEST_ADDR1,
+            ),
+            EthWithdrawalEvent(
+                validator_index=42,
+                timestamp=_ts_ms(3),
+                amount=FVal('30'),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=True,
+                group_identifier='eth2_slashed_exit_42',
+            ),
+        ],
+    )
+    manager = DataIssuesManager(database)
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.MISSING_COST_BASIS))
+    assert len(issues) == 1
+    issue = issues[0]
+    assert issue.event_identifier == int(exit_id)
+    assert issue.payload['requested_amount'] == '32'
+    assert issue.payload['covered_amount'] == '5'
+    assert issue.payload['uncovered_amount'] == '27'
+
+    # Confirming zero basis must remain RESOLVED across a full rerun (no conflicting double write).
+    manager.resolve_manually(issue.id, disposition='confirm_zero_basis')
+    with database.user_write() as write_cursor:
+        database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            value='0',
+        )
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    refreshed = manager.get_issue(issue.id)
+    assert refreshed.state == IssueState.RESOLVED
+    assert refreshed.payload['requested_amount'] == '32'
+    assert refreshed.payload['uncovered_amount'] == '27'
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_purge_matched_onchain_event_marks_surviving_movement_stale(
+        database: DBHandler,
+) -> None:
+    """Purging a matched onchain event must mark balances and cost basis stale from its
+    surviving earlier AssetMovement's timestamp even though the movement has no backup row."""
+    from rotkehlchen.db.filtering import HistoryEventFilterQuery
+    from rotkehlchen.history.events.structures.asset_movement import AssetMovement
+    from rotkehlchen.tasks.events import update_asset_movement_matched_event
+
+    kraken_buy = HistoryEvent(
+        group_identifier='purge-kraken-buy',
+        sequence_index=0,
+        timestamp=_ts_ms(1),
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal(1),
+    )
+    kraken_wd = AssetMovement(
+        unique_id='purge-kraken-wd',
+        timestamp=_ts_ms(2),
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_ETH,
+        amount=FVal(1),
+    )
+    wallet_dep = _event(
+        at=5,
+        amount='1',
+        event_type=HistoryEventType.RECEIVE,
+        location_label=TEST_ADDR1,
+    )
+    _buy_id, wd_id, dep_id = _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[kraken_buy, kraken_wd, wallet_dep],
+    )
+    events_db = DBHistoryEvents(database)
+    with database.conn.read_ctx() as cursor:
+        loaded = {
+            ev.identifier: ev
+            for ev in events_db.get_history_events_internal(
+                cursor=cursor,
+                filter_query=HistoryEventFilterQuery.make(),
+            )
+        }
+    update_asset_movement_matched_event(
+        events_db=events_db,
+        asset_movement=loaded[int(wd_id)],  # type: ignore[arg-type]
+        fee_event=None,
+        matched_event=loaded[int(dep_id)],
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name = ?',
+            (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
+        )
+
+    # Purge only the later onchain event (t=5); surviving kraken_wd (t=2) has no backup row.
+    with database.user_write() as write_cursor:
+        events_db.restore_matched_events_before_purge(
+            write_cursor=write_cursor,
+            identifiers={int(dep_id)},
+        )
+        events_db.delete_events_and_track(
+            write_cursor=write_cursor,
+            where_clause='WHERE identifier = ?',
+            where_bindings=(int(dep_id),),
+        )
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) == str(_ts_ms(2))
+        assert database.get_static_cache(
+            cursor, DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) == str(_ts_ms(2))
+
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    issues = DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER),
+    )
+    assert [issue.event_identifier for issue in issues] == [int(wd_id)]
+    assert issues[0].state == IssueState.OPEN

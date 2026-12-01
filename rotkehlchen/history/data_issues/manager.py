@@ -703,6 +703,16 @@ class DataIssuesManager:
                     issue_id,
                 ),
             ).fetchone()
+            if (
+                issue.kind == IssueKind.INCOMPLETE_SWAP and
+                isinstance(resolution := issue.payload.get('resolution'), dict) and
+                resolution.get('disposition') == 'dismiss_as_standalone'
+            ):
+                mark_stale_from_ts(
+                    write_cursor=write_cursor,
+                    from_ts=TimestampMS(issue.ts_start),
+                    include_balances=False,
+                )
         return _row_to_data_issue(row, group_identifier=issue.group_identifier)
 
     def resolve_manually(

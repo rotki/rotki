@@ -852,3 +852,59 @@ def test_reopen_manual_filter_disposition_and_from_ts_scoping(database: DBHandle
         assert database.get_static_cache(
             cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
         ) == '300000'
+
+
+def test_dismiss_standalone_incomplete_swap_marks_cost_basis_stale(database: DBHandler) -> None:
+    """Dismissing an INCOMPLETE_SWAP previously resolved with `dismiss_as_standalone` must mark
+    cost basis stale at `ts_start`, whereas dismissing an OPEN one does not."""
+    from rotkehlchen.db.cache import DBCacheStatic
+
+    manager = DataIssuesManager(database)
+    swap_id = manager.write_issue(
+        kind=IssueKind.INCOMPLETE_SWAP,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 20,
+            'group_identifier': 'grp-swap-dismiss',
+            'event_identifiers': [20, 21],
+            'present_legs': [{
+                'event_identifier': 20,
+                'subtype': 'spend',
+                'asset': 'ETH',
+                'amount': '1',
+            }],
+            'missing_or_excluded_reason': 'ignored_asset',
+            'excluded_assets': ['DAI'],
+        },
+        ts_start=300_000,
+        ts_end=300_000,
+    )
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name = ?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        )
+
+    # Dismissing an OPEN INCOMPLETE_SWAP does not mark cost basis stale.
+    manager.dismiss(swap_id)
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) is None
+
+    # Resolving as standalone then dismissing strips the disposition and marks cost basis stale.
+    manager.reopen(swap_id)
+    manager.resolve_manually(swap_id, disposition='dismiss_as_standalone')
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name = ?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        )
+    dismissed = manager.dismiss(swap_id)
+    assert dismissed.state == IssueState.DISMISSED
+    assert 'resolution' not in dismissed.payload
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) == '300000'

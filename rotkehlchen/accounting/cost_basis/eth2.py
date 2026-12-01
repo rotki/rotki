@@ -379,7 +379,7 @@ class Eth2StakingCostBasis:
                 move_amount=move_amount,
                 dest_amount=move_amount,
                 received=event,
-                is_stale=is_stale,
+                is_stale=is_stale and loss_result is None,
                 issue_bucket=eth2_row_bucket,
             )
         else:
@@ -438,12 +438,17 @@ class Eth2StakingCostBasis:
                 (drained.basis_removed if drained is not None else ZERO)
             )
             if loss_result is not None:
-                if loss_result.uncovered_amount > ZERO:
+                total_requested = loss_eth + move_amount
+                total_covered = (
+                    (loss_eth - loss_result.uncovered_amount) +
+                    sum((entry.amount for entry in moved), start=ZERO)
+                )
+                if total_requested > total_covered:
                     self._host.record_missing_cost_basis(
                         event=event,
                         bucket=eth2_row_bucket,
-                        requested_amount=loss_eth,
-                        covered_amount=loss_eth - loss_result.uncovered_amount,
+                        requested_amount=total_requested,
+                        covered_amount=total_covered,
                     )
                 taxable_loss = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
                 rate = (

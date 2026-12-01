@@ -77,7 +77,10 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.locations.constants import LOCATION_KRAKEN
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.tasks.events import get_unmatched_asset_movements
+from rotkehlchen.tasks.events import (
+    _should_auto_ignore_movement,
+    get_unmatched_asset_movements,
+)
 from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
     Bucket,
@@ -1597,7 +1600,7 @@ def _prepare_events_and_matches(
         )
 
         if is_swap_group and len(ignored_legs) > 0:
-            if group_is_stale:
+            if group_is_stale and len(active_legs) > 0:
                 cost_basis_pass.record_incomplete_swap(
                     group_events=group_events,
                     present_legs=active_legs,
@@ -1720,6 +1723,8 @@ def _detect_unmatched_exchange_transfer_issues(
         if (
             movement.identifier is None or
             movement.amount <= ZERO or
+            movement.asset.is_fiat() or
+            _should_auto_ignore_movement(movement) or
             movement.asset.identifier in ignored_asset_ids or
             movement.group_identifier in ignored_action_ids or
             movement.event_subtype not in {HistoryEventSubType.SPEND, HistoryEventSubType.RECEIVE}
