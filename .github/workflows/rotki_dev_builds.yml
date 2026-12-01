@@ -670,7 +670,9 @@ jobs:
           for idx in "${!data[@]}"
           do
             echo "Processing entry $idx: ${data[$idx]}"
-            if [[ ${data[$idx]} == "failure" ]]; then
+            # Anything but success means no complete build: a job GitHub gave up on reports
+            # cancelled or abandoned, and the jobs after it report skipped.
+            if [[ ${data[$idx]} != "success" ]]; then
                 ./.github/scripts/notifier.py --webhook "$DISCORD_WEBHOOK" --run-id "$GITHUB_RUN_ID"
                 exit 1;
             fi
