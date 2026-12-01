@@ -439,6 +439,9 @@ pub fn colibri_args(layout: &ServiceLayout) -> Vec<String> {
     if let Some(n) = layout.max_size_in_mb_all_logs {
         args.push(format!("--max-size-in-mb={n}"));
     }
+    if layout.loopback_hosts_only {
+        args.push("--api-loopback-hosts-only".to_string());
+    }
 
     args
 }
@@ -772,6 +775,22 @@ mod tests {
         assert!(args
             .get(index + 1)
             .is_none_or(|next| next.starts_with("--")));
+    }
+
+    #[test]
+    fn loopback_hosts_only_reaches_colibri() {
+        let mut layout = sample_layout(
+            Launcher::binary("/usr/sbin/rotki"),
+            Launcher::binary("/usr/sbin/colibri"),
+        );
+        let flag = |layout: &ServiceLayout| {
+            colibri_args(layout)
+                .iter()
+                .any(|a| a == "--api-loopback-hosts-only")
+        };
+        assert!(!flag(&layout));
+        layout.loopback_hosts_only = true;
+        assert!(flag(&layout));
     }
 
     #[test]
