@@ -192,8 +192,8 @@ mod tests {
             user_db_path(data_dir, "alice"),
             Some(PathBuf::from("/data/users/alice/rotkehlchen.db")),
         );
-        for username in ["", ".", "..", "../alice", "a/b", "/tmp", "/", "alice/"] {
-            assert_eq!(user_db_path(data_dir, username), None, "{username:?}");
+        for path_like in ["", ".", "..", "../alice", "a/b", "/tmp", "/", "alice/"] {
+            assert_eq!(user_db_path(data_dir, path_like), None, "{path_like:?}");
         }
     }
 
@@ -206,17 +206,19 @@ mod tests {
         std::fs::create_dir_all(data_dir.path().join("users")).unwrap();
         let state = test_state(globaldb, data_dir.path(), DBHandler::new());
 
-        for username in ["../outside", "nobody"] {
+        // Bodies as a client sends them: the password is never reached, since both
+        // requests are refused before the database is opened.
+        for body in [
+            r#"{"username": "../outside", "password": ""}"#,
+            r#"{"username": "nobody", "password": ""}"#,
+        ] {
             let response = unlock_user(
                 State(state.clone()),
-                Json(UnlockDatabase {
-                    username: username.to_string(),
-                    password: "x".to_string(),
-                }),
+                Json(serde_json::from_str(body).unwrap()),
             )
             .await
             .into_response();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{username}");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
         }
         assert!(!outside.join("rotkehlchen.db").exists());
         assert!(!data_dir.path().join("users").join("nobody").exists());
