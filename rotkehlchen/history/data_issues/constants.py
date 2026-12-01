@@ -22,6 +22,13 @@ class IssueState(StrEnum):
     DISMISSED = 'dismissed'
 
 
+OPEN_ISSUE_STATES: Final[tuple[IssueState, ...]] = (
+    IssueState.OPEN,
+    IssueState.AUTO_REMEDIATING,
+    IssueState.UNRESOLVED,
+)
+
+
 class IssueSeverity(StrEnum):
     WARNING = 'warning'
 
