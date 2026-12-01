@@ -217,6 +217,20 @@ describe('useDataIssueRemediationActions', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
+  it('should not call retry for auto_match_exchange_transfer when premium access is unavailable', async () => {
+    set(matchingAllowed, false);
+    const reload = vi.fn().mockResolvedValue(undefined);
+    const { runRemediation } = useDataIssueRemediationActions(reload);
+
+    await runRemediation({
+      action: 'auto_match_exchange_transfer',
+      issue: createIssue({ id: 5, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }),
+    });
+
+    expect(spies.retry).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
   it('should keep hasModalOpen true while a nested sub-modal is open', () => {
     const { hasModalOpen, modelSubModalOpen } = useDataIssueRemediationActions(vi.fn());
 

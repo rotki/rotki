@@ -3,6 +3,7 @@ import type { RouteLocationRaw } from 'vue-router';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { ConfirmQuestion } from '@/modules/shell/components/confirm-question';
 import { RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import {
@@ -10,8 +11,10 @@ import {
   canReopen,
   canResolveManually,
   canRetry,
+  IssueKind,
   IssueState,
 } from '@/modules/history/data-issues/constants';
+import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 
 const { issue, eventRoute } = defineProps<{
@@ -28,6 +31,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { allowed: matchingAllowed } = useFeatureAccess(PremiumFeature.ASSET_MOVEMENT_MATCHING);
 
 const dismissQuestion = computed<ConfirmQuestion>(() => ({
   confirmLabel: t('data_issues.action.dismiss.label'),
@@ -35,9 +39,22 @@ const dismissQuestion = computed<ConfirmQuestion>(() => ({
   title: t('data_issues.action.dismiss.confirm.title'),
 }));
 
+const retryRequiresPremium = computed<boolean>(
+  () => issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER && !get(matchingAllowed),
+);
+const retryDisabled = computed<boolean>(
+  () => !canRetry(issue.kind, issue.state) || get(retryRequiresPremium),
+);
+
 function onGoto(): void {
   if (eventRoute)
     emit('goto', eventRoute);
+}
+
+function onRetry(): void {
+  if (get(retryDisabled))
+    return;
+  emit('retry', issue);
 }
 </script>
 
@@ -102,8 +119,8 @@ function onGoto(): void {
           size="sm"
           :aria-label="t('data_issues.action.retry.label')"
           data-testid="data-issues-panel-retry"
-          :disabled="!canRetry(issue.kind, issue.state)"
-          @click.stop="emit('retry', issue)"
+          :disabled="retryDisabled"
+          @click.stop="onRetry()"
         >
           <RuiIcon
             name="lu-refresh-ccw"
@@ -111,7 +128,7 @@ function onGoto(): void {
           />
         </RuiButton>
       </template>
-      {{ t('data_issues.action.retry.label') }}
+      {{ retryRequiresPremium ? t('data_issues.inline_actions.premium_required') : t('data_issues.action.retry.label') }}
     </RuiTooltip>
     <RuiTooltip
       v-if="canResolveManually(issue.state)"

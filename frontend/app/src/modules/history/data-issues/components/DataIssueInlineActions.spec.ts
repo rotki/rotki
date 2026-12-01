@@ -1,6 +1,7 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import { RuiTooltip } from '@rotki/ui-library';
 import { mount } from '@vue/test-utils';
-import { set } from '@vueuse/core';
+import { set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import DataIssueInlineActions from '@/modules/history/data-issues/components/DataIssueInlineActions.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
@@ -131,17 +132,33 @@ describe('dataIssueInlineActions', () => {
     expect(wrapper.find('[data-testid="data-issue-inline-actions"]').exists()).toBe(false);
   });
 
-  it('should disable resolve_as_external for non-premium users and emit nothing on click', async () => {
+  it('should disable auto_match_exchange_transfer and resolve_as_external for non-premium users with premium tooltip', async () => {
     set(matchingAllowed, false);
     const wrapper = mount(DataIssueInlineActions, {
       global: { plugins: [createRuiPlugin({})] },
       props: { issue: createIssue({ kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) },
     });
 
-    const button = wrapper.get('[data-testid="data-issue-inline-resolve_as_external"]');
-    expect(button.attributes('disabled')).toBeDefined();
-    await button.trigger('click');
+    const autoMatchButton = wrapper.get('[data-testid="data-issue-inline-auto_match_exchange_transfer"]');
+    expect(autoMatchButton.attributes('disabled')).toBeDefined();
+    await autoMatchButton.trigger('click');
+
+    const externalButton = wrapper.get('[data-testid="data-issue-inline-resolve_as_external"]');
+    expect(externalButton.attributes('disabled')).toBeDefined();
+    await externalButton.trigger('click');
+
     expect(wrapper.emitted('action')).toBeUndefined();
+
+    const tooltips = wrapper.findAllComponents(RuiTooltip);
+    expect(tooltips[0]?.attributes('disabled')).toBe('false');
+    await tooltips[0]?.trigger('mouseover');
+    expect(tooltips[0]?.text()).toContain('data_issues.inline_actions.premium_required');
+
+    expect(tooltips[1]?.attributes('disabled')).toBe('true');
+
+    expect(tooltips[2]?.attributes('disabled')).toBe('false');
+    await tooltips[2]?.trigger('mouseover');
+    expect(tooltips[2]?.text()).toContain('data_issues.inline_actions.premium_required');
   });
 
   it('should hide edit_event on incomplete_swap when no eventIdentifier exists on the issue or payload', () => {

@@ -57,6 +57,7 @@ export function useDataIssuesDeepLink(options: UseDataIssuesDeepLinkOptions): Us
 
     const id = typeof raw === 'string' ? Number(raw) : Number.NaN;
     if (!Number.isInteger(id) || id <= 0) {
+      set(deepLinkIssueId, undefined);
       set(deepLinkError, t('data_issues.deep_link.invalid', { id: String(raw) }));
       return;
     }

@@ -2,11 +2,12 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { ConfirmQuestion } from '@/modules/shell/components/confirm-question';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
-import { RuiButton, RuiIcon } from '@rotki/ui-library';
-import { set } from '@vueuse/shared';
+import { RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
+import { get, set } from '@vueuse/shared';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { canDismiss, canReopen, canResolveManually, canRetry, IssueState } from '@/modules/history/data-issues/constants';
+import { canDismiss, canReopen, canResolveManually, canRetry, IssueKind, IssueState } from '@/modules/history/data-issues/constants';
+import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 import InlineConfirm from '@/modules/shell/components/InlineConfirm.vue';
 
@@ -33,6 +34,7 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' });
 
 const askingDismiss = ref<boolean>(false);
+const { allowed: matchingAllowed } = useFeatureAccess(PremiumFeature.ASSET_MOVEMENT_MATCHING);
 
 const dismissQuestion = computed<ConfirmQuestion>(() => ({
   confirmLabel: t('data_issues.action.dismiss.label'),
@@ -40,9 +42,22 @@ const dismissQuestion = computed<ConfirmQuestion>(() => ({
   title: t('data_issues.action.dismiss.confirm.title'),
 }));
 
+const retryRequiresPremium = computed<boolean>(
+  () => issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER && !get(matchingAllowed),
+);
+const retryDisabled = computed<boolean>(
+  () => busy || !canRetry(issue.kind, issue.state) || get(retryRequiresPremium),
+);
+
 function confirmDismiss(): void {
   set(askingDismiss, false);
   emit('dismiss', issue.id);
+}
+
+function onRetry(): void {
+  if (get(retryDisabled))
+    return;
+  emit('retry', issue.id);
 }
 
 watch(() => issue.id, () => {
@@ -92,16 +107,24 @@ watch(() => issue.id, () => {
       >
         {{ t('data_issues.action.dismiss.label') }}
       </RuiButton>
-      <RuiButton
+      <RuiTooltip
         v-if="canRetry(issue.kind, issue.state) || issue.state === IssueState.AUTO_REMEDIATING"
-        variant="outlined"
-        color="primary"
-        :disabled="busy || !canRetry(issue.kind, issue.state)"
-        data-testid="data-issue-detail-retry"
-        @click="emit('retry', issue.id)"
+        :disabled="!retryRequiresPremium"
+        :open-delay="300"
       >
-        {{ t('data_issues.action.retry.label') }}
-      </RuiButton>
+        <template #activator>
+          <RuiButton
+            variant="outlined"
+            color="primary"
+            :disabled="retryDisabled"
+            data-testid="data-issue-detail-retry"
+            @click="onRetry()"
+          >
+            {{ t('data_issues.action.retry.label') }}
+          </RuiButton>
+        </template>
+        {{ t('data_issues.inline_actions.premium_required') }}
+      </RuiTooltip>
       <RuiButton
         color="primary"
         :disabled="busy || !canResolveManually(issue.state)"

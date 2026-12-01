@@ -1,7 +1,7 @@
 import type { UnmatchedEventGroup } from '@/modules/history/events/matching/types';
 import { FAKE_MATCHING_KIND_CASES, fakeMatchingKind } from '@test/utils/fake-matching-kind';
 import { mountGeneric } from '@test/utils/mount-generic';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, nextTick, toRaw } from 'vue';
 import UnmatchedMatchingDialog from '@/modules/history/events/UnmatchedMatchingDialog.vue';
 
@@ -20,7 +20,10 @@ vi.mock('@/modules/shell/pinned/use-pinned-panel', () => ({
 const ContentStub = defineComponent({
   emits: ['close', 'pin', 'select', 'show-in-events'],
   name: 'UnmatchedMatchingContent',
-  props: { kind: { default: undefined, type: Object } },
+  props: {
+    kind: { default: undefined, type: Object },
+    onActionComplete: { default: undefined, type: Function },
+  },
   setup: () => (): unknown => h('div'),
 });
 
@@ -79,5 +82,15 @@ describe.each(FAKE_MATCHING_KIND_CASES)('unmatched matching dialog ($name kind)'
     await nextTick();
 
     expect(pin).toHaveBeenCalledExactlyOnceWith({});
+  });
+
+  it('should emit saved when the content completes a direct action', async () => {
+    const dialog = mountDialog();
+    const onActionComplete: unknown = dialog.findComponent(ContentStub).props('onActionComplete');
+    assert(typeof onActionComplete === 'function');
+
+    await onActionComplete();
+
+    expect(dialog.emitted('saved')).toStrictEqual([[]]);
   });
 });

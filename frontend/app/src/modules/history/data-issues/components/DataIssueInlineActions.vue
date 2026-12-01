@@ -78,19 +78,26 @@ function incompleteSwapButtons(target: DataIssue): ActionButtonSpec[] {
 }
 
 function unmatchedTransferButtons(target: DataIssue): ActionButtonSpec[] {
+  const matchingDisabled = !get(matchingAllowed);
+  const premiumTooltip = matchingDisabled ? t('data_issues.inline_actions.premium_required') : undefined;
   const retryButton: ActionButtonSpec[] = canRetry(target.kind, target.state)
-    ? [{ action: 'auto_match_exchange_transfer', icon: 'lu-refresh-ccw', label: t('data_issues.inline_actions.auto_match') }]
+    ? [{
+        action: 'auto_match_exchange_transfer',
+        disabled: matchingDisabled,
+        icon: 'lu-refresh-ccw',
+        label: t('data_issues.inline_actions.auto_match'),
+        tooltip: premiumTooltip,
+      }]
     : [];
-  const externalDisabled = !get(matchingAllowed);
   return [
     ...retryButton,
     { action: 'match_transfer', icon: 'lu-link', label: t('data_issues.inline_actions.match_transfer'), primary: true },
     {
       action: 'resolve_as_external',
-      disabled: externalDisabled,
+      disabled: matchingDisabled,
       icon: 'lu-external-link',
       label: t('data_issues.inline_actions.mark_external'),
-      tooltip: externalDisabled ? t('data_issues.inline_actions.premium_required') : undefined,
+      tooltip: premiumTooltip,
     },
   ];
 }

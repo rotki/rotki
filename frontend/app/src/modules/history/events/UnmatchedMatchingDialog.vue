@@ -17,6 +17,7 @@ const { kind } = defineProps<{
 
 const emit = defineEmits<{
   'find-match': [item: TItem];
+  'saved': [];
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
@@ -25,6 +26,11 @@ const { pin } = usePinnedPanel(kind.pinnedName);
 
 function closeDialog(): void {
   set(modelValue, false);
+}
+
+function handleActionComplete(): Promise<void> {
+  emit('saved');
+  return Promise.resolve();
 }
 
 function pinSection(highlightedGroupIdentifier?: string): void {
@@ -59,6 +65,7 @@ function pinSection(highlightedGroupIdentifier?: string): void {
 
       <UnmatchedMatchingContent
         :kind="kind"
+        :on-action-complete="handleActionComplete"
         @close="closeDialog()"
         @pin="pinSection()"
         @select="emit('find-match', $event)"

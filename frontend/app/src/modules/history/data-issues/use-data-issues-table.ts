@@ -6,8 +6,8 @@ import type { Filters } from '@/modules/history/data-issues/data-issue-filter-ke
 import type { DataIssue, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
 import { get } from '@vueuse/shared';
 import { omit } from 'es-toolkit';
-import { computed, type ComputedRef, type MaybeRefOrGetter, ref, type Ref, type WritableComputedRef } from 'vue';
-import { routeWhen, useServerTable } from '@/modules/core/table/use-server-table';
+import { computed, type ComputedRef, type MaybeRefOrGetter, ref, type Ref, toValue, type WritableComputedRef } from 'vue';
+import { useServerTable } from '@/modules/core/table/use-server-table';
 import { DEFAULT_LIST_STATES, IssueState } from '@/modules/history/data-issues/constants';
 import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssueFields } from '@/modules/history/data-issues/use-data-issue-fields';
@@ -58,7 +58,7 @@ export function useDataIssuesTable(mainPage: MaybeRefOrGetter<boolean>): UseData
       to: 'request',
       values: computed<Record<string, unknown>>(() => (isManualOnlyFilter(get(tableFilters).manualOnly) ? {} : { state: [...DEFAULT_LIST_STATES] })),
     }],
-    urlState: routeWhen(mainPage),
+    urlState: toValue(mainPage) ? { keep: ['issue'], mode: 'route' } : { mode: 'none' },
   });
 
   const activeStates = computed<string[]>(() => {
@@ -76,15 +76,15 @@ export function useDataIssuesTable(mainPage: MaybeRefOrGetter<boolean>): UseData
   );
 
   function selectState(issueState: IssueState): void {
-    updateFilter({ ...omit(get(modelFilters), ['manualOnly']), state: [issueState] });
+    updateFilter({ ...omit(get(modelFilters), ['manualOnly']), state: [issueState] }, 'user');
   }
 
   function selectConfirmed(): void {
-    updateFilter({ ...omit(get(modelFilters), ['state']), manualOnly: true });
+    updateFilter({ ...omit(get(modelFilters), ['state']), manualOnly: true }, 'user');
   }
 
   function clearFilters(): void {
-    updateFilter({});
+    updateFilter({}, 'user');
   }
 
   return {

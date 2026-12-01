@@ -18,7 +18,7 @@ describe('dataIssueRemediationModals', () => {
             template: '<div data-testid="potential-matches-stub" />',
           },
           UnmatchedMatchingDialog: {
-            emits: ['find-match', 'update:modelValue'],
+            emits: ['find-match', 'saved', 'update:modelValue'],
             props: ['kind', 'modelValue'],
             template: '<div data-testid="unmatched-matching-stub" />',
           },
@@ -43,5 +43,33 @@ describe('dataIssueRemediationModals', () => {
 
     expect(wrapper.emitted('update:matchingOpen')?.at(-1)).toStrictEqual([false]);
     expect(wrapper.emitted('update:subModalOpen')?.at(-1)).toStrictEqual([false]);
+  });
+
+  it('should emit saved when UnmatchedMatchingDialog emits saved after a direct resolution', async () => {
+    const wrapper = mount(DataIssueRemediationModals, {
+      global: {
+        stubs: {
+          EventAssetPriceUpdateDialog: true,
+          HistoryEventFormDialog: true,
+          PotentialMatchesDialog: true,
+          UnmatchedMatchingDialog: {
+            emits: ['find-match', 'saved', 'update:modelValue'],
+            props: ['kind', 'modelValue'],
+            template: '<div data-testid="unmatched-matching-stub" />',
+          },
+        },
+      },
+      props: {
+        eventForm: undefined,
+        matchingOpen: true,
+        priceUpdate: undefined,
+        subModalOpen: false,
+      },
+    });
+
+    wrapper.findComponent(UnmatchedMatchingDialog).vm.$emit('saved');
+    await nextTick();
+
+    expect(wrapper.emitted('saved')).toStrictEqual([[]]);
   });
 });

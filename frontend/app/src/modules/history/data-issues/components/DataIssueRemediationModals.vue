@@ -60,6 +60,7 @@ function onPinned(): void {
     v-model="matchingOpen"
     :kind="assetMovementMatchingKind"
     @find-match="openPotentialMatches($event)"
+    @saved="emit('saved')"
   />
   <PotentialMatchesDialog
     v-if="selectedMovement"

@@ -160,6 +160,8 @@ export function useDataIssueRemediationActions(
       set(modelEventForm, { nextSequenceId: '0', type: 'add' });
     },
     auto_match_exchange_transfer: async (issue) => {
+      if (!get(matchingAllowed))
+        return;
       const title = t('data_issues.action.retry.error');
       await withBusy(issue.id, title, async () => {
         const result = await retry(issue.id);
