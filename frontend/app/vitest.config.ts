@@ -1,7 +1,9 @@
+import { existsSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { normalizePath, type Plugin } from 'vite';
 import { configDefaults, defineConfig, mergeConfig } from 'vitest/config';
 import viteConfig from './vite.config.ts';
 
@@ -11,6 +13,36 @@ import viteConfig from './vite.config.ts';
  * local offset. `test.env` keeps it for the runtime.
  */
 process.env.TZ = 'UTC';
+
+const PUBLIC_ASSET_QUERY = '?test-public-asset';
+
+/*
+ * A template `src="/assets/..."` becomes an import whose module id is the public URL, so its
+ * `import.meta.url` is `file:///assets/...`. Vitest passes that to `createRequire`, which rejects it
+ * on Windows (no drive letter). Resolving to the file in `public/` gives a real path.
+ */
+function publicAssets(): Plugin {
+  let publicDir = '';
+  return {
+    name: 'rotki:test-public-assets',
+    enforce: 'pre',
+    configResolved(config) {
+      publicDir = config.publicDir;
+    },
+    resolveId(id) {
+      if (!publicDir || !id.startsWith('/') || id.startsWith('//'))
+        return null;
+      const file = path.join(publicDir, id);
+      return existsSync(file) ? `${normalizePath(file)}${PUBLIC_ASSET_QUERY}` : null;
+    },
+    load(id) {
+      if (!id.endsWith(PUBLIC_ASSET_QUERY))
+        return null;
+      const url = `/${normalizePath(path.relative(publicDir, id.slice(0, -PUBLIC_ASSET_QUERY.length)))}`;
+      return `export default ${JSON.stringify(url)};`;
+    },
+  };
+}
 
 export default mergeConfig(
   mergeConfig(viteConfig, {
@@ -22,6 +54,7 @@ export default mergeConfig(
     },
   }),
   defineConfig({
+    plugins: [publicAssets()],
     test: {
       globals: true,
       environment: 'happy-dom',
