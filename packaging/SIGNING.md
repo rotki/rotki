@@ -5,8 +5,15 @@ Instructions for signing the Windows installer using `simple-sign.ps1` and uploa
 ## Prerequisites
 
 - Windows SDK installed (provides `signtool.exe`)
-- Yubikey with code signing certificate inserted
+- [YubiKey Smart Card Minidriver](https://www.yubico.com/support/download/smart-card-drivers-tools/)
+  (`winget install --id Yubico.YubiKeySmartCardMinidriver -e`)
+- Yubikey with code signing certificate inserted, at the machine's console (not over
+  SSH): the certificate only shows up there, and signtool asks for the PIN
+  in a dialog
 - GitHub CLI (`gh`) authenticated
+
+To set up a machine for this from scratch, see
+[Windows Build Machine](https://docs.rotki.com/latest/contribution-guides/windows-build-machine#sign).
 
 ## Steps
 
