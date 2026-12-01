@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DateFormatter } from '@/modules/core/common/date-formatter';
 
 describe('date-formatter', () => {
-  const converter = new DateFormatter();
+  // The app formats with the host locale; pin one so %c, %x, %X and %p do not depend on the machine's region
+  const converter = new DateFormatter('en-US');
   let date: Date;
   let originalOffset: () => number;
 
