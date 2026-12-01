@@ -2748,7 +2748,7 @@
   },
   "macos_unsupported": {
     "header": "Неподдерживаемая версия macOS",
-    "message": "Минимальная поддерживаемая версия macOS для rotki — High Sierra (10.13)"
+    "message": "Минимальная поддерживаемая версия macOS для rotki — Ventura (13)"
   },
   "manage_user_assets": {
     "export": {

@@ -28,11 +28,18 @@ describe('starling platform support', () => {
     expect(isWindowsVersionSupported()).toBe(false);
   });
 
-  it('should refuse macOS below High Sierra (Darwin 17)', () => {
+  it('should refuse macOS 12 (Darwin 21), below the Ventura floor', () => {
     osState.platform = 'darwin';
-    osState.release = '16.7.0';
+    osState.release = '21.6.0';
 
     expect(isMacOsVersionSupported()).toBe(false);
+  });
+
+  it('should accept macOS 13 Ventura (Darwin 22)', () => {
+    osState.platform = 'darwin';
+    osState.release = '22.1.0';
+
+    expect(isMacOsVersionSupported()).toBe(true);
   });
 
   it('should not gate a platform the check is not about', () => {

@@ -4365,7 +4365,7 @@
   },
   "macos_unsupported": {
     "header": "不支持的 macOS 版本",
-    "message": "rotki 支持的最低 macOS 版本是 High Sierra (10.13)"
+    "message": "rotki 支持的最低 macOS 版本是 Ventura (13)"
   },
   "manage_user_assets": {
     "export": {

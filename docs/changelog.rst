@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`-` rotki no longer supports macOS 12 (Monterey). The desktop app now needs macOS 13 (Ventura) or later, since the Electron version it is built on dropped macOS 12.
 * :feature:`-` Asset database updates offered at login can now be applied automatically. Tick "Apply future updates automatically" when asked, or use the new switch under Settings, Database. Updates then install at login without asking, and where you edited an asset the update also changes, the update's version is kept.
 * :feature:`-` The asset database update at login now looks like the database upgrade screen. The prompt shows the versions and how many assets change, with skipping always available. After you accept, a list shows applying the update, restarting the backend and signing in until the app opens, instead of spinners and the login form flashing back. Conflicts with assets you edited are settled on the same page: use the update, keep your edits, or compare each asset field by field. A failed update stays on screen with the error and ways to copy or report it.
 * :bug:`-` Logging in automatically with a saved password now shows the database upgrade screen when the profile needs an upgrade. Before, the upgrade ran behind the "Signing in" loader.
