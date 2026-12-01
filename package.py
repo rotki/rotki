@@ -456,6 +456,8 @@ class Storage:
     def move_to_dist(self, file: Path) -> None:
         self.dist_directory.mkdir(exist_ok=True)
         logger.info(f'moving {file.name} to {self.dist_directory}')
+        # A --build python or rust run does not clean, so an earlier run's file may be there.
+        (self.dist_directory / file.name).unlink(missing_ok=True)
         shutil.move(src=file, dst=self.dist_directory)
 
     def check_backend(self) -> None:
@@ -463,6 +465,12 @@ class Storage:
         if not backend.exists() or not any(backend.iterdir()):
             logger.error(f'{backend} was missing or empty')
             sys.exit(1)
+
+    def check_rust(self) -> None:
+        for directory in (self.colibri_directory / 'bin', self.starling_directory / 'bin'):
+            if not directory.exists() or not any(directory.iterdir()):
+                logger.error('%s was missing or empty', directory)
+                sys.exit(1)
 
     def copy_to_dist(self, src: Path, sub_dir: str | None = None) -> None:
         self.dist_directory.mkdir(exist_ok=True)
@@ -474,7 +482,7 @@ class Storage:
         logger.info(f'copying {src.name} to {dst}')
 
         if src.is_dir():
-            shutil.copytree(src, dst)
+            shutil.copytree(src, dst, dirs_exist_ok=True)
         else:
             shutil.copy(src=src, dst=dst)
 
@@ -722,6 +730,9 @@ class BackendBuilder:
 
         mac = self.__mac
         win = self.__win
+        if mac is not None:
+            # Fails now rather than at the floor check after the build, when it is unset
+            self.__env.macos_deployment_target()
         if win is not None:
             win.setup_miniupnpc()
 
@@ -754,8 +765,18 @@ class BackendBuilder:
         """
         Runs the platform checks that need the backend, colibri and starling side by side
         """
+        storage = self.__storage
+        storage.check_backend()
+        storage.check_rust()
+
         if self.__mac is not None:
-            self.__check_macos_floor(self.__env.macos_deployment_target())
+            if not self.__env.is_ci() and os.environ.get('MACOSX_DEPLOYMENT_TARGET') is None:
+                # A local --build frontend over an earlier backend build. CI always sets it.
+                logger.warning(
+                    'MACOSX_DEPLOYMENT_TARGET is not set, so the macOS floor check was skipped',
+                )
+            else:
+                self.__check_macos_floor(self.__env.macos_deployment_target())
 
         if self.__win is not None:
             self.__check_windows_resources()
