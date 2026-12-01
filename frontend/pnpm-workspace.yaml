@@ -8,6 +8,8 @@ minimumReleaseAgeExclude:
   - '@rotki/eslint-config'
   - '@rotki/eslint-plugin'
   - plainfp
+  # GHSA-ghv9-86vm-4v8m fix, published 2026-11-28; pruned once it matures
+  - cross-spawn@7.1.0
 
 trustPolicy: no-downgrade
 trustPolicyExclude:
@@ -30,8 +32,11 @@ packages:
 
 overrides:
   chokidar: 5.0.0
-  # GHSA-3g3m-2fjr-6pw4, pulled in by eslint-plugin-vue-i18n, js-beautify and rimraf
-  glob@>=9.0.0 <14.0.2: 14.0.4
+  # GHSA-ghv9-86vm-4v8m, pulled in by eslint, npm-run-all2 and electron-builder
+  cross-spawn@>=7.0.0 <7.1.0: 7.1.0
+  # GHSA-3g3m-2fjr-6pw4 and GHSA-qxr8-q827-836c, pulled in by eslint-plugin-vue-i18n,
+  # js-beautify and rimraf
+  glob@>=9.0.0 <14.0.6: 14.0.6
   # GHSA-238p-pmpm-9mq7, pulled in by @eslint/markdown
   katex@<0.18.2: 0.18.11
   # GHSA-g3hv-75wg-m249, pulled in by electron-builder and eslint tooling
