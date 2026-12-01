@@ -834,7 +834,7 @@ class DBHandler:
         settings_dict['have_premium'] = have_premium
         return db_settings_from_dict(settings_dict, self.msg_aggregator)
 
-    def _wipe_cost_basis(self, write_cursor: DBCursor) -> None:
+    def wipe_cost_basis(self, write_cursor: DBCursor) -> None:
         """Drop the materialized cost basis and mark it as stale from the start.
 
         The balances do not depend on what the cost basis depends on and are left as they are.
@@ -934,7 +934,7 @@ class DBHandler:
                 getattr(previous_settings, name) != getattr(new_settings, name)
                 for name in COST_BASIS_SETTINGS
             ):
-                self._wipe_cost_basis(write_cursor)
+                self.wipe_cost_basis(write_cursor)
         CachedSettings().update_entries(settings)
 
     def patch_frontend_settings(

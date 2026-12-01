@@ -2444,7 +2444,7 @@ def test_rate_limit_persists_stalled_info_and_clears_on_wipe(
 
     # Wiping cost basis clears both persisted stall keys.
     with database.user_write() as write_cursor:
-        database._wipe_cost_basis(write_cursor)
+        database.wipe_cost_basis(write_cursor)
     with database.conn.read_ctx() as cursor:
         assert database.get_static_cache(
             cursor=cursor,
