@@ -1,6 +1,6 @@
 //! Advisory token-spam scoring from the exported spam-detection MLP.
 //!
-//! The model is the provenance-disabled 59-input MLP exported by the offline ``spam_nn``
+//! The model is the provenance-disabled 63-input MLP exported by the offline ``spam_nn``
 //! experiment. Inference is local only: no network and no remote RPC. The exported
 //! artifact lives in ``colibri/data`` and is embedded in the binary, then parsed and
 //! validated once per process.
@@ -165,7 +165,7 @@ const CANONICAL_SYMBOLS: [&str; 13] = [
 
 static URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:https?://|www\.|(?:t|telegram)\.me/|(?:(?:^|[^\p{L}\p{N}_])[a-z0-9]|[\p{L}\p{N}_]-)[a-z0-9-]*\.(?:com|net|org|io|xyz|app|finance|vip|vc)(?:$|[^\p{L}\p{N}_]))",
+        r"(?i)(?:https?://|www\.|(?:t|telegram)\.me/|(?:^|[^\p{L}\p{N}_])[a-z0-9][a-z0-9-]{0,61}\.(?:com|net|org|io|xyz|app|vip|vc|site|top|cfd|cc|pro|supply|lol|win|lat|icu|gift|gifts|website|claims|club|online|shop|store|world|art|uno|promo|cash|biz|fun|live|asia|trade|link|pm|info|ly|me|gg|tech|network|space|dev|cx|farm|markets|events|team|global|limo|us|co|eu|to|so|ac|do)(?:/[a-z0-9_~-]+|$|[^\p{L}\p{N}_]))",
     )
     .expect("spam detection URL pattern is valid")
 });
@@ -181,7 +181,7 @@ static CONTACT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Context inputs, in model-feature order, with the cap applied before the transform.
-const CONTEXT: [(&str, f64); 10] = [
+const CONTEXT: [(&str, f64); 12] = [
     ("tx_count", 1_000_000_000.0),
     ("mean_log_count", 1_000_000.0),
     ("max_log_count", 1_000_000.0),
@@ -192,6 +192,8 @@ const CONTEXT: [(&str, f64); 10] = [
     ("outgoing_fraction", 1.0),
     ("in_packaged_globaldb", 1.0),
     ("in_collection", 1.0),
+    ("collection_symbol_conflict", 1.0),
+    ("collection_name_conflict", 1.0),
 ];
 
 const TEXT_FEATURES: [&str; 17] = [
@@ -218,7 +220,7 @@ const PROVENANCE_FEATURE_PREFIXES: [&str; 2] =
     ["context_in_packaged_globaldb_", "context_in_collection_"];
 
 static FEATURE_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let mut names = Vec::with_capacity(59);
+    let mut names = Vec::with_capacity(63);
     for field in ["name", "symbol"] {
         for feature in TEXT_FEATURES {
             names.push(format!("{field}_{feature}"));
@@ -317,6 +319,8 @@ pub(crate) enum SpamSignalCode {
     NotInPackagedGlobaldb,
     InCollection,
     NotInCollection,
+    CollectionSymbolConflict,
+    CollectionNameConflict,
 }
 
 /// One observed metadata fact behind a prediction.
@@ -481,7 +485,7 @@ pub(crate) fn skeleton(text: &str) -> String {
 }
 
 /// Strip nonspacing diacritics from [`skeleton`] for canonical-symbol matching.
-fn canonical_skeleton(text: &str) -> String {
+pub(crate) fn canonical_skeleton(text: &str) -> String {
     skeleton(text)
         .nfd()
         .filter(|char| get_general_category(*char) != GeneralCategory::NonspacingMark)
@@ -846,6 +850,15 @@ fn evidence(record: &SpamRecord) -> Vec<SpamSignal> {
         }
     }
 
+    for (key, code) in [
+        ("collection_symbol_conflict", Code::CollectionSymbolConflict),
+        ("collection_name_conflict", Code::CollectionNameConflict),
+    ] {
+        if context_value(key).is_some_and(|value| value != 0.0) {
+            facts.push(SpamSignal::new(Field::Context, code));
+        }
+    }
+
     facts
 }
 
@@ -962,10 +975,10 @@ mod tests {
         let model = load_spam_model();
         assert_eq!(model.format_version, 1);
         assert_eq!(model.features, *FEATURE_NAMES);
-        assert_eq!(FEATURE_NAMES.len(), 59);
+        assert_eq!(FEATURE_NAMES.len(), 63);
         assert_eq!(model.w1.len(), 16);
-        assert!(model.w1.iter().all(|row| row.len() == 59));
-        assert_eq!(model.threshold, 0.8441724085965705);
+        assert!(model.w1.iter().all(|row| row.len() == 63));
+        assert_eq!(model.threshold, 0.567241232248331);
         assert!(model.exclude_provenance);
     }
 
@@ -1060,7 +1073,7 @@ mod tests {
             context: HashMap::new(),
         };
         let values = vectorize(&record);
-        for index in (39..59).step_by(2) {
+        for index in (39..63).step_by(2) {
             assert_eq!(values[index], 0.0);
             assert_eq!(values[index + 1], 1.0);
         }
@@ -1109,7 +1122,8 @@ mod tests {
         assert_eq!(values[43], (1_000_000.0_f64).ln_1p());
         assert_eq!(values[44], 0.0);
         assert_eq!(values[49], (315_576_000.0_f64).ln_1p());
-        // Provenance values are excluded and marked missing by this model.
+        // Provenance values are excluded and marked missing by this model, while same-chain
+        // collection conflict flags remain active.
         let excluded = feature_values(
             &SpamRecord {
                 context: CONTEXT
@@ -1121,6 +1135,7 @@ mod tests {
             true,
         );
         assert_eq!(&excluded[55..59], &[0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(&excluded[59..63], &[1.0, 0.0, 1.0, 0.0]);
     }
 
     #[test]

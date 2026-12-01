@@ -41,7 +41,7 @@ pub struct ReceiptContextRequest {
 
 /// Context keys read by the spam model. Every key is always present so a missing
 /// input stays `None` instead of masquerading as zero observed activity.
-const SPAM_CONTEXT_KEYS: [&str; 10] = [
+const SPAM_CONTEXT_KEYS: [&str; 12] = [
     "tx_count",
     "mean_log_count",
     "max_log_count",
@@ -52,6 +52,8 @@ const SPAM_CONTEXT_KEYS: [&str; 10] = [
     "outgoing_fraction",
     "in_packaged_globaldb",
     "in_collection",
+    "collection_symbol_conflict",
+    "collection_name_conflict",
 ];
 
 /// Topic of the ERC-20/ERC-721 `Transfer(address,address,uint256)` event.
@@ -718,6 +720,8 @@ mod tests {
         assert_eq!(context_value(&context, "outgoing_fraction"), None);
         assert_eq!(context_value(&context, "in_packaged_globaldb"), None);
         assert_eq!(context_value(&context, "in_collection"), None);
+        assert_eq!(context_value(&context, "collection_symbol_conflict"), None);
+        assert_eq!(context_value(&context, "collection_name_conflict"), None);
 
         // The address match is case-insensitive.
         let upper = gather_one(&db_handler, &TOKEN_ADDRESS.to_uppercase(), Some(TX_HASH)).await;
