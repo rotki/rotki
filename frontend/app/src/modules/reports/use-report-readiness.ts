@@ -4,6 +4,7 @@ import { startPromise } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, onMounted, readonly, ref, type Ref, shallowReadonly, shallowRef, toValue, watch } from 'vue';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
+import { toRequestError } from '@/modules/core/api/request-result';
 import { watchDebounced } from '@/modules/core/common/async/scoped-timers';
 import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-issues-api';
@@ -51,6 +52,19 @@ interface UseReportReadinessReturn {
   readonly modelExpanded: Ref<boolean>;
   readonly readiness: Readonly<Ref<ReportReadiness | undefined>>;
   readonly refresh: () => Promise<void>;
+}
+
+function isInvertedRange(startTs: number | undefined, endTs: number | undefined): boolean {
+  return startTs !== undefined && endTs !== undefined && startTs > 0 && endTs > 0 && startTs > endTs;
+}
+
+function resolveIssuesToTimestamp(
+  evaluatedThroughTs: number | null | undefined,
+  endTs: number | undefined,
+): number | undefined {
+  if (evaluatedThroughTs !== null && evaluatedThroughTs !== undefined)
+    return evaluatedThroughTs;
+  return endTs !== undefined && endTs > 0 ? endTs * 1000 : undefined;
 }
 
 /**
@@ -112,6 +126,14 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     return groups;
   });
 
+  function clearIssuesIfPeriodChanged(
+    result: ReportReadiness,
+    previousEvaluatedThroughTs: number | null | undefined,
+  ): void {
+    if (result.openIssuesCount === 0 || result.evaluatedThroughTs !== previousEvaluatedThroughTs)
+      clearIssues();
+  }
+
   async function loadIssues(): Promise<void> {
     if (!enabled)
       return;
@@ -119,9 +141,7 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     const seq = ++issuesRequestSeq;
     set(issuesLoading, true);
     set(issuesError, undefined);
-    const endTs = toValue(options.endTs);
-    const toTimestamp = get(readiness)?.evaluatedThroughTs
-      ?? (endTs !== undefined && endTs > 0 ? endTs * 1000 : undefined);
+    const toTimestamp = resolveIssuesToTimestamp(get(readiness)?.evaluatedThroughTs, toValue(options.endTs));
     const result = await listIssues({
       limit: CHECKLIST_ISSUE_LIMIT,
       offset: 0,
@@ -138,7 +158,7 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
       set(issuesLoaded, true);
     }
     else if (!isRequestCancellation(result.error.cause)) {
-      set(issuesError, result.error);
+      set(issuesError, toRequestError(result.error.cause ?? result.error));
     }
   }
 
@@ -146,21 +166,30 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     if (!enabled)
       return false;
 
+    const startTs = toValue(options.startTs);
+    const endTs = toValue(options.endTs);
+    if (isInvertedRange(startTs, endTs)) {
+      ++readinessRequestSeq;
+      set(error, undefined);
+      clearIssues();
+      set(loading, false);
+      return false;
+    }
+
     const seq = ++readinessRequestSeq;
     set(loading, true);
     set(error, undefined);
     try {
       const previousEvaluatedThroughTs = get(readiness)?.evaluatedThroughTs;
       const result = await fetchReportReadiness({
-        fromTimestamp: toValue(options.startTs),
-        toTimestamp: toValue(options.endTs),
+        fromTimestamp: startTs,
+        toTimestamp: endTs,
       });
       if (seq !== readinessRequestSeq)
         return false;
 
       set(readiness, result);
-      if (result.openIssuesCount === 0 || result.evaluatedThroughTs !== previousEvaluatedThroughTs)
-        clearIssues();
+      clearIssuesIfPeriodChanged(result, previousEvaluatedThroughTs);
       return true;
     }
     catch (error_: unknown) {
@@ -199,6 +228,12 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
   });
 
   watch(rangeSource, () => {
+    if (!enabled)
+      return;
+
+    ++readinessRequestSeq;
+    set(loading, true);
+    set(error, undefined);
     clearIssues();
   });
 

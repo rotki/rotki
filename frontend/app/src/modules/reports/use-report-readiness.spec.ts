@@ -2,11 +2,14 @@ import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { ReportReadiness } from '@/modules/reports/readiness-types';
 import { flushPromises, mount } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
+import { FetchError } from 'ofetch';
 import { createPinia, setActivePinia } from 'pinia';
 import { err, ok } from 'plainfp/result';
+import { hasTag } from 'plainfp/tagged';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, ref, type Ref } from 'vue';
 import { RequestCancelledError } from '@/modules/core/api/request-queue/errors';
+import { isUnreachable } from '@/modules/core/api/request-result';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import { useReportReadiness } from '@/modules/reports/use-report-readiness';
 
@@ -449,5 +452,120 @@ describe('useReportReadiness', () => {
       { count: 120, kind: IssueKind.MISSING_PRICE, shown: 1 },
       { count: 5, kind: IssueKind.MISSING_COST_BASIS, shown: 0 },
     ]);
+  });
+
+  it('should ignore an in-flight readiness response that settles during the range-change debounce window', async () => {
+    vi.useFakeTimers();
+    const first = createDeferred<ReportReadiness>();
+    const second = createDeferred<ReportReadiness>();
+    spies.fetchReportReadiness
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+
+    const { end, state } = mountComposable(100, 200);
+    expect(get(state.loading)).toBe(true);
+
+    set(end, 300);
+    await flushPromises();
+    expect(get(state.loading)).toBe(true);
+
+    // Stale in-flight readiness resolves during the 200ms debounce window: must be ignored.
+    first.resolve(createReadiness({ evaluatedThroughTs: 200000, openIssuesCount: 5, ready: false }));
+    await flushPromises();
+    expect(get(state.readiness)).toBeUndefined();
+    expect(get(state.loading)).toBe(true);
+    expect(spies.fetchReportReadiness).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(250);
+    await flushPromises();
+    expect(spies.fetchReportReadiness).toHaveBeenCalledTimes(2);
+    expect(spies.fetchReportReadiness).toHaveBeenLastCalledWith({ fromTimestamp: 100, toTimestamp: 300 });
+
+    const nextReadiness = createReadiness({ evaluatedThroughTs: 300000, openIssuesCount: 0, ready: true });
+    second.resolve(nextReadiness);
+    await flushPromises();
+
+    expect(get(state.readiness)).toStrictEqual(nextReadiness);
+    expect(get(state.loading)).toBe(false);
+  });
+
+  it('should immediately enter loading and clear previous error on range change when enabled, and stay idle when disabled', async () => {
+    vi.useFakeTimers();
+    spies.fetchReportReadiness.mockRejectedValueOnce(new Error('backend down'));
+
+    const { end, state } = mountComposable(100, 200);
+    await flushPromises();
+    expect(get(state.loading)).toBe(false);
+    expect(get(state.error)).toBeInstanceOf(Error);
+
+    set(end, 300);
+    await flushPromises();
+    expect(get(state.loading)).toBe(true);
+    expect(get(state.error)).toBeUndefined();
+
+    spies.enabled = false;
+    const disabled = mountComposable(100, 200);
+    set(disabled.end, 300);
+    await flushPromises();
+    expect(get(disabled.state.loading)).toBe(false);
+  });
+
+  it('should store listIssues failures as RequestFailure so unreachable backend errors are detected', async () => {
+    const unreachableError = new FetchError('[GET] "http://localhost:4242/api/1/data_issues": <no response>');
+    spies.fetchReportReadiness.mockResolvedValue(createReadiness({
+      evaluatedThroughTs: 200000,
+      openIssuesByKind: { [IssueKind.MISSING_PRICE]: 1 },
+      openIssuesCount: 1,
+      ready: false,
+    }));
+    spies.listIssues.mockResolvedValueOnce(err({
+      cause: unreachableError,
+      message: unreachableError.message,
+      type: 'network',
+    }));
+
+    const { state } = mountComposable(100, 200);
+    await flushPromises();
+    set(state.modelExpanded, true);
+    await flushPromises();
+
+    const issuesError = get(state.issuesError);
+    expect(hasTag(issuesError, 'RequestFailed')).toBe(true);
+    expect(isUnreachable(issuesError)).toBe(true);
+  });
+
+  it('should skip fetching and clear loading, error, and issues when the custom range is inverted', async () => {
+    vi.useFakeTimers();
+    spies.fetchReportReadiness.mockResolvedValueOnce(createReadiness({
+      evaluatedThroughTs: 200000,
+      openIssuesByKind: { [IssueKind.MISSING_PRICE]: 1 },
+      openIssuesCount: 1,
+      ready: false,
+    }));
+    spies.listIssues.mockResolvedValueOnce(ok({
+      data: [createIssue({ id: 1 })],
+      found: 1,
+      limit: 100,
+      total: 1,
+    }));
+
+    const { start, state } = mountComposable(100, 200);
+    await flushPromises();
+    set(state.modelExpanded, true);
+    await flushPromises();
+    expect(get(state.groupedIssues)).toHaveLength(1);
+
+    set(start, 300);
+    await flushPromises();
+    expect(get(state.loading)).toBe(true);
+    expect(get(state.groupedIssues)).toStrictEqual([]);
+
+    vi.advanceTimersByTime(250);
+    await flushPromises();
+
+    expect(spies.fetchReportReadiness).toHaveBeenCalledTimes(1);
+    expect(get(state.loading)).toBe(false);
+    expect(get(state.error)).toBeUndefined();
+    expect(get(state.groupedIssues)).toStrictEqual([]);
   });
 });

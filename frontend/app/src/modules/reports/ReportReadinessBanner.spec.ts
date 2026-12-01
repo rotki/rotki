@@ -4,15 +4,18 @@ import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ref, shallowRef } from 'vue';
+import { nextTick, ref, shallowRef } from 'vue';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import ReportReadinessBanner from '@/modules/reports/ReportReadinessBanner.vue';
+import ReportReadinessChecklist from '@/modules/reports/ReportReadinessChecklist.vue';
 import { createRuiPlugin } from '@/plugins/rui';
 
 const state = await vi.hoisted(async () => {
   const { ref: refFn, shallowRef: shallowRefFn } = await import('vue');
   const remediation: { reload?: () => Promise<void> } = {};
   return {
+    actionFailure: shallowRefFn<{ failure: unknown; title: string } | undefined>(),
+    clearFailure: vi.fn(),
     enabled: true,
     error: shallowRefFn<unknown>(),
     groupedIssues: refFn<IssueGroup[]>([]),
@@ -50,9 +53,9 @@ vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () =
   useDataIssueRemediationActions: (reload: () => Promise<void>): Record<string, unknown> => {
     state.remediation.reload = reload;
     return {
-      actionFailure: shallowRef(undefined),
+      actionFailure: state.actionFailure,
       busy: shallowRef(false),
-      clearFailure: vi.fn(),
+      clearFailure: state.clearFailure,
       hasModalOpen: shallowRef(false),
       modelEventForm: ref(undefined),
       modelMatchingOpen: shallowRef(false),
@@ -70,7 +73,7 @@ function mountBanner(): VueWrapper<InstanceType<typeof ReportReadinessBanner>> {
       plugins: [createPinia(), createRuiPlugin({})],
       stubs: {
         DataIssueRemediationModals: true,
-        ReportReadinessChecklist: { template: '<div data-testid="checklist-stub" />' },
+        ReportReadinessChecklist: { emits: ['action', 'retry'], template: '<div data-testid="checklist-stub" />' },
         RouterLink: { props: ['to'], template: '<a :data-to="JSON.stringify(to)"><slot /></a>' },
       },
     },
@@ -84,6 +87,7 @@ describe('reportReadinessBanner', () => {
     vi.clearAllMocks();
     state.enabled = true;
     state.remediation.reload = undefined;
+    set(state.actionFailure, undefined);
     set(state.error, undefined);
     set(state.groupedIssues, []);
     set(state.loading, false);
@@ -190,5 +194,90 @@ describe('reportReadinessBanner', () => {
 
     expect(state.refresh).toHaveBeenCalledTimes(1);
     expect(state.refreshSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('should not render the banner when readiness is disabled', () => {
+    state.enabled = false;
+    const wrapper = mountBanner();
+
+    expect(wrapper.find('[data-testid="report-readiness-banner"]').exists()).toBe(false);
+  });
+
+  it('should render the load error FailureStrip and clear action failure on retry', async () => {
+    set(state.error, new Error('Backend unavailable'));
+    const wrapper = mountBanner();
+
+    const errorStrip = wrapper.get('[data-testid="report-readiness-error"]');
+    expect(errorStrip.text()).toContain('profit_loss_report.readiness.load_error');
+    expect(errorStrip.text()).toContain('Backend unavailable');
+    expect(wrapper.find('[data-testid="report-readiness-badge"]').exists()).toBe(false);
+
+    await errorStrip.get('[data-testid="failure-strip-retry"]').trigger('click');
+
+    expect(state.clearFailure).toHaveBeenCalledTimes(1);
+    expect(state.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('should render actionFailure with its title and error message', () => {
+    set(state.actionFailure, { failure: new Error('Issue already resolved'), title: 'Action failed' });
+    const wrapper = mountBanner();
+
+    const strip = wrapper.get('[data-testid="report-readiness-action-failure"]');
+    expect(strip.text()).toContain('Action failed');
+    expect(strip.text()).toContain('Issue already resolved');
+  });
+
+  it('should clear actionFailure on manual refresh and checklist retry', async () => {
+    set(state.readiness, {
+      evaluatedThroughTs: 1710000000000,
+      numUnpricedEvents: 1,
+      numUnruledEvents: 0,
+      openIssuesByKind: { [IssueKind.MISSING_PRICE]: 1 },
+      openIssuesCount: 1,
+      ready: false,
+      stale: false,
+    });
+    set(state.modelExpanded, true);
+    set(state.actionFailure, { failure: new Error('Conflict'), title: 'Action failed' });
+    const wrapper = mountBanner();
+
+    await wrapper.get('[data-testid="report-readiness-refresh"]').trigger('click');
+    expect(state.clearFailure).toHaveBeenCalledTimes(1);
+    expect(state.refresh).toHaveBeenCalledTimes(1);
+
+    wrapper.findComponent(ReportReadinessChecklist).vm.$emit('retry');
+    await nextTick();
+    expect(state.clearFailure).toHaveBeenCalledTimes(2);
+    expect(state.refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it('should clear actionFailure when the period range changes or open issues resolve to zero', async () => {
+    set(state.readiness, {
+      evaluatedThroughTs: 1710000000000,
+      numUnpricedEvents: 1,
+      numUnruledEvents: 0,
+      openIssuesByKind: { [IssueKind.MISSING_PRICE]: 1 },
+      openIssuesCount: 1,
+      ready: false,
+      stale: false,
+    });
+    set(state.actionFailure, { failure: new Error('Conflict'), title: 'Action failed' });
+    const wrapper = mountBanner();
+
+    await wrapper.setProps({ endTs: 1720000000 });
+    expect(state.clearFailure).toHaveBeenCalledTimes(1);
+
+    state.clearFailure.mockClear();
+    set(state.readiness, {
+      evaluatedThroughTs: 1720000000000,
+      numUnpricedEvents: 0,
+      numUnruledEvents: 0,
+      openIssuesByKind: {},
+      openIssuesCount: 0,
+      ready: true,
+      stale: false,
+    });
+    await nextTick();
+    expect(state.clearFailure).toHaveBeenCalledTimes(1);
   });
 });

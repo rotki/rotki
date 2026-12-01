@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
 import { RuiButton, RuiChip, RuiIcon } from '@rotki/ui-library';
+import { startPromise } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
-import { computed } from 'vue';
+import { computed, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
 import { useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
@@ -42,6 +43,7 @@ async function refreshAfterRemediation(): Promise<void> {
 const {
   actionFailure,
   busy: actionBusy,
+  clearFailure,
   modelEventForm,
   modelMatchingOpen,
   modelPriceUpdate,
@@ -83,9 +85,23 @@ const BANNER_BORDER_CLASSES: Record<ReadinessStatus, string> = {
 
 const bannerBorderClass = computed<string>(() => BANNER_BORDER_CLASSES[get(status)]);
 
+function handleRefresh(): void {
+  clearFailure();
+  startPromise(refresh());
+}
+
 function toggleChecklist(): void {
   set(modelExpanded, !get(modelExpanded));
 }
+
+watch([() => startTs, () => endTs], () => {
+  clearFailure();
+});
+
+watch(openIssuesCount, (count) => {
+  if (count === 0)
+    clearFailure();
+});
 </script>
 
 <template>
@@ -101,7 +117,7 @@ function toggleChecklist(): void {
       :title="t('profit_loss_report.readiness.load_error')"
       :failure="error"
       data-testid="report-readiness-error"
-      @retry="refresh()"
+      @retry="handleRefresh()"
     />
 
     <div
@@ -258,7 +274,7 @@ function toggleChecklist(): void {
             :loading="loading"
             :aria-label="t('common.refresh')"
             data-testid="report-readiness-refresh"
-            @click="refresh()"
+            @click="handleRefresh()"
           >
             <RuiIcon
               name="lu-refresh-ccw"
@@ -282,7 +298,7 @@ function toggleChecklist(): void {
         :busy="actionBusy"
         :error="issuesError"
         @action="runRemediation($event)"
-        @retry="refresh()"
+        @retry="handleRefresh()"
       />
     </div>
 

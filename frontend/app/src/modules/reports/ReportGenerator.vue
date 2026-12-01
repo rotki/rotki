@@ -41,7 +41,7 @@ const valid = ref<boolean>(false);
 
 watch(range, (value) => {
   emit('update:range', { ...value });
-}, { deep: true, immediate: true });
+}, { deep: true });
 
 const canGenerate = computed<boolean>(() => get(valid) && !get(processing) && !get(isOutOfSync) && !get(hasBinanceWithoutMarkets));
 

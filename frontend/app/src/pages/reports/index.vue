@@ -46,7 +46,7 @@ const progress = computed(() => reportsStore.progress);
 
 const accountingSettingsRoute: RouteLocationRaw = { name: '/settings/accounting/' };
 const accountingUpdateEnabled = isAccountingUpdateEnabled();
-const selectedRange = ref<{ start: number | undefined; end: number | undefined }>({ end: undefined, start: undefined });
+const selectedRange = ref<{ start: number | undefined; end: number | undefined }>();
 </script>
 
 <template>
@@ -74,7 +74,7 @@ const selectedRange = ref<{ start: number | undefined; end: number | undefined }
       @update:range="selectedRange = $event"
     />
     <ReportReadinessBanner
-      v-if="accountingUpdateEnabled && !isRunning && !reportError.message"
+      v-if="accountingUpdateEnabled && !isRunning && !reportError.message && selectedRange !== undefined"
       class="mt-4"
       :start-ts="selectedRange.start"
       :end-ts="selectedRange.end"
