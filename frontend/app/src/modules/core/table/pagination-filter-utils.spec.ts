@@ -1,6 +1,6 @@
 import type { Sorting } from '@/modules/core/table/pagination-filter-types';
 import { describe, expect, it } from 'vitest';
-import { applySortingDefaults, getApiSortingParams, getSorting, parseQueryHistory } from '@/modules/core/table/pagination-filter-utils';
+import { applySortingDefaults, getApiSortingParams, getSorting, onePage, parseQueryHistory } from '@/modules/core/table/pagination-filter-utils';
 
 interface EventDetails {
   date: string;
@@ -137,6 +137,13 @@ describe('use-pagination-filter.utils.ts', () => {
         { column: 'id', direction: 'asc' },
         { column: 'id', direction: 'desc' },
       ]);
+    });
+  });
+
+  describe('onePage', () => {
+    it('should return a single page covering all rows with a minimum limit of 1', () => {
+      expect(onePage(0)).toEqual({ limit: 1, page: 1, total: 0 });
+      expect(onePage(12)).toEqual({ limit: 12, page: 1, total: 12 });
     });
   });
 });

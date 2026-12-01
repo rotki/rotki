@@ -119,6 +119,11 @@ export function applyPaginationDefaults(limit: number): TablePaginationData {
   };
 }
 
+/** A single page holding the whole list, for the tables of a tree or a short list, which a pager would only cut up. */
+export function onePage(total: number): TablePaginationData {
+  return { limit: Math.max(total, 1), page: 1, total };
+}
+
 function arrayToApiSorting<T extends NonNullable<unknown>>(sorting: SingleColumnSorting<T>[]): ApiSorting {
   return {
     ascending: sorting.map(item => item.direction === 'asc'),

@@ -288,6 +288,7 @@
     "subtitle": "The settings this report was generated with",
     "tax_free_period": "Tax free period",
     "title": "Accounting settings",
+    "treat_eth2_as_eth": "Treat staked ETH (ETH2) as ETH",
     "yes": "Yes"
   },
   "accounting_overlay": {

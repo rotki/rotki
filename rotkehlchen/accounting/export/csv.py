@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 from csv import DictWriter
@@ -7,19 +6,17 @@ from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Any, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from rotkehlchen.accounting.export.explorers import (
+    get_explorer_tx_base_url,
+    get_transaction_explorers,
+)
 from rotkehlchen.accounting.structures.processed_event import AccountingEventExportType
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.locations import DBLocations
-from rotkehlchen.locations.chains import (
-    EVM_EVMLIKE_LOCATIONS,
-    location_to_chain,
-)
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
-    EVM_CHAINS_WITH_TRANSACTIONS,
     SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE,
     CostBasisMethod,
-    SupportedBlockchain,
     Timestamp,
 )
 from rotkehlchen.utils.mixins.customizable_date import CustomizableDateMixin
@@ -39,7 +36,6 @@ log = RotkehlchenLogsAdapter(logger)
 
 FILENAME_ALL_CSV = 'all_events.csv'
 FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV = 'skipped_external_events.csv'
-ETHERSCAN_EXPLORER_TX_URL = 'https://{base_url}/tx/'
 
 ACCOUNTING_SETTINGS = (
     'include_crypto2crypto',
@@ -97,46 +93,12 @@ class CSVExporter(CustomizableDateMixin):
     def reset(self, start_ts: Timestamp, end_ts: Timestamp) -> None:
         self.start_ts = start_ts
         self.end_ts = end_ts
-        self.transaction_explorers: dict[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str] = {
-            SupportedBlockchain.ETHEREUM: ETHERSCAN_EXPLORER_TX_URL.format(base_url='etherscan.io'),  # noqa: E501
-            SupportedBlockchain.OPTIMISM: ETHERSCAN_EXPLORER_TX_URL.format(base_url='optimistic.etherscan.io'),  # noqa: E501
-            SupportedBlockchain.POLYGON_POS: ETHERSCAN_EXPLORER_TX_URL.format(base_url='polygonscan.com'),  # noqa: E501
-            SupportedBlockchain.ARBITRUM_ONE: ETHERSCAN_EXPLORER_TX_URL.format(base_url='arbiscan.io'),  # noqa: E501
-            SupportedBlockchain.BASE: ETHERSCAN_EXPLORER_TX_URL.format(base_url='basescan.org'),
-            SupportedBlockchain.GNOSIS: ETHERSCAN_EXPLORER_TX_URL.format(base_url='gnosisscan.io'),
-            SupportedBlockchain.SCROLL: ETHERSCAN_EXPLORER_TX_URL.format(base_url='scrollscan.com'),  # noqa: E501
-            SupportedBlockchain.BINANCE_SC: ETHERSCAN_EXPLORER_TX_URL.format(base_url='bscscan.com'),  # noqa: E501
-            SupportedBlockchain.HYPERLIQUID: 'https://www.hyperscan.com/tx/',
-            SupportedBlockchain.MONAD: ETHERSCAN_EXPLORER_TX_URL.format(base_url='monadscan.com'),
-            SupportedBlockchain.SONIC: ETHERSCAN_EXPLORER_TX_URL.format(base_url='sonicscan.org'),
-            SupportedBlockchain.ROBINHOOD: 'https://robinhoodchain.blockscout.com/tx/',
-            SupportedBlockchain.INK: 'https://explorer.inkonchain.com/tx/',
-            SupportedBlockchain.ZKSYNC_LITE: 'https://zkscan.io/explorer/transactions/',
-        }
         with self.database.conn.read_ctx() as cursor:
             self.reload_settings(cursor)
 
-        frontend_settings = None
-        if self.settings.frontend_settings != '':
-            try:
-                frontend_settings = json.loads(self.settings.frontend_settings)
-            except json.decoder.JSONDecodeError as e:
-                log.error(
-                    'Could not read frontend settings to obtain the blockchain explorers '
-                    f'preferences: {e!s}',
-                )
-
-        if frontend_settings is not None:
-            for chain in EVM_CHAINS_WITH_TRANSACTIONS:
-                try:
-                    if (
-                        'explorers' in frontend_settings and
-                        chain.serialize() in frontend_settings['explorers'] and
-                        'transaction' in frontend_settings['explorers'][chain.serialize()]
-                    ):
-                        self.transaction_explorers[chain] = frontend_settings['explorers'][chain.serialize()]['transaction']  # noqa: E501
-                except KeyError as e:
-                    log.error(f'Could not read explorer for chain {chain} from user settings due to missing key {e!s}')  # noqa: E501
+        self.transaction_explorers: dict[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str] = (
+            get_transaction_explorers(self.settings.frontend_settings)
+        )
 
     def _add_sumif_formula(
             self,
@@ -321,10 +283,10 @@ class CSVExporter(CustomizableDateMixin):
 
         The location path goes last so that it does not move the columns the formulas use.
         """
-        evm_explorer = None
-        if event.location in EVM_EVMLIKE_LOCATIONS:
-            # provide the explorer url to be used in the notes
-            evm_explorer = self.transaction_explorers[location_to_chain(event.location)]  # type: ignore # type checked via if above
+        evm_explorer = get_explorer_tx_base_url(
+            location=event.location,
+            explorers=self.transaction_explorers,
+        )
 
         dict_event = event.to_exported_dict(
             ts_converter=self.timestamp_to_date,
