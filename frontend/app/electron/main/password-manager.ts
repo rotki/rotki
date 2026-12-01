@@ -9,10 +9,10 @@ const ENCODING = 'latin1';
 export class PasswordManager {
   private readonly store = new PasswordStore(path.join(app.getPath('userData'), 'config.json'));
 
-  private readonly getEncryptionAvailability = (): boolean => safeStorage.isEncryptionAvailable();
+  private readonly getEncryptionAvailability = async (): Promise<boolean> => safeStorage.isAsyncEncryptionAvailable();
 
-  private readonly setPassword = (key: string, password: string) => {
-    const buffer = safeStorage.encryptString(password);
+  private readonly setPassword = async (key: string, password: string): Promise<void> => {
+    const buffer = await safeStorage.encryptStringAsync(password);
     this.store.set(key, buffer.toString(ENCODING));
   };
 
@@ -24,21 +24,31 @@ export class PasswordManager {
 
   private readonly hasAnyStoredPassword = (): boolean => !this.store.isEmpty();
 
-  private readonly getPassword = (key: string) => {
+  /**
+   * Decrypts a stored password, saving it again when its key has been rotated.
+   *
+   * @remarks
+   * Passwords saved before Electron 45 were written by the synchronous `encryptString`, which the
+   * async decrypt still reads.
+   */
+  private readonly getPassword = async (key: string): Promise<string> => {
     const buffer = this.store.get(key);
-    if (buffer)
-      return safeStorage.decryptString(Buffer.from(buffer, ENCODING));
+    if (!buffer)
+      return '';
 
-    return '';
+    const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(Buffer.from(buffer, ENCODING));
+    if (shouldReEncrypt)
+      await this.setPassword(key, result);
+
+    return result;
   };
 
   async storePassword({ username, password }: Credentials): Promise<boolean> {
-    let success = false;
-    if (this.getEncryptionAvailability()) {
-      this.setPassword(username, password);
-      success = true;
-    }
-    return success;
+    if (!(await this.getEncryptionAvailability()))
+      return false;
+
+    await this.setPassword(username, password);
+    return true;
   }
 
   /**
@@ -56,7 +66,7 @@ export class PasswordManager {
     if (!this.hasStoredPassword(username))
       return '';
 
-    if (!this.getEncryptionAvailability())
+    if (!(await this.getEncryptionAvailability()))
       return '';
 
     return this.getPassword(username);
