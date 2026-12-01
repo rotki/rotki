@@ -280,21 +280,18 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload the standalone backend to release
+      # The app job publishes and attests it, once the macOS floor and windows resources checks it
+      # runs over the backend and the rust binaries together have passed.
+      - name: Upload the standalone backend
         if: ${{ inputs.release }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          shopt -s failglob
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/rotki-core-*.zip dist/rotki-core-*.zip.sha512
-
-      - name: Attest the standalone backend
-        if: ${{ inputs.release }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          subject-path: dist/rotki-core-*.zip
+          name: package-core-${{ matrix.id }}
+          path: |
+            dist/rotki-core-*.zip
+            dist/rotki-core-*.zip.sha512
+          if-no-files-found: error
+          retention-days: 1
 
   python-windows:
     name: 'Build python ${{ matrix.name }}'
@@ -418,6 +415,14 @@ jobs:
           APPLEID: ${{ secrets.APPLEID }}
           APPLEIDPASS: ${{ secrets.APPLEIDPASS }}
 
+      # After Package, so the standalone backend reaches the release only once the checks passed.
+      - name: Download the standalone backend
+        if: ${{ inputs.release }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: package-core-${{ matrix.id }}
+          path: dist
+
       - name: Upload files
         if: ${{ !inputs.release }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -446,14 +451,21 @@ jobs:
           name: latest-mac-${{ matrix.arch }}
           path: dist/latest-mac-*.yml
 
-      - name: Upload checksums to release
+      # electron-builder already published the installers themselves.
+      - name: Upload checksums and the standalone backend to release
         if: ${{ inputs.release }}
         shell: bash
         env:
           GH_REPO: ${{ github.repository }}
         run: |
           shopt -s failglob
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512 dist/rotki-core-*.zip
+
+      - name: Attest the standalone backend
+        if: ${{ inputs.release }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: dist/rotki-core-*.zip
 
       - name: Attest the installers
         if: ${{ inputs.release && runner.os == 'Linux' }}
@@ -469,7 +481,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: |
-            dist/*.zip
+            dist/rotki-darwin_*.zip
             dist/*.dmg
 
       - name: Attest the installers

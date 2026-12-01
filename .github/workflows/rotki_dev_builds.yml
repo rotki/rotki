@@ -652,7 +652,10 @@ jobs:
 
   notify:
     name: 'Success check'
-    if: ${{ always() && (github.repository == 'rotki/rotki' || github.event_name != 'schedule') }}
+    # !cancelled() rather than always(): a run that a newer push to `build` cancels is not a
+    # failed build. A job GitHub could not find a runner for is still caught below, since only
+    # that job reports cancelled, not the run.
+    if: ${{ !cancelled() && (github.repository == 'rotki/rotki' || github.event_name != 'schedule') }}
     needs: [ 'package', 'docker-merge' ]
     runs-on: ubuntu-latest
     timeout-minutes: 10  # observed max 42s
