@@ -8,8 +8,9 @@ import { get, set } from '@vueuse/shared';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
-import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
-import { isErc20TokenIdentifier, isPotentialSpam, type SpamAssessment, useSpamAssessments } from '@/modules/assets/spam/use-spam-assessments';
+import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
+import { isErc20TokenIdentifier, useSpamAssessments } from '@/modules/assets/spam/use-spam-assessments';
+import { useSpamMarker } from '@/modules/assets/spam/use-spam-marker';
 import { useSpamTokenTrust } from '@/modules/assets/spam/use-spam-token-trust';
 import { useHistoryEventCounterpartyMappings } from '@/modules/history/events/mapping/use-history-event-counterparty-mappings';
 import { MAX_ACCOUNT_BUCKETS } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
@@ -78,7 +79,7 @@ const { t } = useI18n({ useScope: 'global' });
 const expandedKeys = ref<string[]>([]);
 
 const { getBaseCounterpartyData } = useHistoryEventCounterpartyMappings();
-const { isTrustedForSpamDisplay, useTokensToAssess } = useSpamTokenTrust();
+const { useTokensToAssess } = useSpamTokenTrust();
 
 const expandedSet = computed<Set<string>>(() => new Set(get(expandedKeys)));
 const accountByKey = computed<Record<string, ReconciliationAccount>>(() =>
@@ -100,10 +101,8 @@ const spamCandidates = computed<SpamPredictionToken[]>(() => {
 
 const { assessments: spamAssessments, status: spamStatus } = useSpamAssessments(useTokensToAssess(spamCandidates));
 
-/** Flagged estimates of untrusted tokens, the only ones that get a chip, as in the data-issues table. */
-const potentialSpam = computed<Record<string, SpamAssessment>>(() =>
-  Object.fromEntries(Object.entries(get(spamAssessments))
-    .filter(([asset, assessment]) => isPotentialSpam(assessment) && !isTrustedForSpamDisplay(asset))));
+/** The same ring and label as the data-issues table: "Spam" when marked, "Likely spam" when flagged. */
+const { spamMarker } = useSpamMarker();
 
 /** Single page covering every rendered row so RuiDataTable does not clip past 10 rows. */
 const wholeTable = computed<TablePaginationData>(() => ({
@@ -292,15 +291,20 @@ watch(
           v-if="row.kind === 'bucket'"
           class="flex flex-col gap-1 min-w-0 py-1"
         >
-          <div class="flex flex-wrap items-center gap-1.5">
-            <AssetDetails :asset="row.bucket.asset" />
-            <SpamAssessmentHint
-              v-if="potentialSpam[row.bucket.asset]"
-              :assessment="potentialSpam[row.bucket.asset]"
-              standalone
-              quiet
-            />
-          </div>
+          <AssetDetails
+            :asset="row.bucket.asset"
+            :display="{ ring: spamMarker(row.bucket.asset, spamAssessments[row.bucket.asset])?.ring }"
+          >
+            <template
+              v-if="spamMarker(row.bucket.asset, spamAssessments[row.bucket.asset])"
+              #title-suffix
+            >
+              <SpamLabel
+                :assessment="spamAssessments[row.bucket.asset]"
+                :marked="spamMarker(row.bucket.asset, spamAssessments[row.bucket.asset])?.marked"
+              />
+            </template>
+          </AssetDetails>
           <div
             v-if="row.bucket.protocol"
             class="flex items-center gap-1.5 pl-13 -mt-1 text-xs text-rui-text-secondary whitespace-nowrap"

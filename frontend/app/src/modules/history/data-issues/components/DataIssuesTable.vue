@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
+import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { type DataTableColumn, RuiButton, RuiDataTable, RuiIcon, RuiTooltip, type TablePaginationData } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
-import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
-import { isPotentialSpam, type SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
+import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
+import { useSpamMarker } from '@/modules/assets/spam/use-spam-marker';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import DataIssueCardActions from '@/modules/history/data-issues/components/DataIssueCardActions.vue';
@@ -59,9 +60,7 @@ function eventRouteFor(issue: DataIssue): RouteLocationRaw | undefined {
   return relatedEventRoute(issue.kind, describeIssue(issue).eventIdentifier, issue.groupIdentifier, issue.asset);
 }
 
-function isPotentialSpamAsset(asset?: string | null): boolean {
-  return isPotentialSpam(asset ? spamAssessments?.[asset] : undefined);
-}
+const { spamMarker } = useSpamMarker();
 
 const headers = computed<DataTableColumn<DataIssue>[]>(() => [
   { key: 'kind', label: t('data_issues.headers.kind') },
@@ -107,13 +106,20 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => [
           v-if="row.asset"
           class="flex flex-wrap items-center gap-1.5"
         >
-          <AssetDetails :asset="row.asset" />
-          <SpamAssessmentHint
-            v-if="isPotentialSpamAsset(row.asset)"
-            :assessment="spamAssessments?.[row.asset]"
-            standalone
-            quiet
-          />
+          <AssetDetails
+            :asset="row.asset"
+            :display="{ ring: spamMarker(row.asset, spamAssessments?.[row.asset])?.ring }"
+          >
+            <template
+              v-if="spamMarker(row.asset, spamAssessments?.[row.asset])"
+              #title-suffix
+            >
+              <SpamLabel
+                :assessment="spamAssessments?.[row.asset]"
+                :marked="spamMarker(row.asset, spamAssessments?.[row.asset])?.marked"
+              />
+            </template>
+          </AssetDetails>
         </div>
         <span
           v-else

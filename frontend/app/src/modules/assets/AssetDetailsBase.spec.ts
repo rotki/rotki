@@ -5,6 +5,7 @@ import { createCustomPinia } from '@test/utils/create-pinia';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent, nextTick, ref } from 'vue';
 import AssetDetailsBase from '@/modules/assets/AssetDetailsBase.vue';
 
 type AnyPropsWrapper = VueWrapper<StubInstance>;
@@ -283,6 +284,65 @@ describe('assetDetailsBase', () => {
 
       expect(listItem(wrapper).props('title')).toBe('ETH');
       expect(listItem(wrapper).props('subtitle')).toBe('');
+    });
+  });
+
+  describe('title suffix', () => {
+    const show = ref<boolean>(false);
+    const ring = ref<'warning' | undefined>();
+    let mounts = 0;
+    const Suffix = defineComponent({
+      mounted: () => {
+        mounts += 1;
+      },
+      template: '<span data-testid="suffix">{{ $props.text }}</span>',
+      props: ['text'],
+    });
+    const Host = defineComponent({
+      components: { AssetDetailsBase, Suffix },
+      setup: () => ({ asset: ASSET, ring, show }),
+      template: `<AssetDetailsBase :asset="asset" :display="{ ring }">
+        <template v-if="show" #title-suffix><Suffix text="spam" /></template>
+      </AssetDetailsBase>`,
+    });
+
+    function mountHost(): VueWrapper {
+      return mount(Host, {
+        global: {
+          plugins: [createCustomPinia()],
+          stubs: { AppImage, AssetDetailsMenuContent, AssetIcon, RuiMenu },
+        },
+      });
+    }
+
+    beforeEach(() => {
+      show.value = false;
+      ring.value = undefined;
+      mounts = 0;
+    });
+
+    it('should show a suffix that arrives after the first render, as a late spam estimate does', async () => {
+      const wrapper = mountHost();
+      expect(wrapper.find('[data-testid=suffix]').exists()).toBe(false);
+
+      show.value = true;
+      await nextTick();
+      await nextTick();
+
+      expect(wrapper.get('[data-testid=list-title] [data-testid=suffix]').text()).toBe('spam');
+    });
+
+    it('should keep the suffix mounted when the parent re-renders, so an open popover stays open', async () => {
+      show.value = true;
+      mountHost();
+      await nextTick();
+
+      ring.value = 'warning';
+      await nextTick();
+      ring.value = undefined;
+      await nextTick();
+
+      expect(mounts).toBe(1);
     });
   });
 });

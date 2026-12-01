@@ -4,6 +4,7 @@ import type { HTMLAttributes } from 'vue';
 import { RuiDataTable, RuiIcon, RuiTableRowExpander, RuiTooltip } from '@rotki/ui-library';
 import { useI18n } from 'vue-i18n';
 import { AssetValueDisplay, FiatDisplay, ValueDisplay } from '@/modules/assets/amount-display/components';
+import { useAssetSpamEstimates } from '@/modules/assets/spam/use-asset-spam-estimate';
 import BalanceTopProtocols from '@/modules/balances/protocols/BalanceTopProtocols.vue';
 import AssetRowDetails from '@/modules/balances/protocols/components/AssetRowDetails.vue';
 import TableSearchField from '@/modules/core/table/TableSearchField.vue';
@@ -60,6 +61,8 @@ const {
   tableType: () => tableType,
   title: () => title,
 });
+
+const { mark } = useAssetSpamEstimates(() => balances.map(({ asset }) => asset));
 </script>
 
 <template>
@@ -113,6 +116,7 @@ const {
         <DashboardAssetWarnings
           :asset="row"
           :is-asset-missing="isAssetMissing(row)"
+          :spam="mark(row.asset)"
           @missing-asset-click="redirectToManualBalance($event)"
         />
       </template>

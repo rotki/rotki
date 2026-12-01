@@ -15,6 +15,13 @@ vi.mock('vue-router', () => ({
   useRouter: (): Record<string, unknown> => ({ push }),
 }));
 
+vi.mock('@/modules/assets/spam/use-spam-token-trust', () => ({
+  useSpamTokenTrust: (): object => ({
+    isMarkedAsSpam: (): boolean => false,
+    isTrustedForSpamDisplay: (): boolean => false,
+  }),
+}));
+
 const DrawerStub = defineComponent({
   props: { modelValue: { default: false, type: Boolean } },
   setup(_, { slots }): () => VNode {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
+import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { IssueDescription } from '@/modules/history/data-issues/types';
 import { toHumanReadable } from '@rotki/common';
@@ -7,8 +8,8 @@ import { RuiCard, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { useMutationObserver, useResizeObserver } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, nextTick, onMounted, ref, useTemplateRef } from 'vue';
-import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
-import { isPotentialSpam, type SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
+import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
+import { type SpamMarker, useSpamMarker } from '@/modules/assets/spam/use-spam-marker';
 import DataIssueCardActions from '@/modules/history/data-issues/components/DataIssueCardActions.vue';
 import DataIssueDescription from '@/modules/history/data-issues/components/DataIssueDescription.vue';
 import DataIssueKindChip from '@/modules/history/data-issues/components/DataIssueKindChip.vue';
@@ -38,8 +39,10 @@ const emit = defineEmits<{
 const descriptionRef = useTemplateRef<HTMLElement>('descriptionRef');
 const descriptionTruncated = ref<boolean>(false);
 
-/** Compact cards only call out tokens the model flags as potential spam, leaving low scores to the detail sheet. */
-const potentialSpam = computed<boolean>(() => isPotentialSpam(spamAssessment));
+const { spamMarker } = useSpamMarker();
+
+/** Compact cards only call out marked or flagged tokens, leaving low scores to the detail sheet. */
+const marker = computed<SpamMarker | undefined>(() => (issue.asset ? spamMarker(issue.asset, spamAssessment) : undefined));
 
 function checkTruncation(): void {
   const el = get(descriptionRef);
@@ -111,13 +114,13 @@ useMutationObserver(descriptionRef, checkTruncation, { characterData: true, chil
             :identifier="issue.asset"
             size="22px"
             :show-chain="false"
+            :ring="marker?.ring"
             class="shrink-0"
           />
-          <SpamAssessmentHint
-            v-if="potentialSpam"
+          <SpamLabel
+            v-if="marker"
             :assessment="spamAssessment"
-            standalone
-            quiet
+            :marked="marker.marked"
             class="shrink-0"
           />
           <RuiTooltip

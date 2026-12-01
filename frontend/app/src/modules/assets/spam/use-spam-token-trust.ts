@@ -17,6 +17,11 @@ export function isCuratedAssetInfo(info: AssetWithResolutionStatus | null | unde
 
 interface UseSpamTokenTrustReturn {
   isTrustedForSpamDisplay: (identifier?: string | null) => boolean;
+  /**
+   * Already marked as spam, by the user or by rotki's own detection. The decision is made, so
+   * surfaces say "Spam" and never ask the model for a "Likely spam" estimate.
+   */
+  isMarkedAsSpam: (identifier?: string | null) => boolean;
   useTokensToAssess: <T extends { identifier: string }>(candidates: MaybeRefOrGetter<readonly T[]>) => ComputedRef<T[]>;
 }
 
@@ -39,9 +44,12 @@ export function useSpamTokenTrust(): UseSpamTokenTrustReturn {
     return assetsStore.isAssetWhitelisted(identifier) || isCuratedAssetInfo(getAssetInfo(identifier));
   };
 
+  const isMarkedAsSpam = (identifier?: string | null): boolean =>
+    !!identifier && getAssetInfo(identifier)?.isSpam === true;
+
   /**
-   * The untrusted candidates to send to the spam model, held at the previous selection while any
-   * candidate's metadata is still loading.
+   * The untrusted, unmarked candidates to send to the spam model, held at the previous selection
+   * while any candidate's metadata is still loading.
    *
    * @remarks
    * Trust comes from asset metadata, which loads asynchronously and settles one key at a time.
@@ -56,7 +64,7 @@ export function useSpamTokenTrust(): UseSpamTokenTrustReturn {
       const selected: T[] = [];
       let loading = false;
       for (const token of toValue(candidates)) {
-        if (isTrustedForSpamDisplay(token.identifier))
+        if (isTrustedForSpamDisplay(token.identifier) || isMarkedAsSpam(token.identifier))
           continue;
         if (isAssetInfoLoading(token.identifier))
           loading = true;
@@ -67,5 +75,5 @@ export function useSpamTokenTrust(): UseSpamTokenTrustReturn {
     });
   }
 
-  return { isTrustedForSpamDisplay, useTokensToAssess };
+  return { isMarkedAsSpam, isTrustedForSpamDisplay, useTokensToAssess };
 }

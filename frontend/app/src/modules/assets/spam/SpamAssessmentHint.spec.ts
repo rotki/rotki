@@ -19,7 +19,7 @@ const prediction: SpamPrediction = {
 
 function mountHint(
   assessment?: SpamAssessment,
-  options: { quiet?: boolean; standalone?: boolean } = {},
+  options: { quiet?: boolean } = {},
 ): VueWrapper<InstanceType<typeof SpamAssessmentHint>> {
   return mount(SpamAssessmentHint, {
     global: {
@@ -95,14 +95,6 @@ describe('spamAssessmentHint', () => {
     expect(wrapper.get('[data-testid=spam-state]').text()).toBe(mockT(label));
     expect(wrapper.get('[data-testid=spam-chip]').attributes('data-color')).toBe(color);
     expect(wrapper.find('[data-testid=spam-score]').exists()).toBe(false);
-  });
-
-  it('should name potential spam on the chip when standalone is enabled', () => {
-    const wrapper = mountHint(ready({ spamProbability: 0.92, threshold: 0.5 }), { standalone: true });
-
-    expect(wrapper.get('[data-testid=spam-state]').text()).toBe(mockT('spam_estimate.potential_spam'));
-    expect(wrapper.get('[data-testid=spam-chip]').attributes('data-color')).toBe('warning');
-    expect(wrapper.get('[data-testid=spam-score]').text()).toBe(mockT('spam_estimate.score', { percentage: 92 }));
   });
 
   it.each(['loading', 'unavailable'] as const)('should hide %s chips when quiet is enabled', (status) => {

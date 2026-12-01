@@ -1,5 +1,6 @@
 import type { AssetResolutionOptions } from '@/modules/assets/use-asset-info-retrieval';
 import type { ConflictResolutionStrategy, PaginationRequestPayload } from '@/modules/core/common/common-types';
+import type { AssetIconRing } from '@/modules/shell/components/asset-icon-display';
 import { AssetCollection, AssetInfoWithId, AssetInfoWithTransformer, SupportedAsset } from '@rotki/common';
 import { z } from 'zod';
 import { CollectionCommonFields } from '@/modules/core/common/collection';
@@ -23,6 +24,8 @@ export interface AssetDisplay {
   iconOnly?: boolean;
   size?: string;
   optimizeForVirtualScroll?: boolean;
+  /** A status ring around the icon; the caller adds a `title-suffix` that says what it means. */
+  ring?: AssetIconRing;
 }
 
 /** What the user may do with the asset. */

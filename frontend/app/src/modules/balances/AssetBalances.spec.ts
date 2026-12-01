@@ -1,13 +1,20 @@
+import type { AssetSpamMark } from '@/modules/assets/spam/use-asset-spam-estimate';
 import { type AssetBalanceWithPrice, bigNumberify } from '@rotki/common';
 import { createCustomPinia } from '@test/utils/create-pinia';
 import { libraryDefaults } from '@test/utils/provide-defaults';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { setActivePinia } from 'pinia';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, nextTick, ref, shallowRef, type VNode } from 'vue';
 import AssetBalances from '@/modules/balances/AssetBalances.vue';
 import { provideTableScroller } from '@/modules/core/table/use-table-row-window';
+
+const spamMarks = vi.hoisted(() => new Map<string, AssetSpamMark>());
+
+vi.mock('@/modules/assets/spam/use-asset-spam-estimate', () => ({
+  useAssetSpamEstimates: (): object => ({ estimate: (): undefined => undefined, mark: (asset: string) => spamMarks.get(asset) }),
+}));
 
 function balance(asset: string): AssetBalanceWithPrice {
   return { amount: bigNumberify(1), asset, price: bigNumberify(2), value: bigNumberify(2) };
@@ -68,6 +75,35 @@ describe('asset-balances', () => {
     expect(headers()).not.toContain('_in_symbol');
     expect(headers()).toContain('common.price');
     expect(headers()).toContain('common.value');
+  });
+
+  it('should ring and label a token the spam model flags, and leave the others alone', async () => {
+    const token = 'eip155:1/erc20:0x0000000000000000000000000000000000000001';
+    spamMarks.set(token, {
+      assessment: { prediction: { flagged: true, modelReasons: [], observedSignals: [], spamProbability: 0.97, threshold: 0.5 }, status: 'ready' },
+      marked: false,
+      ring: 'warning',
+    });
+    const table = mount(AssetBalances, {
+      global: {
+        plugins: [createCustomPinia()],
+        provide: libraryDefaults,
+        // Asset info never loads here, so the real component would stay on its skeleton.
+        stubs: {
+          AssetDetails: {
+            props: { asset: { default: '', type: String }, display: { default: undefined, type: Object } },
+            template: '<div data-testid="asset-details" :data-ring="display?.ring"><slot name="title-suffix" /></div>',
+          },
+        },
+      },
+      props: { balances: [balance(token), balance('ETH')] },
+    });
+    await nextTick();
+
+    expect(table.findAll('[data-testid="asset-details"]').map(cell => cell.attributes('data-ring'))).toStrictEqual(['warning', undefined]);
+    expect(table.findAll('[data-testid="spam-state"]').map(label => label.text())).toStrictEqual(['spam_estimate.likely_spam']);
+    table.unmount();
+    spamMarks.clear();
   });
 
   describe('in a panel', () => {

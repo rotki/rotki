@@ -104,6 +104,7 @@ describe('useSpamTokenTrust', () => {
     const CURATED = 'eip155:1/erc20:0xCurated';
     const UNCURATED = 'eip155:1/erc20:0xUncurated';
     const UNKNOWN = 'eip155:1/erc20:0xUnknown';
+    const MARKED = 'eip155:1/erc20:0xMarked';
     const LOADING_A = 'eip155:1/erc20:0xLoadingA';
     const LOADING_B = 'eip155:1/erc20:0xLoadingB';
 
@@ -117,6 +118,8 @@ describe('useSpamTokenTrust', () => {
           return assetInfo({ coingecko: 'aave', identifier });
         if (identifier === UNCURATED)
           return assetInfo({ identifier });
+        if (identifier === MARKED)
+          return assetInfo({ identifier, isSpam: true });
         return assetInfo({ identifier, resolved: false });
       });
       isAssetInfoLoading.mockImplementation(identifier => loading.value.has(identifier));
@@ -132,6 +135,16 @@ describe('useSpamTokenTrust', () => {
       ]);
 
       expect(tokens.value).toStrictEqual([{ identifier: UNCURATED }, { identifier: UNKNOWN }]);
+    });
+
+    it('should skip a token already marked as spam and report it as marked', () => {
+      const { isMarkedAsSpam, useTokensToAssess } = useSpamTokenTrust();
+      const tokens = useTokensToAssess([{ identifier: MARKED }, { identifier: UNCURATED }]);
+
+      expect(tokens.value).toStrictEqual([{ identifier: UNCURATED }]);
+      expect(isMarkedAsSpam(MARKED)).toBe(true);
+      expect(isMarkedAsSpam(UNCURATED)).toBe(false);
+      expect(isMarkedAsSpam(undefined)).toBe(false);
     });
 
     it('should check every candidate while loading, so all lookups are queued together', () => {

@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import type { AssetBalanceWithPrice, BigNumber } from '@rotki/common';
+import type { AssetDisplay } from '@/modules/assets/types';
 import { type DataTableColumn, type DataTableSortData, RuiCard, RuiDataTable } from '@rotki/ui-library';
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay, ValueDisplay } from '@/modules/assets/amount-display/components';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
+import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
+import { useAssetSpamEstimates } from '@/modules/assets/spam/use-asset-spam-estimate';
 import BalanceTopProtocols from '@/modules/balances/protocols/BalanceTopProtocols.vue';
 import { sum } from '@/modules/core/common/display/balances';
 import { TableId, useRememberTableSorting } from '@/modules/core/table/use-remember-table-sorting';
@@ -29,6 +32,16 @@ const sort = ref<DataTableSortData<AssetBalanceWithPrice>>({
 const { t } = useI18n({ useScope: 'global' });
 
 const totalValue = computed<BigNumber>(() => sum(assets));
+
+const { mark } = useAssetSpamEstimates(() => assets.map(({ asset }) => asset));
+
+const ASSET_DISPLAY: AssetDisplay = { dense: true, inline: true, size: '24px' };
+
+/** Keeps the shared display object for unmarked rows, so only a ringed row gets a fresh one. */
+function assetDisplay(asset: string): AssetDisplay {
+  const ring = mark(asset)?.ring;
+  return ring ? { ...ASSET_DISPLAY, ring } : ASSET_DISPLAY;
+}
 
 const cols = computed<DataTableColumn<AssetBalanceWithPrice>[]>(() => [{
   cellClass: 'py-0.5',
@@ -93,8 +106,18 @@ useRememberTableSorting<AssetBalanceWithPrice>(TableId.ACCOUNT_ASSET_BALANCES, s
       <template #item.asset="{ row }">
         <AssetDetails
           :asset="row.asset"
-          :display="{ dense: true, inline: true, size: '24px' }"
-        />
+          :display="assetDisplay(row.asset)"
+        >
+          <template
+            v-if="mark(row.asset)"
+            #title-suffix
+          >
+            <SpamLabel
+              :assessment="mark(row.asset)?.assessment"
+              :marked="mark(row.asset)?.marked"
+            />
+          </template>
+        </AssetDetails>
       </template>
       <template #item.perProtocol="{ row }">
         <BalanceTopProtocols

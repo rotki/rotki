@@ -1,6 +1,9 @@
 import { type AssetInfoWithId, Blockchain } from '@rotki/common';
 import { HYPERLIQUID_TOKEN, SOLANA_CHAIN, SOLANA_TOKEN } from '@/modules/assets/types';
 
+/** A status ring drawn just outside an asset icon, named by its rui context colour. */
+export type AssetIconRing = 'warning' | 'error';
+
 /** What the tooltip's first line shows; an empty name collapses it to the symbol alone. */
 export interface AssetTooltip {
   name: string;
