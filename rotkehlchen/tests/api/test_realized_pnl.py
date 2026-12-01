@@ -714,6 +714,124 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
 
 
 @pytest.mark.usefixtures('materialized_pnl')
+def test_realized_pnl_report_readiness_respects_asset_and_location_filters(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """`report_readiness.open_issues_count` and `open_issues_by_kind` must be scoped by the
+    request's asset, location (exact or subtree), and location_labels filters so a filtered
+    report is not blocked by issues on other assets or locations."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    manager = DataIssuesManager(database)
+
+    manager.write_issue(
+        IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 600,
+            'group_identifier': 'eth-ethereum-grp',
+            'requested_amount': '1',
+            'covered_amount': '0',
+            'uncovered_amount': '1',
+            'fallback_basis': '0',
+        },
+        ts_start=JAN_10_2023 * 1000,
+        ts_end=JAN_10_2023 * 1000,
+    )
+    manager.write_issue(
+        IssueKind.MISSING_PRICE,
+        location=LOCATION_OPTIMISM,
+        location_label=TEST_ADDR2,
+        protocol=None,
+        asset='BTC',
+        payload={
+            'event_identifier': 601,
+            'group_identifier': 'btc-optimism-grp',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'spend',
+        },
+        ts_start=JAN_12_2023 * 1000,
+        ts_end=JAN_12_2023 * 1000,
+    )
+    manager.write_issue(
+        IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 602,
+            'group_identifier': 'eth-kraken-grp',
+            'subtype': 'spend',
+            'amount': '1',
+        },
+        ts_start=JAN_12_2023 * 1000,
+        ts_end=JAN_12_2023 * 1000,
+    )
+
+    # Unfiltered sees all 3 open issues.
+    unfiltered = _query(rotkehlchen_api_server)['report_readiness']
+    assert unfiltered['ready'] is False
+    assert unfiltered['open_issues_count'] == 3
+    assert unfiltered['open_issues_by_kind'] == {
+        IssueKind.MISSING_COST_BASIS.value: 1,
+        IssueKind.MISSING_PRICE.value: 1,
+        IssueKind.UNMATCHED_EXCHANGE_TRANSFER.value: 1,
+    }
+
+    # Asset filter: BTC sees only BTC issue; USD has no issues and is ready.
+    btc_only = _query(rotkehlchen_api_server, asset='BTC')['report_readiness']
+    assert btc_only['ready'] is False
+    assert btc_only['open_issues_count'] == 1
+    assert btc_only['open_issues_by_kind'] == {IssueKind.MISSING_PRICE.value: 1}
+
+    usd_only = _query(rotkehlchen_api_server, asset='USD')['report_readiness']
+    assert usd_only['ready'] is True
+    assert usd_only['open_issues_count'] == 0
+    assert usd_only['open_issues_by_kind'] == {}
+
+    # Exact location filter: optimism sees only optimism issue; kraken sees only kraken issue.
+    optimism_only = _query(rotkehlchen_api_server, location='optimism')['report_readiness']
+    assert optimism_only['ready'] is False
+    assert optimism_only['open_issues_count'] == 1
+    assert optimism_only['open_issues_by_kind'] == {IssueKind.MISSING_PRICE.value: 1}
+
+    # Subtree location filter: blockchain subtree covers ethereum + optimism (excludes kraken).
+    blockchain_subtree = _query(
+        rotkehlchen_api_server,
+        location='blockchain',
+        location_scope='subtree',
+    )['report_readiness']
+    assert blockchain_subtree['ready'] is False
+    assert blockchain_subtree['open_issues_count'] == 2
+    assert blockchain_subtree['open_issues_by_kind'] == {
+        IssueKind.MISSING_COST_BASIS.value: 1,
+        IssueKind.MISSING_PRICE.value: 1,
+    }
+
+    # Location label filter + combined asset/location filter.
+    addr2_only = _query(
+        rotkehlchen_api_server,
+        location_labels=[TEST_ADDR2],
+    )['report_readiness']
+    assert addr2_only['ready'] is False
+    assert addr2_only['open_issues_count'] == 1
+    assert addr2_only['open_issues_by_kind'] == {IssueKind.MISSING_PRICE.value: 1}
+
+    eth_optimism = _query(
+        rotkehlchen_api_server,
+        asset='ETH',
+        location='optimism',
+    )['report_readiness']
+    assert eth_optimism['ready'] is True
+    assert eth_optimism['open_issues_count'] == 0
+    assert eth_optimism['open_issues_by_kind'] == {}
+
+
+@pytest.mark.usefixtures('materialized_pnl')
 def test_events_cost_basis_serves_completed_prefix_of_unfinished_pass(
         rotkehlchen_api_server: APIServer,
 ) -> None:

@@ -1,6 +1,6 @@
 import json
 import threading
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,6 +15,7 @@ from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_ETH2, A_USD
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import HistoryMappingState, UpdateType
+from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.db.updates import RotkiDataUpdater
@@ -26,6 +27,7 @@ from rotkehlchen.globaldb.handler import MANUAL_PRICE_CHANGES_RETENTION_MS, Glob
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.types import DataIssueFilters
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -33,6 +35,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.history.price import HistoricalOracleState, PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.locations.constants import (
+    LOCATION_BINANCE,
     LOCATION_BITCOIN,
     LOCATION_ETHEREUM,
     LOCATION_KRAKEN,
@@ -46,6 +49,7 @@ from rotkehlchen.tasks.cost_basis import (
     process_balances_and_cost_basis,
     process_cost_basis,
 )
+from rotkehlchen.tasks.events import update_asset_movement_matched_event
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
@@ -64,7 +68,9 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.history.events.structures.asset_movement import AssetMovementExtraData
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
 
 pytestmark = pytest.mark.accounting_update
@@ -137,6 +143,65 @@ def _event(
         address=address,
         counterparty=counterparty,
     )
+
+
+def _asset_movement(
+        unique_id: str,
+        at: int | None = None,
+        *,
+        timestamp: TimestampMS | None = None,
+        location: LocationIdentifier = LOCATION_KRAKEN,
+        location_label: str | None = None,
+        event_subtype: Literal[
+            HistoryEventSubType.RECEIVE,
+            HistoryEventSubType.SPEND,
+            HistoryEventSubType.FEE,
+        ] = HistoryEventSubType.SPEND,
+        asset: Asset = A_ETH,
+        amount: str | int = 1,
+        extra_data: AssetMovementExtraData | None = None,
+) -> AssetMovement:
+    assert (at is not None) ^ (timestamp is not None)
+    return AssetMovement(
+        unique_id=unique_id,
+        timestamp=_ts_ms(at) if at is not None else timestamp,  # type: ignore[arg-type]
+        location=location,
+        location_label=location.capitalize() if location_label is None else location_label,
+        event_subtype=event_subtype,
+        asset=asset,
+        amount=FVal(amount),
+        extra_data=extra_data,
+    )
+
+
+def _match(
+        database: DBHandler,
+        movement_id: int | str,
+        other_id: int | str,
+        *,
+        is_deposit: bool,
+) -> dict[int, HistoryBaseEntry]:
+    """Load persisted events and link `movement_id` to `other_id` as a matched transfer."""
+    events_db = DBHistoryEvents(database)
+    with database.conn.read_ctx() as cursor:
+        loaded = {
+            ev.identifier: ev
+            for ev in events_db.get_history_events_internal(
+                cursor=cursor,
+                filter_query=HistoryEventFilterQuery.make(),
+            )
+            if ev.identifier is not None
+        }
+    movement = loaded[int(movement_id)]
+    assert isinstance(movement, AssetMovement)
+    update_asset_movement_matched_event(
+        events_db=events_db,
+        asset_movement=movement,
+        fee_event=None,
+        matched_event=loaded[int(other_id)],
+        is_deposit=is_deposit,
+    )
+    return loaded
 
 
 def _add_rule(
@@ -2918,10 +2983,6 @@ def test_matched_asset_movement_carryover_clock_skew_checkpoint_and_unmatched_is
     """Matched exchange transfers carry original lots & basis across CEX<->wallet and CEX<->CEX
     (including clock skew and checkpoint resume), while unmatched movements emit and auto-resolve
     UNMATCHED_EXCHANGE_TRANSFER."""
-    from rotkehlchen.history.events.structures.asset_movement import AssetMovement
-    from rotkehlchen.locations.constants import LOCATION_BINANCE
-    from rotkehlchen.tasks.events import update_asset_movement_matched_event
-
     # 1) Buy 2 ETH on Kraken at t=1 ($1000/ETH), withdraw 2 ETH at t=2, deposit to wallet at t=3
     #    (price $3000), spend 1 ETH from wallet at t=4 ($4000).
     #    Unmatched initially -> emits UNMATCHED_EXCHANGE_TRANSFER.
@@ -2936,14 +2997,10 @@ def test_matched_asset_movement_carryover_clock_skew_checkpoint_and_unmatched_is
         asset=A_ETH,
         amount=FVal(2),
     )
-    kraken_wd = AssetMovement(
-        unique_id='kraken-wd-1',
-        timestamp=_ts_ms(2),
-        location=LOCATION_KRAKEN,
-        location_label='Kraken',
-        event_subtype=HistoryEventSubType.SPEND,
-        asset=A_ETH,
-        amount=FVal(2),
+    kraken_wd = _asset_movement(
+        'kraken-wd-1',
+        at=2,
+        amount=2,
         extra_data={'transaction_id': '0xabc', 'address': TEST_ADDR1},
     )
     wallet_dep = _event(
@@ -2959,14 +3016,11 @@ def test_matched_asset_movement_carryover_clock_skew_checkpoint_and_unmatched_is
         location_label=TEST_ADDR1,
     )
     # 2) Clock-skewed CEX<->CEX transfer: Binance receive at t=5 BEFORE Kraken spend at t=6!
-    binance_dep = AssetMovement(
-        unique_id='binance-dep-1',
-        timestamp=_ts_ms(5),
+    binance_dep = _asset_movement(
+        'binance-dep-1',
+        at=5,
         location=LOCATION_BINANCE,
-        location_label='Binance',
         event_subtype=HistoryEventSubType.RECEIVE,
-        asset=A_ETH,
-        amount=FVal(1),
     )
     wallet_to_binance_wd = _event(
         at=6,
@@ -3009,35 +3063,9 @@ def test_matched_asset_movement_carryover_clock_skew_checkpoint_and_unmatched_is
 
     # Match both movements via update_asset_movement_matched_event (this also marks stale from
     # min(spend, receive) via DBHistoryEvents.edit_history_event).
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
-
-    events_db = DBHistoryEvents(database)
-    with database.conn.read_ctx() as cursor:
-        loaded = {
-            ev.identifier: ev
-            for ev in events_db.get_history_events_internal(
-                cursor=cursor,
-                filter_query=HistoryEventFilterQuery.make(),
-            )
-        }
-    update_asset_movement_matched_event(
-        events_db=events_db,
-        asset_movement=loaded[int(wd_id)],  # type: ignore[arg-type]
-        fee_event=None,
-        matched_event=loaded[int(dep_id)],
-        is_deposit=False,
-    )
-    update_asset_movement_matched_event(
-        events_db=events_db,
-        asset_movement=loaded[int(binance_dep_id)],  # type: ignore[arg-type]
-        fee_event=None,
-        matched_event=loaded[int(skewed_wd_id)],
-        is_deposit=True,
-    )
-
-    with database.conn.read_ctx() as cursor:
-        stale_ts = database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS)
-        assert stale_ts == str(_ts_ms(2))
+    _match(database, wd_id, dep_id, is_deposit=False)
+    _match(database, binance_dep_id, skewed_wd_id, is_deposit=True)
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(2))
 
     assert process_cost_basis(database, database.msg_aggregator) is True
 
@@ -3078,7 +3106,6 @@ def test_query_realized_pnl_readiness_gate_and_unruled_events(database: DBHandle
     """query_realized_pnl reports readiness over open issues with ts_start <= end_ts, treats
     manual: true confirmations as non-blocking, and counts unruled lot-affecting events."""
     from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
 
     # Only SPEND/NONE has a rule; RECEIVE/NONE and SPEND/REWARD are unruled!
     DBAccountingRules(database).add_accounting_rule(
@@ -3150,11 +3177,6 @@ def test_clock_skewed_match_checkpoints_and_incremental_replay(database: DBHandl
     """Clock-skewed matched transfers (`receive` at t=4, `spend` at t=6, plus another event at
     t=5) must only write checkpoints at strict chronological cuts, store terminal checkpoint at
     `max_seen_ts + 1`, and never replay the moved spend twice on incremental passes."""
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
-    from rotkehlchen.history.events.structures.asset_movement import AssetMovement
-    from rotkehlchen.locations.constants import LOCATION_BINANCE
-    from rotkehlchen.tasks.events import update_asset_movement_matched_event
-
     # Order in DB: buy(1), binance_in(4), other_spend(5), wallet_out(6) [matched to binance_in(4)].
     # After skew reordering: buy(1), wallet_out(6), binance_in(4), other_spend(5).
     # Notice events[-1] is other_spend(5), while max_seen_ts is 6!
@@ -3163,35 +3185,18 @@ def test_clock_skewed_match_checkpoints_and_incremental_replay(database: DBHandl
         method=CostBasisMethod.FIFO,
         events=[
             _event(at=1, amount='3', event_type=HistoryEventType.RECEIVE),
-            AssetMovement(
-                unique_id='binance-skew-in',
-                timestamp=_ts_ms(4),
+            _asset_movement(
+                'binance-skew-in',
+                at=4,
                 location=LOCATION_BINANCE,
-                location_label='Binance',
                 event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_ETH,
-                amount=FVal(1),
             ),
             _event(at=5, amount='1', event_type=HistoryEventType.SPEND),
             _event(at=6, amount='1', event_type=HistoryEventType.SPEND),
         ],
     )
     events_db = DBHistoryEvents(database)
-    with database.conn.read_ctx() as cursor:
-        loaded = {
-            ev.identifier: ev
-            for ev in events_db.get_history_events_internal(
-                cursor=cursor,
-                filter_query=HistoryEventFilterQuery.make(),
-            )
-        }
-    update_asset_movement_matched_event(
-        events_db=events_db,
-        asset_movement=loaded[int(binance_in)],  # type: ignore[arg-type]
-        fee_event=None,
-        matched_event=loaded[int(wallet_out)],
-        is_deposit=True,
-    )
+    _match(database, binance_in, wallet_out, is_deposit=True)
 
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         assert process_cost_basis(database, database.msg_aggregator) is True
@@ -3236,7 +3241,6 @@ def test_query_realized_pnl_filtered_swap_receive_not_counted_unruled(database: 
     """Filtering query_realized_pnl by the received asset of a ruled swap must not count
     TRADE/RECEIVE as unruled when the SWAP rule is attached to TRADE/SPEND."""
     from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
 
     tx_ref = make_evm_tx_hash()
     _process(
@@ -3280,45 +3284,27 @@ def test_unmatched_exchange_transfer_skips_fiat_and_auto_ignored_movements(
     not emit UNMATCHED_EXCHANGE_TRANSFER issues or block report readiness."""
     from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
     from rotkehlchen.constants.assets import A_EUR
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
-    from rotkehlchen.history.events.structures.asset_movement import AssetMovement
     from rotkehlchen.locations.constants import LOCATION_COINBASEPRO
 
-    fiat_dep = AssetMovement(
-        unique_id='kraken-eur-dep',
-        timestamp=_ts_ms(1),
-        location=LOCATION_KRAKEN,
-        location_label='Kraken',
+    fiat_dep = _asset_movement(
+        'kraken-eur-dep',
+        at=1,
         event_subtype=HistoryEventSubType.RECEIVE,
         asset=A_EUR,
-        amount=FVal(1000),
+        amount=1000,
     )
-    fiat_wd = AssetMovement(
-        unique_id='kraken-usd-wd',
-        timestamp=_ts_ms(2),
-        location=LOCATION_KRAKEN,
-        location_label='Kraken',
-        event_subtype=HistoryEventSubType.SPEND,
-        asset=A_USD,
-        amount=FVal(500),
-    )
-    cbpro_dep = AssetMovement(
-        unique_id='cbpro-eth-dep',
-        timestamp=_ts_ms(3),
+    fiat_wd = _asset_movement('kraken-usd-wd', at=2, asset=A_USD, amount=500)
+    cbpro_dep = _asset_movement(
+        'cbpro-eth-dep',
+        at=3,
         location=LOCATION_COINBASEPRO,
         location_label='Coinbase Pro',
         event_subtype=HistoryEventSubType.RECEIVE,
-        asset=A_ETH,
-        amount=FVal(1),
     )
-    unsupported_chain_dep = AssetMovement(
-        unique_id='kraken-unsupported-dep',
-        timestamp=_ts_ms(4),
-        location=LOCATION_KRAKEN,
-        location_label='Kraken',
+    unsupported_chain_dep = _asset_movement(
+        'kraken-unsupported-dep',
+        at=4,
         event_subtype=HistoryEventSubType.RECEIVE,
-        asset=A_ETH,
-        amount=FVal(1),
         extra_data={'blockchain': 'unsupported_chain_xyz'},
     )
     _process(
@@ -3339,14 +3325,10 @@ def test_unmatched_exchange_transfer_skips_fiat_and_auto_ignored_movements(
     with database.user_write() as write_cursor:
         crypto_dep_id = DBHistoryEvents(database).add_history_event(
             write_cursor=write_cursor,
-            event=AssetMovement(
-                unique_id='kraken-eth-dep',
-                timestamp=_ts_ms(5),
-                location=LOCATION_KRAKEN,
-                location_label='Kraken',
+            event=_asset_movement(
+                'kraken-eth-dep',
+                at=5,
                 event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_ETH,
-                amount=FVal(1),
             ),
         )
     assert crypto_dep_id is not None
@@ -3362,7 +3344,6 @@ def test_all_ignored_assets_swap_skips_silently_without_incomplete_swap_issue(
     """When every leg of a swap uses an ignored asset, the swap is skipped silently without
     creating an OPEN INCOMPLETE_SWAP issue on an ignored asset."""
     from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
 
     with database.user_write() as write_cursor:
         database.add_to_ignored_assets(write_cursor, A_ETH)
@@ -3489,10 +3470,6 @@ def test_purge_matched_onchain_event_marks_surviving_movement_stale(
 ) -> None:
     """Purging a matched onchain event must mark balances and cost basis stale from its
     surviving earlier AssetMovement's timestamp even though the movement has no backup row."""
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
-    from rotkehlchen.history.events.structures.asset_movement import AssetMovement
-    from rotkehlchen.tasks.events import update_asset_movement_matched_event
-
     kraken_buy = HistoryEvent(
         group_identifier='purge-kraken-buy',
         sequence_index=0,
@@ -3504,15 +3481,7 @@ def test_purge_matched_onchain_event_marks_surviving_movement_stale(
         asset=A_ETH,
         amount=FVal(1),
     )
-    kraken_wd = AssetMovement(
-        unique_id='purge-kraken-wd',
-        timestamp=_ts_ms(2),
-        location=LOCATION_KRAKEN,
-        location_label='Kraken',
-        event_subtype=HistoryEventSubType.SPEND,
-        asset=A_ETH,
-        amount=FVal(1),
-    )
+    kraken_wd = _asset_movement('purge-kraken-wd', at=2)
     wallet_dep = _event(
         at=5,
         amount='1',
@@ -3525,21 +3494,7 @@ def test_purge_matched_onchain_event_marks_surviving_movement_stale(
         events=[kraken_buy, kraken_wd, wallet_dep],
     )
     events_db = DBHistoryEvents(database)
-    with database.conn.read_ctx() as cursor:
-        loaded = {
-            ev.identifier: ev
-            for ev in events_db.get_history_events_internal(
-                cursor=cursor,
-                filter_query=HistoryEventFilterQuery.make(),
-            )
-        }
-    update_asset_movement_matched_event(
-        events_db=events_db,
-        asset_movement=loaded[int(wd_id)],  # type: ignore[arg-type]
-        fee_event=None,
-        matched_event=loaded[int(dep_id)],
-        is_deposit=False,
-    )
+    _match(database, wd_id, dep_id, is_deposit=False)
     assert process_cost_basis(database, database.msg_aggregator) is True
     with database.user_write() as write_cursor:
         write_cursor.execute(
@@ -3559,10 +3514,8 @@ def test_purge_matched_onchain_event_marks_surviving_movement_stale(
             where_bindings=(int(dep_id),),
         )
 
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(2))
     with database.conn.read_ctx() as cursor:
-        assert database.get_static_cache(
-            cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-        ) == str(_ts_ms(2))
         assert database.get_static_cache(
             cursor, DBCacheStatic.STALE_BALANCES_FROM_TS,
         ) == str(_ts_ms(2))
@@ -3708,7 +3661,6 @@ def test_all_ignored_swap_and_unpaired_swap_with_evm_gas_fee(database: DBHandler
     from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
     from rotkehlchen.chain.decoding.constants import CPT_GAS
     from rotkehlchen.constants.assets import A_USDC
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
 
     _add_rule(
         database,
@@ -3919,10 +3871,6 @@ def test_matched_transfer_edit_delete_ignore_unignore_invalidates_counterpart(
 ) -> None:
     """Editing, deleting, ignoring, or un-ignoring one leg of a matched transfer must
     invalidate cost basis back to the linked counterpart's timestamp (#12.3)."""
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
-    from rotkehlchen.history.events.structures.asset_movement import AssetMovement
-    from rotkehlchen.tasks.events import update_asset_movement_matched_event
-
     # Case A: Clock-skewed edit — wallet_receive(t=2) matched to kraken_spend(t=4), wallet_sell(t=3).  # noqa: E501
     kraken_buy = HistoryEvent(
         group_identifier='skew-kraken-buy',
@@ -3937,36 +3885,14 @@ def test_matched_transfer_edit_delete_ignore_unignore_invalidates_counterpart(
     )
     wallet_receive = _event(at=2, amount='1', event_type=HistoryEventType.RECEIVE)
     wallet_sell = _event(at=3, amount='1', event_type=HistoryEventType.SPEND)
-    kraken_spend = AssetMovement(
-        unique_id='skew-kraken-wd',
-        timestamp=_ts_ms(4),
-        location=LOCATION_KRAKEN,
-        location_label='Kraken',
-        event_subtype=HistoryEventSubType.SPEND,
-        asset=A_ETH,
-        amount=FVal(1),
-    )
+    kraken_spend = _asset_movement('skew-kraken-wd', at=4)
     _buy_id, recv_id, sell_id, spend_id = _process(
         database=database,
         method=CostBasisMethod.FIFO,
         events=[kraken_buy, wallet_receive, wallet_sell, kraken_spend],
     )
     events_db = DBHistoryEvents(database)
-    with database.conn.read_ctx() as cursor:
-        loaded = {
-            ev.identifier: ev
-            for ev in events_db.get_history_events_internal(
-                cursor=cursor,
-                filter_query=HistoryEventFilterQuery.make(),
-            )
-        }
-    update_asset_movement_matched_event(
-        events_db=events_db,
-        asset_movement=loaded[int(spend_id)],  # type: ignore[arg-type]
-        fee_event=None,
-        matched_event=loaded[int(recv_id)],
-        is_deposit=False,
-    )
+    loaded = _match(database, spend_id, recv_id, is_deposit=False)
     assert process_cost_basis(database, database.msg_aggregator) is True
 
     # Edit kraken_spend (t=4) amount: 1 -> 0.5; must mark stale back to wallet_receive (t=2).
@@ -3978,25 +3904,14 @@ def test_matched_transfer_edit_delete_ignore_unignore_invalidates_counterpart(
             event=edited_spend,
             mapping_state=HistoryMappingState.CUSTOMIZED,
         )
-    with database.conn.read_ctx() as cursor:
-        assert database.get_static_cache(
-            cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-        ) == str(_ts_ms(2))
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(2))
     assert process_cost_basis(database, database.msg_aggregator) is True
     # wallet_receive now received 0.5 ETH basis (500) across 1 ETH -> basis_per_unit = 500,
     # so wallet_sell at t=3 (price 2000) realizes 2000 - 500 = 1500.
     assert _spend_row(database, sell_id)[1] == FVal(1500)
 
     # Case B: Normal-order kraken_spend(t=5) -> wallet_receive(t=8) with intermediate checkpoint at t=7.  # noqa: E501
-    kraken_spend2 = AssetMovement(
-        unique_id='norm-kraken-wd',
-        timestamp=_ts_ms(5),
-        location=LOCATION_KRAKEN,
-        location_label='Kraken',
-        event_subtype=HistoryEventSubType.SPEND,
-        asset=A_ETH,
-        amount=FVal('0.5'),
-    )
+    kraken_spend2 = _asset_movement('norm-kraken-wd', at=5, amount='0.5')
     filler = _event(at=6, amount='0.1', event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR2)  # noqa: E501
     recv2_tx = make_evm_tx_hash()
     wallet_receive2 = _event(
@@ -4019,31 +3934,15 @@ def test_matched_transfer_edit_delete_ignore_unignore_invalidates_counterpart(
         events_db.add_history_event(write_cursor=write_cursor, event=filler)
         events_db.add_history_event(write_cursor=write_cursor, event=wallet_receive2_sibling)
         recv2_id = events_db.add_history_event(write_cursor=write_cursor, event=wallet_receive2)
-    with database.conn.read_ctx() as cursor:
-        loaded2 = {
-            ev.identifier: ev
-            for ev in events_db.get_history_events_internal(
-                cursor=cursor,
-                filter_query=HistoryEventFilterQuery.make(),
-            )
-        }
-    update_asset_movement_matched_event(
-        events_db=events_db,
-        asset_movement=loaded2[spend2_id],  # type: ignore[arg-type]
-        fee_event=None,
-        matched_event=loaded2[recv2_id],
-        is_deposit=False,
-    )
+    assert spend2_id is not None and recv2_id is not None
+    _match(database, spend2_id, recv2_id, is_deposit=False)
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         assert process_cost_basis(database, database.msg_aggregator) is True
 
     # Ignore wallet_receive2's group -> must mark stale at kraken_spend2 (t=5) & drop pending.
     with database.user_write() as write_cursor:
         database.add_to_ignored_action_ids(write_cursor, [wallet_receive2.group_identifier])
-    with database.conn.read_ctx() as cursor:
-        assert database.get_static_cache(
-            cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-        ) == str(_ts_ms(5))
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(5))
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         assert process_cost_basis(database, database.msg_aggregator) is True
     with database.conn.read_ctx() as cursor:
@@ -4056,10 +3955,7 @@ def test_matched_transfer_edit_delete_ignore_unignore_invalidates_counterpart(
     # Un-ignore wallet_receive2's group -> must mark stale at t=5 and restore transfer_in basis.
     with database.user_write() as write_cursor:
         database.remove_from_ignored_action_ids(write_cursor, [wallet_receive2.group_identifier])
-    with database.conn.read_ctx() as cursor:
-        assert database.get_static_cache(
-            cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-        ) == str(_ts_ms(5))
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(5))
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         assert process_cost_basis(database, database.msg_aggregator) is True
     with database.conn.read_ctx() as cursor:
@@ -4070,12 +3966,8 @@ def test_matched_transfer_edit_delete_ignore_unignore_invalidates_counterpart(
     assert basis_source == ('transfer_in',)
 
     # Direct delete of wallet_receive2 (t=8) -> must mark stale at kraken_spend2 (t=5).
-    assert recv2_id is not None
     assert events_db.delete_history_events_by_identifier([recv2_id]) is None
-    with database.conn.read_ctx() as cursor:
-        assert database.get_static_cache(
-            cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-        ) == str(_ts_ms(5))
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(5))
     assert process_cost_basis(database, database.msg_aggregator) is True
     with database.conn.read_ctx() as cursor:
         latest_cp2 = cursor.execute(
@@ -4091,7 +3983,6 @@ def test_edited_dismiss_as_standalone_swap_reopens_and_skips_in_same_pass(
 ) -> None:
     """Editing a surviving leg of a `dismiss_as_standalone` incomplete swap must both reopen
     the issue and skip materializing standalone rows in the very same pass (#12.4)."""
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
 
     with database.user_write() as write_cursor:
         database.add_to_ignored_assets(write_cursor, A_DAI)
@@ -4153,8 +4044,7 @@ def test_edited_dismiss_as_standalone_swap_reopens_and_skips_in_same_pass(
     assert reopened.state == IssueState.OPEN
     assert 'resolution' not in reopened.payload
     assert reopened.payload['present_legs'][0]['amount'] == '0.5'
-    with database.conn.read_ctx() as cursor:
-        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) is None
+    assert _stale_cost_basis_from_ts(database) is None
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -4162,7 +4052,6 @@ def test_editing_event_asset_or_location_label_resolves_zombie_issue(database: D
     """Editing an event's location_label or asset while it still triggers the same issue kind
     must auto-resolve the superseded natural-key row instead of leaving a zombie OPEN issue (#12.5)."""  # noqa: E501
     from rotkehlchen.constants.assets import A_SOL
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
 
     (ev_id,) = _process(
         database=database,
@@ -4228,3 +4117,324 @@ def test_editing_event_asset_or_location_label_resolves_zombie_issue(database: D
     assert len(open_after_asset) == 1
     assert open_after_asset[0].event_identifier == int(ev_id)
     assert open_after_asset[0].asset == A_SOL.identifier
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_blocked_destination_matched_transfer_does_not_leak_pending_state(
+        database: DBHandler,
+) -> None:
+    """When a matched transfer's receive leg lands on a blocked destination bucket, its
+    `_pending_matched_transfers` entry must still be consumed rather than leaking into every
+    later checkpoint."""
+    kraken_buy = HistoryEvent(
+        group_identifier='blocked-dest-kraken-buy',
+        sequence_index=0,
+        timestamp=_ts_ms(1),
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal(2),
+    )
+    # Negative amount on wallet TEST_ADDR1 blocks that destination bucket before the transfer.
+    bad_wallet_ev = _event(at=2, amount='-1', event_type=HistoryEventType.RECEIVE)
+    kraken_wd = _asset_movement('blocked-dest-kraken-wd', at=3, amount=1)
+    wallet_dep = _event(at=4, amount='1', event_type=HistoryEventType.RECEIVE)
+    later_other_ev = _event(
+        at=5,
+        amount='1',
+        event_type=HistoryEventType.RECEIVE,
+        location_label=TEST_ADDR2,
+    )
+    _buy_id, _bad_id, wd_id, dep_id, other_id = _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[kraken_buy, bad_wallet_ev, kraken_wd, wallet_dep, later_other_ev],
+    )
+    _match(database, wd_id, dep_id, is_deposit=False)
+
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    # Source SPEND row and unrelated TEST_ADDR2 row materialized; blocked destination RECEIVE did not.  # noqa: E501
+    materialized_ids = {row[0] for row in _rows(database, 'event_identifier')}
+    assert int(wd_id) in materialized_ids
+    assert int(other_id) in materialized_ids
+    assert int(dep_id) not in materialized_ids
+
+    # Checkpoint after wallet_dep (t=4) and terminal checkpoint must not leak the pending transfer.
+    with database.conn.read_ctx() as cursor:
+        checkpoints = cursor.execute(
+            'SELECT timestamp, state FROM cost_basis_checkpoints ORDER BY timestamp',
+        ).fetchall()
+    assert len(checkpoints) > 0
+    for cp_ts, cp_state in checkpoints:
+        if cp_ts > _ts_ms(4):
+            assert json.loads(cp_state)['pending_matched_transfers'] == {}
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_unmatched_exchange_transfer_uses_movement_match_window(database: DBHandler) -> None:
+    """`_detect_unmatched_exchange_transfer_issues` must use `_get_movement_match_window` so
+    Krak transfers and legacy pre-2018 movements share the matcher's longer windows instead of
+    raising premature issues."""
+    from rotkehlchen.locations.constants import LOCATION_KRAK
+    from rotkehlchen.tasks.events import KRAK_TRANSFER_MATCH_WINDOW, LEGACY_EXCHANGE_MATCH_WINDOW
+
+    with database.user_write() as write_cursor:
+        database.set_settings(
+            settings=ModifiableDBSettings(asset_movement_time_range=60),
+            write_cursor=write_cursor,
+        )
+
+    krak_ts = _ts(1)
+    # 1) Krak transfer (900s window) vs regular Kraken movement (60s default window), both at t=1.
+    krak_move = _asset_movement(
+        'krak-window-wd',
+        at=1,
+        location=LOCATION_KRAK,
+        location_label='Krak',
+        extra_data={'krak_transfer': True},
+    )
+    kraken_move = _asset_movement('kraken-window-wd', at=1)
+
+    # At now = krak_ts + 300s (past 60s default, inside 900s Krak window):
+    # only the regular Kraken movement should emit UNMATCHED_EXCHANGE_TRANSFER.
+    with patch('rotkehlchen.tasks.cost_basis.ts_now', return_value=Timestamp(krak_ts + 300)):
+        krak_id, kraken_id = _process(
+            database=database,
+            method=CostBasisMethod.FIFO,
+            events=[krak_move, kraken_move],
+        )
+    manager = DataIssuesManager(database)
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER))
+    assert [issue.event_identifier for issue in issues] == [int(kraken_id)]
+
+    # Once now passes krak_ts + KRAK_TRANSFER_MATCH_WINDOW, the Krak transfer is flagged too.
+    with database.user_write() as write_cursor:
+        mark_stale_from_ts(write_cursor=write_cursor, from_ts=_ts_ms(1))
+    with patch(
+        'rotkehlchen.tasks.cost_basis.ts_now',
+        return_value=Timestamp(krak_ts + KRAK_TRANSFER_MATCH_WINDOW + 1),
+    ):
+        assert process_cost_basis(database, database.msg_aggregator) is True
+    issues_after = manager.list_issues(
+        DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER),
+    )
+    assert {issue.event_identifier for issue in issues_after} == {int(krak_id), int(kraken_id)}
+
+    # 2) Legacy pre-2018 movement gets LEGACY_EXCHANGE_MATCH_WINDOW (100h) instead of 60s.
+    legacy_ts = Timestamp(1_500_000_000)  # 2017-07-14
+    with database.user_write() as write_cursor:
+        legacy_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=_asset_movement(
+                'legacy-2017-wd',
+                timestamp=TimestampMS(legacy_ts * 1000),
+            ),
+        )
+    assert legacy_id is not None
+    with patch(
+        'rotkehlchen.tasks.cost_basis.ts_now',
+        return_value=Timestamp(legacy_ts + LEGACY_EXCHANGE_MATCH_WINDOW - 10),
+    ):
+        assert process_cost_basis(database, database.msg_aggregator) is True
+    assert legacy_id not in {
+        issue.event_identifier
+        for issue in manager.list_issues(
+            DataIssueFilters(kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER, state=IssueState.OPEN),
+        )
+    }
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_swap_with_earliest_leg_before_from_ts_auto_resolves_on_incremental_pass(
+        database: DBHandler,
+) -> None:
+    """Multi-timestamp swaps whose earliest leg precedes `from_ts` must still roll back `from_ts`,
+    materialize both legs, and auto-resolve their `INCOMPLETE_SWAP` issue (whose `ts_start` is the
+    earliest leg)."""
+    from rotkehlchen.constants.assets import A_USDC
+
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor, A_DAI)
+
+    # Case A: Swap with ETH spend at t=2 and ignored DAI receive at t=4, plus filler at t=3
+    # so a checkpoint exists between the two legs.
+    swap_a_group = 'multi-ts-swap-a'
+    _buy, spend_a, _filler, recv_a = _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[
+            _event(at=1, amount='5', event_type=HistoryEventType.RECEIVE),
+            HistoryEvent(
+                group_identifier=swap_a_group,
+                sequence_index=0,
+                timestamp=_ts_ms(2),
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=FVal(1),
+            ),
+            _event(at=3, amount='0.5', event_type=HistoryEventType.RECEIVE, location_label=TEST_ADDR2),  # noqa: E501
+            HistoryEvent(
+                group_identifier=swap_a_group,
+                sequence_index=1,
+                timestamp=_ts_ms(4),
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_DAI,
+                amount=FVal(3000),
+            ),
+        ],
+    )
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        with database.user_write() as write_cursor:
+            mark_stale_from_ts(write_cursor=write_cursor, from_ts=_ts_ms(1))
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    manager = DataIssuesManager(database)
+    issues_a = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
+    assert len(issues_a) == 1
+    assert issues_a[0].ts_start == _ts_ms(2)
+    assert issues_a[0].ts_end == _ts_ms(4)
+
+    # Edit only the later leg (t=4) from ignored DAI -> active USDC.
+    # edit_history_event sets STALE_COST_BASIS_FROM_TS = _ts_ms(4) (> ts_start = _ts_ms(2)).
+    events_db = DBHistoryEvents(database)
+    with database.conn.read_ctx() as cursor:
+        recv_a_ev = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(identifiers=[int(recv_a)]),
+        )[0]
+    recv_a_ev.asset = A_USDC
+    with database.user_write() as write_cursor:
+        events_db.edit_history_event(
+            write_cursor=write_cursor,
+            event=recv_a_ev,
+            mapping_state=HistoryMappingState.CUSTOMIZED,
+        )
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(4))
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    assert manager.get_issue(issues_a[0].id).state == IssueState.RESOLVED
+    assert {int(spend_a), int(recv_a)}.issubset({row[0] for row in _rows(database, 'event_identifier')})  # noqa: E501
+
+    # Case B: Unpaired ETH spend at t=5 (ts_start=ts_end=t=5), later fixed by adding its
+    # receive leg in the same group at t=7 (which marks stale at t=7 > t=5).
+    swap_b_group = 'multi-ts-swap-b'
+    with database.user_write() as write_cursor:
+        spend_b_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier=swap_b_group,
+                sequence_index=0,
+                timestamp=_ts_ms(5),
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=FVal(1),
+            ),
+        )
+    assert spend_b_id is not None
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    open_b = manager.list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP, state=IssueState.OPEN),
+    )
+    assert [issue.event_identifier for issue in open_b] == [spend_b_id]
+    assert open_b[0].ts_start == _ts_ms(5)
+
+    with database.user_write() as write_cursor:
+        recv_b_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier=swap_b_group,
+                sequence_index=1,
+                timestamp=_ts_ms(7),
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_USDC,
+                amount=FVal(5000),
+            ),
+        )
+    assert recv_b_id is not None
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(7))
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    assert manager.get_issue(open_b[0].id).state == IssueState.RESOLVED
+    assert manager.list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP, state=IssueState.OPEN),
+    ) == []
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_process_cost_basis_filters_standalone_ignored_assets_in_sql(
+        database: DBHandler,
+) -> None:
+    """Standalone ignored-asset events must be filtered out in SQL rather than loaded into Python,
+    while ignored swap legs sharing a group with an active event are still fetched so
+    `INCOMPLETE_SWAP` detection stays intact."""
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor, A_DAI)
+
+    swap_tx = make_evm_tx_hash()
+    loaded_ids: list[int] = []
+    original_get_internal = DBHistoryEvents.get_history_events_internal
+
+    def spy_get_internal(
+            self: DBHistoryEvents,
+            cursor: DBCursor,
+            filter_query: HistoryEventFilterQuery,
+            **kwargs: Any,
+    ) -> list[HistoryBaseEntry]:
+        result = original_get_internal(self, cursor=cursor, filter_query=filter_query, **kwargs)
+        loaded_ids.extend(ev.identifier for ev in result if ev.identifier is not None)
+        return result
+
+    with patch.object(DBHistoryEvents, 'get_history_events_internal', spy_get_internal):
+        eth_buy, spam_1, spam_2, swap_eth, swap_dai = _process(
+            database=database,
+            method=CostBasisMethod.FIFO,
+            events=[
+                _event(at=1, amount='2', event_type=HistoryEventType.RECEIVE),
+                _event(at=2, amount='100', asset=A_DAI, event_type=HistoryEventType.RECEIVE),
+                _event(at=3, amount='200', asset=A_DAI, event_type=HistoryEventType.RECEIVE),
+                _event(
+                    at=4,
+                    amount='1',
+                    asset=A_ETH,
+                    event_type=HistoryEventType.TRADE,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    tx_ref=swap_tx,
+                    sequence_index=0,
+                ),
+                _event(
+                    at=4,
+                    amount='4000',
+                    asset=A_DAI,
+                    event_type=HistoryEventType.TRADE,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    tx_ref=swap_tx,
+                    sequence_index=1,
+                ),
+            ],
+        )
+
+    assert int(spam_1) not in loaded_ids
+    assert int(spam_2) not in loaded_ids
+    assert {int(eth_buy), int(swap_eth), int(swap_dai)}.issubset(loaded_ids)
+
+    issues = DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+    assert len(issues) == 1
+    assert issues[0].event_identifier == int(swap_eth)
+    assert issues[0].payload['missing_or_excluded_reason'] == 'ignored_asset'
+    assert issues[0].payload['excluded_assets'] == [A_DAI.identifier]

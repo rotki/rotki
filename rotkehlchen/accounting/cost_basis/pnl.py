@@ -7,7 +7,14 @@ from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirecti
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.filtering import ALL_EVENTS_DATA_JOIN
+from rotkehlchen.db.filtering import (
+    ALL_EVENTS_DATA_JOIN,
+    DBAssetFilter,
+    DBExcludedLocationsFilter,
+    DBLocationFilter,
+    DBMultiStringFilter,
+    DBNestedFilter,
+)
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueState
@@ -21,7 +28,7 @@ from rotkehlchen.types import TimestampMS
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
-    from rotkehlchen.db.filtering import HistoryBaseEntryFilterQuery
+    from rotkehlchen.db.filtering import DBFilter, HistoryBaseEntryFilterQuery
 
 OPEN_ISSUE_STATES: Final = (
     IssueState.OPEN.value,
@@ -46,17 +53,61 @@ def _evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int |
     return int(ts_filter.to_ts)
 
 
+def _open_issue_scope_clauses(
+        filter_query: HistoryBaseEntryFilterQuery,
+) -> tuple[list[str], list[Any]]:
+    """Extract asset, location, and location_label scope predicates applicable to `data_issues`."""
+    if not filter_query.and_op:
+        return [], []
+
+    clauses: list[str] = []
+    bindings: list[Any] = []
+    for db_filter in filter_query.filters:
+        target: DBFilter | None = None
+        if (
+            (isinstance(db_filter, DBAssetFilter) and db_filter.asset_key == 'asset') or
+            isinstance(db_filter, DBLocationFilter | DBExcludedLocationsFilter) or
+            (
+                isinstance(db_filter, DBMultiStringFilter) and
+                db_filter.column in {'asset', 'location_label'}
+            )
+        ):
+            target = db_filter
+        elif isinstance(db_filter, DBNestedFilter) and not db_filter.and_op:
+            # Chain-specific queries wrap location_labels as `(location_label IN ... OR
+            # address IN ...)`; `data_issues` only has `location_label`.
+            target = next(
+                (
+                    sub for sub in db_filter.filters
+                    if isinstance(sub, DBMultiStringFilter) and sub.column == 'location_label'
+                ),
+                None,
+            )
+
+        if target is not None:
+            sub_clauses, sub_bindings = target.prepare()
+            clauses.extend(sub_clauses)
+            bindings.extend(sub_bindings)
+
+    return clauses, bindings
+
+
 def _query_open_issues_by_kind(
         cursor: DBCursor,
+        filter_query: HistoryBaseEntryFilterQuery,
         evaluated_through_ts: int | None,
 ) -> dict[str, int]:
-    """Count open/unresolved/auto-remediating issues with `ts_start <= evaluated_through_ts`."""
-    query = 'SELECT kind, COUNT(*) FROM data_issues WHERE state IN (?, ?, ?)'
+    """Count open/unresolved/auto-remediating issues matching `filter_query`'s asset/location
+    scope with `ts_start <= evaluated_through_ts`."""
+    clauses = ['state IN (?, ?, ?)']
     bindings: list[Any] = [*OPEN_ISSUE_STATES]
     if evaluated_through_ts is not None:
-        query += ' AND ts_start <= ?'
+        clauses.append('ts_start <= ?')
         bindings.append(evaluated_through_ts)
-    query += ' GROUP BY kind ORDER BY kind'
+    scope_clauses, scope_bindings = _open_issue_scope_clauses(filter_query)
+    clauses.extend(scope_clauses)
+    bindings.extend(scope_bindings)
+    query = f'SELECT kind, COUNT(*) FROM data_issues WHERE {" AND ".join(clauses)} GROUP BY kind ORDER BY kind'  # noqa: E501
     return {
         kind: count
         for kind, count in cursor.execute(query, bindings)
@@ -269,6 +320,7 @@ def query_realized_pnl(
 
         open_issues_by_kind = _query_open_issues_by_kind(
             cursor=cursor,
+            filter_query=filter_query,
             evaluated_through_ts=evaluated_through_ts,
         )
         num_unruled_events = _count_unruled_events(

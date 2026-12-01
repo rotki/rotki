@@ -49,6 +49,7 @@ from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HistoryEventLinkType
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
@@ -60,6 +61,7 @@ from rotkehlchen.history.data_issues.manager import (
     event_issue_key,
 )
 from rotkehlchen.history.data_issues.types import (
+    DataIssuePayload,
     IncompleteSwapIssuePayload,
     IncompleteSwapReason,
     MissingCostBasisIssuePayload,
@@ -83,6 +85,7 @@ from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.locations.constants import LOCATION_KRAKEN
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.events import (
+    _get_movement_match_window,
     _should_auto_ignore_movement,
     get_unmatched_asset_movements,
 )
@@ -137,12 +140,37 @@ COST_BASIS_BATCH_SIZE: Final = 500
 # Events walked between two checkpoints of the lots. Each one stores all lots still held, so
 # this trades the space they take for how many events a pass replays before what is stale.
 COST_BASIS_CHECKPOINT_INTERVAL: Final = 10_000
+COST_BASIS_ISSUE_KINDS: Final = (
+    IssueKind.INVALID_EVENT_AMOUNT,
+    IssueKind.MISSING_PRICE,
+    IssueKind.MISSING_COST_BASIS,
+    IssueKind.INCOMPLETE_SWAP,
+)
 
 
 class _CostBasisInterruption(NamedTuple):
     """Timestamp and transient cause of an early stop in cost basis processing."""
     at: TimestampMS
     reason: FailureCause
+
+
+class _PendingIssue(NamedTuple):
+    """A data issue collected during a cost-basis pass, awaiting DB write."""
+    kind: IssueKind
+    bucket: Bucket
+    ts_start: TimestampMS
+    ts_end: TimestampMS
+    payload: DataIssuePayload
+
+
+def _bucket_issue_key(bucket: Bucket, event_identifier: int) -> EventIssueKey:
+    return event_issue_key(
+        location=bucket.location,
+        location_label=bucket.location_label,
+        protocol=bucket.protocol,
+        asset=bucket.asset,
+        event_identifier=event_identifier,
+    )
 
 
 def _swap_leg_direction(
@@ -251,14 +279,10 @@ class _CostBasisPass:
         self.rows: list[CostBasisRow] = []
         self.blocked_buckets: set[Bucket] = set()
         self.invalid_amount_event_ids: set[int] = set()
-        self.invalid_amount_issue_keys: set[EventIssueKey] = set()
-        self.invalid_amount_issues: list[tuple[Bucket, HistoryBaseEntry]] = []
-        self.missing_price_issue_keys: set[EventIssueKey] = set()
-        self.missing_price_issues: list[tuple[Bucket, HistoryBaseEntry, MissingPriceIssuePayload]] = []  # noqa: E501
-        self.missing_cost_basis_issue_keys: set[EventIssueKey] = set()
-        self.missing_cost_basis_issues: list[tuple[Bucket, HistoryBaseEntry, MissingCostBasisIssuePayload]] = []  # noqa: E501
-        self.incomplete_swap_issue_keys: set[EventIssueKey] = set()
-        self.incomplete_swap_issues: list[_IncompleteSwapCandidate] = []
+        self.issue_keys: dict[IssueKind, set[EventIssueKey]] = {
+            kind: set() for kind in COST_BASIS_ISSUE_KINDS
+        }
+        self.pending_issues: list[_PendingIssue] = []
         self._prices: dict[tuple[str, Timestamp], Price | None] = {}
         # What a swap gives to each of its sides, keyed by the identifier of the side's event.
         self._swap_basis: dict[int, tuple[FVal, BasisSource]] = {}
@@ -269,6 +293,28 @@ class _CostBasisPass:
         self._pending_matched_transfers: dict[int, tuple[FVal, list[ConsumedLot]]] = {}
         self.eth2 = Eth2StakingCostBasis(host=self, validator_types=validator_types)
 
+    def record_issue(
+            self,
+            kind: IssueKind,
+            bucket: Bucket,
+            event_identifier: int,
+            ts_start: TimestampMS,
+            payload: DataIssuePayload,
+            ts_end: TimestampMS | None = None,
+            *,
+            emit: bool = True,
+    ) -> None:
+        """Track an active cost-basis issue key and optionally queue it for writing."""
+        self.issue_keys[kind].add(_bucket_issue_key(bucket, event_identifier))
+        if emit:
+            self.pending_issues.append(_PendingIssue(
+                kind=kind,
+                bucket=bucket,
+                ts_start=ts_start,
+                ts_end=ts_start if ts_end is None else ts_end,
+                payload=payload,
+            ))
+
     def record_missing_price(
             self,
             event: HistoryBaseEntry,
@@ -278,24 +324,19 @@ class _CostBasisPass:
     ) -> None:
         """Record a `MISSING_PRICE` data issue candidate for an unpriced cost-basis event."""
         assert event.identifier is not None
-        self.missing_price_issue_keys.add(event_issue_key(
-            location=bucket.location,
-            location_label=bucket.location_label,
-            protocol=bucket.protocol,
-            asset=bucket.asset,
+        self.record_issue(
+            kind=IssueKind.MISSING_PRICE,
+            bucket=bucket,
             event_identifier=event.identifier,
-        ))
-        self.missing_price_issues.append((
-            bucket,
-            event,
-            MissingPriceIssuePayload(
+            ts_start=event.timestamp,
+            payload=MissingPriceIssuePayload(
                 event_identifier=event.identifier,
                 group_identifier=event.group_identifier,
                 to_asset=self.profit_currency.identifier,
                 amount=str(event.amount if amount is None else amount),
                 direction=direction,
             ),
-        ))
+        )
 
     def record_missing_cost_basis(
             self,
@@ -309,17 +350,12 @@ class _CostBasisPass:
         if uncovered <= ZERO:
             return
         assert event.identifier is not None
-        self.missing_cost_basis_issue_keys.add(event_issue_key(
-            location=bucket.location,
-            location_label=bucket.location_label,
-            protocol=bucket.protocol,
-            asset=bucket.asset,
+        self.record_issue(
+            kind=IssueKind.MISSING_COST_BASIS,
+            bucket=bucket,
             event_identifier=event.identifier,
-        ))
-        self.missing_cost_basis_issues.append((
-            bucket,
-            event,
-            MissingCostBasisIssuePayload(
+            ts_start=event.timestamp,
+            payload=MissingCostBasisIssuePayload(
                 event_identifier=event.identifier,
                 group_identifier=event.group_identifier,
                 requested_amount=str(requested_amount),
@@ -327,19 +363,7 @@ class _CostBasisPass:
                 uncovered_amount=str(uncovered),
                 fallback_basis='0',
             ),
-        ))
-
-    def record_incomplete_swap_candidate(self, candidate: _IncompleteSwapCandidate) -> None:
-        """Record a prebuilt `INCOMPLETE_SWAP` issue candidate."""
-        anchor_bucket, ts_start, ts_end, payload = candidate
-        self.incomplete_swap_issue_keys.add(event_issue_key(
-            location=anchor_bucket.location,
-            location_label=anchor_bucket.location_label,
-            protocol=anchor_bucket.protocol,
-            asset=anchor_bucket.asset,
-            event_identifier=payload['event_identifier'],
-        ))
-        self.incomplete_swap_issues.append((anchor_bucket, ts_start, ts_end, payload))
+        )
 
     def get_price(self, asset: Asset, timestamp: Timestamp) -> Price | None:
         """The price of the asset in the profit currency, or None if no oracle knows it.
@@ -515,6 +539,44 @@ class _CostBasisPass:
             self.method,
         ))
 
+    def _deposit_moved_lots(
+            self,
+            destination: Bucket,
+            moved: list[ConsumedLot],
+            source_amount: FVal,
+            dest_amount: FVal,
+            received: HistoryBaseEntry,
+            *,
+            record_missing_for: tuple[HistoryBaseEntry, Bucket] | None = None,
+    ) -> tuple[list[str], FVal]:
+        """Deposit extracted lots into `destination`, adding a zero-basis lot for any shortfall."""
+        ratio = (
+            ONE if dest_amount == source_amount or source_amount <= ZERO
+            else dest_amount / source_amount
+        )
+        self.lots.deposit_lots(destination=destination, moved=moved, ratio=ratio)
+        lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
+        covered = sum((entry.amount for entry in moved), start=ZERO)
+        if (unknown_amount := source_amount - covered) > ZERO:
+            if record_missing_for is not None:
+                spend_event, issue_bucket = record_missing_for
+                self.record_missing_cost_basis(
+                    event=spend_event,
+                    bucket=issue_bucket,
+                    requested_amount=source_amount,
+                    covered_amount=covered,
+                )
+            lot_ids.append(lot_id := str(received.identifier))
+            self.lots.obtain(
+                bucket=destination,
+                lot_id=lot_id,
+                amount=unknown_amount * ratio,
+                basis_per_unit=ZERO,
+                timestamp=ts_ms_to_sec(received.timestamp),
+            )
+        basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
+        return lot_ids, basis
+
     def move_lots(
             self,
             event: HistoryBaseEntry,
@@ -527,37 +589,22 @@ class _CostBasisPass:
             issue_bucket: Bucket | None = None,
     ) -> tuple[list[ConsumedLot], list[str], FVal]:
         """Move lots between buckets, creating a zero-basis lot for any uncovered remainder."""
-        moved = self.lots.transfer(
+        moved = self.lots.extract(
             source=source,
-            destination=destination,
             asset=event.asset,
             amount=move_amount,
-            destination_amount=dest_amount,
             event=event,
         )
-        lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
-        covered = sum((entry.amount for entry in moved), start=ZERO)
-        if (unknown_amount := move_amount - covered) > ZERO:
-            if is_stale:
-                self.record_missing_cost_basis(
-                    event=event,
-                    bucket=source if issue_bucket is None else issue_bucket,
-                    requested_amount=move_amount,
-                    covered_amount=covered,
-                )
-            lot_ids.append(lot_id := str(received.identifier))
-            scaled_unknown = (
-                unknown_amount if dest_amount == move_amount
-                else unknown_amount * dest_amount / move_amount
-            )
-            self.lots.obtain(
-                bucket=destination,
-                lot_id=lot_id,
-                amount=scaled_unknown,
-                basis_per_unit=ZERO,
-                timestamp=ts_ms_to_sec(received.timestamp),
-            )
-        basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
+        lot_ids, basis = self._deposit_moved_lots(
+            destination=destination,
+            moved=moved,
+            source_amount=move_amount,
+            dest_amount=dest_amount,
+            received=received,
+            record_missing_for=(
+                (event, source if issue_bucket is None else issue_bucket) if is_stale else None
+            ),
+        )
         return moved, lot_ids, basis
 
     def transfer(
@@ -889,26 +936,18 @@ class _CostBasisPass:
             self,
             event: HistoryBaseEntry,
             destination: Bucket,
-            timestamp: Timestamp,
             is_stale: bool,
     ) -> None:
         """Deposit lots buffered by the matched exchange transfer's spend leg into destination."""
         assert event.identifier is not None
         spend_amount, moved = self._pending_matched_transfers.pop(event.identifier)
-        ratio = event.amount / spend_amount if spend_amount > ZERO else ONE
-        self.lots.deposit_lots(destination=destination, moved=moved, ratio=ratio)
-        lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
-        covered = sum((entry.amount for entry in moved), start=ZERO)
-        if (unknown_amount := spend_amount - covered) > ZERO:
-            lot_ids.append(lot_id := str(event.identifier))
-            self.lots.obtain(
-                bucket=destination,
-                lot_id=lot_id,
-                amount=unknown_amount * ratio,
-                basis_per_unit=ZERO,
-                timestamp=timestamp,
-            )
-        basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
+        lot_ids, basis = self._deposit_moved_lots(
+            destination=destination,
+            moved=moved,
+            source_amount=spend_amount,
+            dest_amount=event.amount,
+            received=event,
+        )
         if is_stale:
             self.add_row(
                 event=event,
@@ -1138,6 +1177,7 @@ class _CostBasisPass:
         if event.identifier is not None:  # a side that is not applied leaves its pairing state
             self._swap_basis.pop(event.identifier, None)
             self._swap_proceeds.pop(event.identifier, None)
+            self._pending_matched_transfers.pop(event.identifier, None)
 
     def _apply(
             self,
@@ -1170,15 +1210,17 @@ class _CostBasisPass:
                 if bucket not in self.blocked_buckets:
                     self.blocked_buckets.add(bucket)
                     self.invalid_amount_event_ids.add(event.identifier)
-                    self.invalid_amount_issue_keys.add(event_issue_key(
-                        location=bucket.location,
-                        location_label=bucket.location_label,
-                        protocol=bucket.protocol,
-                        asset=bucket.asset,
+                    self.record_issue(
+                        kind=IssueKind.INVALID_EVENT_AMOUNT,
+                        bucket=bucket,
                         event_identifier=event.identifier,
-                    ))
-                    if is_stale:
-                        self.invalid_amount_issues.append((bucket, event))
+                        ts_start=event.timestamp,
+                        payload={
+                            'event_identifier': event.identifier,
+                            'amount': str(event.amount),
+                        },
+                        emit=is_stale,
+                    )
             if (
                 isinstance(event, EthDepositEvent | EthWithdrawalEvent) and
                 event.validator_index != UNKNOWN_VALIDATOR_INDEX
@@ -1250,7 +1292,6 @@ class _CostBasisPass:
                     self._apply_matched_transfer_receive(
                         event=event,
                         destination=bucket,
-                        timestamp=timestamp,
                         is_stale=is_stale,
                     )
                     return
@@ -1445,78 +1486,31 @@ def _write_cost_basis_issues(
         database: DBHandler,
         cost_basis_pass: _CostBasisPass,
 ) -> None:
-    """Flush all pending data issues collected by `cost_basis_pass` and clear its buffers."""
-    if (
-        len(cost_basis_pass.invalid_amount_issues) == 0 and
-        len(cost_basis_pass.missing_price_issues) == 0 and
-        len(cost_basis_pass.missing_cost_basis_issues) == 0 and
-        len(cost_basis_pass.incomplete_swap_issues) == 0
-    ):
+    """Flush all pending data issues collected by `cost_basis_pass` and clear its buffer."""
+    if len(cost_basis_pass.pending_issues) == 0:
         return
 
     issues_manager = DataIssuesManager(database)
-    for bucket, event in cost_basis_pass.invalid_amount_issues:
-        assert event.identifier is not None
+    for pending in cost_basis_pass.pending_issues:
         issues_manager.write_issue(
-            kind=IssueKind.INVALID_EVENT_AMOUNT,
-            location=bucket.location,
-            location_label=bucket.location_label,
-            protocol=bucket.protocol,
-            asset=bucket.asset,
-            payload={
-                'event_identifier': event.identifier,
-                'amount': str(event.amount),
-            },
-            ts_start=event.timestamp,
-            ts_end=event.timestamp,
+            kind=pending.kind,
+            location=pending.bucket.location,
+            location_label=pending.bucket.location_label,
+            protocol=pending.bucket.protocol,
+            asset=pending.bucket.asset,
+            payload=pending.payload,
+            ts_start=pending.ts_start,
+            ts_end=pending.ts_end,
         )
-        log.warning(
-            'Invalid event amount %s for %s at event %s. Skipping %s for cost basis.',
-            event.amount,
-            event.asset.identifier,
-            event.identifier,
-            bucket,
-        )
-    cost_basis_pass.invalid_amount_issues = []
-
-    for bucket, event, missing_price_payload in cost_basis_pass.missing_price_issues:
-        issues_manager.write_issue(
-            kind=IssueKind.MISSING_PRICE,
-            location=bucket.location,
-            location_label=bucket.location_label,
-            protocol=bucket.protocol,
-            asset=bucket.asset,
-            payload=missing_price_payload,
-            ts_start=event.timestamp,
-            ts_end=event.timestamp,
-        )
-    cost_basis_pass.missing_price_issues = []
-
-    for bucket, event, missing_basis_payload in cost_basis_pass.missing_cost_basis_issues:
-        issues_manager.write_issue(
-            kind=IssueKind.MISSING_COST_BASIS,
-            location=bucket.location,
-            location_label=bucket.location_label,
-            protocol=bucket.protocol,
-            asset=bucket.asset,
-            payload=missing_basis_payload,
-            ts_start=event.timestamp,
-            ts_end=event.timestamp,
-        )
-    cost_basis_pass.missing_cost_basis_issues = []
-
-    for bucket, ts_start, ts_end, incomplete_swap_payload in cost_basis_pass.incomplete_swap_issues:  # noqa: E501
-        issues_manager.write_issue(
-            kind=IssueKind.INCOMPLETE_SWAP,
-            location=bucket.location,
-            location_label=bucket.location_label,
-            protocol=bucket.protocol,
-            asset=bucket.asset,
-            payload=incomplete_swap_payload,
-            ts_start=ts_start,
-            ts_end=ts_end,
-        )
-    cost_basis_pass.incomplete_swap_issues = []
+        if pending.kind == IssueKind.INVALID_EVENT_AMOUNT:
+            log.warning(
+                'Invalid event amount %s for %s at event %s. Skipping %s for cost basis.',
+                pending.payload.get('amount'),
+                pending.bucket.asset,
+                pending.payload.get('event_identifier'),
+                pending.bucket,
+            )
+    cost_basis_pass.pending_issues = []
 
 
 def _resolve_cost_basis_issues(
@@ -1527,30 +1521,13 @@ def _resolve_cost_basis_issues(
 ) -> None:
     """Resolve unseen cost-basis data issues in the committed `[from_ts, to_ts)` window."""
     issues_manager = DataIssuesManager(database)
-    issues_manager.resolve_event_issues_except(
-        kind=IssueKind.INVALID_EVENT_AMOUNT,
-        still_active_keys=cost_basis_pass.invalid_amount_issue_keys,
-        from_ts=from_ts,
-        to_ts=to_ts,
-    )
-    issues_manager.resolve_event_issues_except(
-        kind=IssueKind.MISSING_PRICE,
-        still_active_keys=cost_basis_pass.missing_price_issue_keys,
-        from_ts=from_ts,
-        to_ts=to_ts,
-    )
-    issues_manager.resolve_event_issues_except(
-        kind=IssueKind.MISSING_COST_BASIS,
-        still_active_keys=cost_basis_pass.missing_cost_basis_issue_keys,
-        from_ts=from_ts,
-        to_ts=to_ts,
-    )
-    issues_manager.resolve_event_issues_except(
-        kind=IssueKind.INCOMPLETE_SWAP,
-        still_active_keys=cost_basis_pass.incomplete_swap_issue_keys,
-        from_ts=from_ts,
-        to_ts=to_ts,
-    )
+    for kind, active_keys in cost_basis_pass.issue_keys.items():
+        issues_manager.resolve_event_issues_except(
+            kind=kind,
+            still_active_keys=active_keys,
+            from_ts=from_ts,
+            to_ts=to_ts,
+        )
 
 
 def _load_standalone_swap_resolutions(cursor: DBCursor) -> _StandaloneSwapResolutions:
@@ -1591,13 +1568,7 @@ def _matches_standalone_swap_resolution(
 ) -> bool:
     """Whether `candidate` still matches an unchanged confirmed `dismiss_as_standalone` issue."""
     anchor_bucket, ts_start, ts_end, payload = candidate
-    key = event_issue_key(
-        location=anchor_bucket.location,
-        location_label=anchor_bucket.location_label,
-        protocol=anchor_bucket.protocol,
-        asset=anchor_bucket.asset,
-        event_identifier=payload['event_identifier'],
-    )
+    key = _bucket_issue_key(anchor_bucket, payload['event_identifier'])
     return standalone_resolutions.get(key) == (ts_start, ts_end, dict(payload))
 
 
@@ -1757,7 +1728,15 @@ def _handle_ignored_swap_slice(
         any(ev.timestamp >= cost_basis_pass.from_ts for ev in slice_events)
     )
     if slice_is_stale and candidate is not None:
-        cost_basis_pass.record_incomplete_swap_candidate(candidate)
+        anchor_bucket, ts_start, ts_end, payload = candidate
+        cost_basis_pass.record_issue(
+            kind=IssueKind.INCOMPLETE_SWAP,
+            bucket=anchor_bucket,
+            event_identifier=payload['event_identifier'],
+            ts_start=ts_start,
+            ts_end=ts_end,
+            payload=payload,
+        )
 
     is_confirmed_standalone = (
         candidate is not None and
@@ -1820,7 +1799,15 @@ def _prepare_events_and_matches(
                 excluded_assets=[],
                 treat_eth2_as_eth=treat_eth2_as_eth,
             )) is not None:
-                cost_basis_pass.record_incomplete_swap_candidate(candidate)
+                anchor_bucket, ts_start, ts_end, payload = candidate
+                cost_basis_pass.record_issue(
+                    kind=IssueKind.INCOMPLETE_SWAP,
+                    bucket=anchor_bucket,
+                    event_identifier=payload['event_identifier'],
+                    ts_start=ts_start,
+                    ts_end=ts_end,
+                    payload=payload,
+                )
 
         for slice_events in basis_transfer_slices:
             if any(ev.asset.identifier in ignored_asset_ids for ev in slice_events):
@@ -1911,7 +1898,6 @@ def _detect_unmatched_exchange_transfer_issues(
     unmatched_movements, _fee_events = get_unmatched_asset_movements(database=database)
     issues_manager = DataIssuesManager(database=database)
     now_ms = ts_sec_to_ms(ts_now())
-    grace_window_ms = asset_movement_time_range * 1000
     unmatched_keys: set[EventIssueKey] = set()
     for movement in unmatched_movements:
         if (
@@ -1924,6 +1910,10 @@ def _detect_unmatched_exchange_transfer_issues(
             movement.event_subtype not in {HistoryEventSubType.SPEND, HistoryEventSubType.RECEIVE}
         ):
             continue
+        grace_window_ms = _get_movement_match_window(
+            asset_movement=movement,
+            default_match_window=asset_movement_time_range,
+        ) * 1000
         if now_ms < movement.timestamp + grace_window_ms:
             continue  # grace window so we don't race the automatic matcher
 
@@ -2120,6 +2110,37 @@ def _record_failure(
             )
 
 
+def _earliest_straddling_group_ts(
+        cursor: DBCursor,
+        from_ts: TimestampMS,
+) -> TimestampMS | None:
+    """Return the earliest timestamp before `from_ts` belonging to a group with legs at or after
+    `from_ts`, or to a non-terminal `INCOMPLETE_SWAP` spanning across `from_ts`.
+    """
+    candidates: list[TimestampMS] = []
+    if (group_row := cursor.execute(
+        'SELECT MIN(earlier.timestamp) FROM history_events AS earlier '
+        'WHERE earlier.timestamp < ? AND earlier.group_identifier IN ('
+        'SELECT DISTINCT group_identifier FROM history_events WHERE timestamp >= ?)',
+        (from_ts, from_ts),
+    ).fetchone()) is not None and group_row[0] is not None:
+        candidates.append(TimestampMS(group_row[0]))
+    if (issue_row := cursor.execute(
+        'SELECT MIN(ts_start) FROM data_issues '
+        'WHERE kind = ? AND state IN (?, ?, ?) AND ts_start < ? AND ts_end >= ?',
+        (
+            IssueKind.INCOMPLETE_SWAP.value,
+            IssueState.OPEN.value,
+            IssueState.AUTO_REMEDIATING.value,
+            IssueState.UNRESOLVED.value,
+            from_ts,
+            from_ts,
+        ),
+    ).fetchone()) is not None and issue_row[0] is not None:
+        candidates.append(TimestampMS(issue_row[0]))
+    return min(candidates, default=None)
+
+
 @skip_if_running
 def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) -> bool:
     """Materialize the cost basis of the history events that are stale.
@@ -2173,6 +2194,13 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             ).fetchone() is None
         ):
             from_ts = unprocessed_from_ts
+            # Roll back `from_ts` when a multi-timestamp group or open INCOMPLETE_SWAP straddles
+            # `from_ts`, so checkpointing, row replacement, and windowed auto-resolution (which
+            # filters on `ts_start >= from_ts`) all cover the group's earliest leg.
+            while (
+                earlier_ts := _earliest_straddling_group_ts(cursor=cursor, from_ts=from_ts)
+            ) is not None and earlier_ts < from_ts:
+                from_ts = earlier_ts
 
         cost_basis_pass = _CostBasisPass(
             settings=settings,
@@ -2215,6 +2243,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 )
             }
 
+        events_db = DBHistoryEvents(database)
         event_filter = HistoryEventFilterQuery.make(
             order_by_rules=[
                 ('timestamp', True),
@@ -2222,17 +2251,53 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 ('sequence_index', True),
                 ('history_events_identifier', True),
             ],
-            exclude_ignored_assets=False,
+            exclude_ignored_assets=True,
             exclude_ignored_actions=True,
             exclude_untracked_withdrawals=True,
         )
         if start_ts != 0:
             event_filter.timestamp_filter.from_ts = Timestamp(start_ts)
             event_filter.timestamp_filter.scaling_factor = None
-        raw_events = DBHistoryEvents(database).get_history_events_internal(
+        raw_events = events_db.get_history_events_internal(
             cursor=cursor,
             filter_query=event_filter,
         )
+        # Only pull ignored-asset legs that share a group with a non-ignored event, so standalone
+        # ignored spam tokens are filtered out in SQL instead of deserialized into Python.
+        if len(ignored_asset_ids) > 0 and len(raw_events) > 0:
+            ignored_sibling_ids: list[int] = []
+            active_groups = list({ev.group_identifier for ev in raw_events})
+            for chunk, placeholders in get_query_chunks(data=active_groups):
+                sibling_query = (
+                    'SELECT identifier FROM history_events '
+                    f'WHERE ignored = 1 AND group_identifier IN ({placeholders})'
+                )
+                sibling_params: list[Any] = list(chunk)
+                if start_ts != 0:
+                    sibling_query += ' AND timestamp >= ?'
+                    sibling_params.append(start_ts)
+                ignored_sibling_ids.extend(
+                    row[0] for row in cursor.execute(sibling_query, sibling_params)
+                )
+            if len(ignored_sibling_ids) > 0:
+                for id_chunk, _placeholders in get_query_chunks(data=ignored_sibling_ids):
+                    raw_events.extend(events_db.get_history_events_internal(
+                        cursor=cursor,
+                        filter_query=HistoryEventFilterQuery.make(
+                            identifiers=list(id_chunk),
+                            exclude_ignored_assets=False,
+                            exclude_ignored_actions=True,
+                            exclude_untracked_withdrawals=True,
+                        ),
+                    ))
+                raw_events.sort(
+                    key=lambda ev: (
+                        ev.timestamp,
+                        ev.group_identifier,
+                        ev.sequence_index,
+                        ev.identifier or 0,
+                    ),
+                )
 
     treat_eth2_as_eth = settings.treat_eth2_as_eth
     events, matched_spend_to_receive = _prepare_events_and_matches(

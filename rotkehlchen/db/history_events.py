@@ -565,6 +565,31 @@ class DBHistoryEvents:
             result=write_cursor.execute(query, bindings),
         )
 
+    @staticmethod
+    def get_min_linked_movement_timestamp(
+            cursor: DBCursor,
+            target_where_clause: str,
+            target_bindings: Sequence[Any],
+    ) -> TimestampMS | None:
+        """Return the earliest timestamp of any `ASSET_MOVEMENT_MATCH` counterpart linked to
+        `history_events` rows matching `target_where_clause` (aliased as `target`), or None.
+        """
+        if not is_accounting_update_enabled():
+            return None
+        row = cursor.execute(
+            'SELECT MIN(other.timestamp) '
+            'FROM history_events target '
+            'JOIN history_event_links l '
+            'ON l.link_type = ? AND '
+            '(l.left_event_id = target.identifier OR l.right_event_id = target.identifier) '
+            'JOIN history_events other '
+            'ON other.identifier = CASE WHEN l.left_event_id = target.identifier '
+            'THEN l.right_event_id ELSE l.left_event_id END '
+            f'WHERE {target_where_clause}',
+            (HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(), *target_bindings),
+        ).fetchone()
+        return TimestampMS(row[0]) if row is not None and row[0] is not None else None
+
     def delete_events_and_track(
             self,
             write_cursor: DBCursor,
@@ -576,20 +601,13 @@ class DBHistoryEvents:
 
         Returns the number of rows deleted.
         """
-        linked_min_ts: TimestampMS | None = None
-        if is_accounting_update_enabled() and (linked_row := write_cursor.execute(
-            'SELECT MIN(other.timestamp) '
-            'FROM history_events target '
-            'JOIN history_event_links l '
-            'ON l.link_type = ? AND '
-            '(l.left_event_id = target.identifier OR l.right_event_id = target.identifier) '
-            'JOIN history_events other '
-            'ON other.identifier = CASE WHEN l.left_event_id = target.identifier '
-            'THEN l.right_event_id ELSE l.left_event_id END '
-            f'WHERE target.identifier IN (SELECT identifier FROM history_events {where_clause})',
-            (HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(), *where_bindings),
-        ).fetchone()) is not None and linked_row[0] is not None:
-            linked_min_ts = TimestampMS(linked_row[0])
+        linked_min_ts = self.get_min_linked_movement_timestamp(
+            cursor=write_cursor,
+            target_where_clause=(
+                f'target.identifier IN (SELECT identifier FROM history_events {where_clause})'
+            ),
+            target_bindings=where_bindings,
+        )
 
         deleted_ids, timestamps, group_ids, accounts = [], [], set(), set()
         if len(rows := write_cursor.execute(
@@ -1256,23 +1274,12 @@ class DBHistoryEvents:
                 ).fetchone()
                 if row is not None and row[0] is not None:
                     min_ts = min(min_ts, row[0])
-        if (
-            is_accounting_update_enabled() and
-            (linked_row := write_cursor.execute(
-                'SELECT MIN(other.timestamp) FROM history_event_links l '
-                'JOIN history_events other ON other.identifier = '
-                'CASE WHEN l.left_event_id = ? THEN l.right_event_id ELSE l.left_event_id END '
-                'WHERE l.link_type = ? AND (l.left_event_id = ? OR l.right_event_id = ?)',
-                (
-                    event.identifier,
-                    HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
-                    event.identifier,
-                    event.identifier,
-                ),
-            ).fetchone()) is not None and
-            linked_row[0] is not None
-        ):
-            min_ts = min(min_ts, linked_row[0])
+        if (linked_ts := self.get_min_linked_movement_timestamp(
+            cursor=write_cursor,
+            target_where_clause='target.identifier = ?',
+            target_bindings=(event.identifier,),
+        )) is not None:
+            min_ts = min(min_ts, linked_ts)
         self._mark_events_modified(write_cursor=write_cursor, timestamp=min_ts)
 
     @staticmethod

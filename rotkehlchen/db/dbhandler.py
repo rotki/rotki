@@ -81,7 +81,6 @@ from rotkehlchen.db.constants import (
     OKX_LOCATION_KEY,
     SQL_VARIABLE_CHUNK_SIZE,
     USER_CREDENTIAL_MAPPING_KEYS,
-    HistoryEventLinkType,
     HistoryMappingState,
 )
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
@@ -1952,7 +1951,6 @@ class DBHandler:
         if is_accounting_update_enabled() is False or len(group_identifiers) == 0:
             return
 
-        link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
         timestamps: list[TimestampMS] = []
         for chunk, placeholders in get_query_chunks(data=group_identifiers):
             if (row := write_cursor.execute(
@@ -1960,19 +1958,12 @@ class DBHandler:
                 chunk,
             ).fetchone()) is not None and row[0] is not None:
                 timestamps.append(TimestampMS(row[0]))
-            if (linked_row := write_cursor.execute(
-                'SELECT MIN(other.timestamp) '
-                'FROM history_events target '
-                'JOIN history_event_links l '
-                'ON l.link_type = ? AND '
-                '(l.left_event_id = target.identifier OR l.right_event_id = target.identifier) '
-                'JOIN history_events other '
-                'ON other.identifier = CASE WHEN l.left_event_id = target.identifier '
-                'THEN l.right_event_id ELSE l.left_event_id END '
-                f'WHERE target.group_identifier IN ({placeholders})',
-                (link_type, *chunk),
-            ).fetchone()) is not None and linked_row[0] is not None:
-                timestamps.append(TimestampMS(linked_row[0]))
+            if (linked_ts := DBHistoryEvents.get_min_linked_movement_timestamp(
+                cursor=write_cursor,
+                target_where_clause=f'target.group_identifier IN ({placeholders})',
+                target_bindings=chunk,
+            )) is not None:
+                timestamps.append(linked_ts)
         if (min_ts := min(timestamps, default=None)) is not None:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=min_ts, include_balances=False)
 
