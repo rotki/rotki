@@ -7,7 +7,9 @@ import { computed, ref, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { AssetValueDisplay, FiatDisplay, ValueDisplay } from '@/modules/assets/amount-display/components';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
-import { isEvmNativeToken } from '@/modules/assets/types';
+import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
+import { useAssetSpamEstimates } from '@/modules/assets/spam/use-asset-spam-estimate';
+import { type AssetDisplay, isEvmNativeToken } from '@/modules/assets/types';
 import BalanceTopProtocols from '@/modules/balances/protocols/BalanceTopProtocols.vue';
 import AssetRowDetails from '@/modules/balances/protocols/components/AssetRowDetails.vue';
 import { useAssetBalancesTable } from '@/modules/balances/use-asset-balances-table';
@@ -78,6 +80,18 @@ const {
   search,
 });
 const { isTotalPending, isValuePending } = useValuePending();
+
+/** Every balance, not just the searched or visible rows, so the request does not change as the user searches or scrolls. */
+const { mark } = useAssetSpamEstimates(() => balances.map(({ asset }) => asset));
+
+const NESTED_ASSET_DISPLAY: AssetDisplay = { dense: true, inline: true, size: '24px' };
+
+/** Keeps the shared display object for unmarked rows, so only a ringed row gets a fresh one. */
+function assetDisplay(asset: string): AssetDisplay | undefined {
+  const base = get(nested) ? NESTED_ASSET_DISPLAY : undefined;
+  const ring = mark(asset)?.ring;
+  return ring ? { ...base, ring } : base;
+}
 
 const isExpanded = (asset: string): boolean => get(expanded).some(row => row.asset === asset);
 
@@ -180,8 +194,18 @@ const panelTableProps = computed<Record<string, unknown>>(() => get(fillsPanel)
       <AssetDetails
         :asset="row.asset"
         :resolution="{ isCollectionParent: !!row.breakdown }"
-        :display="nested ? { dense: true, inline: true, size: '24px' } : undefined"
-      />
+        :display="assetDisplay(row.asset)"
+      >
+        <template
+          v-if="mark(row.asset)"
+          #title-suffix
+        >
+          <SpamLabel
+            :assessment="mark(row.asset)?.assessment"
+            :marked="mark(row.asset)?.marked"
+          />
+        </template>
+      </AssetDetails>
     </template>
     <template #item.perProtocol="{ row }">
       <BalanceTopProtocols
