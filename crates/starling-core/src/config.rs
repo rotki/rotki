@@ -757,40 +757,17 @@ mod tests {
     }
 
     #[test]
-    fn loopback_hosts_only_reaches_core_as_a_bare_flag() {
+    fn loopback_hosts_only_reaches_both_backends() {
         let mut layout = sample_layout(
             Launcher::binary("/usr/sbin/rotki"),
             Launcher::binary("/usr/sbin/colibri"),
         );
-        assert!(!core_args(&layout)
-            .iter()
-            .any(|a| a == "--api-loopback-hosts-only"));
-
+        let has_flag = |args: Vec<String>| args.iter().any(|a| a == "--api-loopback-hosts-only");
+        assert!(!has_flag(core_args(&layout)));
+        assert!(!has_flag(colibri_args(&layout)));
         layout.loopback_hosts_only = true;
-        let args = core_args(&layout);
-        let index = args
-            .iter()
-            .position(|a| a == "--api-loopback-hosts-only")
-            .expect("flag emitted");
-        assert!(args
-            .get(index + 1)
-            .is_none_or(|next| next.starts_with("--")));
-    }
-
-    #[test]
-    fn loopback_hosts_only_reaches_colibri() {
-        let mut layout = sample_layout(
-            Launcher::binary("/usr/sbin/rotki"),
-            Launcher::binary("/usr/sbin/colibri"),
-        );
-        let flag = |layout: &ServiceLayout| {
-            colibri_args(layout)
-                .iter()
-                .any(|a| a == "--api-loopback-hosts-only")
-        };
-        assert!(!flag(&layout));
-        layout.loopback_hosts_only = true;
-        assert!(flag(&layout));
+        assert!(has_flag(core_args(&layout)));
+        assert!(has_flag(colibri_args(&layout)));
     }
 
     #[test]

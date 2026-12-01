@@ -103,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let request_guard = Arc::new(request_guard::RequestGuard {
         loopback_hosts_only: parsed_args.api_loopback_hosts_only,
-        cors_patterns: cors_patterns.clone(),
+        cors_patterns,
     });
     if parsed_args.api_loopback_hosts_only {
         info!("Refusing requests whose Host is not a loopback name");
@@ -117,7 +117,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .put(api::configuration::set_configuration),
         )
         .route("/assets/icon", routing::get(api::icons::get_icon))
-        .route("/assets/icon", routing::head(api::icons::check_icon))
+        // HEAD queries icon sources and writes files, so a cross-site page may not
+        // send it. GET only reads, and `<img>` loads it without an Origin.
+        .route(
+            "/assets/icon",
+            routing::head(api::icons::check_icon).route_layer(
+                axum::middleware::from_fn_with_state(
+                    request_guard.clone(),
+                    request_guard::guard_cross_site_reads,
+                ),
+            ),
+        )
         .route(
             "/assets/collections",
             routing::get(api::globaldb_endpoints::assets_collections::query_collection_assets),
@@ -157,7 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Outermost, so a refused Host or a cross-site write never reaches the
         // session gate or a handler. See `request_guard` for the rules.
         .layer(axum::middleware::from_fn_with_state(
-            request_guard,
+            request_guard.clone(),
             request_guard::guard_requests,
         ))
         .with_state(state);
@@ -167,11 +177,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .allow_origin(AllowOrigin::predicate(
             move |origin: &HeaderValue, _request_parts: &RequestParts| {
                 if let Ok(origin_str) = origin.to_str() {
-                    // Check if the origin matches any of our glob patterns
-                    for pattern in &cors_patterns {
-                        if pattern.matches(origin_str) {
-                            return true;
-                        }
+                    if request_guard::origin_matches_cors(origin_str, &request_guard.cors_patterns)
+                    {
+                        return true;
                     }
                     error!("Origin {} did not match any CORS patterns", origin_str);
                 }

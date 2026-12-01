@@ -2,15 +2,18 @@
 //!
 //! CORS only decides whether a page may *read* a response. A simple request (a form
 //! POST, a `no-cors` fetch, an `<img>`) still runs the handler, and a DNS-rebinding
-//! page is same-origin with whatever `Host` it sends. So, on the stateful routes:
+//! page is same-origin with whatever `Host` it sends. So:
 //!
-//! - with `--api-loopback-hosts-only` (the desktop app), a `Host` that is not a
-//!   loopback name is refused;
-//! - a non-GET request carrying an `Origin` that is neither a configured CORS origin
-//!   nor this API's own host is refused;
-//! - a cross-site `HEAD /assets/icon`, which queries icon sources and writes files, is
-//!   refused unless its `Origin` is allowed. The frontend sends it with `fetch`, which
-//!   carries an `Origin`; `GET /assets/icon` is left alone because `<img>` loads it.
+//! - [`guard_requests`], on every stateful route: with `--api-loopback-hosts-only`
+//!   (the desktop app) a `Host` that is not a loopback name is refused, and a non-GET
+//!   request carrying an `Origin` that is neither a configured CORS origin nor this
+//!   API's own host is refused;
+//! - [`guard_cross_site_reads`], on a GET or HEAD route with side effects: a
+//!   cross-site browser request is refused unless its `Origin` is allowed. The
+//!   frontend calls such routes with `fetch`, which carries an `Origin`.
+//!
+//! The loopback rule is the one `starling-proxy` applies (`host_is_loopback`) and core
+//! applies (`rotkehlchen/api/request_guards.py`); keep the three in step.
 
 use std::sync::Arc;
 
@@ -30,45 +33,45 @@ pub struct RequestGuard {
     pub cors_patterns: Vec<Pattern>,
 }
 
+/// Whether `origin` matches one of the `--api-cors` glob patterns.
+pub fn origin_matches_cors(origin: &str, cors_patterns: &[Pattern]) -> bool {
+    cors_patterns.iter().any(|pattern| pattern.matches(origin))
+}
+
+fn host_authority(headers: &HeaderMap) -> Option<Authority> {
+    headers
+        .get(header::HOST)?
+        .to_str()
+        .ok()?
+        .parse::<Authority>()
+        .ok()
+}
+
 /// Whether the `Host` header names a loopback address. The port is not compared: a
 /// DNS-rebinding page can only send its own hostname, so the name tells it apart.
 pub fn host_is_loopback(headers: &HeaderMap) -> bool {
-    let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    if host.contains('@') {
-        return false;
-    }
-    let Ok(authority) = host.parse::<Authority>() else {
-        return false;
-    };
-    LOOPBACK_HOSTS
-        .iter()
-        .any(|loopback| authority.host().eq_ignore_ascii_case(loopback))
-}
-
-fn default_port(scheme: &str) -> u16 {
-    if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else {
-        80
-    }
+    host_authority(headers).is_some_and(|authority| {
+        !authority.as_str().contains('@')
+            && LOOPBACK_HOSTS
+                .iter()
+                .any(|loopback| authority.host().eq_ignore_ascii_case(loopback))
+    })
 }
 
 /// Whether `origin` may use this API: it matches a configured CORS pattern, or it is
 /// an http(s) origin naming the request's own host and port.
 pub fn origin_is_allowed(origin: &str, headers: &HeaderMap, cors_patterns: &[Pattern]) -> bool {
-    if cors_patterns.iter().any(|pattern| pattern.matches(origin)) {
+    if origin_matches_cors(origin, cors_patterns) {
         return true;
     }
     let Ok(origin_uri) = origin.parse::<Uri>() else {
         return false;
     };
-    let (Some(scheme), Some(origin_authority)) = (origin_uri.scheme_str(), origin_uri.authority())
-    else {
+    let (Some(scheme), Some(origin_authority), Some(host_authority)) = (
+        origin_uri.scheme_str(),
+        origin_uri.authority(),
+        host_authority(headers),
+    ) else {
         return false;
     };
     if !matches!(scheme, "http" | "https")
@@ -78,22 +81,12 @@ pub fn origin_is_allowed(origin: &str, headers: &HeaderMap, cors_patterns: &[Pat
     {
         return false;
     }
-    let Some(host_authority) = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<Authority>().ok())
-    else {
-        return false;
-    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
     origin_authority
         .host()
         .eq_ignore_ascii_case(host_authority.host())
-        && origin_authority
-            .port_u16()
-            .unwrap_or_else(|| default_port(scheme))
-            == host_authority
-                .port_u16()
-                .unwrap_or_else(|| default_port(scheme))
+        && origin_authority.port_u16().unwrap_or(default_port)
+            == host_authority.port_u16().unwrap_or(default_port)
 }
 
 fn origin_header(headers: &HeaderMap) -> Option<&str> {
@@ -103,26 +96,25 @@ fn origin_header(headers: &HeaderMap) -> Option<&str> {
 }
 
 impl RequestGuard {
-    /// Whether a request may reach the stateful routes.
-    pub fn admits(&self, method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    /// The Host rule and the cross-site write rule, for every stateful route.
+    pub fn admits(&self, method: &Method, headers: &HeaderMap) -> bool {
         if self.loopback_hosts_only && !host_is_loopback(headers) {
             return false;
         }
+        matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+            || origin_header(headers)
+                .is_none_or(|origin| origin_is_allowed(origin, headers, &self.cors_patterns))
+    }
 
-        let origin = origin_header(headers);
-        if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
-            return origin
-                .is_none_or(|origin| origin_is_allowed(origin, headers, &self.cors_patterns));
+    /// Whether a GET or HEAD may reach a route with side effects. Same-origin requests
+    /// and requests without fetch metadata (non-browser clients) pass; a cross-site or
+    /// same-site browser request passes only with an allowed `Origin`.
+    pub fn admits_browser_read(&self, headers: &HeaderMap) -> bool {
+        match headers.get(SEC_FETCH_SITE).and_then(|v| v.to_str().ok()) {
+            None | Some("same-origin" | "none") => true,
+            Some(_) => origin_header(headers)
+                .is_some_and(|origin| origin_is_allowed(origin, headers, &self.cors_patterns)),
         }
-
-        if *method == Method::HEAD && path == "/assets/icon" {
-            let site = headers.get(SEC_FETCH_SITE).and_then(|v| v.to_str().ok());
-            if !matches!(site, None | Some("same-origin") | Some("none")) {
-                return origin
-                    .is_some_and(|origin| origin_is_allowed(origin, headers, &self.cors_patterns));
-            }
-        }
-        true
     }
 }
 
@@ -131,7 +123,18 @@ pub async fn guard_requests(
     request: Request,
     next: Next,
 ) -> Response {
-    if !guard.admits(request.method(), request.uri().path(), request.headers()) {
+    if !guard.admits(request.method(), request.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+pub async fn guard_cross_site_reads(
+    State(guard): State<Arc<RequestGuard>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !guard.admits_browser_read(request.headers()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(request).await
@@ -162,25 +165,25 @@ mod tests {
 
     #[test]
     fn loopback_hosts() {
-        for host in [
-            "127.0.0.1",
-            "127.0.0.1:4343",
-            "localhost",
-            "LOCALHOST:1",
-            "[::1]",
-            "[::1]:4343",
+        for (host, expected) in [
+            ("127.0.0.1", true),
+            ("127.0.0.1:4343", true),
+            ("localhost", true),
+            ("LOCALHOST:1", true),
+            ("[::1]", true),
+            ("[::1]:4343", true),
+            ("rebind.attacker.example:4343", false),
+            ("localhost.attacker.example", false),
+            ("127.0.0.1.attacker.example", false),
+            ("attacker@localhost", false),
+            ("127.0.0.2", false),
+            ("", false),
         ] {
-            assert!(host_is_loopback(&headers(&[("host", host)])), "{host}");
-        }
-        for host in [
-            "rebind.attacker.example:4343",
-            "localhost.attacker.example",
-            "127.0.0.1.attacker.example",
-            "attacker@localhost",
-            "127.0.0.2",
-            "",
-        ] {
-            assert!(!host_is_loopback(&headers(&[("host", host)])), "{host}");
+            assert_eq!(
+                host_is_loopback(&headers(&[("host", host)])),
+                expected,
+                "{host}"
+            );
         }
         assert!(!host_is_loopback(&HeaderMap::new()));
     }
@@ -188,52 +191,23 @@ mod tests {
     #[test]
     fn allowed_origins() {
         let patterns = guard(false).cors_patterns;
-        let host = |h: &str| headers(&[("host", h)]);
-        assert!(origin_is_allowed(
-            "app://localhost",
-            &host("127.0.0.1:4141"),
-            &patterns
-        ));
-        assert!(origin_is_allowed(
-            "http://localhost:5173",
-            &host("127.0.0.1:4141"),
-            &patterns
-        ));
-        assert!(origin_is_allowed(
-            "http://127.0.0.1:4343",
-            &host("127.0.0.1:4343"),
-            &patterns
-        ));
-        assert!(origin_is_allowed(
-            "https://rotki.example",
-            &host("rotki.example"),
-            &patterns
-        ));
-        assert!(origin_is_allowed(
-            "http://rotki.example",
-            &host("rotki.example:80"),
-            &patterns
-        ));
-        assert!(!origin_is_allowed(
-            "https://attacker.example",
-            &host("127.0.0.1:4343"),
-            &patterns
-        ));
-        assert!(!origin_is_allowed(
-            "http://127.0.0.1:4344",
-            &host("127.0.0.1:4343"),
-            &patterns
-        ));
-        assert!(!origin_is_allowed(
-            "null",
-            &host("127.0.0.1:4343"),
-            &patterns
-        ));
-        assert!(!origin_is_allowed(
-            "http://127.0.0.1:4343/x",
-            &host("127.0.0.1:4343"),
-            &patterns
-        ));
+        for (origin, host, expected) in [
+            ("app://localhost", "127.0.0.1:4141", true),
+            ("http://localhost:5173", "127.0.0.1:4141", true),
+            ("http://127.0.0.1:4343", "127.0.0.1:4343", true),
+            ("https://rotki.example", "rotki.example", true),
+            ("http://rotki.example", "rotki.example:80", true),
+            ("https://attacker.example", "127.0.0.1:4343", false),
+            ("http://127.0.0.1:4344", "127.0.0.1:4343", false),
+            ("null", "127.0.0.1:4343", false),
+            ("http://127.0.0.1:4343/x", "127.0.0.1:4343", false),
+        ] {
+            assert_eq!(
+                origin_is_allowed(origin, &headers(&[("host", host)]), &patterns),
+                expected,
+                "{origin} on {host}"
+            );
+        }
         assert!(!origin_is_allowed(
             "http://127.0.0.1:4343",
             &HeaderMap::new(),
@@ -247,58 +221,58 @@ mod tests {
             ("host", "rebind.attacker.example:4343"),
             ("origin", "http://rebind.attacker.example:4343"),
         ]);
-        assert!(!guard(true).admits(&Method::GET, "/assets/ignored", &rebound));
-        assert!(!guard(true).admits(&Method::POST, "/assets/mappings", &rebound));
-        assert!(guard(false).admits(&Method::GET, "/assets/ignored", &rebound));
-        assert!(guard(true).admits(
-            &Method::GET,
-            "/assets/ignored",
-            &headers(&[("host", "127.0.0.1:4343")]),
-        ));
+        assert!(!guard(true).admits(&Method::GET, &rebound));
+        assert!(!guard(true).admits(&Method::POST, &rebound));
+        assert!(guard(false).admits(&Method::GET, &rebound));
+        assert!(guard(true).admits(&Method::GET, &headers(&[("host", "127.0.0.1:4343")])));
     }
 
     #[test]
     fn cross_site_writes_refused() {
-        let local = |origin: &str| headers(&[("host", "127.0.0.1:4343"), ("origin", origin)]);
         let g = guard(true);
-        assert!(!g.admits(
-            &Method::POST,
-            "/user/logout",
-            &local("https://attacker.example")
-        ));
-        assert!(!g.admits(&Method::POST, "/user/logout", &local("null")));
-        assert!(g.admits(&Method::POST, "/user/logout", &local("app://localhost")));
-        assert!(g.admits(
-            &Method::POST,
-            "/user/logout",
-            &headers(&[("host", "127.0.0.1:4343")])
-        ));
+        for (origin, expected) in [
+            (Some("https://attacker.example"), false),
+            (Some("null"), false),
+            (Some("app://localhost"), true),
+            (None, true),
+        ] {
+            let mut request = headers(&[("host", "127.0.0.1:4343")]);
+            if let Some(origin) = origin {
+                request.insert("origin", HeaderValue::from_str(origin).unwrap());
+            }
+            assert_eq!(g.admits(&Method::POST, &request), expected, "{origin:?}");
+        }
     }
 
     #[test]
-    fn cross_site_icon_head_refused() {
+    fn cross_site_reads_need_an_allowed_origin() {
         let g = guard(true);
-        let img = headers(&[("host", "127.0.0.1:4343"), ("sec-fetch-site", "cross-site")]);
-        assert!(!g.admits(&Method::HEAD, "/assets/icon", &img));
-        // GET is what <img> loads: never refused for lacking an Origin
-        assert!(g.admits(&Method::GET, "/assets/icon", &img));
-        let app = headers(&[
-            ("host", "127.0.0.1:4141"),
-            ("sec-fetch-site", "cross-site"),
-            ("origin", "app://localhost"),
-        ]);
-        assert!(g.admits(&Method::HEAD, "/assets/icon", &app));
-        let foreign = headers(&[
-            ("host", "127.0.0.1:4343"),
-            ("sec-fetch-site", "cross-site"),
-            ("origin", "https://attacker.example"),
-        ]);
-        assert!(!g.admits(&Method::HEAD, "/assets/icon", &foreign));
-        // non-browser clients send no fetch metadata
-        assert!(g.admits(
-            &Method::HEAD,
-            "/assets/icon",
-            &headers(&[("host", "127.0.0.1:4343")])
-        ));
+        for (pairs, expected) in [
+            (vec![("sec-fetch-site", "cross-site")], false),
+            (
+                vec![
+                    ("sec-fetch-site", "cross-site"),
+                    ("origin", "https://attacker.example"),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    ("sec-fetch-site", "cross-site"),
+                    ("origin", "app://localhost"),
+                ],
+                true,
+            ),
+            (vec![("sec-fetch-site", "same-origin")], true),
+            (vec![], true), // non-browser clients send no fetch metadata
+        ] {
+            let mut pairs = pairs;
+            pairs.push(("host", "127.0.0.1:4343"));
+            assert_eq!(
+                g.admits_browser_read(&headers(&pairs)),
+                expected,
+                "{pairs:?}"
+            );
+        }
     }
 }

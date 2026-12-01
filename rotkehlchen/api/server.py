@@ -583,11 +583,7 @@ class APIServer:
     ) -> None:
         flask_app = Flask(__name__)
         self.cors_origins = cors_origin_patterns(cors_domain_list or [])
-        # Refuse any request whose Host is not a loopback name. Set by the desktop
-        # app, where a DNS-rebinding page would otherwise reach this port with its
-        # own hostname and pass the Origin check as same-origin. Off for docker and
-        # for backends a user runs themselves, which are reached by other names.
-        self.loopback_hosts_only = loopback_hosts_only
+        self.loopback_hosts_only = loopback_hosts_only  # set by the desktop app only
         if self.cors_origins:
             CORS(flask_app, origins=self.cors_origins)
         blueprint = create_blueprint(self._api_prefix)

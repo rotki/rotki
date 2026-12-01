@@ -40,8 +40,6 @@ pub async fn unlock_user(
             .into_response();
     }
 
-    // The username names a directory under `users/`, so it must be one plain path
-    // component: no separators, `..` or absolute path to reach another directory.
     // Unlocking never creates a database, so the file has to exist already.
     let db_path = match user_db_path(&state.data_dir, &payload.username) {
         Some(path) if path.is_file() => path,
@@ -153,19 +151,14 @@ mod tests {
     use crate::create_globaldb;
     use crate::create_test_userdb;
     use crate::database::DBHandler;
+    use crate::globaldb::GlobalDB;
     use std::collections::HashSet;
     use tokio::sync::{Mutex, RwLock};
 
-    #[tokio::test]
-    async fn test_logout_closes_connection_before_responding() {
-        let (globaldb, _globaldb_dir) = create_globaldb!().await.unwrap();
+    fn test_state(globaldb: GlobalDB, data_dir: &Path, userdb: DBHandler) -> Arc<AppState> {
         let globaldb = Arc::new(globaldb);
-        let (userdb, _userdb_dir) = create_test_userdb!();
-        // A second handle on the same worker shows whether the connection is closed
-        let client = userdb.client.clone().unwrap();
-        let data_dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState {
-            data_dir: data_dir.path().to_path_buf(),
+        Arc::new(AppState {
+            data_dir: data_dir.to_path_buf(),
             coingecko: Arc::new(Coingecko::new(
                 globaldb.clone(),
                 "http://fake.coingecko.test".to_string(),
@@ -174,7 +167,17 @@ mod tests {
             globaldb,
             userdb: Arc::new(RwLock::new(userdb)),
             active_tasks: Arc::new(Mutex::new(HashSet::new())),
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn test_logout_closes_connection_before_responding() {
+        let (globaldb, _globaldb_dir) = create_globaldb!().await.unwrap();
+        let (userdb, _userdb_dir) = create_test_userdb!();
+        // A second handle on the same worker shows whether the connection is closed
+        let client = userdb.client.clone().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = test_state(globaldb, data_dir.path(), userdb);
 
         let response = logout_user(State(state.clone())).await.into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -197,22 +200,11 @@ mod tests {
     #[tokio::test]
     async fn test_unlock_creates_no_database_outside_users() {
         let (globaldb, _globaldb_dir) = create_globaldb!().await.unwrap();
-        let globaldb = Arc::new(globaldb);
         let data_dir = tempfile::tempdir().unwrap();
         let outside = data_dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(data_dir.path().join("users")).unwrap();
-        let state = Arc::new(AppState {
-            data_dir: data_dir.path().to_path_buf(),
-            coingecko: Arc::new(Coingecko::new(
-                globaldb.clone(),
-                "http://fake.coingecko.test".to_string(),
-            )),
-            evm_manager: Arc::new(EvmInquirerManager::new(globaldb.clone())),
-            globaldb,
-            userdb: Arc::new(RwLock::new(DBHandler::new())),
-            active_tasks: Arc::new(Mutex::new(HashSet::new())),
-        });
+        let state = test_state(globaldb, data_dir.path(), DBHandler::new());
 
         for username in ["../outside", "nobody"] {
             let response = unlock_user(

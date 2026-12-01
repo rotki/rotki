@@ -1,7 +1,9 @@
 """Checks on where a browser request comes from.
 
 Shared by the Flask request hook and the ASGI websocket handshake, which Flask never
-sees, so both apply the same rules.
+sees, so both apply the same rules. The loopback rule is the one starling's proxy
+(`host_is_loopback` in starling-proxy) and colibri (`request_guard.rs`) apply; keep
+the three in step.
 """
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
@@ -46,14 +48,14 @@ def origin_is_allowed(
     try:
         parsed_origin = urlsplit(origin)
         parsed_host = urlsplit(f'//{host or ""}')
-        is_https = parsed_origin.scheme.casefold() == 'https'
-        origin_port = parsed_origin.port or (443 if is_https else 80)
-        host_port = parsed_host.port or (443 if is_https else 80)
+        default_port = 443 if (scheme := parsed_origin.scheme.casefold()) == 'https' else 80
+        origin_port = parsed_origin.port or default_port
+        host_port = parsed_host.port or default_port
     except ValueError:
         return False
 
     if (
-            parsed_origin.scheme.casefold() not in ('http', 'https') or
+            scheme not in ('http', 'https') or
             parsed_origin.path or
             parsed_origin.query or
             parsed_origin.fragment
