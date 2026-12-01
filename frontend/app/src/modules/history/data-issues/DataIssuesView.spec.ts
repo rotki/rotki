@@ -122,9 +122,6 @@ vi.mock('@/modules/history/data-issues/use-data-issues', () => ({
 }));
 
 interface RemediationMock {
-  actionFailure?: Ref<NamedFailure | undefined>;
-  clearFailure?: Mock;
-  failedIssueId?: Ref<number | undefined>;
   hasModalOpen?: Ref<boolean>;
   options?: UseDataIssueRemediationActionsOptions;
 }
@@ -133,29 +130,18 @@ const remediation = vi.hoisted((): RemediationMock => ({}));
 
 vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () => ({
   useDataIssueRemediationActions: (_reload: unknown, options?: UseDataIssueRemediationActionsOptions): Record<string, unknown> => {
-    const actionFailure = ref<NamedFailure>();
-    const failedIssueId = ref<number>();
     const hasModalOpen = ref<boolean>(false);
-    const clearFailure = vi.fn(() => {
-      actionFailure.value = undefined;
-      failedIssueId.value = undefined;
-    });
-    remediation.actionFailure = actionFailure;
-    remediation.clearFailure = clearFailure;
-    remediation.failedIssueId = failedIssueId;
     remediation.hasModalOpen = hasModalOpen;
     remediation.options = options;
     return {
-      actionFailure,
+      actionFailure: options?.failureSlot?.failure ?? ref<NamedFailure>(),
+      activeRequest: ref(undefined),
       busy: ref(false),
-      clearFailure,
-      failedIssueId,
       hasModalOpen,
       modelEventForm: ref(undefined),
       modelMatchingOpen: ref(false),
       modelPriceUpdate: ref(undefined),
       modelSubModalOpen: ref(false),
-      onModalSaved: vi.fn(),
       runRemediation: vi.fn(),
     };
   },
@@ -200,7 +186,6 @@ function createIssue(id: number, issueState: IssueState): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: issueState,
-    suggestedActions: [],
     tsEnd: 1710000000,
     tsStart: 1710000000,
   };
@@ -213,11 +198,11 @@ async function createWrapper(mainPage = true): Promise<VueWrapper<InstanceType<t
       stubs: {
         DataIssueDetailDrawer: true,
         DataIssueRemediationModals: true,
-        DataIssuesFilterBar: true,
-        DataIssuesHeaderButtons: true,
         DataIssuesTable: true,
+        DataIssuesTabs: true,
         DataIssueSummaryBar: true,
         NoDataScreen: true,
+        PillFilterBar: true,
         ResolveManuallyDialog: true,
         TablePageLayout: { template: '<div><slot /></div>' },
       },
@@ -362,16 +347,16 @@ describe('data-issues view failures', () => {
     state.rows = [issue1, issue2];
     spies.dismiss.mockResolvedValue(err({ cause: new Error('dismiss failed'), message: 'dismiss failed', type: 'conflict' }));
     const wrapper = await createWrapper();
+    const failureSlot = mounted(remediation.options).failureSlot;
 
     wrapper.findComponent(DataIssuesTable).vm.$emit('open', issue1);
     await nextTick();
 
-    mounted(remediation.actionFailure).value = { failure: new Error('remediation boom'), title: 'remediation.error' };
-    mounted(remediation.failedIssueId).value = 99;
+    failureSlot?.report(99, 'remediation.error', new Error('remediation boom'));
     await nextTick();
     expect(wrapper.findComponent(DataIssueDetailDrawer).props('failure')).toBeUndefined();
 
-    mounted(remediation.failedIssueId).value = 1;
+    failureSlot?.report(1, 'remediation.error', new Error('remediation boom'));
     await nextTick();
 
     expect(wrapper.findComponent(DataIssueDetailDrawer).props('failure')).toMatchObject({ title: 'remediation.error' });
@@ -382,8 +367,7 @@ describe('data-issues view failures', () => {
     expect(wrapper.findComponent(DataIssueDetailDrawer).props('failure')).toBeUndefined();
 
     // Closing the drawer clears remediation failure so it does not leak onto the page strip.
-    mounted(remediation.actionFailure).value = { failure: new Error('remediation boom'), title: 'remediation.error' };
-    mounted(remediation.failedIssueId).value = 2;
+    failureSlot?.report(2, 'remediation.error', new Error('remediation boom'));
     await nextTick();
     wrapper.findComponent(DataIssueDetailDrawer).vm.$emit('update:modelValue', false);
     await nextTick();
@@ -392,8 +376,7 @@ describe('data-issues view failures', () => {
     // Starting a footer action clears remediation failure so the footer error is surfaced unmasked.
     wrapper.findComponent(DataIssuesTable).vm.$emit('open', issue2);
     await nextTick();
-    mounted(remediation.actionFailure).value = { failure: new Error('stale remediation'), title: 'remediation.error' };
-    mounted(remediation.failedIssueId).value = 2;
+    failureSlot?.report(2, 'remediation.error', new Error('stale remediation'));
     await nextTick();
 
     wrapper.findComponent(DataIssueDetailDrawer).vm.$emit('dismiss', 2);
@@ -556,7 +539,6 @@ describe('data-issues view spam estimates', () => {
       resolvedAt: null,
       severity: IssueSeverity.WARNING,
       state: IssueState.OPEN,
-      suggestedActions: [],
       tsEnd: 1710000000,
       tsStart: 1710000000,
     }];

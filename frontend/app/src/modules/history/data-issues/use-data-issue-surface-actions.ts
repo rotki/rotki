@@ -6,15 +6,19 @@ import type { GroupEventData, StandaloneEventData } from '@/modules/history/mana
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, watch } from 'vue';
+import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-issues-api';
+import { IssueState } from '@/modules/history/data-issues/constants';
 import { useDataIssueDetailActions } from '@/modules/history/data-issues/use-data-issue-detail-actions';
-import { type RemediationRequest, useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import { type InlineRemediationAction, type RemediationRequest, useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 
 export interface UseDataIssueSurfaceActionsReturn {
+  /** Which inline remediation action is currently running for the open selected issue. */
+  activeRemediationAction: ComputedRef<InlineRemediationAction | undefined>;
   /** Why the last dismiss, retry, reopen, or remediation failed, on whichever issue. */
-  combinedActionFailure: ComputedRef<NamedFailure | undefined>;
+  combinedActionFailure: Readonly<Ref<NamedFailure | undefined>>;
   /** Whether any detail or inline remediation action is running for the open detail surface. */
   detailBusy: ComputedRef<boolean>;
-  /** Failure scoped to the currently selected issue, preferring inline remediation errors when present. */
+  /** Failure scoped to the currently selected issue. */
   detailFailure: ComputedRef<NamedFailure | undefined>;
   modelActionBusy: Ref<boolean>;
   modelDrawerOpen: Ref<boolean>;
@@ -25,7 +29,6 @@ export interface UseDataIssueSurfaceActionsReturn {
   modelSelectedIssue: Ref<DataIssue | undefined>;
   modelSubModalOpen: Ref<boolean>;
   onDismiss: (id: number) => Promise<void>;
-  onModalSaved: () => Promise<void>;
   onReopen: (id: number) => Promise<void>;
   onResolveConfirm: (note: string | undefined) => Promise<void>;
   onResolveRequest: () => void;
@@ -45,11 +48,11 @@ export function useDataIssueSurfaceActions(
   issues: MaybeRefOrGetter<DataIssue[]>,
   navigate: (target: RouteLocationRaw) => Promise<void>,
 ): UseDataIssueSurfaceActionsReturn {
-  let clearRemediationFailure = (): void => undefined;
+  const { getIssue } = useDataIssuesApi();
 
   const {
     actionFailure,
-    clearActionFailure,
+    failureSlot,
     modelActionBusy,
     modelDrawerOpen,
     modelResolveOpen,
@@ -62,25 +65,38 @@ export function useDataIssueSurfaceActions(
     openDetail,
     resolveFailure,
     selectedIssueFailure,
-  } = useDataIssueDetailActions(
-    reload,
-    issues,
-    { onActionStart: () => clearRemediationFailure() },
-  );
+  } = useDataIssueDetailActions(reload, issues);
+
+  async function refreshSelectedIssue(issueId: number): Promise<void> {
+    if (get(modelSelectedIssue)?.id !== issueId)
+      return;
+    const result = await getIssue(issueId);
+    if (get(modelSelectedIssue)?.id !== issueId)
+      return;
+    if (!result.ok) {
+      if (result.error.type === 'not-found') {
+        set(modelDrawerOpen, false);
+        set(modelSelectedIssue, undefined);
+      }
+      return;
+    }
+    set(modelSelectedIssue, result.value);
+    if (result.value.state === IssueState.RESOLVED || result.value.state === IssueState.DISMISSED)
+      set(modelDrawerOpen, false);
+  }
 
   const {
-    actionFailure: remediationFailure,
+    activeRequest,
     busy: remediationBusy,
-    clearFailure: resetRemediationFailure,
-    failedIssueId: remediationFailedIssueId,
     hasModalOpen: remediationModalOpen,
     modelEventForm,
     modelMatchingOpen,
     modelPriceUpdate,
     modelSubModalOpen,
-    onModalSaved,
     runRemediation,
   } = useDataIssueRemediationActions(reload, {
+    failureSlot,
+    onIssueChanged: refreshSelectedIssue,
     onIssueResolved: (updated) => {
       set(modelSelectedIssue, updated);
       set(modelDrawerOpen, false);
@@ -92,34 +108,31 @@ export function useDataIssueSurfaceActions(
       set(modelDrawerOpen, false);
       await navigate(target);
     },
-    onStart: clearActionFailure,
   });
 
-  clearRemediationFailure = resetRemediationFailure;
-
-  const selectedRemediationFailure = computed<NamedFailure | undefined>(() => {
+  const activeRemediationAction = computed<InlineRemediationAction | undefined>(() => {
+    const current = get(activeRequest);
     const selectedId = get(modelSelectedIssue)?.id;
-    return selectedId !== undefined && get(remediationFailedIssueId) === selectedId
-      ? get(remediationFailure)
+    return current && selectedId !== undefined && current.issue.id === selectedId
+      ? current.action
       : undefined;
   });
 
-  const combinedActionFailure = computed<NamedFailure | undefined>(() => get(remediationFailure) ?? get(actionFailure));
-  const detailFailure = computed<NamedFailure | undefined>(() => get(selectedRemediationFailure) ?? get(selectedIssueFailure));
   const detailBusy = computed<boolean>(() => get(modelActionBusy) || get(remediationBusy));
 
   watch(
     [modelDrawerOpen, (): number | undefined => get(modelSelectedIssue)?.id],
-    ([open, selectedId], [, previousId]) => {
-      if (!open || selectedId !== previousId)
-        clearRemediationFailure();
+    ([open, selectedId], [wasOpen, previousId]) => {
+      if ((wasOpen && !open) || (previousId !== undefined && selectedId !== previousId))
+        failureSlot.clear();
     },
   );
 
   return {
-    combinedActionFailure,
+    activeRemediationAction,
+    combinedActionFailure: actionFailure,
     detailBusy,
-    detailFailure,
+    detailFailure: selectedIssueFailure,
     modelActionBusy,
     modelDrawerOpen,
     modelEventForm,
@@ -129,7 +142,6 @@ export function useDataIssueSurfaceActions(
     modelSelectedIssue,
     modelSubModalOpen,
     onDismiss,
-    onModalSaved,
     onReopen,
     onResolveConfirm,
     onResolveRequest,

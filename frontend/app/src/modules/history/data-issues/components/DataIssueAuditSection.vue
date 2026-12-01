@@ -22,14 +22,7 @@ const resolutionDisposition = computed<string | undefined>(() => {
   return value ? (dispositionLabel(value) ?? value) : undefined;
 });
 
-const resolutionNote = computed<string | undefined>(() => {
-  const raw = issue.payload?.resolution;
-  if (raw && typeof raw === 'object' && 'note' in raw) {
-    const note = raw.note;
-    return typeof note === 'string' ? note : undefined;
-  }
-  return undefined;
-});
+const resolutionNote = computed<string | undefined>(() => get(resolution)?.note);
 </script>
 
 <template>

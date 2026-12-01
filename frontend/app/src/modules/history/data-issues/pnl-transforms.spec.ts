@@ -8,8 +8,6 @@ import {
   describeUnmatchedExchangeTransfer,
   extractIssueResolution,
   isManuallyConfirmed,
-  issueImpactMagnitude,
-  sortIssuesByImpact,
 } from '@/modules/history/data-issues/pnl-transforms';
 import { relatedEventRoute } from '@/modules/history/data-issues/transforms';
 
@@ -29,7 +27,6 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000000,
     tsStart: 1710000000000,
     ...overrides,
@@ -72,6 +69,24 @@ describe('pnl data-issues transforms', () => {
     expect(result?.eventIdentifier).toBe(20);
   });
 
+  it('should use the zero-covered copy when no cost basis lots covered the spend', () => {
+    const result = describeMissingCostBasis(createIssue({
+      asset: 'BTC',
+      kind: IssueKind.MISSING_COST_BASIS,
+      payload: {
+        coveredAmount: '0',
+        eventIdentifier: 21,
+        fallbackBasis: '0',
+        groupIdentifier: 'g-2b',
+        requestedAmount: '0.08',
+        uncoveredAmount: '0.08',
+      },
+    }));
+
+    expect(result?.messageKey).toBe('data_issues.description.missing_cost_basis_none_covered');
+    expect(result?.amounts.requested?.toString()).toBe('0.08');
+  });
+
   it.each([
     ['ignored_asset', 'data_issues.description.incomplete_swap_ignored_asset'],
     ['ignored_action', 'data_issues.description.incomplete_swap_ignored_action'],
@@ -108,7 +123,12 @@ describe('pnl data-issues transforms', () => {
   });
 
   it('should deep-link unmatched exchange transfers to the asset movement matching dialog', () => {
-    expect(relatedEventRoute(IssueKind.UNMATCHED_EXCHANGE_TRANSFER, 40, 'g-4', 'USDC')).toStrictEqual({
+    expect(relatedEventRoute(createIssue({
+      asset: 'USDC',
+      eventIdentifier: 40,
+      groupIdentifier: 'g-4',
+      kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+    }))).toStrictEqual({
       name: '/history/events/',
       query: { openMatchAssetMovementsDialog: 'true' },
     });
@@ -129,29 +149,5 @@ describe('pnl data-issues transforms', () => {
     expect(extractIssueResolution(confirmed)?.disposition).toBe('confirm_zero_basis');
     expect(isManuallyConfirmed(autoResolved)).toBe(false);
     expect(isManuallyConfirmed(stillOpen)).toBe(false);
-  });
-
-  it('should sort issues by quantitative impact descending and break ties by timestamp descending', () => {
-    const smallNew = createIssue({
-      id: 1,
-      kind: IssueKind.MISSING_COST_BASIS,
-      payload: { coveredAmount: '0', eventIdentifier: 1, fallbackBasis: '0', groupIdentifier: 'g', requestedAmount: '1', uncoveredAmount: '1' },
-      tsEnd: 3000,
-    });
-    const largeOld = createIssue({
-      id: 2,
-      kind: IssueKind.MISSING_COST_BASIS,
-      payload: { coveredAmount: '0', eventIdentifier: 2, fallbackBasis: '0', groupIdentifier: 'g', requestedAmount: '50', uncoveredAmount: '50' },
-      tsEnd: 1000,
-    });
-    const largeNew = createIssue({
-      id: 3,
-      kind: IssueKind.MISSING_COST_BASIS,
-      payload: { coveredAmount: '0', eventIdentifier: 3, fallbackBasis: '0', groupIdentifier: 'g', requestedAmount: '50', uncoveredAmount: '50' },
-      tsEnd: 2000,
-    });
-
-    expect(issueImpactMagnitude(largeOld).toString()).toBe('50');
-    expect(sortIssuesByImpact([smallNew, largeOld, largeNew]).map(issue => issue.id)).toStrictEqual([3, 2, 1]);
   });
 });

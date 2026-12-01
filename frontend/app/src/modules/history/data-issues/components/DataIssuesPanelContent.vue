@@ -14,6 +14,7 @@ import DataIssueDetailContent from '@/modules/history/data-issues/components/Dat
 import DataIssuePanelCard from '@/modules/history/data-issues/components/DataIssuePanelCard.vue';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
 import ResolveManuallyDialog from '@/modules/history/data-issues/components/ResolveManuallyDialog.vue';
+import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { ITEM_HEIGHT, useDataIssuesPanel } from '@/modules/history/data-issues/use-data-issues-panel';
 import { usePanelFilterEngagement } from '@/modules/history/data-issues/use-panel-filter-engagement';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
@@ -37,7 +38,10 @@ const hasPanelFilters = computed<boolean>(() => Object.keys(get(panelFilters)).l
 const filterWrapper = useTemplateRef<HTMLElement>('filterWrapper');
 const filterEngaged = usePanelFilterEngagement(filterWrapper);
 
+const allIssuesRoute = dataIssuesRoute();
+
 const {
+  activeRemediationAction,
   clearSelection,
   combinedActionFailure,
   containerProps,
@@ -59,7 +63,6 @@ const {
   modelSelectedIssue,
   modelSubModalOpen,
   onDismiss,
-  onModalSaved,
   onReopen,
   onResolveConfirm,
   onResolveFromCard,
@@ -262,21 +265,28 @@ onMounted(() => {
     </div>
 
     <div class="p-3 flex justify-end border-t border-default">
-      <RouterLink :to="{ name: '/history/data-issues/[[tab]]', params: { tab: 'issues' } }">
-        <RuiButton
-          variant="text"
-          color="primary"
-          data-testid="data-issues-panel-view-all"
-          @click="emit('close')"
-        >
-          <template #append>
-            <RuiIcon
-              name="lu-arrow-right"
-              size="18"
-            />
-          </template>
-          {{ t('data_issues.panel.view_all') }}
-        </RuiButton>
+      <RouterLink
+        :to="allIssuesRoute"
+        custom
+      >
+        <template #default="{ href, navigate }">
+          <RuiButton
+            tag="a"
+            :href="href"
+            variant="text"
+            color="primary"
+            data-testid="data-issues-panel-view-all"
+            @click="emit('close'); navigate($event)"
+          >
+            <template #append>
+              <RuiIcon
+                name="lu-arrow-right"
+                size="18"
+              />
+            </template>
+            {{ t('data_issues.panel.view_all') }}
+          </RuiButton>
+        </template>
       </RouterLink>
     </div>
 
@@ -287,6 +297,7 @@ onMounted(() => {
     >
       <DataIssueDetailContent
         :issue="modelSelectedIssue"
+        :active-action="activeRemediationAction"
         :spam-assessment="selectedSpamAssessment"
         :busy="detailBusy"
         :failure="detailFailure"
@@ -318,7 +329,7 @@ onMounted(() => {
       v-model:event-form="modelEventForm"
       v-model:matching-open="modelMatchingOpen"
       v-model:sub-modal-open="modelSubModalOpen"
-      @saved="onModalSaved()"
+      @saved="reloadAll()"
     />
   </div>
 </template>

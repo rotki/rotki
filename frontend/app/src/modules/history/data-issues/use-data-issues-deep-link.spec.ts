@@ -40,7 +40,6 @@ function createIssue(id: number): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000000,
     tsStart: 1710000000000,
   };

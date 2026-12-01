@@ -6,8 +6,8 @@ import { RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { canDismiss, canReopen, canResolveManually, canRetry, IssueKind, IssueState } from '@/modules/history/data-issues/constants';
-import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
+import { canDismiss, canReopen, canResolveManually, IssueKind } from '@/modules/history/data-issues/constants';
+import { useIssueRetryState } from '@/modules/history/data-issues/use-issue-retry-state';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 import InlineConfirm from '@/modules/shell/components/InlineConfirm.vue';
 
@@ -34,7 +34,7 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' });
 
 const askingDismiss = ref<boolean>(false);
-const { allowed: matchingAllowed } = useFeatureAccess(PremiumFeature.ASSET_MOVEMENT_MATCHING);
+const { retryDisabled, retryRequiresPremium, showRetry } = useIssueRetryState(() => issue, () => busy);
 
 const dismissQuestion = computed<ConfirmQuestion>(() => ({
   confirmLabel: t('data_issues.action.dismiss.label'),
@@ -42,11 +42,9 @@ const dismissQuestion = computed<ConfirmQuestion>(() => ({
   title: t('data_issues.action.dismiss.confirm.title'),
 }));
 
-const retryRequiresPremium = computed<boolean>(
-  () => issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER && !get(matchingAllowed),
-);
-const retryDisabled = computed<boolean>(
-  () => busy || !canRetry(issue.kind, issue.state) || get(retryRequiresPremium),
+/** Unmatched exchange transfers already expose inline "Auto-match" in the summary above. */
+const showFooterRetry = computed<boolean>(
+  () => get(showRetry) && issue.kind !== IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
 );
 
 function confirmDismiss(): void {
@@ -100,15 +98,16 @@ watch(() => issue.id, () => {
         {{ t('data_issues.action.reopen.label') }}
       </RuiButton>
       <RuiButton
+        v-if="canDismiss(issue.state)"
         variant="outlined"
-        :disabled="busy || !canDismiss(issue.state)"
+        :disabled="busy"
         data-testid="data-issue-detail-dismiss"
         @click="askingDismiss = true"
       >
         {{ t('data_issues.action.dismiss.label') }}
       </RuiButton>
       <RuiTooltip
-        v-if="canRetry(issue.kind, issue.state) || issue.state === IssueState.AUTO_REMEDIATING"
+        v-if="showFooterRetry"
         :disabled="!retryRequiresPremium"
         :open-delay="300"
       >
@@ -126,8 +125,9 @@ watch(() => issue.id, () => {
         {{ t('data_issues.inline_actions.premium_required') }}
       </RuiTooltip>
       <RuiButton
+        v-if="canResolveManually(issue.state)"
         color="primary"
-        :disabled="busy || !canResolveManually(issue.state)"
+        :disabled="busy"
         data-testid="data-issue-detail-resolve"
         @click="emit('resolve', issue.id)"
       >

@@ -43,7 +43,6 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000,
     tsStart: 1710000000,
     ...overrides,
@@ -280,23 +279,17 @@ describe('useDataIssueDetailActions', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
-  it('should invoke onActionStart before running an action and clear failure via clearActionFailure', async () => {
-    const onActionStart = vi.fn();
+  it('should expose its failureSlot so sibling actions share and clear one failure state', async () => {
     retry.mockResolvedValue(err(failure('conflict')));
-    const { actionFailure, clearActionFailure, onRetry, openDetail, selectedIssueFailure } = useDataIssueDetailActions(
-      vi.fn(),
-      () => [],
-      { onActionStart },
-    );
+    const { actionFailure, failureSlot, onRetry, openDetail, selectedIssueFailure } = useDataIssueDetailActions(vi.fn());
     openDetail(createIssue({ id: 4 }));
 
     await onRetry(4);
 
-    expect(onActionStart).toHaveBeenCalledOnce();
     expect(get(actionFailure)?.title).toBe('data_issues.action.retry.error');
     expect(get(selectedIssueFailure)?.title).toBe('data_issues.action.retry.error');
 
-    clearActionFailure();
+    failureSlot.clear();
 
     expect(get(actionFailure)).toBeUndefined();
     expect(get(selectedIssueFailure)).toBeUndefined();

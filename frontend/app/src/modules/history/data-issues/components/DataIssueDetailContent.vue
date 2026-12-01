@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { RemediationTimelineItem } from '@/modules/history/data-issues/types';
-import type { RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import DataIssueAuditSection from '@/modules/history/data-issues/components/DataIssueAuditSection.vue';
@@ -17,7 +17,8 @@ import { dataIssueDivergenceKey } from '@/modules/history/data-issues/use-data-i
  * One issue's detail body, shared by both of its containers: the drawer on the data-issues page and
  * the bottom sheet in the pinned rail. Owns no open state, emitting `close` for each to interpret.
  */
-const { issue, busy = false, failure, spamAssessment } = defineProps<{
+const { activeAction, issue, busy = false, failure, spamAssessment } = defineProps<{
+  activeAction?: InlineRemediationAction;
   issue?: DataIssue;
   busy?: boolean;
   /** The last failed dismiss or retry on the issue shown, passed on to the footer that names it. */
@@ -55,6 +56,7 @@ const timeline = computed<RemediationTimelineItem[]>(() => (issue ? toTimelineIt
     <div class="flex flex-col p-4 overflow-y-auto grow between:border-t between:border-rui-divider between:mt-4 between:pt-4">
       <DataIssueDetailSummary
         :issue="issue"
+        :active-action="activeAction"
         :busy="busy"
         @close="emit('close')"
         @remediate="emit('remediate', $event)"

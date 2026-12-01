@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { IssueDescription } from '@/modules/history/data-issues/types';
-import type { RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import { RuiButton, RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
@@ -15,8 +15,9 @@ import { IssueKind } from '@/modules/history/data-issues/constants';
 import { describeIssue, type NegativeBalanceValues, negativeBalanceValues, relatedEventRoute } from '@/modules/history/data-issues/transforms';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 
-const { busy = false, issue } = defineProps<{
+const { activeAction, busy = false, issue } = defineProps<{
   issue: DataIssue;
+  activeAction?: InlineRemediationAction;
   busy?: boolean;
 }>();
 
@@ -41,13 +42,16 @@ const mismatch = computed<{ derived: Amount; observed: Amount; delta: Amount } |
   return { delta: amounts.delta, derived: amounts.derived, observed: amounts.observed };
 });
 
-/** Deep-link to the offending history event (shared with the inbox panel). */
+/**
+ * Deep-link to the offending history event. Omitted for unmatched exchange transfers because the
+ * inline "Match transfer" action above already opens the same matching dialog in place.
+ */
 const relatedEventLink = computed<RouteLocationRaw | undefined>(() =>
-  relatedEventRoute(issue.kind, get(description).eventIdentifier, issue.groupIdentifier, issue.asset));
+  issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER ? undefined : relatedEventRoute(issue));
 
-/** Unmatched bridge and exchange-transfer links open the matching dialog, so they say what they will do. */
+/** Unmatched bridge links open the matching dialog, so they say what they will do. */
 const relatedEventLabel = computed<string>(() => {
-  if (issue.kind === IssueKind.UNMATCHED_BRIDGE || issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER)
+  if (issue.kind === IssueKind.UNMATCHED_BRIDGE)
     return t('data_issues.detail.match_in_history');
   return t('data_issues.detail.open_event', { id: get(description).eventIdentifier ?? '' });
 });
@@ -84,6 +88,7 @@ async function goToRelatedEvent(): Promise<void> {
     />
     <DataIssueInlineActions
       :issue="issue"
+      :active-action="activeAction"
       :busy="busy"
       class="mt-1"
       @action="emit('remediate', $event)"

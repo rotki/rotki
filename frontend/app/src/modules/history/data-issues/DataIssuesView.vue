@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { RuiAlert } from '@rotki/ui-library';
+import { RuiAlert, RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
+import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
+import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import DataIssueDetailDrawer from '@/modules/history/data-issues/components/DataIssueDetailDrawer.vue';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
-import DataIssuesFilterBar from '@/modules/history/data-issues/components/DataIssuesFilterBar.vue';
-import DataIssuesHeaderButtons from '@/modules/history/data-issues/components/DataIssuesHeaderButtons.vue';
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
 import ResolveManuallyDialog from '@/modules/history/data-issues/components/ResolveManuallyDialog.vue';
+import DataIssuesTabs from '@/modules/history/data-issues/DataIssuesTabs.vue';
 import { useDataIssuesDeepLink } from '@/modules/history/data-issues/use-data-issues-deep-link';
 import { useDataIssuesPageList } from '@/modules/history/data-issues/use-data-issues-page-list';
 import { useDataIssuesSpamAssessments } from '@/modules/history/data-issues/use-data-issues-spam-assessments';
@@ -28,8 +29,10 @@ const { mainPage = false } = defineProps<{
 
 const { t } = useI18n({ useScope: 'global' });
 const router = useRouter();
+const pillLabels = usePillBarLabels();
 
 const {
+  activeRemediationAction,
   activeStates,
   clearFilters,
   collection: state,
@@ -59,7 +62,6 @@ const {
   modelSelectedIssue,
   modelSubModalOpen,
   onDismiss,
-  onModalSaved,
   onReopen,
   onResolveConfirm,
   onResolveRequest,
@@ -139,12 +141,42 @@ onMounted(async () => {
     v-bind="$attrs"
   >
     <template #buttons>
-      <DataIssuesHeaderButtons
-        :detecting="detecting"
-        :loading="showLoading"
-        @detect="detect()"
-        @refresh="reloadAll()"
-      />
+      <DataIssuesTabs />
+      <RuiTooltip :open-delay="400">
+        <template #activator>
+          <RuiButton
+            variant="outlined"
+            color="primary"
+            :loading="detecting"
+            data-testid="data-issues-detect"
+            @click="detect()"
+          >
+            <template #prepend>
+              <RuiIcon name="lu-scale" />
+            </template>
+            {{ t('data_issues.detect.action') }}
+          </RuiButton>
+        </template>
+        {{ t('data_issues.detect.tooltip') }}
+      </RuiTooltip>
+
+      <RuiTooltip :open-delay="400">
+        <template #activator>
+          <RuiButton
+            variant="outlined"
+            color="primary"
+            :loading="showLoading"
+            data-testid="data-issues-refresh"
+            @click="reloadAll()"
+          >
+            <template #prepend>
+              <RuiIcon name="lu-refresh-ccw" />
+            </template>
+            {{ t('common.refresh') }}
+          </RuiButton>
+        </template>
+        {{ t('data_issues.refresh_tooltip') }}
+      </RuiTooltip>
     </template>
 
     <FailureStrip
@@ -217,9 +249,11 @@ onMounted(async () => {
         @clear-filters="clearFilters()"
       >
         <template #toolbar>
-          <DataIssuesFilterBar
-            v-model="modelFilters"
+          <PillFilterBar
+            v-model:matches="modelFilters"
+            class="flex-1 min-w-64"
             :fields="fields"
+            :labels="pillLabels"
           />
         </template>
       </DataIssuesTable>
@@ -228,6 +262,7 @@ onMounted(async () => {
     <DataIssueDetailDrawer
       v-model="modelDrawerOpen"
       :issue="modelSelectedIssue"
+      :active-action="activeRemediationAction"
       :spam-assessment="getSpamAssessment(modelSelectedIssue?.asset)"
       :busy="drawerBusy"
       :modal-open="remediationModalOpen || modelResolveOpen"
@@ -251,7 +286,7 @@ onMounted(async () => {
       v-model:event-form="modelEventForm"
       v-model:matching-open="modelMatchingOpen"
       v-model:sub-modal-open="modelSubModalOpen"
-      @saved="onModalSaved()"
+      @saved="reloadAll()"
     />
   </TablePageLayout>
 </template>

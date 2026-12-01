@@ -9,9 +9,35 @@ import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesInboxStore } from '@/modules/history/data-issues/use-data-issues-inbox-store';
 import { type NamedFailure, useFailureSlot } from '@/modules/shell/components/named-failure';
 
-interface UseDataIssueDetailActionsOptions {
-  /** Called before a detail action runs, so sibling remediation failure slots can clear. */
-  readonly onActionStart?: () => void;
+/** Failure slot shared between detail-drawer actions and inline remediation actions. */
+export interface IssueFailureSlot {
+  readonly clear: () => void;
+  readonly failedIssueId: Readonly<Ref<number | undefined>>;
+  readonly failure: Readonly<Ref<NamedFailure | undefined>>;
+  readonly report: (issueId: number, title: string, error: unknown) => void;
+}
+
+/** Creates an issue-scoped failure slot that remembers which issue the failure belonged to. */
+export function useIssueFailureSlot(): IssueFailureSlot {
+  const { clear: clearSlot, failure, report: reportSlot } = useFailureSlot();
+  const failedIssueId = shallowRef<number>();
+
+  function clear(): void {
+    clearSlot();
+    set(failedIssueId, undefined);
+  }
+
+  function report(issueId: number, title: string, error: unknown): void {
+    reportSlot(title, error);
+    set(failedIssueId, issueId);
+  }
+
+  return {
+    clear,
+    failedIssueId: shallowReadonly(failedIssueId),
+    failure,
+    report,
+  };
 }
 
 interface UseDataIssueDetailActionsReturn {
@@ -19,14 +45,14 @@ interface UseDataIssueDetailActionsReturn {
   modelDrawerOpen: Ref<boolean>;
   modelResolveOpen: Ref<boolean>;
   modelActionBusy: Ref<boolean>;
-  /** Why the last dismiss or retry failed, on whichever issue; cleared when the next action starts. */
+  /** Why the last dismiss, retry, reopen, or remediation failed, on whichever issue; cleared when the next action starts. */
   actionFailure: Readonly<Ref<NamedFailure | undefined>>;
+  /** Shared failure slot passed to sibling remediation actions so both write to one place. */
+  failureSlot: IssueFailureSlot;
   /** {@link UseDataIssueDetailActionsReturn.actionFailure} when it is the selected issue's own. */
   selectedIssueFailure: ComputedRef<NamedFailure | undefined>;
   /** Why the last manual resolve failed, for the resolve dialog; cleared when it opens or resolves again. */
   resolveFailure: Readonly<Ref<DataIssueError | undefined>>;
-  /** Drops the last detail action failure (e.g. when a sibling remediation starts). */
-  clearActionFailure: () => void;
   openDetail: (issue: DataIssue) => void;
   onDismiss: (id: number) => Promise<void>;
   onReopen: (id: number) => Promise<void>;
@@ -49,7 +75,6 @@ interface UseDataIssueDetailActionsReturn {
 export function useDataIssueDetailActions(
   reload: () => Promise<void>,
   issues: MaybeRefOrGetter<DataIssue[]> = () => [],
-  options: UseDataIssueDetailActionsOptions = {},
 ): UseDataIssueDetailActionsReturn {
   const { t } = useI18n({ useScope: 'global' });
   const { dismiss, reopen, resolveManually, retry } = useDataIssues();
@@ -59,19 +84,14 @@ export function useDataIssueDetailActions(
   const modelDrawerOpen = shallowRef<boolean>(false);
   const modelResolveOpen = shallowRef<boolean>(false);
   const modelActionBusy = shallowRef<boolean>(false);
-  const { clear: clearFailureSlot, failure: actionFailure, report: reportActionFailure } = useFailureSlot();
-  /** The issue the last failed action ran on, kept beside the failure rather than inside it. */
-  const failedIssueId = shallowRef<number>();
+  const failureSlot = useIssueFailureSlot();
   const selectedIssueFailure = computed<NamedFailure | undefined>(() => {
     const selectedId = get(modelSelectedIssue)?.id;
-    return selectedId !== undefined && get(failedIssueId) === selectedId ? get(actionFailure) : undefined;
+    return selectedId !== undefined && get(failureSlot.failedIssueId) === selectedId
+      ? get(failureSlot.failure)
+      : undefined;
   });
   const resolveFailure = shallowRef<DataIssueError>();
-
-  function clearActionFailure(): void {
-    clearFailureSlot();
-    set(failedIssueId, undefined);
-  }
 
   function openDetail(issue: DataIssue): void {
     set(modelSelectedIssue, issue);
@@ -91,16 +111,14 @@ export function useDataIssueDetailActions(
     onUpdated: (updated: DataIssue) => Promise<void>,
   ): Promise<void> {
     set(modelActionBusy, true);
-    clearActionFailure();
-    options.onActionStart?.();
+    failureSlot.clear();
     try {
       const result = await action;
       if (result.ok) {
         await onUpdated(result.value);
       }
       else {
-        reportActionFailure(title, result.error);
-        set(failedIssueId, id);
+        failureSlot.report(id, title, result.error);
       }
     }
     finally {
@@ -146,7 +164,7 @@ export function useDataIssueDetailActions(
       return;
     set(modelActionBusy, true);
     set(resolveFailure, undefined);
-    options.onActionStart?.();
+    failureSlot.clear();
     try {
       const result = await resolveManually(issue.id, note);
       if (!result.ok) {
@@ -183,8 +201,8 @@ export function useDataIssueDetailActions(
   });
 
   return {
-    actionFailure,
-    clearActionFailure,
+    actionFailure: failureSlot.failure,
+    failureSlot,
     modelActionBusy,
     modelDrawerOpen,
     modelResolveOpen,

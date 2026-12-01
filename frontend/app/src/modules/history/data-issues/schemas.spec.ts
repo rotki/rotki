@@ -123,7 +123,7 @@ describe('invalid event amount schema', () => {
 });
 
 describe('pnl data issue schemas', () => {
-  it('should parse top-level eventIdentifier and suggestedActions on DataIssue', () => {
+  it('should parse top-level eventIdentifier on DataIssue and ignore extra backend fields', () => {
     const issue = DataIssue.parse({
       asset: 'ETH',
       autoRemediationAttempts: [],
@@ -145,19 +145,11 @@ describe('pnl data issue schemas', () => {
       resolvedAt: null,
       severity: IssueSeverity.WARNING,
       state: IssueState.OPEN,
-      suggestedActions: [{
-        action: 'set_manual_price',
-        endpoint: 'PUT /api/1/assets/prices/manual',
-        params: { fromAsset: 'ETH', toAsset: 'USD' },
-        requiresInput: ['price'],
-      }],
       tsEnd: 1710000000000,
       tsStart: 1710000000000,
     });
 
     expect(issue.eventIdentifier).toBe(99);
-    expect(issue.suggestedActions).toHaveLength(1);
-    expect(issue.suggestedActions[0]?.action).toBe('set_manual_price');
 
     const payload = MissingPricePayload.parse(issue.payload);
     expect(payload.amount.toString()).toBe('1.5');

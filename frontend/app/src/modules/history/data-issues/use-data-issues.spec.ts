@@ -42,7 +42,6 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000,
     tsStart: 1710000000,
     ...overrides,
@@ -92,6 +91,20 @@ describe('useDataIssues', () => {
     await fetchData(ref({ limit: 10, offset: 0 }));
 
     expect(listIssues).toHaveBeenCalledWith({ limit: 10, offset: 0 });
+  });
+
+  it('should scale unix-second period bounds to milliseconds before calling listIssues', async () => {
+    listIssues.mockResolvedValue({ ok: true, value: { data: [], found: 0, limit: 10, total: 0 } });
+    const { fetchData } = useDataIssues();
+
+    await fetchData({ fromTimestamp: 1700000000, limit: 10, offset: 0, toTimestamp: 1700086400 });
+
+    expect(listIssues).toHaveBeenCalledWith({
+      fromTimestamp: 1700000000000,
+      limit: 10,
+      offset: 0,
+      toTimestamp: 1700086400999,
+    });
   });
 
   it('should return the updated issue on a successful dismiss', async () => {

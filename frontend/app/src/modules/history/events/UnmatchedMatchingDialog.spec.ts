@@ -1,8 +1,10 @@
 import type { UnmatchedEventGroup } from '@/modules/history/events/matching/types';
 import { FAKE_MATCHING_KIND_CASES, fakeMatchingKind } from '@test/utils/fake-matching-kind';
 import { mountGeneric } from '@test/utils/mount-generic';
+import { mount } from '@vue/test-utils';
+import { set } from '@vueuse/shared';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defineComponent, h, nextTick, toRaw } from 'vue';
+import { defineComponent, h, nextTick, ref, toRaw } from 'vue';
 import UnmatchedMatchingDialog from '@/modules/history/events/UnmatchedMatchingDialog.vue';
 
 const { pin, pinnedNames } = vi.hoisted(() => {
@@ -92,5 +94,31 @@ describe.each(FAKE_MATCHING_KIND_CASES)('unmatched matching dialog ($name kind)'
     await onActionComplete();
 
     expect(dialog.emitted('saved')).toStrictEqual([[]]);
+  });
+
+  it('should restore focus to the element that opened the dialog when it closes', async () => {
+    const trigger = document.createElement('button');
+    document.body.append(trigger);
+    trigger.focus();
+
+    const open = ref<boolean>(false);
+    const kind = fake.kind;
+    mount(defineComponent({
+      components: { UnmatchedMatchingDialog },
+      setup: () => ({ kind, open }),
+      template: '<UnmatchedMatchingDialog v-model="open" :kind="kind" />',
+    }), { global: { stubs } });
+
+    set(open, true);
+    await nextTick();
+    trigger.blur();
+    expect(document.activeElement).not.toBe(trigger);
+
+    set(open, false);
+    await nextTick();
+    await nextTick();
+
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });

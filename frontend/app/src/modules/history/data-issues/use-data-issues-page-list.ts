@@ -1,35 +1,36 @@
 import type { TablePaginationData } from '@rotki/ui-library';
 import type { Collection } from '@/modules/core/common/collection';
 import type { FieldDef } from '@/modules/core/table/pill/core/types';
-import type { IssueState } from '@/modules/history/data-issues/constants';
 import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
-import type { DataIssue } from '@/modules/history/data-issues/schemas';
-import type { StateCounts } from '@/modules/history/data-issues/use-data-issues-inbox-store';
-import type { NamedFailure } from '@/modules/shell/components/named-failure';
+import type { DataIssue, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
 import { startPromise } from '@shared/utils';
 import { useIntervalFn, useTimeoutFn } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
-import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, shallowRef, watch, type WritableComputedRef } from 'vue';
+import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue, watch, type WritableComputedRef } from 'vue';
 import { useRouter } from 'vue-router';
+import { useServerTable } from '@/modules/core/table/use-server-table';
+import { DEFAULT_LIST_STATES, IssueState } from '@/modules/history/data-issues/constants';
+import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
+import { useDataIssueFields } from '@/modules/history/data-issues/use-data-issue-fields';
 import { useDataIssueSurfaceActions, type UseDataIssueSurfaceActionsReturn } from '@/modules/history/data-issues/use-data-issue-surface-actions';
+import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { type DetectionResult, useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
-import { useDataIssuesTable } from '@/modules/history/data-issues/use-data-issues-table';
 
 interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsReturn, 'detailBusy' | 'detailFailure'> {
   /** The page of issues the table shows. */
   collection: Ref<Collection<DataIssue>>;
   confirmedActive: ComputedRef<boolean>;
   confirmedCount: Ref<number>;
-  counts: Ref<StateCounts>;
+  counts: ReturnType<typeof useDataIssuesSummary>['counts'];
   detect: () => Promise<DetectionResult>;
-  detectFailure: Readonly<Ref<NamedFailure | undefined>>;
+  detectFailure: ReturnType<typeof useDataIssuesDetection>['detectFailure'];
   detecting: Readonly<Ref<boolean>>;
   /** Whether a detail or remediation action is in flight for the open drawer. */
   drawerBusy: ComputedRef<boolean>;
   /** Failure scoped to the currently selected issue in the drawer. */
-  drawerFailure: ComputedRef<NamedFailure | undefined>;
+  drawerFailure: UseDataIssueSurfaceActionsReturn['detailFailure'];
   /** The last summary refresh failed, so `counts` are stale and a 0 does not mean all clear. */
   summaryFailed: Ref<boolean>;
   dismissInlinePanels: () => void;
@@ -61,26 +62,60 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
  */
 export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseDataIssuesPageListReturn {
   const router = useRouter();
+  const { fetchData, fetchIssue } = useDataIssues();
   const { baselineTotal, confirmedCount, counts, dismissInlinePanels, refreshSummary, summaryFailed } = useDataIssuesSummary();
+  const fields = useDataIssueFields();
+  const tableFilters = ref<Filters>({});
 
   const {
-    activeStates,
-    clearFilters,
-    confirmedActive,
-    fetchError,
-    fetchIssue,
-    fields,
-    hasActiveFilters,
-    hasRemediatingRows,
-    isEmpty,
+    collection: state,
+    error: fetchError,
+    filter: modelFilters,
     isLoading,
-    modelFilters,
-    modelPagination,
-    refresh,
-    selectConfirmed,
-    selectState,
-    state,
-  } = useDataIssuesTable(mainPage);
+    pagination: modelPagination,
+    refetch: refresh,
+    setFilter: updateFilter,
+  } = useServerTable<DataIssue, DataIssuesRequestPayload, Filters>({
+    fetch: fetchData,
+    fields,
+    filters: tableFilters,
+    params: [{
+      isDefault: true,
+      to: 'request',
+      values: computed<Record<string, unknown>>(() => (isManualOnlyFilter(get(tableFilters).manualOnly) ? {} : { state: [...DEFAULT_LIST_STATES] })),
+    }],
+    urlState: toValue(mainPage) ? { keep: ['issue'], mode: 'route' } : { mode: 'none' },
+  });
+
+  const activeStates = computed<string[]>(() => {
+    const value = get(modelFilters).state;
+    if (Array.isArray(value))
+      return value.map(item => item.toString());
+    return value ? [value.toString()] : [];
+  });
+
+  const confirmedActive = computed<boolean>(() => isManualOnlyFilter(get(modelFilters).manualOnly));
+  const hasActiveFilters = computed<boolean>(() => Object.keys(get(modelFilters)).length > 0);
+  const isEmpty = computed<boolean>(() => get(state).data.length === 0);
+  const hasRemediatingRows = computed<boolean>(() =>
+    get(state).data.some(issue => issue.state === IssueState.AUTO_REMEDIATING),
+  );
+
+  function selectState(issueState: IssueState): void {
+    const next = { ...get(modelFilters) };
+    delete next.manualOnly;
+    updateFilter({ ...next, state: [issueState] }, 'user');
+  }
+
+  function selectConfirmed(): void {
+    const next = { ...get(modelFilters) };
+    delete next.state;
+    updateFilter({ ...next, manualOnly: true }, 'user');
+  }
+
+  function clearFilters(): void {
+    updateFilter({}, 'user');
+  }
 
   // The all-clear screen keys off this, not the transient `isLoading`, so a refresh cannot flash the table.
   const loadedOnce = shallowRef<boolean>(false);

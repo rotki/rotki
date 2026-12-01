@@ -1,9 +1,12 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { get, set } from '@vueuse/core';
+import { createPinia, setActivePinia } from 'pinia';
 import { err, ok } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
+import { useIssueFailureSlot } from '@/modules/history/data-issues/use-data-issue-detail-actions';
 import { useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import { useDataIssuesInboxStore } from '@/modules/history/data-issues/use-data-issues-inbox-store';
 
 const { matchingAllowed, spies } = await vi.hoisted(async () => {
   const { ref } = await import('vue');
@@ -13,6 +16,7 @@ const { matchingAllowed, spies } = await vi.hoisted(async () => {
       ignoreActions: vi.fn(),
       ignoreAsset: vi.fn(),
       matchAssetMovements: vi.fn(),
+      notifyInfo: vi.fn(),
       push: vi.fn(),
       resolveManually: vi.fn(),
       retry: vi.fn(),
@@ -20,6 +24,10 @@ const { matchingAllowed, spies } = await vi.hoisted(async () => {
     },
   };
 });
+
+vi.mock('@/modules/core/notifications/use-notifications', () => ({
+  useNotifications: (): Record<string, unknown> => ({ notifyInfo: spies.notifyInfo }),
+}));
 
 vi.mock('@/modules/premium/use-feature-access', () => ({
   PremiumFeature: { ASSET_MOVEMENT_MATCHING: 'asset_movement_matching' },
@@ -72,7 +80,6 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000000,
     tsStart: 1710000000000,
     ...overrides,
@@ -81,6 +88,7 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
 
 describe('useDataIssueRemediationActions', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     vi.clearAllMocks();
     set(matchingAllowed, true);
   });
@@ -96,7 +104,7 @@ describe('useDataIssueRemediationActions', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
-  it('should confirm zero basis with disposition confirm_zero_basis, report the resolved issue, and reload on success', async () => {
+  it('should confirm zero basis with disposition confirm_zero_basis, report the resolved issue, notify, and reload on success', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
     const onIssueResolved = vi.fn();
     const resolved = createIssue({ id: 15, kind: IssueKind.MISSING_COST_BASIS, state: IssueState.RESOLVED });
@@ -107,6 +115,7 @@ describe('useDataIssueRemediationActions', () => {
 
     expect(spies.resolveManually).toHaveBeenCalledWith(15, undefined, 'confirm_zero_basis');
     expect(onIssueResolved).toHaveBeenCalledExactlyOnceWith(resolved);
+    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.confirm_zero_basis');
     expect(reload).toHaveBeenCalledOnce();
   });
 
@@ -121,17 +130,20 @@ describe('useDataIssueRemediationActions', () => {
 
     expect(spies.resolveManually).toHaveBeenCalledWith(22, undefined, 'dismiss_as_standalone');
     expect(onIssueResolved).toHaveBeenCalledExactlyOnceWith(resolved);
+    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.dismiss_as_standalone');
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it('should unignore excluded assets on an incomplete swap and reload', async () => {
+  it('should unignore excluded assets on an incomplete swap, notify onIssueChanged, and reload', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
+    const onIssueChanged = vi.fn();
     spies.unignoreAsset.mockResolvedValue({ success: true });
-    const { runRemediation } = useDataIssueRemediationActions(reload);
+    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueChanged });
 
     await runRemediation({
       action: 'unignore_asset',
       issue: createIssue({
+        id: 14,
         kind: IssueKind.INCOMPLETE_SWAP,
         payload: {
           eventIdentifier: 42,
@@ -145,31 +157,58 @@ describe('useDataIssueRemediationActions', () => {
     });
 
     expect(spies.unignoreAsset).toHaveBeenCalledWith(['DUST']);
+    expect(onIssueChanged).toHaveBeenCalledExactlyOnceWith(14);
+    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.unignore_asset');
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it('should ignore the event group via useHistoryIgnoringApi', async () => {
+  it('should ignore the event group via useHistoryIgnoringApi and notify onIssueChanged', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
+    const onIssueChanged = vi.fn();
     spies.ignoreActions.mockResolvedValue(true);
-    const { runRemediation } = useDataIssueRemediationActions(reload);
+    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueChanged });
 
-    await runRemediation({ action: 'ignore_group', issue: createIssue({ groupIdentifier: 'swap-grp-9' }) });
+    await runRemediation({ action: 'ignore_group', issue: createIssue({ groupIdentifier: 'swap-grp-9', id: 18 }) });
 
     expect(spies.ignoreActions).toHaveBeenCalledWith({ data: ['swap-grp-9'] });
+    expect(onIssueChanged).toHaveBeenCalledExactlyOnceWith(18);
+    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.ignore_group');
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('should skip a redundant reload when ignore_asset triggers notifyIssuesChanged with active auto-reload listeners', async () => {
+    const inboxStore = useDataIssuesInboxStore();
+    inboxStore.incrementReloadListeners();
+    const reload = vi.fn().mockResolvedValue(undefined);
+    const onIssueChanged = vi.fn();
+    spies.ignoreAsset.mockImplementation(async (asset: string) => {
+      inboxStore.notifyIssuesChanged([asset]);
+      return { success: true };
+    });
+    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueChanged });
+
+    await runRemediation({ action: 'ignore_asset', issue: createIssue({ asset: 'SPAM', id: 25 }) });
+
+    expect(onIssueChanged).toHaveBeenCalledExactlyOnceWith(25);
+    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.ignore_asset');
+    expect(reload).not.toHaveBeenCalled();
   });
 
   it('should resolve an unmatched exchange transfer as external and report errors without reloading', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
+    const onIssueChanged = vi.fn();
     spies.matchAssetMovements.mockResolvedValueOnce(true);
-    const { actionFailure, runRemediation } = useDataIssueRemediationActions(reload);
+    const { actionFailure, runRemediation } = useDataIssueRemediationActions(reload, { onIssueChanged });
     const issue = createIssue({
       eventIdentifier: 88,
+      id: 21,
       kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
     });
 
     await runRemediation({ action: 'resolve_as_external', issue });
     expect(spies.matchAssetMovements).toHaveBeenCalledWith(88, undefined, true);
+    expect(onIssueChanged).toHaveBeenCalledExactlyOnceWith(21);
+    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.resolve_as_external');
     expect(reload).toHaveBeenCalledOnce();
 
     reload.mockClear();
@@ -178,6 +217,24 @@ describe('useDataIssueRemediationActions', () => {
 
     expect(get(actionFailure)?.title).toBe('data_issues.inline_actions.error.resolve_as_external');
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('should expose activeRequest while a direct inline action is in flight', async () => {
+    let finish!: () => void;
+    spies.ignoreActions.mockImplementation(async () => new Promise<void>((resolve) => {
+      finish = resolve;
+    }));
+    const issue = createIssue({ groupIdentifier: 'grp-busy', id: 44 });
+    const { activeRequest, busy, runRemediation } = useDataIssueRemediationActions(vi.fn().mockResolvedValue(undefined));
+
+    const pending = runRemediation({ action: 'ignore_group', issue });
+    expect(get(busy)).toBe(true);
+    expect(get(activeRequest)).toStrictEqual({ action: 'ignore_group', issue });
+
+    finish();
+    await pending;
+    expect(get(busy)).toBe(false);
+    expect(get(activeRequest)).toBeUndefined();
   });
 
   it('should report failure and skip reload when auto_match_exchange_transfer fails', async () => {
@@ -201,6 +258,15 @@ describe('useDataIssueRemediationActions', () => {
 
     await runRemediation({ action: 'match_transfer', issue: createIssue({ kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) });
     expect(get(modelMatchingOpen)).toBe(true);
+  });
+
+  it('should not open the matching dialog for match_transfer when premium access is unavailable', async () => {
+    set(matchingAllowed, false);
+    const { modelMatchingOpen, runRemediation } = useDataIssueRemediationActions(vi.fn());
+
+    await runRemediation({ action: 'match_transfer', issue: createIssue({ kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) });
+
+    expect(get(modelMatchingOpen)).toBe(false);
   });
 
   it('should not call matchAssetMovements for resolve_as_external when premium access is unavailable', async () => {
@@ -249,25 +315,25 @@ describe('useDataIssueRemediationActions', () => {
     await runRemediation({ action: 'auto_match_exchange_transfer', issue: createIssue({ id: 5, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) });
 
     expect(onIssueUpdated).toHaveBeenCalledExactlyOnceWith(updated);
+    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.auto_match');
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it('should track failedIssueId on remediation failure, invoke onStart, and clear both via clearFailure', async () => {
-    const onStart = vi.fn();
+  it('should write and clear failures through a caller-provided shared failureSlot', async () => {
+    const failureSlot = useIssueFailureSlot();
     spies.retry.mockResolvedValue(err({ cause: new Error('already running'), message: 'already running', type: 'conflict' }));
-    const { actionFailure, clearFailure, failedIssueId, runRemediation } = useDataIssueRemediationActions(vi.fn(), { onStart });
+    const { actionFailure, runRemediation } = useDataIssueRemediationActions(vi.fn(), { failureSlot });
 
     await runRemediation({ action: 'auto_match_exchange_transfer', issue: createIssue({ id: 33, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) });
 
-    expect(onStart).toHaveBeenCalledOnce();
-    expect(get(failedIssueId)).toBe(33);
+    expect(get(failureSlot.failedIssueId)).toBe(33);
     expect(get(actionFailure)?.title).toBe('data_issues.action.retry.error');
-    expect(get(actionFailure)?.failure).toMatchObject({ message: 'already running' });
+    expect(get(failureSlot.failure)?.failure).toMatchObject({ message: 'already running' });
 
-    clearFailure();
+    failureSlot.clear();
 
     expect(get(actionFailure)).toBeUndefined();
-    expect(get(failedIssueId)).toBeUndefined();
+    expect(get(failureSlot.failedIssueId)).toBeUndefined();
   });
 
   it('should delegate edit_event navigation to onNavigate when provided, or push via router otherwise', async () => {

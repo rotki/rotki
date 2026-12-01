@@ -33,7 +33,6 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000000,
     tsStart: 1710000000000,
     ...overrides,
@@ -132,33 +131,64 @@ describe('dataIssueInlineActions', () => {
     expect(wrapper.find('[data-testid="data-issue-inline-actions"]').exists()).toBe(false);
   });
 
-  it('should disable auto_match_exchange_transfer and resolve_as_external for non-premium users with premium tooltip', async () => {
+  it('should disable auto_match_exchange_transfer, match_transfer, and resolve_as_external for non-premium users with premium tooltip', async () => {
     set(matchingAllowed, false);
     const wrapper = mount(DataIssueInlineActions, {
       global: { plugins: [createRuiPlugin({})] },
       props: { issue: createIssue({ kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) },
     });
 
-    const autoMatchButton = wrapper.get('[data-testid="data-issue-inline-auto_match_exchange_transfer"]');
-    expect(autoMatchButton.attributes('disabled')).toBeDefined();
-    await autoMatchButton.trigger('click');
-
-    const externalButton = wrapper.get('[data-testid="data-issue-inline-resolve_as_external"]');
-    expect(externalButton.attributes('disabled')).toBeDefined();
-    await externalButton.trigger('click');
+    for (const action of ['auto_match_exchange_transfer', 'match_transfer', 'resolve_as_external']) {
+      const button = wrapper.get(`[data-testid="data-issue-inline-${action}"]`);
+      expect(button.attributes('disabled')).toBeDefined();
+      await button.trigger('click');
+    }
 
     expect(wrapper.emitted('action')).toBeUndefined();
 
     const tooltips = wrapper.findAllComponents(RuiTooltip);
-    expect(tooltips[0]?.attributes('disabled')).toBe('false');
-    await tooltips[0]?.trigger('mouseover');
-    expect(tooltips[0]?.text()).toContain('data_issues.inline_actions.premium_required');
+    expect(tooltips).toHaveLength(3);
+    for (const tooltip of tooltips) {
+      expect(tooltip.attributes('disabled')).toBe('false');
+      await tooltip.trigger('mouseover');
+      expect(tooltip.text()).toContain('data_issues.inline_actions.premium_required');
+    }
+  });
 
-    expect(tooltips[1]?.attributes('disabled')).toBe('true');
+  it('should gate match_transfer on missing_cost_basis for non-premium users while keeping other actions enabled', async () => {
+    set(matchingAllowed, false);
+    const wrapper = mount(DataIssueInlineActions, {
+      global: { plugins: [createRuiPlugin({})] },
+      props: { issue: createIssue({ kind: IssueKind.MISSING_COST_BASIS }) },
+    });
 
-    expect(tooltips[2]?.attributes('disabled')).toBe('false');
-    await tooltips[2]?.trigger('mouseover');
-    expect(tooltips[2]?.text()).toContain('data_issues.inline_actions.premium_required');
+    expect(wrapper.get('[data-testid="data-issue-inline-add_acquisition"]').attributes('disabled')).toBeUndefined();
+    const matchButton = wrapper.get('[data-testid="data-issue-inline-match_transfer"]');
+    expect(matchButton.attributes('disabled')).toBeDefined();
+    await matchButton.trigger('click');
+    expect(wrapper.emitted('action')).toBeUndefined();
+
+    const tooltips = wrapper.findAllComponents(RuiTooltip);
+    expect(tooltips[1]?.attributes('disabled')).toBe('false');
+    await tooltips[1]?.trigger('mouseover');
+    expect(tooltips[1]?.text()).toContain('data_issues.inline_actions.premium_required');
+  });
+
+  it('should show a loading spinner only on the activeAction button while busy', () => {
+    const wrapper = mount(DataIssueInlineActions, {
+      global: { plugins: [createRuiPlugin({})] },
+      props: {
+        activeAction: 'ignore_asset',
+        busy: true,
+        issue: createIssue({ kind: IssueKind.MISSING_PRICE }),
+      },
+    });
+
+    const buttons = wrapper.findAllComponents({ name: 'RuiButton' });
+    const byTestId = new Map(buttons.map(button => [button.attributes('data-testid'), button]));
+    expect(byTestId.get('data-issue-inline-ignore_asset')?.props('loading')).toBe(true);
+    expect(byTestId.get('data-issue-inline-set_manual_price')?.props('loading')).toBe(false);
+    expect(byTestId.get('data-issue-inline-ignore_group')?.props('loading')).toBe(false);
   });
 
   it('should hide edit_event on incomplete_swap when no eventIdentifier exists on the issue or payload', () => {

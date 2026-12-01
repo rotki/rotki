@@ -1,4 +1,5 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { IssueFailureSlot } from '@/modules/history/data-issues/use-data-issue-detail-actions';
 import type { UseDataIssueRemediationActionsOptions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
@@ -82,20 +83,15 @@ vi.mock('@/modules/history/data-issues/use-data-issues-panel-polling', () => ({
 }));
 
 interface Actions {
-  actionFailure?: Ref<{ id: number; title: string; failure: unknown } | undefined>;
-  clearActionFailure?: Mock;
+  actionFailure?: Ref<NamedFailure | undefined>;
   modelDrawerOpen?: Ref<boolean>;
   modelResolveOpen?: Ref<boolean>;
   modelSelectedIssue?: Ref<DataIssue | undefined>;
-  onActionStart?: () => void;
   onResolveRequest: Mock;
   selectedIssueFailure?: Ref<NamedFailure | undefined>;
 }
 
 interface RemediationMock {
-  actionFailure?: Ref<NamedFailure | undefined>;
-  clearFailure?: Mock;
-  failedIssueId?: Ref<number | undefined>;
   hasModalOpen?: Ref<boolean>;
   options?: UseDataIssueRemediationActionsOptions;
 }
@@ -111,17 +107,31 @@ function mounted<T>(value: T | undefined): T {
 }
 
 vi.mock('@/modules/history/data-issues/use-data-issue-detail-actions', () => ({
-  useDataIssueDetailActions: (_reload: unknown, _issues: unknown, options?: { onActionStart?: () => void }): Record<string, unknown> => {
-    actions.actionFailure = ref<{ id: number; title: string; failure: unknown }>();
-    actions.clearActionFailure = vi.fn();
+  useDataIssueDetailActions: (): Record<string, unknown> => {
+    const failedIssueId = ref<number>();
+    actions.actionFailure = ref<NamedFailure>();
     actions.modelDrawerOpen = ref<boolean>(false);
     actions.modelResolveOpen = ref<boolean>(false);
     actions.modelSelectedIssue = ref<DataIssue>();
-    actions.onActionStart = options?.onActionStart;
     actions.selectedIssueFailure = ref<NamedFailure>();
+    const failureSlot: IssueFailureSlot = {
+      clear: (): void => {
+        set(actions.actionFailure!, undefined);
+        set(failedIssueId, undefined);
+        set(actions.selectedIssueFailure!, undefined);
+      },
+      failedIssueId,
+      failure: actions.actionFailure,
+      report: (issueId: number, title: string, error: unknown): void => {
+        const entry: NamedFailure = { failure: error, title };
+        set(actions.actionFailure!, entry);
+        set(failedIssueId, issueId);
+        set(actions.selectedIssueFailure!, get(actions.modelSelectedIssue)?.id === issueId ? entry : undefined);
+      },
+    };
     return {
       actionFailure: actions.actionFailure,
-      clearActionFailure: actions.clearActionFailure,
+      failureSlot,
       modelActionBusy: ref(false),
       modelDrawerOpen: actions.modelDrawerOpen,
       modelResolveOpen: actions.modelResolveOpen,
@@ -139,29 +149,18 @@ vi.mock('@/modules/history/data-issues/use-data-issue-detail-actions', () => ({
 
 vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () => ({
   useDataIssueRemediationActions: (_reload: unknown, options?: UseDataIssueRemediationActionsOptions): Record<string, unknown> => {
-    const actionFailure = ref<NamedFailure>();
-    const failedIssueId = ref<number>();
     const hasModalOpen = ref<boolean>(false);
-    const clearFailure = vi.fn(() => {
-      actionFailure.value = undefined;
-      failedIssueId.value = undefined;
-    });
-    remediation.actionFailure = actionFailure;
-    remediation.clearFailure = clearFailure;
-    remediation.failedIssueId = failedIssueId;
     remediation.hasModalOpen = hasModalOpen;
     remediation.options = options;
     return {
-      actionFailure,
+      actionFailure: options?.failureSlot?.failure ?? ref<NamedFailure>(),
+      activeRequest: ref(undefined),
       busy: ref(false),
-      clearFailure,
-      failedIssueId,
       hasModalOpen,
       modelEventForm: ref(undefined),
       modelMatchingOpen: ref(false),
       modelPriceUpdate: ref(undefined),
       modelSubModalOpen: ref(false),
-      onModalSaved: vi.fn(),
       runRemediation: vi.fn(),
     };
   },
@@ -187,7 +186,6 @@ function createIssue(id: number): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000,
     tsStart: 1710000000,
   };
@@ -207,7 +205,10 @@ async function createWrapper(): Promise<VueWrapper<InstanceType<typeof DataIssue
           template: '<div><slot /></div>',
         },
         ResolveManuallyDialog: true,
-        RouterLink: { template: '<a><slot /></a>' },
+        RouterLink: {
+          props: ['custom', 'to'],
+          template: '<slot href="#/history/data-issues/issues" :navigate="() => {}" />',
+        },
       },
     },
   });
@@ -263,7 +264,7 @@ describe('dataIssuesPanelContent', () => {
     state.issues = [createIssue(1)];
     const wrapper = await createWrapper();
 
-    set(mounted(actions.actionFailure), { failure: new Error('nope'), id: 1, title: 'data_issues.action.dismiss.error' });
+    set(mounted(actions.actionFailure), { failure: new Error('nope'), title: 'data_issues.action.dismiss.error' });
     await flushPromises();
 
     const strip = wrapper.find('[data-testid=data-issues-panel-action-failure]');
@@ -276,7 +277,7 @@ describe('dataIssuesPanelContent', () => {
     state.issues = [createIssue(1)];
     const wrapper = await createWrapper();
 
-    set(mounted(actions.actionFailure), { failure: new Error('nope'), id: 1, title: 'data_issues.action.dismiss.error' });
+    set(mounted(actions.actionFailure), { failure: new Error('nope'), title: 'data_issues.action.dismiss.error' });
     set(mounted(actions.modelDrawerOpen), true);
     await flushPromises();
 
@@ -412,10 +413,14 @@ describe('dataIssuesPanelContent', () => {
     expect(loadMore).toHaveBeenCalledOnce();
   });
 
-  it('should emit close when the view-all link is used', async () => {
+  it('should emit close when the view-all link is used and render a single anchor tab stop', async () => {
     const wrapper = await createWrapper();
+    const viewAll = wrapper.get('[data-testid=data-issues-panel-view-all]');
 
-    await wrapper.find('[data-testid=data-issues-panel-view-all]').trigger('click');
+    expect(viewAll.element.tagName).toBe('A');
+    expect(viewAll.find('button').exists()).toBe(false);
+
+    await viewAll.trigger('click');
 
     expect(wrapper.emitted('close')).toHaveLength(1);
   });
@@ -439,27 +444,20 @@ describe('dataIssuesPanelContent', () => {
     const issue1 = createIssue(1);
     const issue2 = createIssue(2);
     const wrapper = await createWrapper();
+    const failureSlot = mounted(remediation.options).failureSlot;
 
     set(mounted(actions.modelSelectedIssue), issue1);
     set(mounted(actions.modelDrawerOpen), true);
     await nextTick();
 
-    // Scopes remediation failure to failedIssueId and clears on issue switch or detail action start.
-    set(mounted(remediation.actionFailure), { failure: new Error('boom'), title: 'remediation.error' });
-    set(mounted(remediation.failedIssueId), 1);
+    // Scopes remediation failure to failedIssueId via shared failureSlot and clears on issue switch.
+    failureSlot?.report(1, 'remediation.error', new Error('boom'));
     await nextTick();
     expect(wrapper.findComponent(DataIssueDetailContent).props('failure')).toMatchObject({ title: 'remediation.error' });
 
     set(mounted(actions.modelSelectedIssue), issue2);
     await nextTick();
     expect(wrapper.findComponent(DataIssueDetailContent).props('failure')).toBeUndefined();
-
-    set(mounted(remediation.actionFailure), { failure: new Error('stale'), title: 'remediation.error' });
-    set(mounted(remediation.failedIssueId), 2);
-    set(mounted(actions.selectedIssueFailure), { failure: new Error('footer'), title: 'footer.error' });
-    actions.onActionStart?.();
-    await nextTick();
-    expect(wrapper.findComponent(DataIssueDetailContent).props('failure')).toMatchObject({ title: 'footer.error' });
 
     // Inline update / resolve / navigate callbacks drive modelSelectedIssue, modelDrawerOpen, and goToEvent.
     const updated = { ...issue2, state: IssueState.AUTO_REMEDIATING };

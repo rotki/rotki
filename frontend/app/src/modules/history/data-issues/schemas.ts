@@ -75,16 +75,6 @@ export const AutoRemediationAttempt = z.looseObject({
 export type AutoRemediationAttempt = z.infer<typeof AutoRemediationAttempt>;
 
 /**
- * Machine-readable remediation suggestion computed by the backend for an open issue.
- */
-const SuggestedAction = z.object({
-  action: z.string(),
-  endpoint: z.string().default(''),
-  params: z.record(z.string(), z.unknown()).default({}),
-  requiresInput: z.array(z.string()).default([]),
-});
-
-/**
  * A persisted data quality issue, as served by `GET /data_issues`. The free-form
  * `payload` differs per kind and is narrowed in transforms (see transforms.ts);
  * here it is kept as a permissive record so backend payload additions don't break
@@ -105,7 +95,6 @@ export const DataIssue = z.object({
   resolvedAt: z.number().nullable(),
   severity: z.enum(IssueSeverity),
   state: z.enum(IssueState),
-  suggestedActions: z.array(SuggestedAction).default([]),
   tsEnd: z.number(),
   tsStart: z.number(),
 });

@@ -34,7 +34,6 @@ function createIssue(state: IssueState, kind: IssueKind = IssueKind.REBASING_TOK
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state,
-    suggestedActions: [],
     tsEnd: 1710000000,
     tsStart: 1710000000,
   };

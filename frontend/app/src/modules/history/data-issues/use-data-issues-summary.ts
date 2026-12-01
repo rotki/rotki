@@ -28,6 +28,8 @@ interface UseDataIssuesSummaryReturn {
  * store. Any consumer can read the shared counts from here and trigger a refresh
  * after an action, keeping the badge and the panel in agreement.
  */
+let inFlightSummary: Promise<void> | undefined;
+
 export function useDataIssuesSummary(): UseDataIssuesSummaryReturn {
   const { listIssues } = useDataIssuesApi();
   const store = useDataIssuesInboxStore();
@@ -42,7 +44,8 @@ export function useDataIssuesSummary(): UseDataIssuesSummaryReturn {
   }
 
   /**
-   * Counts the issues per summary state and stores them.
+   * Counts the issues per summary state and stores them, coalescing concurrent refreshes into
+   * one batch of requests.
    *
    * @remarks
    * The counts are only replaced when every request succeeded. A failed count would read as 0,
@@ -50,27 +53,41 @@ export function useDataIssuesSummary(): UseDataIssuesSummaryReturn {
    * summary as failed. A cancellation says nothing about the inbox and changes nothing.
    */
   const refreshSummary = async (): Promise<void> => {
-    const results = await Promise.all([
-      countForQuery({ state: [IssueState.OPEN] }),
-      countForQuery({ state: [IssueState.AUTO_REMEDIATING] }),
-      countForQuery({ state: [IssueState.UNRESOLVED] }),
-      countForQuery({ state: Object.values(IssueState) }),
-      countForQuery({ manualOnly: true }),
-    ]);
+    if (inFlightSummary)
+      return inFlightSummary;
 
-    const [open, remediating, unresolved, baseline, confirmed] = results;
-    if (!isCounted(open) || !isCounted(remediating) || !isCounted(unresolved) || !isCounted(baseline) || !isCounted(confirmed)) {
-      if (results.includes('failed'))
-        store.markSummaryFailed();
-      return;
+    const run = (async (): Promise<void> => {
+      const results = await Promise.all([
+        countForQuery({ state: [IssueState.OPEN] }),
+        countForQuery({ state: [IssueState.AUTO_REMEDIATING] }),
+        countForQuery({ state: [IssueState.UNRESOLVED] }),
+        countForQuery({ state: Object.values(IssueState) }),
+        countForQuery({ manualOnly: true }),
+      ]);
+
+      const [open, remediating, unresolved, baseline, confirmed] = results;
+      if (!isCounted(open) || !isCounted(remediating) || !isCounted(unresolved) || !isCounted(baseline) || !isCounted(confirmed)) {
+        if (results.includes('failed'))
+          store.markSummaryFailed();
+        return;
+      }
+
+      store.setSummary({
+        ...emptyCounts(),
+        [IssueState.OPEN]: open,
+        [IssueState.AUTO_REMEDIATING]: remediating,
+        [IssueState.UNRESOLVED]: unresolved,
+      }, baseline, confirmed);
+    })();
+
+    inFlightSummary = run;
+    try {
+      await run;
     }
-
-    store.setSummary({
-      ...emptyCounts(),
-      [IssueState.OPEN]: open,
-      [IssueState.AUTO_REMEDIATING]: remediating,
-      [IssueState.UNRESOLVED]: unresolved,
-    }, baseline, confirmed);
+    finally {
+      if (inFlightSummary === run)
+        inFlightSummary = undefined;
+    }
   };
 
   return {

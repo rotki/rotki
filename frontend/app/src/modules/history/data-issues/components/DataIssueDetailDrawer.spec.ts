@@ -50,7 +50,6 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000,
     tsStart: 1710000000,
     ...overrides,
@@ -391,5 +390,19 @@ describe('dataIssueDetailDrawer', () => {
     const wrapper = createWrapper(createIssue({ state: IssueState.OPEN }));
 
     expect(wrapper.find('[data-testid="data-issue-detail-reopen"]').exists()).toBe(false);
+  });
+
+  it('should not duplicate Match in history or footer Retry in the unmatched exchange transfer drawer', () => {
+    const wrapper = createWrapper(createIssue({
+      eventIdentifier: 40,
+      kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+      payload: { amount: '500', eventIdentifier: 40, groupIdentifier: 'g-4', subtype: 'spend' },
+      state: IssueState.OPEN,
+    }));
+
+    expect(wrapper.find('[data-testid="data-issue-inline-auto_match_exchange_transfer"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="data-issue-inline-match_transfer"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="data-issue-related-event"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="data-issue-detail-retry"]').exists()).toBe(false);
   });
 });

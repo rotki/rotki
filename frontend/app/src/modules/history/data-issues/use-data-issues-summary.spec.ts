@@ -92,4 +92,12 @@ describe('useDataIssuesSummary', () => {
 
     expect(get(summaryFailed)).toBe(false);
   });
+
+  it('should coalesce concurrent summary refreshes into one batch of requests', async () => {
+    const { refreshSummary } = useDataIssuesSummary();
+
+    await Promise.all([refreshSummary(), refreshSummary()]);
+
+    expect(listIssues).toHaveBeenCalledTimes(5);
+  });
 });

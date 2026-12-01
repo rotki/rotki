@@ -1,5 +1,4 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
-import { RuiTooltip } from '@rotki/ui-library';
 import { mount } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -33,7 +32,6 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     resolvedAt: null,
     severity: IssueSeverity.WARNING,
     state: IssueState.OPEN,
-    suggestedActions: [],
     tsEnd: 1710000000,
     tsStart: 1710000000,
     ...overrides,
@@ -45,37 +43,15 @@ describe('dataIssueDetailFooter', () => {
     set(matchingAllowed, true);
   });
 
-  it('should disable retry with premium tooltip for unmatched_exchange_transfer when non-premium', async () => {
-    set(matchingAllowed, false);
+  it('should omit the duplicate footer retry button for unmatched_exchange_transfer since inline Auto-match handles it', () => {
     const wrapper = mount(DataIssueDetailFooter, {
       global: { plugins: [createRuiPlugin({})] },
       props: { issue: createIssue({ kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) },
     });
 
-    const retry = wrapper.get('[data-testid="data-issue-detail-retry"]');
-    expect(retry.attributes('disabled')).toBeDefined();
-    await retry.trigger('click');
-    expect(wrapper.emitted('retry')).toBeUndefined();
-
-    const tooltip = wrapper.findComponent(RuiTooltip);
-    expect(tooltip.attributes('disabled')).toBe('false');
-    await tooltip.trigger('mouseover');
-    expect(tooltip.text()).toContain('data_issues.inline_actions.premium_required');
-  });
-
-  it('should allow retry for unmatched_exchange_transfer when premium matching is allowed', async () => {
-    const wrapper = mount(DataIssueDetailFooter, {
-      global: { plugins: [createRuiPlugin({})] },
-      props: { issue: createIssue({ id: 19, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) },
-    });
-
-    const retry = wrapper.get('[data-testid="data-issue-detail-retry"]');
-    expect(retry.attributes('disabled')).toBeUndefined();
-    await retry.trigger('click');
-    expect(wrapper.emitted('retry')).toStrictEqual([[19]]);
-
-    const tooltip = wrapper.findComponent(RuiTooltip);
-    expect(tooltip.attributes('disabled')).toBe('true');
+    expect(wrapper.find('[data-testid="data-issue-detail-retry"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="data-issue-detail-dismiss"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="data-issue-detail-resolve"]').exists()).toBe(true);
   });
 
   it('should keep retry enabled for rebasing_token issues even without premium', async () => {
@@ -89,8 +65,18 @@ describe('dataIssueDetailFooter', () => {
     expect(retry.attributes('disabled')).toBeUndefined();
     await retry.trigger('click');
     expect(wrapper.emitted('retry')).toStrictEqual([[25]]);
+  });
 
-    const tooltip = wrapper.findComponent(RuiTooltip);
-    expect(tooltip.attributes('disabled')).toBe('true');
+  it.each([IssueState.RESOLVED, IssueState.DISMISSED])('should hide Dismiss and Resolve manually when issue state is %s, leaving only Reopen', async (state) => {
+    const wrapper = mount(DataIssueDetailFooter, {
+      global: { plugins: [createRuiPlugin({})] },
+      props: { issue: createIssue({ id: 31, kind: IssueKind.MISSING_PRICE, state }) },
+    });
+
+    expect(wrapper.find('[data-testid="data-issue-detail-dismiss"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="data-issue-detail-resolve"]').exists()).toBe(false);
+    const reopen = wrapper.get('[data-testid="data-issue-detail-reopen"]');
+    await reopen.trigger('click');
+    expect(wrapper.emitted('reopen')).toStrictEqual([[31]]);
   });
 });

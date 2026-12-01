@@ -2,7 +2,7 @@
 import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { RemediationTimelineItem } from '@/modules/history/data-issues/types';
-import type { RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { RuiNavigationDrawer } from '@rotki/ui-library';
 import { ref } from 'vue';
@@ -18,7 +18,8 @@ import DataIssueDetailContent from '@/modules/history/data-issues/components/Dat
  */
 const open = defineModel<boolean>({ required: true });
 
-const { busy = false, failure, issue, modalOpen = false, spamAssessment } = defineProps<{
+const { activeAction, busy = false, failure, issue, modalOpen = false, spamAssessment } = defineProps<{
+  activeAction?: InlineRemediationAction;
   issue?: DataIssue;
   busy?: boolean;
   /** Keeps the drawer stateless while a child remediation dialog is open above it. */
@@ -53,6 +54,7 @@ const review = ref<RemediationTimelineItem>();
   >
     <DataIssueDetailContent
       :issue="issue"
+      :active-action="activeAction"
       :busy="busy"
       :failure="failure"
       :spam-assessment="spamAssessment"

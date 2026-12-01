@@ -10,11 +10,8 @@ import {
   canDismiss,
   canReopen,
   canResolveManually,
-  canRetry,
-  IssueKind,
-  IssueState,
 } from '@/modules/history/data-issues/constants';
-import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
+import { useIssueRetryState } from '@/modules/history/data-issues/use-issue-retry-state';
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 
 const { issue, eventRoute } = defineProps<{
@@ -31,20 +28,13 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
-const { allowed: matchingAllowed } = useFeatureAccess(PremiumFeature.ASSET_MOVEMENT_MATCHING);
+const { retryDisabled, retryRequiresPremium, showRetry } = useIssueRetryState(() => issue);
 
 const dismissQuestion = computed<ConfirmQuestion>(() => ({
   confirmLabel: t('data_issues.action.dismiss.label'),
   message: t('data_issues.action.dismiss.confirm.message'),
   title: t('data_issues.action.dismiss.confirm.title'),
 }));
-
-const retryRequiresPremium = computed<boolean>(
-  () => issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER && !get(matchingAllowed),
-);
-const retryDisabled = computed<boolean>(
-  () => !canRetry(issue.kind, issue.state) || get(retryRequiresPremium),
-);
 
 function onGoto(): void {
   if (eventRoute)
@@ -109,7 +99,7 @@ function onRetry(): void {
       </ConfirmPopover>
     </span>
     <RuiTooltip
-      v-if="canRetry(issue.kind, issue.state) || issue.state === IssueState.AUTO_REMEDIATING"
+      v-if="showRetry"
       :open-delay="300"
     >
       <template #activator>

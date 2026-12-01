@@ -3232,6 +3232,7 @@
       "incomplete_swap_missing_leg": "This swap is missing a counterpart spend or receive leg. Edit the event to add the missing leg, ignore the group, or process the surviving leg standalone.",
       "invalid_event_amount": "An event has a negative {asset} amount ({amount}) that rotki cannot process. Review and correct or re-decode the event.",
       "missing_cost_basis": "Spent {requested} {asset}, but only {covered} had tracked cost basis lots; the remaining {uncovered} fell back to zero cost basis. Add the missing acquisition, match a transfer, or confirm zero cost basis.",
+      "missing_cost_basis_none_covered": "Spent {requested} {asset} with no tracked cost basis lots, so the full amount fell back to zero cost basis. Add the missing acquisition, match a transfer, or confirm zero cost basis.",
       "missing_price": "No historical {toAsset} price was found for {amount} {asset} at this timestamp, so realized PnL could not be calculated. Set a manual price, ignore the asset, or ignore the event.",
       "negative_balance": "An event spent more {asset} than rotki had tracked, so your balance went negative to {amount} (it was {before} just before). This usually means an earlier {asset} transaction is missing or was recorded incorrectly.",
       "negative_balance_untracked_exchange": "This event was decoded as a withdrawal from an exchange that you are not tracking in rotki, causing your {asset} balance to go negative to {amount} (it was {before} just before). Track the exchange and sync its history so rotki can match the withdrawal, or change this event to Receive / Payment if you want to record it as a received payment.",
@@ -3371,6 +3372,15 @@
       "premium_required": "Requires a rotki premium plan to resolve exchange transfers.",
       "process_standalone": "Process standalone",
       "set_price": "Set price",
+      "success": {
+        "auto_match": "Auto-match started",
+        "confirm_zero_basis": "Confirmed zero cost basis",
+        "dismiss_as_standalone": "Marked swap leg as standalone",
+        "ignore_asset": "Asset ignored",
+        "ignore_group": "Event group ignored",
+        "resolve_as_external": "Transfer marked as external",
+        "unignore_asset": "Asset unignored"
+      },
       "unignore_asset": "Unignore asset"
     },
     "kind": {
@@ -6841,14 +6851,18 @@
       "load_error": "Could not check report readiness",
       "loading_badge": "Checking readiness",
       "loading_hint": "Checking cost basis status and open issues for this period.",
-      "ready_badge": "Report Ready",
+      "ready_badge": "Report ready",
       "ready_hint": "Cost basis is up to date with no open issues through the end of this period.",
       "review_issues": "Review issues",
       "showing_of_total": "Showing {shown} of {total} issues",
-      "stale_badge": "Updating cost basis",
-      "stale_hint": "Cost basis calculations are still catching up with recent changes.",
+      "stale_badge": "Cost basis outdated",
+      "stale_hint": "Cost basis calculations need to be updated to reflect recent changes.",
+      "stale_running_badge": "Updating cost basis",
+      "stale_running_hint": "Cost basis calculations are updating with recent changes.",
       "unruled_events": "{count} unruled event | {count} unruled events",
-      "view_confirmed": "Confirmed"
+      "update_cost_basis": "Update cost basis",
+      "update_cost_basis_error": "Could not start cost basis update",
+      "view_confirmed": "Confirmed issues"
     },
     "report_period": "{start} to {end}",
     "settings": "Accounting settings",
