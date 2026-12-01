@@ -559,15 +559,19 @@ class APIServer:
         (f'{_api_prefix}/users/<string:name>/authenticate', 'POST'),
     })
 
-    # Views whose GET writes to disk. The origin check below covers non-GET verbs only,
-    # and a cross-site page can send a GET or HEAD without CORS (an <img>, a no-cors
-    # fetch). The frontend calls these with fetch, which sends an Origin, so a cross-site
-    # browser request for them is refused unless that Origin is allowed. Non-browser
-    # clients send no Sec-Fetch-Site and are unaffected. Matched on the view class, not
-    # the URL rule, so every route that mounts the view is covered.
+    # Views whose GET has a side effect: writing to disk, or consuming state that only
+    # one reader gets (an async task's result, the held backend messages). The origin
+    # check below covers non-GET verbs only, and a cross-site page can send a GET or
+    # HEAD without CORS (an <img>, a no-cors fetch). The frontend calls these with
+    # fetch, which sends an Origin, so a cross-site browser request for them is refused
+    # unless that Origin is allowed. Non-browser clients send no Sec-Fetch-Site and are
+    # unaffected. Matched on the view class, not the URL rule, so every route that
+    # mounts the view is covered.
     _cross_site_guarded_views: Final = frozenset({
         DBSnapshotsResource,
         AccountingReportExportResource,
+        AsyncTasksResource,
+        MessagesResource,
     })
 
     def __init__(
