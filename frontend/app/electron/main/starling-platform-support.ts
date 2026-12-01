@@ -1,7 +1,7 @@
 import * as os from 'node:os';
 
-/** rotki's macOS floor is High Sierra, which is Darwin 17. */
-const MIN_DARWIN_MAJOR = 17;
+/** rotki's macOS floor is Ventura (13), which is Darwin 22. Electron 44 dropped macOS 12. */
+const MIN_DARWIN_MAJOR = 22;
 
 /** rotki's Windows floor, Windows 10, which reports release `10.0` (Windows 7 to 8.1 report `6.x`). */
 const MIN_WINDOWS_RELEASE = 10;

@@ -5614,7 +5614,7 @@
   },
   "macos_unsupported": {
     "header": "Unsupported macOS Version",
-    "message": "rotki's minimum supported macOs version is High Sierra(10.13)"
+    "message": "rotki's minimum supported macOS version is Ventura (13)"
   },
   "manage_user_assets": {
     "export": {

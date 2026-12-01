@@ -1809,7 +1809,7 @@
   },
   "macos_unsupported": {
     "header": "Version macOS non prise en charge",
-    "message": "La version macOS minimale prise en charge par rotki est High Sierra(10.13)"
+    "message": "La version macOS minimale prise en charge par rotki est Ventura (13)"
   },
   "manage_user_assets": {
     "export": {

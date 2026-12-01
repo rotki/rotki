@@ -4444,7 +4444,7 @@
   },
   "macos_unsupported": {
     "header": "Desteklenmeyen macOS sürümü",
-    "message": "rotki'nin desteklediği en düşük macOS sürümü High Sierra (10.13)"
+    "message": "rotki'nin desteklediği en düşük macOS sürümü Ventura (13)"
   },
   "manage_user_assets": {
     "export": {
