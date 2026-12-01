@@ -37,6 +37,7 @@ from rotkehlchen.api.websockets.typedefs import (
     ProgressUpdateSubType,
     WSMessageType,
 )
+from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
@@ -53,7 +54,11 @@ from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
-from rotkehlchen.history.data_issues.manager import DataIssuesManager
+from rotkehlchen.history.data_issues.manager import (
+    DataIssuesManager,
+    EventIssueKey,
+    event_issue_key,
+)
 from rotkehlchen.history.data_issues.types import (
     IncompleteSwapIssuePayload,
     IncompleteSwapReason,
@@ -164,6 +169,55 @@ def _event_issue_bucket(event: HistoryBaseEntry, treat_eth2_as_eth: bool) -> Buc
     )
 
 
+type _IncompleteSwapCandidate = tuple[Bucket, TimestampMS, TimestampMS, IncompleteSwapIssuePayload]
+type _StandaloneSwapResolutions = dict[EventIssueKey, tuple[int, int, dict[str, Any]]]
+
+
+def _build_incomplete_swap_candidate(
+        group_events: Sequence[HistoryBaseEntry],
+        present_legs: Sequence[HistoryBaseEntry],
+        reason: IncompleteSwapReason,
+        excluded_assets: Sequence[str],
+        treat_eth2_as_eth: bool,
+) -> _IncompleteSwapCandidate | None:
+    """Build the canonical `INCOMPLETE_SWAP` issue candidate for a swap slice."""
+    candidates = present_legs if len(present_legs) > 0 else group_events
+    anchor = min(
+        (ev for ev in candidates if ev.identifier is not None),
+        key=lambda ev: ev.identifier or 0,
+        default=None,
+    )
+    if anchor is None or anchor.identifier is None:
+        return None
+    anchor_bucket = _event_issue_bucket(anchor, treat_eth2_as_eth=treat_eth2_as_eth)
+    sorted_legs = sorted(
+        (ev for ev in present_legs if ev.identifier is not None),
+        key=lambda ev: (ev.sequence_index, ev.identifier or 0),
+    )
+    ts_start = TimestampMS(min(ev.timestamp for ev in group_events))
+    ts_end = TimestampMS(max(ev.timestamp for ev in group_events))
+    payload = IncompleteSwapIssuePayload(
+        event_identifier=anchor.identifier,
+        group_identifier=anchor.group_identifier,
+        event_identifiers=sorted(
+            ev.identifier for ev in group_events if ev.identifier is not None
+        ),
+        present_legs=[
+            SwapLegSummary(
+                event_identifier=ev.identifier,
+                subtype=ev.event_subtype.serialize(),
+                asset=ev.asset.identifier,
+                amount=str(ev.amount),
+            )
+            for ev in sorted_legs
+            if ev.identifier is not None
+        ],
+        missing_or_excluded_reason=reason,
+        excluded_assets=sorted(set(excluded_assets)),
+    )
+    return anchor_bucket, ts_start, ts_end, payload
+
+
 class _CostBasisPass:
     """The state of one walk over the events.
 
@@ -197,13 +251,14 @@ class _CostBasisPass:
         self.rows: list[CostBasisRow] = []
         self.blocked_buckets: set[Bucket] = set()
         self.invalid_amount_event_ids: set[int] = set()
+        self.invalid_amount_issue_keys: set[EventIssueKey] = set()
         self.invalid_amount_issues: list[tuple[Bucket, HistoryBaseEntry]] = []
-        self.missing_price_event_ids: set[int] = set()
+        self.missing_price_issue_keys: set[EventIssueKey] = set()
         self.missing_price_issues: list[tuple[Bucket, HistoryBaseEntry, MissingPriceIssuePayload]] = []  # noqa: E501
-        self.missing_cost_basis_event_ids: set[int] = set()
+        self.missing_cost_basis_issue_keys: set[EventIssueKey] = set()
         self.missing_cost_basis_issues: list[tuple[Bucket, HistoryBaseEntry, MissingCostBasisIssuePayload]] = []  # noqa: E501
-        self.incomplete_swap_event_ids: set[int] = set()
-        self.incomplete_swap_issues: list[tuple[Bucket, TimestampMS, TimestampMS, IncompleteSwapIssuePayload]] = []  # noqa: E501
+        self.incomplete_swap_issue_keys: set[EventIssueKey] = set()
+        self.incomplete_swap_issues: list[_IncompleteSwapCandidate] = []
         self._prices: dict[tuple[str, Timestamp], Price | None] = {}
         # What a swap gives to each of its sides, keyed by the identifier of the side's event.
         self._swap_basis: dict[int, tuple[FVal, BasisSource]] = {}
@@ -223,7 +278,13 @@ class _CostBasisPass:
     ) -> None:
         """Record a `MISSING_PRICE` data issue candidate for an unpriced cost-basis event."""
         assert event.identifier is not None
-        self.missing_price_event_ids.add(event.identifier)
+        self.missing_price_issue_keys.add(event_issue_key(
+            location=bucket.location,
+            location_label=bucket.location_label,
+            protocol=bucket.protocol,
+            asset=bucket.asset,
+            event_identifier=event.identifier,
+        ))
         self.missing_price_issues.append((
             bucket,
             event,
@@ -248,7 +309,13 @@ class _CostBasisPass:
         if uncovered <= ZERO:
             return
         assert event.identifier is not None
-        self.missing_cost_basis_event_ids.add(event.identifier)
+        self.missing_cost_basis_issue_keys.add(event_issue_key(
+            location=bucket.location,
+            location_label=bucket.location_label,
+            protocol=bucket.protocol,
+            asset=bucket.asset,
+            event_identifier=event.identifier,
+        ))
         self.missing_cost_basis_issues.append((
             bucket,
             event,
@@ -262,50 +329,16 @@ class _CostBasisPass:
             ),
         ))
 
-    def record_incomplete_swap(
-            self,
-            group_events: Sequence[HistoryBaseEntry],
-            present_legs: Sequence[HistoryBaseEntry],
-            reason: IncompleteSwapReason,
-            excluded_assets: Sequence[str],
-            treat_eth2_as_eth: bool,
-    ) -> None:
-        """Record an `INCOMPLETE_SWAP` issue anchored on the canonical leg of the swap group."""
-        candidates = present_legs if len(present_legs) > 0 else group_events
-        anchor = min(
-            (ev for ev in candidates if ev.identifier is not None),
-            key=lambda ev: ev.identifier or 0,
-            default=None,
-        )
-        if anchor is None or anchor.identifier is None:
-            return
-        anchor_bucket = _event_issue_bucket(anchor, treat_eth2_as_eth=treat_eth2_as_eth)
-        sorted_legs = sorted(
-            (ev for ev in present_legs if ev.identifier is not None),
-            key=lambda ev: (ev.sequence_index, ev.identifier or 0),
-        )
-        ts_start = TimestampMS(min(ev.timestamp for ev in group_events))
-        ts_end = TimestampMS(max(ev.timestamp for ev in group_events))
-        payload = IncompleteSwapIssuePayload(
-            event_identifier=anchor.identifier,
-            group_identifier=anchor.group_identifier,
-            event_identifiers=sorted(
-                ev.identifier for ev in group_events if ev.identifier is not None
-            ),
-            present_legs=[
-                SwapLegSummary(
-                    event_identifier=ev.identifier,
-                    subtype=ev.event_subtype.serialize(),
-                    asset=ev.asset.identifier,
-                    amount=str(ev.amount),
-                )
-                for ev in sorted_legs
-                if ev.identifier is not None
-            ],
-            missing_or_excluded_reason=reason,
-            excluded_assets=sorted(set(excluded_assets)),
-        )
-        self.incomplete_swap_event_ids.add(anchor.identifier)
+    def record_incomplete_swap_candidate(self, candidate: _IncompleteSwapCandidate) -> None:
+        """Record a prebuilt `INCOMPLETE_SWAP` issue candidate."""
+        anchor_bucket, ts_start, ts_end, payload = candidate
+        self.incomplete_swap_issue_keys.add(event_issue_key(
+            location=anchor_bucket.location,
+            location_label=anchor_bucket.location_label,
+            protocol=anchor_bucket.protocol,
+            asset=anchor_bucket.asset,
+            event_identifier=payload['event_identifier'],
+        ))
         self.incomplete_swap_issues.append((anchor_bucket, ts_start, ts_end, payload))
 
     def get_price(self, asset: Asset, timestamp: Timestamp) -> Price | None:
@@ -1137,6 +1170,13 @@ class _CostBasisPass:
                 if bucket not in self.blocked_buckets:
                     self.blocked_buckets.add(bucket)
                     self.invalid_amount_event_ids.add(event.identifier)
+                    self.invalid_amount_issue_keys.add(event_issue_key(
+                        location=bucket.location,
+                        location_label=bucket.location_label,
+                        protocol=bucket.protocol,
+                        asset=bucket.asset,
+                        event_identifier=event.identifier,
+                    ))
                     if is_stale:
                         self.invalid_amount_issues.append((bucket, event))
             if (
@@ -1329,7 +1369,8 @@ def _collect_swap_fee_events(
         if (
             candidate.group_identifier != out_event.group_identifier or
             candidate.event_type != out_event.event_type or
-            candidate.event_subtype != HistoryEventSubType.FEE
+            candidate.event_subtype != HistoryEventSubType.FEE or
+            getattr(candidate, 'counterparty', None) == CPT_GAS
         ):
             break
         if candidate.identifier is not None and candidate.amount > ZERO:
@@ -1478,28 +1519,123 @@ def _write_cost_basis_issues(
     cost_basis_pass.incomplete_swap_issues = []
 
 
-def _load_standalone_swap_groups(cursor: DBCursor) -> set[str]:
-    """Return group identifiers whose `INCOMPLETE_SWAP` was manually confirmed as standalone."""
-    groups: set[str] = set()
-    for (payload_json,) in cursor.execute(
-        'SELECT payload_json FROM data_issues '
-        'WHERE kind = ? AND state = ? '
+def _resolve_cost_basis_issues(
+        database: DBHandler,
+        cost_basis_pass: _CostBasisPass,
+        from_ts: TimestampMS | None,
+        to_ts: TimestampMS | None = None,
+) -> None:
+    """Resolve unseen cost-basis data issues in the committed `[from_ts, to_ts)` window."""
+    issues_manager = DataIssuesManager(database)
+    issues_manager.resolve_event_issues_except(
+        kind=IssueKind.INVALID_EVENT_AMOUNT,
+        still_active_keys=cost_basis_pass.invalid_amount_issue_keys,
+        from_ts=from_ts,
+        to_ts=to_ts,
+    )
+    issues_manager.resolve_event_issues_except(
+        kind=IssueKind.MISSING_PRICE,
+        still_active_keys=cost_basis_pass.missing_price_issue_keys,
+        from_ts=from_ts,
+        to_ts=to_ts,
+    )
+    issues_manager.resolve_event_issues_except(
+        kind=IssueKind.MISSING_COST_BASIS,
+        still_active_keys=cost_basis_pass.missing_cost_basis_issue_keys,
+        from_ts=from_ts,
+        to_ts=to_ts,
+    )
+    issues_manager.resolve_event_issues_except(
+        kind=IssueKind.INCOMPLETE_SWAP,
+        still_active_keys=cost_basis_pass.incomplete_swap_issue_keys,
+        from_ts=from_ts,
+        to_ts=to_ts,
+    )
+
+
+def _load_standalone_swap_resolutions(cursor: DBCursor) -> _StandaloneSwapResolutions:
+    """Return confirmed `dismiss_as_standalone` `INCOMPLETE_SWAP` fingerprints by natural key."""
+    resolutions: _StandaloneSwapResolutions = {}
+    for (
+        location,
+        location_label,
+        protocol,
+        asset,
+        event_identifier,
+        ts_start,
+        ts_end,
+        payload_json,
+    ) in cursor.execute(
+        'SELECT location, location_label, protocol, asset, event_identifier, '
+        'ts_start, ts_end, payload_json FROM data_issues '
+        'WHERE kind = ? AND state = ? AND event_identifier IS NOT NULL '
         "AND json_extract(payload_json, '$.resolution.manual') = 1 "
         "AND json_extract(payload_json, '$.resolution.disposition') = ?",
         (IssueKind.INCOMPLETE_SWAP.value, IssueState.RESOLVED.value, 'dismiss_as_standalone'),
     ):
-        if isinstance(group_id := json.loads(payload_json).get('group_identifier'), str):
-            groups.add(group_id)
-    return groups
+        payload = dict(json.loads(payload_json))
+        payload.pop('resolution', None)
+        resolutions[event_issue_key(
+            location=location,
+            location_label=location_label,
+            protocol=protocol,
+            asset=asset,
+            event_identifier=event_identifier,
+        )] = (ts_start, ts_end, payload)
+    return resolutions
 
 
-def _group_has_unpaired_swap_leg(
+def _matches_standalone_swap_resolution(
+        candidate: _IncompleteSwapCandidate,
+        standalone_resolutions: _StandaloneSwapResolutions,
+) -> bool:
+    """Whether `candidate` still matches an unchanged confirmed `dismiss_as_standalone` issue."""
+    anchor_bucket, ts_start, ts_end, payload = candidate
+    key = event_issue_key(
+        location=anchor_bucket.location,
+        location_label=anchor_bucket.location_label,
+        protocol=anchor_bucket.protocol,
+        asset=anchor_bucket.asset,
+        event_identifier=payload['event_identifier'],
+    )
+    return standalone_resolutions.get(key) == (ts_start, ts_end, dict(payload))
+
+
+def _is_swap_leg_event(event: HistoryBaseEntry, rules: _Rules) -> bool:
+    """Whether an event is a swap leg (either ruled `SWAP` or a `TRADE`/`MULTI_TRADE` leg)."""
+    if (
+        (rule := rules.get(event)) is not None and
+        rule.accounting_treatment == TxAccountingTreatment.SWAP
+    ):
+        return True
+    return (
+        event.event_type in {HistoryEventType.TRADE, HistoryEventType.MULTI_TRADE} and
+        (spend_rule := rules.get_for_fields(
+            event_identifier=None,
+            event_type=event.event_type,
+            event_subtype=HistoryEventSubType.SPEND,
+            counterparty=None,
+        )) is not None and
+        spend_rule.accounting_treatment == TxAccountingTreatment.SWAP
+    )
+
+
+def _partition_group_slices(
         group_events: Sequence[HistoryBaseEntry],
         rules: _Rules,
         treat_eth2_as_eth: bool,
-) -> bool:
-    """Whether a swap group without ignored assets has an unpaired swap spend or receive leg."""
-    paired_indices: set[int] = set()
+) -> tuple[
+    list[list[HistoryBaseEntry]],
+    list[list[HistoryBaseEntry]],
+    list[HistoryBaseEntry],
+    list[HistoryBaseEntry],
+]:
+    """Partition events sharing `group_identifier` into swap slices, basis-transfer slices,
+    an unpaired swap slice (if any), and remaining unrelated events (such as EVM gas fees).
+    """
+    swap_slices: list[list[HistoryBaseEntry]] = []
+    basis_transfer_slices: list[list[HistoryBaseEntry]] = []
+    claimed_indices: set[int] = set()
     total = len(group_events)
     idx = 0
     while idx < total:
@@ -1510,56 +1646,133 @@ def _group_has_unpaired_swap_leg(
         rule = rules.get(event)
         if (
             rule is not None and
-            rule.accounting_treatment == TxAccountingTreatment.SWAP and
+            rule.accounting_treatment in {
+                TxAccountingTreatment.SWAP,
+                TxAccountingTreatment.BASIS_TRANSFER,
+            } and
             idx + 1 < total and
             group_events[idx + 1].amount > ZERO
         ):
+            next_ev = group_events[idx + 1]
             out_dirs = (
                 [] if event.asset.is_fiat()
                 else Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
             )
-            next_ev = group_events[idx + 1]
             in_dirs = (
                 [] if next_ev.asset.is_fiat()
                 else Bucket.from_event(event=next_ev, treat_eth2_as_eth=treat_eth2_as_eth)
             )
-            if (
+            if rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER:
+                if (
+                    not event.asset.is_fiat() and
+                    not next_ev.asset.is_fiat() and
+                    len(out_dirs) == 1 and
+                    len(in_dirs) == 1 and
+                    out_dirs[0][1] == EventDirection.OUT and
+                    in_dirs[0][1] == EventDirection.IN
+                ):
+                    basis_transfer_slices.append([event, next_ev])
+                    claimed_indices.update((idx, idx + 1))
+                    idx += 2
+                    continue
+            elif (
                 _swap_leg_direction(event, out_dirs) == EventDirection.OUT and
                 _swap_leg_direction(next_ev, in_dirs) == EventDirection.IN
             ):
-                paired_indices.add(idx)
-                paired_indices.add(idx + 1)
+                slice_events = [event, next_ev]
+                claimed_indices.update((idx, idx + 1))
                 fee_idx = idx + 2
                 while (
                     fee_idx < total and
                     group_events[fee_idx].event_type == event.event_type and
-                    group_events[fee_idx].event_subtype == HistoryEventSubType.FEE
+                    group_events[fee_idx].event_subtype == HistoryEventSubType.FEE and
+                    getattr(group_events[fee_idx], 'counterparty', None) != CPT_GAS
                 ):
-                    paired_indices.add(fee_idx)
+                    if group_events[fee_idx].amount > ZERO:
+                        slice_events.append(group_events[fee_idx])
+                    claimed_indices.add(fee_idx)
                     fee_idx += 1
+                swap_slices.append(slice_events)
                 idx = fee_idx
                 continue
         idx += 1
 
-    for i, ev in enumerate(group_events):
-        if i in paired_indices or ev.amount <= ZERO:
-            continue
-        if ev.event_subtype == HistoryEventSubType.FEE:
-            continue
-        rule = rules.get(ev)
+    unpaired_swap_indices = [
+        i for i, ev in enumerate(group_events)
         if (
-            (rule is not None and rule.accounting_treatment == TxAccountingTreatment.SWAP) or
-            ev.event_type in {HistoryEventType.TRADE, HistoryEventType.MULTI_TRADE}
-        ):
-            return True
-    return False
+            i not in claimed_indices and
+            ev.amount > ZERO and
+            ev.event_subtype != HistoryEventSubType.FEE and
+            _is_swap_leg_event(ev, rules)
+        )
+    ]
+    unpaired_swap_slice: list[HistoryBaseEntry] = []
+    if len(unpaired_swap_indices) > 0:
+        unpaired_types = {group_events[i].event_type for i in unpaired_swap_indices}
+        unpaired_fee_indices = [
+            i for i, ev in enumerate(group_events)
+            if (
+                i not in claimed_indices and
+                ev.amount > ZERO and
+                ev.event_subtype == HistoryEventSubType.FEE and
+                ev.event_type in unpaired_types and
+                getattr(ev, 'counterparty', None) != CPT_GAS
+            )
+        ]
+        all_unpaired_indices = sorted((*unpaired_swap_indices, *unpaired_fee_indices))
+        claimed_indices.update(all_unpaired_indices)
+        unpaired_swap_slice = [group_events[i] for i in all_unpaired_indices]
+
+    other_events = [ev for i, ev in enumerate(group_events) if i not in claimed_indices]
+    return swap_slices, basis_transfer_slices, unpaired_swap_slice, other_events
+
+
+def _handle_ignored_swap_slice(
+        slice_events: Sequence[HistoryBaseEntry],
+        ignored_asset_ids: set[str],
+        standalone_resolutions: _StandaloneSwapResolutions,
+        treat_eth2_as_eth: bool,
+        cost_basis_pass: _CostBasisPass,
+        skip_event_ids: set[int],
+) -> bool:
+    """Handle ignored assets in a swap slice; return True if any leg was ignored."""
+    ignored_legs = [ev for ev in slice_events if ev.asset.identifier in ignored_asset_ids]
+    if len(ignored_legs) == 0:
+        return False
+
+    active_legs = [ev for ev in slice_events if ev.asset.identifier not in ignored_asset_ids]
+    if len(active_legs) == 0:
+        skip_event_ids.update(ev.identifier for ev in slice_events if ev.identifier is not None)
+        return True
+
+    candidate = _build_incomplete_swap_candidate(
+        group_events=slice_events,
+        present_legs=active_legs,
+        reason='ignored_asset',
+        excluded_assets=[ev.asset.identifier for ev in ignored_legs],
+        treat_eth2_as_eth=treat_eth2_as_eth,
+    )
+    slice_is_stale = (
+        cost_basis_pass.from_ts is None or
+        any(ev.timestamp >= cost_basis_pass.from_ts for ev in slice_events)
+    )
+    if slice_is_stale and candidate is not None:
+        cost_basis_pass.record_incomplete_swap_candidate(candidate)
+
+    is_confirmed_standalone = (
+        candidate is not None and
+        _matches_standalone_swap_resolution(candidate, standalone_resolutions)
+    )
+    to_skip = ignored_legs if is_confirmed_standalone else slice_events
+    skip_event_ids.update(ev.identifier for ev in to_skip if ev.identifier is not None)
+    return True
 
 
 def _prepare_events_and_matches(
         events: list[HistoryBaseEntry],
         rules: _Rules,
         ignored_asset_ids: set[str],
-        standalone_swap_groups: set[str],
+        standalone_resolutions: _StandaloneSwapResolutions,
         asset_movement_links: Sequence[tuple[int, int]],
         treat_eth2_as_eth: bool,
         cost_basis_pass: _CostBasisPass,
@@ -1570,73 +1783,54 @@ def _prepare_events_and_matches(
         groups.setdefault(ev.group_identifier, []).append(ev)
 
     skip_event_ids: set[int] = set()
-    for group_id, group_events in groups.items():
-        ignored_legs = [ev for ev in group_events if ev.asset.identifier in ignored_asset_ids]
-        active_legs = [ev for ev in group_events if ev.asset.identifier not in ignored_asset_ids]
-        is_swap_group = any(
-            (
-                (rule := rules.get(ev)) is not None and
-                rule.accounting_treatment == TxAccountingTreatment.SWAP
-            ) or (
-                ev.event_type in {HistoryEventType.TRADE, HistoryEventType.MULTI_TRADE} and
-                (spend_rule := rules.get_for_fields(
-                    event_identifier=None,
-                    event_type=ev.event_type,
-                    event_subtype=HistoryEventSubType.SPEND,
-                    counterparty=None,
-                )) is not None and
-                spend_rule.accounting_treatment == TxAccountingTreatment.SWAP
+    for group_events in groups.values():
+        swap_slices, basis_transfer_slices, unpaired_swap_slice, other_events = (
+            _partition_group_slices(
+                group_events=group_events,
+                rules=rules,
+                treat_eth2_as_eth=treat_eth2_as_eth,
             )
-            for ev in group_events
         )
-        is_basis_transfer_group = any(
-            (rule := rules.get(ev)) is not None and
-            rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
-            for ev in group_events
-        )
-        group_is_stale = (
-            cost_basis_pass.from_ts is None or
-            any(ev.timestamp >= cost_basis_pass.from_ts for ev in group_events)
-        )
+        for slice_events in swap_slices:
+            _handle_ignored_swap_slice(
+                slice_events=slice_events,
+                ignored_asset_ids=ignored_asset_ids,
+                standalone_resolutions=standalone_resolutions,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                cost_basis_pass=cost_basis_pass,
+                skip_event_ids=skip_event_ids,
+            )
 
-        if is_swap_group and len(ignored_legs) > 0:
-            if group_is_stale and len(active_legs) > 0:
-                cost_basis_pass.record_incomplete_swap(
-                    group_events=group_events,
-                    present_legs=active_legs,
-                    reason='ignored_asset',
-                    excluded_assets=[ev.asset.identifier for ev in ignored_legs],
-                    treat_eth2_as_eth=treat_eth2_as_eth,
-                )
-            to_skip = group_events if group_id not in standalone_swap_groups else ignored_legs
-            skip_event_ids.update(ev.identifier for ev in to_skip if ev.identifier is not None)
-            continue
-
-        if is_swap_group and _group_has_unpaired_swap_leg(
-            group_events=group_events,
-            rules=rules,
+        if len(unpaired_swap_slice) > 0 and not _handle_ignored_swap_slice(
+            slice_events=unpaired_swap_slice,
+            ignored_asset_ids=ignored_asset_ids,
+            standalone_resolutions=standalone_resolutions,
             treat_eth2_as_eth=treat_eth2_as_eth,
+            cost_basis_pass=cost_basis_pass,
+            skip_event_ids=skip_event_ids,
         ):
-            if group_is_stale:
-                cost_basis_pass.record_incomplete_swap(
-                    group_events=group_events,
-                    present_legs=[ev for ev in group_events if ev.amount > ZERO],
-                    reason='missing_counterpart_leg',
-                    excluded_assets=[],
-                    treat_eth2_as_eth=treat_eth2_as_eth,
+            slice_is_stale = (
+                cost_basis_pass.from_ts is None or
+                any(ev.timestamp >= cost_basis_pass.from_ts for ev in unpaired_swap_slice)
+            )
+            if slice_is_stale and (candidate := _build_incomplete_swap_candidate(
+                group_events=unpaired_swap_slice,
+                present_legs=[ev for ev in unpaired_swap_slice if ev.amount > ZERO],
+                reason='missing_counterpart_leg',
+                excluded_assets=[],
+                treat_eth2_as_eth=treat_eth2_as_eth,
+            )) is not None:
+                cost_basis_pass.record_incomplete_swap_candidate(candidate)
+
+        for slice_events in basis_transfer_slices:
+            if any(ev.asset.identifier in ignored_asset_ids for ev in slice_events):
+                skip_event_ids.update(
+                    ev.identifier for ev in slice_events if ev.identifier is not None
                 )
-            continue
 
-        if is_basis_transfer_group and len(ignored_legs) > 0:
-            skip_event_ids.update(
-                ev.identifier for ev in group_events if ev.identifier is not None
-            )
-            continue
-
-        if len(ignored_legs) > 0:
-            skip_event_ids.update(
-                ev.identifier for ev in ignored_legs if ev.identifier is not None
-            )
+        for ev in other_events:
+            if ev.identifier is not None and ev.asset.identifier in ignored_asset_ids:
+                skip_event_ids.add(ev.identifier)
 
     filtered_events = [
         ev for ev in events
@@ -1718,7 +1912,7 @@ def _detect_unmatched_exchange_transfer_issues(
     issues_manager = DataIssuesManager(database=database)
     now_ms = ts_sec_to_ms(ts_now())
     grace_window_ms = asset_movement_time_range * 1000
-    unmatched_ids: set[int] = set()
+    unmatched_keys: set[EventIssueKey] = set()
     for movement in unmatched_movements:
         if (
             movement.identifier is None or
@@ -1733,7 +1927,13 @@ def _detect_unmatched_exchange_transfer_issues(
         if now_ms < movement.timestamp + grace_window_ms:
             continue  # grace window so we don't race the automatic matcher
 
-        unmatched_ids.add(movement.identifier)
+        unmatched_keys.add(event_issue_key(
+            location=movement.location,
+            location_label=movement.location_label,
+            protocol=None,
+            asset=movement.asset.identifier,
+            event_identifier=movement.identifier,
+        ))
         payload = UnmatchedExchangeTransferIssuePayload(
             event_identifier=movement.identifier,
             group_identifier=movement.group_identifier,
@@ -1764,7 +1964,7 @@ def _detect_unmatched_exchange_transfer_issues(
 
     issues_manager.resolve_event_issues_except(
         kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
-        still_active_ids=unmatched_ids,
+        still_active_keys=unmatched_keys,
     )
 
 
@@ -1950,7 +2150,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         rules = _Rules(database=database, cursor=cursor)
         ignored_asset_ids = database.get_ignored_asset_ids(cursor)
         ignored_action_ids = database.get_ignored_action_ids(cursor)
-        standalone_swap_groups = _load_standalone_swap_groups(cursor)
+        standalone_resolutions = _load_standalone_swap_resolutions(cursor)
         asset_movement_links = cursor.execute(
             'SELECT left_event_id, right_event_id FROM history_event_links WHERE link_type = ?',
             (HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),),
@@ -2039,7 +2239,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         events=raw_events,
         rules=rules,
         ignored_asset_ids=ignored_asset_ids,
-        standalone_swap_groups=standalone_swap_groups,
+        standalone_resolutions=standalone_resolutions,
         asset_movement_links=asset_movement_links,
         treat_eth2_as_eth=treat_eth2_as_eth,
         cost_basis_pass=cost_basis_pass,
@@ -2053,6 +2253,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         start_ts,
     )
     first_batch_written, total_events = False, len(events)
+    resolved_from_ts: TimestampMS | None = from_ts
     # Suffix minimum timestamps keep checkpoint/progress timestamps strictly chronological even
     # when clock-skewed matched transfers move a later-timestamp spend before an earlier receive.
     min_future_ts: list[TimestampMS] = [TimestampMS(0)] * total_events
@@ -2084,7 +2285,8 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                     idx + 2 < total_events and
                     events[idx + 2].group_identifier == event.group_identifier and
                     events[idx + 2].event_type == event.event_type and
-                    events[idx + 2].event_subtype == HistoryEventSubType.FEE
+                    events[idx + 2].event_subtype == HistoryEventSubType.FEE and
+                    getattr(events[idx + 2], 'counterparty', None) != CPT_GAS
                 )
                 else ()
             )
@@ -2128,6 +2330,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 )) is not None or
                 len(cost_basis_pass.rows) >= COST_BASIS_BATCH_SIZE
             ):
+                processed_ts: TimestampMS | None = None
                 with database.user_write() as write_cursor:
                     _write_rows(write_cursor, cost_basis_pass.rows, from_ts, first_batch_written)
                     if checkpoint_ts is not None:
@@ -2149,13 +2352,24 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                         else idx + 1
                     )
                     if next_idx < total_events:
+                        processed_ts = min_future_ts[next_idx]
                         _record_progress(
                             write_cursor=write_cursor,
-                            processed_ts=min_future_ts[next_idx],
+                            processed_ts=processed_ts,
                             modification_ts_at_start=modification_ts_at_start,
                         )
                 first_batch_written, cost_basis_pass.rows = True, []
                 _write_cost_basis_issues(database, cost_basis_pass)
+                if processed_ts is not None and (
+                    resolved_from_ts is None or processed_ts > resolved_from_ts
+                ):
+                    _resolve_cost_basis_issues(
+                        database=database,
+                        cost_basis_pass=cost_basis_pass,
+                        from_ts=resolved_from_ts,
+                        to_ts=processed_ts,
+                    )
+                    resolved_from_ts = processed_ts
                 checkpoint()  # cancellation checkpoint of the cost basis processing loop
                 time.sleep(0)
 
@@ -2173,26 +2387,24 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                     replace_timestamp=restored_terminal_ts,
                 )
         _write_cost_basis_issues(database, cost_basis_pass)
-        if interrupted is None:
-            issues_manager = DataIssuesManager(database)
-            issues_manager.resolve_event_issues_except(
+        if interrupted is not None:
+            if resolved_from_ts is None or interrupted.at > resolved_from_ts:
+                _resolve_cost_basis_issues(
+                    database=database,
+                    cost_basis_pass=cost_basis_pass,
+                    from_ts=resolved_from_ts,
+                    to_ts=interrupted.at,
+                )
+        else:
+            _resolve_cost_basis_issues(
+                database=database,
+                cost_basis_pass=cost_basis_pass,
+                from_ts=resolved_from_ts,
+                to_ts=None,
+            )
+            DataIssuesManager(database).resolve_event_issues_except(
                 kind=IssueKind.INVALID_EVENT_AMOUNT,
                 still_active_ids=cost_basis_pass.invalid_amount_event_ids,
-            )
-            issues_manager.resolve_event_issues_except(
-                kind=IssueKind.MISSING_PRICE,
-                still_active_ids=cost_basis_pass.missing_price_event_ids,
-                from_ts=from_ts,
-            )
-            issues_manager.resolve_event_issues_except(
-                kind=IssueKind.MISSING_COST_BASIS,
-                still_active_ids=cost_basis_pass.missing_cost_basis_event_ids,
-                from_ts=from_ts,
-            )
-            issues_manager.resolve_event_issues_except(
-                kind=IssueKind.INCOMPLETE_SWAP,
-                still_active_ids=cost_basis_pass.incomplete_swap_event_ids,
-                from_ts=from_ts,
             )
             _detect_unmatched_exchange_transfer_issues(
                 database=database,

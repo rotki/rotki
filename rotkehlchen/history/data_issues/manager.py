@@ -83,6 +83,33 @@ MAX_REMEDIATION_ATTEMPTS: Final = 20
 """How many remediation attempts a data issue keeps. They are a diagnostic timeline, not an
 audit log, and unbounded growth would bloat every read of the issue."""
 
+MANUAL_RESOLVE_DISPOSITIONS: Final[dict[str, IssueKind]] = {
+    'confirm_zero_basis': IssueKind.MISSING_COST_BASIS,
+    'dismiss_as_standalone': IssueKind.INCOMPLETE_SWAP,
+}
+"""Allowed `disposition` values for manual resolution mapped to their required issue kind."""
+
+type EventIssueKey = tuple[str, str, str, str, int]
+"""Natural key of an event-scoped data issue:
+`(location, location_label, protocol, asset, event_identifier)`."""
+
+
+def event_issue_key(
+        location: str,
+        location_label: str | None,
+        protocol: str | None,
+        asset: str | None,
+        event_identifier: int,
+) -> EventIssueKey:
+    """Build the normalized natural key stored in `data_issues` for an event-scoped issue."""
+    return (
+        location,
+        '' if location_label is None else location_label,
+        '' if protocol is None else protocol,
+        '' if asset is None else asset,
+        event_identifier,
+    )
+
 
 def _with_remediation_attempt(
         attempts: list[Any],
@@ -414,20 +441,29 @@ class DataIssuesManager:
     def resolve_event_issues_except(
             self,
             kind: IssueKind,
-            still_active_ids: set[int],
+            still_active_ids: set[int] | None = None,
+            *,
+            still_active_keys: set[EventIssueKey] | None = None,
             from_ts: int | None = None,
+            to_ts: int | None = None,
     ) -> None:
         """Resolve unseen event issues unless a historical balance stop still backs them.
 
         Cost basis and historical balances can see different events and report the same kind.
         An event missing from the cost basis pass does not clear a balance stop's issue.
-        When `from_ts` is given, only issues with `ts_start >= from_ts` are eligible to be
-        auto-resolved, so an incremental cost-basis pass never clears issues from earlier
-        unreprocessed history.
+        When `still_active_keys` is provided, rows are matched on their full natural key
+        `(location, location_label, protocol, asset, event_identifier)` so editing an event's
+        asset or bucket resolves the superseded row instead of stranding it.
+        When `from_ts` / `to_ts` are given, only issues with `ts_start >= from_ts` and
+        `ts_start < to_ts` are eligible to be auto-resolved.
         """
+        if still_active_ids is None and still_active_keys is None:
+            raise ValueError('Either still_active_ids or still_active_keys must be provided')
+
         sources_clause, sources = _source_states_clause(IssueState.RESOLVED)
         select_query = (
-            f'SELECT id, event_identifier FROM data_issues WHERE kind = ? AND {sources_clause}'
+            'SELECT id, location, location_label, protocol, asset, event_identifier '
+            f'FROM data_issues WHERE kind = ? AND {sources_clause}'
         )
         if kind == IssueKind.INVALID_EVENT_AMOUNT:
             select_query += (
@@ -442,13 +478,25 @@ class DataIssuesManager:
         if from_ts is not None:
             select_query += ' AND ts_start >= ?'
             select_bindings.append(from_ts)
+        if to_ts is not None:
+            select_query += ' AND ts_start < ?'
+            select_bindings.append(to_ts)
 
         resolved_at = _resolved_at_for(IssueState.RESOLVED)
         with self.db.user_write() as write_cursor:
             ids_to_resolve = [
                 issue_id
-                for issue_id, event_id in write_cursor.execute(select_query, select_bindings)
-                if event_id not in still_active_ids
+                for issue_id, location, location_label, protocol, asset, event_id in (
+                    write_cursor.execute(select_query, select_bindings)
+                )
+                if (
+                    (still_active_keys is not None and (
+                        location, location_label, protocol, asset, event_id,
+                    ) not in still_active_keys) or
+                    (still_active_keys is None and still_active_ids is not None and (
+                        event_id not in still_active_ids
+                    ))
+                )
             ]
             for chunk, placeholders in get_query_chunks(data=ids_to_resolve):
                 write_cursor.execute(
@@ -721,6 +769,10 @@ class DataIssuesManager:
             note: str | None = None,
             disposition: str | None = None,
     ) -> DataIssue:
+        if disposition is not None and disposition not in MANUAL_RESOLVE_DISPOSITIONS:
+            allowed = ', '.join(sorted(MANUAL_RESOLVE_DISPOSITIONS))
+            raise InputError(f'Invalid disposition {disposition!r}. Expected one of: {allowed}')
+
         resolution: dict[str, Any] = {'manual': True}
         if disposition is not None:
             resolution['disposition'] = disposition
@@ -729,6 +781,13 @@ class DataIssuesManager:
 
         with self.db.user_write() as write_cursor:
             issue = self._get_issue_with_cursor(write_cursor, issue_id)
+            if (
+                disposition is not None and
+                issue.kind != MANUAL_RESOLVE_DISPOSITIONS[disposition]
+            ):
+                raise InputError(
+                    f'Disposition {disposition!r} is not valid for {issue.kind} data issues',
+                )
             if issue.state == IssueState.DISMISSED:
                 raise InputError(
                     f'Cannot resolve a dismissed data issue. Current state is {issue.state}',

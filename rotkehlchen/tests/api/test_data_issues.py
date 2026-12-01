@@ -592,3 +592,104 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
             from_ts=TimestampMS(1_700_003_000_000),
             kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
         )
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [0])
+def test_resolve_manually_rejects_invalid_and_mismatched_disposition_api(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """`PATCH /api/1/data_issues/<id>/resolve_manually` must reject unknown dispositions at schema
+    validation and mismatched dispositions with 409 while still accepting empty/omitted disposition
+    (#14.4)."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    manager = DataIssuesManager(db)
+    mcb_id = manager.write_issue(
+        kind=IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 60,
+            'group_identifier': 'grp-api-mcb',
+            'requested_amount': '1',
+            'covered_amount': '0',
+            'uncovered_amount': '1',
+            'fallback_basis': '0',
+        },
+        ts_start=1_700_001_000_000,
+        ts_end=1_700_001_000_000,
+    )
+    swap_id = manager.write_issue(
+        kind=IssueKind.INCOMPLETE_SWAP,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 61,
+            'group_identifier': 'grp-api-swap',
+            'event_identifiers': [61, 62],
+            'present_legs': [{
+                'event_identifier': 61,
+                'subtype': 'spend',
+                'asset': 'ETH',
+                'amount': '1',
+            }],
+            'missing_or_excluded_reason': 'ignored_asset',
+            'excluded_assets': ['DAI'],
+        },
+        ts_start=1_700_002_000_000,
+        ts_end=1_700_002_000_000,
+    )
+
+    assert_error_response(
+        response=requests.patch(
+            api_url_for(
+                rotkehlchen_api_server,
+                'dataissueresolvemanuallyresource',
+                issue_id=swap_id,
+            ),
+            json={'disposition': 'standalone'},
+        ),
+        contained_in_msg='Must be one of',
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+    assert_error_response(
+        response=requests.patch(
+            api_url_for(
+                rotkehlchen_api_server,
+                'dataissueresolvemanuallyresource',
+                issue_id=mcb_id,
+            ),
+            json={'disposition': 'dismiss_as_standalone'},
+        ),
+        contained_in_msg='not valid for missing_cost_basis',
+        status_code=HTTPStatus.CONFLICT,
+    )
+    assert_error_response(
+        response=requests.patch(
+            api_url_for(
+                rotkehlchen_api_server,
+                'dataissueresolvemanuallyresource',
+                issue_id=swap_id,
+            ),
+            json={'disposition': 'confirm_zero_basis'},
+        ),
+        contained_in_msg='not valid for incomplete_swap',
+        status_code=HTTPStatus.CONFLICT,
+    )
+    assert manager.get_issue(mcb_id).state == IssueState.OPEN
+    assert manager.get_issue(swap_id).state == IssueState.OPEN
+
+    # Empty string disposition still maps to None for generic manual resolution.
+    resolved = assert_proper_sync_response_with_result(requests.patch(
+        api_url_for(
+            rotkehlchen_api_server,
+            'dataissueresolvemanuallyresource',
+            issue_id=mcb_id,
+        ),
+        json={'note': 'manual check', 'disposition': ''},
+    ))
+    assert resolved['state'] == 'resolved'
+    assert resolved['payload']['resolution'] == {'manual': True, 'note': 'manual check'}

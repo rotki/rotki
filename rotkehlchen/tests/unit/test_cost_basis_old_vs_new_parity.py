@@ -2129,3 +2129,128 @@ def test_ignored_asset_in_swap_parity(database: DBHandler, ignored_leg: str) -> 
         end_ts=Timestamp(t_sell + 10),
     )
     _assert_pnl_parity(old_totals, new_result)
+
+
+def test_ignored_asset_in_swap_and_basis_transfer_with_evm_gas_fee_parity(
+        database: DBHandler,
+) -> None:
+    """EVM SPEND/FEE gas fees sharing group_identifier with an ignored-asset swap or
+    basis transfer still realize gas-fee PnL in both legacy Accountant and new cost basis (#12.1)."""  # noqa: E501
+    from rotkehlchen.chain.decoding.constants import CPT_GAS
+    from rotkehlchen.constants.assets import A_BTC
+
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    _add_rule(database, HistoryEventType.SPEND)
+    _add_rule(
+        database,
+        HistoryEventType.SPEND,
+        HistoryEventSubType.FEE,
+        taxable=True,
+        count_entire_amount_spend=True,
+        count_cost_basis_pnl=True,
+    )
+    _add_rule(
+        database,
+        HistoryEventType.TRADE,
+        HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    _add_rule(
+        database,
+        HistoryEventType.DEPOSIT,
+        HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    t_buy = Timestamp(1_700_000_000)
+    t_swap = Timestamp(1_700_001_000)
+    t_wrap = Timestamp(1_700_002_000)
+    t_sell = Timestamp(1_700_003_000)
+    price_fn = _price_lookup({
+        (A_ETH, t_buy): Price(FVal(1000)),
+        (A_ETH, t_swap): Price(FVal(2000)),
+        (A_ETH, t_wrap): Price(FVal(2500)),
+        (A_ETH, t_sell): Price(FVal(3000)),
+        (A_BTC, t_swap): Price(FVal(25_000)),
+        (A_DAI, t_wrap): Price(FVal(1)),
+    })
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor, A_BTC)
+        database.add_to_ignored_assets(write_cursor, A_DAI)
+
+    swap_tx = make_evm_tx_hash()
+    wrap_tx = make_evm_tx_hash()
+    events: list[HistoryBaseEntry] = [
+        _evm_event(at=t_buy, amount='3', asset=A_ETH, event_type=HistoryEventType.RECEIVE),
+        # Swap tx with gas fee (seq 0) + ignored swap ETH -> BTC (seq 1, 2)
+        _evm_event(
+            at=t_swap,
+            amount='0.1',
+            asset=A_ETH,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            tx_ref=swap_tx,
+            sequence_index=0,
+            counterparty=CPT_GAS,
+        ),
+        _evm_event(
+            at=t_swap,
+            amount='1',
+            asset=A_ETH,
+            event_type=HistoryEventType.TRADE,
+            event_subtype=HistoryEventSubType.SPEND,
+            tx_ref=swap_tx,
+            sequence_index=1,
+        ),
+        _evm_event(
+            at=t_swap,
+            amount='0.1',
+            asset=A_BTC,
+            event_type=HistoryEventType.TRADE,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            tx_ref=swap_tx,
+            sequence_index=2,
+        ),
+        # Basis transfer tx with gas fee (seq 0) + ignored wrap ETH -> DAI (seq 1, 2)
+        _evm_event(
+            at=t_wrap,
+            amount='0.1',
+            asset=A_ETH,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            tx_ref=wrap_tx,
+            sequence_index=0,
+            counterparty=CPT_GAS,
+        ),
+        _evm_event(
+            at=t_wrap,
+            amount='1',
+            asset=A_ETH,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            tx_ref=wrap_tx,
+            sequence_index=1,
+        ),
+        _evm_event(
+            at=t_wrap,
+            amount='2500',
+            asset=A_DAI,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            tx_ref=wrap_tx,
+            sequence_index=2,
+        ),
+        _evm_event(at=t_sell, amount='0.5', asset=A_ETH, event_type=HistoryEventType.SPEND),
+    ]
+    old_totals, new_result = _run_both_pipelines(
+        database=database,
+        events=events,
+        price_fn=price_fn,
+        start_ts=Timestamp(t_buy - 10),
+        end_ts=Timestamp(t_sell + 10),
+    )
+    # Gas 1: 0.1 ETH @ 2000 (basis 100): -200 + 100 = -100
+    # Gas 2: 0.1 ETH @ 2500 (basis 100): -250 + 150 = -100
+    # Sell:  0.5 ETH @ 3000 (basis 500): +1000
+    # Total realized PnL = +800
+    assert old_totals == (FVal(800), ZERO)
+    _assert_pnl_parity(old_totals, new_result)

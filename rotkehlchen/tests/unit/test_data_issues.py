@@ -908,3 +908,140 @@ def test_dismiss_standalone_incomplete_swap_marks_cost_basis_stale(database: DBH
         assert database.get_static_cache(
             cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
         ) == '300000'
+
+
+def test_resolve_event_issues_except_with_to_ts_and_natural_keys(database: DBHandler) -> None:
+    """`resolve_event_issues_except` supports exclusive `to_ts` bounds (#12.2) and matches on
+    full natural keys via `still_active_keys` (#12.5)."""
+    from rotkehlchen.history.data_issues.manager import event_issue_key
+
+    manager = DataIssuesManager(database)
+    old_asset_id = manager.write_issue(
+        kind=IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='BTC',
+        payload={
+            'event_identifier': 42,
+            'group_identifier': 'grp-42',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'receive',
+        },
+        ts_start=100_000,
+        ts_end=100_000,
+    )
+    new_asset_id = manager.write_issue(
+        kind=IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='SOL',
+        payload={
+            'event_identifier': 42,
+            'group_identifier': 'grp-42',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'receive',
+        },
+        ts_start=100_000,
+        ts_end=100_000,
+    )
+    later_id = manager.write_issue(
+        kind=IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 99,
+            'group_identifier': 'grp-99',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'receive',
+        },
+        ts_start=200_000,
+        ts_end=200_000,
+    )
+
+    # Resolve [100_000, 200_000) keeping only the new SOL natural key for event 42.
+    manager.resolve_event_issues_except(
+        kind=IssueKind.MISSING_PRICE,
+        still_active_keys={event_issue_key(
+            location=LOCATION_ETHEREUM,
+            location_label='0x0000000000000000000000000000000000000001',
+            protocol=None,
+            asset='SOL',
+            event_identifier=42,
+        )},
+        from_ts=100_000,
+        to_ts=200_000,
+    )
+    assert manager.get_issue(old_asset_id).state == IssueState.RESOLVED
+    assert manager.get_issue(new_asset_id).state == IssueState.OPEN
+    assert manager.get_issue(later_id).state == IssueState.OPEN
+
+
+def test_resolve_manually_rejects_invalid_or_mismatched_disposition(database: DBHandler) -> None:
+    """`resolve_manually` must reject unknown dispositions and kind mismatches without mutating
+    issue state or cost-basis staleness (#14.4)."""
+    from rotkehlchen.db.cache import DBCacheStatic
+
+    manager = DataIssuesManager(database)
+    mcb_id = manager.write_issue(
+        kind=IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 30,
+            'group_identifier': 'grp-mcb-disp',
+            'requested_amount': '1',
+            'covered_amount': '0',
+            'uncovered_amount': '1',
+            'fallback_basis': '0',
+        },
+        ts_start=100_000,
+        ts_end=100_000,
+    )
+    swap_id = manager.write_issue(
+        kind=IssueKind.INCOMPLETE_SWAP,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 31,
+            'group_identifier': 'grp-swap-disp',
+            'event_identifiers': [31, 32],
+            'present_legs': [{
+                'event_identifier': 31,
+                'subtype': 'spend',
+                'asset': 'ETH',
+                'amount': '1',
+            }],
+            'missing_or_excluded_reason': 'ignored_asset',
+            'excluded_assets': ['DAI'],
+        },
+        ts_start=200_000,
+        ts_end=200_000,
+    )
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name = ?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        )
+
+    with pytest.raises(InputError, match='Invalid disposition'):
+        manager.resolve_manually(swap_id, disposition='standalone')
+    with pytest.raises(InputError, match='not valid for missing_cost_basis'):
+        manager.resolve_manually(mcb_id, disposition='dismiss_as_standalone')
+    with pytest.raises(InputError, match='not valid for incomplete_swap'):
+        manager.resolve_manually(swap_id, disposition='confirm_zero_basis')
+
+    assert manager.get_issue(mcb_id).state == IssueState.OPEN
+    assert manager.get_issue(swap_id).state == IssueState.OPEN
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) is None

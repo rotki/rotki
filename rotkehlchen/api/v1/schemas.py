@@ -123,6 +123,7 @@ from rotkehlchen.history.data_issues.diagnostics import (
     DEFAULT_TRACE_PAGE_SIZE,
     MAX_TRACE_PAGE_SIZE,
 )
+from rotkehlchen.history.data_issues.manager import MANUAL_RESOLVE_DISPOSITIONS
 from rotkehlchen.history.data_issues.reconciliation import (
     DEFAULT_PAGE_SIZE as DEFAULT_RECONCILIATION_PAGE_SIZE,
     MAX_PAGE_SIZE as MAX_RECONCILIATION_PAGE_SIZE,
@@ -5072,6 +5073,18 @@ class DataIssuesFilterSchema(DBPaginationSchema):
 class DataIssueManualResolveSchema(Schema):
     note = EmptyAsNoneStringField(load_default=None)
     disposition = EmptyAsNoneStringField(load_default=None)
+
+    @validates_schema
+    def validate_disposition(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if (
+            (disposition := data.get('disposition')) is not None and
+            disposition not in MANUAL_RESOLVE_DISPOSITIONS
+        ):
+            allowed = ', '.join(sorted(MANUAL_RESOLVE_DISPOSITIONS))
+            raise ValidationError(
+                message=f'Must be one of: {allowed}.',
+                field_name='disposition',
+            )
 
 
 class BucketTraceSchema(Schema):
