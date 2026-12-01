@@ -7,6 +7,7 @@ import pytest
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.errors.misc import InputError, NotFoundError
 from rotkehlchen.history.data_issues.constants import (
+    ALLOWED_STATE_TRANSITIONS,
     IssueKind,
     IssueSeverity,
     IssueState,
@@ -16,7 +17,7 @@ from rotkehlchen.history.data_issues.manager import (
     DataIssuesManager,
     _validate_state_transition,
 )
-from rotkehlchen.history.data_issues.types import DataIssueFilters
+from rotkehlchen.history.data_issues.types import DataIssueFilters, DataIssuePayload
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
@@ -544,15 +545,31 @@ def test_resolved_issue_reopens_through_the_table(database: DBHandler) -> None:
         manager.update_state(issue_id, IssueState.UNRESOLVED)
 
 
-def test_dismissed_is_terminal_and_dismiss_is_idempotent(database: DBHandler) -> None:
+def test_dismissed_only_reopens_to_open_and_dismiss_is_idempotent(database: DBHandler) -> None:
     manager = DataIssuesManager(database)
     issue_id = _write_negative_balance_issue(manager)
     dismissed = manager.dismiss(issue_id)
 
     assert manager.dismiss(issue_id) == dismissed
+    assert ALLOWED_STATE_TRANSITIONS[IssueState.DISMISSED] == frozenset({IssueState.OPEN})
     for state in IssueState:
+        if state == IssueState.OPEN:
+            continue
         with pytest.raises(InputError):
             manager.update_state(issue_id, state)
+
+    reopened = manager.reopen(issue_id)
+    assert reopened.state == IssueState.OPEN
+    assert reopened.resolved_at is None
+    assert 'resolution' not in reopened.payload
+
+    manager.dismiss(issue_id)
+    with (
+        patch.dict(ALLOWED_STATE_TRANSITIONS, {IssueState.DISMISSED: frozenset()}),
+        pytest.raises(InputError, match='Invalid data issue state transition'),
+    ):
+        manager.reopen(issue_id)
+    assert manager.get_issue(issue_id).state == IssueState.DISMISSED
 
 
 def test_resolve_unmatched_bridge_issues_except_keeps_unmatched_and_dismissed(
@@ -1034,7 +1051,7 @@ def test_resolve_manually_rejects_invalid_or_mismatched_disposition(database: DB
             (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
         )
 
-    with pytest.raises(InputError, match='Invalid disposition'):
+    with pytest.raises(InputError, match='not valid for incomplete_swap'):
         manager.resolve_manually(swap_id, disposition='standalone')
     with pytest.raises(InputError, match='not valid for missing_cost_basis'):
         manager.resolve_manually(mcb_id, disposition='dismiss_as_standalone')
@@ -1045,3 +1062,171 @@ def test_resolve_manually_rejects_invalid_or_mismatched_disposition(database: DB
     assert manager.get_issue(swap_id).state == IssueState.OPEN
     with database.conn.read_ctx() as cursor:
         assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) is None
+
+
+def test_reopen_auto_resolved_and_dismissed_cost_basis_issues_marks_stale(
+        database: DBHandler,
+) -> None:
+    """Reopening auto-resolved or dismissed cost-basis issues marks cost basis stale so the
+    next pass re-evaluates them; reopening a manually confirmed non-swap issue or a
+    non-cost-basis issue does not."""
+    from rotkehlchen.db.cache import DBCacheStatic
+
+    manager = DataIssuesManager(database)
+
+    def _clear_stale_markers() -> None:
+        with database.user_write() as write_cursor:
+            write_cursor.execute(
+                'DELETE FROM key_value_cache WHERE name IN (?, ?)',
+                (
+                    DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
+                    DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+                ),
+            )
+
+    def _get_stale_markers() -> tuple[str | None, str | None]:
+        with database.conn.read_ctx() as cursor:
+            return (
+                database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS),
+                database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS),
+            )
+
+    addr = '0x0000000000000000000000000000000000000001'
+    auto_resolved_cases: list[tuple[IssueKind, DataIssuePayload, int]] = [
+        (
+            IssueKind.MISSING_PRICE,
+            {
+                'event_identifier': 101,
+                'group_identifier': 'grp-mp',
+                'to_asset': 'USD',
+                'amount': '1',
+                'direction': 'receive',
+            },
+            100_000,
+        ),
+        (
+            IssueKind.MISSING_COST_BASIS,
+            {
+                'event_identifier': 102,
+                'group_identifier': 'grp-mcb',
+                'requested_amount': '1',
+                'covered_amount': '0',
+                'uncovered_amount': '1',
+                'fallback_basis': '0',
+            },
+            200_000,
+        ),
+        (
+            IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+            {
+                'event_identifier': 103,
+                'group_identifier': 'grp-uet',
+                'subtype': 'spend',
+                'amount': '1',
+            },
+            300_000,
+        ),
+        (
+            IssueKind.INVALID_EVENT_AMOUNT,
+            {'event_identifier': 104, 'amount': '-1'},
+            400_000,
+        ),
+    ]
+    for kind, payload, ts in auto_resolved_cases:
+        issue_id = manager.write_issue(
+            kind=kind,
+            location=LOCATION_ETHEREUM,
+            location_label=addr,
+            protocol=None,
+            asset='ETH',
+            payload=payload,
+            ts_start=ts,
+            ts_end=ts,
+        )
+        manager.resolve_event_issues_except(kind=kind, still_active_ids=set())
+        assert manager.get_issue(issue_id).state == IssueState.RESOLVED
+
+        _clear_stale_markers()
+        reopened = manager.reopen(issue_id)
+        assert reopened.state == IssueState.OPEN
+        assert _get_stale_markers() == (str(ts), None)
+
+    # Dismissing then reopening a non-swap cost-basis issue also marks cost basis stale.
+    dismissed_mp_id = manager.write_issue(
+        kind=IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=addr,
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 105,
+            'group_identifier': 'grp-mp-dismiss',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'receive',
+        },
+        ts_start=500_000,
+        ts_end=500_000,
+    )
+    manager.dismiss(dismissed_mp_id)
+    _clear_stale_markers()
+    assert manager.reopen(dismissed_mp_id).state == IssueState.OPEN
+    assert _get_stale_markers() == ('500000', None)
+
+    # Reopening a manually resolved non-swap cost-basis issue does NOT mark cost basis stale.
+    manual_mcb_id = manager.write_issue(
+        kind=IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_ETHEREUM,
+        location_label=addr,
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 106,
+            'group_identifier': 'grp-mcb-manual',
+            'requested_amount': '1',
+            'covered_amount': '0',
+            'uncovered_amount': '1',
+            'fallback_basis': '0',
+        },
+        ts_start=600_000,
+        ts_end=600_000,
+    )
+    manager.resolve_manually(manual_mcb_id, disposition='confirm_zero_basis')
+    _clear_stale_markers()
+    assert manager.reopen(manual_mcb_id).state == IssueState.OPEN
+    assert _get_stale_markers() == (None, None)
+
+    # Reopening a manually resolved standalone INCOMPLETE_SWAP DOES mark cost basis stale.
+    manual_swap_id = manager.write_issue(
+        kind=IssueKind.INCOMPLETE_SWAP,
+        location=LOCATION_ETHEREUM,
+        location_label=addr,
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 107,
+            'group_identifier': 'grp-swap-manual',
+            'event_identifiers': [107, 108],
+            'present_legs': [{
+                'event_identifier': 107,
+                'subtype': 'spend',
+                'asset': 'ETH',
+                'amount': '1',
+            }],
+            'missing_or_excluded_reason': 'ignored_asset',
+            'excluded_assets': ['DAI'],
+        },
+        ts_start=700_000,
+        ts_end=700_000,
+    )
+    manager.resolve_manually(manual_swap_id, disposition='dismiss_as_standalone')
+    _clear_stale_markers()
+    assert manager.reopen(manual_swap_id).state == IssueState.OPEN
+    assert _get_stale_markers() == ('700000', None)
+
+    # Reopening an auto-resolved non-cost-basis issue does NOT mark cost basis stale.
+    neg_bal_id = _write_negative_balance_issue(manager, event_identifier=109, ts=800_000)
+    manager.update_state(neg_bal_id, IssueState.RESOLVED)
+    _clear_stale_markers()
+    assert manager.reopen(neg_bal_id).state == IssueState.OPEN
+    assert _get_stale_markers() == (None, None)

@@ -404,18 +404,13 @@ def _issue_still_reproduces(cursor: DBCursor, issue: DataIssue, tolerance: FVal)
     Callers must first make sure no stale balances marker is pending.
     """
     if issue.kind == IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
-        event_id = (
-            issue.event_identifier
-            if issue.event_identifier is not None
-            else issue.payload['event_identifier']
-        )
         return cursor.execute(
             'SELECT 1 FROM history_event_links '
             'WHERE link_type = ? AND (left_event_id = ? OR right_event_id = ?) LIMIT 1',
             (
                 HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
-                event_id,
-                event_id,
+                issue.event_identifier,
+                issue.event_identifier,
             ),
         ).fetchone() is None
 
@@ -599,11 +594,8 @@ class CexOnchainMatchingStrategy(BaseRemediationStrategy):
 
     def _get_candidate_movements(self, issue: DataIssue) -> list[AssetMovement]:
         if issue.kind == IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
-            target_id = (
-                issue.event_identifier
-                if issue.event_identifier is not None
-                else issue.payload.get('event_identifier')
-            )
+            if (target_id := issue.event_identifier) is None:
+                return []
             return [
                 movement for movement, _ in self.unmatched_movements
                 if movement.identifier == target_id
@@ -879,12 +871,14 @@ class CexOnchainMatchingStrategy(BaseRemediationStrategy):
             ):
                 continue
             if candidate_issue.kind == IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
-                target_id = (
-                    candidate_issue.event_identifier
-                    if candidate_issue.event_identifier is not None
-                    else candidate_issue.payload.get('event_identifier')
+                matching_movement_ids = (
+                    {target_id}
+                    if (
+                        (target_id := candidate_issue.event_identifier) is not None and
+                        target_id in matched_ids
+                    )
+                    else set()
                 )
-                matching_movement_ids = {target_id} if target_id in matched_ids else set()
             else:
                 issue_bucket = make_bucket_key(
                     location=candidate_issue.location,

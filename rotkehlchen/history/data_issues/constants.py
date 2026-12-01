@@ -38,6 +38,14 @@ ISSUE_KIND_SEVERITY: Final[dict[IssueKind, IssueSeverity]] = {
     IssueKind.UNMATCHED_EXCHANGE_TRANSFER: IssueSeverity.WARNING,
 }
 
+COST_BASIS_ISSUE_KINDS: Final[frozenset[IssueKind]] = frozenset({
+    IssueKind.INCOMPLETE_SWAP,
+    IssueKind.INVALID_EVENT_AMOUNT,
+    IssueKind.MISSING_COST_BASIS,
+    IssueKind.MISSING_PRICE,
+    IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+})
+
 ALLOWED_STATE_TRANSITIONS: Final[dict[IssueState, frozenset[IssueState]]] = {
     IssueState.OPEN: frozenset({
         IssueState.AUTO_REMEDIATING,
@@ -57,7 +65,7 @@ ALLOWED_STATE_TRANSITIONS: Final[dict[IssueState, frozenset[IssueState]]] = {
         IssueState.DISMISSED,
     }),
     IssueState.RESOLVED: frozenset({IssueState.OPEN, IssueState.DISMISSED}),
-    IssueState.DISMISSED: frozenset(),
+    IssueState.DISMISSED: frozenset({IssueState.OPEN}),
 }
 
 

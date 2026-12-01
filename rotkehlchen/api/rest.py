@@ -5308,7 +5308,6 @@ class RestAPI:
                         write_cursor=write_cursor,
                         from_ts=ts_row[0],
                         include_balances=False,
-                        include_cost_basis=True,
                     )
             return api_response(OkResult(True))
 
@@ -5530,16 +5529,6 @@ class RestAPI:
                     write_cursor=write_cursor,
                     identifiers=group_event_ids,
                 )
-                if len(group_event_ids) > 0:
-                    placeholders = ','.join(['?'] * len(group_event_ids))
-                    if (
-                        restored_min := write_cursor.execute(
-                            f'SELECT MIN(timestamp) FROM history_events '
-                            f'WHERE identifier IN ({placeholders})',
-                            group_event_ids,
-                        ).fetchone()[0]
-                    ) is not None:
-                        timestamps.append(restored_min)
                 write_cursor.executemany(
                     'DELETE FROM history_events_mappings '
                     'WHERE parent_identifier=? AND name=? AND value=?',
@@ -5553,8 +5542,6 @@ class RestAPI:
                     mark_stale_from_ts(
                         write_cursor=write_cursor,
                         from_ts=min(timestamps),
-                        include_balances=True,
-                        include_cost_basis=True,
                     )
                 return api_response(OkResult(True))
 
@@ -5623,14 +5610,6 @@ class RestAPI:
                     write_cursor=write_cursor,
                     identifiers=affected_ids,
                 )
-                if (
-                    post_min := write_cursor.execute(
-                        f'SELECT MIN(timestamp) FROM history_events '
-                        f'WHERE identifier IN ({placeholders})',
-                        affected_ids,
-                    ).fetchone()[0]
-                ) is not None:
-                    affected_timestamps.append(post_min)
                 # Remove the auto-matched event state
                 write_cursor.execute(
                     'DELETE FROM history_events_mappings '
@@ -5646,8 +5625,6 @@ class RestAPI:
                 mark_stale_from_ts(
                     write_cursor=write_cursor,
                     from_ts=min(affected_timestamps),
-                    include_balances=True,
-                    include_cost_basis=True,
                 )
 
         return api_response(OkResult(True))

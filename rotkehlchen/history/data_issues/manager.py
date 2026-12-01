@@ -9,6 +9,7 @@ from rotkehlchen.errors.misc import InputError, NotFoundError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import (
     ALLOWED_STATE_TRANSITIONS,
+    COST_BASIS_ISSUE_KINDS,
     ISSUE_KIND_SEVERITY,
     IssueKind,
     IssueSeverity,
@@ -175,6 +176,34 @@ def _check_expected_state(issue: DataIssue, expected_state: IssueState | None) -
         )
 
 
+def _is_manual_resolution(payload: Mapping[str, Any]) -> bool:
+    """Whether `payload` carries a user-authored manual resolution."""
+    resolution = payload.get('resolution')
+    return isinstance(resolution, dict) and resolution.get('manual') is True
+
+
+def _resolution_disposition(payload: Mapping[str, Any]) -> str | None:
+    """Return the manual resolution disposition stored in `payload`, if any."""
+    resolution = payload.get('resolution')
+    return resolution.get('disposition') if isinstance(resolution, dict) else None
+
+
+def _is_standalone_swap_disposition(issue: DataIssue, disposition: str | None) -> bool:
+    return (
+        issue.kind == IssueKind.INCOMPLETE_SWAP and
+        disposition == 'dismiss_as_standalone'
+    )
+
+
+def _mark_cost_basis_stale_for_issue(write_cursor: DBCursor, issue: DataIssue) -> None:
+    """Mark cost basis stale from ``issue.ts_start`` without invalidating balances."""
+    mark_stale_from_ts(
+        write_cursor=write_cursor,
+        from_ts=TimestampMS(issue.ts_start),
+        include_balances=False,
+    )
+
+
 def _is_unchanged_manual_resolution(stored_payload_json: str, payload: DataIssuePayload) -> bool:
     """Whether a resolved issue was resolved by the user and `payload` rediscovers it unchanged.
 
@@ -185,10 +214,10 @@ def _is_unchanged_manual_resolution(stored_payload_json: str, payload: DataIssue
     ``manual: true``; any other value means the user did not resolve it.
     """
     stored_payload = dict(json.loads(stored_payload_json))
-    resolution = stored_payload.pop('resolution', None)
-    if not isinstance(resolution, dict) or resolution.get('manual') is not True:
+    if not _is_manual_resolution(stored_payload):
         return False
 
+    stored_payload.pop('resolution', None)
     return stored_payload == payload
 
 
@@ -751,16 +780,8 @@ class DataIssuesManager:
                     issue_id,
                 ),
             ).fetchone()
-            if (
-                issue.kind == IssueKind.INCOMPLETE_SWAP and
-                isinstance(resolution := issue.payload.get('resolution'), dict) and
-                resolution.get('disposition') == 'dismiss_as_standalone'
-            ):
-                mark_stale_from_ts(
-                    write_cursor=write_cursor,
-                    from_ts=TimestampMS(issue.ts_start),
-                    include_balances=False,
-                )
+            if _is_standalone_swap_disposition(issue, _resolution_disposition(issue.payload)):
+                _mark_cost_basis_stale_for_issue(write_cursor, issue)
         return _row_to_data_issue(row, group_identifier=issue.group_identifier)
 
     def resolve_manually(
@@ -769,10 +790,6 @@ class DataIssuesManager:
             note: str | None = None,
             disposition: str | None = None,
     ) -> DataIssue:
-        if disposition is not None and disposition not in MANUAL_RESOLVE_DISPOSITIONS:
-            allowed = ', '.join(sorted(MANUAL_RESOLVE_DISPOSITIONS))
-            raise InputError(f'Invalid disposition {disposition!r}. Expected one of: {allowed}')
-
         resolution: dict[str, Any] = {'manual': True}
         if disposition is not None:
             resolution['disposition'] = disposition
@@ -783,7 +800,7 @@ class DataIssuesManager:
             issue = self._get_issue_with_cursor(write_cursor, issue_id)
             if (
                 disposition is not None and
-                issue.kind != MANUAL_RESOLVE_DISPOSITIONS[disposition]
+                issue.kind != MANUAL_RESOLVE_DISPOSITIONS.get(disposition)
             ):
                 raise InputError(
                     f'Disposition {disposition!r} is not valid for {issue.kind} data issues',
@@ -809,22 +826,16 @@ class DataIssuesManager:
                     issue_id,
                 ),
             ).fetchone()
-            if (
-                issue.kind == IssueKind.INCOMPLETE_SWAP and
-                disposition == 'dismiss_as_standalone'
-            ):
-                mark_stale_from_ts(
-                    write_cursor=write_cursor,
-                    from_ts=TimestampMS(issue.ts_start),
-                    include_balances=False,
-                )
+            if _is_standalone_swap_disposition(issue, disposition):
+                _mark_cost_basis_stale_for_issue(write_cursor, issue)
         return _row_to_data_issue(row, group_identifier=issue.group_identifier)
 
     def reopen(self, issue_id: int) -> DataIssue:
         """Reopen a previously resolved or dismissed issue, clearing its resolution metadata.
 
-        Reopening an ``INCOMPLETE_SWAP`` issue marks cost basis stale at ``issue.ts_start``
-        so any previously confirmed standalone disposition is undone on the next pass.
+        Marks cost basis stale at ``issue.ts_start`` when undoing a standalone swap disposition
+        or reopening a non-manually-resolved (auto-resolved or dismissed) cost-basis issue so
+        the next pass re-evaluates it.
         """
         with self.db.user_write() as write_cursor:
             issue = self._get_issue_with_cursor(write_cursor, issue_id)
@@ -834,6 +845,7 @@ class DataIssuesManager:
                     'Only resolved or dismissed issues can be reopened',
                 )
 
+            _validate_state_transition(issue.state, IssueState.OPEN)
             payload = dict(issue.payload)
             payload.pop('resolution', None)
             row = write_cursor.execute(
@@ -846,12 +858,11 @@ class DataIssuesManager:
                     issue_id,
                 ),
             ).fetchone()
-            if issue.kind == IssueKind.INCOMPLETE_SWAP:
-                mark_stale_from_ts(
-                    write_cursor=write_cursor,
-                    from_ts=TimestampMS(issue.ts_start),
-                    include_balances=False,
-                )
+            if (
+                _is_standalone_swap_disposition(issue, _resolution_disposition(issue.payload)) or
+                (issue.kind in COST_BASIS_ISSUE_KINDS and not _is_manual_resolution(issue.payload))
+            ):
+                _mark_cost_basis_stale_for_issue(write_cursor, issue)
         return _row_to_data_issue(row, group_identifier=issue.group_identifier)
 
     def retry_auto_remediation(self, issue_id: int) -> tuple[DataIssue, bool]:

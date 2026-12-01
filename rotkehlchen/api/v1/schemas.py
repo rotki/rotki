@@ -5072,19 +5072,21 @@ class DataIssuesFilterSchema(DBPaginationSchema):
 
 class DataIssueManualResolveSchema(Schema):
     note = EmptyAsNoneStringField(load_default=None)
-    disposition = EmptyAsNoneStringField(load_default=None)
+    disposition = fields.String(
+        load_default=None,
+        allow_none=True,
+        validate=validate.OneOf(sorted(MANUAL_RESOLVE_DISPOSITIONS)),
+    )
 
-    @validates_schema
-    def validate_disposition(self, data: dict[str, Any], **_kwargs: Any) -> None:
-        if (
-            (disposition := data.get('disposition')) is not None and
-            disposition not in MANUAL_RESOLVE_DISPOSITIONS
-        ):
-            allowed = ', '.join(sorted(MANUAL_RESOLVE_DISPOSITIONS))
-            raise ValidationError(
-                message=f'Must be one of: {allowed}.',
-                field_name='disposition',
-            )
+    @pre_load
+    def normalize_empty_disposition(
+            self,
+            data: dict[str, Any],
+            **_kwargs: Any,
+    ) -> dict[str, Any]:
+        if isinstance(data, dict) and data.get('disposition') == '':
+            return {**data, 'disposition': None}
+        return data
 
 
 class BucketTraceSchema(Schema):

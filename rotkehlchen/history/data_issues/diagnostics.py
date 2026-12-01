@@ -624,11 +624,6 @@ def trace_bucket(
 
 
 def serialize_issue(issue: DataIssue) -> dict[str, Any]:
-    event_identifier = (
-        issue.event_identifier
-        if issue.event_identifier is not None
-        else issue.payload.get('event_identifier')
-    )
     return {
         'id': issue.id,
         'kind': issue.kind,
@@ -641,7 +636,7 @@ def serialize_issue(issue: DataIssue) -> dict[str, Any]:
             asset=issue.asset,
         )),
         'group_identifier': issue.group_identifier,
-        'event_identifier': event_identifier,
+        'event_identifier': issue.event_identifier,
         'ts_start_ms': issue.ts_start,
         'ts_end_ms': issue.ts_end,
         'created_at_ts_s': issue.created_at,

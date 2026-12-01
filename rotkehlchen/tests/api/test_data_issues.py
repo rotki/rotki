@@ -553,6 +553,18 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
         'add_acquisition', 'match_transfer', 'confirm_zero_basis',
     ]
 
+    # Reopen dismissed issue -> back to open with suggested_actions restored
+    reopened_dismissed = assert_proper_sync_response_with_result(requests.patch(api_url_for(
+        rotkehlchen_api_server,
+        'dataissuereopenresource',
+        issue_id=incomplete_swap_id,
+    )))
+    assert reopened_dismissed['state'] == 'open'
+    assert reopened_dismissed['resolved_at'] is None
+    assert [a['action'] for a in reopened_dismissed['suggested_actions']] == [
+        'ignore_group', 'unignore_asset', 'edit_event', 'dismiss_as_standalone',
+    ]
+
     # Reopen an already open issue -> 409; missing issue -> 404
     assert_error_response(
         response=requests.patch(api_url_for(

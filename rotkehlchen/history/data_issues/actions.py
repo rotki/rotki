@@ -40,11 +40,7 @@ def build_suggested_actions(issue: DataIssue) -> list[SuggestedAction]:
         return []
 
     payload = issue.payload
-    event_id = (
-        issue.event_identifier
-        if issue.event_identifier is not None
-        else payload.get('event_identifier')
-    )
+    event_id = issue.event_identifier
     group_id = issue.group_identifier or payload.get('group_identifier')
     timestamp_s = int(ts_ms_to_sec(TimestampMS(issue.ts_start)))
 
