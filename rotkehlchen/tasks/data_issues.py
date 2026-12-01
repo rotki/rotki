@@ -1,5 +1,6 @@
 import logging
 from collections import defaultdict
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
@@ -15,6 +16,7 @@ from rotkehlchen.db.filtering import (
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.errors.misc import InputError, NotFoundError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
@@ -499,10 +501,6 @@ def _fail_unmatched_exchange_transfer_remediation(
         reason: str,
 ) -> None:
     """Move an `UNMATCHED_EXCHANGE_TRANSFER` issue out of `AUTO_REMEDIATING` on abort/failure."""
-    from contextlib import suppress
-
-    from rotkehlchen.errors.misc import InputError, NotFoundError
-
     with suppress(NotFoundError, InputError):
         issues_manager.update_state(
             issue_id=issue_id,
@@ -518,6 +516,21 @@ def _fail_unmatched_exchange_transfer_remediation(
         )
 
 
+def _get_issue_or_log_missing(
+        issues_manager: DataIssuesManager,
+        issue_id: int,
+) -> DataIssue | None:
+    try:
+        return issues_manager.get_issue(issue_id)
+    except NotFoundError as e:
+        log.warning(
+            'Stopping retry remediation for data issue %s because it no longer exists: %s',
+            issue_id,
+            e,
+        )
+        return None
+
+
 def retry_unmatched_exchange_transfer_issue(
         database: DBHandler,
         chains_aggregator: ChainsAggregator,
@@ -528,71 +541,101 @@ def retry_unmatched_exchange_transfer_issue(
     Called when the user or an agent explicitly retries auto-remediation for an unmatched
     exchange transfer issue (already moved into `AUTO_REMEDIATING` by `retry_auto_remediation`).
     """
-    issues_manager = DataIssuesManager(database)
-    issue = issues_manager.get_issue(issue_id)
-    if issue.kind != IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
-        return
-
-    if not has_premium_capability(
-        premium=chains_aggregator.premium,
-        capability_name=ASSET_MOVEMENT_MATCHING_CAPABILITY,
-    ):
-        issues_manager.update_state(
-            issue_id=issue_id,
-            state=IssueState.UNRESOLVED,
-            attempt={
-                'attribution': 'missing_capability',
-                'strategy': 'cex_onchain_matching',
-                'success': False,
-                'reason': 'Automatic exchange transfer matching requires premium',
-                'timestamp': ts_now(),
-            },
-            expected_state=IssueState.AUTO_REMEDIATING,
-        )
-        return
-
+    _send_remediation_phase(database, PHASE_RUNNING)
     try:
-        RemediationPipeline(
-            manager=issues_manager,
-            strategies=(CexOnchainMatchingStrategy(database),),
-        ).run(issue)
-        refreshed = issues_manager.get_issue(issue_id)
-        reprocess_balances_for_pending_matches(
-            database=database,
-            chains_aggregator=chains_aggregator,
-            issues=(refreshed,),
-        )
-        RemediationPipeline(
-            manager=issues_manager,
-            strategies=(CexOnchainMatchVerificationStrategy(database),),
-        ).run(issues_manager.get_issue(issue_id))
-        final_issue = issues_manager.get_issue(issue_id)
-        if final_issue.state == IssueState.AUTO_REMEDIATING:
+        issues_manager = DataIssuesManager(database)
+        if (issue := _get_issue_or_log_missing(issues_manager, issue_id)) is None:
+            return
+        if issue.kind != IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
+            return
+        if issue.state != IssueState.AUTO_REMEDIATING:
+            log.warning(
+                'Skipping retry remediation for data issue %s because its state is %s',
+                issue_id,
+                issue.state,
+            )
+            return
+
+        if not has_premium_capability(
+            premium=chains_aggregator.premium,
+            capability_name=ASSET_MOVEMENT_MATCHING_CAPABILITY,
+        ):
+            try:
+                issues_manager.update_state(
+                    issue_id=issue_id,
+                    state=IssueState.UNRESOLVED,
+                    attempt={
+                        'attribution': 'missing_capability',
+                        'strategy': 'cex_onchain_matching',
+                        'success': False,
+                        'reason': 'Automatic exchange transfer matching requires premium',
+                        'timestamp': ts_now(),
+                    },
+                    expected_state=IssueState.AUTO_REMEDIATING,
+                )
+            except (NotFoundError, InputError) as e:
+                log.warning(
+                    'Skipping retry remediation for data issue %s because it changed concurrently: %s',  # noqa: E501
+                    issue_id,
+                    e,
+                )
+            return
+
+        try:
+            RemediationPipeline(
+                manager=issues_manager,
+                strategies=(CexOnchainMatchingStrategy(database),),
+            ).run(issue)
+            if (refreshed := _get_issue_or_log_missing(issues_manager, issue_id)) is None:
+                return
+            reprocess_balances_for_pending_matches(
+                database=database,
+                chains_aggregator=chains_aggregator,
+                issues=(refreshed,),
+            )
+            if (to_verify := _get_issue_or_log_missing(issues_manager, issue_id)) is None:
+                return
+            if to_verify.state in {IssueState.DISMISSED, IssueState.RESOLVED}:
+                log.warning(
+                    'Stopping retry remediation for data issue %s because its state is %s',
+                    issue_id,
+                    to_verify.state,
+                )
+                return
+            RemediationPipeline(
+                manager=issues_manager,
+                strategies=(CexOnchainMatchVerificationStrategy(database),),
+            ).run(to_verify)
+            if (final_issue := _get_issue_or_log_missing(issues_manager, issue_id)) is None:
+                return
+            if final_issue.state == IssueState.AUTO_REMEDIATING:
+                _fail_unmatched_exchange_transfer_remediation(
+                    issues_manager=issues_manager,
+                    issue_id=issue_id,
+                    reason='No eligible unmatched exchange transfer found to match',
+                )
+            with database.conn.read_ctx() as cursor:
+                cost_basis_stale = database.get_static_cache(
+                    cursor=cursor,
+                    name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+                ) is not None
+            if cost_basis_stale:
+                from rotkehlchen.tasks.cost_basis import process_cost_basis
+
+                process_cost_basis(database=database, msg_aggregator=database.msg_aggregator)
+        except TaskCancelledError:
             _fail_unmatched_exchange_transfer_remediation(
                 issues_manager=issues_manager,
                 issue_id=issue_id,
-                reason='No eligible unmatched exchange transfer found to match',
+                reason='processing_cancelled',
             )
-        with database.conn.read_ctx() as cursor:
-            cost_basis_stale = database.get_static_cache(
-                cursor=cursor,
-                name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-            ) is not None
-        if cost_basis_stale:
-            from rotkehlchen.tasks.cost_basis import process_cost_basis
-
-            process_cost_basis(database=database, msg_aggregator=database.msg_aggregator)
-    except TaskCancelledError:
-        _fail_unmatched_exchange_transfer_remediation(
-            issues_manager=issues_manager,
-            issue_id=issue_id,
-            reason='processing_cancelled',
-        )
-        raise
-    except Exception:  # remediation state must recover from any failure
-        _fail_unmatched_exchange_transfer_remediation(
-            issues_manager=issues_manager,
-            issue_id=issue_id,
-            reason='processing_failed',
-        )
-        raise
+            raise
+        except Exception:  # remediation state must recover from any failure
+            _fail_unmatched_exchange_transfer_remediation(
+                issues_manager=issues_manager,
+                issue_id=issue_id,
+                reason='processing_failed',
+            )
+            raise
+    finally:
+        _send_remediation_phase(database, PHASE_COMPLETED)

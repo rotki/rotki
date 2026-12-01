@@ -642,6 +642,7 @@ class CexOnchainMatchingStrategy(BaseRemediationStrategy):
             issue.kind not in REMEDIATED_ISSUE_KINDS or
             issue.id in self._pending_issue_ids or
             get_pending_verification(issue) is not None or (
+                issue.kind != IssueKind.UNMATCHED_EXCHANGE_TRANSFER and
                 _is_on_exchange(issue) is False and
                 (issue.location not in BLOCKCHAIN_LOCATIONS or issue.location_label == '')
             ) or

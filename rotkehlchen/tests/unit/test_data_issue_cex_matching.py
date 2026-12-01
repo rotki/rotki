@@ -33,10 +33,13 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.locations.constants import (
     LOCATION_BINANCE,
     LOCATION_ETHEREUM,
+    LOCATION_EXTERNAL,
+    LOCATION_KRAK,
     LOCATION_KRAKEN,
 )
 from rotkehlchen.tasks.data_issues import (
     REDECODE_CUSTOMIZED_TRANSACTIONS,
+    retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
 from rotkehlchen.tasks.events import get_unmatched_asset_movements, match_asset_movements
@@ -48,6 +51,7 @@ from rotkehlchen.types import (
     ChecksumEvmAddress,
     EventMetricKey,
     EvmTransaction,
+    Price,
     Timestamp,
     TimestampMS,
 )
@@ -56,6 +60,7 @@ from rotkehlchen.utils.misc import ts_now_in_ms
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.data_issues.types import DataIssue
+    from rotkehlchen.locations.types import LocationIdentifier
 
 pytestmark = [
     pytest.mark.accounting_update,
@@ -1416,8 +1421,6 @@ def test_unmatched_exchange_transfer_issue_auto_remediated_and_resolved(
 ) -> None:
     """UNMATCHED_EXCHANGE_TRANSFER issues are matched directly by CexOnchainMatchingStrategy and
     verified as RESOLVED once the ASSET_MOVEMENT_MATCH link is written."""
-    from rotkehlchen.tasks.data_issues import retry_unmatched_exchange_transfer_issue
-
     _nb_issue, _onchain_event_id = _add_kraken_withdrawal_issue(database)
     unmatched_movements, _ = get_unmatched_asset_movements(database)
     movement = unmatched_movements[0]
@@ -1442,8 +1445,6 @@ def test_unmatched_exchange_transfer_issue_auto_remediated_and_resolved(
     assert scheduled is True
     assert issue.state == IssueState.AUTO_REMEDIATING
 
-    from rotkehlchen.types import Price
-
     with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
         historian.return_value.query_historical_price.return_value = Price(FVal(2000))
         retry_unmatched_exchange_transfer_issue(
@@ -1462,8 +1463,6 @@ def test_unmatched_exchange_transfer_issue_auto_remediated_and_resolved(
 def test_retry_unmatched_exchange_transfer_recovers_from_cancellation(database: DBHandler) -> None:
     """If remediation raises TaskCancelledError or an unexpected error, the issue transitions
     from AUTO_REMEDIATING -> UNRESOLVED instead of sticking in AUTO_REMEDIATING."""
-    from rotkehlchen.tasks.data_issues import retry_unmatched_exchange_transfer_issue
-
     manager = DataIssuesManager(database)
     uet_id = manager.write_issue(
         kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
@@ -1594,4 +1593,84 @@ def test_cex_to_cex_match_resolves_both_unmatched_exchange_transfer_issues(
     assert _attributions(resolved_deposit) == [
         'reprocessing_pending',
         ATTRIBUTION_MATCHED_DEPOSIT,
+    ]
+
+
+@pytest.mark.parametrize(('movement_location', 'movement_label'), [
+    (LOCATION_KRAK, 'Krak'),
+    (LOCATION_EXTERNAL, ''),
+])
+def test_unmatched_exchange_transfer_applies_to_non_exchange_locations(
+        database: DBHandler,
+        movement_location: LocationIdentifier,
+        movement_label: str,
+) -> None:
+    """UNMATCHED_EXCHANGE_TRANSFER issues from non-supported-exchange locations (e.g., Krak or
+    external/manual imports) must still be eligible for CEX matching and explicit retry."""
+    withdrawal_ts = TimestampMS(ONCHAIN_TS)
+    deposit_ts = TimestampMS(ONCHAIN_TS + 60_000)
+    with database.user_write() as write_cursor:
+        events_db = DBHistoryEvents(database)
+        movement_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier=f'{movement_location}-to-binance-out',
+                timestamp=withdrawal_ts,
+                location=movement_location,
+                location_label=movement_label or None,
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier=f'{movement_location}-to-binance-in',
+                timestamp=deposit_ts,
+                location=LOCATION_BINANCE,
+                location_label='Binance',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+    assert movement_id is not None
+
+    manager = DataIssuesManager(database)
+    issue_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=movement_location,
+        location_label=movement_label,
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': movement_id,
+            'group_identifier': f'{movement_location}-to-binance-out',
+            'subtype': 'spend',
+            'amount': '1',
+        },
+        ts_start=withdrawal_ts,
+        ts_end=withdrawal_ts,
+    )
+    issue = manager.get_issue(issue_id)
+    assert CexOnchainMatchingStrategy(database).applies_to(issue) is True
+
+    issue, scheduled = manager.retry_auto_remediation(issue_id)
+    assert scheduled is True
+    assert issue.state == IssueState.AUTO_REMEDIATING
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.return_value = Price(FVal(2000))
+        retry_unmatched_exchange_transfer_issue(
+            database=database,
+            chains_aggregator=MagicMock(),
+            issue_id=issue_id,
+        )
+
+    resolved = manager.get_issue(issue_id)
+    assert resolved.state == IssueState.RESOLVED
+    assert _attributions(resolved) == [
+        'reprocessing_pending',
+        ATTRIBUTION_MATCHED_WITHDRAWAL,
     ]
