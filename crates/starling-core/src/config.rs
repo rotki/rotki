@@ -336,6 +336,11 @@ pub struct ServiceLayout {
     pub mcp_autostart: bool,
     pub api_host: String,
     pub api_cors: String,
+    /// Have the backends refuse any request whose `Host` is not a loopback name
+    /// (`--api-loopback-hosts-only`). Embedded only: the proxy enforces the same
+    /// rule, but the backends' own ports are reachable on loopback too, so a
+    /// DNS-rebinding page could skip the proxy. Docker reaches them by other names.
+    pub loopback_hosts_only: bool,
     pub log_level: String,
     /// Docker-layered tunables (env/JSON), resolved by the binary. In embedded
     /// mode these stay at their defaults (the bool `false`, the rest `None`), so
@@ -403,6 +408,9 @@ pub fn core_args(layout: &ServiceLayout) -> Vec<String> {
     if layout.disable_task_manager {
         args.push("--disable-task-manager".to_string());
     }
+    if layout.loopback_hosts_only {
+        args.push("--api-loopback-hosts-only".to_string());
+    }
 
     args
 }
@@ -430,6 +438,9 @@ pub fn colibri_args(layout: &ServiceLayout) -> Vec<String> {
     // colibri treats it as a per-file ceiling.
     if let Some(n) = layout.max_size_in_mb_all_logs {
         args.push(format!("--max-size-in-mb={n}"));
+    }
+    if layout.loopback_hosts_only {
+        args.push("--api-loopback-hosts-only".to_string());
     }
 
     args
@@ -543,6 +554,7 @@ mod tests {
             mcp_autostart: false,
             api_host: "127.0.0.1".to_string(),
             api_cors: "http://localhost:*/*".to_string(),
+            loopback_hosts_only: false,
             log_level: "critical".to_string(),
             log_from_other_modules: false,
             max_logfiles_num: None,
@@ -742,6 +754,20 @@ mod tests {
         assert!(!colibri_args(&layout)
             .iter()
             .any(|a| a == "--disable-task-manager"));
+    }
+
+    #[test]
+    fn loopback_hosts_only_reaches_both_backends() {
+        let mut layout = sample_layout(
+            Launcher::binary("/usr/sbin/rotki"),
+            Launcher::binary("/usr/sbin/colibri"),
+        );
+        let has_flag = |args: Vec<String>| args.iter().any(|a| a == "--api-loopback-hosts-only");
+        assert!(!has_flag(core_args(&layout)));
+        assert!(!has_flag(colibri_args(&layout)));
+        layout.loopback_hosts_only = true;
+        assert!(has_flag(core_args(&layout)));
+        assert!(has_flag(colibri_args(&layout)));
     }
 
     #[test]

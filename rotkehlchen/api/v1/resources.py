@@ -2499,6 +2499,13 @@ class WatchersResource(BaseMethodView):
         return self.rest_api.delete_watchers(watchers=watchers)
 
 
+def upload_suffix(file: FileStorage, default: str) -> str:
+    """The extension of an uploaded file, the only part of its client-supplied name
+    that is used. The rest is untrusted: an absolute path or a `..` joined onto a
+    directory would put the saved file anywhere on disk."""
+    return Path(file.filename or '').suffix or default
+
+
 class AssetIconsResource(BaseMethodView):
 
     patch_schema = SingleAssetWithOraclesIdentifierSchema()
@@ -2515,8 +2522,7 @@ class AssetIconsResource(BaseMethodView):
         to send multiform data and a json body in the same request.
         """
         with TemporaryDirectory() as temp_directory:
-            filename = file.filename or f'{asset.identifier}.png'
-            filepath = Path(temp_directory) / filename
+            filepath = Path(temp_directory) / f'icon{upload_suffix(file, ".png")}'
             file.save(str(filepath))
             return self.rest_api.upload_asset_icon(asset=asset, filepath=filepath)
 
@@ -2954,7 +2960,7 @@ class UserAssetsResource(BaseMethodView):
     def post(self, async_query: bool, file: FileStorage) -> Response:
         with NamedTemporaryFile(
             delete=False,  # don't delete it on close
-            suffix=file.filename or 'assets.zip',
+            suffix=upload_suffix(file, '.zip'),
         ) as temp_file:
             file.save(temp_file.name)
             return self.rest_api.import_user_assets(
@@ -3021,10 +3027,8 @@ class DBSnapshotsResource(BaseMethodView):
             location_data_snapshot_file: FileStorage,
     ) -> Response:
         with TemporaryDirectory() as temp_directory:
-            balance_snapshot_filename = balances_snapshot_file.filename or 'balances_snapshot_import.csv'  # noqa: E501
-            location_data_snapshot_filename = location_data_snapshot_file.filename or 'location_data_snapshot.csv'  # noqa: E501
-            balance_snapshot_filepath = Path(temp_directory) / balance_snapshot_filename
-            location_data_snapshot_filepath = Path(temp_directory) / location_data_snapshot_filename  # noqa: E501
+            balance_snapshot_filepath = Path(temp_directory) / 'balances_snapshot_import.csv'
+            location_data_snapshot_filepath = Path(temp_directory) / 'location_data_snapshot.csv'
             balances_snapshot_file.save(balance_snapshot_filepath)
             location_data_snapshot_file.save(location_data_snapshot_filepath)
             return self.rest_api.import_user_snapshot(

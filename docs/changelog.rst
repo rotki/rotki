@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`-` In the desktop app, a website open in your browser can no longer read or change your rotki data by addressing the backend services directly, receive the app's notifications, or log the asset service out. A page served by another program on your computer can no longer use the backend either. Uploaded icons and imports are now always saved inside rotki's temporary folder.
 * :bug:`-` Renaming an EVM account that is tracked on a single chain will now show the new name in the accounts table, even if the account previously had a name applying to all EVM chains.
 * :bug:`13779` Uphold CSV imports now skip transactions that did not complete. Crypto sent out of Uphold as a different asset, such as BAT sent as LTC, is now also recorded as a withdrawal.
 * :bug:`-` When editing a history event, deposits and withdrawals are now offered as CEX deposit or CEX withdrawal for exchange locations and as account deposit or withdrawal elsewhere, matching how the event is shown. Before, picking CEX deposit or CEX withdrawal was ignored.

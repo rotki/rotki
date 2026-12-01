@@ -27,6 +27,7 @@ mod globaldb;
 mod http;
 mod icons;
 mod logging;
+mod request_guard;
 mod session;
 mod types;
 
@@ -85,6 +86,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("Session cookie gate enabled for colibri app routes");
     }
 
+    let cors_patterns: Vec<Pattern> = parsed_args
+        .api_cors
+        .iter()
+        .filter_map(|pattern| match Pattern::new(pattern) {
+            Ok(glob) => Some(glob),
+            Err(e) => {
+                error!(
+                    "Found pattern {} not valid for API CORS due to {}",
+                    pattern, e
+                );
+                None
+            }
+        })
+        .collect();
+
+    let request_guard = Arc::new(request_guard::RequestGuard {
+        loopback_hosts_only: parsed_args.api_loopback_hosts_only,
+        cors_patterns,
+    });
+    if parsed_args.api_loopback_hosts_only {
+        info!("Refusing requests whose Host is not a loopback name");
+    }
+
     let stateless_routes = Router::new().route("/health", routing::get(api::health::status));
     let app_routes = Router::new()
         .route(
@@ -93,7 +117,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .put(api::configuration::set_configuration),
         )
         .route("/assets/icon", routing::get(api::icons::get_icon))
-        .route("/assets/icon", routing::head(api::icons::check_icon))
+        // HEAD queries icon sources and writes files, so a cross-site page may not
+        // send it. GET only reads, and `<img>` loads it without an Origin.
+        .route(
+            "/assets/icon",
+            routing::head(api::icons::check_icon).route_layer(
+                axum::middleware::from_fn_with_state(
+                    request_guard.clone(),
+                    request_guard::guard_cross_site_reads,
+                ),
+            ),
+        )
         .route(
             "/assets/collections",
             routing::get(api::globaldb_endpoints::assets_collections::query_collection_assets),
@@ -130,33 +164,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             session_gate,
             session::require_session,
         ))
+        // Outermost, so a refused Host or a cross-site write never reaches the
+        // session gate or a handler. See `request_guard` for the rules.
+        .layer(axum::middleware::from_fn_with_state(
+            request_guard.clone(),
+            request_guard::guard_requests,
+        ))
         .with_state(state);
-
-    let cors_patterns: Vec<Pattern> = parsed_args
-        .api_cors
-        .iter()
-        .filter_map(|pattern| match Pattern::new(pattern) {
-            Ok(glob) => Some(glob),
-            Err(e) => {
-                error!(
-                    "Found pattern {} not valid for API CORS due to {}",
-                    pattern, e
-                );
-                None
-            }
-        })
-        .collect();
 
     // configure cors to allow only requests matching the configured glob patterns
     let cors_layer = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
             move |origin: &HeaderValue, _request_parts: &RequestParts| {
                 if let Ok(origin_str) = origin.to_str() {
-                    // Check if the origin matches any of our glob patterns
-                    for pattern in &cors_patterns {
-                        if pattern.matches(origin_str) {
-                            return true;
-                        }
+                    if request_guard::origin_matches_cors(origin_str, &request_guard.cors_patterns)
+                    {
+                        return true;
                     }
                     error!("Origin {} did not match any CORS patterns", origin_str);
                 }

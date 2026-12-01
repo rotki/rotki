@@ -23,8 +23,14 @@ pub enum FileTypeError {
     UnsupportedFileType,
 }
 
-// Create the response headers from a path
-fn get_headers(extension: &str) -> Result<[(&'static str, &'static str); 2], FileTypeError> {
+type IconHeaders = [(&'static str, &'static str); 4];
+
+/// Response headers for an icon of the given extension.
+///
+/// Icons come from remote sources and user uploads, and an SVG can carry script.
+/// `<img>` never runs it, but opening the icon URL directly would, on this API's
+/// origin. The CSP sandbox and `nosniff` keep that from happening.
+fn get_headers(extension: &str) -> Result<IconHeaders, FileTypeError> {
     let content_type = match extension {
         "png" => "image/png",
         "svg" => "image/svg+xml",
@@ -34,7 +40,15 @@ fn get_headers(extension: &str) -> Result<[(&'static str, &'static str); 2], Fil
         _ => return Err(FileTypeError::UnsupportedFileType),
     };
 
-    Ok([("Content-Type", content_type), ("mimetype", content_type)])
+    Ok([
+        ("Content-Type", content_type),
+        ("mimetype", content_type),
+        ("X-Content-Type-Options", "nosniff"),
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        ),
+    ])
 }
 
 /// The extensions an icon file can have, in the order they are looked up
@@ -434,11 +448,7 @@ pub async fn get_icon(
     match_header: Option<String>,
     asset_path: PathBuf,
     globaldb: &globaldb::GlobalDB,
-) -> (
-    StatusCode,
-    Option<[(&'static str, &'static str); 2]>,
-    Option<Bytes>,
-) {
+) -> (StatusCode, Option<IconHeaders>, Option<Bytes>) {
     let Some((bytes, extension)) =
         resolve_icon_bytes(data_dir.as_path(), asset_id, &asset_path, globaldb).await
     else {
