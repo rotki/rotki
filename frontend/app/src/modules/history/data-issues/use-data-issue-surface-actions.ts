@@ -40,6 +40,8 @@ export interface UseDataIssueSurfaceActionsReturn {
   remediationModalOpen: ComputedRef<boolean>;
   resolveFailure: Readonly<Ref<DataIssueError | undefined>>;
   runRemediation: (request: RemediationRequest) => Promise<void>;
+  /** Which inline remediation action last succeeded on the open selected issue. */
+  succeededRemediationAction: ComputedRef<InlineRemediationAction | undefined>;
 }
 
 /**
@@ -104,12 +106,14 @@ export function useDataIssueSurfaceActions(
   const {
     activeRequest,
     busy: remediationBusy,
+    clearSucceeded,
     hasModalOpen: remediationModalOpen,
     modelEventForm,
     modelMatchingOpen,
     modelPriceUpdate,
     modelSubModalOpen,
     runRemediation,
+    succeededRequest,
   } = useDataIssueRemediationActions(reload, {
     failureSlot,
     onIssueChanged: refreshSelectedIssue,
@@ -131,6 +135,14 @@ export function useDataIssueSurfaceActions(
     const selectedId = get(modelSelectedIssue)?.id;
     return current && selectedId !== undefined && current.issue.id === selectedId
       ? current.action
+      : undefined;
+  });
+
+  const succeededRemediationAction = computed<InlineRemediationAction | undefined>(() => {
+    const succeeded = get(succeededRequest);
+    const selectedId = get(modelSelectedIssue)?.id;
+    return succeeded && selectedId !== undefined && succeeded.issue.id === selectedId
+      ? succeeded.action
       : undefined;
   });
 
@@ -157,8 +169,10 @@ export function useDataIssueSurfaceActions(
   watch(
     [modelDrawerOpen, (): number | undefined => get(modelSelectedIssue)?.id],
     ([open, selectedId], [wasOpen, previousId]) => {
-      if ((wasOpen && !open) || (previousId !== undefined && selectedId !== previousId))
+      if ((wasOpen && !open) || (previousId !== undefined && selectedId !== previousId)) {
         failureSlot.clear();
+        clearSucceeded();
+      }
     },
   );
 
@@ -184,5 +198,6 @@ export function useDataIssueSurfaceActions(
     remediationModalOpen,
     resolveFailure,
     runRemediation,
+    succeededRemediationAction,
   };
 }

@@ -62,6 +62,7 @@ const {
   modelPriceUpdate,
   modelSubModalOpen,
   runRemediation,
+  succeededRequest,
 } = useDataIssueRemediationActions(refreshAfterRemediation, { failureSlot });
 
 const accountingRulesRoute: RouteLocationRaw = { name: '/settings/accounting/' };
@@ -346,6 +347,7 @@ watch(openIssuesCount, (count) => {
         <ReportReadinessChecklist
           v-if="modelExpanded && openIssuesCount > 0"
           :active-request="activeRequest"
+          :succeeded-request="succeededRequest"
           :groups="groupedIssues"
           :loading="loading || issuesLoading"
           :busy="actionBusy"

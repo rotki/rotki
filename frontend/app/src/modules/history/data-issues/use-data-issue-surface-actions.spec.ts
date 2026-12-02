@@ -16,17 +16,12 @@ const { spies } = vi.hoisted(() => ({
     ignoreActions: vi.fn(),
     ignoreAsset: vi.fn(),
     matchAssetMovements: vi.fn(),
-    notifyInfo: vi.fn(),
     push: vi.fn(),
     reopen: vi.fn(),
     resolveManually: vi.fn(),
     retry: vi.fn(),
     unignoreAsset: vi.fn(),
   },
-}));
-
-vi.mock('@/modules/core/notifications/use-notifications', () => ({
-  useNotifications: (): Record<string, unknown> => ({ notifyInfo: spies.notifyInfo }),
 }));
 
 vi.mock('@/modules/premium/use-feature-access', () => ({

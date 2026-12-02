@@ -42,6 +42,7 @@ const allIssuesRoute = dataIssuesRoute();
 
 const {
   activeRemediationAction,
+  succeededRemediationAction,
   clearSelection,
   combinedActionFailure,
   containerProps,
@@ -298,6 +299,7 @@ onMounted(() => {
       <DataIssueDetailContent
         :issue="modelSelectedIssue"
         :active-action="activeRemediationAction"
+        :succeeded-action="succeededRemediationAction"
         :spam-assessment="selectedSpamAssessment"
         :busy="detailBusy"
         :failure="detailFailure"

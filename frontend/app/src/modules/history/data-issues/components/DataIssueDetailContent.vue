@@ -17,8 +17,10 @@ import { dataIssueDivergenceKey } from '@/modules/history/data-issues/use-data-i
  * One issue's detail body, shared by both of its containers: the drawer on the data-issues page and
  * the bottom sheet in the pinned rail. Owns no open state, emitting `close` for each to interpret.
  */
-const { activeAction, issue, busy = false, failure, spamAssessment } = defineProps<{
+const { activeAction, issue, busy = false, failure, spamAssessment, succeededAction } = defineProps<{
   activeAction?: InlineRemediationAction;
+  /** The inline action that last succeeded on the issue shown, said beside its buttons. */
+  succeededAction?: InlineRemediationAction;
   issue?: DataIssue;
   busy?: boolean;
   /** The last failed dismiss or retry on the issue shown, passed on to the footer that names it. */
@@ -57,6 +59,7 @@ const timeline = computed<RemediationTimelineItem[]>(() => (issue ? toTimelineIt
       <DataIssueDetailSummary
         :issue="issue"
         :active-action="activeAction"
+        :succeeded-action="succeededAction"
         :busy="busy"
         @close="emit('close')"
         @remediate="emit('remediate', $event)"

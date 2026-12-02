@@ -156,12 +156,14 @@ vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () =
       actionFailure: options?.failureSlot?.failure ?? ref<NamedFailure>(),
       activeRequest: ref(undefined),
       busy: ref(false),
+      clearSucceeded: vi.fn(),
       hasModalOpen,
       modelEventForm: ref(undefined),
       modelMatchingOpen: ref(false),
       modelPriceUpdate: ref(undefined),
       modelSubModalOpen: ref(false),
       runRemediation: vi.fn(),
+      succeededRequest: ref(undefined),
     };
   },
 }));

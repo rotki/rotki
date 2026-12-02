@@ -9,10 +9,12 @@ import { type DataIssue, IncompleteSwapPayload } from '@/modules/history/data-is
 import { issueEventIdentifier, issueGroupIdentifier } from '@/modules/history/data-issues/transforms';
 import { useAssetMovementMatchingAccess } from '@/modules/history/data-issues/use-issue-retry-state';
 
-const { activeAction, busy = false, compact = false, issue } = defineProps<{
+const { activeAction, busy = false, compact = false, issue, succeededAction } = defineProps<{
   issue: DataIssue;
   /** Which inline action is currently running for this issue, so its button shows a spinner. */
   activeAction?: InlineRemediationAction;
+  /** Which inline action last succeeded on this issue, said beside the buttons. */
+  succeededAction?: InlineRemediationAction;
   busy?: boolean;
   compact?: boolean;
 }>();
@@ -109,6 +111,28 @@ function unmatchedTransferButtons(target: DataIssue): ActionButtonSpec[] {
   ];
 }
 
+/** What an action that runs in place says once it worked; the ones that open a dialog say it there. */
+const successMessage = computed<string | undefined>(() => {
+  switch (succeededAction) {
+    case 'auto_match_exchange_transfer':
+      return t('data_issues.inline_actions.success.auto_match');
+    case 'confirm_zero_basis':
+      return t('data_issues.inline_actions.success.confirm_zero_basis');
+    case 'dismiss_as_standalone':
+      return t('data_issues.inline_actions.success.dismiss_as_standalone');
+    case 'ignore_asset':
+      return t('data_issues.inline_actions.success.ignore_asset');
+    case 'ignore_group':
+      return t('data_issues.inline_actions.success.ignore_group');
+    case 'resolve_as_external':
+      return t('data_issues.inline_actions.success.resolve_as_external');
+    case 'unignore_asset':
+      return t('data_issues.inline_actions.success.unignore_asset');
+    default:
+      return undefined;
+  }
+});
+
 const buttons = computed<ActionButtonSpec[]>(() => {
   if (!canResolveManually(issue.state))
     return [];
@@ -161,5 +185,17 @@ const buttons = computed<ActionButtonSpec[]>(() => {
       </template>
       {{ item.tooltip }}
     </RuiTooltip>
+    <p
+      v-if="successMessage"
+      role="status"
+      class="basis-full flex items-center gap-1 text-xs text-rui-success m-0"
+      data-testid="data-issue-inline-success"
+    >
+      <RuiIcon
+        name="lu-circle-check"
+        size="14"
+      />
+      {{ successMessage }}
+    </p>
   </div>
 </template>

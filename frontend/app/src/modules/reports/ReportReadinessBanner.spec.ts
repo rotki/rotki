@@ -97,6 +97,7 @@ vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () =
       modelPriceUpdate: ref(undefined),
       modelSubModalOpen: shallowRef(false),
       runRemediation: state.runRemediation,
+      succeededRequest: shallowRef(undefined),
     };
   },
 }));
@@ -109,7 +110,7 @@ function mountBanner(): VueWrapper<InstanceType<typeof ReportReadinessBanner>> {
         DataIssueRemediationModals: true,
         ReportReadinessChecklist: {
           emits: ['action', 'retry'],
-          props: ['activeRequest', 'busy', 'error', 'groups', 'loading', 'toTimestamp'],
+          props: ['activeRequest', 'busy', 'error', 'groups', 'loading', 'succeededRequest', 'toTimestamp'],
           template: '<div data-testid="checklist-stub" />',
         },
         RouterLink: RouterLinkStub,
