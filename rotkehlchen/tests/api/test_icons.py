@@ -133,3 +133,27 @@ def test_refresh_icon(rotkehlchen_api_server: APIServer) -> None:
     assert_simple_ok_response(response)
     assert icon_filepath.stat().st_ctime > now
     assert marker_filepath.exists() is False
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_upload_custom_icon_ignores_the_client_path(
+        rotkehlchen_api_server: APIServer,
+        data_dir: Path,
+        tmp_path: Path,
+) -> None:
+    """The multipart filename is client-controlled, so a path in it must not decide
+    where the upload is written: only its extension is kept."""
+    gno_id_quoted = urllib.parse.quote_plus(A_GNO.identifier)
+    custom_icon = data_dir / IMAGESDIR_NAME / ASSETIMAGESDIR_NAME / CUSTOMASSETIMAGESDIR_NAME / f'{gno_id_quoted}.png'  # noqa: E501
+    for client_name in (
+            str(tmp_path / 'planted.png'),
+            f'../../../../../../../../../../..{tmp_path}/planted.png',
+    ):
+        response = requests.post(
+            api_url_for(rotkehlchen_api_server, 'asseticonsresource'),
+            files={'file': (client_name, b'\x89PNG\r\n\x1a\nicon', 'image/png')},
+            data={'asset': gno_id_quoted},
+        )
+        assert_proper_sync_response_with_result(response)
+        assert not (tmp_path / 'planted.png').exists()
+        assert custom_icon.read_bytes() == b'\x89PNG\r\n\x1a\nicon'

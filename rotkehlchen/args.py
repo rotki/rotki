@@ -87,6 +87,14 @@ def app_args(prog: str, description: str) -> argparse.ArgumentParser:
         type=str,
     )
     p.add_argument(
+        '--api-loopback-hosts-only',
+        help=(
+            'Refuse requests whose Host header is not localhost, 127.0.0.1 or [::1]. '
+            'Protects a backend that is only reached on loopback against DNS rebinding.'
+        ),
+        action='store_true',
+    )
+    p.add_argument(
         '--ethrpc-port',
         help="The port on which to communicate with an ethereum client's RPC.",
         default=8545,

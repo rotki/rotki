@@ -7,14 +7,9 @@ use glob::Pattern;
 use log::{error, warn};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-/// Build the CORS layer that allows only origins matching one of the `--api-cors` globs.
-///
-/// An invalid glob is logged and skipped. A mismatching origin is logged at `warn`, except when it
-/// names the same authority as the request's `Host`: the docker image serves the SPA and proxies
-/// `/colibri/` from one origin, so its own requests carry an `Origin` that no pattern lists and
-/// that the browser does not need CORS headers for.
-pub fn cors_layer(api_cors: &[String]) -> CorsLayer {
-    let patterns: Vec<Pattern> = api_cors
+/// Parse `--api-cors` glob strings, logging and skipping invalid patterns.
+pub fn parse_patterns(api_cors: &[String]) -> Vec<Pattern> {
+    api_cors
         .iter()
         .filter_map(|pattern| match Pattern::new(pattern) {
             Ok(glob) => Some(glob),
@@ -26,15 +21,23 @@ pub fn cors_layer(api_cors: &[String]) -> CorsLayer {
                 None
             }
         })
-        .collect();
+        .collect()
+}
 
+/// Build the CORS layer that allows only origins matching one of the pre-parsed CORS globs.
+///
+/// A mismatching origin is logged at `warn`, except when it names the same authority as the
+/// request's `Host`: the docker image serves the SPA and proxies `/colibri/` from one origin, so
+/// its own requests carry an `Origin` that no pattern lists and that the browser does not need
+/// CORS headers for.
+pub fn cors_layer_with_patterns(patterns: Vec<Pattern>) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
             move |origin: &HeaderValue, request_parts: &RequestParts| {
                 let Ok(origin) = origin.to_str() else {
                     return false;
                 };
-                if patterns.iter().any(|pattern| pattern.matches(origin)) {
+                if crate::request_guard::origin_matches_cors(origin, &patterns) {
                     return true;
                 }
                 if !is_same_origin(origin, request_parts) {
@@ -45,6 +48,12 @@ pub fn cors_layer(api_cors: &[String]) -> CorsLayer {
         ))
         .allow_methods(Any)
         .allow_headers([CONTENT_TYPE, AUTHORIZATION, ACCEPT])
+}
+
+/// Build the CORS layer that allows only origins matching one of the `--api-cors` globs.
+#[cfg(test)]
+pub fn cors_layer(api_cors: &[String]) -> CorsLayer {
+    cors_layer_with_patterns(parse_patterns(api_cors))
 }
 
 /// Whether `origin` is an http(s) origin whose authority equals the request's `Host`.

@@ -44,6 +44,7 @@ pub struct Args {
     pub max_size_in_mb: usize,
     pub log_level: RotkiLogLevel,
     pub api_cors: Vec<String>,
+    pub api_loopback_hosts_only: bool,
 }
 
 /// rotki version is used by the packaging script when compiling
@@ -140,6 +141,16 @@ pub fn parse_args() -> Args {
                     "Comma separated list of domains for the API to accept cross origin requests.",
                 ),
         )
+        .arg(
+            Arg::new("api-loopback-hosts-only")
+                .long("api-loopback-hosts-only")
+                .required(false)
+                .action(ArgAction::SetTrue)
+                .help(
+                    "Refuse requests whose Host header is not localhost, 127.0.0.1 or [::1]. \
+                     Protects a backend that is only reached on loopback against DNS rebinding.",
+                ),
+        )
         .get_matches();
 
     Args {
@@ -159,5 +170,6 @@ pub fn parse_args() -> Args {
             .split(',')
             .map(|s| s.trim().to_string())
             .collect(),
+        api_loopback_hosts_only: *matches.get_one::<bool>("api-loopback-hosts-only").unwrap(),
     }
 }
