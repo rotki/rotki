@@ -38,6 +38,7 @@ const state = await vi.hoisted(async () => {
     enabled: true,
     error: shallowRefFn<unknown>(),
     groupedIssues: refFn<IssueGroup[]>([]),
+    invertedRange: shallowRefFn<boolean>(false),
     isCostBasisRunning: shallowRefFn<boolean>(false),
     loading: shallowRefFn<boolean>(false),
     modelExpanded: shallowRefFn<boolean>(false),
@@ -57,6 +58,7 @@ vi.mock('@/modules/reports/use-report-readiness', () => ({
     enabled: state.enabled,
     error: state.error,
     groupedIssues: state.groupedIssues,
+    invertedRange: state.invertedRange,
     isCostBasisRunning: state.isCostBasisRunning,
     issuesError: shallowRef(undefined),
     issuesLoading: shallowRef(false),
@@ -130,6 +132,7 @@ describe('reportReadinessBanner', () => {
     set(state.activeRequest, undefined);
     set(state.error, undefined);
     set(state.groupedIssues, []);
+    set(state.invertedRange, false);
     set(state.isCostBasisRunning, false);
     set(state.loading, false);
     set(state.modelExpanded, false);
@@ -163,12 +166,22 @@ describe('reportReadinessBanner', () => {
     expect(wrapper.text()).toContain('profit_loss_report.readiness.loading_hint');
   });
 
-  it('should hide the banner when readiness is cleared and idle (for example on an inverted range)', () => {
+  it('should hide the banner when readiness is cleared and idle', () => {
     set(state.readiness, undefined);
     set(state.loading, false);
     const wrapper = mountBanner();
 
     expect(wrapper.find('[data-testid="report-readiness-banner"]').exists()).toBe(false);
+  });
+
+  it('should say why there is nothing to check when the period starts after it ends', () => {
+    set(state.readiness, undefined);
+    set(state.loading, false);
+    set(state.invertedRange, true);
+    const wrapper = mountBanner();
+
+    expect(wrapper.get('[data-testid="report-readiness-inverted-range"]').text()).toContain('profit_loss_report.readiness.inverted_range');
+    expect(wrapper.find('[data-testid="report-readiness-badge"]').exists()).toBe(false);
   });
 
   it('should show a static icon, open-issue count, and update button when stale and idle, and spin only while running', async () => {
@@ -235,6 +248,24 @@ describe('reportReadinessBanner', () => {
     expect(wrapper.findComponent(ReportReadinessChecklist).props('toTimestamp')).toBe(1710000000);
   });
 
+  it('should fall back to the period end prop on View all when readiness has no evaluated bound', () => {
+    set(state.readiness, {
+      evaluatedThroughTs: null,
+      numUnruledEvents: 0,
+      openIssuesByKind: {},
+      openIssuesCount: 0,
+      ready: true,
+      stale: false,
+    });
+    const wrapper = mountBanner();
+
+    expect(JSON.parse(wrapper.get('[data-testid="report-readiness-inbox-link"]').attributes('href') ?? '')).toStrictEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: { toTimestamp: '1710000000' },
+    });
+  });
+
   it('should render Confirmed issues and View all as single anchor links without nested buttons', () => {
     const wrapper = mountBanner();
 
@@ -244,7 +275,7 @@ describe('reportReadinessBanner', () => {
     expect(confirmedLink.attributes('href')).toBe(JSON.stringify({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
-      query: { manualOnly: 'true' },
+      query: { manualOnly: 'true', toTimestamp: '1710000000' },
     }));
 
     const inboxLink = wrapper.get('[data-testid="report-readiness-inbox-link"]');
@@ -253,6 +284,7 @@ describe('reportReadinessBanner', () => {
     expect(inboxLink.attributes('href')).toBe(JSON.stringify({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
+      query: { toTimestamp: '1710000000' },
     }));
   });
 

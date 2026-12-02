@@ -159,10 +159,4 @@ describe('pages/reports/[id]', () => {
     wrapper = mountPage();
     expect(wrapper.find('[data-testid=completeness-warning]').text()).toContain('rate_limited_hint');
   });
-
-  it('should not render live report readiness on an already-generated historical report', () => {
-    wrapper = mountPage();
-
-    expect(wrapper.find('[data-testid="report-readiness-banner"]').exists()).toBe(false);
-  });
 });

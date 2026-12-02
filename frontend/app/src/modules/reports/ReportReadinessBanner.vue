@@ -6,6 +6,7 @@ import { get, set } from '@vueuse/shared';
 import { computed, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
+import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
 import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useIssueFailureSlot } from '@/modules/history/data-issues/use-data-issue-detail-actions';
 import { useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
@@ -32,6 +33,7 @@ const {
   enabled,
   error,
   groupedIssues,
+  invertedRange,
   isCostBasisRunning,
   issuesError,
   issuesLoading,
@@ -66,10 +68,8 @@ const {
 } = useDataIssueRemediationActions(refreshAfterRemediation, { failureSlot });
 
 const accountingRulesRoute: RouteLocationRaw = { name: '/settings/accounting/' };
-const allIssuesRoute: RouteLocationRaw = dataIssuesRoute();
-const confirmedIssuesRoute: RouteLocationRaw = dataIssuesRoute({ manualOnly: 'true' });
 
-const visible = computed<boolean>(() => enabled && (Boolean(get(error)) || get(loading) || get(readiness) !== undefined));
+const visible = computed<boolean>(() => enabled && (get(invertedRange) || Boolean(get(error)) || get(loading) || get(readiness) !== undefined));
 
 const status = computed<ReadinessStatus>(() => {
   const current = get(readiness);
@@ -104,6 +104,18 @@ const periodEndSeconds = computed<number | undefined>(() => {
     return Math.floor(evaluatedThroughTs / 1000);
   return endTs !== undefined && endTs > 0 ? endTs : undefined;
 });
+
+/** Keeps the period's end on the links to the issues page, as the checklist's own links do. */
+const periodEndQuery = computed<Record<string, string>>(() => {
+  const end = get(periodEndSeconds);
+  const query: Record<string, string> = {};
+  if (end !== undefined)
+    query[DataIssuesFilterKeys.END] = end.toString();
+  return query;
+});
+
+const allIssuesRoute = computed<RouteLocationRaw>(() => dataIssuesRoute(get(periodEndQuery)));
+const confirmedIssuesRoute = computed<RouteLocationRaw>(() => dataIssuesRoute({ manualOnly: 'true', ...get(periodEndQuery) }));
 
 const inlineFailure = computed<{ failure: unknown; title: string } | undefined>(() => {
   const remediationError = get(actionFailure);
@@ -167,12 +179,24 @@ watch(openIssuesCount, (count) => {
   <section
     v-if="visible"
     class="rounded-rui-card border p-4 transition-colors"
-    :class="presentation.borderClass"
+    :class="invertedRange ? 'border-rui-divider' : presentation.borderClass"
     data-testid="report-readiness-banner"
     :data-status="status"
   >
+    <div
+      v-if="invertedRange"
+      class="flex items-center gap-2 text-sm text-rui-text-secondary"
+      data-testid="report-readiness-inverted-range"
+    >
+      <RuiIcon
+        name="lu-info"
+        size="16"
+      />
+      {{ t('profit_loss_report.readiness.inverted_range') }}
+    </div>
+
     <FailureStrip
-      v-if="error"
+      v-else-if="error"
       :title="t('profit_loss_report.readiness.load_error')"
       :failure="error"
       data-testid="report-readiness-error"
