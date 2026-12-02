@@ -5,6 +5,7 @@ import { get, set } from '@vueuse/shared';
 import { computed, onMounted, ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useSharedFieldResolvers } from '@/modules/core/table/filters/shared/use-shared-field-resolvers';
+import { onePage } from '@/modules/core/table/pagination-filter-utils';
 import { stringParam, toPillParams } from '@/modules/core/table/param-refs';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
@@ -12,7 +13,6 @@ import TableFailureDescription from '@/modules/core/table/TableFailureDescriptio
 import TableFrame from '@/modules/core/table/TableFrame.vue';
 import LocationAliasFormDialog from '@/modules/locations/components/LocationAliasFormDialog.vue';
 import { toLocationAliasFields } from '@/modules/locations/location-manager-fields';
-import { onePage } from '@/modules/locations/location-rows';
 import { useLocationAliases } from '@/modules/locations/use-location-aliases';
 import { useLocationTreeStore } from '@/modules/locations/use-location-tree-store';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';

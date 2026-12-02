@@ -4,6 +4,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from rotkehlchen.accounting.cost_basis import CostBasisInfo
+from rotkehlchen.accounting.export.explorers import build_explorer_tx_url
 from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.accounting.pnl import PNL
 from rotkehlchen.assets.asset import Asset
@@ -32,10 +33,11 @@ from rotkehlchen.utils.serialization import rlk_jsondumps
 if TYPE_CHECKING:
     import builtins
     import re
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.fval import FVal
+    from rotkehlchen.types import SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE
 
 T = TypeVar('T', bound='ProcessedAccountingEvent')
 
@@ -99,7 +101,7 @@ class ProcessedAccountingEvent:
             ts_converter: Callable[[Timestamp], str],
             export_type: Literal[AccountingEventExportType.CSV],
             database: DBHandler,
-            evm_explorer: str | None,
+            transaction_explorers: Mapping[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str],
     ) -> dict[str, Any]:
         ...
 
@@ -116,14 +118,14 @@ class ProcessedAccountingEvent:
             ts_converter: Callable[[Timestamp], str],
             export_type: AccountingEventExportType,
             database: DBHandler | None = None,
-            evm_explorer: str | None = None,
+            transaction_explorers: Mapping[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str] | None = None,
     ) -> dict[str, Any]:
         """These are the fields that will appear in CSV, report API and are also exported to the
         database.
 
         `export_type` will affect the information that is added to the exported mapping.
-        If `export_type` is set to CSV then `evm_explorer` is used to format the notes adding
-        a link to each transaction.
+        If `export_type` is set to CSV then `transaction_explorers` is used to format the notes
+        adding a link to each transaction.
         """
         exported_dict = {
             'type': self.event_type.serialize(),
@@ -149,8 +151,15 @@ class ProcessedAccountingEvent:
                 exported_dict['asset'] = self.asset.symbol_or_name()
             except UnknownAsset:
                 exported_dict['asset'] = ''
-            if tx_ref is not None:
-                exported_dict['notes'] = f'{evm_explorer}{tx_ref}  ->  {self.notes}'
+            if (
+                transaction_explorers is not None and
+                (tx_url := build_explorer_tx_url(
+                    location=self.location,
+                    tx_hash=tx_ref,
+                    explorers=transaction_explorers,
+                )) != ''
+            ):
+                exported_dict['notes'] = f'{tx_url}  ->  {self.notes}'
 
             if self.location in EVM_EVMLIKE_LOCATIONS and database is not None:
                 # call _maybe_add_label_with_address on each address in the note

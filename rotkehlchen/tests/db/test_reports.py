@@ -1,6 +1,7 @@
 import json
 from typing import TYPE_CHECKING
 
+from rotkehlchen.accounting.export.explorers import DEFAULT_TRANSACTION_EXPLORERS
 from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.accounting.pnl import PNL, PnlTotals
 from rotkehlchen.accounting.structures.processed_event import (
@@ -345,7 +346,7 @@ def test_deserialize_event_with_null_notes_can_be_csv_exported(database: DBHandl
         ts_converter=timestamp_to_date,
         export_type=AccountingEventExportType.CSV,
         database=database,
-        evm_explorer='https://etherscan.io/tx/',
+        transaction_explorers=DEFAULT_TRANSACTION_EXPLORERS,
     )
     assert restored.notes == ''
     assert exported['notes'] == ''
