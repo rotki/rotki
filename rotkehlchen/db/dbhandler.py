@@ -886,7 +886,7 @@ class DBHandler:
                     DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT.value,
                 ),
             ).fetchone()[0] == 1:
-                self._wipe_cost_basis(write_cursor)
+                self.wipe_cost_basis(write_cursor)
             self.set_static_cache(
                 write_cursor=write_cursor,
                 name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,

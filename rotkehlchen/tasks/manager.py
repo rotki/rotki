@@ -744,7 +744,8 @@ class TaskManager:
         Returns True when a pass was started or one is already running (in which case
         cost basis is still wiped so the scheduler picks it up again), so a
         HISTORICAL_BALANCE_PROCESSING_COMPLETED message will follow. Returns False when
-        nothing started, because the feature is disabled or history is being fetched.
+        nothing started, because the feature is disabled, history is being fetched,
+        or data issue remediation is running.
         """
         return self._preempting_current_balance_detection(self._admit_cost_basis_reprocessing)
 
@@ -752,7 +753,8 @@ class TaskManager:
     def _admit_cost_basis_reprocessing(self) -> bool | None:
         if (
             is_accounting_update_enabled() is False or
-            self.history_processing_coordinator.is_history_fetching()
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
             return False
         if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):

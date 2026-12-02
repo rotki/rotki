@@ -366,6 +366,17 @@ def test_trigger_cost_basis_reprocessing_wipes_and_respects_running_and_freshnes
             assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 1
 
         is_history_fetching.return_value = False
+        # When data issue remediation is running, reject without wiping or spawning
+        with patch.object(
+            task_manager.task_supervisor,
+            'has_task',
+            side_effect=lambda name: name == DATA_ISSUE_REMEDIATION_TASK_NAME,
+        ):
+            assert task_manager.trigger_cost_basis_reprocessing() is False
+        spawn.assert_not_called()
+        with task_manager.database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 1
+
         # When a processing pass is already running, wipe cost basis without spawning a second pass
         with patch.object(
             task_manager.task_supervisor,
