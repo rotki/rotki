@@ -4,10 +4,13 @@ import type { DataIssueError } from '@/modules/history/data-issues/types';
 import type { EventPriceUpdatePayload } from '@/modules/history/events/prices/use-event-price-update-trigger';
 import type { GroupEventData, StandaloneEventData } from '@/modules/history/management/forms/form-types';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
+import { startPromise } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
-import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, watch } from 'vue';
+import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, toValue, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-issues-api';
-import { IssueState } from '@/modules/history/data-issues/constants';
+import { NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
 import { useDataIssueDetailActions } from '@/modules/history/data-issues/use-data-issue-detail-actions';
 import { type InlineRemediationAction, type RemediationRequest, useDataIssueRemediationActions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 
@@ -48,6 +51,7 @@ export function useDataIssueSurfaceActions(
   issues: MaybeRefOrGetter<DataIssue[]>,
   navigate: (target: RouteLocationRaw) => Promise<void>,
 ): UseDataIssueSurfaceActionsReturn {
+  const { t } = useI18n({ useScope: 'global' });
   const { getIssue } = useDataIssuesApi();
 
   const {
@@ -67,6 +71,18 @@ export function useDataIssueSurfaceActions(
     selectedIssueFailure,
   } = useDataIssueDetailActions(reload, issues);
 
+  function closeDetail(): void {
+    set(modelDrawerOpen, false);
+    set(modelSelectedIssue, undefined);
+  }
+
+  /**
+   * Re-reads the selected issue and shows it, closing the drawer once it is resolved, dismissed or gone.
+   *
+   * @remarks
+   * A read that fails for another reason is named in the drawer, so it never keeps showing an
+   * issue it could not confirm without saying so. A cancellation says nothing about the issue.
+   */
   async function refreshSelectedIssue(issueId: number): Promise<void> {
     if (get(modelSelectedIssue)?.id !== issueId)
       return;
@@ -74,14 +90,14 @@ export function useDataIssueSurfaceActions(
     if (get(modelSelectedIssue)?.id !== issueId)
       return;
     if (!result.ok) {
-      if (result.error.type === 'not-found') {
-        set(modelDrawerOpen, false);
-        set(modelSelectedIssue, undefined);
-      }
+      if (result.error.type === 'not-found')
+        closeDetail();
+      else if (!isRequestCancellation(result.error.cause))
+        failureSlot.report(issueId, t('data_issues.detail.refresh_error'), result.error);
       return;
     }
     set(modelSelectedIssue, result.value);
-    if (result.value.state === IssueState.RESOLVED || result.value.state === IssueState.DISMISSED)
+    if (!NON_TERMINAL_STATES.includes(result.value.state))
       set(modelDrawerOpen, false);
   }
 
@@ -119,6 +135,24 @@ export function useDataIssueSurfaceActions(
   });
 
   const detailBusy = computed<boolean>(() => get(modelActionBusy) || get(remediationBusy));
+
+  /**
+   * Reads the open issue on its own when a reloaded list no longer carries it.
+   *
+   * @remarks
+   * Some actions (ignoring or unignoring an asset, ignoring a group) only resolve an issue when the
+   * next cost basis run finishes, long after the action itself, and the resolved issue drops out of
+   * the default filter. A row still in the list updates the drawer through the detail actions. An
+   * action in flight refreshes the drawer itself, and a terminal issue the user opened on purpose
+   * is left alone.
+   */
+  watch((): DataIssue[] => toValue(issues), (updatedIssues) => {
+    const selected = get(modelSelectedIssue);
+    if (!selected || !get(modelDrawerOpen) || get(detailBusy) || !NON_TERMINAL_STATES.includes(selected.state))
+      return;
+    if (!updatedIssues.some(issue => issue.id === selected.id))
+      startPromise(refreshSelectedIssue(selected.id));
+  });
 
   watch(
     [modelDrawerOpen, (): number | undefined => get(modelSelectedIssue)?.id],

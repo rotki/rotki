@@ -168,6 +168,33 @@ describe('useDataIssueDetailActions', () => {
     expect(get(modelSelectedIssue)).toStrictEqual(resolved);
   });
 
+  it('should close the drawer when a list reload moves the open issue out of the open states', async () => {
+    const issue = createIssue();
+    const issues = ref<DataIssue[]>([issue]);
+    const { modelDrawerOpen, openDetail } = useDataIssueDetailActions(vi.fn(), issues);
+    openDetail(issue);
+
+    set(issues, [createIssue({ state: IssueState.UNRESOLVED })]);
+    await nextTick();
+    expect(get(modelDrawerOpen)).toBe(true);
+
+    set(issues, [createIssue({ state: IssueState.RESOLVED })]);
+    await nextTick();
+    expect(get(modelDrawerOpen)).toBe(false);
+  });
+
+  it('should keep a resolved issue the user opened on purpose open across list reloads', async () => {
+    const resolved = createIssue({ state: IssueState.RESOLVED });
+    const issues = ref<DataIssue[]>([resolved]);
+    const { modelDrawerOpen, openDetail } = useDataIssueDetailActions(vi.fn(), issues);
+    openDetail(resolved);
+
+    set(issues, [createIssue({ state: IssueState.RESOLVED })]);
+    await nextTick();
+
+    expect(get(modelDrawerOpen)).toBe(true);
+  });
+
   it('should open the resolve dialog on request', () => {
     const { modelResolveOpen, onResolveRequest } = useDataIssueDetailActions(vi.fn());
 
