@@ -255,8 +255,15 @@ const HIGHLIGHTED_EVENT_KINDS: ReadonlySet<IssueKind> = new Set([
  * `targetGroupIdentifier` (its group) to page to and highlight the row, so we pass
  * both when a group identifier is present. When the issue carries an asset we also
  * add it to the query so the events view filters to that asset on arrival.
+ *
+ * An unmatched exchange transfer opens the asset movement matching dialog only when
+ * `assetMovementMatching` says the user has that premium feature: every write in that dialog
+ * needs it, so without it the events view pages to the transfer's group and highlights it instead.
  */
-export function relatedEventRoute(issue: DataIssue): RouteLocationRaw | undefined {
+export function relatedEventRoute(
+  issue: DataIssue,
+  { assetMovementMatching = false }: { readonly assetMovementMatching?: boolean } = {},
+): RouteLocationRaw | undefined {
   const eventIdentifier = issueEventIdentifier(issue);
   if (eventIdentifier === undefined)
     return undefined;
@@ -264,13 +271,31 @@ export function relatedEventRoute(issue: DataIssue): RouteLocationRaw | undefine
   const name = '/history/events/';
   if (issue.kind === IssueKind.UNMATCHED_BRIDGE)
     return { name, query: { openMatchBridgesDialog: 'true' } };
-  if (issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER)
+  if (issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER && assetMovementMatching)
     return { name, query: { openMatchAssetMovementsDialog: 'true' } };
 
+  const query = highlightQuery(issue, eventIdentifier);
+  return Object.keys(query).length > 0 ? { name, query } : { name };
+}
+
+/**
+ * The events view query that pages to and highlights an issue's event, filtered to its asset.
+ *
+ * @remarks
+ * An unmatched exchange transfer highlights its whole group in the neutral group colour: the
+ * event highlight would label it as the event where a balance went negative.
+ */
+function highlightQuery(issue: DataIssue, eventIdentifier: number): Record<string, string> {
   const query: Record<string, string> = {};
-  if (isKnownIssueKind(issue.kind) && HIGHLIGHTED_EVENT_KINDS.has(issue.kind)) {
+  const groupIdentifier = issueGroupIdentifier(issue);
+  if (issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER) {
+    if (groupIdentifier) {
+      query.highlightedGroupIdentifier = groupIdentifier;
+      query.targetGroupIdentifier = groupIdentifier;
+    }
+  }
+  else if (isKnownIssueKind(issue.kind) && HIGHLIGHTED_EVENT_KINDS.has(issue.kind)) {
     query.highlightedNegativeBalanceEvent = eventIdentifier.toString();
-    const groupIdentifier = issueGroupIdentifier(issue);
     if (groupIdentifier)
       query.targetGroupIdentifier = groupIdentifier;
   }
@@ -278,7 +303,7 @@ export function relatedEventRoute(issue: DataIssue): RouteLocationRaw | undefine
   if (issue.asset)
     query.asset = issue.asset;
 
-  return Object.keys(query).length > 0 ? { name, query } : { name };
+  return query;
 }
 
 function toTimelineItem(attempt: AutoRemediationAttempt): RemediationTimelineItem {

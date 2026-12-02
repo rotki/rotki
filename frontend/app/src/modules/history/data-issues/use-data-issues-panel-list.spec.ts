@@ -15,6 +15,10 @@ import { PANEL_PAGE_SIZE } from '@/modules/history/data-issues/data-issues-panel
 import { useDataIssuesPanelList } from '@/modules/history/data-issues/use-data-issues-panel-list';
 
 const fetchData = vi.fn();
+const { matchingAllowed } = await vi.hoisted(async () => {
+  const { ref: refFn } = await import('vue');
+  return { matchingAllowed: refFn<boolean>(false) };
+});
 const refreshSummary = vi.fn();
 const predictSpam = vi.fn<(tokens: SpamPredictionToken[]) => Promise<SpamPredictionResponse>>();
 
@@ -29,6 +33,11 @@ vi.mock('@/modules/assets/spam/use-spam-token-trust', async () => ({
 
 vi.mock('@/modules/history/data-issues/use-data-issues', () => ({
   useDataIssues: (): Record<string, unknown> => ({ fetchData }),
+}));
+
+vi.mock('@/modules/premium/use-feature-access', () => ({
+  PremiumFeature: { ASSET_MOVEMENT_MATCHING: 'asset_movement_matching' },
+  useFeatureAccess: (): { allowed: typeof matchingAllowed } => ({ allowed: matchingAllowed }),
 }));
 
 vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
@@ -78,10 +87,29 @@ describe('useDataIssuesPanelList', () => {
     vi.clearAllMocks();
     predictSpam.mockResolvedValue({});
     refreshSummary.mockResolvedValue(undefined);
+    set(matchingAllowed, false);
   });
 
   afterEach(() => {
     endSession();
+  });
+
+  it('should open the matching dialog from an unmatched transfer only with the premium feature', async () => {
+    const transfer = createIssue({ eventIdentifier: 40, groupIdentifier: 'g-4', kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER });
+    fetchData.mockResolvedValue(ok({ data: [transfer], found: 1, limit: PANEL_PAGE_SIZE, total: 1 }));
+    const { refreshList, rows } = useDataIssuesPanelList(ref<Filters>({}));
+
+    await refreshList();
+    expect(get(rows)[0]?.eventRoute).toStrictEqual({
+      name: '/history/events/',
+      query: { asset: 'ETH', highlightedGroupIdentifier: 'g-4', targetGroupIdentifier: 'g-4' },
+    });
+
+    set(matchingAllowed, true);
+    expect(get(rows)[0]?.eventRoute).toStrictEqual({
+      name: '/history/events/',
+      query: { openMatchAssetMovementsDialog: 'true' },
+    });
   });
 
   it('should start empty before anything is loaded', () => {

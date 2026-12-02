@@ -13,7 +13,7 @@ import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import DataIssueCardActions from '@/modules/history/data-issues/components/DataIssueCardActions.vue';
 import DataIssueKindChip from '@/modules/history/data-issues/components/DataIssueKindChip.vue';
 import DataIssueStateChip from '@/modules/history/data-issues/components/DataIssueStateChip.vue';
-import { relatedEventRoute } from '@/modules/history/data-issues/transforms';
+import { useIssueEventRoute } from '@/modules/history/data-issues/use-issue-retry-state';
 import HistoryEventAccount from '@/modules/history/events/HistoryEventAccount.vue';
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
@@ -53,12 +53,13 @@ defineSlots<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const eventRoute = useIssueEventRoute();
 
 const emptyState = useTableEmptyState({ fallback: () => ({ description: emptyDescription }) });
 
 /** Deep-link to the offending history event for a row's quick "go to event" action. */
 function eventRouteFor(issue: DataIssue): RouteLocationRaw | undefined {
-  return relatedEventRoute(issue);
+  return eventRoute(issue);
 }
 
 const { spamMarker } = useSpamMarker();

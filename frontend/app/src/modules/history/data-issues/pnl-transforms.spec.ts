@@ -122,16 +122,42 @@ describe('pnl data-issues transforms', () => {
     expect(result?.amounts.amount?.toString()).toBe('500');
   });
 
-  it('should deep-link unmatched exchange transfers to the asset movement matching dialog', () => {
+  it('should deep-link unmatched exchange transfers to the asset movement matching dialog with the premium feature', () => {
     expect(relatedEventRoute(createIssue({
       asset: 'USDC',
       eventIdentifier: 40,
       groupIdentifier: 'g-4',
       kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
-    }))).toStrictEqual({
+    }), { assetMovementMatching: true })).toStrictEqual({
       name: '/history/events/',
       query: { openMatchAssetMovementsDialog: 'true' },
     });
+  });
+
+  it('should highlight an unmatched exchange transfer instead of opening the matching dialog without the premium feature', () => {
+    const issue = createIssue({
+      asset: 'USDC',
+      eventIdentifier: 40,
+      groupIdentifier: 'g-4',
+      kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+    });
+    const highlighted = {
+      name: '/history/events/',
+      query: { asset: 'USDC', highlightedGroupIdentifier: 'g-4', targetGroupIdentifier: 'g-4' },
+    };
+
+    expect(relatedEventRoute(issue, { assetMovementMatching: false })).toStrictEqual(highlighted);
+    expect(relatedEventRoute(issue)).toStrictEqual(highlighted);
+  });
+
+  it('should only filter to the asset for an unmatched exchange transfer without a group', () => {
+    expect(relatedEventRoute(createIssue({
+      asset: 'USDC',
+      eventIdentifier: 40,
+      groupIdentifier: null,
+      kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+      payload: {},
+    }))).toStrictEqual({ name: '/history/events/', query: { asset: 'USDC' } });
   });
 
   it('should detect manually confirmed issues only when resolved with payload.resolution.manual === true', () => {
