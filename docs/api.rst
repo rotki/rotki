@@ -16217,8 +16217,8 @@ Data Issues
             "asset": "ETH",
             "event_identifier": 42,
             "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
-            "ts_start": 1710000000,
-            "ts_end": 1710000000,
+            "ts_start": 1710000000000,
+            "ts_end": 1710000000000,
             "severity": "warning",
             "state": "open",
             "auto_remediation_attempts": [],
@@ -16244,13 +16244,15 @@ Data Issues
     :query location_label: Optional account/location label filter.
     :query asset: Optional asset identifier filter.
     :query manual_only: Optional boolean (default ``false``). When ``true``, returns only ``resolved`` issues that were manually resolved (``payload.resolution.manual`` is ``true``), overriding any ``state`` filter.
-    :query from_timestamp: Optional lower bound (in milliseconds) for issue time range overlap.
-    :query to_timestamp: Optional upper bound (in milliseconds) for issue time range overlap.
+    :query from_timestamp: Optional lower bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_end``, which is stored and returned in milliseconds).
+    :query to_timestamp: Optional upper bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_start``, which is stored and returned in milliseconds).
     :query limit: Optional pagination limit.
     :query offset: Optional pagination offset.
     :resjson list entries: Matching data issues, with parsed ``payload``, expanded ``auto_remediation_attempts``, and computed ``suggested_actions``.
     :resjson int entries.event_identifier: Identifier of the history event referenced by the issue, or ``null`` for bucket-scoped issues such as ``current_balance_mismatch``.
     :resjson string entries.group_identifier: Group identifier of the history event referenced by the issue. ``null`` for ``current_balance_mismatch`` issues.
+    :resjson int entries.ts_start: Start of the issue time range as a Unix timestamp in milliseconds.
+    :resjson int entries.ts_end: End of the issue time range as a Unix timestamp in milliseconds.
     :resjson list entries.suggested_actions: Ordered list of machine-readable remediation hints (``action``, ``params``, ``endpoint``, ``requires_input``). Empty for ``resolved`` and ``dismissed`` issues.
     :resjson int entries_found: Total matching entries before pagination.
     :resjson int entries_limit: The number of entries the user is allowed to query. Always ``-1`` because this endpoint is unlimited.
@@ -16288,8 +16290,8 @@ Data Issues
           "asset": "ETH",
           "event_identifier": 42,
           "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
-          "ts_start": 1710000000,
-          "ts_end": 1710000000,
+          "ts_start": 1710000000000,
+          "ts_end": 1710000000000,
           "severity": "warning",
           "state": "auto_remediating",
           "auto_remediation_attempts": [{"strategy": "reprocess_event", "success": false}],
@@ -16339,8 +16341,8 @@ Data Issues
           "asset": "ETH",
           "event_identifier": 42,
           "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
-          "ts_start": 1710000000,
-          "ts_end": 1710000000,
+          "ts_start": 1710000000000,
+          "ts_end": 1710000000000,
           "severity": "warning",
           "auto_remediation_attempts": [],
           "payload": {

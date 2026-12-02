@@ -1,15 +1,17 @@
+import { toHumanReadable } from '@rotki/common';
 import { useI18n } from 'vue-i18n';
-import { IssueKind, IssueState } from '@/modules/history/data-issues/constants';
+import { type DataIssueKind, IssueKind, IssueState } from '@/modules/history/data-issues/constants';
 
 interface UseDataIssuesFormatReturn {
   dispositionLabel: (disposition: string) => string | undefined;
   stateLabel: (state: IssueState) => string;
-  kindLabel: (kind: IssueKind) => string;
+  kindLabel: (kind: DataIssueKind) => string;
 }
 
 /**
  * Maps issue enums to translated labels using explicit (non-dynamic) keys, so
- * the i18n linter can statically verify every key is present.
+ * the i18n linter can statically verify every key is present. Unrecognized or
+ * legacy persisted kinds fall back to a humanized sentence-case label.
  */
 export function useDataIssuesFormat(): UseDataIssuesFormatReturn {
   const { t } = useI18n({ useScope: 'global' });
@@ -40,7 +42,7 @@ export function useDataIssuesFormat(): UseDataIssuesFormatReturn {
     }
   };
 
-  const kindLabel = (kind: IssueKind): string => {
+  const kindLabel = (kind: DataIssueKind): string => {
     switch (kind) {
       case IssueKind.NEGATIVE_BALANCE:
         return t('data_issues.kind.negative_balance');
@@ -60,6 +62,8 @@ export function useDataIssuesFormat(): UseDataIssuesFormatReturn {
         return t('data_issues.kind.incomplete_swap');
       case IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
         return t('data_issues.kind.unmatched_exchange_transfer');
+      default:
+        return toHumanReadable(kind, 'sentence');
     }
   };
 

@@ -11,7 +11,7 @@ import { isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useHistoricalBalances } from '@/modules/history/balances/use-historical-balances';
 import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-issues-api';
-import { IssueKind, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
+import { type DataIssueKind, IssueKind, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 import { useReportsApi } from '@/modules/reports/use-reports-api';
@@ -140,7 +140,7 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     if (!get(issuesLoaded))
       return [];
 
-    const byKind = new Map<IssueKind, DataIssue[]>();
+    const byKind = new Map<DataIssueKind, DataIssue[]>();
     for (const issue of get(issues)) {
       const existing = byKind.get(issue.kind);
       if (existing)

@@ -5,8 +5,11 @@ import {
   canResolveManually,
   canRetry,
   DEFAULT_LIST_STATES,
+  getKindMeta,
+  isKnownIssueKind,
   IssueKind,
   IssueState,
+  KIND_META,
   NON_TERMINAL_STATES,
 } from '@/modules/history/data-issues/constants';
 
@@ -79,8 +82,18 @@ describe('data-issues constants', () => {
       [IssueKind.INVALID_EVENT_AMOUNT, IssueState.OPEN, false],
       [IssueKind.NEGATIVE_BALANCE, IssueState.OPEN, false],
       [IssueKind.MISSING_PRICE, IssueState.OPEN, false],
+      ['tracked_address_transfer', IssueState.OPEN, false],
     ])('canRetry(%s, %s) === %s', (kind, state, expected) => {
       expect(canRetry(kind, state)).toBe(expected);
+    });
+  });
+
+  describe('kind metadata fallback', () => {
+    it('should return known metadata for recognized kinds and neutral fallback for unrecognized kinds', () => {
+      expect(isKnownIssueKind(IssueKind.NEGATIVE_BALANCE)).toBe(true);
+      expect(isKnownIssueKind('tracked_address_transfer')).toBe(false);
+      expect(getKindMeta(IssueKind.NEGATIVE_BALANCE)).toStrictEqual(KIND_META[IssueKind.NEGATIVE_BALANCE]);
+      expect(getKindMeta('tracked_address_transfer')).toStrictEqual({ color: 'grey', icon: 'lu-circle-alert' });
     });
   });
 });

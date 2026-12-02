@@ -7,7 +7,7 @@ import type {
 import { fromNullable, getOr } from 'plainfp/option';
 import { pipe } from 'plainfp/pipe';
 import { type MessageKey, msg } from '@/message-key';
-import { IssueKind } from '@/modules/history/data-issues/constants';
+import { isKnownIssueKind, IssueKind } from '@/modules/history/data-issues/constants';
 import {
   describeIncompleteSwap,
   describeMissingCostBasis,
@@ -184,7 +184,7 @@ const KIND_DESCRIBERS: Partial<Record<IssueKind, (issue: DataIssue) => IssueDesc
 };
 
 export function describeIssue(issue: DataIssue): IssueDescription {
-  const described = KIND_DESCRIBERS[issue.kind]?.(issue);
+  const described = isKnownIssueKind(issue.kind) ? KIND_DESCRIBERS[issue.kind]?.(issue) : undefined;
   return described ?? {
     amounts: {},
     messageKey: msg.$t('data_issues.description.unknown'),
@@ -268,7 +268,7 @@ export function relatedEventRoute(issue: DataIssue): RouteLocationRaw | undefine
     return { name, query: { openMatchAssetMovementsDialog: 'true' } };
 
   const query: Record<string, string> = {};
-  if (HIGHLIGHTED_EVENT_KINDS.has(issue.kind)) {
+  if (isKnownIssueKind(issue.kind) && HIGHLIGHTED_EVENT_KINDS.has(issue.kind)) {
     query.highlightedNegativeBalanceEvent = eventIdentifier.toString();
     const groupIdentifier = issueGroupIdentifier(issue);
     if (groupIdentifier)

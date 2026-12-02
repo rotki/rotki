@@ -36,4 +36,12 @@ describe('useDataIssuesFormat', () => {
     expect(dispositionLabel('dismiss_as_standalone')).toBe('data_issues.disposition.dismiss_as_standalone');
     expect(dispositionLabel('custom')).toBeUndefined();
   });
+
+  it.each([
+    ['tracked_address_transfer', 'Tracked address transfer'],
+    ['retired_legacy_kind', 'Retired legacy kind'],
+  ])('should humanize unrecognized persisted kind %s', (kind, expectedLabel) => {
+    const { kindLabel } = useDataIssuesFormat();
+    expect(kindLabel(kind)).toBe(expectedLabel);
+  });
 });

@@ -249,6 +249,17 @@ describe('data-issues transforms', () => {
       expect(result.eventIdentifier).toBeUndefined();
       expect(result.amounts).toEqual({});
     });
+
+    it('should fall back to an unknown description for unrecognized persisted issue kinds', () => {
+      const issue = createIssue({ kind: 'tracked_address_transfer', payload: {} });
+
+      const result = describeIssue(issue);
+
+      expect(result.messageKey).toBe('data_issues.description.unknown');
+      expect(result.shortMessageKey).toBe('data_issues.description_short.unknown');
+      expect(result.eventIdentifier).toBeUndefined();
+      expect(result.amounts).toEqual({});
+    });
   });
 
   describe('negativeBalanceValues', () => {

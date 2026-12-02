@@ -3240,7 +3240,7 @@
       "rebasing_token_historical_balance_query_failed": "rotki could not verify the historical balance of rebasing token {asset} because the archive-node query failed. Check the configured node or retry auto-remediation later.",
       "rebasing_token_missing_transaction": "rotki could not verify the historical balance of rebasing token {asset} because its transaction block data is missing. Refresh the transaction history before retrying auto-remediation.",
       "rebasing_token_unsupported_bucket": "rotki could not verify the historical balance of rebasing token {asset} because this balance bucket cannot be checked using the token contract's wallet balance. Review the related event and resolve the issue manually.",
-      "unknown": "rotki flagged a data issue. Open the details below to see what was recorded.",
+      "unknown": "rotki flagged a data issue, but no detailed description is available for it.",
       "unmatched_bridge_deposit": "A {asset} bridge deposit has no matched counterpart event on the destination chain. Match it manually or resolve it as an external payment.",
       "unmatched_bridge_withdrawal": "A {asset} bridge withdrawal has no matched counterpart deposit on the source chain. Match it manually to link the two legs.",
       "unmatched_exchange_transfer_receive": "An exchange deposit of {amount} {asset} has no matched counterpart event, so original cost basis cannot carry over. Match it to the sending transaction or mark it as external.",
