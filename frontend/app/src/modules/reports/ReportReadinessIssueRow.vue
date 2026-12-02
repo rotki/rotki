@@ -15,8 +15,9 @@ import HistoryEventAccount from '@/modules/history/events/HistoryEventAccount.vu
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 
-const { activeAction, busy = false, issue } = defineProps<{
+const { activeAction, busy = false, issue, succeededAction } = defineProps<{
   activeAction?: InlineRemediationAction;
+  succeededAction?: InlineRemediationAction;
   issue: DataIssue;
   busy?: boolean;
 }>();
@@ -114,6 +115,7 @@ const issueDetailRoute = computed<RouteLocationRaw>(() => dataIssuesRoute({ issu
       :issue="issue"
       :busy="busy"
       :active-action="activeAction"
+      :succeeded-action="succeededAction"
       compact
       @action="emit('action', $event)"
     />

@@ -10,8 +10,10 @@ import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import ReportReadinessIssueRow from '@/modules/reports/ReportReadinessIssueRow.vue';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
-const { activeRequest, busy = false, error, groups, loading = false, toTimestamp } = defineProps<{
+const { activeRequest, busy = false, error, groups, loading = false, succeededRequest, toTimestamp } = defineProps<{
   activeRequest?: RemediationRequest;
+  /** The inline remediation that last succeeded, said in its issue's row. */
+  succeededRequest?: RemediationRequest;
   groups: IssueGroup[];
   loading?: boolean;
   busy?: boolean;
@@ -90,6 +92,7 @@ function kindIssuesRoute(kind: IssueGroup['kind']): RouteLocationRaw {
           :issue="issue"
           :busy="busy"
           :active-action="activeRequest?.issue.id === issue.id ? activeRequest.action : undefined"
+          :succeeded-action="succeededRequest?.issue.id === issue.id ? succeededRequest.action : undefined"
           @action="emit('action', $event)"
         />
       </ul>
