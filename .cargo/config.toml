@@ -1,0 +1,4 @@
+[registry]
+# Hold back crate versions published less than a week ago, like uv's
+# exclude-newer and pnpm's minimumReleaseAge.
+global-min-publish-age = "7 days"
