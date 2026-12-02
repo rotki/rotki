@@ -1,7 +1,9 @@
+import type { RouteLocationRaw } from 'vue-router';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { get } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, toValue } from 'vue';
 import { canRetry, IssueKind, IssueState } from '@/modules/history/data-issues/constants';
+import { relatedEventRoute } from '@/modules/history/data-issues/transforms';
 import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
 
 interface AssetMovementMatchingAccessReturn {
@@ -15,6 +17,16 @@ interface AssetMovementMatchingAccessReturn {
 export function useAssetMovementMatchingAccess(): AssetMovementMatchingAccessReturn {
   const { allowed } = useFeatureAccess(PremiumFeature.ASSET_MOVEMENT_MATCHING);
   return { allowed };
+}
+
+/**
+ * The "go to event" route for an issue, opening the asset movement matching dialog only for a user
+ * who can write in it.
+ */
+export function useIssueEventRoute(): (issue: DataIssue) => RouteLocationRaw | undefined {
+  const { allowed } = useAssetMovementMatchingAccess();
+  return (issue: DataIssue): RouteLocationRaw | undefined =>
+    relatedEventRoute(issue, { assetMovementMatching: get(allowed) });
 }
 
 interface UseIssueRetryStateReturn {
