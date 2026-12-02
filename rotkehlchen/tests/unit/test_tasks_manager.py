@@ -237,8 +237,47 @@ def test_trigger_historical_balance_processing_reports_whether_it_runs(
         spawn.assert_called_once_with(from_ts=None)
 
 
+def test_trigger_cost_basis_reprocessing_wipes_and_spawns_cost_basis_only(
+        task_manager: TaskManager,
+) -> None:
+    """Cost basis reprocessing wipes materialized cost basis and runs with skip_balances=True."""
+    with task_manager.database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO cost_basis_checkpoints(timestamp, state) VALUES (?, ?)',
+            (1000, '{}'),
+        )
+
+    with (
+        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
+        patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
+        patch.object(
+            task_manager.history_processing_coordinator,
+            'is_history_fetching',
+            return_value=True,
+        ) as is_history_fetching,
+    ):
+        assert task_manager.trigger_cost_basis_reprocessing() is False
+        is_history_fetching.return_value = False
+        with patch.object(task_manager.task_supervisor, 'has_task', return_value=True):
+            assert task_manager.trigger_cost_basis_reprocessing() is False
+        spawn.assert_not_called()
+        with task_manager.database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 1
+
+        assert task_manager.trigger_cost_basis_reprocessing() is True
+        spawn.assert_called_once_with(from_ts=None, skip_balances=True)
+
+    with task_manager.database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 0
+        assert task_manager.database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) == '0'
+
+
 @pytest.mark.parametrize('start_processing', [
     lambda task_manager: task_manager.trigger_historical_balance_processing(),
+    lambda task_manager: task_manager.trigger_cost_basis_reprocessing(),
     lambda task_manager: task_manager.retry_data_issue_auto_remediation(
         issue_id=1,
         from_ts=TimestampMS(0),

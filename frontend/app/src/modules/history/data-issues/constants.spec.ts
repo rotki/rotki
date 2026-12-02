@@ -4,8 +4,11 @@ import {
   canResolveManually,
   canRetry,
   DEFAULT_LIST_STATES,
+  getKindMeta,
+  isKnownIssueKind,
   IssueKind,
   IssueState,
+  KIND_META,
   NON_TERMINAL_STATES,
 } from '@/modules/history/data-issues/constants';
 
@@ -64,8 +67,18 @@ describe('data-issues constants', () => {
       [IssueKind.REBASING_TOKEN, IssueState.DISMISSED, false],
       [IssueKind.INVALID_EVENT_AMOUNT, IssueState.OPEN, false],
       [IssueKind.NEGATIVE_BALANCE, IssueState.OPEN, false],
+      ['missing_cost_basis', IssueState.OPEN, false],
     ])('canRetry(%s, %s) === %s', (kind, state, expected) => {
       expect(canRetry(kind, state)).toBe(expected);
+    });
+  });
+
+  describe('kind metadata fallback', () => {
+    it('should return known metadata for recognized kinds and neutral fallback for unrecognized kinds', () => {
+      expect(isKnownIssueKind(IssueKind.NEGATIVE_BALANCE)).toBe(true);
+      expect(isKnownIssueKind('missing_cost_basis')).toBe(false);
+      expect(getKindMeta(IssueKind.NEGATIVE_BALANCE)).toStrictEqual(KIND_META[IssueKind.NEGATIVE_BALANCE]);
+      expect(getKindMeta('missing_cost_basis')).toStrictEqual({ color: 'grey', icon: 'lu-circle-alert' });
     });
   });
 });

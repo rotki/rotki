@@ -7,7 +7,7 @@ import type {
 import { fromNullable, getOr } from 'plainfp/option';
 import { pipe } from 'plainfp/pipe';
 import { type MessageKey, msg } from '@/message-key';
-import { IssueKind } from '@/modules/history/data-issues/constants';
+import { type DataIssueKind, isKnownIssueKind, IssueKind } from '@/modules/history/data-issues/constants';
 import {
   type AutoRemediationAttempt,
   CurrentBalanceMismatchPayload,
@@ -174,7 +174,7 @@ const KIND_DESCRIBERS: Partial<Record<IssueKind, (issue: DataIssue) => IssueDesc
 };
 
 export function describeIssue(issue: DataIssue): IssueDescription {
-  const described = KIND_DESCRIBERS[issue.kind]?.(issue);
+  const described = isKnownIssueKind(issue.kind) ? KIND_DESCRIBERS[issue.kind]?.(issue) : undefined;
   return described ?? {
     amounts: {},
     messageKey: msg.$t('data_issues.description.unknown'),
@@ -214,7 +214,7 @@ export function negativeBalanceValues(issue: DataIssue): NegativeBalanceValues |
  * detail drawer and the inbox panel so both navigate consistently.
  */
 export function relatedEventRoute(
-  kind: IssueKind,
+  kind: DataIssueKind,
   eventIdentifier: number | undefined,
   groupIdentifier?: string | null,
   asset?: string | null,

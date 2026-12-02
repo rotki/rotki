@@ -1,0 +1,189 @@
+import csv
+import io
+import zipfile
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any, Final
+from unittest.mock import patch
+
+import pytest
+import requests
+
+from rotkehlchen.accounting.export.csv import CSVWriteError
+from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_OPTIMISM
+from rotkehlchen.tests.utils.api import (
+    api_url_for,
+    assert_error_response,
+    assert_proper_sync_response_with_result,
+)
+from rotkehlchen.tests.utils.cost_basis_report import (
+    add_accounting_rule,
+    make_evm_event,
+    run_cost_basis,
+)
+from rotkehlchen.types import Timestamp
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from rotkehlchen.api.server import APIServer
+
+pytestmark = pytest.mark.accounting_update
+
+JAN_01_2024: Final = Timestamp(1_704_067_200)
+DEC_31_2024: Final = Timestamp(1_735_689_599)
+JAN_10_2024: Final = Timestamp(1_704_844_800)
+FEB_15_2024: Final = Timestamp(1_707_955_200)
+
+
+@pytest.fixture(name='materialized_export_pnl')
+def fixture_materialized_export_pnl(rotkehlchen_api_server: APIServer) -> None:
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    add_accounting_rule(database, HistoryEventType.SPEND, HistoryEventSubType.NONE)
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, location=LOCATION_ETHEREUM),  # noqa: E501
+            make_evm_event(JAN_10_2024, HistoryEventType.SPEND, location=LOCATION_ETHEREUM),
+            make_evm_event(Timestamp(FEB_15_2024 - 100), HistoryEventType.RECEIVE, location=LOCATION_OPTIMISM),  # noqa: E501
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, location=LOCATION_OPTIMISM),
+        ],
+        price_map={
+            (A_ETH, Timestamp(JAN_10_2024 - 100)): 1000,
+            (A_ETH, JAN_10_2024): 2000,
+            (A_ETH, Timestamp(FEB_15_2024 - 100)): 1000,
+            (A_ETH, FEB_15_2024): 3000,
+        },
+    )
+
+
+def _post_export(server: APIServer, payload: dict[str, Any] | None = None) -> requests.Response:
+    return requests.post(
+        api_url_for(server, 'pnlreportexportresource'),
+        json={} if payload is None else payload,
+    )
+
+
+@pytest.mark.usefixtures('materialized_export_pnl')
+def test_pnl_export_web_zip_and_single_csv_download(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Web mode streams a ZIP archive for >1 file and a single CSV for 1 file."""
+    resp = _post_export(
+        rotkehlchen_api_server,
+        {'from_timestamp': JAN_01_2024, 'to_timestamp': DEC_31_2024},
+    )
+    assert resp.status_code == HTTPStatus.OK
+    assert 'application/zip' in resp.headers['Content-Type']
+    assert 'rotki_pnl_2024_eur_fifo.zip' in resp.headers['Content-Disposition']
+
+    with zipfile.ZipFile(io.BytesIO(resp.content), 'r') as zf:
+        assert zf.namelist() == [
+            'pnl_events.csv',
+            'lot_disposals.csv',
+            'summary.csv',
+            'rules_and_settings.csv',
+        ]
+        pnl_rows = list(csv.DictReader(io.StringIO(zf.read('pnl_events.csv').decode('utf-8'))))
+        assert len(pnl_rows) == 2
+
+    # Single file with location filter
+    single_resp = _post_export(
+        rotkehlchen_api_server,
+        {'files': ['pnl_events'], 'location': 'optimism'},
+    )
+    assert single_resp.status_code == HTTPStatus.OK
+    assert 'text/csv' in single_resp.headers['Content-Type']
+    assert 'pnl_events.csv' in single_resp.headers['Content-Disposition']
+    rows = list(csv.DictReader(io.StringIO(single_resp.content.decode('utf-8'))))
+    assert len(rows) == 1
+    assert rows[0]['location'] == 'optimism'
+    assert rows[0]['total_pnl_eur'] == '2000'
+
+
+@pytest.mark.usefixtures('materialized_export_pnl')
+def test_pnl_export_directory_mode(
+        rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
+) -> None:
+    """Electron directory mode writes CSV files directly and returns their paths."""
+    result = assert_proper_sync_response_with_result(_post_export(
+        rotkehlchen_api_server,
+        {
+            'directory_path': str(tmp_path),
+            'files': ['pnl_events', 'summary', 'acquisitions_and_transfers'],
+        },
+    ))
+    assert result == {
+        'files': [
+            str(tmp_path / 'pnl_events.csv'),
+            str(tmp_path / 'summary.csv'),
+            str(tmp_path / 'acquisitions_and_transfers.csv'),
+        ],
+    }
+    pnl_rows = list(csv.DictReader(io.StringIO((tmp_path / 'pnl_events.csv').read_text(encoding='utf-8'))))  # noqa: E501
+    sum_rows = list(csv.DictReader(io.StringIO((tmp_path / 'summary.csv').read_text(encoding='utf-8'))))  # noqa: E501
+    acq_rows = list(csv.DictReader(io.StringIO((tmp_path / 'acquisitions_and_transfers.csv').read_text(encoding='utf-8'))))  # noqa: E501
+    assert len(pnl_rows) == 2
+    assert any(r['section'] == 'grand_total' and r['total_pnl_eur'] == '3000' for r in sum_rows)
+    assert len(acq_rows) == 2
+
+
+@pytest.mark.usefixtures('materialized_export_pnl')
+def test_pnl_export_validation_and_error_responses(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Reject empty/invalid files with 400, CSVWriteError with 409, and disabled flag with 404."""
+    assert_error_response(
+        response=_post_export(rotkehlchen_api_server, {'files': []}),
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+    assert_error_response(
+        response=_post_export(rotkehlchen_api_server, {'files': ['nonexistent']}),
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+    assert_error_response(
+        response=_post_export(
+            rotkehlchen_api_server,
+            {'directory_path': '/nonexistent/path/for/rotki_export_test'},
+        ),
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+
+    with patch(
+        'rotkehlchen.api.rest.run_pnl_report_export',
+        side_effect=CSVWriteError('disk full'),
+    ):
+        assert_error_response(
+            response=_post_export(rotkehlchen_api_server, {}),
+            contained_in_msg='disk full',
+            status_code=HTTPStatus.CONFLICT,
+        )
+
+    with patch('rotkehlchen.api.rest.is_accounting_update_enabled', return_value=False):
+        assert_error_response(
+            response=_post_export(rotkehlchen_api_server, {}),
+            contained_in_msg='PnL report export from history events is disabled',
+            status_code=HTTPStatus.NOT_FOUND,
+        )
+
+
+@pytest.mark.usefixtures('materialized_export_pnl')
+def test_pnl_export_rejects_stale_cost_basis(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Return 409 Conflict when cost basis is stale."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    with database.user_write() as write_cursor:
+        database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            value='0',
+        )
+    assert_error_response(
+        response=_post_export(rotkehlchen_api_server, {}),
+        status_code=HTTPStatus.CONFLICT,
+        contained_in_msg='stale',
+    )

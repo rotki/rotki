@@ -29,6 +29,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     CostBasisDirection,
 )
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
+from rotkehlchen.accounting.cost_basis.report import RuleResolver
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -37,13 +38,12 @@ from rotkehlchen.api.websockets.typedefs import (
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
-from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
+from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
-from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.filtering import AccountingRulesFilterQuery, HistoryEventFilterQuery
+from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
 from rotkehlchen.errors.misc import RemoteError
@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from rotkehlchen.accounting.cost_basis.lots import ConsumedLot, SpendResult
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.chain.aggregator import ChainsAggregator
+    from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.settings import DBSettings
@@ -125,36 +126,18 @@ class _CostBasisInterruption(NamedTuple):
     reason: FailureCause
 
 
-class _Rules:
+class _Rules(RuleResolver):
     """The accounting rules of the user, as the PnL report resolves them for an event."""
-
-    def __init__(self, database: DBHandler, cursor: DBCursor | None = None) -> None:
-        self._by_event: dict[int, BaseEventSettings] = {}
-        self._by_type: dict[
-            tuple[HistoryEventType, HistoryEventSubType, str | None],
-            BaseEventSettings,
-        ] = {}
-        for rule_info in DBAccountingRules(database).query_rules(
-            filter_query=AccountingRulesFilterQuery.make(),
-            cursor=cursor,
-        )[0]:
-            if not rule_info.is_event_specific:
-                self._by_type[rule_info.event_key] = rule_info.rule
-            elif rule_info.event_ids is not None:
-                self._by_event.update(dict.fromkeys(rule_info.event_ids, rule_info.rule))
 
     def get(self, event: HistoryBaseEntry) -> BaseEventSettings | None:
         """The rule of the event itself, else of its type and counterparty, else of its type."""
-        if event.identifier is not None and (rule := self._by_event.get(event.identifier)) is not None:  # noqa: E501
-            return rule
-
-        event_key = (event.event_type, event.event_subtype)
-        if isinstance(event, OnchainEvent) and (
-            rule := self._by_type.get((*event_key, event.counterparty))
-        ) is not None:
-            return rule
-
-        return self._by_type.get((*event_key, None))
+        rule_info = self.resolve(
+            event_identifier=event.identifier,
+            event_type=event.event_type,
+            event_subtype=event.event_subtype,
+            counterparty=event.counterparty if isinstance(event, OnchainEvent) else None,
+        )
+        return None if rule_info is None else rule_info.rule
 
 
 def _swap_leg_direction(

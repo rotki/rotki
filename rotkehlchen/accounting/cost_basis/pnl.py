@@ -12,6 +12,8 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import HistoryBaseEntryFilterQuery
@@ -161,6 +163,29 @@ def get_unprocessed_from_ts(
     return None if unprocessed_from_ts is None else TimestampMS(unprocessed_from_ts)
 
 
+def load_lot_acquisitions(
+        cursor: DBCursor,
+        lot_ids: Iterable[str],
+) -> dict[str, dict[str, Any]]:
+    """Batch-load acquisition metadata from `history_events` for numeric `lot_id`s."""
+    numeric_ids = list({int(lot_id) for lot_id in lot_ids if lot_id.isdigit()})
+    acquisitions: dict[str, dict[str, Any]] = {}
+    for chunk, placeholders in get_query_chunks(data=numeric_ids):
+        for identifier, group_identifier, location, location_label, timestamp in cursor.execute(
+            'SELECT identifier, group_identifier, location, location_label, timestamp '
+            f'FROM history_events WHERE identifier IN ({placeholders})',
+            chunk,
+        ):
+            acquisitions[str(identifier)] = {
+                'identifier': identifier,
+                'group_identifier': group_identifier,
+                'location': location,
+                'location_label': location_label,
+                'timestamp': timestamp,
+            }
+    return acquisitions
+
+
 def query_events_cost_basis(
         database: DBHandler,
         event_identifiers: list[int],
@@ -240,21 +265,10 @@ def query_events_cost_basis(
 
                 entries.setdefault(str(row[0]), []).append(entry)
 
-        acquisitions: dict[str, dict[str, Any]] = {}
-        for chunk, placeholders in get_query_chunks(
-            data=list({int(lot['lot_id']) for lot in lots}),
-        ):
-            acquisitions.update({str(identifier): {
-                'identifier': identifier,
-                'group_identifier': group_identifier,
-                'location': location,
-                'location_label': location_label,
-                'timestamp': timestamp,
-            } for identifier, group_identifier, location, location_label, timestamp in cursor.execute(  # noqa: E501
-                'SELECT identifier, group_identifier, location, location_label, timestamp '
-                f'FROM history_events WHERE identifier IN ({placeholders})',
-                chunk,
-            )})
+        acquisitions = load_lot_acquisitions(
+            cursor=cursor,
+            lot_ids=(lot['lot_id'] for lot in lots if isinstance(lot.get('lot_id'), str)),
+        )
 
     for lot in lots:
         lot['acquisition'] = acquisitions.get(lot['lot_id'])

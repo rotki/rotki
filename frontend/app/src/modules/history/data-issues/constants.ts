@@ -13,6 +13,12 @@ export enum IssueKind {
 }
 
 /**
+ * Known {@link IssueKind} values plus any legacy or future kind string stored in SQLite
+ * (e.g. `missing_cost_basis`, `missing_price`, or retired kinds like `tracked_address_transfer`).
+ */
+export type DataIssueKind = IssueKind | (string & {});
+
+/**
  * Lifecycle states of a data issue. Mirrors the backend `IssueState` StrEnum.
  * `open`, `auto_remediating` and `unresolved` are the non-terminal states the
  * inbox shows by default; `resolved` and `dismissed` are terminal.
@@ -77,6 +83,16 @@ export const KIND_META: Record<IssueKind, KindMeta> = {
   [IssueKind.UNMATCHED_BRIDGE]: { color: 'warning', icon: 'lu-git-compare-arrows' },
 };
 
+const FALLBACK_KIND_META: KindMeta = { color: 'grey', icon: 'lu-circle-alert' };
+
+export function isKnownIssueKind(kind: string): kind is IssueKind {
+  return Object.hasOwn(KIND_META, kind);
+}
+
+export function getKindMeta(kind: DataIssueKind): KindMeta {
+  return isKnownIssueKind(kind) ? KIND_META[kind] : FALLBACK_KIND_META;
+}
+
 /**
  * Whether each action is allowed from a given state, mirroring the backend
  * transition rules (rotkehlchen/history/data_issues/manager.py):
@@ -92,7 +108,7 @@ export function canResolveManually(state: IssueState): boolean {
   return state !== IssueState.RESOLVED && state !== IssueState.DISMISSED;
 }
 
-export function canRetry(kind: IssueKind, state: IssueState): boolean {
+export function canRetry(kind: DataIssueKind, state: IssueState): boolean {
   return kind === IssueKind.REBASING_TOKEN
     && (state === IssueState.OPEN || state === IssueState.UNRESOLVED);
 }

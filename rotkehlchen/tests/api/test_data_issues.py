@@ -92,7 +92,7 @@ def _write_issue(
         location: LocationIdentifier = LOCATION_ETHEREUM,
         location_label: str = '0x0000000000000000000000000000000000000001',
         asset: str = 'ETH',
-        ts_start: int = 1000,
+        ts_start: int = 1_000_000,
         ts_end: int | None = None,
 ) -> int:
     manager = DataIssuesManager(server.rest_api.rotkehlchen.data.db)
@@ -149,14 +149,14 @@ def test_data_issues_list_detail_and_pagination(rotkehlchen_api_server: APIServe
     first_id = _write_issue(
         rotkehlchen_api_server,
         event_identifier=event_identifier,
-        ts_start=1000,
+        ts_start=1_000_000,
     )
     _write_issue(
         rotkehlchen_api_server,
         event_identifier=2,
         state=IssueState.RESOLVED,
         asset='BTC',
-        ts_start=2000,
+        ts_start=2_000_000,
     )
     third_id = _write_issue(
         rotkehlchen_api_server,
@@ -164,7 +164,7 @@ def test_data_issues_list_detail_and_pagination(rotkehlchen_api_server: APIServe
         state=IssueState.UNRESOLVED,
         location=LOCATION_OPTIMISM,
         location_label='0x0000000000000000000000000000000000000002',
-        ts_start=3000,
+        ts_start=3_000_000,
     )
 
     result = assert_proper_sync_response_with_result(requests.get(
@@ -331,7 +331,10 @@ def test_data_issue_write_endpoints(rotkehlchen_api_server: APIServer) -> None:
             issue_id=rebasing_issue_id,
         )))
         assert result['state'] == 'auto_remediating'
-        retry_task.assert_called_once_with(issue_id=rebasing_issue_id, from_ts=TimestampMS(1000))
+        retry_task.assert_called_once_with(
+            issue_id=rebasing_issue_id,
+            from_ts=TimestampMS(1_000_000),
+        )
 
         result = assert_proper_sync_response_with_result(requests.post(api_url_for(
             rotkehlchen_api_server,
@@ -389,3 +392,52 @@ def test_data_issue_write_endpoints(rotkehlchen_api_server: APIServer) -> None:
         contained_in_msg='Data issue with id 999 not found',
         status_code=HTTPStatus.NOT_FOUND,
     )
+
+
+def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """`from_timestamp`/`to_timestamp` (Unix seconds) filter `data_issues.ts_start`/`ts_end` (ms)
+    using interval overlap (`ts_end >= from_ts * 1000` and `ts_start <= to_ts * 1000`)."""
+    jan_1_2025 = 1_735_689_600  # 2025-01-01T00:00:00Z
+    dec_31_2025 = 1_767_225_599  # 2025-12-31T23:59:59Z
+
+    # Strictly before 2025
+    _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=10,
+        asset='BTC',
+        ts_start=(jan_1_2025 - 200) * 1000,
+        ts_end=(jan_1_2025 - 100) * 1000,
+    )
+    # Spans into 2025 (ts_start in 2024, ts_end in 2025) -> overlaps
+    spanning_id = _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=11,
+        asset='DAI',
+        ts_start=(jan_1_2025 - 100) * 1000,
+        ts_end=(jan_1_2025 + 100) * 1000,
+    )
+    # Fully inside 2025
+    inside_id = _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=12,
+        asset='ETH',
+        ts_start=(jan_1_2025 + 86_400) * 1000,
+        ts_end=(jan_1_2025 + 86_400) * 1000,
+    )
+    # Strictly after 2025
+    _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=13,
+        asset='USDC',
+        ts_start=(dec_31_2025 + 100) * 1000,
+        ts_end=(dec_31_2025 + 200) * 1000,
+    )
+
+    result = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={'from_timestamp': jan_1_2025, 'to_timestamp': dec_31_2025},
+    ))
+    assert result['entries_found'] == 2
+    assert [entry['id'] for entry in result['entries']] == [inside_id, spanning_id]

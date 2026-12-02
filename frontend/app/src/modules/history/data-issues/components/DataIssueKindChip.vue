@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { RuiChip, RuiIcon } from '@rotki/ui-library';
 import { computed } from 'vue';
-import { type IssueKind, KIND_META } from '@/modules/history/data-issues/constants';
+import { type DataIssueKind, getKindMeta } from '@/modules/history/data-issues/constants';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 
 const { kind } = defineProps<{
-  kind: IssueKind;
+  kind: DataIssueKind;
 }>();
 
 const { kindLabel } = useDataIssuesFormat();
 
-const meta = computed(() => KIND_META[kind]);
+const meta = computed(() => getKindMeta(kind));
 </script>
 
 <template>

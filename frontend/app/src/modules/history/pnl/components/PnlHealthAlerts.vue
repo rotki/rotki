@@ -1,0 +1,179 @@
+<script setup lang="ts">
+import type { RouteLocationRaw } from 'vue-router';
+import type { PnlHealth } from '@/modules/history/pnl/types';
+import { RuiAlert, RuiButton, RuiIcon } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
+import { computed } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
+import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
+import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
+
+const {
+  fromTimestamp,
+  health,
+  numUnpricedEvents = 0,
+  processingFailure,
+  processingState,
+  toTimestamp,
+} = defineProps<{
+  fromTimestamp?: number;
+  health?: PnlHealth;
+  numUnpricedEvents?: number;
+  processingFailure?: string;
+  processingState: ProcessingState;
+  toTimestamp?: number;
+}>();
+
+const emit = defineEmits<{
+  'process-now': [];
+}>();
+
+const { t } = useI18n({ useScope: 'global' });
+const { kindLabel } = useDataIssuesFormat();
+
+const isStale = computed<boolean>(() => Boolean(health?.stale));
+const openDataIssuesTotal = computed<number>(() => health?.openDataIssues.total ?? 0);
+
+const showIncompleteInputs = computed<boolean>(() =>
+  Boolean(health && !health.stale && (numUnpricedEvents > 0 || health.openDataIssues.total > 0)));
+
+const showStandaloneProcessingFeedback = computed<boolean>(() =>
+  !get(isStale) && (processingState === ProcessingState.NOT_STARTED || processingState === ProcessingState.FAILED));
+
+const issueBreakdownText = computed<string>(() =>
+  Object.entries(health?.openDataIssues.byKind ?? {})
+    .filter(([, count]) => count > 0)
+    .map(([kind, count]) => `${count} ${kindLabel(kind)}`)
+    .join(', '));
+
+const unpricedEventsRoute = computed<RouteLocationRaw>(() =>
+  buildCostBasisEventsRoute({ fromTimestamp, toTimestamp }));
+
+const dataIssuesRoute = computed<RouteLocationRaw>(() => {
+  const query: Record<string, string> = {};
+  if (fromTimestamp !== undefined)
+    query[DataIssuesFilterKeys.START] = String(fromTimestamp);
+  if (toTimestamp !== undefined)
+    query[DataIssuesFilterKeys.END] = String(toTimestamp);
+
+  return {
+    name: '/history/data-issues/[[tab]]',
+    params: { tab: 'issues' },
+    ...(Object.keys(query).length > 0 ? { query } : {}),
+  };
+});
+</script>
+
+<template>
+  <RuiAlert
+    v-if="isStale"
+    type="warning"
+    data-testid="pnl-stale-alert"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-col gap-0.5">
+        <span class="font-medium">{{ t('history.pnl.health.stale_title') }}</span>
+        <span class="text-sm">{{ t('history.pnl.health.stale_description') }}</span>
+      </div>
+      <RuiButton
+        size="sm"
+        color="primary"
+        :loading="processingState === ProcessingState.RUNNING"
+        data-testid="pnl-process-now"
+        @click="emit('process-now')"
+      >
+        {{ t('history.pnl.health.process_now') }}
+      </RuiButton>
+    </div>
+    <div
+      v-if="processingState === ProcessingState.NOT_STARTED"
+      class="mt-2 text-sm"
+      data-testid="pnl-process-not-started"
+    >
+      {{ t('history.pnl.health.process_not_started') }}
+    </div>
+    <div
+      v-else-if="processingState === ProcessingState.FAILED"
+      class="mt-2 text-sm"
+      data-testid="pnl-process-failed"
+    >
+      {{ t('history.pnl.health.process_failed', { message: processingFailure }) }}
+    </div>
+  </RuiAlert>
+
+  <RuiAlert
+    v-if="showStandaloneProcessingFeedback"
+    :type="processingState === ProcessingState.FAILED ? 'error' : 'warning'"
+    data-testid="pnl-processing-status-alert"
+  >
+    <div
+      v-if="processingState === ProcessingState.NOT_STARTED"
+      class="text-sm"
+      data-testid="pnl-process-not-started"
+    >
+      {{ t('history.pnl.health.process_not_started') }}
+    </div>
+    <div
+      v-else
+      class="text-sm"
+      data-testid="pnl-process-failed"
+    >
+      {{ t('history.pnl.health.process_failed', { message: processingFailure }) }}
+    </div>
+  </RuiAlert>
+
+  <RuiAlert
+    v-if="showIncompleteInputs"
+    type="warning"
+    data-testid="pnl-incomplete-alert"
+  >
+    <div class="flex flex-col gap-2">
+      <span class="font-medium">{{ t('history.pnl.health.incomplete_title') }}</span>
+      <div class="flex flex-col gap-1.5 text-sm">
+        <div
+          v-if="numUnpricedEvents > 0"
+          class="flex flex-wrap items-center justify-between gap-2"
+          data-testid="pnl-unpriced-row"
+        >
+          <span>
+            {{ t('history.pnl.health.unpriced_events', { count: numUnpricedEvents }, numUnpricedEvents) }}
+          </span>
+          <RouterLink
+            :to="unpricedEventsRoute"
+            class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+            data-testid="pnl-unpriced-link"
+          >
+            {{ t('history.pnl.health.inspect_unpriced') }}
+            <RuiIcon
+              name="lu-arrow-up-right"
+              size="14"
+            />
+          </RouterLink>
+        </div>
+
+        <div
+          v-if="openDataIssuesTotal > 0"
+          class="flex flex-wrap items-center justify-between gap-2"
+          data-testid="pnl-data-issues-row"
+        >
+          <span>
+            {{ t('history.pnl.health.open_data_issues', { breakdown: issueBreakdownText, count: openDataIssuesTotal }, openDataIssuesTotal) }}
+          </span>
+          <RouterLink
+            :to="dataIssuesRoute"
+            class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+            data-testid="pnl-data-issues-link"
+          >
+            {{ t('history.pnl.health.inspect_data_issues') }}
+            <RuiIcon
+              name="lu-arrow-up-right"
+              size="14"
+            />
+          </RouterLink>
+        </div>
+      </div>
+    </div>
+  </RuiAlert>
+</template>

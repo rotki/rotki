@@ -1,3 +1,4 @@
+import type { PendingTask } from '@/modules/core/tasks/types';
 import { getOr, type Result } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
 import { msg } from '@/message-key';
@@ -14,6 +15,13 @@ interface UseHistoricalBalancesReturn {
    * gathering history
    */
   triggerHistoricalBalancesProcessing: () => Promise<boolean>;
+  /**
+   * Wipes materialized cost basis and starts a cost-basis-only reprocessing pass.
+   *
+   * @returns whether a fresh cost basis pass started, so a completion message will follow; false
+   * when processing or history fetching is already running or the feature is disabled
+   */
+  triggerCostBasisReprocessing: () => Promise<boolean>;
 }
 
 /**
@@ -29,10 +37,10 @@ interface UseHistoricalBalancesReturn {
 export function useHistoricalBalances(): UseHistoricalBalancesReturn {
   const { t } = useI18n({ useScope: 'global' });
 
-  const { processHistoricalBalances } = useHistoricalBalancesApi();
+  const { processHistoricalBalances, reprocessCostBasis } = useHistoricalBalancesApi();
   const { submitTask } = useNativeTask();
 
-  async function triggerHistoricalBalancesProcessing(): Promise<boolean> {
+  async function runProcessingTask(startTask: () => Promise<PendingTask>): Promise<boolean> {
     if (!import.meta.env.VITE_ACCOUNTING_UPDATE) {
       return false;
     }
@@ -42,7 +50,7 @@ export function useHistoricalBalances(): UseHistoricalBalancesReturn {
       kind: historicalBalancesActivity.kind,
       rerunnable: true,
       run: async ({ runTask }): Promise<Result<boolean, TaskError>> => runTask<boolean>(
-        async () => processHistoricalBalances(),
+        async () => startTask(),
       ),
       subtitle: activityLabelFor(msg.$t('task_center.activity.historical_balances.processing')),
       title: t('task_center.group.historical_balances'),
@@ -54,7 +62,16 @@ export function useHistoricalBalances(): UseHistoricalBalancesReturn {
     return getOr(outcome, false);
   }
 
+  async function triggerHistoricalBalancesProcessing(): Promise<boolean> {
+    return runProcessingTask(processHistoricalBalances);
+  }
+
+  async function triggerCostBasisReprocessing(): Promise<boolean> {
+    return runProcessingTask(reprocessCostBasis);
+  }
+
   return {
+    triggerCostBasisReprocessing,
     triggerHistoricalBalancesProcessing,
   };
 }
