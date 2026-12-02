@@ -93,7 +93,7 @@ def build_explorer_tx_url(
         explorers: Mapping[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str],
 ) -> str:
     """Return the full transaction explorer URL for a location and tx hash, or empty string."""
-    if not tx_hash or (base_url := get_explorer_tx_base_url(location, explorers)) is None:
+    if not tx_hash or not (base_url := get_explorer_tx_base_url(location, explorers)):
         return ''
 
     return f'{base_url.rstrip("/")}/{tx_hash}'

@@ -6,10 +6,7 @@ from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Any, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from rotkehlchen.accounting.export.explorers import (
-    get_explorer_tx_base_url,
-    get_transaction_explorers,
-)
+from rotkehlchen.accounting.export.explorers import get_transaction_explorers
 from rotkehlchen.accounting.structures.processed_event import AccountingEventExportType
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.locations import DBLocations
@@ -283,16 +280,11 @@ class CSVExporter(CustomizableDateMixin):
 
         The location path goes last so that it does not move the columns the formulas use.
         """
-        evm_explorer = get_explorer_tx_base_url(
-            location=event.location,
-            explorers=self.transaction_explorers,
-        )
-
         dict_event = event.to_exported_dict(
             ts_converter=self.timestamp_to_date,
             export_type=AccountingEventExportType.CSV,
             database=self.database,
-            evm_explorer=evm_explorer,
+            transaction_explorers=self.transaction_explorers,
         )
         # For CSV also convert timestamp to date
         dict_event['timestamp'] = self.timestamp_to_date(event.timestamp)
