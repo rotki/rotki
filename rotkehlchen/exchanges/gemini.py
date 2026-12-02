@@ -38,7 +38,10 @@ from rotkehlchen.exchanges.utils import (
 )
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.deserialization import deserialize_price
-from rotkehlchen.history.events.structures.asset_movement import AssetMovement
+from rotkehlchen.history.events.structures.asset_movement import (
+    AssetMovement,
+    create_asset_movement_with_fee,
+)
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.swap import (
     SwapEvent,
@@ -84,6 +87,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+# v2 transfers introduce AdminDebit/AdminCredit which have no dedicated
+# asset movement subtype. They are booked as withdrawals/deposits.
+ADMIN_TRANSFER_TYPES = {'AdminDebit': 'Withdrawal', 'AdminCredit': 'Deposit'}
 
 
 class GeminiPermissionError(Exception):
@@ -204,7 +211,10 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
         May raise:
         - RemoteError if something is wrong connecting to the exchange
         """
-        v_endpoint = f'/v1/{endpoint}'
+        # https://developer.gemini.com/trading/rest-api/fund-management/list-past-transfers
+        # v1/transfers is retired, transfers are only served by v2
+        api_version = 'v2' if endpoint == 'transfers' else 'v1'
+        v_endpoint = f'/{api_version}/{endpoint}'
         url = f'{self.base_uri}{v_endpoint}'
         retries_left = CachedSettings().get_query_retry_limit()
         retry_limit = CachedSettings().get_query_retry_limit()
@@ -397,9 +407,9 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
             limit = 500
             options['limit_trades'] = limit
         elif endpoint == 'transfers':
-            # https://docs.gemini.com/rest-api/?python#transfers
+            # https://developer.gemini.com/trading/rest-api/fund-management/list-past-transfers
             limit = 50
-            options['limit_trades'] = limit
+            options['limit_transfers'] = limit
         else:
             raise AssertionError('_get_paginated_query() used with invalid endpoint')
         result = []
@@ -584,20 +594,31 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                     ))
                     continue
 
-                # Gemini does not include withdrawal fees neither in the API nor in their UI
-                movement = AssetMovement(
-                    location=LOCATION_GEMINI,
-                    location_label=self.name,
-                    event_subtype=deserialize_asset_movement_event_type(entry['type']),
+                transfer_type = ADMIN_TRANSFER_TYPES.get(entry['type'], entry['type'])
+                fee = None
+                if transfer_type == 'Withdrawal' and (
+                    (fee_amount := get_key_if_has_val(entry, 'feeAmount')) is not None and
+                    (fee_currency := get_key_if_has_val(entry, 'feeCurrency')) is not None
+                ):
+                    fee = AssetAmount(
+                        asset=asset_from_gemini(fee_currency),
+                        amount=deserialize_fval_or_zero(fee_amount),
+                    )
+
+                movements.extend(create_asset_movement_with_fee(
                     timestamp=ts_sec_to_ms(timestamp),
+                    location=LOCATION_GEMINI,
+                    event_subtype=deserialize_asset_movement_event_type(transfer_type),
                     asset=asset,
                     amount=deserialize_fval_force_positive(entry['amount']),
+                    fee=fee,
+                    location_label=self.name,
                     unique_id=str(entry['eid']),
                     extra_data=maybe_set_transaction_extra_data(
                         address=deserialize_asset_movement_address(entry, 'destination', asset),
                         transaction_id=get_key_if_has_val(entry, 'txHash'),
                     ),
-                )
+                ))
             except UnknownAsset as e:
                 self.send_unknown_asset_message(
                     asset_identifier=e.identifier,
@@ -619,8 +640,6 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                     error=msg,
                 )
                 continue
-
-            movements.append(movement)
 
         return movements
 

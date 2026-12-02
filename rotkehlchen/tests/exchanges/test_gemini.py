@@ -1,5 +1,7 @@
+import json
 import os
 import warnings as test_warnings
+from base64 import b64decode
 from collections import defaultdict
 from http import HTTPStatus
 from unittest.mock import call, patch
@@ -10,7 +12,7 @@ import requests
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_GUSD, A_LINK, A_USD
+from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_GUSD, A_LINK, A_USD, A_USDC
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, UnprocessableTradePair
@@ -411,6 +413,96 @@ def test_gemini_query_deposits_withdrawals(sandbox_gemini):
     )]
     # The deposits should be returned with the oldest first (so given list is reversed)
     assert movements == expected_movements[::-1]
+
+
+@pytest.mark.parametrize('db_settings', [{'query_retry_limit': 3}])
+def test_gemini_v2_transfers(sandbox_gemini):
+    """Test that transfers are queried from the v2 endpoint with the v2 parameters
+    and that v2-only transfer types and withdrawal fees are handled.
+
+    Regression test for https://github.com/rotki/rotki/issues/13697
+    """
+    # v2 returns the most recent entry first
+    transfers = [{
+        'type': 'Withdrawal',
+        'status': 'Complete',
+        'timestampms': 1772818620354,
+        'eid': 368598436530,
+        'currency': 'USDC',
+        'amount': '0.01',
+        'network': 'ethereum',
+        'feeAmount': '0.118856',
+        'feeCurrency': 'USDC',
+        'txHash': '714a15c4fd2d37629d27e56a63aaec5f91e0053dde3eb357be71663c1197b391',
+        'destination': '0x83cFb8C13f06716b449E5D24F5b4cc6Cc64a189A',
+        'withdrawalId': '69ab0b0f-3c76-433d-84a5-c8bcc6718411',
+    }, {
+        'type': 'AdminDebit',
+        'status': 'Complete',
+        'timestampms': 1772034480391,
+        'eid': 368474658614,
+        'currency': 'ETH',
+        'amount': '1',
+        'purpose': 'compliance hold',
+    }, {
+        'type': 'Deposit',
+        'status': 'Advanced',
+        'timestampms': 1771990797452,
+        'eid': 309356152,
+        'currency': 'USD',
+        'amount': '100',
+        'method': 'ACH',
+    }]
+    requests_seen = []
+
+    def mock_request(method, url, *args, **kwargs):
+        requests_seen.append((method, url, kwargs))
+        return MockResponse(200, json.dumps(transfers))
+
+    with patch.object(sandbox_gemini.session, 'request', side_effect=mock_request):
+        movements = sandbox_gemini._query_asset_movements(
+            start_ts=Timestamp(0),
+            end_ts=Timestamp(2000000000),
+        )
+
+    assert len(requests_seen) == 1
+    method, url, kwargs = requests_seen[0]
+    assert method == 'post'
+    assert url == f'{sandbox_gemini.base_uri}/v2/transfers'
+    payload = json.loads(b64decode(kwargs['headers']['X-GEMINI-PAYLOAD']))
+    assert payload['request'] == '/v2/transfers'
+    assert payload['limit_transfers'] == 50
+
+    assert len(movements) == 4
+    deposit, admin_debit, withdrawal, fee = movements
+    assert deposit.event_subtype == HistoryEventSubType.RECEIVE
+    assert deposit.asset == A_USD
+    assert deposit.amount == FVal('100')
+    assert deposit.group_identifier == create_group_identifier_from_unique_id(
+        location=LOCATION_GEMINI,
+        unique_id='309356152',
+    )
+
+    assert admin_debit.event_subtype == HistoryEventSubType.SPEND
+    assert admin_debit.asset == A_ETH
+    assert admin_debit.amount == FVal('1')
+    assert admin_debit.group_identifier == create_group_identifier_from_unique_id(
+        location=LOCATION_GEMINI,
+        unique_id='368474658614',
+    )
+
+    assert withdrawal.event_subtype == HistoryEventSubType.SPEND
+    assert withdrawal.asset == A_USDC
+    assert withdrawal.amount == FVal('0.01')
+    assert withdrawal.group_identifier == create_group_identifier_from_unique_id(
+        location=LOCATION_GEMINI,
+        unique_id='368598436530',
+    )
+
+    assert fee.event_subtype == HistoryEventSubType.FEE
+    assert fee.asset == withdrawal.asset
+    assert fee.amount == FVal('0.118856')
+    assert fee.group_identifier == withdrawal.group_identifier
 
 
 def test_gemini_credit_card_reward(sandbox_gemini):
