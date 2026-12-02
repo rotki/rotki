@@ -3316,6 +3316,7 @@
       "redecoding_failed": "rotki could not compare the customized transactions with the current decoder. Your saved events were left unchanged.",
       "redecoding_would_change_balance": "Current decoding differs from your saved events for this account and asset. Your saved events are unchanged. Whether these differences resolve the negative balance has not been verified.",
       "redecoding_would_not_change_balance": "Current decoding has the same effect on this account and asset balance as your saved events. Your saved events are unchanged.",
+      "refresh_error": "Could not refresh this issue",
       "remediation_history": "Automatic checks and fixes",
       "resolution_note": "Resolution note",
       "title": "Issue details",
