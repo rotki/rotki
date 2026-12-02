@@ -329,15 +329,27 @@ def test_retry_data_issue_auto_remediation_guards_against_running_remediation(
         running_retry.join(timeout=5)
 
 
-def test_trigger_cost_basis_reprocessing_wipes_and_spawns_cost_basis_only(
+def test_trigger_cost_basis_reprocessing_wipes_and_respects_running_and_freshness(
         task_manager: TaskManager,
 ) -> None:
-    """Cost basis reprocessing wipes materialized cost basis and runs with skip_balances=True."""
-    with task_manager.database.user_write() as write_cursor:
-        write_cursor.execute(
-            'INSERT INTO cost_basis_checkpoints(timestamp, state) VALUES (?, ?)',
-            (1000, '{}'),
-        )
+    """Cost basis reprocessing wipes under the lock, returns True without spawning when a pass
+    is already running, and derives skip_balances from historical balance freshness.
+    """
+    def insert_checkpoint() -> None:
+        with task_manager.database.user_write() as write_cursor:
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO cost_basis_checkpoints(timestamp, state) VALUES (?, ?)',
+                (1000, '{}'),
+            )
+
+    def set_cache(name: DBCacheStatic, value: int) -> None:
+        with task_manager.database.user_write() as write_cursor:
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
+                (name.value, str(value)),
+            )
+
+    insert_checkpoint()
 
     with (
         patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
@@ -349,15 +361,44 @@ def test_trigger_cost_basis_reprocessing_wipes_and_spawns_cost_basis_only(
         ) as is_history_fetching,
     ):
         assert task_manager.trigger_cost_basis_reprocessing() is False
-        is_history_fetching.return_value = False
-        with patch.object(task_manager.task_supervisor, 'has_task', return_value=True):
-            assert task_manager.trigger_cost_basis_reprocessing() is False
         spawn.assert_not_called()
         with task_manager.database.conn.read_ctx() as cursor:
             assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 1
 
+        is_history_fetching.return_value = False
+        # When a processing pass is already running, wipe cost basis without spawning a second pass
+        with patch.object(
+            task_manager.task_supervisor,
+            'has_task',
+            side_effect=lambda name: name == HISTORICAL_BALANCE_PROCESSING_TASK_NAME,
+        ):
+            assert task_manager.trigger_cost_basis_reprocessing() is True
+        spawn.assert_not_called()
+        with task_manager.database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 0
+            assert task_manager.database.get_static_cache(
+                cursor=cursor,
+                name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            ) == '0'
+
+        # Balances never processed -> runs full balance + cost basis pass
+        insert_checkpoint()
+        assert task_manager.trigger_cost_basis_reprocessing() is True
+        spawn.assert_called_once_with(from_ts=None, skip_balances=False)
+
+        # Fresh balances -> skips balance pass
+        spawn.reset_mock()
+        insert_checkpoint()
+        set_cache(DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, ts_now())
         assert task_manager.trigger_cost_basis_reprocessing() is True
         spawn.assert_called_once_with(from_ts=None, skip_balances=True)
+
+        # Stale balances -> runs balance pass from stale_from_ts as well
+        spawn.reset_mock()
+        insert_checkpoint()
+        set_cache(DBCacheStatic.STALE_BALANCES_FROM_TS, 5000)
+        assert task_manager.trigger_cost_basis_reprocessing() is True
+        spawn.assert_called_once_with(from_ts=TimestampMS(5000), skip_balances=False)
 
     with task_manager.database.conn.read_ctx() as cursor:
         assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 0

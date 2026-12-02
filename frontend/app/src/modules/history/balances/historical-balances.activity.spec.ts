@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   balanceDivergenceActivity,
+  costBasisReprocessingActivity,
   currentBalanceDetectionActivity,
   historicalBalancesActivity,
   overlaySeriesActivity,
@@ -16,6 +17,10 @@ describe('historical balance activity ids', () => {
 
   it('should give the current balance detection a singleton id under the kind', () => {
     expect(currentBalanceDetectionActivity.id()).toBe('historical-balances:detect');
+  });
+
+  it('should give cost basis reprocessing a distinct singleton id under the kind', () => {
+    expect(costBasisReprocessingActivity.id()).toBe('historical-balances:cost-basis');
   });
 
   it('should key an overlay series by account and asset', () => {

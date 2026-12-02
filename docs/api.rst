@@ -1863,7 +1863,7 @@ Trigger an async task
 
           {"task": "historical_balance_processing"}
 
-        :reqjson str task: Name of the task to run. Valid values are ``historical_balance_processing``, ``current_balance_detection``, ``asset_movement_matching`` and ``bridge_matching``. Both matching tasks require the premium capability ``asset_movement_matching``. ``current_balance_detection`` compares the balances derived from history events with the chain balances cached by the last balance refresh and records a data issue for each mismatch. Chains and addresses skipped through ``disabled_chain_queries`` are not compared, and neither are balances with an event newer than the last refresh of their chain. The request returns only once the comparison has finished, and a ``current_balance_detection_completed`` websocket message is sent when it ends. Starting ``historical_balance_processing`` cancels a running current balance detection, since the detection must not read the balances that processing rewrites.
+        :reqjson str task: Name of the task to run. Valid values are ``historical_balance_processing``, ``cost_basis_reprocessing``, ``current_balance_detection``, ``asset_movement_matching`` and ``bridge_matching``. Both matching tasks require the premium capability ``asset_movement_matching``. ``cost_basis_reprocessing`` wipes materialized cost basis and triggers reprocessing, skipping the historical balance calculation when balances are already fresh (otherwise running it first), and reuses the ``historical_balance_processing_completed`` websocket message. ``current_balance_detection`` compares the balances derived from history events with the chain balances cached by the last balance refresh and records a data issue for each mismatch. Chains and addresses skipped through ``disabled_chain_queries`` are not compared, and neither are balances with an event newer than the last refresh of their chain. The request returns only once the comparison has finished, and a ``current_balance_detection_completed`` websocket message is sent when it ends. Starting ``historical_balance_processing`` or ``cost_basis_reprocessing`` cancels a running current balance detection, since the detection must not read the balances that processing rewrites.
 
       **Example Response:**
 
@@ -1878,11 +1878,11 @@ Trigger an async task
             "status_code": 200
           }
 
-        :resjson bool result: True on success. For ``historical_balance_processing`` it is true when a run started or one is already running, so a ``historical_balance_processing_completed`` websocket message will follow, and false when nothing started because a profit and loss report is gathering history events.
+        :resjson bool result: True on success. For ``historical_balance_processing`` and ``cost_basis_reprocessing`` it is true when a run started or one is already running (in which case ``cost_basis_reprocessing`` still wipes materialized cost basis so the scheduler reprocesses it next), so a ``historical_balance_processing_completed`` websocket message will follow, and false when nothing started because a profit and loss report is gathering history events.
         :statuscode 200: Task started successfully
         :statuscode 401: User is not logged in
         :statuscode 403: Task is not available for the current premium tier
-        :statuscode 404: ``current_balance_detection`` was requested but the accounting update is disabled
+        :statuscode 404: ``cost_basis_reprocessing`` or ``current_balance_detection`` was requested but the accounting update is disabled
         :statuscode 409: ``current_balance_detection`` could not start, because historical balance processing has not completed yet or history work, processing or another detection is running, or it was cancelled before finishing, for example by a historical balance processing run
         :statuscode 500: Internal Rotki error. For ``current_balance_detection`` also returned when the detection failed
 

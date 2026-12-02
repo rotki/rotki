@@ -1,12 +1,24 @@
 import type { PendingTask } from '@/modules/core/tasks/types';
+import type { ActivityId, ActivityKind } from '@/modules/task-center/core/types';
 import { getOr, type Result } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
-import { msg } from '@/message-key';
+import { type MessageKey, msg } from '@/message-key';
 import { useHistoricalBalancesApi } from '@/modules/balances/api/use-historical-balances-api';
 import { onActionableError, type TaskError } from '@/modules/core/tasks/task-result';
-import { historicalBalancesActivity } from '@/modules/history/balances/historical-balances.activity';
+import {
+  costBasisReprocessingActivity,
+  historicalBalancesActivity,
+} from '@/modules/history/balances/historical-balances.activity';
 import { activityLabelFor } from '@/modules/task-center/activity-labels';
 import { useNativeTask } from '@/modules/task-center/use-native-task';
+
+interface ProcessingTaskOptions {
+  readonly id: ActivityId;
+  readonly kind: ActivityKind;
+  readonly rerunnable: boolean;
+  readonly startTask: () => Promise<PendingTask>;
+  readonly subtitleKey: MessageKey;
+}
 
 interface UseHistoricalBalancesReturn {
   /**
@@ -16,10 +28,11 @@ interface UseHistoricalBalancesReturn {
    */
   triggerHistoricalBalancesProcessing: () => Promise<boolean>;
   /**
-   * Wipes materialized cost basis and starts a cost-basis-only reprocessing pass.
+   * Wipes materialized cost basis and triggers reprocessing.
    *
-   * @returns whether a fresh cost basis pass started, so a completion message will follow; false
-   * when processing or history fetching is already running or the feature is disabled
+   * @returns whether a pass started or was already running (in which case cost basis is still
+   * wiped so the scheduler picks it up next), so a completion message will follow; false when
+   * history fetching is running or the feature is disabled
    */
   triggerCostBasisReprocessing: () => Promise<boolean>;
 }
@@ -40,19 +53,25 @@ export function useHistoricalBalances(): UseHistoricalBalancesReturn {
   const { processHistoricalBalances, reprocessCostBasis } = useHistoricalBalancesApi();
   const { submitTask } = useNativeTask();
 
-  async function runProcessingTask(startTask: () => Promise<PendingTask>): Promise<boolean> {
+  async function runProcessingTask({
+    id,
+    kind,
+    rerunnable,
+    startTask,
+    subtitleKey,
+  }: ProcessingTaskOptions): Promise<boolean> {
     if (!import.meta.env.VITE_ACCOUNTING_UPDATE) {
       return false;
     }
 
     const outcome = await submitTask<boolean>({
-      id: historicalBalancesActivity.id(),
-      kind: historicalBalancesActivity.kind,
-      rerunnable: true,
+      id,
+      kind,
+      rerunnable,
       run: async ({ runTask }): Promise<Result<boolean, TaskError>> => runTask<boolean>(
         async () => startTask(),
       ),
-      subtitle: activityLabelFor(msg.$t('task_center.activity.historical_balances.processing')),
+      subtitle: activityLabelFor(subtitleKey),
       title: t('task_center.group.historical_balances'),
     });
 
@@ -63,11 +82,23 @@ export function useHistoricalBalances(): UseHistoricalBalancesReturn {
   }
 
   async function triggerHistoricalBalancesProcessing(): Promise<boolean> {
-    return runProcessingTask(processHistoricalBalances);
+    return runProcessingTask({
+      id: historicalBalancesActivity.id(),
+      kind: historicalBalancesActivity.kind,
+      rerunnable: true,
+      startTask: processHistoricalBalances,
+      subtitleKey: msg.$t('task_center.activity.historical_balances.processing'),
+    });
   }
 
   async function triggerCostBasisReprocessing(): Promise<boolean> {
-    return runProcessingTask(reprocessCostBasis);
+    return runProcessingTask({
+      id: costBasisReprocessingActivity.id(),
+      kind: costBasisReprocessingActivity.kind,
+      rerunnable: false,
+      startTask: reprocessCostBasis,
+      subtitleKey: msg.$t('task_center.activity.historical_balances.cost_basis'),
+    });
   }
 
   return {
