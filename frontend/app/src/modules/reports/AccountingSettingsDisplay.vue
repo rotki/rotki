@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { CostBasisMethod } from '@/modules/settings/types/user-settings';
+import type { BaseAccountingSettings } from '@/modules/settings/types/user-settings';
 import { RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
@@ -7,17 +7,10 @@ import { useI18n } from 'vue-i18n';
 import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
 import { useCostBasisMethod } from '@/modules/reports/use-reports';
 
-export interface DisplayableAccountingSettings {
+export type DisplayableAccountingSettings = Omit<BaseAccountingSettings, 'calculatePastCostBasis'> & {
   calculatePastCostBasis?: boolean;
-  costBasisMethod?: CostBasisMethod | null;
-  ethStakingTaxableAfterWithdrawalEnabled?: boolean | null;
-  includeCrypto2crypto: boolean;
-  includeFeesInCostBasis?: boolean | null;
-  includeGasCosts: boolean;
-  profitCurrency?: string | null;
-  taxfreeAfterPeriod?: number | null;
   treatEth2AsEth?: boolean;
-}
+};
 
 interface SettingDisplayItem {
   data: boolean | string;
@@ -27,13 +20,9 @@ interface SettingDisplayItem {
 
 const {
   accountingSettings,
-  roundTaxfreeDays = false,
-  taxfreeDisabledLabel,
   testIdPrefix,
 } = defineProps<{
   accountingSettings: DisplayableAccountingSettings;
-  roundTaxfreeDays?: boolean;
-  taxfreeDisabledLabel?: string;
   testIdPrefix?: string;
 }>();
 
@@ -47,11 +36,9 @@ const { costBasisMethodData } = useCostBasisMethod();
 function formatTaxfreeValue(): boolean | string {
   const period = accountingSettings.taxfreeAfterPeriod;
   if (!period || period <= 0)
-    return taxfreeDisabledLabel ?? false;
+    return false;
 
-  const rawDays = period / SECONDS_PER_DAY;
-  const days = roundTaxfreeDays ? Math.round(rawDays) : rawDays;
-  return t('account_settings_display.days', { days });
+  return t('account_settings_display.days', { days: period / SECONDS_PER_DAY });
 }
 
 const costBasisMethodLabel = computed<string | null>(() => {
@@ -60,9 +47,7 @@ const costBasisMethodLabel = computed<string | null>(() => {
     return null;
 
   const match = get(costBasisMethodData).find(item => item.identifier === method);
-  if (match)
-    return `${match.identifier.toUpperCase()} (${match.label})`;
-  return method.toUpperCase();
+  return match ? `${match.identifier.toUpperCase()} (${match.label})` : null;
 });
 
 const items = computed<SettingDisplayItem[]>(() => {
@@ -70,7 +55,7 @@ const items = computed<SettingDisplayItem[]>(() => {
   const entries: SettingDisplayItem[] = [
     {
       data: settings.profitCurrency || '',
-      key: 'main_currency',
+      key: 'profit_currency',
       label: t('account_settings_display.profit_currency'),
     },
   ];
