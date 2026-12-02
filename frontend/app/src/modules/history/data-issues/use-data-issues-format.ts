@@ -1,6 +1,6 @@
+import { toHumanReadable } from '@rotki/common';
 import { useI18n } from 'vue-i18n';
 import { type DataIssueKind, IssueKind, IssueState } from '@/modules/history/data-issues/constants';
-import { humanizeStrategy } from '@/modules/history/data-issues/transforms';
 
 interface UseDataIssuesFormatReturn {
   dispositionLabel: (disposition: string) => string | undefined;
@@ -63,7 +63,7 @@ export function useDataIssuesFormat(): UseDataIssuesFormatReturn {
       case IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
         return t('data_issues.kind.unmatched_exchange_transfer');
       default:
-        return humanizeStrategy(kind);
+        return toHumanReadable(kind, 'sentence');
     }
   };
 

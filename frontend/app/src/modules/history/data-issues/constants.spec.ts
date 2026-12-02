@@ -91,9 +91,9 @@ describe('data-issues constants', () => {
   describe('kind metadata fallback', () => {
     it('should return known metadata for recognized kinds and neutral fallback for unrecognized kinds', () => {
       expect(isKnownIssueKind(IssueKind.NEGATIVE_BALANCE)).toBe(true);
-      expect(isKnownIssueKind('missing_cost_basis')).toBe(false);
+      expect(isKnownIssueKind('tracked_address_transfer')).toBe(false);
       expect(getKindMeta(IssueKind.NEGATIVE_BALANCE)).toStrictEqual(KIND_META[IssueKind.NEGATIVE_BALANCE]);
-      expect(getKindMeta('missing_cost_basis')).toStrictEqual({ color: 'grey', icon: 'lu-circle-alert' });
+      expect(getKindMeta('tracked_address_transfer')).toStrictEqual({ color: 'grey', icon: 'lu-circle-alert' });
     });
   });
 });

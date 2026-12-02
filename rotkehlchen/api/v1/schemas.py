@@ -118,7 +118,7 @@ from rotkehlchen.exchanges.okx import OkxLocation
 from rotkehlchen.externalapis.ipfs import normalize_ipfs_gateway_url
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_checks import BucketStatus
-from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind, IssueState
 from rotkehlchen.history.data_issues.diagnostics import (
     DEFAULT_TRACE_PAGE_SIZE,
     MAX_TRACE_PAGE_SIZE,
@@ -5024,7 +5024,7 @@ class DataIssuesFilterSchema(DBPaginationSchema):
     to_timestamp = TimestampField(load_default=None)
     state = DelimitedOrNormalList(
         StrEnumField(enum_class=IssueState),
-        load_default=lambda: [IssueState.OPEN, IssueState.AUTO_REMEDIATING, IssueState.UNRESOLVED],
+        load_default=lambda: list(OPEN_ISSUE_STATES),
     )
     kind = DelimitedOrNormalList(StrEnumField(enum_class=IssueKind), load_default=None)
     location = LocationField(load_default=None)

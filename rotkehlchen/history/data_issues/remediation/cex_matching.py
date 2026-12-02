@@ -16,7 +16,7 @@ from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_checks import balances_match
 from rotkehlchen.history.data_issues.bucket_state import BucketKey, make_bucket_key
-from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.remediation.base import (
     BaseRemediationStrategy,
@@ -861,7 +861,7 @@ class CexOnchainMatchingStrategy(BaseRemediationStrategy):
 
         candidate_issues = DataIssuesManager(self.database).list_issues(DataIssuesFilterQuery.make(
             kinds=list(REMEDIATED_ISSUE_KINDS),
-            states=[IssueState.OPEN, IssueState.UNRESOLVED, IssueState.AUTO_REMEDIATING],
+            states=list(OPEN_ISSUE_STATES),
         ))
         affected_issue_ids: set[int] = set()
         for candidate_issue in candidate_issues:

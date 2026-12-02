@@ -2,7 +2,7 @@ import type { PaginationRequestPayload } from '@/modules/core/common/common-type
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
 import { logger } from '@/modules/core/common/logging/logging';
-import { type DataIssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
+import { IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 
 export const DecodingComparisonEvent = z.object({
   address: z.string().nullable().optional(),
@@ -79,10 +79,9 @@ export type AutoRemediationAttempt = z.infer<typeof AutoRemediationAttempt>;
  *
  * @remarks
  * Both `kind` and `payload` stay permissive: persisted rows from earlier or other backend versions
- * can carry legacy/unrecognized `kind` strings (e.g. `missing_cost_basis`, `missing_price`, or
- * retired kinds like `tracked_address_transfer`). Rejecting them here would fail the entire
- * `GET /data_issues` response and empty the inbox; unknown kinds fall back to humanized labels and
- * the generic description in `transforms.ts`.
+ * can carry legacy/unrecognized `kind` strings (e.g. retired kinds like `tracked_address_transfer`).
+ * Rejecting them here would fail the entire `GET /data_issues` response and empty the inbox;
+ * unknown kinds fall back to humanized labels and the generic description in `transforms.ts`.
  */
 export const DataIssue = z.object({
   asset: z.string().nullable(),
@@ -91,7 +90,7 @@ export const DataIssue = z.object({
   eventIdentifier: z.number().nullable().default(null),
   groupIdentifier: z.string().nullable().default(null),
   id: z.number(),
-  kind: z.string().min(1).transform((value): DataIssueKind => value),
+  kind: z.string().min(1),
   location: z.string(),
   locationLabel: z.string().nullable(),
   payload: z.record(z.string(), z.unknown()).default({}),

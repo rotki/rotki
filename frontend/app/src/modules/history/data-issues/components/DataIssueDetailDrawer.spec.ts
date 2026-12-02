@@ -405,4 +405,39 @@ describe('dataIssueDetailDrawer', () => {
     expect(wrapper.find('[data-testid="data-issue-related-event"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="data-issue-detail-retry"]').exists()).toBe(false);
   });
+
+  it('should render recorded payload entries for unknown kinds while omitting resolution metadata', () => {
+    const wrapper = createWrapper(createIssue({
+      kind: 'tracked_address_transfer',
+      payload: {
+        fromAddress: '0x1234',
+        metadata: { hop: 2 },
+        resolution: { note: 'handled' },
+        txCount: 3,
+      },
+    }));
+
+    const payloadList = wrapper.get('[data-testid="data-issue-fallback-payload"]');
+    expect(payloadList.text()).toContain('From address');
+    expect(payloadList.text()).toContain('0x1234');
+    expect(payloadList.text()).toContain('Metadata');
+    expect(payloadList.text()).toContain('{"hop":2}');
+    expect(payloadList.text()).toContain('Tx count');
+    expect(payloadList.text()).toContain('3');
+    expect(payloadList.text()).not.toContain('Resolution');
+  });
+
+  it('should omit the fallback payload list when an unknown kind has no displayable payload or when a describer matched', () => {
+    const emptyUnknown = createWrapper(createIssue({
+      kind: 'tracked_address_transfer',
+      payload: { resolution: { note: 'only resolution' } },
+    }));
+    expect(emptyUnknown.find('[data-testid="data-issue-fallback-payload"]').exists()).toBe(false);
+
+    const knownDescribed = createWrapper(createIssue({
+      kind: IssueKind.UNMATCHED_BRIDGE,
+      payload: { direction: 'deposit', eventIdentifier: 123, groupIdentifier: 'grp-1' },
+    }));
+    expect(knownDescribed.find('[data-testid="data-issue-fallback-payload"]').exists()).toBe(false);
+  });
 });

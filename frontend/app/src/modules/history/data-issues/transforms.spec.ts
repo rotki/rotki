@@ -251,7 +251,7 @@ describe('data-issues transforms', () => {
     });
 
     it('should fall back to an unknown description for unrecognized persisted issue kinds', () => {
-      const issue = createIssue({ kind: 'missing_cost_basis', payload: {} });
+      const issue = createIssue({ kind: 'tracked_address_transfer', payload: {} });
 
       const result = describeIssue(issue);
 

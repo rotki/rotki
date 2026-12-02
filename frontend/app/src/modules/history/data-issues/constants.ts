@@ -18,7 +18,7 @@ export enum IssueKind {
 
 /**
  * Known {@link IssueKind} values plus any legacy or future kind string stored in SQLite
- * (e.g. `missing_cost_basis`, `missing_price`, or retired kinds like `tracked_address_transfer`).
+ * (e.g. retired kinds like `tracked_address_transfer`).
  */
 export type DataIssueKind = IssueKind | (string & {});
 

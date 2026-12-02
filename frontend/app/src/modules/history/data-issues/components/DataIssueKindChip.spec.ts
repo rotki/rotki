@@ -18,10 +18,10 @@ describe('dataIssueKindChip', () => {
   it('should render humanized label and fallback icon for unrecognized persisted kinds', () => {
     const wrapper = mount(DataIssueKindChip, {
       global: { stubs: { RuiIcon: RuiIconStub } },
-      props: { kind: 'missing_cost_basis' },
+      props: { kind: 'tracked_address_transfer' },
     });
 
-    expect(wrapper.get('[data-testid="data-issue-kind-chip"]').text()).toContain('Missing cost basis');
+    expect(wrapper.get('[data-testid="data-issue-kind-chip"]').text()).toContain('Tracked address transfer');
     expect(wrapper.get('.rui-icon').text()).toBe('lu-circle-alert');
   });
 });

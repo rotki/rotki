@@ -2,11 +2,13 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { IssueDescription } from '@/modules/history/data-issues/types';
 import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import { toHumanReadable, toSnakeCase } from '@rotki/common';
 import { RuiButton, RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type RouteLocationRaw, useRouter } from 'vue-router';
+import { msg } from '@/message-key';
 import DataIssueBalanceMismatchSummary from '@/modules/history/data-issues/components/DataIssueBalanceMismatchSummary.vue';
 import DataIssueDescription from '@/modules/history/data-issues/components/DataIssueDescription.vue';
 import DataIssueInlineActions from '@/modules/history/data-issues/components/DataIssueInlineActions.vue';
@@ -28,11 +30,39 @@ const emit = defineEmits<{
 
 type Amount = IssueDescription['amounts'][string];
 
+interface PayloadEntry {
+  readonly key: string;
+  readonly label: string;
+  readonly value: string;
+}
+
+function formatPayloadValue(value: unknown): string {
+  if (typeof value === 'object' && value !== null)
+    return JSON.stringify(value);
+  return String(value);
+}
+
 const { t } = useI18n({ useScope: 'global' });
 const router = useRouter();
 
 const description = computed<IssueDescription>(() => describeIssue(issue));
 const negativeBalance = computed<NegativeBalanceValues | undefined>(() => negativeBalanceValues(issue));
+
+/**
+ * Recorded payload entries shown when no dedicated describer matched the issue, excluding
+ * `resolution` (rendered separately by `DataIssueAuditSection`).
+ */
+const fallbackPayloadEntries = computed<PayloadEntry[]>(() => {
+  if (get(description).messageKey !== msg.$t('data_issues.description.unknown'))
+    return [];
+  return Object.entries(issue.payload)
+    .filter(([key, value]) => key !== 'resolution' && value !== undefined)
+    .map(([key, value]) => ({
+      key,
+      label: toHumanReadable(toSnakeCase(key), 'sentence'),
+      value: formatPayloadValue(value),
+    }));
+});
 
 /** Balance mismatches and negative balances show their amounts as values; every other kind keeps its sentence. */
 const mismatch = computed<{ derived: Amount; observed: Amount; delta: Amount } | undefined>(() => {
@@ -86,6 +116,23 @@ async function goToRelatedEvent(): Promise<void> {
       tag="p"
       class="text-sm text-rui-text"
     />
+    <dl
+      v-if="fallbackPayloadEntries.length > 0"
+      class="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-md bg-rui-grey-50 dark:bg-rui-grey-900 p-2.5 text-xs"
+      data-testid="data-issue-fallback-payload"
+    >
+      <template
+        v-for="entry in fallbackPayloadEntries"
+        :key="entry.key"
+      >
+        <dt class="font-medium text-rui-text-secondary">
+          {{ entry.label }}
+        </dt>
+        <dd class="break-all font-mono text-rui-text">
+          {{ entry.value }}
+        </dd>
+      </template>
+    </dl>
     <DataIssueInlineActions
       :issue="issue"
       :active-action="activeAction"

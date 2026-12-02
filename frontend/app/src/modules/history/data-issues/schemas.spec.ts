@@ -129,7 +129,7 @@ describe('invalid event amount schema', () => {
           autoRemediationAttempts: [],
           createdAt: 1,
           id: 10,
-          kind: 'missing_cost_basis',
+          kind: 'tracked_address_transfer',
           location: 'ethereum',
           locationLabel: null,
           payload: {},
@@ -145,7 +145,7 @@ describe('invalid event amount schema', () => {
           autoRemediationAttempts: [],
           createdAt: 2,
           id: 11,
-          kind: 'missing_price',
+          kind: 'retired_legacy_kind',
           location: 'kraken',
           locationLabel: null,
           payload: {},
@@ -160,7 +160,7 @@ describe('invalid event amount schema', () => {
       entriesFound: 2,
     });
 
-    expect(parsed.entries.map(entry => entry.kind)).toEqual(['missing_cost_basis', 'missing_price']);
+    expect(parsed.entries.map(entry => entry.kind)).toEqual(['tracked_address_transfer', 'retired_legacy_kind']);
     expect(() => DataIssue.parse({
       asset: 'ETH',
       autoRemediationAttempts: [],
