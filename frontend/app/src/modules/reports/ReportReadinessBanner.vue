@@ -146,25 +146,6 @@ function toggleChecklist(): void {
   set(modelExpanded, !get(modelExpanded));
 }
 
-function setCollapseStyle(el: Element, maxHeight: string, opacity: string, reflow = false): void {
-  if (!(el instanceof HTMLElement))
-    return;
-  if (reflow)
-    el.getBoundingClientRect();
-  el.style.maxHeight = maxHeight;
-  el.style.opacity = opacity;
-}
-
-function onChecklistEnter(el: Element): void {
-  if (el instanceof HTMLElement)
-    setCollapseStyle(el, `${el.scrollHeight}px`, '1', true);
-}
-
-function onChecklistBeforeLeave(el: Element): void {
-  if (el instanceof HTMLElement)
-    setCollapseStyle(el, `${el.scrollHeight}px`, '1');
-}
-
 watch([() => startTs, () => endTs], () => {
   clearFailures();
 });
@@ -358,28 +339,37 @@ watch(openIssuesCount, (count) => {
         data-testid="report-readiness-action-failure"
       />
 
+      <!--
+        Animates the row track from 0fr to 1fr rather than to a measured height: the rows load after
+        the checklist opens, and a 1fr track follows them as they arrive instead of clipping them.
+      -->
       <Transition
-        enter-active-class="overflow-hidden transition-[max-height,opacity] duration-200 ease-out"
-        leave-active-class="overflow-hidden transition-[max-height,opacity] duration-200 ease-in"
-        @before-enter="setCollapseStyle($event, '0px', '0')"
-        @enter="onChecklistEnter($event)"
-        @after-enter="setCollapseStyle($event, '', '')"
-        @before-leave="onChecklistBeforeLeave($event)"
-        @leave="setCollapseStyle($event, '0px', '0', true)"
-        @after-leave="setCollapseStyle($event, '', '')"
+        enter-active-class="transition-[grid-template-rows,opacity] duration-200 ease-out [&>*]:overflow-hidden"
+        enter-from-class="grid-rows-[0fr] opacity-0"
+        enter-to-class="grid-rows-[1fr] opacity-100"
+        leave-active-class="transition-[grid-template-rows,opacity] duration-200 ease-in [&>*]:overflow-hidden"
+        leave-from-class="grid-rows-[1fr] opacity-100"
+        leave-to-class="grid-rows-[0fr] opacity-0"
       >
-        <ReportReadinessChecklist
+        <div
           v-if="modelExpanded && openIssuesCount > 0"
-          :active-request="activeRequest"
-          :succeeded-request="succeededRequest"
-          :groups="groupedIssues"
-          :loading="loading || issuesLoading"
-          :busy="actionBusy"
-          :error="issuesError"
-          :to-timestamp="periodEndSeconds"
-          @action="runRemediation($event)"
-          @retry="handleRefresh()"
-        />
+          class="grid"
+          data-testid="report-readiness-checklist-collapse"
+        >
+          <div class="min-h-0">
+            <ReportReadinessChecklist
+              :active-request="activeRequest"
+              :succeeded-request="succeededRequest"
+              :groups="groupedIssues"
+              :loading="loading || issuesLoading"
+              :busy="actionBusy"
+              :error="issuesError"
+              :to-timestamp="periodEndSeconds"
+              @action="runRemediation($event)"
+              @retry="handleRefresh()"
+            />
+          </div>
+        </div>
       </Transition>
     </div>
 
