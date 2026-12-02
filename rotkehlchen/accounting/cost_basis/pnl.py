@@ -4,6 +4,7 @@ from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
+from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.cache import DBCacheStatic
@@ -278,13 +279,7 @@ def query_realized_pnl(
     groups: dict[str | None, tuple[FVal, FVal, FVal, set[int], set[int]]] = {}
     all_unpriced_events: set[int] = set()
     with database.conn.read_ctx() as cursor:
-        stale_from_ts, last_processing_ts = database.get_static_caches(
-            cursor=cursor,
-            names=(
-                DBCacheStatic.STALE_COST_BASIS_FROM_TS,
-                DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
-            ),
-        )
+        is_stale = get_unprocessed_from_ts(cursor=cursor, database=database) is not None
         method = database.get_settings(cursor).cost_basis_method.serialize()
         for group_key, realized_pnl, taxfree_pnl, basis_removed, event_identifier in cursor.execute(  # noqa: E501
             f'SELECT {"NULL" if group_by is None else GROUP_KEY_SQL[group_by]}, '
@@ -330,7 +325,6 @@ def query_realized_pnl(
             bindings=bindings,
         )
 
-    stale = stale_from_ts is not None or last_processing_ts is None
     open_issues_count = sum(open_issues_by_kind.values())
     num_unpriced_events = len(all_unpriced_events)
     return {
@@ -349,11 +343,11 @@ def query_realized_pnl(
             groups.items(),
             key=lambda item: item[0] or '',
         )],
-        'stale': stale,
+        'stale': is_stale,
         'method': method,
         'report_readiness': {
-            'ready': (not stale) and open_issues_count == 0,
-            'stale': stale,
+            'ready': (not is_stale) and open_issues_count == 0,
+            'stale': is_stale,
             'open_issues_count': open_issues_count,
             'open_issues_by_kind': open_issues_by_kind,
             'num_unpriced_events': num_unpriced_events,
@@ -366,10 +360,12 @@ def query_realized_pnl(
 def get_unprocessed_from_ts(
         cursor: DBCursor,
         database: DBHandler,
+        collections_revision: str | None = None,
 ) -> TimestampMS | None:
     """The timestamp from which events still need cost basis processing, or None if none do.
 
-    Includes the progress of an unfinished pass while nothing has changed since it started.
+    Includes the progress of an unfinished pass while nothing has changed since it started, as
+    well as any matched-transfer invalidation caused by GlobalDB asset collection changes.
     """
     (
         stale_from_ts,
@@ -398,6 +394,17 @@ def get_unprocessed_from_ts(
         pass_modification_ts == (modification_ts or '0')
     ):
         unprocessed_from_ts = max(unprocessed_from_ts, int(pass_processed_ts))
+
+    if unprocessed_from_ts != 0 and (collections_stale_from_ts := get_collections_stale_from_ts(
+        cursor=cursor,
+        database=database,
+        collections_revision=collections_revision,
+    )) is not None:
+        unprocessed_from_ts = (
+            int(collections_stale_from_ts)
+            if unprocessed_from_ts is None
+            else min(unprocessed_from_ts, int(collections_stale_from_ts))
+        )
 
     return None if unprocessed_from_ts is None else TimestampMS(unprocessed_from_ts)
 

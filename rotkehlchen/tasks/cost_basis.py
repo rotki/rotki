@@ -16,22 +16,31 @@ of the PnL report are not applied.
 import json
 import logging
 import time
+from contextlib import contextmanager
 from itertools import starmap
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
-from rotkehlchen.accounting.cost_basis.eth2 import (
-    Eth2StakingCostBasis,
-    validator_eth2_bucket,
-)
+from rotkehlchen.accounting.cost_basis.eth2 import Eth2StakingCostBasis, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.lots import (
     BasisSource,
     BucketLots,
     ConsumedLot,
     CostBasisDirection,
-    Lot,
+)
+from rotkehlchen.accounting.cost_basis.matched_transfers import (
+    AssetMovementMatches,
+    MatchedTransferState,
+    get_global_collections_revision,
+    get_or_load_asset_movement_matches,
 )
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules as _Rules
+from rotkehlchen.accounting.cost_basis.swap_lookahead import (
+    IgnoredAwarePairLookup,
+    event_buckets,
+    pair_treatment,
+    resolve_pair_lookahead,
+)
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -46,10 +55,8 @@ from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.constants import HistoryEventLinkType
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
@@ -100,7 +107,7 @@ from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
 
     from rotkehlchen.accounting.cost_basis.lots import SpendResult
     from rotkehlchen.assets.asset import Asset
@@ -146,6 +153,14 @@ COST_BASIS_ISSUE_KINDS: Final = (
     IssueKind.MISSING_COST_BASIS,
     IssueKind.INCOMPLETE_SWAP,
 )
+BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
+
+
+class _PendingBasisTransfer(NamedTuple):
+    """Lots debited at a basis transfer's OUT leg, waiting in transit for its IN leg."""
+    transit_bucket: Bucket
+    destination: Bucket
+    move_amount: FVal
 
 
 class _CostBasisInterruption(NamedTuple):
@@ -263,15 +278,18 @@ class _CostBasisPass:
             stored_basis: dict[int, FVal],
             tracked_eth_accounts: set[str] | None = None,
             validator_types: dict[int, ValidatorType] | None = None,
-            matched_spend_to_receive: dict[int, int] | None = None,
+            ignored_asset_ids: set[str] | None = None,
+            asset_movement_matches: AssetMovementMatches | None = None,
+            confirmed_standalone_ids: set[int] | None = None,
     ) -> None:
         self.settings = settings
         self.rules = rules
         self.from_ts = from_ts
         self.stored_basis = stored_basis
         self.tracked_eth_accounts = tracked_eth_accounts
-        self.matched_spend_to_receive: dict[int, int] = (
-            {} if matched_spend_to_receive is None else matched_spend_to_receive
+        self.ignored_asset_ids: set[str] = set() if ignored_asset_ids is None else ignored_asset_ids  # noqa: E501
+        self._confirmed_standalone_ids: set[int] = (
+            set() if confirmed_standalone_ids is None else confirmed_standalone_ids
         )
         self.method = settings.cost_basis_method.serialize()
         self.profit_currency = settings.main_currency.resolve_to_asset_with_oracles()
@@ -287,11 +305,47 @@ class _CostBasisPass:
         # What a swap gives to each of its sides, keyed by the identifier of the side's event.
         self._swap_basis: dict[int, tuple[FVal, BasisSource]] = {}
         self._swap_proceeds: dict[int, tuple[FVal | None, bool, bool]] = {}
-        # The receiving side of a basis transfer, which is applied along with its other side.
-        self._basis_transfer_receives: set[int] = set()
-        # Lots extracted from the spend leg of a matched exchange transfer, keyed by receive id.
-        self._pending_matched_transfers: dict[int, tuple[FVal, list[ConsumedLot]]] = {}
+        # Basis-transfer lots debited at the outgoing leg and held in transit until the
+        # receiving leg is applied, keyed by the receiving event's identifier.
+        self._pending_basis_transfers: dict[int, _PendingBasisTransfer] = {}
+        # Receiving and fee legs already claimed by an applied swap or basis transfer (including
+        # non-stale replays where `_price_swap` is skipped), so ignored OUT legs cannot steal them.
+        self._claimed_pair_ids: set[int] = set()
+        # Surviving legs of a swap or basis-transfer group skipped due to an ignored asset.
+        self._skipped_event_ids: set[int] = set()
+        self._current_lot_order: int | None = None
         self.eth2 = Eth2StakingCostBasis(host=self, validator_types=validator_types)
+        self.matched_transfers = MatchedTransferState(
+            host=self,
+            matches=asset_movement_matches,
+        )
+
+    def is_event_suppressed(self, event_id: int) -> bool:
+        return event_id in self._skipped_event_ids
+
+    def extra_touched_buckets(self, event: HistoryBaseEntry) -> Sequence[Bucket]:
+        return self.eth2.extra_touched_buckets(event)
+
+    def reserve_lot_order(self, event: HistoryBaseEntry) -> int:
+        if self._current_lot_order is not None:
+            return self._current_lot_order
+        return self.lots.reserve_order(self.eth2.lot_order_slots(event))
+
+    @contextmanager
+    def with_lot_order(self, order: int | None) -> Generator[None]:
+        prev_lot_order = self._current_lot_order
+        self._current_lot_order = order
+        try:
+            yield
+        finally:
+            self._current_lot_order = prev_lot_order
+
+    def next_lot_order(self) -> int | None:
+        """Return and advance the reserved lot order slot for the current replayed event."""
+        if (order := self._current_lot_order) is None:
+            return None
+        self._current_lot_order = order + 1
+        return order
 
     def record_issue(
             self,
@@ -573,6 +627,7 @@ class _CostBasisPass:
                 amount=unknown_amount * ratio,
                 basis_per_unit=ZERO,
                 timestamp=ts_ms_to_sec(received.timestamp),
+                order=self.next_lot_order(),
             )
         basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
         return lot_ids, basis
@@ -642,7 +697,8 @@ class _CostBasisPass:
             issue_bucket=row_source,
         )
 
-        if not (in_is_stale := self.from_ts is None or received.timestamp >= self.from_ts):
+        in_is_stale = self.from_ts is None or received.timestamp >= self.from_ts
+        if not is_stale and not in_is_stale:
             return
 
         if is_stale:
@@ -798,6 +854,7 @@ class _CostBasisPass:
             amount=event.amount,
             basis_per_unit=basis,
             timestamp=timestamp,
+            order=self.next_lot_order(),
         )
         if is_stale:
             if swap_basis is None and basis_source == BasisSource.ZERO_COST:
@@ -824,7 +881,7 @@ class _CostBasisPass:
                 is_taxable=taxable,
             )
 
-    def _spend(
+    def spend(
             self,
             event: HistoryBaseEntry,
             bucket: Bucket,
@@ -893,71 +950,6 @@ class _CostBasisPass:
             post_spend_basis_remaining=self.lots.basis_remaining(bucket),
             is_taxable=counts_cost_basis or count_entire_amount_spend,
         )
-
-    def _apply_matched_transfer_spend(
-            self,
-            event: HistoryBaseEntry,
-            source: Bucket,
-            receive_id: int,
-            is_stale: bool,
-    ) -> None:
-        """Extract lots on the spend leg of a matched exchange transfer into transit storage."""
-        moved = self.lots.extract(
-            source=source,
-            asset=event.asset,
-            amount=event.amount,
-            event=event,
-        )
-        covered = sum((entry.amount for entry in moved), start=ZERO)
-        basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
-        self._pending_matched_transfers[receive_id] = (event.amount, moved)
-        if not is_stale:
-            return
-
-        if event.amount - covered > ZERO:
-            self.record_missing_cost_basis(
-                event=event,
-                bucket=source,
-                requested_amount=event.amount,
-                covered_amount=covered,
-            )
-        self.add_row(
-            event=event,
-            bucket=source,
-            direction=CostBasisDirection.SPEND,
-            lots_consumed=[entry.serialize() for entry in moved],
-            realized_pnl=ZERO,
-            basis_removed=basis,
-            post_spend_basis_remaining=self.lots.basis_remaining(source),
-            is_taxable=False,
-        )
-
-    def _apply_matched_transfer_receive(
-            self,
-            event: HistoryBaseEntry,
-            destination: Bucket,
-            is_stale: bool,
-    ) -> None:
-        """Deposit lots buffered by the matched exchange transfer's spend leg into destination."""
-        assert event.identifier is not None
-        spend_amount, moved = self._pending_matched_transfers.pop(event.identifier)
-        lot_ids, basis = self._deposit_moved_lots(
-            destination=destination,
-            moved=moved,
-            source_amount=spend_amount,
-            dest_amount=event.amount,
-            received=event,
-        )
-        if is_stale:
-            self.add_row(
-                event=event,
-                bucket=destination,
-                direction=CostBasisDirection.RECEIVE,
-                lot_created_id=','.join(lot_ids),
-                basis_per_unit=basis / event.amount,
-                basis_source=BasisSource.TRANSFER_IN,
-                is_taxable=False,
-            )
 
     def _apply_fiat_event(
             self,
@@ -1051,12 +1043,14 @@ class _CostBasisPass:
             is_stale: bool,
             treat_eth2_as_eth: bool,
     ) -> bool:
-        """Carry the basis from what the event gives to what the next event receives for it.
+        """Debit the outgoing leg of a basis transfer into transit until its receiving leg runs.
 
         Returns False if the events are not a single-bucket spend and receive, in which case
-        each is left to be applied on its own. Asset normalization can put both in one bucket.
+        each is left to be applied on its own. Keeping the lots in transit until `in_event` is
+        applied ensures intervening events on the destination bucket cannot consume basis from
+        the future receipt.
         """
-        assert in_event.identifier is not None
+        assert event.identifier is not None and in_event.identifier is not None
         if len(out_buckets) != 1 or in_event.asset.is_fiat():
             return False
 
@@ -1070,27 +1064,134 @@ class _CostBasisPass:
         ):
             return False
 
-        self._basis_transfer_receives.add(in_event.identifier)
-        self.transfer(
-            event=event,
-            source=out_buckets[0][0],
-            destination=in_buckets[0][0],
-            is_stale=is_stale,
-            in_event=in_event,
+        source = out_buckets[0][0]
+        destination = in_buckets[0][0]
+        transit = Bucket(
+            location=BASIS_TRANSFER_TRANSIT_LOCATION,
+            location_label=f'{event.identifier}->{in_event.identifier}',
+            protocol=None,
+            asset='transit',
         )
+        moved = self.lots.transfer(
+            source=source,
+            destination=transit,
+            asset=event.asset,
+            amount=event.amount,
+            event=event,
+        )
+        self._pending_basis_transfers[in_event.identifier] = _PendingBasisTransfer(
+            transit_bucket=transit,
+            destination=destination,
+            move_amount=event.amount,
+        )
+        self._claimed_pair_ids.add(in_event.identifier)
+        if is_stale:
+            basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
+            self.add_row(
+                event=event,
+                bucket=source,
+                direction=CostBasisDirection.SPEND,
+                lots_consumed=[entry.serialize() for entry in moved],
+                realized_pnl=ZERO,
+                basis_removed=basis,
+                post_spend_basis_remaining=self.lots.basis_remaining(source),
+            )
         return True
+
+    def _complete_basis_transfer_in(
+            self,
+            event: HistoryBaseEntry,
+            pending: _PendingBasisTransfer,
+            is_stale: bool,
+    ) -> None:
+        """Credit the destination bucket with lots held in transit from the basis transfer OUT."""
+        transit = pending.transit_bucket
+        if pending.destination in self.blocked_buckets:
+            self.lots.drop_bucket(transit)
+            return
+
+        _moved, lot_ids, basis = self.move_lots(
+            event=event,
+            source=transit,
+            destination=pending.destination,
+            move_amount=pending.move_amount,
+            dest_amount=event.amount,
+            received=event,
+        )
+        self.lots.drop_bucket(transit)
+        if is_stale:
+            self.add_row(
+                event=event,
+                bucket=pending.destination,
+                direction=CostBasisDirection.RECEIVE,
+                lot_created_id=','.join(lot_ids),
+                basis_per_unit=basis / event.amount,
+                basis_source=BasisSource.TRANSFER_IN,
+            )
 
     @property
     def has_pending_pair(self) -> bool:
-        """Whether the last applied event left state for the event after it.
+        """Whether the last applied event left state for an event after it.
 
-        That state is what pairs the two sides of a swap or of a basis transfer.
+        That state is what pairs the two sides of a swap, a basis transfer, an ignored
+        swap/basis-transfer group, or an IN leg of a match waiting for its OUT leg.
         """
         return (
             len(self._swap_basis) != 0 or
             len(self._swap_proceeds) != 0 or
-            len(self._basis_transfer_receives) != 0
+            len(self._pending_basis_transfers) != 0 or
+            len(self._claimed_pair_ids) != 0 or
+            len(self._skipped_event_ids) != 0 or
+            self.matched_transfers.has_pending
         )
+
+    @property
+    def earliest_deferred_ts(self) -> TimestampMS | None:
+        """Earliest timestamp of any deferred reverse-timestamp receipt or waiting event."""
+        return self.matched_transfers.earliest_deferred_ts
+
+    def _should_skip_ignored_group(
+            self,
+            event: HistoryBaseEntry,
+            next_event: HistoryBaseEntry,
+            treatment: TxAccountingTreatment,
+            swap_fee_events: Sequence[HistoryBaseEntry],
+    ) -> bool:
+        """Skip the whole swap or basis-transfer group when any leg uses an ignored asset."""
+        if len(self.ignored_asset_ids) == 0:
+            return False
+
+        assert next_event.identifier is not None
+        if (
+            next_event.identifier in self._claimed_pair_ids or
+            next_event.identifier in self._swap_basis or
+            next_event.identifier in self._pending_basis_transfers
+        ):
+            return False
+
+        is_swap = treatment != TxAccountingTreatment.BASIS_TRANSFER
+        if is_swap and any(
+            fee.identifier in self._claimed_pair_ids or fee.identifier in self._swap_proceeds
+            for fee in swap_fee_events
+        ):
+            return False
+
+        if not (
+            event.asset.identifier in self.ignored_asset_ids or
+            next_event.asset.identifier in self.ignored_asset_ids or
+            (
+                is_swap and
+                any(fee.asset.identifier in self.ignored_asset_ids for fee in swap_fee_events)
+            )
+        ):
+            return False
+
+        self._skipped_event_ids.add(next_event.identifier)
+        if is_swap:
+            for fee in swap_fee_events:
+                assert fee.identifier is not None
+                self._skipped_event_ids.add(fee.identifier)
+        return True
 
     def serialize_checkpoint(self, events_since_interval: int = 0) -> str:
         """The state of the pass that a later pass can resume from, see `restore_checkpoint`.
@@ -1106,16 +1207,6 @@ class _CostBasisPass:
             'buckets': [[list(bucket), state] for bucket, state in buckets],
             'blocked_buckets': [list(bucket) for bucket in self.blocked_buckets],
             'invalid_amount_event_ids': list(self.invalid_amount_event_ids),
-            'pending_matched_transfers': {
-                str(receive_id): [
-                    str(spend_amount),
-                    [
-                        [entry.lot.serialize_state(), str(entry.amount), str(entry.basis_per_unit)]
-                        for entry in moved
-                    ],
-                ]
-                for receive_id, (spend_amount, moved) in self._pending_matched_transfers.items()
-            },
             'events_since_interval': events_since_interval,
             **self.eth2.serialize_state(),
         }, separators=(',', ':'))
@@ -1135,23 +1226,6 @@ class _CostBasisPass:
         )
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
-        self._pending_matched_transfers = {
-            int(receive_id): (
-                FVal(spend_amount),
-                [
-                    ConsumedLot(
-                        lot=Lot.from_state(lot_state),
-                        amount=FVal(amount),
-                        basis_per_unit=FVal(basis_per_unit),
-                        taxable=False,
-                    )
-                    for lot_state, amount, basis_per_unit in moved_entries
-                ],
-            )
-            for receive_id, (spend_amount, moved_entries) in state.get(
-                'pending_matched_transfers', {},
-            ).items()
-        }
         self.eth2.restore_state(state)
         return int(state.get('events_since_interval', 0))
 
@@ -1161,23 +1235,69 @@ class _CostBasisPass:
             next_event: HistoryBaseEntry | None,
             treat_eth2_as_eth: bool,
             swap_fee_events: Sequence[HistoryBaseEntry] = (),
+            *,
+            lot_order: int | None = None,
     ) -> None:
         """Apply the event to the lots of the buckets it affects.
 
-        Afterwards only the next event (and swap fee events) can have pairing state left, see
-        `has_pending_pair`. May raise NoPriceForGivenTimestamp or RemoteError if the price oracles
-        are rate limited or fail transiently.
+        Afterwards only the next event (and swap fee events), or the OUT legs a matched IN leg
+        waits for, can have pairing state left, see `has_pending_pair`. May raise
+        NoPriceForGivenTimestamp or RemoteError if the price oracles are rate limited or fail
+        transiently.
         """
-        self._apply(
-            event=event,
-            next_event=next_event,
-            treat_eth2_as_eth=treat_eth2_as_eth,
-            swap_fee_events=swap_fee_events,
-        )
-        if event.identifier is not None:  # a side that is not applied leaves its pairing state
-            self._swap_basis.pop(event.identifier, None)
+        with self.with_lot_order(lot_order):
+            if event.identifier is None:
+                return
+
+            precomputed: tuple[
+                Sequence[tuple[Bucket, EventDirection]],
+                BaseEventSettings | None,
+                TxAccountingTreatment | None,
+            ] | None = None
+            if (
+                self.matched_transfers.has_deferred_state and
+                not self.is_event_suppressed(event.identifier)
+            ):
+                bucket_directions = event_buckets(event, treat_eth2_as_eth)
+                rule = self.rules.get(event)
+                next_buckets = (
+                    () if next_event is None else event_buckets(next_event, treat_eth2_as_eth)
+                )
+                treatment = pair_treatment(
+                    event=event,
+                    next_event=next_event,
+                    rule=rule,
+                    bucket_directions=bucket_directions,
+                    next_buckets=next_buckets,
+                )
+                if self.matched_transfers.maybe_defer_event(
+                    event=event,
+                    next_event=next_event,
+                    treat_eth2_as_eth=treat_eth2_as_eth,
+                    swap_fee_events=swap_fee_events,
+                    bucket_directions=bucket_directions,
+                    next_buckets=next_buckets,
+                    treatment=treatment,
+                ):
+                    return
+                precomputed = (bucket_directions, rule, treatment)
+
+            self._apply(
+                event=event,
+                next_event=next_event,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                swap_fee_events=swap_fee_events,
+                precomputed=precomputed,
+            )
+            self._swap_basis.pop(event.identifier, None)  # left by a side that was not applied
             self._swap_proceeds.pop(event.identifier, None)
-            self._pending_matched_transfers.pop(event.identifier, None)
+            if (leftover := self._pending_basis_transfers.pop(event.identifier, None)) is not None:
+                self.lots.drop_bucket(leftover.transit_bucket)
+            self._claimed_pair_ids.discard(event.identifier)
+            self.matched_transfers.on_event_applied(
+                event=event,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+            )
 
     def _apply(
             self,
@@ -1185,26 +1305,74 @@ class _CostBasisPass:
             next_event: HistoryBaseEntry | None,
             treat_eth2_as_eth: bool,
             swap_fee_events: Sequence[HistoryBaseEntry] = (),
+            *,
+            precomputed: tuple[
+                Sequence[tuple[Bucket, EventDirection]],
+                BaseEventSettings | None,
+                TxAccountingTreatment | None,
+            ] | None = None,
     ) -> None:
         if event.identifier is None:
             return
 
-        if self.eth2.handle_informational_event(event):
+        if event.identifier in self._skipped_event_ids:
+            self._skipped_event_ids.remove(event.identifier)
+            return
+
+        if (
+            event.asset.identifier not in self.ignored_asset_ids and
+            self.eth2.handle_informational_event(event)
+        ):
             return
 
         if event.amount == ZERO:
             return
 
-        if event.identifier in self._basis_transfer_receives:
-            self._basis_transfer_receives.remove(event.identifier)
+        is_stale = self.from_ts is None or event.timestamp >= self.from_ts
+        if (
+            pending_transfer := self._pending_basis_transfers.pop(event.identifier, None)
+        ) is not None:
+            self._complete_basis_transfer_in(
+                event=event,
+                pending=pending_transfer,
+                is_stale=is_stale,
+            )
             return
 
         timestamp = ts_ms_to_sec(event.timestamp)
-        is_stale = self.from_ts is None or event.timestamp >= self.from_ts
-        bucket_directions = (
-            [] if event.asset.is_fiat()
-            else Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
-        )
+        if precomputed is not None:
+            bucket_directions, rule, treatment = precomputed
+        else:
+            bucket_directions = event_buckets(event, treat_eth2_as_eth)
+            rule = self.rules.get(event)
+            next_buckets = (
+                () if next_event is None else event_buckets(next_event, treat_eth2_as_eth)
+            )
+            treatment = pair_treatment(
+                event=event,
+                next_event=next_event,
+                rule=rule,
+                bucket_directions=bucket_directions,
+                next_buckets=next_buckets,
+            )
+        if treatment is not None:
+            assert next_event is not None
+            if (
+                event.identifier in self._confirmed_standalone_ids or
+                (next_event.identifier is not None and next_event.identifier in self._confirmed_standalone_ids)  # noqa: E501
+            ):
+                treatment = None
+            elif self._should_skip_ignored_group(
+                event=event,
+                next_event=next_event,
+                treatment=treatment,
+                swap_fee_events=swap_fee_events,
+            ):
+                return
+
+        if event.asset.identifier in self.ignored_asset_ids:
+            return
+
         if event.amount < ZERO:
             for bucket, _direction in bucket_directions:
                 if bucket not in self.blocked_buckets:
@@ -1228,16 +1396,10 @@ class _CostBasisPass:
                 self.blocked_buckets.add(validator_eth2_bucket(event.validator_index))
             return
 
-        rule = self.rules.get(event)
-        if (
-            rule is not None and
-            rule.accounting_treatment is not None and
-            next_event is not None and
-            next_event.identifier is not None and
-            next_event.group_identifier == event.group_identifier and
-            next_event.amount > ZERO
-        ):
-            if rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER:
+        if treatment is not None:
+            assert next_event is not None and next_event.identifier is not None
+            assert rule is not None
+            if treatment == TxAccountingTreatment.BASIS_TRANSFER:
                 if self._maybe_transfer_basis(
                     event=event,
                     in_event=next_event,
@@ -1246,29 +1408,24 @@ class _CostBasisPass:
                     treat_eth2_as_eth=treat_eth2_as_eth,
                 ):
                     return
-            elif (
-                (
+            else:
+                self._claimed_pair_ids.add(next_event.identifier)
+                for fee in swap_fee_events:
+                    assert fee.identifier is not None
+                    self._claimed_pair_ids.add(fee.identifier)
+                if (
                     self.from_ts is None or
                     next_event.timestamp >= self.from_ts or
                     any(fee.timestamp >= self.from_ts for fee in swap_fee_events)
-                ) and
-                _swap_leg_direction(event, bucket_directions) == EventDirection.OUT and
-                _swap_leg_direction(
-                    next_event,
-                    [] if next_event.asset.is_fiat() else Bucket.from_event(
-                        event=next_event,
+                ):
+                    self._price_swap(
+                        out_event=event,
+                        in_event=next_event,
+                        fee_events=swap_fee_events,
+                        timestamp=timestamp,
+                        is_taxable=rule.taxable,
                         treat_eth2_as_eth=treat_eth2_as_eth,
-                    ),
-                ) == EventDirection.IN
-            ):
-                self._price_swap(
-                    out_event=event,
-                    in_event=next_event,
-                    fee_events=swap_fee_events,
-                    timestamp=timestamp,
-                    is_taxable=rule.taxable,
-                    treat_eth2_as_eth=treat_eth2_as_eth,
-                )
+                    )
 
         if event.asset.is_fiat():
             self._apply_fiat_event(
@@ -1284,18 +1441,32 @@ class _CostBasisPass:
 
         if len(bucket_directions) == 1:
             bucket, direction = bucket_directions[0]
+            if (match := self.matched_transfers.get_match(event.identifier)) is not None:
+                if direction == EventDirection.OUT:
+                    self.matched_transfers.apply_out(
+                        event=event,
+                        source=bucket,
+                        match=match,
+                        timestamp=timestamp,
+                        is_stale=is_stale,
+                        rule=rule,
+                        treat_eth2_as_eth=treat_eth2_as_eth,
+                    )
+                else:
+                    self.matched_transfers.apply_in(
+                        event=event,
+                        destination=bucket,
+                        match=match,
+                        timestamp=timestamp,
+                        is_stale=is_stale,
+                        rule=rule,
+                    )
+                return
+
             if bucket in self.blocked_buckets:
                 return
 
             if direction == EventDirection.IN:
-                if event.identifier in self._pending_matched_transfers:
-                    self._apply_matched_transfer_receive(
-                        event=event,
-                        destination=bucket,
-                        is_stale=is_stale,
-                    )
-                    return
-
                 if (
                     isinstance(event, EthBlockEvent | EthWithdrawalEvent) and
                     self.tracked_eth_accounts is not None and
@@ -1323,15 +1494,8 @@ class _CostBasisPass:
                     )
                 else:
                     self.receive(event, bucket, timestamp, is_stale, rule)
-            elif (receive_id := self.matched_spend_to_receive.get(event.identifier)) is not None:
-                self._apply_matched_transfer_spend(
-                    event=event,
-                    source=bucket,
-                    receive_id=receive_id,
-                    is_stale=is_stale,
-                )
             else:
-                self._spend(event, bucket, timestamp, is_stale, rule)
+                self.spend(event, bucket, timestamp, is_stale, rule)
             return
 
         source = next((b for b, d in bucket_directions if d == EventDirection.OUT), None)
@@ -1365,12 +1529,16 @@ def _write_rows(
         rows: list[CostBasisRow],
         from_ts: TimestampMS | None,
         first_batch_written: bool,
+        match_snapshot: str | None,
+        collections_revision: str | None,
 ) -> None:
     """Write a batch of rows, dropping the rows that are being replaced on the first write.
 
     The delete is what keeps a pass idempotent. The unique constraint of the table can not,
     since SQLite treats the NULL location labels and protocols of two rows as distinct. The
     checkpoints after `from_ts` hold lots that the stale events may change, and go with them.
+    The asset movement matches and global asset collection revision the rewritten rows are
+    computed with replace the stored ones along with them.
     """
     if not first_batch_written:
         if from_ts is None:
@@ -1386,6 +1554,23 @@ def _write_rows(
                 'DELETE FROM cost_basis_checkpoints WHERE timestamp > ?',
                 (from_ts,),
             )
+        stale_floor = 0 if from_ts is None else from_ts
+        write_cursor.execute(
+            'INSERT INTO key_value_cache(name, value) VALUES (?, ?) '
+            'ON CONFLICT(name) DO UPDATE SET value = excluded.value '
+            'WHERE CAST(key_value_cache.value AS INTEGER) > CAST(excluded.value AS INTEGER)',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value, str(stale_floor)),
+        )
+        if match_snapshot is not None:
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
+                (DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT.value, match_snapshot),
+            )
+        if collections_revision is not None:
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
+                (DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION.value, collections_revision),
+            )
 
     write_cursor.executemany(
         'INSERT OR REPLACE INTO event_cost_basis(event_identifier, location, location_label, '
@@ -1395,29 +1580,6 @@ def _write_rows(
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         rows,
     )
-
-
-def _collect_swap_fee_events(
-        events: Sequence[HistoryBaseEntry],
-        out_idx: int,
-) -> list[HistoryBaseEntry]:
-    """Collect fee events immediately following the (out, in) pair of a swap group."""
-    out_event = events[out_idx]
-    fee_events: list[HistoryBaseEntry] = []
-    fee_idx = out_idx + 2
-    while fee_idx < len(events):
-        candidate = events[fee_idx]
-        if (
-            candidate.group_identifier != out_event.group_identifier or
-            candidate.event_type != out_event.event_type or
-            candidate.event_subtype != HistoryEventSubType.FEE or
-            getattr(candidate, 'counterparty', None) == CPT_GAS
-        ):
-            break
-        if candidate.identifier is not None and candidate.amount > ZERO:
-            fee_events.append(candidate)
-        fee_idx += 1
-    return fee_events
 
 
 def _write_checkpoint(
@@ -1620,52 +1782,66 @@ def _partition_group_slices(
             rule.accounting_treatment in {
                 TxAccountingTreatment.SWAP,
                 TxAccountingTreatment.BASIS_TRANSFER,
-            } and
-            idx + 1 < total and
-            group_events[idx + 1].amount > ZERO
+            }
         ):
-            next_ev = group_events[idx + 1]
-            out_dirs = (
-                [] if event.asset.is_fiat()
-                else Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
-            )
-            in_dirs = (
-                [] if next_ev.asset.is_fiat()
-                else Bucket.from_event(event=next_ev, treat_eth2_as_eth=treat_eth2_as_eth)
-            )
-            if rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER:
-                if (
-                    not event.asset.is_fiat() and
-                    not next_ev.asset.is_fiat() and
-                    len(out_dirs) == 1 and
-                    len(in_dirs) == 1 and
-                    out_dirs[0][1] == EventDirection.OUT and
-                    in_dirs[0][1] == EventDirection.IN
-                ):
-                    basis_transfer_slices.append([event, next_ev])
-                    claimed_indices.update((idx, idx + 1))
-                    idx += 2
-                    continue
-            elif (
-                _swap_leg_direction(event, out_dirs) == EventDirection.OUT and
-                _swap_leg_direction(next_ev, in_dirs) == EventDirection.IN
+            next_idx = idx + 1
+            while (
+                next_idx < total and
+                group_events[next_idx].event_type == HistoryEventType.INFORMATIONAL and
+                group_events[next_idx].event_subtype == HistoryEventSubType.APPROVE
             ):
-                slice_events = [event, next_ev]
-                claimed_indices.update((idx, idx + 1))
-                fee_idx = idx + 2
-                while (
-                    fee_idx < total and
-                    group_events[fee_idx].event_type == event.event_type and
-                    group_events[fee_idx].event_subtype == HistoryEventSubType.FEE and
-                    getattr(group_events[fee_idx], 'counterparty', None) != CPT_GAS
+                next_idx += 1
+            if next_idx < total and group_events[next_idx].amount > ZERO:
+                next_ev = group_events[next_idx]
+                out_dirs = (
+                    [] if event.asset.is_fiat()
+                    else Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+                )
+                in_dirs = (
+                    [] if next_ev.asset.is_fiat()
+                    else Bucket.from_event(event=next_ev, treat_eth2_as_eth=treat_eth2_as_eth)
+                )
+                if rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER:
+                    if (
+                        not event.asset.is_fiat() and
+                        not next_ev.asset.is_fiat() and
+                        len(out_dirs) == 1 and
+                        len(in_dirs) == 1 and
+                        out_dirs[0][1] == EventDirection.OUT and
+                        in_dirs[0][1] == EventDirection.IN
+                    ):
+                        basis_transfer_slices.append([event, next_ev])
+                        claimed_indices.update((idx, next_idx))
+                        idx = next_idx + 1
+                        continue
+                elif (
+                    _swap_leg_direction(event, out_dirs) == EventDirection.OUT and
+                    _swap_leg_direction(next_ev, in_dirs) == EventDirection.IN
                 ):
-                    if group_events[fee_idx].amount > ZERO:
-                        slice_events.append(group_events[fee_idx])
-                    claimed_indices.add(fee_idx)
-                    fee_idx += 1
-                swap_slices.append(slice_events)
-                idx = fee_idx
-                continue
+                    slice_events = [event, next_ev]
+                    claimed_indices.update((idx, next_idx))
+                    fee_idx = next_idx + 1
+                    while fee_idx < total:
+                        candidate = group_events[fee_idx]
+                        if (
+                            candidate.event_type == HistoryEventType.INFORMATIONAL and
+                            candidate.event_subtype == HistoryEventSubType.APPROVE
+                        ):
+                            fee_idx += 1
+                            continue
+                        if (
+                            candidate.event_type != event.event_type or
+                            candidate.event_subtype != HistoryEventSubType.FEE or
+                            getattr(candidate, 'counterparty', None) == CPT_GAS
+                        ):
+                            break
+                        if candidate.amount > ZERO:
+                            slice_events.append(candidate)
+                        claimed_indices.add(fee_idx)
+                        fee_idx += 1
+                    swap_slices.append(slice_events)
+                    idx = fee_idx
+                    continue
         idx += 1
 
     unpaired_swap_indices = [
@@ -1704,16 +1880,15 @@ def _handle_ignored_swap_slice(
         standalone_resolutions: _StandaloneSwapResolutions,
         treat_eth2_as_eth: bool,
         cost_basis_pass: _CostBasisPass,
-        skip_event_ids: set[int],
+        confirmed_standalone_ids: set[int],
 ) -> bool:
-    """Handle ignored assets in a swap slice; return True if any leg was ignored."""
+    """Detect ignored-asset INCOMPLETE_SWAP issues; return True if any leg was ignored."""
     ignored_legs = [ev for ev in slice_events if ev.asset.identifier in ignored_asset_ids]
     if len(ignored_legs) == 0:
         return False
 
     active_legs = [ev for ev in slice_events if ev.asset.identifier not in ignored_asset_ids]
     if len(active_legs) == 0:
-        skip_event_ids.update(ev.identifier for ev in slice_events if ev.identifier is not None)
         return True
 
     candidate = _build_incomplete_swap_candidate(
@@ -1738,32 +1913,32 @@ def _handle_ignored_swap_slice(
             payload=payload,
         )
 
-    is_confirmed_standalone = (
+    if (
         candidate is not None and
         _matches_standalone_swap_resolution(candidate, standalone_resolutions)
-    )
-    to_skip = ignored_legs if is_confirmed_standalone else slice_events
-    skip_event_ids.update(ev.identifier for ev in to_skip if ev.identifier is not None)
+    ):
+        confirmed_standalone_ids.update(
+            ev.identifier for ev in active_legs if ev.identifier is not None
+        )
     return True
 
 
-def _prepare_events_and_matches(
-        events: list[HistoryBaseEntry],
+def _detect_incomplete_swaps(
+        events: Sequence[HistoryBaseEntry],
         rules: _Rules,
         ignored_asset_ids: set[str],
         standalone_resolutions: _StandaloneSwapResolutions,
-        asset_movement_links: Sequence[tuple[int, int]],
         treat_eth2_as_eth: bool,
         cost_basis_pass: _CostBasisPass,
-) -> tuple[list[HistoryBaseEntry], dict[int, int]]:
-    """Apply ignored-asset swap parity, detect incomplete swaps, and resolve matched transfers."""
+) -> set[int]:
+    """Record INCOMPLETE_SWAP data issues and return active leg IDs confirmed as standalone."""
     groups: dict[str, list[HistoryBaseEntry]] = {}
     for ev in events:
         groups.setdefault(ev.group_identifier, []).append(ev)
 
-    skip_event_ids: set[int] = set()
+    confirmed_standalone_ids: set[int] = set()
     for group_events in groups.values():
-        swap_slices, basis_transfer_slices, unpaired_swap_slice, other_events = (
+        swap_slices, _basis_transfer_slices, unpaired_swap_slice, _other_events = (
             _partition_group_slices(
                 group_events=group_events,
                 rules=rules,
@@ -1777,7 +1952,7 @@ def _prepare_events_and_matches(
                 standalone_resolutions=standalone_resolutions,
                 treat_eth2_as_eth=treat_eth2_as_eth,
                 cost_basis_pass=cost_basis_pass,
-                skip_event_ids=skip_event_ids,
+                confirmed_standalone_ids=confirmed_standalone_ids,
             )
 
         if len(unpaired_swap_slice) > 0 and not _handle_ignored_swap_slice(
@@ -1786,7 +1961,7 @@ def _prepare_events_and_matches(
             standalone_resolutions=standalone_resolutions,
             treat_eth2_as_eth=treat_eth2_as_eth,
             cost_basis_pass=cost_basis_pass,
-            skip_event_ids=skip_event_ids,
+            confirmed_standalone_ids=confirmed_standalone_ids,
         ):
             slice_is_stale = (
                 cost_basis_pass.from_ts is None or
@@ -1809,83 +1984,7 @@ def _prepare_events_and_matches(
                     payload=payload,
                 )
 
-        for slice_events in basis_transfer_slices:
-            if any(ev.asset.identifier in ignored_asset_ids for ev in slice_events):
-                skip_event_ids.update(
-                    ev.identifier for ev in slice_events if ev.identifier is not None
-                )
-
-        for ev in other_events:
-            if ev.identifier is not None and ev.asset.identifier in ignored_asset_ids:
-                skip_event_ids.add(ev.identifier)
-
-    filtered_events = [
-        ev for ev in events
-        if ev.identifier is None or ev.identifier not in skip_event_ids
-    ]
-
-    # Build 1:1 matched exchange transfer pairs (spend_id -> receive_id) and fix clock skew.
-    events_by_id: dict[int, HistoryBaseEntry] = {
-        ev.identifier: ev for ev in filtered_events if ev.identifier is not None
-    }
-    index_by_id: dict[int, int] = {
-        ev.identifier: idx for idx, ev in enumerate(filtered_events) if ev.identifier is not None
-    }
-    adjacency: dict[int, set[int]] = {}
-    unique_edges: set[tuple[int, int]] = set()
-    for left_id, right_id in asset_movement_links:
-        if left_id == right_id:
-            continue
-        adjacency.setdefault(left_id, set()).add(right_id)
-        adjacency.setdefault(right_id, set()).add(left_id)
-        unique_edges.add((min(left_id, right_id), max(left_id, right_id)))
-
-    matched_spend_to_receive: dict[int, int] = {}
-    skewed_spends_before_receive: dict[int, list[HistoryBaseEntry]] = {}
-    moved_spend_ids: set[int] = set()
-    for a_id, b_id in sorted(unique_edges):
-        if len(adjacency.get(a_id, ())) != 1 or len(adjacency.get(b_id, ())) != 1:
-            continue
-        if (ev_a := events_by_id.get(a_id)) is None or (ev_b := events_by_id.get(b_id)) is None:
-            continue
-        if (
-            ev_a.asset.is_fiat() or
-            ev_b.asset.is_fiat() or
-            ev_a.amount <= ZERO or
-            ev_b.amount <= ZERO
-        ):
-            continue
-        dirs_a = Bucket.from_event(event=ev_a, treat_eth2_as_eth=treat_eth2_as_eth)
-        dirs_b = Bucket.from_event(event=ev_b, treat_eth2_as_eth=treat_eth2_as_eth)
-        if len(dirs_a) != 1 or len(dirs_b) != 1:
-            continue
-        dir_a, dir_b = dirs_a[0][1], dirs_b[0][1]
-        if dir_a == EventDirection.OUT and dir_b == EventDirection.IN:
-            spend_ev, receive_ev = ev_a, ev_b
-        elif dir_b == EventDirection.OUT and dir_a == EventDirection.IN:
-            spend_ev, receive_ev = ev_b, ev_a
-        else:
-            continue
-        assert spend_ev.identifier is not None
-        assert receive_ev.identifier is not None
-        matched_spend_to_receive[spend_ev.identifier] = receive_ev.identifier
-        if index_by_id[spend_ev.identifier] > index_by_id[receive_ev.identifier]:
-            moved_spend_ids.add(spend_ev.identifier)
-            skewed_spends_before_receive.setdefault(receive_ev.identifier, []).append(spend_ev)
-
-    if len(moved_spend_ids) == 0:
-        return filtered_events, matched_spend_to_receive
-
-    reordered: list[HistoryBaseEntry] = []
-    for ev in filtered_events:
-        if ev.identifier is not None and ev.identifier in moved_spend_ids:
-            continue
-        if ev.identifier is not None and (
-            skewed := skewed_spends_before_receive.get(ev.identifier)
-        ):
-            reordered.extend(skewed)
-        reordered.append(ev)
-    return reordered, matched_spend_to_receive
+    return confirmed_standalone_ids
 
 
 def _detect_unmatched_exchange_transfer_issues(
@@ -2155,6 +2254,32 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
     next pass redoes the same range, by then with the prices that were found cached. The
     ``skip_if_running`` decorator returns None instead when another pass is running.
     """
+    collections_revision = get_global_collections_revision()
+    with database.conn.read_ctx() as cursor:
+        unprocessed_from_ts = get_unprocessed_from_ts(
+            cursor=cursor,
+            database=database,
+            collections_revision=collections_revision,
+        )
+        stored_collections_revision = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
+        )
+        collections_changed = stored_collections_revision != collections_revision
+        if unprocessed_from_ts is None and not collections_changed:
+            return True  # nothing changed since the last pass
+
+    if unprocessed_from_ts is None:
+        # Global asset collections changed while nothing in the user DB was stale, and no
+        # validated match was affected. Record the new revision without rebuilding rows.
+        with database.user_write() as write_cursor:
+            database.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
+                value=collections_revision,
+            )
+        return True
+
     with database.conn.read_ctx() as cursor:
         # Capture before reading settings, rules, checkpoints, or events so any concurrent change
         # during startup bumps the marker past this value and keeps the stale marker at completion.
@@ -2162,21 +2287,37 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             cursor=cursor,
             name=DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
         )
-        if (
-            unprocessed_from_ts := get_unprocessed_from_ts(cursor=cursor, database=database)
-        ) is None:
-            return True  # nothing changed since the last pass
-
+        unprocessed_from_ts = get_unprocessed_from_ts(
+            cursor=cursor,
+            database=database,
+            collections_revision=collections_revision,
+        )
+        if unprocessed_from_ts is None:
+            return True
+        stored_collections_revision = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
+        )
+        collections_changed = stored_collections_revision != collections_revision
         settings = database.get_settings(cursor)
         rules = _Rules(database=database, cursor=cursor)
-        ignored_asset_ids = database.get_ignored_asset_ids(cursor)
+        ignored_asset_ids = database.get_ignored_asset_ids(cursor=cursor)
         ignored_action_ids = database.get_ignored_action_ids(cursor)
         standalone_resolutions = _load_standalone_swap_resolutions(cursor)
-        asset_movement_links = cursor.execute(
-            'SELECT left_event_id, right_event_id FROM history_event_links WHERE link_type = ?',
-            (HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),),
-        ).fetchall()
         tracked_eth_accounts: set[str] = set(database.get_blockchain_accounts(cursor).eth)
+        asset_movement_matches, serialized_match_snapshot = get_or_load_asset_movement_matches(
+            database=database,
+            cursor=cursor,
+            treat_eth2_as_eth=settings.treat_eth2_as_eth,
+            tracked_eth_accounts=tracked_eth_accounts,
+            ignored_asset_ids=ignored_asset_ids,
+            collections_revision=collections_revision,
+        )
+        raw_snapshot = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT,
+        )
+
         validator_types: dict[int, ValidatorType] = {
             validator_index: ValidatorType.deserialize_from_db(validator_type)
             for validator_index, validator_type in cursor.execute(
@@ -2185,6 +2326,10 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             )
         }
         from_ts: TimestampMS | None = None
+        snapshot_to_write: str | None = serialized_match_snapshot
+        collections_revision_to_write: str | None = (
+            collections_revision if collections_changed else None
+        )
         if (
             unprocessed_from_ts > 0 and
             cursor.execute('SELECT 1 FROM event_cost_basis LIMIT 1').fetchone() is not None and
@@ -2194,6 +2339,16 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             ).fetchone() is None
         ):
             from_ts = unprocessed_from_ts
+            if raw_snapshot == serialized_match_snapshot:
+                snapshot_to_write = None
+            elif (changed_min_ts := asset_movement_matches.earliest_changed_ts(
+                raw_stored_snapshot=raw_snapshot,
+            )) is not None and changed_min_ts < from_ts:
+                # A match added, removed, or changed since the rows were computed (a link, an
+                # ignore, a deleted or edited leg, or a global collection update) changes the rows
+                # of all its legs, also those before the stale marker that the change set.
+                from_ts = changed_min_ts
+
             # Roll back `from_ts` when a multi-timestamp group or open INCOMPLETE_SWAP straddles
             # `from_ts`, so checkpointing, row replacement, and windowed auto-resolution (which
             # filters on `ts_start >= from_ts`) all cover the group's earliest leg.
@@ -2202,31 +2357,73 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             ) is not None and earlier_ts < from_ts:
                 from_ts = earlier_ts
 
-        cost_basis_pass = _CostBasisPass(
-            settings=settings,
-            rules=rules,
-            from_ts=from_ts,
-            stored_basis={},
-            tracked_eth_accounts=tracked_eth_accounts,
-            validator_types=validator_types,
-        )
+        def _make_pass(pass_from_ts: TimestampMS | None) -> _CostBasisPass:
+            return _CostBasisPass(
+                settings=settings,
+                rules=rules,
+                from_ts=pass_from_ts,
+                stored_basis={},
+                tracked_eth_accounts=tracked_eth_accounts,
+                validator_types=validator_types,
+                ignored_asset_ids=ignored_asset_ids,
+                asset_movement_matches=asset_movement_matches,
+            )
+
+        cost_basis_pass = _make_pass(from_ts)
         start_ts = TimestampMS(0)
         restored_terminal_ts: TimestampMS | None = None
         events_since_interval = 0
         if from_ts is not None:
-            if (checkpoint_row := cursor.execute(
+            checkpoint_limit = from_ts
+            stepped_back_for_orphan = False
+            while (checkpoint_row := cursor.execute(
                 'SELECT timestamp, state FROM cost_basis_checkpoints WHERE timestamp <= ? '
                 'ORDER BY timestamp DESC LIMIT 1',
-                (from_ts,),
-            ).fetchone()) is not None and (
-                restored_events_since_interval := cost_basis_pass.restore_checkpoint(
+                (checkpoint_limit,),
+            ).fetchone()) is not None:
+                if (restored_events_since_interval := cost_basis_pass.restore_checkpoint(
                     checkpoint_row[1],
+                )) is None:
+                    break
+
+                candidate_start_ts = TimestampMS(checkpoint_row[0])
+                split_min_ts, has_orphaned_transit = asset_movement_matches.check_checkpoint(
+                    candidate_start_ts=candidate_start_ts,
+                    lots=cost_basis_pass.lots,
+                    blocked_buckets=cost_basis_pass.blocked_buckets,
                 )
-            ) is not None:
-                start_ts = TimestampMS(checkpoint_row[0])
+                if split_min_ts is not None or has_orphaned_transit:
+                    # A match link was created or removed across this checkpoint after it was
+                    # taken; step back to an earlier clean checkpoint so both legs replay cleanly.
+                    if split_min_ts is not None:
+                        from_ts = min(from_ts, split_min_ts)
+                    if has_orphaned_transit:
+                        stepped_back_for_orphan = True
+                    cost_basis_pass = _make_pass(from_ts)
+                    next_limit = TimestampMS(candidate_start_ts - 1)
+                    checkpoint_limit = (
+                        min(split_min_ts, next_limit) if split_min_ts is not None else next_limit
+                    )
+                    continue
+
+                start_ts = candidate_start_ts
                 if restored_events_since_interval > 0:
                     restored_terminal_ts = start_ts
                     events_since_interval = restored_events_since_interval
+                break
+
+            if stepped_back_for_orphan:
+                from_ts = min(from_ts, start_ts)
+
+            # Pull `from_ts` back if any match spans `from_ts`, clamping at `start_ts` when an
+            # earlier leg was already checkpointed into transit, so every replayed leg and
+            # deferred destination event affected by legs at `>= from_ts` is rewritten.
+            from_ts = asset_movement_matches.pullback_from_ts(
+                start_ts=start_ts,
+                from_ts=from_ts,
+            )
+
+            cost_basis_pass.from_ts = from_ts
 
             cost_basis_pass.stored_basis = {
                 event_identifier: FVal(basis_per_unit)
@@ -2251,7 +2448,8 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 ('sequence_index', True),
                 ('history_events_identifier', True),
             ],
-            exclude_ignored_assets=True,
+            exclude_ignored_assets=False,
+            exclude_fully_ignored_groups=len(ignored_asset_ids) != 0,
             exclude_ignored_actions=True,
             exclude_untracked_withdrawals=True,
         )
@@ -2262,54 +2460,19 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             cursor=cursor,
             filter_query=event_filter,
         )
-        # Only pull ignored-asset legs that share a group with a non-ignored event, so standalone
-        # ignored spam tokens are filtered out in SQL instead of deserialized into Python.
-        if len(ignored_asset_ids) > 0 and len(raw_events) > 0:
-            ignored_sibling_ids: list[int] = []
-            active_groups = list({ev.group_identifier for ev in raw_events})
-            for chunk, placeholders in get_query_chunks(data=active_groups):
-                sibling_query = (
-                    'SELECT identifier FROM history_events '
-                    f'WHERE ignored = 1 AND group_identifier IN ({placeholders})'
-                )
-                sibling_params: list[Any] = list(chunk)
-                if start_ts != 0:
-                    sibling_query += ' AND timestamp >= ?'
-                    sibling_params.append(start_ts)
-                ignored_sibling_ids.extend(
-                    row[0] for row in cursor.execute(sibling_query, sibling_params)
-                )
-            if len(ignored_sibling_ids) > 0:
-                for id_chunk, _placeholders in get_query_chunks(data=ignored_sibling_ids):
-                    raw_events.extend(events_db.get_history_events_internal(
-                        cursor=cursor,
-                        filter_query=HistoryEventFilterQuery.make(
-                            identifiers=list(id_chunk),
-                            exclude_ignored_assets=False,
-                            exclude_ignored_actions=True,
-                            exclude_untracked_withdrawals=True,
-                        ),
-                    ))
-                raw_events.sort(
-                    key=lambda ev: (
-                        ev.timestamp,
-                        ev.group_identifier,
-                        ev.sequence_index,
-                        ev.identifier or 0,
-                    ),
-                )
 
     treat_eth2_as_eth = settings.treat_eth2_as_eth
-    events, matched_spend_to_receive = _prepare_events_and_matches(
-        events=raw_events,
+    events = raw_events
+    cost_basis_pass._confirmed_standalone_ids = _detect_incomplete_swaps(
+        events=events,
         rules=rules,
         ignored_asset_ids=ignored_asset_ids,
         standalone_resolutions=standalone_resolutions,
-        asset_movement_links=asset_movement_links,
         treat_eth2_as_eth=treat_eth2_as_eth,
         cost_basis_pass=cost_basis_pass,
     )
-    cost_basis_pass.matched_spend_to_receive = matched_spend_to_receive
+
+    cost_basis_pass.matched_transfers.index_events(events)
 
     log.debug(
         'Starting cost basis processing of %s events from_ts=%s start_ts=%s',
@@ -2319,15 +2482,15 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
     )
     first_batch_written, total_events = False, len(events)
     resolved_from_ts: TimestampMS | None = from_ts
-    # Suffix minimum timestamps keep checkpoint/progress timestamps strictly chronological even
-    # when clock-skewed matched transfers move a later-timestamp spend before an earlier receive.
-    min_future_ts: list[TimestampMS] = [TimestampMS(0)] * total_events
-    if total_events != 0:
-        running_min = events[-1].timestamp
-        for i in range(total_events - 1, -1, -1):
-            running_min = min(running_min, events[i].timestamp)
-            min_future_ts[i] = running_min
     max_seen_ts = TimestampMS(0)
+    pair_lookup = (
+        IgnoredAwarePairLookup(
+            events=events,
+            ignored_asset_ids=ignored_asset_ids,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+        )
+        if total_events != 0 else None
+    )
     send_ws_every = msg_aggregator.how_many_events_per_ws(total_events)
     interrupted: _CostBasisInterruption | None = None
     record_failure = True  # unless the pass ends or is cancelled
@@ -2343,29 +2506,27 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                     )
                     lookahead += 1
 
-            next_event = events[idx + 1] if idx + 1 < total_events else None
-            swap_fee_events: Sequence[HistoryBaseEntry] = (
-                _collect_swap_fee_events(events, idx)
-                if (
-                    idx + 2 < total_events and
-                    events[idx + 2].group_identifier == event.group_identifier and
-                    events[idx + 2].event_type == event.event_type and
-                    events[idx + 2].event_subtype == HistoryEventSubType.FEE and
-                    getattr(events[idx + 2], 'counterparty', None) != CPT_GAS
-                )
-                else ()
+            lookahead_pair = resolve_pair_lookahead(
+                events=events,
+                idx=idx,
+                rules=rules,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                pair_lookup=pair_lookup,
             )
             try:
                 cost_basis_pass.apply(
                     event=event,
-                    next_event=next_event,
+                    next_event=lookahead_pair.pair_event,
                     treat_eth2_as_eth=treat_eth2_as_eth,
-                    swap_fee_events=swap_fee_events,
+                    swap_fee_events=lookahead_pair.swap_fee_events,
                 )
             except (NoPriceForGivenTimestamp, RemoteError) as e:
                 log.warning('Stopping cost basis processing at event %s: %s', event.identifier, e)
+                interrupted_at = event.timestamp
+                if (earliest_deferred_ts := cost_basis_pass.earliest_deferred_ts) is not None:
+                    interrupted_at = min(interrupted_at, earliest_deferred_ts)
                 interrupted = _CostBasisInterruption(
-                    at=min_future_ts[idx],
+                    at=interrupted_at,
                     reason=_interruption_reason(e),
                 )
                 break
@@ -2385,7 +2546,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                     },
                 )
 
-            next_min_ts = min_future_ts[idx + 1] if idx + 1 < total_events else None
+            next_min_ts = events[idx + 1].timestamp if idx + 1 < total_events else None
             if (
                 (checkpoint_ts := _checkpoint_ts(
                     cost_basis_pass=cost_basis_pass,
@@ -2397,7 +2558,14 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             ):
                 processed_ts: TimestampMS | None = None
                 with database.user_write() as write_cursor:
-                    _write_rows(write_cursor, cost_basis_pass.rows, from_ts, first_batch_written)
+                    _write_rows(
+                        write_cursor=write_cursor,
+                        rows=cost_basis_pass.rows,
+                        from_ts=from_ts,
+                        first_batch_written=first_batch_written,
+                        match_snapshot=snapshot_to_write,
+                        collections_revision=collections_revision_to_write,
+                    )
                     if checkpoint_ts is not None:
                         _write_checkpoint(
                             write_cursor=write_cursor,
@@ -2408,16 +2576,11 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                         )
                         restored_terminal_ts = None
                         events_since_interval = 0
-                    next_idx = (
-                        idx + 2
-                        if (
-                            next_event is not None and
-                            next_event.identifier in cost_basis_pass._basis_transfer_receives
-                        )
-                        else idx + 1
-                    )
+                    next_idx = idx + 1
                     if next_idx < total_events:
-                        processed_ts = min_future_ts[next_idx]
+                        processed_ts = events[next_idx].timestamp
+                        if (earliest_deferred_ts := cost_basis_pass.earliest_deferred_ts) is not None:  # noqa: E501
+                            processed_ts = min(processed_ts, earliest_deferred_ts)
                         _record_progress(
                             write_cursor=write_cursor,
                             processed_ts=processed_ts,
@@ -2439,8 +2602,19 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 time.sleep(0)
 
         with database.user_write() as write_cursor:  # also when empty, to drop the replaced rows
-            _write_rows(write_cursor, cost_basis_pass.rows, from_ts, first_batch_written)
-            if interrupted is None and total_events != 0:
+            _write_rows(
+                write_cursor=write_cursor,
+                rows=cost_basis_pass.rows,
+                from_ts=from_ts,
+                first_batch_written=first_batch_written,
+                match_snapshot=snapshot_to_write,
+                collections_revision=collections_revision_to_write,
+            )
+            if (
+                interrupted is None and
+                total_events != 0 and
+                not cost_basis_pass.has_pending_pair
+            ):
                 _write_checkpoint(
                     write_cursor=write_cursor,
                     cost_basis_pass=cost_basis_pass,

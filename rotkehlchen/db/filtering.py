@@ -1005,6 +1005,43 @@ class DBIgnoredActionsFilter(DBFilter):
         ], []
 
 
+@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+class DBFullyIgnoredGroupsFilter(DBFilter):
+    """Excludes history events whose group consists exclusively of ignored-asset events.
+
+    Keeps ignored-asset legs that share a ``group_identifier`` with at least one
+    non-ignored event so callers (such as cost-basis processing) can still detect
+    and skip mixed swaps or basis transfers involving an ignored asset, without
+    loading standalone ignored/spam groups.
+
+    When paired with a bounded timestamp filter, uses a correlated ``EXISTS`` predicate
+    so SQLite keeps driving the outer query through the timestamp index instead of
+    materializing every non-ignored group first. For unbounded full scans, keeps the
+    ``IN`` predicate which is faster over the whole table.
+    """
+    timestamp_filter: DBTimestampFilter | None = None
+
+    def prepare(self) -> tuple[list[str], list[Any]]:
+        if (
+            self.timestamp_filter is not None and
+            (self.timestamp_filter.from_ts is not None or self.timestamp_filter.to_ts is not None)
+        ):
+            return [
+                (
+                    '(ignored = 0 OR EXISTS ('
+                    'SELECT 1 FROM ('
+                    'SELECT group_identifier AS member_group_identifier, ignored '
+                    'FROM history_events'
+                    ') AS members '
+                    'WHERE members.member_group_identifier = group_identifier '
+                    'AND +members.ignored = 0))'
+                ),
+            ], []
+        return [
+            'group_identifier IN (SELECT group_identifier FROM history_events WHERE ignored = 0)',
+        ], []
+
+
 class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWithLocation, ABC):
 
     @classmethod
@@ -1031,6 +1068,7 @@ class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWith
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -1195,6 +1233,11 @@ class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWith
             to_ts=to_ts,
             scaling_factor=FVal(1000),  # these timestamps are in MS
         )
+        if exclude_fully_ignored_groups is True:
+            filters.append(DBFullyIgnoredGroupsFilter(
+                and_op=True,
+                timestamp_filter=filter_query.timestamp_filter,
+            ))
         filters.append(filter_query.timestamp_filter)
         filter_query.filters = filters
         return filter_query
@@ -1274,6 +1317,7 @@ class AssetMovementMatchFilterQuery(HistoryEventFilterQuery):
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -1313,6 +1357,7 @@ class AssetMovementMatchFilterQuery(HistoryEventFilterQuery):
                 operator='NOT IN',
             ),
             exclude_ignored_assets=exclude_ignored_assets,
+            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
             exclude_ignored_actions=exclude_ignored_actions,
             exclude_untracked_withdrawals=exclude_untracked_withdrawals,
             state_markers=state_markers,
@@ -1354,6 +1399,7 @@ class HistoryEventWithTxRefFilterQuery(HistoryBaseEntryFilterQuery):
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -1395,6 +1441,7 @@ class HistoryEventWithTxRefFilterQuery(HistoryBaseEntryFilterQuery):
             group_identifiers=group_identifiers,
             entry_types=entry_types,
             exclude_ignored_assets=exclude_ignored_assets,
+            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
             exclude_ignored_actions=exclude_ignored_actions,
             exclude_untracked_withdrawals=exclude_untracked_withdrawals,
             state_markers=state_markers,
@@ -1472,6 +1519,7 @@ class HistoryEventWithCounterpartyFilterQuery(HistoryEventWithTxRefFilterQuery):
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -1515,6 +1563,7 @@ class HistoryEventWithCounterpartyFilterQuery(HistoryEventWithTxRefFilterQuery):
             group_identifiers=group_identifiers,
             entry_types=entry_types,
             exclude_ignored_assets=exclude_ignored_assets,
+            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
             exclude_ignored_actions=exclude_ignored_actions,
             exclude_untracked_withdrawals=exclude_untracked_withdrawals,
             state_markers=state_markers,
@@ -1573,6 +1622,7 @@ class SolanaEventFilterQuery(HistoryEventWithCounterpartyFilterQuery):
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -1611,6 +1661,7 @@ class SolanaEventFilterQuery(HistoryEventWithCounterpartyFilterQuery):
             group_identifiers=group_identifiers,
             entry_types=entry_types,
             exclude_ignored_assets=exclude_ignored_assets,
+            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
             exclude_ignored_actions=exclude_ignored_actions,
             exclude_untracked_withdrawals=exclude_untracked_withdrawals,
             state_markers=state_markers,
@@ -1688,6 +1739,7 @@ class EvmEventFilterQuery(HistoryEventWithCounterpartyFilterQuery):
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -1724,6 +1776,7 @@ class EvmEventFilterQuery(HistoryEventWithCounterpartyFilterQuery):
             group_identifiers=group_identifiers,
             entry_types=entry_types,
             exclude_ignored_assets=exclude_ignored_assets,
+            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
             exclude_ignored_actions=exclude_ignored_actions,
             exclude_untracked_withdrawals=exclude_untracked_withdrawals,
             state_markers=state_markers,
@@ -1811,6 +1864,7 @@ class EthStakingEventFilterQuery(HistoryBaseEntryFilterQuery, ABC):
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -1845,6 +1899,7 @@ class EthStakingEventFilterQuery(HistoryBaseEntryFilterQuery, ABC):
             group_identifiers=group_identifiers,
             entry_types=entry_types,
             exclude_ignored_assets=exclude_ignored_assets,
+            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
             exclude_ignored_actions=exclude_ignored_actions,
             exclude_untracked_withdrawals=exclude_untracked_withdrawals,
             state_markers=state_markers,
@@ -1902,6 +1957,7 @@ class EthWithdrawalFilterQuery(EthStakingEventFilterQuery):
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -1937,6 +1993,7 @@ class EthWithdrawalFilterQuery(EthStakingEventFilterQuery):
             group_identifiers=group_identifiers,
             entry_types=entry_types,
             exclude_ignored_assets=exclude_ignored_assets,
+            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
             exclude_ignored_actions=exclude_ignored_actions,
             exclude_untracked_withdrawals=exclude_untracked_withdrawals,
             state_markers=state_markers,
@@ -1983,6 +2040,7 @@ class EthDepositEventFilterQuery(EvmEventFilterQuery, EthStakingEventFilterQuery
             group_identifiers: list[str] | None = None,
             entry_types: IncludeExcludeFilterData | None = None,
             exclude_ignored_assets: bool = False,
+            exclude_fully_ignored_groups: bool = False,
             exclude_ignored_actions: bool = False,
             exclude_untracked_withdrawals: bool = False,
             state_markers: list[HistoryMappingState] | None = None,
@@ -2015,6 +2073,7 @@ class EthDepositEventFilterQuery(EvmEventFilterQuery, EthStakingEventFilterQuery
             group_identifiers=group_identifiers,
             entry_types=entry_types,
             exclude_ignored_assets=exclude_ignored_assets,
+            exclude_fully_ignored_groups=exclude_fully_ignored_groups,
             exclude_ignored_actions=exclude_ignored_actions,
             exclude_untracked_withdrawals=exclude_untracked_withdrawals,
             tx_hashes=tx_hashes,

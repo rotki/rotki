@@ -6,11 +6,13 @@ from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
     MAX_EFFECTIVE_BALANCE,
     MIN_EFFECTIVE_BALANCE,
+    UNKNOWN_VALIDATOR_INDEX,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
@@ -26,7 +28,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.settings import DBSettings
     from rotkehlchen.history.data_issues.types import MissingPriceDirection
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
-    from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
     from rotkehlchen.types import Price, Timestamp
 
     class Eth2CostBasisHost(Protocol):
@@ -35,6 +36,8 @@ if TYPE_CHECKING:
         settings: DBSettings
         lots: BucketLots[Bucket]
         blocked_buckets: set[Bucket]
+
+        def next_lot_order(self) -> int | None: ...
 
         def get_price(self, asset: Asset, timestamp: Timestamp) -> Price | None: ...
 
@@ -419,6 +422,7 @@ class Eth2StakingCostBasis:
                 amount=excess_eth,
                 basis_per_unit=excess_basis,
                 timestamp=timestamp,
+                order=self._host.next_lot_order(),
             )
             if lot_id not in lot_ids:
                 lot_ids.append(lot_id)
@@ -613,3 +617,36 @@ class Eth2StakingCostBasis:
             excess_eth=max(ZERO, net_pnl_eth),
             drain_validator=drain_validator,
         )
+
+    @staticmethod
+    def extra_touched_buckets(event: HistoryBaseEntry) -> tuple[Bucket, ...]:
+        """Validator buckets touched by `event` beyond `Bucket.from_event`."""
+        if (
+            isinstance(event, EthDepositEvent | EthWithdrawalEvent) and
+            event.validator_index != UNKNOWN_VALIDATOR_INDEX
+        ):
+            return (validator_eth2_bucket(event.validator_index),)
+        if (
+            isinstance(event, OnchainEvent) and
+            event.counterparty == CPT_ETH2 and
+            event.event_type == HistoryEventType.INFORMATIONAL and
+            event.event_subtype == HistoryEventSubType.CONSOLIDATE and
+            event.extra_data is not None and
+            isinstance(source_validator := event.extra_data.get('source_validator_index'), int) and
+            isinstance(target_validator := event.extra_data.get('target_validator_index'), int) and
+            source_validator != target_validator
+        ):
+            return (
+                validator_eth2_bucket(source_validator),
+                validator_eth2_bucket(target_validator),
+            )
+        return ()
+
+    @staticmethod
+    def lot_order_slots(event: HistoryBaseEntry) -> int:
+        """Number of monotonic lot-order slots to reserve when deferring `event`.
+
+        An `EthWithdrawalEvent` can create both an uncovered-principal lot and an `excess_eth`
+        lot in LIFO/FIFO order during replay, so it reserves two consecutive slots.
+        """
+        return 2 if isinstance(event, EthWithdrawalEvent) else 1
