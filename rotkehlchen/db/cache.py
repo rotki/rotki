@@ -71,6 +71,20 @@ class DBCacheStatic(Enum):
     # one the pass started with, which is stored along with it.
     COST_BASIS_PASS_PROCESSED_TS: Final = 'cost_basis_pass_processed_ts'
     COST_BASIS_PASS_MODIFICATION_TS: Final = 'cost_basis_pass_modification_ts'
+    # JSON of the signature of each asset movement match the materialized cost basis was computed
+    # with, mapped to the timestamp of its earliest leg. A pass compares it with the current
+    # matches to replay from the first one that was added, removed, or changed in any way.
+    COST_BASIS_MATCH_SNAPSHOT: Final = 'cost_basis_match_snapshot'
+    # Monotonic invalidation marker for cached validated asset-movement-match components.
+    # Bumped when match links or existing history events change so incremental passes that only
+    # append new events can reuse validated historical matches without reloading every endpoint.
+    COST_BASIS_MATCH_CACHE_VERSION: Final = 'cost_basis_match_cache_version'
+    # Digest of GlobalDB asset collection mappings (`multiasset_mappings`) last validated for
+    # materialized cost-basis matches. Checked before an early return so collection updates also
+    # rewind affected materialized rows.
+    COST_BASIS_COLLECTIONS_REVISION: Final = 'cost_basis_collections_revision'
+    # The `COST_BASIS_CALCULATION_VERSION` that the materialized cost basis was computed with
+    COST_BASIS_CALCULATION_VERSION: Final = 'cost_basis_calculation_version'
     # The id of the last manual historical price change, recorded in the global DB, that
     # this profile's cost basis was invalidated for
     LAST_MANUAL_PRICE_CHANGE_ID: Final = 'last_manual_price_change_id'
@@ -290,4 +304,16 @@ def mark_stale_from_ts(
         'MAX(CAST(key_value_cache.value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)) '
         'AS TEXT)',
         [(key, now_str) for key in mod_ts_keys],
+    )
+
+
+def bump_cost_basis_match_cache_version(write_cursor: DBCursor) -> None:
+    """Monotonically advance the cached asset-movement-match invalidation marker."""
+    now_str = str(ts_now_in_ms())
+    write_cursor.execute(
+        'INSERT INTO key_value_cache(name, value) VALUES (?, ?) '
+        'ON CONFLICT(name) DO UPDATE SET value = CAST('
+        'MAX(CAST(key_value_cache.value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)) '
+        'AS TEXT)',
+        (DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION.value, now_str),
     )

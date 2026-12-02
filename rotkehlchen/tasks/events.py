@@ -17,7 +17,12 @@ from rotkehlchen.constants.assets import A_DAI, A_GLM, A_MKR, A_REP, A_SAI
 from rotkehlchen.constants.location_details import get_formatted_location_name
 from rotkehlchen.constants.resolver import SOLANA_CHAIN_DIRECTIVE, identifier_to_evm_chain
 from rotkehlchen.constants.timing import SAI_DAI_MIGRATION_TS
-from rotkehlchen.db.cache import IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX, DBCacheStatic
+from rotkehlchen.db.cache import (
+    IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
+    DBCacheStatic,
+    bump_cost_basis_match_cache_version,
+    mark_stale_from_ts,
+)
 from rotkehlchen.db.constants import (
     CHAIN_EVENT_FIELDS,
     HISTORY_BASE_ENTRY_FIELDS,
@@ -30,6 +35,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -459,32 +465,59 @@ def _should_auto_ignore_movement(asset_movement: AssetMovement) -> bool:
     return False
 
 
+def get_match_compatible_assets(
+        asset: Asset,
+        timestamp: TimestampMS,
+        collection_cache: dict[str, tuple[Asset, ...]],
+        expand_extra_collections: bool = True,
+) -> frozenset[Asset]:
+    """Return assets considered equivalent to `asset` for asset-movement matching.
+
+    Applies GlobalDB asset collections together with the supported manual-pair rules
+    (`MANUALLY_MATCHABLE_ASSET_MAP` and post-migration `DAI`/`SAI`). When
+    `expand_extra_collections` is True, collections of manually paired assets are also
+    included so compatibility is symmetric and transitive across chains.
+    """
+    if (collection := collection_cache.get(asset.identifier)) is None:
+        collection = GlobalDBHandler.get_assets_in_same_collection(identifier=asset.identifier)
+        collection_cache[asset.identifier] = collection
+
+    compatible = set(collection)
+    extra: set[Asset] = set()
+    for member in collection:
+        if (manual_group := MANUALLY_MATCHABLE_ASSET_MAP.get(member)) is not None:
+            extra.update(manual_group)
+    if (
+        (A_DAI in compatible or A_SAI in compatible) and
+        ts_ms_to_sec(timestamp) >= SAI_DAI_MIGRATION_TS
+    ):
+        extra.update((A_DAI, A_SAI))
+
+    for extra_asset in extra:
+        if extra_asset not in compatible:
+            if expand_extra_collections:
+                if (extra_collection := collection_cache.get(extra_asset.identifier)) is None:
+                    extra_collection = GlobalDBHandler.get_assets_in_same_collection(
+                        identifier=extra_asset.identifier,
+                    )
+                    collection_cache[extra_asset.identifier] = extra_collection
+                compatible.update(extra_collection)
+            compatible.add(extra_asset)
+
+    return frozenset(compatible)
+
+
 def _get_assets_in_collection(
         asset_movement: AssetMovement,
         assets_in_collection_cache: dict[str, tuple[Asset, ...]],
 ) -> tuple[Asset, ...]:
-    """Get assets in collection for movement asset, using cache."""
-    asset_identifier = asset_movement.asset.identifier
-    assets_in_collection = assets_in_collection_cache.get(asset_identifier)
-    if assets_in_collection is None:
-        assets_in_collection = GlobalDBHandler.get_assets_in_same_collection(
-            identifier=asset_identifier,
-        )
-        manually_matchable_assets: set[Asset] = MANUALLY_MATCHABLE_ASSET_MAP.get(
-            asset_movement.asset,
-            set(),
-        )
-        if (
-            asset_movement.asset in {A_DAI, A_SAI} and
-            ts_ms_to_sec(asset_movement.timestamp) >= SAI_DAI_MIGRATION_TS
-        ):
-            manually_matchable_assets.update((A_DAI, A_SAI))
-
-        if len(manually_matchable_assets) != 0:
-            assets_in_collection = tuple(set(assets_in_collection) | manually_matchable_assets)
-        assets_in_collection_cache[asset_identifier] = assets_in_collection
-
-    return assets_in_collection
+    """Get assets compatible with the movement asset, using the collection cache."""
+    return tuple(get_match_compatible_assets(
+        asset=asset_movement.asset,
+        timestamp=asset_movement.timestamp,
+        collection_cache=assets_in_collection_cache,
+        expand_extra_collections=False,
+    ))
 
 
 def _get_movement_match_window(asset_movement: AssetMovement, default_match_window: int) -> int:
@@ -953,15 +986,57 @@ def get_unmatched_asset_movements(
     return asset_movements, fee_events
 
 
+def _delete_matched_adjustments_for_event_ids(
+        write_cursor: DBCursor,
+        events_db: DBHistoryEvents,
+        event_ids: list[int],
+) -> None:
+    """Delete uncustomized matched ``EXCHANGE_ADJUSTMENT`` events in the groups of
+    ``event_ids``.
+    """
+    if len(event_ids) == 0:
+        return
+
+    matched_db = HistoryMappingState.MATCHED.serialize_for_db()
+    customized_db = HistoryMappingState.CUSTOMIZED.serialize_for_db()
+    placeholders = ','.join(['?'] * len(event_ids))
+    events_db.delete_events_and_track(
+        write_cursor=write_cursor,
+        where_clause=(
+            'WHERE type=? AND group_identifier IN '
+            '(SELECT group_identifier FROM history_events '
+            f'WHERE identifier IN ({placeholders})) '
+            'AND identifier IN (SELECT parent_identifier '
+            'FROM history_events_mappings WHERE name=? AND value=?) '
+            'AND identifier NOT IN (SELECT parent_identifier '
+            'FROM history_events_mappings WHERE name=? AND value=?)'
+        ),
+        where_bindings=(
+            HistoryEventType.EXCHANGE_ADJUSTMENT.serialize(),
+            *event_ids,
+            HISTORY_MAPPING_KEY_STATE,
+            matched_db,
+            HISTORY_MAPPING_KEY_STATE,
+            customized_db,
+        ),
+    )
+
+
 def _maybe_add_adjustment_event(
+        write_cursor: DBCursor,
         events_db: DBHistoryEvents,
         asset_movement: AssetMovement,
         fee_event: AssetMovement | None,
         matched_event: HistoryBaseEntry,
         is_deposit: bool,
+        retained_cleanup_ids: list[int],
 ) -> None:
-    """Add an event to cover the difference between the amounts of the movement and its match.
-    Takes no action if the amounts match or if existing events already cover the difference.
+    """Reconcile adjustment events for a matched pair.
+
+    When replacing a prior match with an exact amount match, removes obsolete uncustomized
+    matched adjustments owned by ``retained_cleanup_ids``. When amounts differ, replaces any
+    obsolete uncustomized adjustments in the pair's group(s) (including wrong amount, subtype,
+    or asset) and adds an adjustment event when needed.
     """
     # Include the fee amount only for deposits since for withdrawals the matched event happens
     # after the fee has already been deducted.
@@ -971,93 +1046,109 @@ def _maybe_add_adjustment_event(
         fee_event.asset == asset_movement.asset
     ) else asset_movement.amount
     if matched_event.amount in (movement_amount_with_fee, asset_movement.amount):
+        if len(retained_cleanup_ids) != 0:
+            _delete_matched_adjustments_for_event_ids(
+                write_cursor=write_cursor,
+                events_db=events_db,
+                event_ids=retained_cleanup_ids,
+            )
         return  # Don't add an adjustment if the amount is an exact match
 
-    # Get any existing events
-    with events_db.db.conn.read_ctx() as cursor:
-        amount_diff = abs(movement_amount_with_fee - matched_event.amount)
-        has_correct_adjustment_event, events_to_delete = False, []
-        for adjustment_id, adjustment_amount in cursor.execute(
-            'SELECT identifier, amount FROM history_events WHERE entry_type=? '
-            'AND group_identifier IN (?,?) AND asset=? AND type=? AND subtype IN (?,?)',
-            (
-                HistoryBaseEntryType.HISTORY_EVENT.serialize_for_db(),
-                asset_movement.group_identifier,
-                matched_event.group_identifier,  # include the matched event since it may also be an asset movement.  # noqa: E501
-                asset_movement.asset.identifier,
-                HistoryEventType.EXCHANGE_ADJUSTMENT.serialize(),
-                HistoryEventSubType.SPEND.serialize(),
-                HistoryEventSubType.RECEIVE.serialize(),
-            ),
+    amount_diff = abs(movement_amount_with_fee - matched_event.amount)
+    expected_subtype = (
+        HistoryEventSubType.SPEND if (
+            (is_deposit and movement_amount_with_fee < matched_event.amount) or
+            (not is_deposit and movement_amount_with_fee > matched_event.amount)
+        ) else HistoryEventSubType.RECEIVE
+    )
+    expected_subtype_db = expected_subtype.serialize()
+
+    # Check existing adjustment events in the movement's group (and the matched event's group
+    # when it is also an asset movement, e.g. when rematching or re-matching a pair).
+    group_identifiers = (
+        (asset_movement.group_identifier, matched_event.group_identifier)
+        if isinstance(matched_event, AssetMovement)
+        else (asset_movement.group_identifier,)
+    )
+    group_placeholders = ','.join(['?'] * len(group_identifiers))
+    has_correct_adjustment_event, events_to_delete = False, []
+    for adjustment_id, adjustment_amount, adjustment_subtype, adjustment_asset in write_cursor.execute(  # noqa: E501
+        'SELECT identifier, amount, subtype, asset FROM history_events WHERE entry_type=? '
+        f'AND group_identifier IN ({group_placeholders}) AND type=? AND subtype IN (?,?)',
+        (
+            HistoryBaseEntryType.HISTORY_EVENT.serialize_for_db(),
+            *group_identifiers,
+            HistoryEventType.EXCHANGE_ADJUSTMENT.serialize(),
+            HistoryEventSubType.SPEND.serialize(),
+            HistoryEventSubType.RECEIVE.serialize(),
+        ),
+    ).fetchall():
+        if (
+            adjustment_amount == str(amount_diff) and
+            adjustment_subtype == expected_subtype_db and
+            adjustment_asset == asset_movement.asset.identifier and
+            has_correct_adjustment_event is False
         ):
-            if adjustment_amount == str(amount_diff) and has_correct_adjustment_event is False:
-                # An existing adjustment already covers the amount difference. May happen
-                # when a user manually unlinks a match but then re-matches them, or when
-                # processing the second movement when matching a movement with another movement.
-                has_correct_adjustment_event = True
-                continue
+            # An existing adjustment already covers the amount difference and direction. May happen
+            # when a user manually unlinks a match but then re-matches them, or when
+            # processing the second movement when matching a movement with another movement.
+            has_correct_adjustment_event = True
+            continue
 
-            events_to_delete.append(adjustment_id)
+        events_to_delete.append(adjustment_id)
 
-    with events_db.db.conn.write_ctx() as write_cursor:
-        # Remove any existing uncustomized adjustment events present for this match pair (if this
-        # movement was matched before but then unlinked it may have an existing adjustment event).
-        if len(events_to_delete) > 0:
-            events_db.delete_events_and_track(
-                write_cursor=write_cursor,
-                where_clause=(
-                    f'WHERE identifier IN ({",".join("?" for _ in events_to_delete)}) '
-                    'AND identifier NOT IN (SELECT parent_identifier FROM history_events_mappings '
-                    'WHERE name=? AND value=?)'
-                ),
-                where_bindings=(
-                    *events_to_delete,
-                    HISTORY_MAPPING_KEY_STATE,
-                    HistoryMappingState.CUSTOMIZED.serialize_for_db(),
-                ),
-            )
+    # Remove any obsolete uncustomized adjustment events present for this match pair.
+    if len(events_to_delete) > 0:
+        events_db.delete_events_and_track(
+            write_cursor=write_cursor,
+            where_clause=(
+                f'WHERE identifier IN ({",".join("?" for _ in events_to_delete)}) '
+                'AND identifier NOT IN (SELECT parent_identifier FROM history_events_mappings '
+                'WHERE name=? AND value=?)'
+            ),
+            where_bindings=(
+                *events_to_delete,
+                HISTORY_MAPPING_KEY_STATE,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            ),
+        )
 
-        if has_correct_adjustment_event:
-            return  # An existing adjustment already covers the amount difference.
+    if has_correct_adjustment_event:
+        return  # An existing adjustment already covers the amount difference.
 
     # Get the next open sequence index for the adjustment event
-    with events_db.db.conn.read_ctx() as cursor:
-        next_sequence_index = cursor.execute(
-            'SELECT MAX(sequence_index) FROM history_events WHERE group_identifier = ?',
-            (asset_movement.group_identifier,),
-        ).fetchone()[0] + 1
+    next_sequence_index = write_cursor.execute(
+        'SELECT MAX(sequence_index) FROM history_events WHERE group_identifier = ?',
+        (asset_movement.group_identifier,),
+    ).fetchone()[0] + 1
 
     # Create the movement's adjustment event
-    with events_db.db.conn.write_ctx() as write_cursor:
-        identifier = events_db.add_history_event(
+    identifier = events_db.add_history_event(
+        write_cursor=write_cursor,
+        event=(adjustment_event := HistoryEvent(
+            group_identifier=asset_movement.group_identifier,
+            sequence_index=next_sequence_index,
+            timestamp=asset_movement.timestamp,
+            location=asset_movement.location,
+            event_type=HistoryEventType.EXCHANGE_ADJUSTMENT,
+            event_subtype=expected_subtype,
+            asset=asset_movement.asset,
+            amount=amount_diff,
+            location_label=asset_movement.location_label,
+            notes=(
+                f'Adjustment of {amount_diff} {asset_movement.asset.resolve_to_asset_with_symbol().symbol} '  # noqa: E501
+                f'to account for the difference between exchange and onchain amounts.'
+            ),
+        )),
+        mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.MATCHED},
+    )
+    if identifier is not None:  # also mark it as an event manufactured by rotki
+        adjustment_event.identifier = identifier
+        events_db.set_event_mapping_state(
             write_cursor=write_cursor,
-            event=(adjustment_event := HistoryEvent(
-                group_identifier=asset_movement.group_identifier,
-                sequence_index=next_sequence_index,
-                timestamp=asset_movement.timestamp,
-                location=asset_movement.location,
-                event_type=HistoryEventType.EXCHANGE_ADJUSTMENT,
-                event_subtype=HistoryEventSubType.SPEND if (
-                    (is_deposit and movement_amount_with_fee < matched_event.amount) or
-                    (not is_deposit and movement_amount_with_fee > matched_event.amount)
-                ) else HistoryEventSubType.RECEIVE,
-                asset=asset_movement.asset,
-                amount=amount_diff,
-                location_label=asset_movement.location_label,
-                notes=(
-                    f'Adjustment of {amount_diff} {asset_movement.asset.resolve_to_asset_with_symbol().symbol} '  # noqa: E501
-                    f'to account for the difference between exchange and onchain amounts.'
-                ),
-            )),
-            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.MATCHED},
+            event=adjustment_event,
+            mapping_state=HistoryMappingState.SYNTHETIC,
         )
-        if identifier is not None:  # also mark it as an event manufactured by rotki
-            adjustment_event.identifier = identifier
-            events_db.set_event_mapping_state(
-                write_cursor=write_cursor,
-                event=adjustment_event,
-                mapping_state=HistoryMappingState.SYNTHETIC,
-            )
 
 
 def update_asset_movement_matched_event(
@@ -1117,15 +1208,6 @@ def update_asset_movement_matched_event(
         'exchange': asset_movement.location,
     }
 
-    if allow_adding_adjustments:
-        _maybe_add_adjustment_event(
-            events_db=events_db,
-            asset_movement=asset_movement,
-            fee_event=fee_event,
-            matched_event=matched_event,
-            is_deposit=is_deposit,
-        )
-
     # Save the event and cache the matched identifiers
     with events_db.db.conn.write_ctx() as write_cursor:
         events_db.edit_history_event(
@@ -1134,17 +1216,58 @@ def update_asset_movement_matched_event(
             mapping_state=HistoryMappingState.MATCHED,
             save_backup=True,
         )
+        if is_accounting_update_enabled():
+            # Invalidate pre-existing match components of both endpoints before
+            # INSERT OR REPLACE can silently replace an earlier edge via
+            # UNIQUE(right_event_id, link_type).
+            stale_from_ts = min(asset_movement.timestamp, matched_event.timestamp)
+            if (matched_min_ts := DBHistoryEvents.get_earliest_matched_component_ts(
+                cursor=write_cursor,
+                event_ids=[
+                    event_id
+                    for event_id in (asset_movement.identifier, matched_event.identifier)
+                    if event_id is not None
+                ],
+            )) is not None and matched_min_ts < stale_from_ts:
+                stale_from_ts = matched_min_ts
+            mark_stale_from_ts(
+                write_cursor=write_cursor,
+                from_ts=stale_from_ts,
+                include_balances=False,
+            )
+        link_type_db = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
         write_cursor.execute(
             'DELETE FROM history_event_link_ignores WHERE event_id=? AND link_type=?',
-            (asset_movement.identifier, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),  # noqa: E501
+            (asset_movement.identifier, link_type_db),
         )
+        # If `matched_event` was previously matched to another event, replacing
+        # `(prev_left, matched_event)` would otherwise leave a stale reverse edge
+        # `(matched_event, prev_left)` and/or orphaned metadata/adjustments behind.
+        displaced_ids: set[int] = set()
+        retained_replaced_ids: set[int] = set()
+        if (prev_row := write_cursor.execute(
+            'SELECT left_event_id FROM history_event_links '
+            'WHERE right_event_id=? AND link_type=?',
+            (matched_event.identifier, link_type_db),
+        ).fetchone()) is not None:
+            if matched_event.identifier is not None:
+                retained_replaced_ids.add(matched_event.identifier)
+            if prev_row[0] != asset_movement.identifier:
+                displaced_ids.add(prev_row[0])
+                write_cursor.execute(
+                    'DELETE FROM history_event_links '
+                    'WHERE left_event_id=? AND right_event_id=? AND link_type=?',
+                    (matched_event.identifier, prev_row[0], link_type_db),
+                )
+            elif asset_movement.identifier is not None:
+                retained_replaced_ids.add(asset_movement.identifier)
         write_cursor.execute(
             'INSERT OR REPLACE INTO history_event_links('
             'left_event_id, right_event_id, link_type) VALUES(?, ?, ?)',
             (
                 asset_movement.identifier,
                 matched_event.identifier,
-                HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+                link_type_db,
             ),
         )
         if isinstance(matched_event, AssetMovement):
@@ -1161,15 +1284,115 @@ def update_asset_movement_matched_event(
                 mapping_state=HistoryMappingState.MATCHED,
                 save_backup=True,
             )
+            if (prev_row := write_cursor.execute(
+                'SELECT left_event_id FROM history_event_links '
+                'WHERE right_event_id=? AND link_type=?',
+                (asset_movement.identifier, link_type_db),
+            ).fetchone()) is not None:
+                if asset_movement.identifier is not None:
+                    retained_replaced_ids.add(asset_movement.identifier)
+                if prev_row[0] != matched_event.identifier:
+                    displaced_ids.add(prev_row[0])
+                    write_cursor.execute(
+                        'DELETE FROM history_event_links '
+                        'WHERE left_event_id=? AND right_event_id=? AND link_type=?',
+                        (asset_movement.identifier, prev_row[0], link_type_db),
+                    )
+                elif matched_event.identifier is not None:
+                    retained_replaced_ids.add(matched_event.identifier)
             write_cursor.execute(
                 'INSERT OR REPLACE INTO history_event_links('
                 'left_event_id, right_event_id, link_type) VALUES(?, ?, ?)',
                 (
                     matched_event.identifier,
                     asset_movement.identifier,
-                    HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+                    link_type_db,
                 ),
             )
+        if asset_movement.identifier is not None:
+            displaced_ids.discard(asset_movement.identifier)
+        if matched_event.identifier is not None:
+            displaced_ids.discard(matched_event.identifier)
+        if len(displaced_ids) != 0:
+            displaced_list = sorted(displaced_ids)
+            displaced_placeholders = ','.join(['?'] * len(displaced_list))
+            still_matched_left_ids = {
+                row[0] for row in write_cursor.execute(
+                    'SELECT DISTINCT left_event_id FROM history_event_links '
+                    f'WHERE link_type=? AND left_event_id IN ({displaced_placeholders})',
+                    (link_type_db, *displaced_list),
+                )
+            }
+            still_matched_right_ids = {
+                row[0] for row in write_cursor.execute(
+                    'SELECT DISTINCT right_event_id FROM history_event_links '
+                    f'WHERE right_event_id IN ({displaced_placeholders}) AND link_type=?',
+                    (*displaced_list, link_type_db),
+                )
+            }
+            matched_db = HistoryMappingState.MATCHED.serialize_for_db()
+            if len(adjustment_cleanup_ids := [
+                ev_id for ev_id in displaced_list
+                if ev_id not in still_matched_left_ids
+            ]) != 0:
+                _delete_matched_adjustments_for_event_ids(
+                    write_cursor=write_cursor,
+                    events_db=events_db,
+                    event_ids=adjustment_cleanup_ids,
+                )
+            if len(restore_ids := [
+                ev_id for ev_id in displaced_list
+                if ev_id not in still_matched_right_ids
+            ]) != 0:
+                DBHistoryEvents.maybe_restore_history_events_from_backup(
+                    write_cursor=write_cursor,
+                    identifiers=restore_ids,
+                )
+                restore_placeholders = ','.join(['?'] * len(restore_ids))
+                write_cursor.execute(
+                    'DELETE FROM history_events_mappings '
+                    f'WHERE parent_identifier IN ({restore_placeholders}) '
+                    'AND name=? AND value=?',
+                    (*restore_ids, HISTORY_MAPPING_KEY_STATE, matched_db),
+                )
+        retained_cleanup_ids: list[int] = []
+        if len(retained_replaced_ids) != 0:
+            retained_list = sorted(retained_replaced_ids)
+            retained_placeholders = ','.join(['?'] * len(retained_list))
+            current_pair_ids = [
+                ev_id for ev_id in (asset_movement.identifier, matched_event.identifier)
+                if ev_id is not None
+            ]
+            pair_placeholders = ','.join(['?'] * len(current_pair_ids))
+            other_matched_left_ids = {
+                row[0] for row in write_cursor.execute(
+                    'SELECT DISTINCT left_event_id FROM history_event_links '
+                    f'WHERE link_type=? AND left_event_id IN ({retained_placeholders}) '
+                    f'AND right_event_id NOT IN ({pair_placeholders})',
+                    (link_type_db, *retained_list, *current_pair_ids),
+                )
+            }
+            retained_cleanup_ids = [
+                ev_id for ev_id in retained_list
+                if ev_id not in other_matched_left_ids
+            ]
+        if allow_adding_adjustments:
+            _maybe_add_adjustment_event(
+                write_cursor=write_cursor,
+                events_db=events_db,
+                asset_movement=asset_movement,
+                fee_event=fee_event,
+                matched_event=matched_event,
+                is_deposit=is_deposit,
+                retained_cleanup_ids=retained_cleanup_ids,
+            )
+        elif len(retained_cleanup_ids) != 0:
+            _delete_matched_adjustments_for_event_ids(
+                write_cursor=write_cursor,
+                events_db=events_db,
+                event_ids=retained_cleanup_ids,
+            )
+        bump_cost_basis_match_cache_version(write_cursor)
 
 
 def resolve_asset_movement_external(

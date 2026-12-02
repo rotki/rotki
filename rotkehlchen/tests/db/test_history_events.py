@@ -50,6 +50,7 @@ from rotkehlchen.locations.chains import (
     BITCOIN_LOCATIONS,
 )
 from rotkehlchen.locations.constants import (
+    LOCATION_ARBITRUM_ONE,
     LOCATION_BASE,
     LOCATION_BITCOIN,
     LOCATION_BITCOIN_CASH,
@@ -58,6 +59,11 @@ from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
     LOCATION_KRAKEN,
     LOCATION_OPTIMISM,
+    LOCATION_ZKSYNC_LITE,
+)
+from rotkehlchen.tasks.bridges import (
+    resolve_bridge_event_external,
+    update_bridge_matched_event,
 )
 from rotkehlchen.tests.utils.factories import (
     make_ethereum_event,
@@ -978,6 +984,93 @@ def test_history_events_with_ignored_groups_excluding_assets(database: DBHandler
     # With the window function fix, ignored_group_identifiers is detected even when excluding
     assert events_result_excluding.ignored_group_identifiers == {group_identifier}
     assert events_result_including.ignored_group_identifiers == {group_identifier}
+
+
+def test_exclude_fully_ignored_groups(database: DBHandler) -> None:
+    """`exclude_fully_ignored_groups=True` drops groups whose events are all ignored,
+    while retaining ignored legs that share a `group_identifier` with a non-ignored event."""
+    db = DBHistoryEvents(database)
+    timestamp = TimestampMS(1000)
+
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor, A_WBTC)
+        db.add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                HistoryEvent(
+                    group_identifier='spam-single',
+                    sequence_index=0,
+                    timestamp=timestamp,
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.AIRDROP,
+                    asset=A_WBTC,
+                    amount=ONE,
+                ),
+                HistoryEvent(
+                    group_identifier='spam-multi',
+                    sequence_index=0,
+                    timestamp=timestamp,
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.TRADE,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_WBTC,
+                    amount=ONE,
+                ),
+                HistoryEvent(
+                    group_identifier='spam-multi',
+                    sequence_index=1,
+                    timestamp=timestamp,
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.TRADE,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    asset=A_WBTC,
+                    amount=ONE,
+                ),
+                HistoryEvent(
+                    group_identifier='mixed-swap',
+                    sequence_index=0,
+                    timestamp=timestamp,
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.TRADE,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_ETH,
+                    amount=ONE,
+                ),
+                HistoryEvent(
+                    group_identifier='mixed-swap',
+                    sequence_index=1,
+                    timestamp=timestamp,
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.TRADE,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    asset=A_WBTC,
+                    amount=ONE,
+                ),
+                HistoryEvent(
+                    group_identifier='tracked-only',
+                    sequence_index=0,
+                    timestamp=timestamp,
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=ONE,
+                ),
+            ],
+        )
+
+    with database.conn.read_ctx() as cursor:
+        events = db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(exclude_fully_ignored_groups=True),
+        )
+
+    assert {(event.group_identifier, event.asset) for event in events} == {
+        ('mixed-swap', A_ETH),
+        ('mixed-swap', A_WBTC),
+        ('tracked-only', A_ETH),
+    }
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True, False])
@@ -2514,3 +2607,208 @@ def test_csv_import_purge_rolls_back_on_failure(database: DBHandler) -> None:
             'SELECT COUNT(*) FROM history_events WHERE identifier=?',
             (identifier,),
         ).fetchone()[0] == 1
+
+
+def test_restore_zksync_lite_exit_restores_zero_amount_and_clears_bridge_extra_data(
+        database: DBHandler,
+) -> None:
+    """Restoring a matched zkSync Lite exit reverts its promoted amount back to 0 along with
+    its original type, subtype, notes, and bridge extra_data."""
+    events_db = DBHistoryEvents(database)
+    user_addr = make_evm_address()
+    with database.user_write() as write_cursor:
+        zksync_exit = HistoryEvent(
+            group_identifier='zksync-lite-exit-1',
+            sequence_index=0,
+            timestamp=TimestampMS(1700000000000),
+            location=LOCATION_ZKSYNC_LITE,
+            event_type=HistoryEventType.INFORMATIONAL,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=ZERO,
+            location_label=user_addr,
+            notes='Withdraw ETH from zkSync Lite',
+        )
+        eth_recv = EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(1700000060000),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=FVal('2.5'),
+            location_label=user_addr,
+            notes='Receive 2.5 ETH',
+        )
+        zksync_exit.identifier = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=zksync_exit,
+        )
+        eth_recv.identifier = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=eth_recv,
+        )
+
+    assert zksync_exit.identifier is not None and eth_recv.identifier is not None
+    update_bridge_matched_event(
+        events_db=events_db,
+        bridge_event=zksync_exit,
+        matched_event=eth_recv,
+    )
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT amount, type, subtype FROM history_events WHERE identifier=?',
+            (zksync_exit.identifier,),
+        ).fetchone() == (
+            '2.5',
+            HistoryEventType.DEPOSIT.serialize(),
+            HistoryEventSubType.BRIDGE.serialize(),
+        )
+
+    with database.user_write() as write_cursor:
+        DBHistoryEvents.maybe_restore_history_events_from_backup(
+            write_cursor=write_cursor,
+            identifiers=[zksync_exit.identifier, eth_recv.identifier],
+        )
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT amount, type, subtype, notes, extra_data '
+            'FROM history_events WHERE identifier=?',
+            (zksync_exit.identifier,),
+        ).fetchone() == (
+            '0',
+            HistoryEventType.INFORMATIONAL.serialize(),
+            HistoryEventSubType.NONE.serialize(),
+            'Withdraw ETH from zkSync Lite',
+            None,
+        )
+
+
+def test_restore_preserves_cleared_extra_data_as_none(database: DBHandler) -> None:
+    """Clearing extra_data to None after a backup is saved must not silently restore the
+    backed-up non-match keys on backup restoration."""
+    assert DBHistoryEvents._restore_match_extra_data(
+        current_extra_raw=None,
+        backup_extra_raw='{"reference": "orig"}',
+    ) is None
+    assert DBHistoryEvents._restore_match_extra_data(
+        current_extra_raw=None,
+        backup_extra_raw='{"reference": "orig", "matched_asset_movement": {"exchange": "kraken"}}',
+    ) == '{"matched_asset_movement": {"exchange": "kraken"}}'
+
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        event = AssetMovement(
+            location=LOCATION_KRAKEN,
+            event_subtype=HistoryEventSubType.SPEND,
+            timestamp=TimestampMS(1700000000000),
+            asset=A_ETH,
+            amount=ONE,
+            unique_id='cleared-extra-data',
+            extra_data={'reference': 'orig'},
+        )
+        event.identifier = events_db.add_history_event(write_cursor=write_cursor, event=event)
+        assert event.identifier is not None
+        events_db.save_history_event_backup(write_cursor=write_cursor, identifier=event.identifier)
+        write_cursor.execute(
+            'UPDATE history_events SET extra_data = NULL WHERE identifier = ?',
+            (event.identifier,),
+        )
+        DBHistoryEvents.maybe_restore_history_events_from_backup(
+            write_cursor=write_cursor,
+            identifiers=[event.identifier],
+        )
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT extra_data FROM history_events WHERE identifier=?',
+            (event.identifier,),
+        ).fetchone() == (None,)
+
+
+def test_restore_preserves_user_edited_notes_on_bridge_leg_but_restores_external_resolution(
+        database: DBHandler,
+) -> None:
+    """User-edited notes on already-decoded bridge legs survive match restoration, while
+    undoing resolve_bridge_event_external (which changes type and rewrites notes) restores
+    the pre-resolution notes."""
+    events_db = DBHistoryEvents(database)
+    user_addr = make_evm_address()
+    with database.user_write() as write_cursor:
+        deposit = EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(1700000000000),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.BRIDGE,
+            asset=A_ETH,
+            amount=ONE,
+            location_label=user_addr,
+            notes='Original bridge deposit',
+            extra_data={'bridge': {'from_chain': 'ETH', 'to_chain': 'ARB'}},
+        )
+        withdrawal = EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(1700000060000),
+            location=LOCATION_ARBITRUM_ONE,
+            event_type=HistoryEventType.WITHDRAWAL,
+            event_subtype=HistoryEventSubType.BRIDGE,
+            asset=A_ETH,
+            amount=ONE,
+            location_label=user_addr,
+            notes='Original bridge withdrawal',
+            extra_data={'bridge': {'from_chain': 'ETH', 'to_chain': 'ARB'}},
+        )
+        deposit.identifier = events_db.add_history_event(write_cursor=write_cursor, event=deposit)
+        withdrawal.identifier = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=withdrawal,
+        )
+
+    assert deposit.identifier is not None and withdrawal.identifier is not None
+    update_bridge_matched_event(
+        events_db=events_db,
+        bridge_event=deposit,
+        matched_event=withdrawal,
+    )
+    deposit.notes = 'User edited bridge deposit note'
+    with database.user_write() as write_cursor:
+        events_db.edit_history_event(
+            write_cursor=write_cursor,
+            event=deposit,
+            mapping_state=HistoryMappingState.CUSTOMIZED,
+        )
+        DBHistoryEvents.maybe_restore_history_events_from_backup(
+            write_cursor=write_cursor,
+            identifiers=[deposit.identifier, withdrawal.identifier],
+        )
+
+    with database.conn.read_ctx() as cursor:
+        notes, extra_raw = cursor.execute(
+            'SELECT notes, extra_data FROM history_events WHERE identifier=?',
+            (deposit.identifier,),
+        ).fetchone()
+        assert notes == 'User edited bridge deposit note'
+        assert json.loads(extra_raw) == {'bridge': {'from_chain': 'ETH', 'to_chain': 'ARB'}}
+
+    # Resolving the bridge deposit as external rewrites type and notes; restoring must revert both.
+    deposit.extra_data = {'bridge': {'from_chain': 'ETH', 'to_chain': 'ARB'}}
+    assert resolve_bridge_event_external(events_db=events_db, event=deposit) is True
+    with database.user_write() as write_cursor:
+        DBHistoryEvents.maybe_restore_history_events_from_backup(
+            write_cursor=write_cursor,
+            identifiers=[deposit.identifier],
+        )
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT type, subtype, notes FROM history_events WHERE identifier=?',
+            (deposit.identifier,),
+        ).fetchone() == (
+            HistoryEventType.DEPOSIT.serialize(),
+            HistoryEventSubType.BRIDGE.serialize(),
+            'User edited bridge deposit note',
+        )

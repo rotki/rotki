@@ -62,12 +62,14 @@ from rotkehlchen.db.cache import (
     ExtraTxArgType,
     IndexArgType,
     LabeledLocationIdArgsType,
+    bump_cost_basis_match_cache_version,
     mark_stale_from_ts,
 )
 from rotkehlchen.db.connections import DBConnections
 from rotkehlchen.db.constants import (
     BINANCE_HISTORY_START_TS_KEY,
     BINANCE_MARKETS_KEY,
+    COST_BASIS_CALCULATION_VERSION,
     COST_BASIS_SETTINGS,
     EVM_ACCOUNTS_DETAILS_LAST_QUERIED_TS,
     EVM_ACCOUNTS_DETAILS_TOKENS,
@@ -211,7 +213,6 @@ from rotkehlchen.types import (
     SolanaAddress,
     SupportedBlockchain,
     Timestamp,
-    TimestampMS,
     UserNote,
 )
 from rotkehlchen.user_messages import (
@@ -801,6 +802,7 @@ class DBHandler:
                 f'Permission error when reopening the DB. {e!s}. Should never happen here',
             ) from e
         self._run_actions_after_first_connection()
+        self.invalidate_outdated_cost_basis()
         # all went okay, remove the original temp backup
         (self.user_data_dir / 'rotkehlchen_temp_backup.db').unlink()
 
@@ -840,16 +842,56 @@ class DBHandler:
         write_cursor.execute('DELETE FROM event_cost_basis')
         write_cursor.execute('DELETE FROM cost_basis_checkpoints')
         write_cursor.execute(
-            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?, ?, ?)',
+            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?, ?, ?, ?, ?)',
             (
                 DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS.value,
                 DBCacheStatic.COST_BASIS_PASS_MODIFICATION_TS.value,
                 DBCacheStatic.LAST_COST_BASIS_FAILURE_TS.value,
                 DBCacheStatic.COST_BASIS_STALLED_REASON.value,
                 DBCacheStatic.COST_BASIS_STALLED_SINCE.value,
+                DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT.value,
+                DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION.value,
             ),
         )
+        bump_cost_basis_match_cache_version(write_cursor)
         mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_balances=False)
+
+    def invalidate_outdated_cost_basis(self) -> None:
+        """Drop cost basis materialized by an older `COST_BASIS_CALCULATION_VERSION`.
+
+        Runs at login and after restoring a backup via `import_unencrypted`, since a pass only
+        runs once something is stale and would otherwise keep the rows an older calculation got
+        wrong. Without the accounting update nothing is materialized, and the version is left
+        unrecorded so the first login or restore with it checks. Uses `write_ctx` directly so
+        restoring a backup does not bump `last_write_ts`.
+        """
+        if is_accounting_update_enabled() is False:
+            return
+
+        with self.conn.write_ctx() as write_cursor:
+            if self.get_static_cache(
+                cursor=write_cursor,
+                name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+            ) == str(COST_BASIS_CALCULATION_VERSION):
+                return
+
+            if write_cursor.execute(
+                'SELECT EXISTS(SELECT 1 FROM event_cost_basis) OR '
+                'EXISTS(SELECT 1 FROM cost_basis_checkpoints) OR '
+                'EXISTS(SELECT 1 FROM key_value_cache WHERE name IN (?, ?, ?, ?))',
+                (
+                    DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS.value,
+                    DBCacheStatic.LAST_COST_BASIS_FAILURE_TS.value,
+                    DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS.value,
+                    DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT.value,
+                ),
+            ).fetchone()[0] == 1:
+                self._wipe_cost_basis(write_cursor)
+            self.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+                value=str(COST_BASIS_CALCULATION_VERSION),
+            )
 
     def set_settings(self, write_cursor: DBCursor, settings: ModifiableDBSettings) -> None:
         # Compared to the stored value, not CachedSettings, which may not describe this DB yet,
@@ -961,6 +1003,10 @@ class DBHandler:
             DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
             DBCacheStatic.COST_BASIS_PASS_MODIFICATION_TS,
             DBCacheStatic.COST_BASIS_STALLED_REASON,
+            DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT,
+            DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
+            DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
+            DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
             DBCacheStatic.BEACONCHAIN_VALIDATOR_QUERY_LIMIT,
             DBCacheStatic.CURRENT_BALANCE_DETECTION_CURSOR,
         ):
@@ -986,6 +1032,10 @@ class DBHandler:
                 DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
                 DBCacheStatic.COST_BASIS_PASS_MODIFICATION_TS,
                 DBCacheStatic.COST_BASIS_STALLED_REASON,
+                DBCacheStatic.COST_BASIS_MATCH_SNAPSHOT,
+                DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
+                DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
+                DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
             ],
     ) -> str | None:
         ...
@@ -1945,26 +1995,35 @@ class DBHandler:
             write_cursor: DBCursor,
             group_identifiers: Sequence[str],
     ) -> None:
-        """Mark materialized cost basis stale from the earliest event in the given groups
-        or any matched asset movement counterpart linked to them.
+        """Mark materialized cost basis stale from the earliest event in the given groups,
+        and from the earliest leg of any connected ``ASSET_MOVEMENT_MATCH`` components they
+        belong to.
         """
         if is_accounting_update_enabled() is False or len(group_identifiers) == 0:
             return
 
-        timestamps: list[TimestampMS] = []
-        for chunk, placeholders in get_query_chunks(data=group_identifiers):
-            if (row := write_cursor.execute(
-                f'SELECT MIN(timestamp) FROM history_events WHERE group_identifier IN ({placeholders})',  # noqa: E501
+        min_ts: int | None = None
+        event_ids: list[int] = []
+        for chunk, placeholders in get_query_chunks(data=list(dict.fromkeys(group_identifiers))):
+            for event_id, event_ts in write_cursor.execute(
+                f'SELECT identifier, timestamp FROM history_events '
+                f'WHERE group_identifier IN ({placeholders})',
                 chunk,
-            ).fetchone()) is not None and row[0] is not None:
-                timestamps.append(TimestampMS(row[0]))
-            if (linked_ts := DBHistoryEvents.get_min_linked_movement_timestamp(
+            ):
+                event_ids.append(event_id)
+                if min_ts is None or event_ts < min_ts:
+                    min_ts = event_ts
+
+        if (
+            (matched_min_ts := DBHistoryEvents.get_earliest_matched_component_ts(
                 cursor=write_cursor,
-                target_where_clause=f'target.group_identifier IN ({placeholders})',
-                target_bindings=chunk,
-            )) is not None:
-                timestamps.append(linked_ts)
-        if (min_ts := min(timestamps, default=None)) is not None:
+                event_ids=event_ids,
+            )) is not None and
+            (min_ts is None or matched_min_ts < min_ts)
+        ):
+            min_ts = matched_min_ts
+
+        if min_ts is not None:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=min_ts, include_balances=False)
 
     @staticmethod

@@ -159,6 +159,12 @@ class BucketLots[K: Hashable]:
 
         return manager.current_total_acb / manager.current_amount
 
+    def reserve_order(self, count: int = 1) -> int:
+        """Reserve `count` consecutive monotonic acquisition order slots for a deferred event."""
+        order = self._next_order
+        self._next_order += count
+        return order
+
     def obtain(
             self,
             bucket: K,
@@ -166,16 +172,23 @@ class BucketLots[K: Hashable]:
             amount: FVal,
             basis_per_unit: FVal,
             timestamp: Timestamp,
+            order: int | None = None,
     ) -> None:
-        """Add a new lot to the bucket, acquired after every lot added before it."""
+        """Add a new lot to the bucket, at `order` if given or after every lot added before it."""
+        if order is None:
+            lot_order = self._next_order
+            self._next_order += 1
+        else:
+            lot_order = order
+            if order >= self._next_order:
+                self._next_order = order + 1
         lot = Lot(
             amount=amount,
             timestamp=timestamp,
             rate=Price(basis_per_unit),
-            index=self._next_order,
+            index=lot_order,
             lot_id=lot_id,
         )
-        self._next_order += 1
         self._get(bucket).add_in_event(lot, order=lot.index)
 
     def spend(
@@ -307,3 +320,15 @@ class BucketLots[K: Hashable]:
             (lot.remaining_amount for lot in manager.get_acquisitions()),
             start=ZERO,
         )
+
+    def has_bucket(self, bucket: K) -> bool:
+        """Whether the bucket currently exists in the lot table."""
+        return bucket in self._buckets
+
+    def buckets(self) -> tuple[K, ...]:
+        """All buckets currently present in the lot table."""
+        return tuple(self._buckets)
+
+    def drop_bucket(self, bucket: K) -> None:
+        """Unconditionally remove a bucket from the lot table."""
+        self._buckets.pop(bucket, None)

@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from functools import wraps
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, cast
 
+from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
 from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind, WSMessageType
 from rotkehlchen.chain.bitcoin.xpub import XpubManager
 from rotkehlchen.chain.ethereum.modules.makerdao.cache import (
@@ -814,16 +815,24 @@ class TaskManager:
                     DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
                 ),
             )
+            collections_stale_from_ts = (
+                get_collections_stale_from_ts(cursor=cursor, database=self.database)
+                if last_cost_basis_processing_ts is not None
+                else None
+            )
 
         last_cost_basis_attempt_ts = max(
             int(last_cost_basis_processing_ts or 0),
             int(last_cost_basis_failure_ts or 0),
         )
         is_cost_basis_due = (
-            last_cost_basis_processing_ts is None or stale_cost_basis_from_ts is not None
+            last_cost_basis_processing_ts is None or
+            stale_cost_basis_from_ts is not None or
+            collections_stale_from_ts is not None
         ) and (
             last_cost_basis_attempt_ts == 0 or
             int(cost_basis_modification_ts or 0) > 0 or
+            (collections_stale_from_ts is not None and last_cost_basis_failure_ts is None) or
             ts_now() - Timestamp(last_cost_basis_attempt_ts) >= COST_BASIS_PROCESSING_RETRY
         )
         if (skip_balances := (

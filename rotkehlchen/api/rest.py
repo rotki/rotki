@@ -5492,12 +5492,16 @@ class RestAPI:
         including event type/subtype, notes, and counterparty. Also clears an external
         resolution or no-match marker if the movement only had that.
         """
+        link_type_db = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
             linked_ids = defaultdict(list)
             for movement_id, matched_id in cursor.execute(
                 'SELECT left_event_id, right_event_id FROM history_event_links '
-                'WHERE link_type=? AND (left_event_id=? OR right_event_id=?)',
-                (HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(), identifier, identifier),  # noqa: E501
+                'WHERE link_type=? AND left_event_id=? '
+                'UNION '
+                'SELECT left_event_id, right_event_id FROM history_event_links '
+                'WHERE right_event_id=? AND link_type=?',
+                (link_type_db, identifier, identifier, link_type_db),
             ):
                 linked_ids[movement_id].append(matched_id)
 
@@ -5545,22 +5549,36 @@ class RestAPI:
                     )
                 return api_response(OkResult(True))
 
+        events_db = DBHistoryEvents(database=self.rotkehlchen.data.db)
         with self.rotkehlchen.data.db.conn.write_ctx() as write_cursor:
-            affected_timestamps: list[int] = []
-            for asset_movement_identifier, matched_event_identifiers in linked_ids.items():
-                affected_ids = [*matched_event_identifiers, asset_movement_identifier]
-                placeholders = ','.join(['?'] * len(affected_ids))
-                if (
-                    pre_min := write_cursor.execute(
-                        f'SELECT MIN(timestamp) FROM history_events '
-                        f'WHERE identifier IN ({placeholders})',
-                        affected_ids,
-                    ).fetchone()[0]
-                ) is not None:
-                    affected_timestamps.append(pre_min)
+            # Expand to all right-side siblings of every left-side movement whose links will be
+            # deleted below (e.g. unlinking one leg of a 1-to-many match drops all links for the
+            # left movement, so sibling right legs must also be restored and cleared).
+            left_ids = list(linked_ids)
+            left_placeholders = ','.join(['?'] * len(left_ids))
+            expanded_links: defaultdict[int, set[int]] = defaultdict(set)
+            for movement_id, matched_id in write_cursor.execute(
+                'SELECT left_event_id, right_event_id FROM history_event_links '
+                f'WHERE link_type=? AND left_event_id IN ({left_placeholders})',
+                (link_type_db, *left_ids),
+            ):
+                expanded_links[movement_id].add(matched_id)
+            for movement_id, matched_ids in linked_ids.items():
+                expanded_links[movement_id].update(matched_ids)
+
+            all_unlinked_ids = sorted({
+                event_id
+                for movement_id, matched_ids in expanded_links.items()
+                for event_id in (movement_id, *matched_ids)
+            })
+            DBHistoryEvents.mark_cost_basis_stale_for_matched_components(
+                write_cursor=write_cursor,
+                event_ids=all_unlinked_ids,
+            )
+            for asset_movement_identifier, matched_event_identifiers in expanded_links.items():
                 write_cursor.execute(
                     'DELETE FROM history_event_links WHERE left_event_id=? AND link_type=?',
-                    (asset_movement_identifier, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),  # noqa: E501
+                    (asset_movement_identifier, link_type_db),
                 )
                 write_cursor.executemany(
                     'DELETE FROM history_event_links WHERE left_event_id=? AND right_event_id=? '
@@ -5568,63 +5586,73 @@ class RestAPI:
                     [(
                         matched_event_identifier,
                         asset_movement_identifier,
-                        HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+                        link_type_db,
                     ) for matched_event_identifier in matched_event_identifiers],
                 )
-                # Remove any adjustment event that was added during matching
-                affected_timestamps.extend(
-                    adj_min
-                    for matched_event_identifier in matched_event_identifiers
-                    if (
-                        adj_min := write_cursor.execute(
-                            'SELECT MIN(timestamp) FROM history_events WHERE type=? '
-                            'AND group_identifier IN '
-                            '(SELECT group_identifier FROM history_events WHERE identifier IN (?, ?))'  # noqa: E501
-                            'AND identifier IN (SELECT parent_identifier FROM history_events_mappings '  # noqa: E501
-                            'WHERE name=? AND value=?)',
-                            (
-                                HistoryEventType.EXCHANGE_ADJUSTMENT.serialize(),
-                                asset_movement_identifier,
-                                matched_event_identifier,
-                                HISTORY_MAPPING_KEY_STATE,
-                                HistoryMappingState.MATCHED.serialize_for_db(),
-                            ),
-                        ).fetchone()[0]
-                    ) is not None
+
+            # Check which unlinked endpoints still participate in another surviving match
+            # (e.g. a sibling Coinbase deposit also matched to a separate wallet send).
+            unlinked_placeholders = ','.join(['?'] * len(all_unlinked_ids))
+            still_matched_left_ids = {
+                row[0] for row in write_cursor.execute(
+                    'SELECT DISTINCT left_event_id FROM history_event_links '
+                    f'WHERE link_type=? AND left_event_id IN ({unlinked_placeholders})',
+                    (link_type_db, *all_unlinked_ids),
                 )
-                write_cursor.executemany(
-                    'DELETE FROM history_events WHERE type=? AND group_identifier IN '
-                    '(SELECT group_identifier FROM history_events WHERE identifier IN (?, ?))'
-                    'AND identifier IN (SELECT parent_identifier FROM history_events_mappings '
-                    'WHERE name=? AND value=?)',
-                    [(
-                        HistoryEventType.EXCHANGE_ADJUSTMENT.serialize(),
-                        asset_movement_identifier,
-                        matched_event_identifier,
-                        HISTORY_MAPPING_KEY_STATE,
-                        HistoryMappingState.MATCHED.serialize_for_db(),
-                    ) for matched_event_identifier in matched_event_identifiers],
+            }
+            still_matched_right_ids = {
+                row[0] for row in write_cursor.execute(
+                    'SELECT DISTINCT right_event_id FROM history_event_links '
+                    f'WHERE right_event_id IN ({unlinked_placeholders}) AND link_type=?',
+                    (*all_unlinked_ids, link_type_db),
                 )
-                # Restore events from the backup created before matching
-                DBHistoryEvents.maybe_restore_history_events_from_backup(
+            }
+
+            # Remove any adjustment event that was added during matching, skipping movements
+            # that still own a surviving match on the left side.
+            if len(adjustment_cleanup_ids := [
+                event_id for event_id in all_unlinked_ids
+                if event_id not in still_matched_left_ids
+            ]) != 0:
+                adjustment_placeholders = ','.join(['?'] * len(adjustment_cleanup_ids))
+                events_db.delete_events_and_track(
                     write_cursor=write_cursor,
-                    identifiers=affected_ids,
-                )
-                # Remove the auto-matched event state
-                write_cursor.execute(
-                    'DELETE FROM history_events_mappings '
-                    f'WHERE parent_identifier IN({placeholders}) AND name=? AND value=?',
-                    (
-                        *matched_event_identifiers,
-                        asset_movement_identifier,
+                    where_clause=(
+                        'WHERE type=? AND group_identifier IN '
+                        '(SELECT group_identifier FROM history_events '
+                        f'WHERE identifier IN ({adjustment_placeholders})) '
+                        'AND identifier IN (SELECT parent_identifier '
+                        'FROM history_events_mappings WHERE name=? AND value=?)'
+                    ),
+                    where_bindings=(
+                        HistoryEventType.EXCHANGE_ADJUSTMENT.serialize(),
+                        *adjustment_cleanup_ids,
                         HISTORY_MAPPING_KEY_STATE,
                         HistoryMappingState.MATCHED.serialize_for_db(),
                     ),
                 )
-            if len(affected_timestamps) > 0:
-                mark_stale_from_ts(
+
+            # Restore events from the backup created before matching and drop their MATCHED
+            # state, skipping endpoints still matched on the right side so their surviving
+            # matched metadata stays intact. Surviving left-side links (e.g. a sibling exchange
+            # movement still matched to a wallet send) are preserved by backup restoration.
+            if len(restore_ids := [
+                event_id for event_id in all_unlinked_ids
+                if event_id not in still_matched_right_ids
+            ]) != 0:
+                DBHistoryEvents.maybe_restore_history_events_from_backup(
                     write_cursor=write_cursor,
-                    from_ts=min(affected_timestamps),
+                    identifiers=restore_ids,
+                )
+                restore_placeholders = ','.join(['?'] * len(restore_ids))
+                write_cursor.execute(
+                    'DELETE FROM history_events_mappings '
+                    f'WHERE parent_identifier IN ({restore_placeholders}) AND name=? AND value=?',
+                    (
+                        *restore_ids,
+                        HISTORY_MAPPING_KEY_STATE,
+                        HistoryMappingState.MATCHED.serialize_for_db(),
+                    ),
                 )
 
         return api_response(OkResult(True))
@@ -5930,12 +5958,16 @@ class RestAPI:
         sides from the backups saved prior to matching. Also clears an external-payment
         resolution or no-match marker if the event only had that.
         """
+        bridge_link_type_db = HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db()
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
             linked_ids = defaultdict(list)
             for deposit_id, matched_id in cursor.execute(
                 'SELECT left_event_id, right_event_id FROM history_event_links '
-                'WHERE link_type=? AND (left_event_id=? OR right_event_id=?)',
-                (HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db(), identifier, identifier),
+                'WHERE link_type=? AND left_event_id=? '
+                'UNION '
+                'SELECT left_event_id, right_event_id FROM history_event_links '
+                'WHERE right_event_id=? AND link_type=?',
+                (bridge_link_type_db, identifier, identifier, bridge_link_type_db),
             ):
                 linked_ids[deposit_id].append(matched_id)
 
