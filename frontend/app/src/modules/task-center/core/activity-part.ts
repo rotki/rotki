@@ -68,6 +68,7 @@ export const ActivityPart = {
   DIVERGENCE: 'divergence',
   REMOVE: 'remove',
   DETECT: 'detect',
+  COST_BASIS: 'cost-basis',
   ADDRESSES: 'addresses',
   ENS: 'ens',
   NONCE: 'nonce',

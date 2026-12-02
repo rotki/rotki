@@ -22,6 +22,7 @@ interface UseHistoricalBalancesProcessingReturn {
   state: DeepReadonly<Ref<ProcessingState>>;
   failure: DeepReadonly<Ref<string | undefined>>;
   processNow: () => Promise<void>;
+  reprocessCostBasis: () => Promise<void>;
 }
 
 /**
@@ -37,19 +38,27 @@ export function useHistoricalBalancesProcessing(): UseHistoricalBalancesProcessi
   const failure = shallowRef<string>();
 
   const { historicalBalanceProcessingCompleted } = storeToRefs(useHistoricalBalanceProcessingStore());
-  const { triggerHistoricalBalancesProcessing } = useHistoricalBalances();
+  const { triggerCostBasisReprocessing, triggerHistoricalBalancesProcessing } = useHistoricalBalances();
 
-  async function processNow(): Promise<void> {
+  async function runTrigger(trigger: () => Promise<boolean>): Promise<void> {
     set(failure, undefined);
     set(state, ProcessingState.RUNNING);
     try {
-      if (!await triggerHistoricalBalancesProcessing())
+      if (!await trigger())
         set(state, ProcessingState.NOT_STARTED);
     }
     catch (error: unknown) {
       set(failure, error instanceof Error ? error.message : String(error));
       set(state, ProcessingState.FAILED);
     }
+  }
+
+  async function processNow(): Promise<void> {
+    await runTrigger(triggerHistoricalBalancesProcessing);
+  }
+
+  async function reprocessCostBasis(): Promise<void> {
+    await runTrigger(triggerCostBasisReprocessing);
   }
 
   watch(historicalBalanceProcessingCompleted, () => {
@@ -59,6 +68,7 @@ export function useHistoricalBalancesProcessing(): UseHistoricalBalancesProcessi
   return {
     failure: readonly(failure),
     processNow,
+    reprocessCostBasis,
     state: readonly(state),
   };
 }

@@ -2444,7 +2444,7 @@ def test_rate_limit_persists_stalled_info_and_clears_on_wipe(
 
     # Wiping cost basis clears both persisted stall keys.
     with database.user_write() as write_cursor:
-        database._wipe_cost_basis(write_cursor)
+        database.wipe_cost_basis(write_cursor)
     with database.conn.read_ctx() as cursor:
         assert database.get_static_cache(
             cursor=cursor,
@@ -8126,7 +8126,7 @@ def test_rematching_exchange_deposit_drops_displaced_reverse_edge(
     # Also verify obsolete one-way reverse edges already stored in older DBs are ignored.
     with database.user_write() as write_cursor:
         _link_match(write_cursor, deposit.identifier, wd_a.identifier)
-        database._wipe_cost_basis(write_cursor)
+        database.wipe_cost_basis(write_cursor)
     assert process_cost_basis(database, database.msg_aggregator) is True
     _consumed2, _pnl2, basis_removed2, _rem2 = _spend_row(database, str(sell_id))
     assert basis_removed2 == FVal(2000)
@@ -8183,7 +8183,7 @@ def test_unrelated_insert_between_swap_legs_preserves_ignored_group_skip(
 
     # Full rebuild must produce the exact same rows as the incremental replay.
     with database.user_write() as write_cursor:
-        database._wipe_cost_basis(write_cursor)
+        database.wipe_cost_basis(write_cursor)
     assert process_cost_basis(database, database.msg_aggregator) is True
     with database.conn.read_ctx() as cursor:
         full_rebuild_rows = cursor.execute(

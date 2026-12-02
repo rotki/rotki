@@ -727,6 +727,59 @@ class TaskManager:
         self._spawn_historical_balance_processing(from_ts=None)
         return True
 
+    @staticmethod
+    def _are_historical_balances_fresh(
+            stale_from_ts: Timestamp | str | None,
+            last_processing_ts: Timestamp | str | None,
+    ) -> bool:
+        return (
+            stale_from_ts is None and
+            last_processing_ts is not None and
+            ts_now() - Timestamp(int(last_processing_ts)) < HISTORICAL_BALANCE_PROCESSING_REFRESH
+        )
+
+    def trigger_cost_basis_reprocessing(self) -> bool:
+        """Wipe materialized cost basis and trigger reprocessing.
+
+        Returns True when a pass was started or one is already running (in which case
+        cost basis is still wiped so the scheduler picks it up again), so a
+        HISTORICAL_BALANCE_PROCESSING_COMPLETED message will follow. Returns False when
+        nothing started, because the feature is disabled, history is being fetched,
+        or data issue remediation is running.
+        """
+        return self._preempting_current_balance_detection(self._admit_cost_basis_reprocessing)
+
+    @_admitting_balance_work
+    def _admit_cost_basis_reprocessing(self) -> bool | None:
+        if (
+            is_accounting_update_enabled() is False or
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
+        ):
+            return False
+        if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
+            return None
+        with self.database.user_write() as write_cursor:
+            self.database.wipe_cost_basis(write_cursor)
+        if self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME):
+            return True
+        with self.database.conn.read_ctx() as cursor:
+            stale_from_ts, last_processing_ts = self.database.get_static_caches(
+                cursor=cursor,
+                names=(
+                    DBCacheStatic.STALE_BALANCES_FROM_TS,
+                    DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                ),
+            )
+        self._spawn_historical_balance_processing(
+            from_ts=TimestampMS(int(stale_from_ts)) if stale_from_ts is not None else None,
+            skip_balances=self._are_historical_balances_fresh(
+                stale_from_ts=stale_from_ts,
+                last_processing_ts=last_processing_ts,
+            ),
+        )
+        return True
+
     def retry_data_issue_auto_remediation(
             self,
             issue_id: int,
@@ -835,10 +888,9 @@ class TaskManager:
             (collections_stale_from_ts is not None and last_cost_basis_failure_ts is None) or
             ts_now() - Timestamp(last_cost_basis_attempt_ts) >= COST_BASIS_PROCESSING_RETRY
         )
-        if (skip_balances := (
-            stale_from_ts is None and
-            last_processing_ts is not None and
-            ts_now() - Timestamp(int(last_processing_ts)) < HISTORICAL_BALANCE_PROCESSING_REFRESH
+        if (skip_balances := self._are_historical_balances_fresh(
+            stale_from_ts=stale_from_ts,
+            last_processing_ts=last_processing_ts,
         )) and not is_cost_basis_due:
             return None
 

@@ -46,3 +46,10 @@ export const currentBalanceDetectionActivity = defineActivity<void, readonly []>
   kind: ActivityKind.HISTORICAL_BALANCES,
   part: ActivityPart.DETECT,
 });
+
+/** Wiping materialized cost basis and reprocessing it from history events. A singleton under the kind. */
+export const costBasisReprocessingActivity = defineActivity<void, readonly []>({
+  key: () => [],
+  kind: ActivityKind.HISTORICAL_BALANCES,
+  part: ActivityPart.COST_BASIS,
+});

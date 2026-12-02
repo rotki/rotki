@@ -298,4 +298,21 @@ describe('composables/api/balances/historical-balances', () => {
     expect(result.entries['123'].stop).toEqual({ eventIdentifier: 9, groupIdentifier: null, issueId: 4 });
     expect(result.entries['123'].buckets[0].balance.toString()).toBe('0.1234567890123456789');
   });
+
+  it('should trigger historical balance processing and cost basis reprocessing tasks', async () => {
+    const capturedBodies: DefaultBodyType[] = [];
+    server.use(http.post(`${backendUrl}/api/1/tasks/trigger`, async ({ request }) => {
+      capturedBodies.push(await request.json());
+      return HttpResponse.json({ message: '', result: { task_id: capturedBodies.length } });
+    }));
+
+    const { processHistoricalBalances, reprocessCostBasis } = await getApi();
+
+    await expect(processHistoricalBalances()).resolves.toEqual({ taskId: 1 });
+    await expect(reprocessCostBasis()).resolves.toEqual({ taskId: 2 });
+    expect(capturedBodies).toEqual([
+      { async_query: true, task: 'historical_balance_processing' },
+      { async_query: true, task: 'cost_basis_reprocessing' },
+    ]);
+  });
 });

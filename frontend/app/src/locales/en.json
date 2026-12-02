@@ -7524,6 +7524,7 @@
         "verify": "Verifying signature and generating token"
       },
       "historical_balances": {
+        "cost_basis": "Reprocessing cost basis from history events",
         "detection": "Comparing calculated balances with the chain",
         "divergence": "Looking for divergence in {asset}",
         "processing": "Calculating balances and cost basis from history events",

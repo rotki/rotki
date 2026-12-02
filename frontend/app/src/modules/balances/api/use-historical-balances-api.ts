@@ -24,6 +24,7 @@ interface UseHistoricalBalancesApiReturn {
   findHistoricalBalanceDivergence: (payload: HistoricalBalanceDivergencePayload) => Promise<PendingTask>;
   fetchHistoricalBalanceSeries: (payload: HistoricalBalanceSeriesPayload) => Promise<PendingTask>;
   processHistoricalBalances: () => Promise<PendingTask>;
+  reprocessCostBasis: () => Promise<PendingTask>;
 }
 
 function isNotFound(error: unknown): boolean {
@@ -120,6 +121,9 @@ export function useHistoricalBalancesApi(): UseHistoricalBalancesApiReturn {
   const processHistoricalBalances = async (): Promise<PendingTask> =>
     triggerTask('historical_balance_processing');
 
+  const reprocessCostBasis = async (): Promise<PendingTask> =>
+    triggerTask('cost_basis_reprocessing');
+
   return {
     fetchBalanceSeries,
     fetchCurrentHistoricalBalances,
@@ -129,5 +133,6 @@ export function useHistoricalBalancesApi(): UseHistoricalBalancesApiReturn {
     findHistoricalBalanceDivergence,
     fetchHistoricalBalanceSeries,
     processHistoricalBalances,
+    reprocessCostBasis,
   };
 }

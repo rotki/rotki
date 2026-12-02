@@ -4672,11 +4672,21 @@ class RestAPI:
             task_manager.trigger_historical_balance_processing(),
         )
 
+    @accounting_update_required('Cost basis reprocessing is disabled')
+    def _trigger_cost_basis_reprocessing(self) -> ApiResult:
+        return OkResult(
+            # task_manager is None if logout races us
+            (task_manager := self.rotkehlchen.task_manager) is not None and
+            task_manager.trigger_cost_basis_reprocessing(),
+        )
+
     @async_api_call()
     def trigger_task(self, task: TaskName) -> ApiResult:
         """Trigger the specified async task."""
         if task == TaskName.HISTORICAL_BALANCE_PROCESSING:
             return self._trigger_historical_balance_processing()
+        elif task == TaskName.COST_BASIS_REPROCESSING:
+            return self._trigger_cost_basis_reprocessing()
         elif task == TaskName.DATA_ISSUE_REMEDIATION:
             if not __debug__ or is_accounting_update_enabled() is False:
                 return FailResult(
