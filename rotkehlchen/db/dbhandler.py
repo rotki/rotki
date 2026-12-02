@@ -211,6 +211,7 @@ from rotkehlchen.types import (
     SolanaAddress,
     SupportedBlockchain,
     Timestamp,
+    TimestampMS,
     UserNote,
 )
 from rotkehlchen.user_messages import (
@@ -1944,18 +1945,26 @@ class DBHandler:
             write_cursor: DBCursor,
             group_identifiers: Sequence[str],
     ) -> None:
-        """Mark materialized cost basis stale from the earliest event in the given groups."""
+        """Mark materialized cost basis stale from the earliest event in the given groups
+        or any matched asset movement counterpart linked to them.
+        """
         if is_accounting_update_enabled() is False or len(group_identifiers) == 0:
             return
 
-        timestamps = [
-            row[0] for chunk, placeholders in get_query_chunks(data=group_identifiers)
+        timestamps: list[TimestampMS] = []
+        for chunk, placeholders in get_query_chunks(data=group_identifiers):
             if (row := write_cursor.execute(
                 f'SELECT MIN(timestamp) FROM history_events WHERE group_identifier IN ({placeholders})',  # noqa: E501
                 chunk,
-            ).fetchone()) is not None
-        ]
-        if (min_ts := min((ts for ts in timestamps if ts is not None), default=None)) is not None:
+            ).fetchone()) is not None and row[0] is not None:
+                timestamps.append(TimestampMS(row[0]))
+            if (linked_ts := DBHistoryEvents.get_min_linked_movement_timestamp(
+                cursor=write_cursor,
+                target_where_clause=f'target.group_identifier IN ({placeholders})',
+                target_bindings=chunk,
+            )) is not None:
+                timestamps.append(linked_ts)
+        if (min_ts := min(timestamps, default=None)) is not None:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=min_ts, include_balances=False)
 
     @staticmethod

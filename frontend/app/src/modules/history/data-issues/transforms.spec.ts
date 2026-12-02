@@ -2,13 +2,23 @@ import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { createDecodingComparison } from '@test/fixtures/decoding-comparison';
 import { describe, expect, it } from 'vitest';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
-import { describeIssue, humanizeStrategy, negativeBalanceValues, relatedEventRoute, strategyMessageKey, toTimelineItems } from '@/modules/history/data-issues/transforms';
+import {
+  DATA_ISSUES_ROUTE_NAME,
+  dataIssuesRoute,
+  describeIssue,
+  humanizeStrategy,
+  negativeBalanceValues,
+  relatedEventRoute,
+  strategyMessageKey,
+  toTimelineItems,
+} from '@/modules/history/data-issues/transforms';
 
 function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
   return {
     asset: 'ETH',
     autoRemediationAttempts: [],
     createdAt: 1710000100,
+    eventIdentifier: null,
     groupIdentifier: null,
     id: 1,
     kind: IssueKind.NEGATIVE_BALANCE,
@@ -267,23 +277,58 @@ describe('data-issues transforms', () => {
     });
   });
 
+  describe('dataIssuesRoute', () => {
+    it('should build the issues tab route and drop undefined query entries', () => {
+      expect(dataIssuesRoute()).toStrictEqual({
+        name: DATA_ISSUES_ROUTE_NAME,
+        params: { tab: 'issues' },
+      });
+      expect(dataIssuesRoute({ kind: IssueKind.MISSING_PRICE, toTimestamp: undefined })).toStrictEqual({
+        name: DATA_ISSUES_ROUTE_NAME,
+        params: { tab: 'issues' },
+        query: { kind: IssueKind.MISSING_PRICE },
+      });
+    });
+  });
+
   describe('relatedEventRoute', () => {
     it('should deep-link a negative balance to its highlighted event', () => {
-      expect(relatedEventRoute(IssueKind.NEGATIVE_BALANCE, 42)).toEqual({
+      expect(relatedEventRoute(createIssue({ asset: null, eventIdentifier: 42, kind: IssueKind.NEGATIVE_BALANCE }))).toEqual({
         name: '/history/events/',
         query: { highlightedNegativeBalanceEvent: '42' },
       });
     });
 
-    it('should also pass the group identifier so the events view can page to the event', () => {
-      expect(relatedEventRoute(IssueKind.NEGATIVE_BALANCE, 42, '0xabc')).toEqual({
+    it('should also pass the group identifier (including payload fallback) so the events view can page to the event', () => {
+      expect(relatedEventRoute(createIssue({
+        asset: null,
+        eventIdentifier: 42,
+        groupIdentifier: '0xabc',
+        kind: IssueKind.NEGATIVE_BALANCE,
+      }))).toEqual({
         name: '/history/events/',
         query: { highlightedNegativeBalanceEvent: '42', targetGroupIdentifier: '0xabc' },
+      });
+
+      expect(relatedEventRoute(createIssue({
+        asset: null,
+        eventIdentifier: 42,
+        groupIdentifier: null,
+        kind: IssueKind.MISSING_PRICE,
+        payload: { groupIdentifier: '0xpayload' },
+      }))).toEqual({
+        name: '/history/events/',
+        query: { highlightedNegativeBalanceEvent: '42', targetGroupIdentifier: '0xpayload' },
       });
     });
 
     it('should deep-link an invalid event amount issue to its highlighted event', () => {
-      expect(relatedEventRoute(IssueKind.INVALID_EVENT_AMOUNT, 42, '0xabc', 'ETH')).toEqual({
+      expect(relatedEventRoute(createIssue({
+        asset: 'ETH',
+        eventIdentifier: 42,
+        groupIdentifier: '0xabc',
+        kind: IssueKind.INVALID_EVENT_AMOUNT,
+      }))).toEqual({
         name: '/history/events/',
         query: {
           asset: 'ETH',
@@ -294,14 +339,23 @@ describe('data-issues transforms', () => {
     });
 
     it('should deep-link an invalid event amount issue without group or asset when absent', () => {
-      expect(relatedEventRoute(IssueKind.INVALID_EVENT_AMOUNT, 42)).toEqual({
+      expect(relatedEventRoute(createIssue({
+        asset: null,
+        eventIdentifier: 42,
+        kind: IssueKind.INVALID_EVENT_AMOUNT,
+      }))).toEqual({
         name: '/history/events/',
         query: { highlightedNegativeBalanceEvent: '42' },
       });
     });
 
     it('should deep-link a rebasing issue to its highlighted event', () => {
-      expect(relatedEventRoute(IssueKind.REBASING_TOKEN, 9, '0xdef', 'stETH')).toEqual({
+      expect(relatedEventRoute(createIssue({
+        asset: 'stETH',
+        eventIdentifier: 9,
+        groupIdentifier: '0xdef',
+        kind: IssueKind.REBASING_TOKEN,
+      }))).toEqual({
         name: '/history/events/',
         query: {
           asset: 'stETH',
@@ -312,31 +366,53 @@ describe('data-issues transforms', () => {
     });
 
     it('should link a non negative-balance kind to the events page without a highlight', () => {
-      expect(relatedEventRoute(IssueKind.CURRENT_BALANCE_MISMATCH, 7)).toEqual({
+      expect(relatedEventRoute(createIssue({
+        asset: null,
+        eventIdentifier: 7,
+        kind: IssueKind.CURRENT_BALANCE_MISMATCH,
+      }))).toEqual({
         name: '/history/events/',
       });
     });
 
     it('should also filter by asset when the issue carries one', () => {
-      expect(relatedEventRoute(IssueKind.NEGATIVE_BALANCE, 42, '0xabc', 'ETH')).toEqual({
+      expect(relatedEventRoute(createIssue({
+        asset: 'ETH',
+        eventIdentifier: 42,
+        groupIdentifier: '0xabc',
+        kind: IssueKind.NEGATIVE_BALANCE,
+      }))).toEqual({
         name: '/history/events/',
         query: { asset: 'ETH', highlightedNegativeBalanceEvent: '42', targetGroupIdentifier: '0xabc' },
       });
     });
 
     it('should filter a non negative-balance kind by asset alone', () => {
-      expect(relatedEventRoute(IssueKind.CURRENT_BALANCE_MISMATCH, 7, undefined, 'BTC')).toEqual({
+      expect(relatedEventRoute(createIssue({
+        asset: 'BTC',
+        eventIdentifier: 7,
+        kind: IssueKind.CURRENT_BALANCE_MISMATCH,
+      }))).toEqual({
         name: '/history/events/',
         query: { asset: 'BTC' },
       });
     });
 
     it('should return undefined when there is no event identifier', () => {
-      expect(relatedEventRoute(IssueKind.NEGATIVE_BALANCE, undefined)).toBeUndefined();
+      expect(relatedEventRoute(createIssue({
+        eventIdentifier: null,
+        kind: IssueKind.NEGATIVE_BALANCE,
+        payload: {},
+      }))).toBeUndefined();
     });
 
     it('should deep-link an unmatched bridge issue to the bridge match dialog', () => {
-      expect(relatedEventRoute(IssueKind.UNMATCHED_BRIDGE, 12, '0xabc', 'ETH')).toEqual({
+      expect(relatedEventRoute(createIssue({
+        asset: 'ETH',
+        eventIdentifier: 12,
+        groupIdentifier: '0xabc',
+        kind: IssueKind.UNMATCHED_BRIDGE,
+      }))).toEqual({
         name: '/history/events/',
         query: { openMatchBridgesDialog: 'true' },
       });

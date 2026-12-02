@@ -1,0 +1,169 @@
+import type { ChangeSource } from '@/modules/core/table/use-change-intent';
+import type { UrlState } from '@/modules/core/table/use-url-state-sync';
+import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { withSetup } from '@test/utils/with-setup';
+import { get, set } from '@vueuse/shared';
+import { createPinia, setActivePinia } from 'pinia';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { type ComputedRef, ref, type Ref } from 'vue';
+import { DEFAULT_LIST_STATES, IssueState } from '@/modules/history/data-issues/constants';
+import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
+import { useDataIssuesPageList } from '@/modules/history/data-issues/use-data-issues-page-list';
+
+interface CapturedTableOptions {
+  filters?: Ref<Filters>;
+  params?: Array<{ values: ComputedRef<Record<string, unknown>> }>;
+  urlState?: UrlState;
+}
+
+const captured: CapturedTableOptions = {};
+const setFilterSpy = vi.fn<(next: Filters, source?: ChangeSource) => void>();
+
+vi.mock('vue-router', () => ({
+  useRouter: (): Record<string, unknown> => ({ push: vi.fn() }),
+}));
+
+vi.mock('@/modules/core/table/use-server-table', () => ({
+  useServerTable: (options: CapturedTableOptions): Record<string, unknown> => {
+    captured.filters = options.filters;
+    captured.params = options.params;
+    captured.urlState = options.urlState;
+    const filter = options.filters ?? ref<Filters>({});
+    return {
+      collection: ref({ data: [], found: 0, limit: 10, total: 0 }),
+      error: ref(undefined),
+      filter,
+      isLoading: ref(false),
+      pagination: ref({}),
+      refetch: vi.fn(),
+      setFilter: (next: Filters, source?: ChangeSource): void => {
+        setFilterSpy(next, source);
+        set(filter, next);
+      },
+    };
+  },
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issues', () => ({
+  useDataIssues: (): Record<string, unknown> => ({
+    dismiss: vi.fn(),
+    fetchData: vi.fn(),
+    fetchIssue: vi.fn(),
+    reopen: vi.fn(),
+    resolveManually: vi.fn(),
+    retry: vi.fn(),
+  }),
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issue-fields', () => ({
+  useDataIssueFields: (): unknown[] => [],
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
+  useDataIssuesSummary: (): Record<string, unknown> => ({
+    baselineTotal: ref(0),
+    confirmedCount: ref(0),
+    counts: ref({}),
+    dismissInlinePanels: vi.fn(),
+    refreshSummary: vi.fn(),
+    summaryFailed: ref(false),
+  }),
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issues-auto-reload', () => ({
+  useDataIssuesAutoReload: vi.fn(),
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issues-detection', () => ({
+  useDataIssuesDetection: (): Record<string, unknown> => ({
+    detect: vi.fn(),
+    detectFailure: ref(undefined),
+    detecting: ref(false),
+  }),
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issue-surface-actions', () => ({
+  useDataIssueSurfaceActions: (): Record<string, unknown> => ({
+    activeRemediationAction: ref(undefined),
+    combinedActionFailure: ref(undefined),
+    detailBusy: ref(false),
+    detailFailure: ref(undefined),
+    modelActionBusy: ref(false),
+    modelDrawerOpen: ref(false),
+    modelEventForm: ref(undefined),
+    modelMatchingOpen: ref(false),
+    modelPriceUpdate: ref(undefined),
+    modelResolveOpen: ref(false),
+    modelSelectedIssue: ref(undefined),
+    modelSubModalOpen: ref(false),
+    onDismiss: vi.fn(),
+    onReopen: vi.fn(),
+    onResolveConfirm: vi.fn(),
+    onResolveRequest: vi.fn(),
+    onRetry: vi.fn(),
+    openDetail: vi.fn(),
+    remediationModalOpen: ref(false),
+    resolveFailure: ref(undefined),
+    runRemediation: vi.fn(),
+  }),
+}));
+
+describe('useDataIssuesPageList', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    captured.filters = undefined;
+    captured.params = undefined;
+    captured.urlState = undefined;
+    setFilterSpy.mockReset();
+  });
+
+  it('should treat boolean true and URL string "true" as confirmedActive and drop default open states', () => {
+    const { result: list } = withSetup(() => useDataIssuesPageList(true));
+    const defaultParam = captured.params?.[0]?.values;
+
+    expect(get(list.confirmedActive)).toBe(false);
+    expect(get(defaultParam)).toStrictEqual({ state: [...DEFAULT_LIST_STATES] });
+
+    set(captured.filters!, { manualOnly: 'true' });
+    expect(get(list.confirmedActive)).toBe(true);
+    expect(get(defaultParam)).toStrictEqual({});
+
+    set(captured.filters!, { manualOnly: true });
+    expect(get(list.confirmedActive)).toBe(true);
+    expect(get(defaultParam)).toStrictEqual({});
+  });
+
+  it('should treat string "false" and undefined as inactive and keep default open states', () => {
+    const { result: list } = withSetup(() => useDataIssuesPageList(true));
+    const defaultParam = captured.params?.[0]?.values;
+
+    set(captured.filters!, { manualOnly: 'false' });
+    expect(get(list.confirmedActive)).toBe(false);
+    expect(get(defaultParam)).toStrictEqual({ state: [...DEFAULT_LIST_STATES] });
+
+    expect(isManualOnlyFilter('false')).toBe(false);
+    expect(isManualOnlyFilter(undefined)).toBe(false);
+  });
+
+  it('should preserve the issue query param when syncing table state to the route and disable URL sync off the main page', () => {
+    withSetup(() => useDataIssuesPageList(true));
+    expect(captured.urlState).toStrictEqual({ keep: ['issue'], mode: 'route' });
+
+    withSetup(() => useDataIssuesPageList(() => false));
+    expect(captured.urlState).toStrictEqual({ mode: 'none' });
+  });
+
+  it('should mark selectState, selectConfirmed, and clearFilters updates as user intent so the URL stays in sync', () => {
+    const { result: list } = withSetup(() => useDataIssuesPageList(true));
+    set(captured.filters!, { manualOnly: 'true' });
+
+    list.selectState(IssueState.OPEN);
+    expect(setFilterSpy).toHaveBeenLastCalledWith({ state: [IssueState.OPEN] }, 'user');
+
+    list.selectConfirmed();
+    expect(setFilterSpy).toHaveBeenLastCalledWith({ manualOnly: true }, 'user');
+
+    list.clearFilters();
+    expect(setFilterSpy).toHaveBeenLastCalledWith({}, 'user');
+  });
+});

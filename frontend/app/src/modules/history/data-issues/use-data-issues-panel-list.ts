@@ -58,15 +58,12 @@ export function useDataIssuesPanelList(filters: MaybeRefOrGetter<Filters>): UseD
 
   const { getSpamAssessment } = useDataIssuesSpamAssessments(issues);
 
-  const rows = computed<PanelRow[]>(() => get(issues).map((issue) => {
-    const description = describeIssue(issue);
-    return {
-      description,
-      eventRoute: relatedEventRoute(issue.kind, description.eventIdentifier, issue.groupIdentifier, issue.asset),
-      issue,
-      spamAssessment: getSpamAssessment(issue.asset),
-    };
-  }));
+  const rows = computed<PanelRow[]>(() => get(issues).map(issue => ({
+    description: describeIssue(issue),
+    eventRoute: relatedEventRoute(issue),
+    issue,
+    spamAssessment: getSpamAssessment(issue.asset),
+  })));
 
   async function loadList(append: boolean): Promise<void> {
     const busy = append ? loadingMore : loading;

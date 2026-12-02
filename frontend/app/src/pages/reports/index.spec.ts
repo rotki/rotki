@@ -10,11 +10,13 @@ import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, nextTick, type Ref, shallowRef } from 'vue';
 import ReportGenerator from '@/modules/reports/ReportGenerator.vue';
+import ReportReadinessBanner from '@/modules/reports/ReportReadinessBanner.vue';
 import ErrorScreen from '@/modules/shell/components/error/ErrorScreen.vue';
 import ProgressScreen from '@/modules/shell/components/ProgressScreen.vue';
 import ReportsIndexPage from '@/pages/reports/index.vue';
 
 interface PageState {
+  accountingUpdateEnabled: boolean;
   isRunning: boolean;
   /** Filled in by the mocked composable on every mount; see the mock below. */
   modelReportDebugData?: Ref<File | undefined>;
@@ -23,7 +25,7 @@ interface PageState {
 const { cancel, clearError, exportData, generate, handleImportComplete, pageState, reportActivity, storeState } = await vi.hoisted(async () => {
   const { shallowRef: shallowRefFn } = await import('vue');
   const { ok } = await import('plainfp/result');
-  const pageState: PageState = { isRunning: false };
+  const pageState: PageState = { accountingUpdateEnabled: true, isRunning: false };
   return {
     cancel: vi.fn<ReturnType<typeof useTaskController>['cancel']>(async () => ok(undefined)),
     clearError: vi.fn(),
@@ -35,6 +37,10 @@ const { cancel, clearError, exportData, generate, handleImportComplete, pageStat
     storeState: { error: '', message: '', processingState: '', progress: '' },
   };
 });
+
+vi.mock('@/modules/core/common/feature-flags', () => ({
+  isAccountingUpdateEnabled: (): boolean => pageState.accountingUpdateEnabled,
+}));
 
 vi.mock('@/modules/task-center/use-task-center', () => ({
   useTaskCenter: (): Pick<ReturnType<typeof useTaskCenter>, 'useActivity'> => ({
@@ -117,7 +123,8 @@ describe('pages/reports/index', () => {
         stubs: {
           ErrorScreen: { props: ['message', 'error', 'title', 'subtitle'], template: '<div data-testid="error-stub"><slot name="bottom" /></div>' },
           ProgressScreen: { props: ['progress'], template: '<div data-testid="progress-stub"><slot name="message" /><slot /></div>' },
-          ReportGenerator: { emits: ['generate', 'export-data', 'import-data'], template: '<div data-testid="generator-stub" />' },
+          ReportGenerator: { emits: ['generate', 'export-data', 'import-data', 'update:range'], template: '<div data-testid="generator-stub" />' },
+          ReportReadinessBanner: { props: ['startTs', 'endTs'], template: '<div data-testid="readiness-stub" />' },
           ReportsTable: { template: '<div data-testid="table-stub" />' },
           // RuiDialog teleports its contents; a pass-through keeps them in the tree.
           RuiDialog: { props: ['modelValue', 'maxWidth'], template: '<div><slot /></div>' },
@@ -129,6 +136,7 @@ describe('pages/reports/index', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    pageState.accountingUpdateEnabled = true;
     pageState.isRunning = false;
     storeState.error = '';
     storeState.message = '';
@@ -289,5 +297,44 @@ describe('pages/reports/index', () => {
     await wrapper.find('[data-testid=confirm-import]').trigger('click');
 
     expect(handleImportComplete).toHaveBeenCalledTimes(1);
+  });
+
+  describe('report readiness banner', () => {
+    it('should mount ReportReadinessBanner with the emitted range only after ReportGenerator emits update:range', async () => {
+      wrapper = mountPage();
+      expect(wrapper.findComponent(ReportReadinessBanner).exists()).toBe(false);
+
+      wrapper.findComponent(ReportGenerator).vm.$emit('update:range', { end: 1710000000, start: 1700000000 });
+      await nextTick();
+
+      const banner = wrapper.findComponent(ReportReadinessBanner);
+      expect(banner.exists()).toBe(true);
+      expect(banner.props()).toStrictEqual({ endTs: 1710000000, startTs: 1700000000 });
+    });
+
+    it('should hide ReportReadinessBanner when the accounting update feature flag is off', async () => {
+      pageState.accountingUpdateEnabled = false;
+      wrapper = mountPage();
+      wrapper.findComponent(ReportGenerator).vm.$emit('update:range', { end: 1710000000, start: 1700000000 });
+      await nextTick();
+
+      expect(wrapper.findComponent(ReportReadinessBanner).exists()).toBe(false);
+    });
+
+    it('should hide ReportReadinessBanner while a report is running or has an error', async () => {
+      pageState.isRunning = true;
+      wrapper = mountPage();
+      wrapper.findComponent(ReportGenerator).vm.$emit('update:range', { end: 1710000000, start: 1700000000 });
+      await nextTick();
+      expect(wrapper.findComponent(ReportReadinessBanner).exists()).toBe(false);
+      wrapper.unmount();
+
+      pageState.isRunning = false;
+      storeState.message = 'it broke';
+      wrapper = mountPage();
+      wrapper.findComponent(ReportGenerator).vm.$emit('update:range', { end: 1710000000, start: 1700000000 });
+      await nextTick();
+      expect(wrapper.findComponent(ReportReadinessBanner).exists()).toBe(false);
+    });
   });
 });

@@ -4,6 +4,7 @@ import type { UnmatchedEventGroup } from '@/modules/history/events/matching/type
 import type { UnmatchedRow } from '@/modules/history/events/unmatched-row';
 import { RuiButton, RuiCard, RuiDialog, RuiIcon } from '@rotki/ui-library';
 import { set } from '@vueuse/shared';
+import { nextTick, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import UnmatchedMatchingContent from '@/modules/history/events/UnmatchedMatchingContent.vue';
 import CardTitle from '@/modules/shell/components/CardTitle.vue';
@@ -17,14 +18,35 @@ const { kind } = defineProps<{
 
 const emit = defineEmits<{
   'find-match': [item: TItem];
+  'saved': [];
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
 
 const { pin } = usePinnedPanel(kind.pinnedName);
 
+/** Element focused before the dialog opened, restored on close so focus does not fall to `<body>`. */
+let previouslyFocused: HTMLElement | undefined;
+
+watch(modelValue, async (isOpen) => {
+  if (isOpen) {
+    previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    return;
+  }
+  const restoreTarget = previouslyFocused;
+  previouslyFocused = undefined;
+  await nextTick();
+  if (restoreTarget?.isConnected)
+    restoreTarget.focus();
+});
+
 function closeDialog(): void {
   set(modelValue, false);
+}
+
+function handleActionComplete(): Promise<void> {
+  emit('saved');
+  return Promise.resolve();
 }
 
 function pinSection(highlightedGroupIdentifier?: string): void {
@@ -59,6 +81,7 @@ function pinSection(highlightedGroupIdentifier?: string): void {
 
       <UnmatchedMatchingContent
         :kind="kind"
+        :on-action-complete="handleActionComplete"
         @close="closeDialog()"
         @pin="pinSection()"
         @select="emit('find-match', $event)"

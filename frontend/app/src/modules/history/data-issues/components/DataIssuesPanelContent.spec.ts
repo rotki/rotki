@@ -1,14 +1,19 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { IssueFailureSlot } from '@/modules/history/data-issues/use-data-issue-detail-actions';
+import type { UseDataIssueRemediationActionsOptions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/core';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { computed, nextTick, type Ref, ref, toValue } from 'vue';
 import { RequestFailed, type RequestFailure } from '@/modules/core/api/request-result';
+import DataIssueDetailContent from '@/modules/history/data-issues/components/DataIssueDetailContent.vue';
 import DataIssuePanelCard from '@/modules/history/data-issues/components/DataIssuePanelCard.vue';
 import DataIssuesPanelContent from '@/modules/history/data-issues/components/DataIssuesPanelContent.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import { useDataIssuesPanelPolling } from '@/modules/history/data-issues/use-data-issues-panel-polling';
+import PinnedDetailSheet from '@/modules/shell/pinned/PinnedDetailSheet.vue';
 
 interface MockState {
   error?: RequestFailure;
@@ -61,11 +66,13 @@ vi.mock('@/modules/history/data-issues/use-data-issues-panel-list', () => ({
   }),
 }));
 
+const goToEvent = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+
 vi.mock('@/modules/history/data-issues/use-data-issues-panel-selection', () => ({
   useDataIssuesPanelSelection: (): Record<string, unknown> => ({
     activeEventIdentifier: computed(() => undefined),
     clearSelection,
-    goToEvent: vi.fn().mockResolvedValue(undefined),
+    goToEvent,
     hasActiveSelection: computed(() => state.hasActiveSelection),
     isActiveRow: (): boolean => false,
   }),
@@ -76,14 +83,22 @@ vi.mock('@/modules/history/data-issues/use-data-issues-panel-polling', () => ({
 }));
 
 interface Actions {
-  actionFailure?: Ref<{ id: number; title: string; failure: unknown } | undefined>;
+  actionFailure?: Ref<NamedFailure | undefined>;
   modelDrawerOpen?: Ref<boolean>;
+  modelResolveOpen?: Ref<boolean>;
   modelSelectedIssue?: Ref<DataIssue | undefined>;
   onResolveRequest: Mock;
+  selectedIssueFailure?: Ref<NamedFailure | undefined>;
+}
+
+interface RemediationMock {
+  hasModalOpen?: Ref<boolean>;
+  options?: UseDataIssueRemediationActionsOptions;
 }
 
 /** Filled in when the component mounts, so a test can drive the detail-action refs. */
 const actions = vi.hoisted((): Actions => ({ onResolveRequest: vi.fn() }));
+const remediation = vi.hoisted((): RemediationMock => ({}));
 
 function mounted<T>(value: T | undefined): T {
   if (value === undefined)
@@ -93,20 +108,60 @@ function mounted<T>(value: T | undefined): T {
 
 vi.mock('@/modules/history/data-issues/use-data-issue-detail-actions', () => ({
   useDataIssueDetailActions: (): Record<string, unknown> => {
-    actions.actionFailure = ref<{ id: number; title: string; failure: unknown }>();
+    const failedIssueId = ref<number>();
+    actions.actionFailure = ref<NamedFailure>();
     actions.modelDrawerOpen = ref<boolean>(false);
+    actions.modelResolveOpen = ref<boolean>(false);
     actions.modelSelectedIssue = ref<DataIssue>();
+    actions.selectedIssueFailure = ref<NamedFailure>();
+    const failureSlot: IssueFailureSlot = {
+      clear: (): void => {
+        set(actions.actionFailure!, undefined);
+        set(failedIssueId, undefined);
+        set(actions.selectedIssueFailure!, undefined);
+      },
+      failedIssueId,
+      failure: actions.actionFailure,
+      report: (issueId: number, title: string, error: unknown): void => {
+        const entry: NamedFailure = { failure: error, title };
+        set(actions.actionFailure!, entry);
+        set(failedIssueId, issueId);
+        set(actions.selectedIssueFailure!, get(actions.modelSelectedIssue)?.id === issueId ? entry : undefined);
+      },
+    };
     return {
       actionFailure: actions.actionFailure,
+      failureSlot,
       modelActionBusy: ref(false),
       modelDrawerOpen: actions.modelDrawerOpen,
-      modelResolveOpen: ref(false),
+      modelResolveOpen: actions.modelResolveOpen,
       modelSelectedIssue: actions.modelSelectedIssue,
       onDismiss: vi.fn(),
+      onReopen: vi.fn(),
       onResolveConfirm: vi.fn(),
       onResolveRequest: actions.onResolveRequest,
       onRetry: vi.fn(),
       openDetail: vi.fn(),
+      selectedIssueFailure: actions.selectedIssueFailure,
+    };
+  },
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issue-remediation-actions', () => ({
+  useDataIssueRemediationActions: (_reload: unknown, options?: UseDataIssueRemediationActionsOptions): Record<string, unknown> => {
+    const hasModalOpen = ref<boolean>(false);
+    remediation.hasModalOpen = hasModalOpen;
+    remediation.options = options;
+    return {
+      actionFailure: options?.failureSlot?.failure ?? ref<NamedFailure>(),
+      activeRequest: ref(undefined),
+      busy: ref(false),
+      hasModalOpen,
+      modelEventForm: ref(undefined),
+      modelMatchingOpen: ref(false),
+      modelPriceUpdate: ref(undefined),
+      modelSubModalOpen: ref(false),
+      runRemediation: vi.fn(),
     };
   },
 }));
@@ -120,6 +175,7 @@ function createIssue(id: number): DataIssue {
     asset: 'ETH',
     autoRemediationAttempts: [],
     createdAt: 1710000100,
+    eventIdentifier: null,
     groupIdentifier: null,
     id,
     kind: IssueKind.NEGATIVE_BALANCE,
@@ -142,10 +198,17 @@ async function createWrapper(): Promise<VueWrapper<InstanceType<typeof DataIssue
       stubs: {
         DataIssueDetailContent: true,
         DataIssuePanelCard: true,
+        DataIssueRemediationModals: true,
         PillFilterBar: true,
-        PinnedDetailSheet: true,
+        PinnedDetailSheet: {
+          props: ['label', 'modelValue', 'suspended'],
+          template: '<div><slot /></div>',
+        },
         ResolveManuallyDialog: true,
-        RouterLink: { template: '<a><slot /></a>' },
+        RouterLink: {
+          props: ['custom', 'to'],
+          template: '<slot href="#/history/data-issues/issues" :navigate="() => {}" />',
+        },
       },
     },
   });
@@ -201,7 +264,7 @@ describe('dataIssuesPanelContent', () => {
     state.issues = [createIssue(1)];
     const wrapper = await createWrapper();
 
-    set(mounted(actions.actionFailure), { failure: new Error('nope'), id: 1, title: 'data_issues.action.dismiss.error' });
+    set(mounted(actions.actionFailure), { failure: new Error('nope'), title: 'data_issues.action.dismiss.error' });
     await flushPromises();
 
     const strip = wrapper.find('[data-testid=data-issues-panel-action-failure]');
@@ -214,7 +277,7 @@ describe('dataIssuesPanelContent', () => {
     state.issues = [createIssue(1)];
     const wrapper = await createWrapper();
 
-    set(mounted(actions.actionFailure), { failure: new Error('nope'), id: 1, title: 'data_issues.action.dismiss.error' });
+    set(mounted(actions.actionFailure), { failure: new Error('nope'), title: 'data_issues.action.dismiss.error' });
     set(mounted(actions.modelDrawerOpen), true);
     await flushPromises();
 
@@ -350,11 +413,67 @@ describe('dataIssuesPanelContent', () => {
     expect(loadMore).toHaveBeenCalledOnce();
   });
 
-  it('should emit close when the view-all link is used', async () => {
+  it('should emit close when the view-all link is used and render a single anchor tab stop', async () => {
     const wrapper = await createWrapper();
+    const viewAll = wrapper.get('[data-testid=data-issues-panel-view-all]');
 
-    await wrapper.find('[data-testid=data-issues-panel-view-all]').trigger('click');
+    expect(viewAll.element.tagName).toBe('A');
+    expect(viewAll.find('button').exists()).toBe(false);
+
+    await viewAll.trigger('click');
 
     expect(wrapper.emitted('close')).toHaveLength(1);
+  });
+
+  it('should suspend PinnedDetailSheet while a remediation modal or resolve dialog is open', async () => {
+    const wrapper = await createWrapper();
+
+    expect(wrapper.findComponent(PinnedDetailSheet).props('suspended')).toBe(false);
+
+    set(mounted(remediation.hasModalOpen), true);
+    await nextTick();
+    expect(wrapper.findComponent(PinnedDetailSheet).props('suspended')).toBe(true);
+
+    set(mounted(remediation.hasModalOpen), false);
+    set(mounted(actions.modelResolveOpen), true);
+    await nextTick();
+    expect(wrapper.findComponent(PinnedDetailSheet).props('suspended')).toBe(true);
+  });
+
+  it('should sync selected issue and close the sheet on remediation callbacks and scope remediation failures', async () => {
+    const issue1 = createIssue(1);
+    const issue2 = createIssue(2);
+    const wrapper = await createWrapper();
+    const failureSlot = mounted(remediation.options).failureSlot;
+
+    set(mounted(actions.modelSelectedIssue), issue1);
+    set(mounted(actions.modelDrawerOpen), true);
+    await nextTick();
+
+    // Scopes remediation failure to failedIssueId via shared failureSlot and clears on issue switch.
+    failureSlot?.report(1, 'remediation.error', new Error('boom'));
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailContent).props('failure')).toMatchObject({ title: 'remediation.error' });
+
+    set(mounted(actions.modelSelectedIssue), issue2);
+    await nextTick();
+    expect(wrapper.findComponent(DataIssueDetailContent).props('failure')).toBeUndefined();
+
+    // Inline update / resolve / navigate callbacks drive modelSelectedIssue, modelDrawerOpen, and goToEvent.
+    const updated = { ...issue2, state: IssueState.AUTO_REMEDIATING };
+    mounted(remediation.options).onIssueUpdated?.(updated);
+    expect(get(mounted(actions.modelSelectedIssue))).toStrictEqual(updated);
+    expect(get(mounted(actions.modelDrawerOpen))).toBe(true);
+
+    const resolved = { ...issue2, state: IssueState.RESOLVED };
+    mounted(remediation.options).onIssueResolved?.(resolved);
+    expect(get(mounted(actions.modelSelectedIssue))).toStrictEqual(resolved);
+    expect(get(mounted(actions.modelDrawerOpen))).toBe(false);
+
+    set(mounted(actions.modelDrawerOpen), true);
+    const target = { name: '/history/events/' as const, query: { asset: 'ETH' } };
+    await mounted(remediation.options).onNavigate?.(target);
+    expect(get(mounted(actions.modelDrawerOpen))).toBe(false);
+    expect(goToEvent).toHaveBeenCalledExactlyOnceWith(target);
   });
 });

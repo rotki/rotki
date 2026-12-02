@@ -11,6 +11,7 @@ import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 const listIssues = vi.fn();
 const getIssue = vi.fn();
 const dismissIssue = vi.fn();
+const reopenIssue = vi.fn();
 const resolveIssueManually = vi.fn();
 const retryAutoRemediation = vi.fn();
 
@@ -18,9 +19,10 @@ vi.mock('@/modules/history/data-issues/api/use-data-issues-api', () => ({
   useDataIssuesApi: (): Record<string, unknown> => ({
     dismissIssue,
     getIssue,
+    listIssues,
+    reopenIssue,
     resolveIssueManually,
     retryAutoRemediation,
-    listIssues,
   }),
 }));
 
@@ -29,6 +31,7 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     asset: 'ETH',
     autoRemediationAttempts: [],
     createdAt: 1710000100,
+    eventIdentifier: null,
     groupIdentifier: null,
     id: 1,
     kind: IssueKind.NEGATIVE_BALANCE,
@@ -88,6 +91,20 @@ describe('useDataIssues', () => {
     await fetchData(ref({ limit: 10, offset: 0 }));
 
     expect(listIssues).toHaveBeenCalledWith({ limit: 10, offset: 0 });
+  });
+
+  it('should scale unix-second period bounds to milliseconds before calling listIssues', async () => {
+    listIssues.mockResolvedValue({ ok: true, value: { data: [], found: 0, limit: 10, total: 0 } });
+    const { fetchData } = useDataIssues();
+
+    await fetchData({ fromTimestamp: 1700000000, limit: 10, offset: 0, toTimestamp: 1700086400 });
+
+    expect(listIssues).toHaveBeenCalledWith({
+      fromTimestamp: 1700000000000,
+      limit: 10,
+      offset: 0,
+      toTimestamp: 1700086400999,
+    });
   });
 
   it('should return the updated issue on a successful dismiss', async () => {

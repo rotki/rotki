@@ -1,19 +1,18 @@
 <script setup lang="ts">
 import { RuiAlert, RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import DataIssueDetailDrawer from '@/modules/history/data-issues/components/DataIssueDetailDrawer.vue';
+import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
 import ResolveManuallyDialog from '@/modules/history/data-issues/components/ResolveManuallyDialog.vue';
 import DataIssuesTabs from '@/modules/history/data-issues/DataIssuesTabs.vue';
-import { useDataIssueDetailActions } from '@/modules/history/data-issues/use-data-issue-detail-actions';
-import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
-import { useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
+import { useDataIssuesDeepLink } from '@/modules/history/data-issues/use-data-issues-deep-link';
 import { useDataIssuesPageList } from '@/modules/history/data-issues/use-data-issues-page-list';
 import { useDataIssuesSpamAssessments } from '@/modules/history/data-issues/use-data-issues-spam-assessments';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
@@ -30,108 +29,59 @@ const { mainPage = false } = defineProps<{
 
 const { t } = useI18n({ useScope: 'global' });
 const router = useRouter();
-const currentRoute = router.currentRoute;
-
-const { fetchIssue } = useDataIssues();
+const pillLabels = usePillBarLabels();
 
 const {
+  activeRemediationAction,
   activeStates,
   clearFilters,
   collection: state,
+  combinedActionFailure,
+  confirmedActive,
+  confirmedCount,
   counts,
+  detect,
+  detectFailure,
+  detecting,
   dismissInlinePanels,
+  drawerBusy,
+  drawerFailure,
+  fetchIssue,
   fields,
   hasActiveFilters,
   isAllClear,
   isEmpty,
-  modelFilters: filters,
-  modelPagination: pagination,
+  modelActionBusy,
+  modelDrawerOpen,
+  modelEventForm,
+  modelFilters,
+  modelMatchingOpen,
+  modelPagination,
+  modelPriceUpdate,
+  modelResolveOpen,
+  modelSelectedIssue,
+  modelSubModalOpen,
+  onDismiss,
+  onReopen,
+  onResolveConfirm,
+  onResolveRequest,
+  onRetry,
+  openDetail,
   reloadAll,
+  remediationModalOpen,
+  resolveFailure,
+  runRemediation,
+  selectConfirmed,
   selectState,
   showLoading,
   summaryFailed,
 } = useDataIssuesPageList(() => mainPage);
 
-const pillLabels = usePillBarLabels();
-
-const {
-  actionFailure,
-  modelActionBusy,
-  modelDrawerOpen,
-  modelResolveOpen,
-  modelSelectedIssue,
-  onDismiss,
-  onResolveConfirm,
-  onResolveRequest,
-  onRetry,
+const { clearIssueQuery, deepLinkError } = useDataIssuesDeepLink({
+  drawerOpen: modelDrawerOpen,
+  enabled: () => mainPage,
+  fetchIssue,
   openDetail,
-  resolveFailure,
-  selectedIssueFailure,
-} = useDataIssueDetailActions(reloadAll, () => get(state).data);
-
-const { detect, detectFailure, detecting } = useDataIssuesDetection(reloadAll);
-
-/** A dead `?issue=` link is reported inline instead of as a toast about the whole inbox. */
-const deepLinkError = ref<string>();
-const deepLinkIssueId = ref<number>();
-
-async function clearIssueQuery(): Promise<void> {
-  if (get(currentRoute).query.issue === undefined)
-    return;
-
-  const { issue: _issue, ...query } = get(currentRoute).query;
-  set(deepLinkError, undefined);
-  set(deepLinkIssueId, undefined);
-  await router.replace({ query });
-}
-
-async function openIssueFromQuery(): Promise<void> {
-  if (!mainPage)
-    return;
-
-  const raw = get(currentRoute).query.issue;
-  if (raw === undefined) {
-    set(deepLinkError, undefined);
-    set(deepLinkIssueId, undefined);
-    return;
-  }
-
-  const id = typeof raw === 'string' ? Number(raw) : Number.NaN;
-  if (!Number.isInteger(id) || id <= 0) {
-    set(deepLinkError, t('data_issues.deep_link.invalid', { id: String(raw) }));
-    return;
-  }
-
-  if (id === get(deepLinkIssueId))
-    return;
-
-  set(deepLinkIssueId, id);
-  set(deepLinkError, undefined);
-
-  const result = await fetchIssue(id);
-  if (id !== get(deepLinkIssueId))
-    return;
-
-  if (result.issue) {
-    openDetail(result.issue);
-    return;
-  }
-
-  set(deepLinkError, t('data_issues.deep_link.missing', {
-    error: result.error ?? '',
-    id,
-  }));
-}
-
-/**
- * The drawer fetches the issue itself, so a filter that excludes it does not matter. Removing the
- * query when the drawer closes keeps a later reload from reopening a link the user has dismissed.
- */
-watch(() => get(currentRoute).query.issue, openIssueFromQuery, { immediate: true });
-
-watch(modelDrawerOpen, async (open) => {
-  if (!open)
-    await clearIssueQuery();
 });
 
 type ListedDataIssue = Parameters<typeof openDetail>[0];
@@ -267,20 +217,23 @@ onMounted(async () => {
     >
       <DataIssueSummaryBar
         :counts="counts"
+        :confirmed-count="confirmedCount"
+        :confirmed-active="confirmedActive"
         :failed="summaryFailed"
         :active-states="activeStates"
         @select="selectState($event)"
+        @select-confirmed="selectConfirmed()"
       />
 
       <FailureStrip
-        v-if="actionFailure && !modelDrawerOpen"
-        :title="actionFailure.title"
-        :failure="actionFailure.failure"
+        v-if="combinedActionFailure && !modelDrawerOpen"
+        :title="combinedActionFailure.title"
+        :failure="combinedActionFailure.failure"
         data-testid="data-issues-action-failure"
       />
 
       <DataIssuesTable
-        v-model:pagination="pagination"
+        v-model:pagination="modelPagination"
         :rows="state.data"
         :spam-assessments="spamAssessments"
         :spam-unavailable="spamStatus === 'unavailable'"
@@ -290,13 +243,14 @@ onMounted(async () => {
         @open="openDetail($event)"
         @goto="router.push($event)"
         @dismiss="onDismiss($event.id)"
+        @reopen="onReopen($event.id)"
         @retry="onRetry($event.id)"
         @resolve="onResolveFromRow($event)"
         @clear-filters="clearFilters()"
       >
         <template #toolbar>
           <PillFilterBar
-            v-model:matches="filters"
+            v-model:matches="modelFilters"
             class="flex-1 min-w-64"
             :fields="fields"
             :labels="pillLabels"
@@ -308,10 +262,14 @@ onMounted(async () => {
     <DataIssueDetailDrawer
       v-model="modelDrawerOpen"
       :issue="modelSelectedIssue"
+      :active-action="activeRemediationAction"
       :spam-assessment="getSpamAssessment(modelSelectedIssue?.asset)"
-      :busy="modelActionBusy"
-      :failure="selectedIssueFailure"
+      :busy="drawerBusy"
+      :modal-open="remediationModalOpen || modelResolveOpen"
+      :failure="drawerFailure"
       @dismiss="onDismiss($event)"
+      @remediate="runRemediation($event)"
+      @reopen="onReopen($event)"
       @retry="onRetry($event)"
       @resolve="onResolveRequest()"
     />
@@ -321,6 +279,14 @@ onMounted(async () => {
       :loading="modelActionBusy"
       :failure="resolveFailure"
       @confirm="onResolveConfirm($event)"
+    />
+
+    <DataIssueRemediationModals
+      v-model:price-update="modelPriceUpdate"
+      v-model:event-form="modelEventForm"
+      v-model:matching-open="modelMatchingOpen"
+      v-model:sub-modal-open="modelSubModalOpen"
+      @saved="reloadAll()"
     />
   </TablePageLayout>
 </template>

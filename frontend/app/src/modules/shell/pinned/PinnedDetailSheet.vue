@@ -22,11 +22,13 @@ defineOptions({
  */
 const open = defineModel<boolean>({ required: true });
 
-const { height = '95%', label } = defineProps<{
+const { height = '95%', label, suspended = false } = defineProps<{
   /** Sheet height, as a CSS length relative to the host panel. */
   height?: string;
   /** Accessible name for the sheet, since the header markup belongs to the panel. */
   label?: string;
+  /** Disables Escape dismissal, scrim dismissal, and Tab trapping while a child modal is stacked above the sheet. */
+  suspended?: boolean;
 }>();
 
 defineSlots<{
@@ -68,20 +70,15 @@ function close(): void {
 }
 
 onKeyStroke('Escape', (event) => {
-  if (!get(open))
+  if (!get(open) || suspended)
     return;
   event.preventDefault();
   close();
 });
 
-/**
- * The sheet covers its panel but is not a native dialog, so Tab would otherwise walk straight
- * out into the content behind the scrim. Cycling it by hand keeps the modality honest without
- * pulling in a focus-trap dependency for the one surface that needs it.
- */
-onKeyStroke('Tab', (event) => {
+function trapFocusOnTab(event: KeyboardEvent): void {
   const items = focusable();
-  if (!get(open) || items.length === 0)
+  if (items.length === 0)
     return;
 
   const first = items[0];
@@ -96,6 +93,17 @@ onKeyStroke('Tab', (event) => {
     event.preventDefault();
     first.focus();
   }
+}
+
+/**
+ * The sheet covers its panel but is not a native dialog, so Tab would otherwise walk straight
+ * out into the content behind the scrim. Cycling it by hand keeps the modality honest without
+ * pulling in a focus-trap dependency for the one surface that needs it.
+ */
+onKeyStroke('Tab', (event) => {
+  if (!get(open) || suspended)
+    return;
+  trapFocusOnTab(event);
 });
 
 watch(open, async (isOpen) => {
@@ -122,7 +130,7 @@ watch(open, async (isOpen) => {
       v-if="open"
       class="absolute inset-0 bg-black/50"
       data-testid="pinned-detail-sheet-scrim"
-      @click="close()"
+      @click="!suspended && close()"
     />
   </Transition>
 

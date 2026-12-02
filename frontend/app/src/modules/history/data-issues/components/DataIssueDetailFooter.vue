@@ -2,11 +2,12 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { ConfirmQuestion } from '@/modules/shell/components/confirm-question';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
-import { RuiButton } from '@rotki/ui-library';
-import { set } from '@vueuse/shared';
+import { RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
+import { get, set } from '@vueuse/shared';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { canDismiss, canResolveManually, canRetry, IssueState } from '@/modules/history/data-issues/constants';
+import { canDismiss, canReopen, canResolveManually, IssueKind } from '@/modules/history/data-issues/constants';
+import { useIssueRetryState } from '@/modules/history/data-issues/use-issue-retry-state';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 import InlineConfirm from '@/modules/shell/components/InlineConfirm.vue';
 
@@ -25,6 +26,7 @@ const { issue, busy = false, failure } = defineProps<{
 
 const emit = defineEmits<{
   dismiss: [id: number];
+  reopen: [id: number];
   retry: [id: number];
   resolve: [id: number];
 }>();
@@ -32,6 +34,7 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' });
 
 const askingDismiss = ref<boolean>(false);
+const { retryDisabled, retryRequiresPremium, showRetry } = useIssueRetryState(() => issue, () => busy);
 
 const dismissQuestion = computed<ConfirmQuestion>(() => ({
   confirmLabel: t('data_issues.action.dismiss.label'),
@@ -39,9 +42,20 @@ const dismissQuestion = computed<ConfirmQuestion>(() => ({
   title: t('data_issues.action.dismiss.confirm.title'),
 }));
 
+/** Unmatched exchange transfers already expose inline "Auto-match" in the summary above. */
+const showFooterRetry = computed<boolean>(
+  () => get(showRetry) && issue.kind !== IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+);
+
 function confirmDismiss(): void {
   set(askingDismiss, false);
   emit('dismiss', issue.id);
+}
+
+function onRetry(): void {
+  if (get(retryDisabled))
+    return;
+  emit('retry', issue.id);
 }
 
 watch(() => issue.id, () => {
@@ -68,26 +82,52 @@ watch(() => issue.id, () => {
       class="flex items-center justify-end gap-2"
     >
       <RuiButton
+        v-if="canReopen(issue.state)"
         variant="outlined"
-        :disabled="busy || !canDismiss(issue.state)"
+        color="primary"
+        :disabled="busy"
+        data-testid="data-issue-detail-reopen"
+        @click="emit('reopen', issue.id)"
+      >
+        <template #prepend>
+          <RuiIcon
+            name="lu-rotate-ccw"
+            size="16"
+          />
+        </template>
+        {{ t('data_issues.action.reopen.label') }}
+      </RuiButton>
+      <RuiButton
+        v-if="canDismiss(issue.state)"
+        variant="outlined"
+        :disabled="busy"
         data-testid="data-issue-detail-dismiss"
         @click="askingDismiss = true"
       >
         {{ t('data_issues.action.dismiss.label') }}
       </RuiButton>
-      <RuiButton
-        v-if="canRetry(issue.kind, issue.state) || issue.state === IssueState.AUTO_REMEDIATING"
-        variant="outlined"
-        color="primary"
-        :disabled="busy || !canRetry(issue.kind, issue.state)"
-        data-testid="data-issue-detail-retry"
-        @click="emit('retry', issue.id)"
+      <RuiTooltip
+        v-if="showFooterRetry"
+        :disabled="!retryRequiresPremium"
+        :open-delay="300"
       >
-        {{ t('data_issues.action.retry.label') }}
-      </RuiButton>
+        <template #activator>
+          <RuiButton
+            variant="outlined"
+            color="primary"
+            :disabled="retryDisabled"
+            data-testid="data-issue-detail-retry"
+            @click="onRetry()"
+          >
+            {{ t('data_issues.action.retry.label') }}
+          </RuiButton>
+        </template>
+        {{ t('data_issues.inline_actions.premium_required') }}
+      </RuiTooltip>
       <RuiButton
+        v-if="canResolveManually(issue.state)"
         color="primary"
-        :disabled="busy || !canResolveManually(issue.state)"
+        :disabled="busy"
         data-testid="data-issue-detail-resolve"
         @click="emit('resolve', issue.id)"
       >

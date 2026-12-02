@@ -37,6 +37,7 @@ from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
@@ -63,7 +64,10 @@ from rotkehlchen.tasks.assets import (
     detect_tokens_from_decoded_events,
     maybe_detect_new_tokens,
 )
-from rotkehlchen.tasks.data_issues import run_data_issue_remediation
+from rotkehlchen.tasks.data_issues import (
+    retry_unmatched_exchange_transfer_issue,
+    run_data_issue_remediation,
+)
 from rotkehlchen.tasks.manager import (
     COST_BASIS_PROCESSING_RETRY,
     CURRENT_BALANCE_DETECTION_TASK_NAME,
@@ -235,6 +239,75 @@ def test_trigger_historical_balance_processing_reports_whether_it_runs(
         is_history_fetching.return_value = False
         assert task_manager.trigger_historical_balance_processing() is True
         spawn.assert_called_once_with(from_ts=None)
+
+
+def test_retry_data_issue_auto_remediation_guards_against_running_remediation(
+        task_manager: TaskManager,
+) -> None:
+    """Single-issue retries reject concurrent remediation runs, track CEX retries under
+    DATA_ISSUE_REMEDIATION_TASK_NAME, and prevent trigger_historical_balance_processing from
+    falsely reporting True while remediation is running."""
+    with (
+        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
+        patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task,
+    ):
+        with patch.object(
+            task_manager.task_supervisor,
+            'has_task',
+            side_effect=lambda name: name == DATA_ISSUE_REMEDIATION_TASK_NAME,
+        ):
+            assert task_manager.retry_data_issue_auto_remediation(
+                issue_id=7,
+                from_ts=TimestampMS(1000),
+                kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+            ) is False
+            assert task_manager.retry_data_issue_auto_remediation(
+                issue_id=8,
+                from_ts=TimestampMS(1000),
+                kind=IssueKind.REBASING_TOKEN,
+            ) is False
+            assert task_manager.trigger_historical_balance_processing() is False
+        spawn_task.assert_not_called()
+
+        assert task_manager.retry_data_issue_auto_remediation(
+            issue_id=7,
+            from_ts=TimestampMS(1000),
+            kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        ) is True
+        spawn_task.assert_called_once_with(
+            after_seconds=None,
+            task_name=f'{DATA_ISSUE_REMEDIATION_TASK_NAME} for data issue 7',
+            exception_is_error=True,
+            kind=BackgroundTaskKind.HISTORICAL_BALANCES,
+            method=retry_unmatched_exchange_transfer_issue,
+            database=task_manager.database,
+            chains_aggregator=task_manager.chains_aggregator,
+            issue_id=7,
+        )
+
+    running_retry = task_manager.task_supervisor.spawn_and_track(
+        after_seconds=None,
+        task_name=f'{DATA_ISSUE_REMEDIATION_TASK_NAME} for data issue 7',
+        exception_is_error=True,
+        kind=BackgroundTaskKind.HISTORICAL_BALANCES,
+        method=cancellable_sleep,
+        seconds=10,
+    )
+    try:
+        with (
+            patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
+            patch.object(task_manager, '_spawn_historical_balance_processing') as spawn_manual,
+        ):
+            assert task_manager.trigger_historical_balance_processing() is False
+            assert task_manager.retry_data_issue_auto_remediation(
+                issue_id=9,
+                from_ts=TimestampMS(1000),
+                kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+            ) is False
+            spawn_manual.assert_not_called()
+    finally:
+        running_retry.request_cancellation('test cleanup')
+        running_retry.join(timeout=5)
 
 
 @pytest.mark.parametrize('start_processing', [
