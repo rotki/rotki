@@ -83,6 +83,14 @@ if TYPE_CHECKING:
                 is_taxable: bool = False,
         ) -> None: ...
 
+        def record_missing_cost_basis(
+                self,
+                event: HistoryBaseEntry,
+                bucket: Bucket,
+                requested_amount: FVal,
+                covered_amount: FVal,
+        ) -> None: ...
+
         def move_lots(
                 self,
                 event: HistoryBaseEntry,
@@ -925,6 +933,13 @@ class MatchedTransferState:
             event=event,
         )
         if is_stale:
+            if (covered := sum((entry.amount for entry in moved), start=ZERO)) < event.amount:
+                self._host.record_missing_cost_basis(
+                    event=event,
+                    bucket=source,
+                    requested_amount=event.amount,
+                    covered_amount=covered,
+                )
             basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
             self._host.add_row(
                 event=event,

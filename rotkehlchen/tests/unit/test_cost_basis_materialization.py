@@ -926,6 +926,53 @@ def test_basis_transfer_carries_the_lots_across_asset_conversion(
     )
 
 
+@pytest.mark.usefixtures('queried_prices')
+def test_basis_transfer_records_missing_cost_basis_when_source_is_short(
+        database: DBHandler,
+) -> None:
+    """A basis transfer whose source bucket holds fewer units than the outgoing leg records
+    an open `MISSING_COST_BASIS` issue on that outgoing leg."""
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.DEPOSIT,
+        event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    _acquired, wrapped, _received = _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[
+            _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(
+                at=6,
+                amount='2',
+                event_type=HistoryEventType.DEPOSIT,
+                event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                tx_ref=(tx_ref := make_evm_tx_hash()),
+            ),
+            _event(
+                at=6,
+                amount='4',
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                asset=A_DAI,
+                tx_ref=tx_ref,
+                sequence_index=1,
+            ),
+        ],
+    )
+    issues = DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.MISSING_COST_BASIS, state=IssueState.OPEN),
+    )
+    assert len(issues) == 1
+    issue = issues[0]
+    assert issue.event_identifier == int(wrapped)
+    assert issue.payload['requested_amount'] == '2'
+    assert issue.payload['covered_amount'] == '1'
+    assert issue.payload['uncovered_amount'] == '1'
+    assert issue.payload['fallback_basis'] == '0'
+
+
 def _set_method(database: DBHandler, method: CostBasisMethod) -> None:
     with database.user_write() as write_cursor:
         database.set_settings(write_cursor, ModifiableDBSettings(cost_basis_method=method))
@@ -5640,6 +5687,9 @@ def test_swap_pairing_and_fees_across_ignored_events(
         assert _spend_row(database, spent) == (
             [(acquired, FVal(1))], FVal(3850), FVal(1000), FVal(0),
         )
+        assert DataIssuesManager(database).list_issues(
+            DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP, state=IssueState.OPEN),
+        ) == []
 
 
 @pytest.mark.parametrize('via_backup', [False, True], ids=['direct', 'backup_restore'])
@@ -9409,3 +9459,58 @@ def test_restoring_displaced_event_recomputes_ignored_from_current_settings(
             'SELECT ignored FROM history_events WHERE identifier = ?',
             (btc_wd_a.identifier,),
         ).fetchone() == (0,)
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_matched_transfer_uncovered_out_records_missing_cost_basis(
+        database: DBHandler,
+) -> None:
+    """Uncovered or partially covered matched transfer OUT legs record MISSING_COST_BASIS."""
+    dbevents = _init_cost_basis_db(database)
+    with database.user_write() as write_cursor:
+        _add_evm_event(
+            write_cursor, dbevents, at=2, event_type=HistoryEventType.RECEIVE, amount='0.4',
+        )
+        withdrawal = _add_asset_movement(
+            write_cursor, dbevents, at=3, event_subtype=HistoryEventSubType.SPEND, amount='1',
+        )
+        wallet_receive = _add_evm_event(
+            write_cursor, dbevents, at=4, event_type=HistoryEventType.RECEIVE, amount='1',
+        )
+    assert withdrawal.identifier is not None
+
+    update_asset_movement_matched_event(
+        events_db=dbevents,
+        asset_movement=withdrawal,
+        fee_event=None,
+        matched_event=wallet_receive,
+        is_deposit=False,
+    )
+    assert process_cost_basis(database, database.msg_aggregator) is True
+
+    manager = DataIssuesManager(database)
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.MISSING_COST_BASIS))
+    assert len(issues) == 1
+    assert issues[0].state == IssueState.OPEN
+    assert issues[0].event_identifier == withdrawal.identifier
+    assert issues[0].payload['requested_amount'] == '1'
+    assert issues[0].payload['covered_amount'] == '0'
+    assert issues[0].payload['uncovered_amount'] == '1'
+    assert issues[0].payload['fallback_basis'] == '0'
+
+    # Partially covering the exchange source updates the shortfall to the uncovered 0.6 ETH.
+    with database.user_write() as write_cursor:
+        _add_exchange_event(
+            write_cursor, dbevents, at=1, event_type=HistoryEventType.RECEIVE, amount='0.4',
+        )
+        mark_stale_from_ts(write_cursor=write_cursor, from_ts=_ts_ms(1), include_balances=False)
+    assert process_cost_basis(database, database.msg_aggregator) is True
+
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.MISSING_COST_BASIS))
+    assert len(issues) == 1
+    assert issues[0].state == IssueState.OPEN
+    assert issues[0].event_identifier == withdrawal.identifier
+    assert issues[0].payload['requested_amount'] == '1'
+    assert issues[0].payload['covered_amount'] == '0.4'
+    assert issues[0].payload['uncovered_amount'] == '0.6'
+    assert issues[0].payload['fallback_basis'] == '0'

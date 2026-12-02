@@ -188,16 +188,6 @@ def _bucket_issue_key(bucket: Bucket, event_identifier: int) -> EventIssueKey:
     )
 
 
-def _swap_leg_direction(
-        event: HistoryBaseEntry,
-        bucket_directions: Sequence[tuple[Bucket, EventDirection]],
-) -> EventDirection | None:
-    if event.asset.is_fiat():
-        return event.maybe_get_direction()
-
-    return bucket_directions[0][1] if len(bucket_directions) == 1 else None
-
-
 def _event_issue_bucket(event: HistoryBaseEntry, treat_eth2_as_eth: bool) -> Bucket:
     """Resolve the primary bucket under which a data issue for `event` is filed."""
     if not event.asset.is_fiat():
@@ -1086,6 +1076,13 @@ class _CostBasisPass:
         )
         self._claimed_pair_ids.add(in_event.identifier)
         if is_stale:
+            if (covered := sum((entry.amount for entry in moved), start=ZERO)) < event.amount:
+                self.record_missing_cost_basis(
+                    event=event,
+                    bucket=source,
+                    requested_amount=event.amount,
+                    covered_amount=covered,
+                )
             basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
             self.add_row(
                 event=event,
@@ -1756,6 +1753,7 @@ def _is_swap_leg_event(event: HistoryBaseEntry, rules: _Rules) -> bool:
 def _partition_group_slices(
         group_events: Sequence[HistoryBaseEntry],
         rules: _Rules,
+        ignored_asset_ids: set[str],
         treat_eth2_as_eth: bool,
 ) -> tuple[
     list[list[HistoryBaseEntry]],
@@ -1770,8 +1768,19 @@ def _partition_group_slices(
     basis_transfer_slices: list[list[HistoryBaseEntry]] = []
     claimed_indices: set[int] = set()
     total = len(group_events)
+    pair_lookup = (
+        IgnoredAwarePairLookup(
+            events=group_events,
+            ignored_asset_ids=ignored_asset_ids,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+        )
+        if total > 1 else None
+    )
     idx = 0
     while idx < total:
+        if idx in claimed_indices:
+            idx += 1
+            continue
         event = group_events[idx]
         if event.amount <= ZERO:
             idx += 1
@@ -1784,63 +1793,38 @@ def _partition_group_slices(
                 TxAccountingTreatment.BASIS_TRANSFER,
             }
         ):
-            next_idx = idx + 1
-            while (
-                next_idx < total and
-                group_events[next_idx].event_type == HistoryEventType.INFORMATIONAL and
-                group_events[next_idx].event_subtype == HistoryEventSubType.APPROVE
-            ):
-                next_idx += 1
-            if next_idx < total and group_events[next_idx].amount > ZERO:
-                next_ev = group_events[next_idx]
-                out_dirs = (
-                    [] if event.asset.is_fiat()
-                    else Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+            lookahead = resolve_pair_lookahead(
+                events=group_events,
+                idx=idx,
+                rules=rules,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                pair_lookup=pair_lookup,
+            )
+            next_idx = lookahead.pair_idx
+            next_ev = lookahead.pair_event
+            if next_ev is not None and next_idx not in claimed_indices:
+                treatment = pair_treatment(
+                    event=event,
+                    next_event=next_ev,
+                    rule=rule,
+                    bucket_directions=event_buckets(event, treat_eth2_as_eth),
+                    next_buckets=event_buckets(next_ev, treat_eth2_as_eth),
                 )
-                in_dirs = (
-                    [] if next_ev.asset.is_fiat()
-                    else Bucket.from_event(event=next_ev, treat_eth2_as_eth=treat_eth2_as_eth)
-                )
-                if rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER:
-                    if (
-                        not event.asset.is_fiat() and
-                        not next_ev.asset.is_fiat() and
-                        len(out_dirs) == 1 and
-                        len(in_dirs) == 1 and
-                        out_dirs[0][1] == EventDirection.OUT and
-                        in_dirs[0][1] == EventDirection.IN
-                    ):
-                        basis_transfer_slices.append([event, next_ev])
-                        claimed_indices.update((idx, next_idx))
-                        idx = next_idx + 1
-                        continue
-                elif (
-                    _swap_leg_direction(event, out_dirs) == EventDirection.OUT and
-                    _swap_leg_direction(next_ev, in_dirs) == EventDirection.IN
-                ):
-                    slice_events = [event, next_ev]
+                if treatment == TxAccountingTreatment.BASIS_TRANSFER:
+                    basis_transfer_slices.append([event, next_ev])
                     claimed_indices.update((idx, next_idx))
-                    fee_idx = next_idx + 1
-                    while fee_idx < total:
-                        candidate = group_events[fee_idx]
-                        if (
-                            candidate.event_type == HistoryEventType.INFORMATIONAL and
-                            candidate.event_subtype == HistoryEventSubType.APPROVE
-                        ):
-                            fee_idx += 1
-                            continue
-                        if (
-                            candidate.event_type != event.event_type or
-                            candidate.event_subtype != HistoryEventSubType.FEE or
-                            getattr(candidate, 'counterparty', None) == CPT_GAS
-                        ):
-                            break
-                        if candidate.amount > ZERO:
-                            slice_events.append(candidate)
-                        claimed_indices.add(fee_idx)
-                        fee_idx += 1
+                    idx += 1
+                    continue
+                if treatment == TxAccountingTreatment.SWAP:
+                    slice_events = [event, next_ev, *lookahead.swap_fee_events]
+                    claimed_indices.update((idx, next_idx))
+                    if len(lookahead.swap_fee_events) > 0:
+                        fee_obj_ids = {id(ev) for ev in lookahead.swap_fee_events}
+                        for fee_idx in range(next_idx + 1, total):
+                            if id(group_events[fee_idx]) in fee_obj_ids:
+                                claimed_indices.add(fee_idx)
                     swap_slices.append(slice_events)
-                    idx = fee_idx
+                    idx += 1
                     continue
         idx += 1
 
@@ -1942,6 +1926,7 @@ def _detect_incomplete_swaps(
             _partition_group_slices(
                 group_events=group_events,
                 rules=rules,
+                ignored_asset_ids=ignored_asset_ids,
                 treat_eth2_as_eth=treat_eth2_as_eth,
             )
         )

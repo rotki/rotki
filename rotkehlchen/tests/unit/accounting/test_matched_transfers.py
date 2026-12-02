@@ -173,6 +173,15 @@ class _StubHost:
         assert event.identifier is not None
         self.rows.append((event.identifier, direction, basis_source))
 
+    def record_missing_cost_basis(
+            self,
+            event: HistoryBaseEntry,
+            bucket: Bucket,
+            requested_amount: FVal,
+            covered_amount: FVal,
+    ) -> None:
+        del event, bucket, requested_amount, covered_amount
+
     def move_lots(
             self,
             event: HistoryBaseEntry,
