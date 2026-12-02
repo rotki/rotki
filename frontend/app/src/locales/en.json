@@ -6850,6 +6850,7 @@
       "blocked_hint": "Resolve or confirm open issues through the end of this period before relying on the report.",
       "checklist_error": "Could not load open issues",
       "hide_checklist": "Hide checklist",
+      "inverted_range": "This period starts after it ends, so its readiness cannot be checked.",
       "load_error": "Could not check report readiness",
       "loading_badge": "Checking readiness",
       "loading_hint": "Checking cost basis status and open issues for this period.",

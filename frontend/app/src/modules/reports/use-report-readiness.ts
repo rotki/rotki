@@ -50,6 +50,8 @@ interface UseReportReadinessReturn {
   readonly enabled: boolean;
   readonly error: Readonly<Ref<unknown>>;
   readonly groupedIssues: ComputedRef<IssueGroup[]>;
+  /** The period starts after it ends, so there is nothing to check. */
+  readonly invertedRange: ComputedRef<boolean>;
   readonly isCostBasisRunning: ComputedRef<boolean>;
   readonly issuesError: Readonly<Ref<unknown>>;
   readonly issuesLoading: Readonly<Ref<boolean>>;
@@ -173,21 +175,29 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
       clearIssues();
   }
 
-  function buildIssueQueries(): Array<{ kind?: IssueKind[]; limit: number; offset: number; state: typeof NON_TERMINAL_STATES[number][]; toTimestamp?: number }> {
+  /** One query per kind the checklist shows; a kind it does not show is never fetched. */
+  function buildIssueQueries(): Array<{ kind: IssueKind[]; limit: number; offset: number; state: typeof NON_TERMINAL_STATES[number][]; toTimestamp?: number }> {
     const counts = get(readiness)?.openIssuesByKind ?? {};
-    const kindsToFetch = KIND_DISPLAY_ORDER.filter(kind => (counts[kind] ?? 0) > 0);
     const toTimestamp = resolveIssuesToTimestamp(get(readiness)?.evaluatedThroughTs, toValue(options.endTs));
-    const baseQuery = {
-      limit: CHECKLIST_GROUP_LIMIT,
-      offset: 0,
-      state: [...NON_TERMINAL_STATES],
-      ...(toTimestamp !== undefined ? { toTimestamp } : {}),
-    };
-    return kindsToFetch.length > 0
-      ? kindsToFetch.map(kind => ({ ...baseQuery, kind: [kind] }))
-      : [baseQuery];
+    return KIND_DISPLAY_ORDER
+      .filter(kind => (counts[kind] ?? 0) > 0)
+      .map(kind => ({
+        kind: [kind],
+        limit: CHECKLIST_GROUP_LIMIT,
+        offset: 0,
+        state: [...NON_TERMINAL_STATES],
+        ...(toTimestamp !== undefined ? { toTimestamp } : {}),
+      }));
   }
 
+  /**
+   * Loads the checklist's rows, one request per kind.
+   *
+   * @remarks
+   * A kind whose request failed loses its old rows rather than showing them beside the error, and
+   * the kinds that loaded show theirs. The first failure is named once above the groups. A
+   * cancellation names nothing and changes nothing, since it says nothing about the issues.
+   */
   async function loadIssues(): Promise<void> {
     if (!enabled)
       return;
@@ -201,12 +211,11 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
 
     set(issuesLoading, false);
 
-    const failed = results.find(result => !result.ok);
-    if (failed) {
-      if (!isRequestCancellation(failed.error.cause))
-        set(issuesError, toRequestError(failed.error.cause ?? failed.error));
+    const failure = results.find(result => !result.ok && !isRequestCancellation(result.error.cause));
+    if (failure && !failure.ok)
+      set(issuesError, toRequestError(failure.error.cause ?? failure.error));
+    else if (results.some(result => !result.ok))
       return;
-    }
 
     set(issues, results.flatMap(result => (result.ok ? result.value.data : [])));
     set(issuesLoaded, true);
@@ -288,6 +297,8 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     }
   }
 
+  const invertedRange = computed<boolean>(() => enabled && isInvertedRange(toValue(options.startTs), toValue(options.endTs)));
+
   const rangeSource = [
     (): number | undefined => toValue(options.startTs),
     (): number | undefined => toValue(options.endTs),
@@ -331,6 +342,7 @@ export function useReportReadiness(options: UseReportReadinessOptions): UseRepor
     enabled,
     error: shallowReadonly(error),
     groupedIssues,
+    invertedRange,
     isCostBasisRunning,
     issuesError: shallowReadonly(issuesError),
     issuesLoading: readonly(issuesLoading),
