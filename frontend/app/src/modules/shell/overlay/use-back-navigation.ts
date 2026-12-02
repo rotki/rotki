@@ -1,7 +1,13 @@
 /** Key the tracker stamps its own entry ordering under. */
 const SEQUENCE_KEY = 'rotkiBackSequence';
 
-function readSequence(): number | undefined {
+/**
+ * The stamp on the entry `history.state` currently holds: on a pop, from a guard onwards, the
+ * entry being moved to.
+ *
+ * @returns `undefined` for an entry the tracker has not landed on yet.
+ */
+export function readSequence(): number | undefined {
   const state: unknown = window.history.state;
   const sequence: unknown = typeof state === 'object' && state !== null
     ? Reflect.get(state, SEQUENCE_KEY)
@@ -19,6 +25,11 @@ export interface BackNavigationTracker {
    * meaningful from inside a `beforeEach` guard.
    */
   isBack: () => boolean;
+  /**
+   * The stamp of the entry the app is showing, which a pop has not replaced yet while its
+   * guards run. Unique per entry for the life of the tab, so it can key per-entry state.
+   */
+  currentEntry: () => number;
   /**
    * Records the outcome of a navigation. Call from `afterEach`, passing whether the hook
    * was handed a failure.
@@ -69,6 +80,9 @@ export function createBackNavigationTracker(): BackNavigationTracker {
   }
 
   return {
+    currentEntry(): number {
+      return currentSequence;
+    },
     isBack(): boolean {
       const target = readSequence();
       return target !== undefined && target < currentSequence;
