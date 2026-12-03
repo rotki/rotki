@@ -12,9 +12,8 @@ from rotkehlchen.utils.misc import combine_dicts, ts_now
 if TYPE_CHECKING:
     from rotkehlchen.accounting.structures.balance import Balance
     from rotkehlchen.assets.asset import AssetWithOracles
-    from rotkehlchen.exchanges.gate import GateLocation
     from rotkehlchen.exchanges.kraken import KrakenAccountType
-    from rotkehlchen.exchanges.okx import OkxLocation
+    from rotkehlchen.exchanges.regions import ExchangeRegion
     from rotkehlchen.fval import FVal
     from rotkehlchen.rotkehlchen import Rotkehlchen
     from rotkehlchen.types import ApiKey, ApiSecret, Location, Timestamp
@@ -39,8 +38,7 @@ class ExchangesService:
             kraken_futures_api_secret: ApiSecret | None,
             binance_markets: list[str] | None,
             binance_history_start_ts: Timestamp | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None,
+            region: ExchangeRegion | None,
     ) -> tuple[bool | None, str, HTTPStatus]:
         result, msg = self.rotkehlchen.setup_exchange(
             name=name,
@@ -53,8 +51,7 @@ class ExchangesService:
             kraken_futures_api_secret=kraken_futures_api_secret,
             binance_selected_trade_pairs=binance_markets,
             binance_history_start_ts=binance_history_start_ts,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=region,
         )
         if not result:
             return None, msg, HTTPStatus.CONFLICT
@@ -83,8 +80,7 @@ class ExchangesService:
             kraken_futures_api_key: ApiKey | None,
             kraken_futures_api_secret: ApiSecret | None,
             binance_markets: list[str] | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None,
+            region: ExchangeRegion | None,
     ) -> tuple[bool | None, str, HTTPStatus]:
         edited, msg = self.rotkehlchen.exchange_manager.edit_exchange(
             name=name,
@@ -97,8 +93,7 @@ class ExchangesService:
             kraken_futures_api_key=kraken_futures_api_key,
             kraken_futures_api_secret=kraken_futures_api_secret,
             binance_selected_trade_pairs=binance_markets,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=region,
         )
         if not edited:
             return None, msg, HTTPStatus.CONFLICT

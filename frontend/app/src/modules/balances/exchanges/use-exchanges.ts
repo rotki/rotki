@@ -96,17 +96,16 @@ export function useExchanges(): UseExchangesReturn {
     setConnectedExchanges([...get(connectedExchanges), exchange]);
   };
 
-  const editExchange = ({ exchange: { gateLocation, krakenAccountType, location, name: oldName, okxLocation }, newName }: EditExchange): void => {
+  const editExchange = ({ exchange: { krakenAccountType, location, name: oldName, region }, newName }: EditExchange): void => {
     const exchanges = [...get(connectedExchanges)];
     const name = newName ?? oldName;
     const index = exchanges.findIndex(value => value.name === oldName && value.location === location);
     exchanges[index] = {
       ...exchanges[index],
-      gateLocation,
       krakenAccountType,
       location,
       name,
-      okxLocation,
+      region,
     };
     setConnectedExchanges(exchanges);
   };
@@ -163,7 +162,7 @@ export function useExchanges(): UseExchangesReturn {
   };
 
   const setupExchange = async (exchange: ExchangeFormData): Promise<boolean> => {
-    const { binanceHistoryStartTs, gateLocation, krakenAccountType, krakenFuturesApiKey, krakenFuturesApiSecret, location, mode, newName, okxLocation } = exchange;
+    const { binanceHistoryStartTs, krakenAccountType, krakenFuturesApiKey, krakenFuturesApiSecret, location, mode, newName } = exchange;
 
     const filteredPayload: ExchangeFormData = {
       ...exchange,
@@ -173,8 +172,6 @@ export function useExchanges(): UseExchangesReturn {
       binanceHistoryStartTs: ['binance', 'binanceus'].includes(location) && mode === 'add'
         ? binanceHistoryStartTs
         : undefined,
-      gateLocation: location === 'gate' ? gateLocation : undefined,
-      okxLocation: location === 'okx' ? okxLocation : undefined,
     };
 
     const success = await callSetupExchange(filteredPayload);

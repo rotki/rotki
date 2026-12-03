@@ -2311,14 +2311,15 @@ Get a list of setup exchanges
       {
           "result": [
                {"location": "kraken", "name": "kraken1", "kraken_account_type": "starter"},
-               {"location": "okx", "name": "okx1", "okx_location": "global"},
+               {"location": "okx", "name": "okx1", "region": "global"},
+               {"location": "bybit", "name": "bybit1", "region": "eea"},
                {"location": "poloniex", "name": "poloniex1"},
                {"location": "binance", "name": "binance1"}
            ],
           "message": ""
       }
 
-   :resjson list result: A list of exchange location/name pairs that have been setup for the logged in user.
+   :resjson list result: A list of exchange location/name pairs that have been setup for the logged in user. Kraken entries also have the ``kraken_account_type`` and entries of exchanges with regional entities (Bybit, Gate and OKX) also have the ``region``.
    :statuscode 200: The exchanges list has been successfully setup
    :statuscode 401: No user is logged in.
    :statuscode 500: Internal rotki error
@@ -2346,6 +2347,7 @@ Setup or remove an exchange
    :reqjson string api_secret: The API secret for the exchange. Required for all exchanges except Bitpanda, which only uses API key.
    :reqjson string passphrase: An optional passphrase, only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
+   :reqjson string region: An optional setting. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Defaults to "global" when the exchange is set up.
    :reqjson list binance_markets: An optional setting for binance and binanceus. A list of string for markets that should be queried.
 
    **Example Response**:
@@ -2418,7 +2420,7 @@ Edit an exchange entry
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"name": "my kraken key", "location": "kraken", "new_name": "my_kraken", "api_key": "my_new_api_key", "api_secret": "my_new_api_secret", "passphrase": "my_new_passphrase", "kraken_account_type": "intermediate", "okx_location": "eea"}
+      {"name": "my kraken key", "location": "kraken", "new_name": "my_kraken", "api_key": "my_new_api_key", "api_secret": "my_new_api_secret", "passphrase": "my_new_passphrase", "kraken_account_type": "intermediate"}
 
    :reqjson string name: The name of the exchange key to edit
    :reqjson string location: The location of the exchange to edit
@@ -2427,7 +2429,7 @@ Edit an exchange entry
    :reqjson string api_secret: Optional. If given this will be the new api secret for the exchange credentials.
    :reqjson string passphrase: Optional. If given this will be the new passphrase. Only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: Optional. An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
-   :reqjson string okx_location: Optional. An optional setting for okx. The location of the user's account, needed to route to specific subdomain API. Valid values are "global", "eea" and "usd".
+   :reqjson string region: Optional. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us").
 
    **Example Response**:
 
@@ -13938,6 +13940,13 @@ Get all valid locations
                 "is_exchange_with_key": true
               }
             },
+            "bybit": {
+              "image": "bybit.svg",
+              "exchange_detail": {
+                "is_exchange_with_key": true,
+                "regions": ["global", "eea"]
+              }
+            },
             "kucoin": {
               "image": "kucoin.svg",
               "exchange_detail": {
@@ -13962,7 +13971,7 @@ Get all valid locations
         }
       }
 
-  :resjson list[string] locations: A mapping of locations to their details. Can contain `image` or `icon` depending on whether a known image should be used or an icon from the icon set. Additionally, it can contain a `display_name` if a special name needs to be used. If the location is an exchange, it may also include an `is_exchange` key, or an `exchange_details` object if the location has more details for the exchange data. The `exchange_details` object can contain `is_exchange_with_key` for exchanges requiring an API key, `is_exchange_with_passphrase` for exchanges needing an API key and passphrase, and `is_exchange_without_api_secret` for exchanges that do not require an API secret key, all within the exchange_detail object. If the exchange implementation is experimenta then the experimental key will exist and be set to true.
+  :resjson list[string] locations: A mapping of locations to their details. Can contain `image` or `icon` depending on whether a known image should be used or an icon from the icon set. Additionally, it can contain a `display_name` if a special name needs to be used. If the location is an exchange, it may also include an `is_exchange` key, or an `exchange_details` object if the location has more details for the exchange data. The `exchange_details` object can contain `is_exchange_with_key` for exchanges requiring an API key, `is_exchange_with_passphrase` for exchanges needing an API key and passphrase, and `is_exchange_without_api_secret` for exchanges that do not require an API secret key, all within the exchange_detail object. If the exchange implementation is experimenta then the experimental key will exist and be set to true. If the exchange has regional entities served by different API endpoints then `regions` lists the valid values of the exchange's ``region``, the default one first.
 
   :statuscode 200: Information was correctly returned
   :statuscode 500: Internal rotki error

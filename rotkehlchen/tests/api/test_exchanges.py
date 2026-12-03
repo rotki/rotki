@@ -27,7 +27,7 @@ from rotkehlchen.exchanges.constants import (
 from rotkehlchen.exchanges.data_structures import BinancePair
 from rotkehlchen.exchanges.kraken import DEFAULT_KRAKEN_ACCOUNT_TYPE, KrakenAccountType
 from rotkehlchen.exchanges.kucoin import API_KEY_ERROR_CODE_ACTION as KUCOIN_API_KEY_ERROR_CODE
-from rotkehlchen.exchanges.okx import OkxLocation
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS, BybitRegion
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.binance import GlobalDBBinance
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -1068,8 +1068,8 @@ def test_edit_exchange_credentials(rotkehlchen_api_server_with_exchanges: APISer
             data['binance_markets'] = ['ETHBTC']
         elif location == Location.KRAKEN:
             data['kraken_account_type'] = KrakenAccountType.INTERMEDIATE.serialize()
-        elif location == Location.OKX:
-            data['okx_location'] = OkxLocation.EEA.serialize()
+        elif location in EXCHANGE_REGIONS:  # pick the last region so it is not the default one
+            data['region'] = list(EXCHANGE_REGIONS[location].regions)[-1].serialize()
 
         with (
             mock_validate_api_key_success(location),
@@ -1131,8 +1131,45 @@ def test_edit_exchange_credentials(rotkehlchen_api_server_with_exchanges: APISer
                 exchange_credentials=exchange_credentials,
                 database=rotki.data.db,
             )
-        assert rotki.exchange_manager.connected_exchanges[Location.OKX][0].okx_location == OkxLocation.EEA   # type: ignore  # noqa: E501
+        for region_location, region_setting in EXCHANGE_REGIONS.items():
+            assert rotki.exchange_manager.connected_exchanges[region_location][0].region == list(region_setting.regions)[-1]  # type: ignore[attr-defined]  # noqa: E501
         assert rotki.exchange_manager.connected_exchanges[Location.KRAKEN][0].account_type == KrakenAccountType.INTERMEDIATE    # type: ignore  # noqa: E501
+
+
+@pytest.mark.parametrize('added_exchanges', [(Location.BYBIT, Location.KRAKEN)])
+def test_edit_exchange_region(rotkehlchen_api_server_with_exchanges: APIServer) -> None:
+    """Test that the region of an exchange is edited, exposed and validated per exchange"""
+    server = rotkehlchen_api_server_with_exchanges
+    rotki = rotkehlchen_api_server_with_exchanges.rest_api.rotkehlchen
+    assert (bybit := try_get_first_exchange(rotki.exchange_manager, Location.BYBIT)) is not None
+    assert bybit.region.value == 'https://api.bybit.com/v5'  # the global region by default
+
+    response = requests.patch(
+        api_url_for(server, 'exchangesresource'),
+        json={'name': bybit.name, 'location': 'bybit', 'region': 'eea'},
+    )
+    assert assert_proper_sync_response_with_result(response) is True
+    assert bybit.region == BybitRegion.EEA
+    assert bybit.region.value == 'https://api.bybit.eu/v5'
+    response = requests.get(api_url_for(server, 'exchangesresource'))
+    assert {'location': 'bybit', 'name': bybit.name, 'region': 'eea'} in assert_proper_sync_response_with_result(response)  # noqa: E501
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT setting_value FROM user_credentials_mappings '
+            'WHERE credential_name=? AND setting_name=?',
+            (bybit.name, 'bybit_region'),
+        ).fetchone()[0] == 'eea'
+
+    for data, error in (
+        ({'name': bybit.name, 'location': 'bybit', 'region': 'us'}, 'Invalid region us for Bybit'),
+        ({'name': 'mockkraken', 'location': 'kraken', 'region': 'eea'}, 'Kraken does not support selecting a region'),  # noqa: E501
+    ):
+        assert_error_response(
+            response=requests.patch(api_url_for(server, 'exchangesresource'), json=data),
+            status_code=HTTPStatus.BAD_REQUEST,
+            contained_in_msg=error,
+        )
+    assert bybit.region == BybitRegion.EEA
 
 
 @pytest.mark.parametrize('added_exchanges', [(Location.BINANCE,)])

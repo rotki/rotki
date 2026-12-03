@@ -7,16 +7,20 @@ from typing import TYPE_CHECKING, Any
 from rotkehlchen.api.websockets.typedefs import HistoryEventsStep
 from rotkehlchen.db.constants import (
     BINANCE_MARKETS_KEY,
-    GATE_LOCATION_KEY,
     KRAKEN_ACCOUNT_TYPE_KEY,
     KRAKEN_FUTURES_API_KEY_KEY,
     KRAKEN_FUTURES_API_SECRET_KEY,
-    OKX_LOCATION_KEY,
 )
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.exchanges.binance import BINANCE_BASE_URL, BINANCEUS_BASE_URL
-from rotkehlchen.exchanges.exchange import ExchangeInterface, ExchangeWithExtras, HistoryEventQueue
+from rotkehlchen.exchanges.exchange import (
+    ExchangeInterface,
+    ExchangeWithExtras,
+    ExchangeWithRegion,
+    HistoryEventQueue,
+)
+from rotkehlchen.exchanges.regions import REGION_KEY
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
     ApiKey,
@@ -34,9 +38,8 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from rotkehlchen.db.dbhandler import DBHandler
-    from rotkehlchen.exchanges.gate import GateLocation
     from rotkehlchen.exchanges.kraken import KrakenAccountType
-    from rotkehlchen.exchanges.okx import OkxLocation
+    from rotkehlchen.exchanges.regions import ExchangeRegion
     from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
@@ -106,8 +109,7 @@ class ExchangeManager:
             kraken_futures_api_key: ApiKey | None,
             kraken_futures_api_secret: ApiSecret | None,
             binance_selected_trade_pairs: list[str] | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None = None,
+            region: ExchangeRegion | None,
     ) -> tuple[bool, str]:
         """Edits both the exchange object and the database entry
 
@@ -141,8 +143,7 @@ class ExchangeManager:
                 KRAKEN_FUTURES_API_KEY_KEY: kraken_futures_api_key,
                 KRAKEN_FUTURES_API_SECRET_KEY: kraken_futures_api_secret,
                 BINANCE_MARKETS_KEY: binance_selected_trade_pairs,
-                OKX_LOCATION_KEY: okx_location,
-                GATE_LOCATION_KEY: gate_location,
+                REGION_KEY: region,
             })
             if success is False:
                 exchangeobj.reset_to_db_credentials()
@@ -162,8 +163,7 @@ class ExchangeManager:
                     kraken_futures_api_key=kraken_futures_api_key,
                     kraken_futures_api_secret=kraken_futures_api_secret,
                     binance_selected_trade_pairs=binance_selected_trade_pairs,
-                    okx_location=okx_location,
-                    gate_location=gate_location,
+                    region=region,
                 )
         except InputError as e:
             exchangeobj.reset_to_db_credentials()  # DB is already rolled back at this point
@@ -219,10 +219,8 @@ class ExchangeManager:
                 data = {'location': str(location), 'name': exchangeobj.name}
                 if location == Location.KRAKEN:  # ignore type since we know this is kraken here
                     data[KRAKEN_ACCOUNT_TYPE_KEY] = str(exchangeobj.account_type)  # type: ignore
-                elif location == Location.OKX:  # ignore type since we know this is okx here
-                    data[OKX_LOCATION_KEY] = exchangeobj.okx_location.serialize()  # type: ignore
-                elif location == Location.GATE:  # ignore type since we know this is gate here
-                    data[GATE_LOCATION_KEY] = exchangeobj.gate_location.serialize()  # type: ignore
+                elif isinstance(exchangeobj, ExchangeWithRegion):
+                    data[REGION_KEY] = exchangeobj.region.serialize()
 
                 exchange_info.append(data)
 
@@ -311,8 +309,7 @@ class ExchangeManager:
                 kraken_futures_api_secret=kwargs.get('kraken_futures_api_secret'),
                 binance_selected_trade_pairs=kwargs.get('binance_selected_trade_pairs'),
                 binance_history_start_ts=binance_history_start_ts,
-                okx_location=kwargs.get('okx_location'),
-                gate_location=kwargs.get('gate_location'),
+                region=kwargs.get(REGION_KEY),
             )
             if (
                     location in (Location.BINANCE, Location.BINANCEUS) and
