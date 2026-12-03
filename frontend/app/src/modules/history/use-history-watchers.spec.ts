@@ -3,6 +3,7 @@ import flushPromises from 'flush-promises';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { type EffectScope, effectScope, nextTick, reactive, type Ref, ref } from 'vue';
+import { logger } from '@/modules/core/common/logging/logging';
 import { endSession } from '@/modules/core/session/session-lifecycle';
 import { useHistoryWatchers } from './use-history-watchers';
 
@@ -78,7 +79,8 @@ vi.mock('@/modules/core/common/use-ref-debounce', () => ({
   useRefWithDebounce: vi.fn((source: Ref<boolean>, _delay?: number): Ref<boolean> => source),
 }));
 
-vi.mock('@shared/utils', () => ({
+vi.mock('@shared/utils', async importOriginal => ({
+  ...await importOriginal<typeof import('@shared/utils')>(),
   startPromise: vi.fn((promise: Promise<unknown>): void => {
     promise.then().catch((error: unknown) => console.error(error));
   }),
@@ -140,7 +142,7 @@ describe('useHistoryWatchers', () => {
   });
 
   describe('processing debounced watcher', () => {
-    it('should acknowledge modifications and trigger reprocessing when processing goes from true to false', async () => {
+    it('should run auto-matching before acknowledging modifications and triggering historical balances when processing goes from true to false', async () => {
       set(mockProcessing, true);
 
       setupWatchers();
@@ -149,14 +151,34 @@ describe('useHistoryWatchers', () => {
 
       vi.clearAllMocks();
 
+      const callOrder: string[] = [];
+      mockTriggerAssetMovementAutoMatching.mockImplementationOnce(async () => {
+        callOrder.push('assetMovementAutoMatching');
+      });
+      mockTriggerBridgeAutoMatching.mockImplementationOnce(async () => {
+        callOrder.push('bridgeAutoMatching');
+      });
+      mockAcknowledgeModifications.mockImplementationOnce(() => {
+        callOrder.push('acknowledgeModifications');
+      });
+      mockTriggerHistoricalBalancesProcessing.mockImplementationOnce(async () => {
+        callOrder.push('historicalBalancesProcessing');
+      });
+
       set(mockProcessing, false);
       await nextTick();
       await flushPromises();
 
-      expect(mockAcknowledgeModifications).toHaveBeenCalledOnce();
-      expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
       expect(mockTriggerAssetMovementAutoMatching).toHaveBeenCalledOnce();
       expect(mockTriggerBridgeAutoMatching).toHaveBeenCalledOnce();
+      expect(mockAcknowledgeModifications).toHaveBeenCalledOnce();
+      expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
+      expect(callOrder).toEqual([
+        'assetMovementAutoMatching',
+        'bridgeAutoMatching',
+        'acknowledgeModifications',
+        'historicalBalancesProcessing',
+      ]);
     });
 
     it('should not trigger reprocessing when processing goes from false to true', async () => {
@@ -175,28 +197,76 @@ describe('useHistoryWatchers', () => {
       expect(mockTriggerBridgeAutoMatching).not.toHaveBeenCalled();
     });
 
-    it('should report post-processing from the end of processing until auto-matching finishes', async () => {
+    it('should wait for both matching tasks to finish before starting historical balances processing', async () => {
       set(mockProcessing, true);
       setupWatchers();
       await flushPromises();
 
-      let finishMatching!: () => void;
+      let finishAssetMatching!: () => void;
+      let finishBridgeMatching!: () => void;
+      let finishBalances!: () => void;
+      mockTriggerAssetMovementAutoMatching.mockReturnValueOnce(new Promise<void>((resolve) => {
+        finishAssetMatching = resolve;
+      }));
       mockTriggerBridgeAutoMatching.mockReturnValueOnce(new Promise<void>((resolve) => {
-        finishMatching = resolve;
+        finishBridgeMatching = resolve;
+      }));
+      mockTriggerHistoricalBalancesProcessing.mockReturnValueOnce(new Promise<void>((resolve) => {
+        finishBalances = resolve;
       }));
 
       set(mockProcessing, false);
       await flushPromises();
 
       expect(mockSetPostProcessing.mock.calls).toEqual([[true]]);
+      expect(mockTriggerAssetMovementAutoMatching).toHaveBeenCalledOnce();
+      expect(mockTriggerBridgeAutoMatching).not.toHaveBeenCalled();
+      expect(mockTriggerHistoricalBalancesProcessing).not.toHaveBeenCalled();
 
-      finishMatching();
+      finishAssetMatching();
+      await flushPromises();
+
+      expect(mockTriggerBridgeAutoMatching).toHaveBeenCalledOnce();
+      expect(mockTriggerHistoricalBalancesProcessing).not.toHaveBeenCalled();
+      expect(mockSetPostProcessing.mock.calls).toEqual([[true]]);
+
+      finishBridgeMatching();
+      await flushPromises();
+
+      expect(mockAcknowledgeModifications).toHaveBeenCalledOnce();
+      expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
+      expect(mockSetPostProcessing.mock.calls).toEqual([[true]]);
+
+      finishBalances();
       await flushPromises();
 
       expect(mockSetPostProcessing.mock.calls).toEqual([[true], [false]]);
     });
 
-    it('should end post-processing when a step of it fails', async () => {
+    it('should still trigger historical balances processing when auto-matching fails', async () => {
+      set(mockProcessing, true);
+      setupWatchers();
+      await flushPromises();
+
+      const assetError = new Error('asset matching failed');
+      const bridgeError = new Error('bridge matching failed');
+      mockTriggerAssetMovementAutoMatching.mockRejectedValueOnce(assetError);
+      mockTriggerBridgeAutoMatching.mockRejectedValueOnce(bridgeError);
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      onTestFinished(() => errorSpy.mockRestore());
+
+      set(mockProcessing, false);
+      await flushPromises();
+
+      expect(errorSpy).toHaveBeenCalledWith('Failed to run asset movement auto-matching:', assetError);
+      expect(errorSpy).toHaveBeenCalledWith('Failed to run bridge auto-matching:', bridgeError);
+      expect(mockTriggerBridgeAutoMatching).toHaveBeenCalledOnce();
+      expect(mockAcknowledgeModifications).toHaveBeenCalledOnce();
+      expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
+      expect(mockSetPostProcessing.mock.calls).toEqual([[true], [false]]);
+    });
+
+    it('should end post-processing when historical balances processing fails', async () => {
       set(mockProcessing, true);
       setupWatchers();
       await flushPromises();
@@ -211,7 +281,8 @@ describe('useHistoryWatchers', () => {
       await vi.waitFor(() => expect(unhandled).toHaveBeenCalledWith(failure, expect.anything()));
       process.off('unhandledRejection', unhandled);
 
-      expect(mockTriggerAssetMovementAutoMatching).not.toHaveBeenCalled();
+      expect(mockTriggerAssetMovementAutoMatching).toHaveBeenCalledOnce();
+      expect(mockTriggerBridgeAutoMatching).toHaveBeenCalledOnce();
       expect(mockSetPostProcessing).toHaveBeenLastCalledWith(false);
     });
   });

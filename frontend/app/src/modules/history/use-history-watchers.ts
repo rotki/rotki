@@ -5,6 +5,7 @@ import { storeToRefs } from 'pinia';
 import { watch } from 'vue';
 import { useConnectedExchangesStore } from '@/modules/balances/exchanges/use-connected-exchanges-store';
 import { watchDebounced } from '@/modules/core/common/async/scoped-timers';
+import { logger } from '@/modules/core/common/logging/logging';
 import { useRefWithDebounce } from '@/modules/core/common/use-ref-debounce';
 import { hasLiveSession } from '@/modules/core/session/session-lifecycle';
 import { useHistoricalBalances } from '@/modules/history/balances/use-historical-balances';
@@ -15,6 +16,15 @@ import { useHistoryDataFetching } from '@/modules/history/use-history-data-fetch
 import { useHistoryStore } from '@/modules/history/use-history-store';
 
 const HISTORY_EVENTS_MODIFIED_DEBOUNCE_MS = 15_000;
+
+async function runAutoMatchingStep(step: () => Promise<void>, failureMessage: string): Promise<void> {
+  try {
+    await step();
+  }
+  catch (error: unknown) {
+    logger.error(failureMessage, error);
+  }
+}
 
 /**
  * Reacts to history processing finishing: refreshes the status summary and runs the
@@ -74,10 +84,16 @@ export function useHistoryWatchers(): void {
   watch(processingDebounced, async (processing, wasProcessing) => {
     if (!processing && wasProcessing) {
       try {
+        await runAutoMatchingStep(
+          triggerAssetMovementAutoMatching,
+          'Failed to run asset movement auto-matching:',
+        );
+        await runAutoMatchingStep(
+          triggerBridgeAutoMatching,
+          'Failed to run bridge auto-matching:',
+        );
         historyStore.acknowledgeModifications();
         await triggerHistoricalBalancesProcessing();
-        await triggerAssetMovementAutoMatching();
-        await triggerBridgeAutoMatching();
       }
       finally {
         historyStore.setPostProcessing(false);
