@@ -1643,6 +1643,51 @@ def test_historical_price_collection_member_preserves_main_asset_outage(
     assert exc_info.value.from_asset == A_ETH_POL
 
 
+@pytest.mark.vcr
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+def test_historical_price_collection_member_skips_repeated_prelaunch_defillama_queries(
+        globaldb: GlobalDBHandler,
+        price_historian: PriceHistorian,
+        inquirer: Inquirer,  # pylint: disable=unused-argument
+) -> None:
+    """Multiple pre-launch queries for a collection member like A_POL must not repeatedly
+    hit Defillama for its main asset A_ETH_POL once /prices/first bounds its history."""
+    ts1 = Timestamp(1619678475)
+    ts2 = Timestamp(1650000000)
+    post_launch_ts = Timestamp(1700823618)
+    price1 = Price(FVal('0.75'))
+    price2 = Price(FVal('1.25'))
+    coin_id = 'coingecko:polygon-ecosystem-token'
+
+    globaldb.add_historical_prices([
+        HistoricalPrice(
+            from_asset=A_POL, to_asset=A_USD, price=price1,
+            timestamp=ts1, source=HistoricalPriceOracle.CRYPTOCOMPARE,
+        ),
+        HistoricalPrice(
+            from_asset=A_POL, to_asset=A_USD, price=price2,
+            timestamp=ts2, source=HistoricalPriceOracle.CRYPTOCOMPARE,
+        ),
+    ])
+    price_historian.set_oracles_order([HistoricalPriceOracle.DEFILLAMA])
+
+    with patch.object(
+        price_historian._defillama,
+        '_query',
+        wraps=price_historian._defillama._query,
+    ) as query:
+        assert price_historian.query_historical_price(A_POL, A_USD, ts1) == price1
+        assert price_historian.query_historical_price(A_POL, A_USD, ts2) == price2
+        post_price = price_historian.query_historical_price(A_POL, A_USD, post_launch_ts)
+        assert post_price > 0
+
+    assert [call.kwargs['subpath'] for call in query.call_args_list] == [
+        f'historical/{ts1}/{coin_id}',
+        f'first/{coin_id}',
+        f'historical/{post_launch_ts}/{coin_id}',
+    ]
+
+
 @pytest.mark.parametrize(('error_code', 'cause'), [
     (HTTPStatus.TOO_MANY_REQUESTS, FailureCause.RATE_LIMITED),
     (0, FailureCause.RATE_LIMITED),  # sources like the indexers report no status code
