@@ -202,6 +202,7 @@ jobs:
         shell: bash
         run: uv run --no-sync ./package.py --build frontend --prebuilt-frontend
         env:
+          ROTKI_DEV_BUILD: ${{ !inputs.release }}
           CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
           CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
           IDENTITY: ${{ secrets.IDENTITY }}
