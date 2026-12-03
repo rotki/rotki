@@ -1676,6 +1676,67 @@ def test_event_grouping(rotkehlchen_api_server: APIServer) -> None:
     assert entries[3][4]['entry']['event_subtype'] == 'fee'
 
 
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('ethereum_accounts', [['0xfBe970e455a52acCa2A86265202da711Ac7A99dd']])
+@pytest.mark.parametrize('should_mock_price_queries', [True])
+@pytest.mark.parametrize('default_mock_price_value', [FVal(1)])
+def test_same_block_transactions_event_grouping(rotkehlchen_api_server: APIServer) -> None:
+    """Regression test: real transactions mined in the same Ethereum block
+    (identical timestamp) must not interleave by sequence_index or split swap groups.
+    """
+    tx_a_hash = '0xbcac570044edd87902a774eacba4e27fe1c79e6c79deec97962a295ba177c671'
+    tx_b_hash = '0xc2df3a088cc2ff0eab799846a1a68725c2b10f57d649718f3cace9fe30290b0e'
+    tx_a_group = f'1{tx_a_hash}'
+    tx_b_group = f'1{tx_b_hash}'
+
+    assert_proper_sync_response_with_result(
+        response=requests.put(
+            api_url_for(rotkehlchen_api_server, 'transactionsdecodingresource'),
+            json={
+                'async_query': False,
+                'chain': 'eth',
+                'tx_refs': [tx_a_hash, tx_b_hash],
+            },
+        ),
+    )
+
+    for extra_payload in (
+        {},
+        {'order_by_attributes': ['timestamp'], 'ascending': [False]},
+        {'order_by_attributes': ['timestamp'], 'ascending': [True]},
+    ):
+        result = assert_proper_sync_response_with_result(
+            response=requests.post(
+                api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+                json={
+                    'aggregate_by_group_ids': False,
+                    'group_identifiers': [tx_b_group, tx_a_group],
+                    **extra_payload,
+                },
+            ),
+        )
+        assert result['entries_found'] == 7
+        entries = result['entries']
+        # txA: gas, [1inch-v6 swap spend, receive]; txB: gas, approve, [0x swap spend, receive]
+        assert len(entries) == 5
+        assert entries[0]['entry']['group_identifier'] == tx_a_group
+        assert entries[0]['entry']['counterparty'] == 'gas'
+        assert isinstance(entries[1], list)
+        assert len(entries[1]) == 2
+        assert [e['entry']['event_subtype'] for e in entries[1]] == ['spend', 'receive']
+        assert all(e['entry']['group_identifier'] == tx_a_group for e in entries[1])
+
+        assert entries[2]['entry']['group_identifier'] == tx_b_group
+        assert entries[2]['entry']['counterparty'] == 'gas'
+        assert entries[3]['entry']['group_identifier'] == tx_b_group
+        assert entries[3]['entry']['event_subtype'] == 'approve'
+        assert isinstance(entries[4], list)
+        assert len(entries[4]) == 2
+        assert [e['entry']['event_subtype'] for e in entries[4]] == ['spend', 'receive']
+        assert all(e['entry']['group_identifier'] == tx_b_group for e in entries[4])
+
+
 def test_group_has_ignored_assets_flag(rotkehlchen_api_server: APIServer) -> None:
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     db = DBHistoryEvents(rotki.data.db)

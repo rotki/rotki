@@ -954,14 +954,26 @@ class HistoryEventSchema(
             )
 
     def make_extra_filtering_arguments(self, data: dict[str, Any]) -> dict[str, Any]:
+        order_by_rules = create_order_by_rules_list(
+            data=data,
+            default_order_by_fields=['timestamp', 'group_identifier', 'sequence_index'],
+            default_ascending=[False, True, True],
+        )
+        if (
+            order_by_rules is not None and
+            not any(field == 'group_identifier' for field, _ in order_by_rules)
+        ):
+            # Keep events within a group_identifier contiguous and ordered by sequence_index
+            order_by_rules = [
+                *order_by_rules,
+                ('group_identifier', True),
+                ('sequence_index', True),
+            ]
+
         return {
             'limit': data['limit'],
             'offset': data['offset'],
-            'order_by_rules': create_order_by_rules_list(
-                data=data,
-                default_order_by_fields=['timestamp', 'sequence_index'],
-                default_ascending=[False, True],
-            ),
+            'order_by_rules': order_by_rules,
         }
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:

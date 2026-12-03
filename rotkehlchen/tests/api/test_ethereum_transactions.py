@@ -1264,8 +1264,8 @@ def test_ignored_assets(
 
     dbevmtx = DBEvmTx(db)
     dbevents = DBHistoryEvents(db)
-    tx1 = make_ethereum_transaction(timestamp=Timestamp(1))
-    tx2 = make_ethereum_transaction(timestamp=Timestamp(2))
+    tx1 = make_ethereum_transaction(tx_hash=b'\x01' * 32, timestamp=Timestamp(1))
+    tx2 = make_ethereum_transaction(tx_hash=b'\x02' * 32, timestamp=Timestamp(2))
     tx3 = make_ethereum_transaction(timestamp=Timestamp(3))
     event1 = make_ethereum_event(tx_ref=tx1.tx_hash, index=1, asset=A_ETH, timestamp=TimestampMS(1))  # noqa: E501
     event2 = make_ethereum_event(tx_ref=tx1.tx_hash, index=2, asset=A_BTC, timestamp=TimestampMS(1))  # noqa: E501

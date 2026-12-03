@@ -841,6 +841,7 @@ class HistoryService:
         """
         entries: list[dict[str, Any] | list[dict[str, Any]]] = []
         current_sequential_group: list[dict[str, Any]] = []
+        current_sequential_group_id: str | None = None
         current_matched_group: list[dict[str, Any]] = []
         current_matched_group_id = None
         last_subtype_index: int | None = None
@@ -886,7 +887,9 @@ class HistoryService:
             ):  # This event is part of a matched asset movement or bridge group.
                 if len(current_sequential_group) > 0:  # First flush the current sequential group if present  # noqa: E501
                     entries.append(current_sequential_group)
-                    current_sequential_group, last_subtype_index = [], None
+                    current_sequential_group = []
+                    current_sequential_group_id = None
+                    last_subtype_index = None
 
                 if (
                     current_matched_group_id is not None and
@@ -917,19 +920,26 @@ class HistoryService:
 
                 if (
                     len(current_sequential_group) == 0 or
-                    (last_subtype_index is not None and event_subtype_index >= last_subtype_index)
+                    (
+                        current_sequential_group_id == event.group_identifier and
+                        last_subtype_index is not None and
+                        event_subtype_index >= last_subtype_index
+                    )
                 ):
                     current_sequential_group.append(serialized)
-                else:  # Start a new group because the order is broken
+                else:  # Start a new group because the transaction or subtype order changed
                     if len(current_sequential_group) > 0:
                         entries.append(current_sequential_group)
                     current_sequential_group = [serialized]
 
+                current_sequential_group_id = event.group_identifier
                 last_subtype_index = event_subtype_index
             else:  # Non-groupable event
                 if len(current_sequential_group) > 0:
                     entries.append(current_sequential_group)
-                    current_sequential_group, last_subtype_index = [], None
+                    current_sequential_group = []
+                    current_sequential_group_id = None
+                    last_subtype_index = None
                 if len(current_matched_group) > 0 and replacement_group_id is None:
                     entries.extend(_split_matched_group(
                         matched_events_group=current_matched_group,
