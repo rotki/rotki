@@ -46,7 +46,7 @@ SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset({
 })
 
 
-def _evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:
+def evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:
     """Return the upper timestamp bound of `filter_query` in milliseconds, or None if unbounded."""
     ts_filter = filter_query.timestamp_filter
     if ts_filter.to_ts is None:
@@ -277,7 +277,7 @@ def query_realized_pnl(
     The amounts are summed here and not in SQLite, where they would be summed as floats.
     """
     filters, bindings = filter_query.prepare(with_pagination=False, with_order=False)
-    evaluated_through_ts = _evaluated_through_ts_ms(filter_query)
+    evaluated_through_ts = evaluated_through_ts_ms(filter_query)
     groups: dict[str | None, tuple[FVal, FVal, FVal, set[int], set[int]]] = {}
     all_unpriced_events: set[int] = set()
     with database.conn.read_ctx() as cursor:
