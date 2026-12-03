@@ -330,5 +330,40 @@ describe('useHistoryWatchers', () => {
       expect(mockAcknowledgeModifications).not.toHaveBeenCalled();
       expect(mockTriggerHistoricalBalancesProcessing).not.toHaveBeenCalled();
     });
+
+    it('should reprocess an edit held off during post-processing once post-processing ends', async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+        mockAcknowledgeModifications.mockReset();
+        mockSetPostProcessing.mockReset();
+      });
+      mockAcknowledgeModifications.mockImplementation(() => set(mockHasUnprocessedModifications, false));
+      mockSetPostProcessing.mockImplementation(running => set(mockPostProcessing, running));
+      let finishBalances!: () => void;
+      mockTriggerHistoricalBalancesProcessing.mockReturnValueOnce(new Promise<void>((resolve) => {
+        finishBalances = resolve;
+      }));
+      set(mockProcessing, true);
+      setupWatchers();
+      await flushPromises();
+
+      set(mockProcessing, false);
+      await flushPromises();
+      expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
+
+      // edited while the balances run started by post-processing is still going
+      set(mockHasUnprocessedModifications, true);
+      set(mockEventsVersion, 1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
+
+      finishBalances();
+      await flushPromises();
+
+      expect(mockSetPostProcessing).toHaveBeenLastCalledWith(false);
+      expect(mockAcknowledgeModifications).toHaveBeenCalledTimes(2);
+      expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledTimes(2);
+    });
   });
 });
