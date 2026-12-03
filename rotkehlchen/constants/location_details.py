@@ -5,6 +5,7 @@ from rotkehlchen.exchanges.constants import (
     EXPERIMENTAL_EXCHANGES,
     SUPPORTED_EXCHANGES,
 )
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS
 from rotkehlchen.types import Location
 
 LOCATION_DETAILS: dict = {
@@ -118,6 +119,8 @@ for key, value in LOCATION_DETAILS.items():
                 value['exchange_details']['is_exchange_without_api_secret'] = True
             if key in EXPERIMENTAL_EXCHANGES:
                 value['exchange_details']['experimental'] = True
+            if (region_setting := EXCHANGE_REGIONS.get(key)) is not None:
+                value['exchange_details']['regions'] = [x.serialize() for x in region_setting.regions]  # noqa: E501
             continue
         value['is_exchange'] = True
 

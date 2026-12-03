@@ -20,8 +20,10 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.exchange import (
     ExchangeInterface,
     ExchangeQueryBalances,
+    ExchangeWithRegion,
     HistoryEventQueue,
 )
+from rotkehlchen.exchanges.regions import BybitRegion
 from rotkehlchen.exchanges.utils import SignatureGeneratorMixin
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.deserialization import deserialize_price
@@ -110,7 +112,7 @@ def bybit_symbol_to_base_quote(symbol: str) -> tuple[AssetWithOracles, AssetWith
     )
 
 
-class Bybit(ExchangeInterface, SignatureGeneratorMixin):
+class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
     def __init__(
             self,
             name: str,
@@ -118,6 +120,7 @@ class Bybit(ExchangeInterface, SignatureGeneratorMixin):
             secret: ApiSecret,
             database: DBHandler,
             msg_aggregator: MessagesAggregator,
+            region: BybitRegion = BybitRegion.GLOBAL,
     ):
         """
         Interact with the bybit API.
@@ -136,7 +139,7 @@ class Bybit(ExchangeInterface, SignatureGeneratorMixin):
             database=database,
             msg_aggregator=msg_aggregator,
         )
-        self.uri = 'https://api.bybit.com/v5'
+        self.region = region
         self.session.headers.update({
             'Content-Type': 'application/json',
             'X-BAPI-SIGN-TYPE': '2',
@@ -199,7 +202,7 @@ class Bybit(ExchangeInterface, SignatureGeneratorMixin):
         May raise:
         - RemoteError
         """
-        url = f'{self.uri}/{path}'
+        url = f'{self.region.value}/{path}'
         timeout = CachedSettings().get_timeout_tuple()
         tries = CachedSettings().get_query_retry_limit()
         requires_auth = path in self.authenticated_methods

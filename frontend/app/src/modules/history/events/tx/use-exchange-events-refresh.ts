@@ -34,7 +34,7 @@ export function useExchangeEventsRefresh(): UseExchangeEventsRefreshReturn {
 
   const queryExchange = async (payload: Exchange, parent?: ActivityId): Promise<Result<void, TaskError>> => {
     logger.debug(`querying exchange events for ${payload.location} (${payload.name})`);
-    const exchange = omit(payload, ['gateLocation', 'krakenAccountType', 'okxLocation']);
+    const exchange = omit(payload, ['krakenAccountType', 'region']);
     const parsedPayload = QueryExchangeEventsPayload.parse(exchange);
     const outcome = await submitTask({
       id: exchangeEventsActivityId(exchange.location, exchange.name),

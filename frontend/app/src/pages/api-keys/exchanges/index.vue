@@ -30,7 +30,7 @@ const sort = ref<DataTableSortColumn<Exchange>>({
   direction: 'asc',
 });
 
-const { exchangesWithKey } = storeToRefs(useLocationStore());
+const { exchangeRegions, exchangesWithKey } = storeToRefs(useLocationStore());
 const { removeExchange } = useExchanges();
 const { connectedExchanges: rows } = storeToRefs(useConnectedExchangesStore());
 const { show } = useConfirmStore();
@@ -65,21 +65,21 @@ const cols = computed<DataTableColumn<Exchange>[]>(() => [{
 useRememberTableSorting<Exchange>(TableId.EXCHANGE, sort, cols);
 
 function createNewExchange(): ExchangeFormData {
+  const location = get(exchangesWithKey)[0];
   return {
     apiKey: '',
     apiSecret: '',
     binanceHistoryStartTs: undefined,
     binanceMarkets: undefined,
-    gateLocation: 'global',
     krakenAccountType: 'starter',
     krakenFuturesApiKey: '',
     krakenFuturesApiSecret: '',
-    location: get(exchangesWithKey)[0],
+    location,
     mode: 'add',
     name: '',
     newName: '',
-    okxLocation: 'global',
     passphrase: '',
+    region: get(exchangeRegions).get(location)?.[0],
   };
 }
 

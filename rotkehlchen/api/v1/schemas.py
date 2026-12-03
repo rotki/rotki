@@ -101,9 +101,8 @@ from rotkehlchen.exchanges.constants import (
     EXCHANGES_WITHOUT_API_SECRET,
     SUPPORTED_EXCHANGES,
 )
-from rotkehlchen.exchanges.gate import GateLocation
 from rotkehlchen.exchanges.kraken import KrakenAccountType
-from rotkehlchen.exchanges.okx import OkxLocation
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS
 from rotkehlchen.externalapis.ipfs import normalize_ipfs_gateway_url
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
@@ -2147,25 +2146,60 @@ class KrakenFutureKeysSchemaMixin(Schema):
             )
 
 
-class ExchangesResourceEditSchema(BinanceMarketsSchemaMixin, KrakenFutureKeysSchemaMixin):
+class ExchangeRegionSchemaMixin(Schema):
+    """Region of an exchange served by different API endpoints per regional entity"""
+    region = NonEmptyStringField(load_default=None)
+
+    @post_load
+    def deserialize_region(
+            self,
+            data: dict[str, Any],
+            **_kwargs: Any,
+    ) -> dict[str, Any]:
+        if (region := data['region']) is None:
+            return data
+
+        location = data['location']
+        if (region_setting := EXCHANGE_REGIONS.get(location)) is None:
+            raise ValidationError(
+                f'{location.name.title()} does not support selecting a region',
+                field_name='region',
+            )
+
+        try:
+            data['region'] = region_setting.regions.deserialize(region)
+        except DeserializationError as e:
+            raise ValidationError(
+                f'Invalid region {region} for {location.name.title()}',
+                field_name='region',
+            ) from e
+
+        return data
+
+
+class ExchangesResourceEditSchema(
+        BinanceMarketsSchemaMixin,
+        KrakenFutureKeysSchemaMixin,
+        ExchangeRegionSchemaMixin,
+):
     name = NonEmptyStringField(required=True)
     new_name = EmptyAsNoneStringField(load_default=None)
     api_key = ApiKeyField(load_default=None)
     api_secret = ApiSecretField(load_default=None)
     passphrase = EmptyAsNoneStringField(load_default=None)
     kraken_account_type = SerializableEnumField(enum_class=KrakenAccountType, load_default=None)
-    okx_location = SerializableEnumField(enum_class=OkxLocation, load_default=None)
-    gate_location = SerializableEnumField(enum_class=GateLocation, load_default=None)
 
 
-class ExchangesResourceAddSchema(BinanceMarketsSchemaMixin, KrakenFutureKeysSchemaMixin):
+class ExchangesResourceAddSchema(
+        BinanceMarketsSchemaMixin,
+        KrakenFutureKeysSchemaMixin,
+        ExchangeRegionSchemaMixin,
+):
     name = NonEmptyStringField(required=True)
     api_key = ApiKeyField(required=True)
     api_secret = ApiSecretField(load_default=None)
     passphrase = EmptyAsNoneStringField(load_default=None)
     kraken_account_type = SerializableEnumField(enum_class=KrakenAccountType, load_default=None)
-    okx_location = SerializableEnumField(enum_class=OkxLocation, load_default=None)
-    gate_location = SerializableEnumField(enum_class=GateLocation, load_default=None)
     binance_history_start_ts = TimestampField(load_default=None)
 
     @validates_schema

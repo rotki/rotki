@@ -17,7 +17,6 @@ from rotkehlchen.concurrency import result_of, spawn, wait
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
 from rotkehlchen.data_import.utils import maybe_set_transaction_extra_data
-from rotkehlchen.db.constants import GATE_LOCATION_KEY
 from rotkehlchen.db.ranges import DBQueryRanges
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset
@@ -26,9 +25,10 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.exchange import (
     ExchangeInterface,
     ExchangeQueryBalances,
-    ExchangeWithExtras,
+    ExchangeWithRegion,
     HistoryEventQueue,
 )
+from rotkehlchen.exchanges.regions import GateRegion
 from rotkehlchen.exchanges.utils import (
     SignatureGeneratorMixin,
     deserialize_asset_movement_address,
@@ -60,7 +60,6 @@ from rotkehlchen.types import (
     TimestampMS,
 )
 from rotkehlchen.utils.misc import ts_now, ts_sec_to_ms
-from rotkehlchen.utils.mixins.enums import SerializableEnumNameMixin
 from rotkehlchen.utils.mixins.lockable import protect_with_lock
 
 if TYPE_CHECKING:
@@ -76,19 +75,12 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 PAGINATION_LIMIT: Final = 1000
-GATE_BASE_URL: Final = 'https://api.gateio.ws/api/v4'
 GATE_MOVEMENTS_QUERY_START_TS: Final = Timestamp(1514764800)  # 2018-01-01
 GATE_MAX_MOVEMENT_WINDOW: Final = 30 * DAY_IN_SECONDS
 GATE_MOVEMENTS_PAGINATION_LIMIT: Final = 500
 
 
-class GateLocation(SerializableEnumNameMixin):
-    GLOBAL = GATE_BASE_URL
-    EUROPE = 'https://api.gateeu.com/api/v4'
-    US = 'https://api.gate.us/api/v4'
-
-
-class Gate(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
+class Gate(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
     def __init__(
             self,
             name: str,
@@ -96,7 +88,7 @@ class Gate(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             secret: ApiSecret,
             database: DBHandler,
             msg_aggregator: MessagesAggregator,
-            gate_location: GateLocation = GateLocation.GLOBAL,
+            region: GateRegion = GateRegion.GLOBAL,
     ):
         super().__init__(
             name=name,
@@ -106,8 +98,7 @@ class Gate(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             database=database,
             msg_aggregator=msg_aggregator,
         )
-        self.gate_location = gate_location
-        self.uri = gate_location.value
+        self.region = region
         self.session.headers.update({
             'Content-Type': 'application/json',
             'KEY': self.api_key,
@@ -119,13 +110,6 @@ class Gate(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             self.session.headers.update({'KEY': self.api_key})
 
         return changed
-
-    def edit_exchange_extras(self, extras: dict) -> tuple[bool, str]:
-        if (gate_location := extras.get(GATE_LOCATION_KEY)) is not None:
-            self.gate_location = gate_location
-            self.uri = gate_location.value
-
-        return True, ''
 
     def _generate_signature(
             self,
@@ -161,7 +145,7 @@ class Gate(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         May raise:
         - RemoteError
         """
-        url = f'{self.uri}{path}'
+        url = f'{self.region.value}{path}'
         timeout = CachedSettings().get_timeout_tuple()
         method = 'GET'
         body = ''

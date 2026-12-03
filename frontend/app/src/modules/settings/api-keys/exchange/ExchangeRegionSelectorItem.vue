@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import type { GateLocation } from '@/modules/balances/types/exchanges';
+import type { ExchangeRegion } from '@/modules/core/common/location';
 import Flag from '@/modules/shell/components/Flag.vue';
 
 defineProps<{
-  identifier: GateLocation;
+  identifier: ExchangeRegion;
   label: string;
 }>();
 </script>
@@ -17,7 +17,7 @@ defineProps<{
         class="mx-0.5 text-rui-text-secondary"
       />
     </template>
-    <template v-else-if="identifier === 'europe'">
+    <template v-else-if="identifier === 'eea' || identifier === 'europe'">
       <Flag iso="eu" />
     </template>
     <template v-else-if="identifier === 'us'">
