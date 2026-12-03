@@ -1,7 +1,7 @@
 import json
 import logging
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import requests
 
@@ -55,6 +55,8 @@ DEFILLAMA_PRO_RATE_LIMIT_RPS: Final = 10.0
 DEFILLAMA_PRO_RATE_LIMIT_BURST: Final = 50
 DEFILLAMA_MISSING_PRICE_CACHE_SECS: Final = 300
 DEFILLAMA_MISSING_PRICE_CACHE_SIZE: Final = 2048
+DEFILLAMA_FIRST_PRICE_TS_CACHE_SIZE: Final = 2048
+DEFILLAMA_UNTRACKED_HISTORY_CACHE_SECS: Final = 3600
 
 
 class Defillama(
@@ -85,6 +87,12 @@ class Defillama(
         self._missing_price_cache: LRUCacheWithRemove[str, Timestamp] = LRUCacheWithRemove(
             maxsize=DEFILLAMA_MISSING_PRICE_CACHE_SIZE,
         )
+        # Maps coin_id -> (earliest_timestamp, cached_at). earliest_timestamp is None when
+        # Defillama confirmed via /prices/first that it does not track the coin.
+        self._first_price_ts_cache: LRUCacheWithRemove[
+            str,
+            tuple[Timestamp | None, Timestamp],
+        ] = LRUCacheWithRemove(maxsize=DEFILLAMA_FIRST_PRICE_TS_CACHE_SIZE)
         self._probed = False
 
     def _maybe_probe(self) -> None:
@@ -104,6 +112,7 @@ class Defillama(
             capacity=DEFILLAMA_RATE_LIMIT_BURST,
         )
         self._missing_price_cache.clear()
+        self._first_price_ts_cache.clear()
         self._probed = False
 
     @staticmethod
@@ -220,6 +229,7 @@ class Defillama(
             coin_id_mapping: dict[str, AssetWithOracles],
             from_assets: list[AssetWithOracles],
             to_asset: AssetWithOracles,
+            price_type: Literal['current', 'historical'] = 'current',
     ) -> tuple[dict[AssetWithOracles, Price], set[AssetWithOracles]]:
         """
         Reads the response from defillama and returns `(prices, confirmed_no_data)`.
@@ -230,7 +240,8 @@ class Defillama(
         """
         if not isinstance(result, dict) or not isinstance(coins_result := result.get('coins'), dict):  # noqa: E501
             log.warning(
-                'Defillama current price response is missing its coins',
+                'Defillama %s price response is missing its coins',
+                price_type,
                 from_assets=[x.identifier for x in from_assets],
                 to_asset=to_asset.identifier,
                 result=result,
@@ -243,7 +254,8 @@ class Defillama(
             if (coin_result_raw := coins_result.get(coin_id)) is None:
                 # defillama leaves out the coins it has no price for. Common for small tokens
                 log.debug(
-                    'Defillama has no current price for asset',
+                    'Defillama has no %s price for asset',
+                    price_type,
                     from_asset=from_asset.identifier,
                     to_asset=to_asset.identifier,
                 )
@@ -276,9 +288,12 @@ class Defillama(
             except (KeyError, TypeError, ValueError, DeserializationError) as e:
                 error_msg = f'Missing key in defillama response: {e!s}.' if isinstance(e, KeyError) else str(e)  # noqa: E501
                 log.warning(
-                    f'Queried Defillama current price from {from_asset.identifier} '
-                    f'to {to_asset.identifier}. But got key error for {error_msg} when '
-                    f'processing the result.',
+                    'Queried Defillama %s price from %s to %s. But got key error for %s '
+                    'when processing the result.',
+                    price_type,
+                    from_asset.identifier,
+                    to_asset.identifier,
+                    error_msg,
                 )
                 continue
 
@@ -418,6 +433,59 @@ class Defillama(
     ) -> bool:
         return not self.is_penalized()
 
+    def _has_no_history_at(self, coin_id: str, timestamp: Timestamp) -> bool:
+        """Return True if cached `/prices/first` data proves Defillama has no price
+        for `coin_id` at `timestamp`."""
+        if (cached := self._first_price_ts_cache.get(coin_id)) is None:
+            return False
+
+        first_ts, cached_at = cached
+        if first_ts is None:
+            if ts_now() - cached_at <= DEFILLAMA_UNTRACKED_HISTORY_CACHE_SECS:
+                return True
+            self._first_price_ts_cache.remove(coin_id)
+            return False
+
+        return timestamp < first_ts
+
+    def _cache_first_price_timestamp(self, coin_id: str) -> None:
+        """Query `/prices/first/{coin_id}` once after a confirmed historical miss and
+        cache the earliest available timestamp (or None if Defillama does not track it).
+        Transient errors or malformed responses are ignored so no bound is cached."""
+        if self._first_price_ts_cache.get(coin_id) is not None:
+            return
+
+        try:
+            result = self._query(module='prices', subpath=f'first/{coin_id}')
+        except RemoteError as e:
+            log.debug(
+                'Defillama failed to query earliest price timestamp for %s: %s',
+                coin_id,
+                e,
+            )
+            return
+
+        if not isinstance(result, dict) or not isinstance(coins_result := result.get('coins'), dict):  # noqa: E501
+            log.debug(
+                'Defillama earliest price response is missing its coins',
+                coin_id=coin_id,
+                result=result,
+            )
+            return
+
+        now = ts_now()
+        if (coin_entry := coins_result.get(coin_id)) is None:
+            self._first_price_ts_cache.add(coin_id, (None, now))
+            return
+
+        if (
+            isinstance(coin_entry, dict) and
+            isinstance(raw_ts := coin_entry.get('timestamp'), int) and
+            not isinstance(raw_ts, bool) and
+            raw_ts > 0
+        ):
+            self._first_price_ts_cache.add(coin_id, (Timestamp(raw_ts), now))
+
     def query_historical_price(
             self,
             from_asset: Asset,
@@ -451,6 +519,21 @@ class Defillama(
                 rate_limited=False,
             ) from e
 
+        if self._has_no_history_at(coin_id=coin_id, timestamp=timestamp):
+            log.debug(
+                'Skipping Defillama historical price query before earliest known timestamp',
+                from_asset=from_asset.identifier,
+                to_asset=to_asset.identifier,
+                timestamp=timestamp,
+            )
+            raise NoPriceForGivenTimestamp(
+                from_asset=from_asset,
+                to_asset=to_asset,
+                time=timestamp,
+                rate_limited=False,
+                cacheable_miss=True,
+            )
+
         result = self._query(
             module='prices',
             subpath=f'historical/{timestamp}/{coin_id}',
@@ -461,8 +544,15 @@ class Defillama(
             coin_id_mapping={coin_id: from_asset},
             from_assets=[from_asset],
             to_asset=to_asset,
+            price_type='historical',
         )
         if (usd_price := prices.get(from_asset, ZERO_PRICE)) == ZERO_PRICE:
+            if (
+                isinstance(result, dict) and
+                isinstance(coins_result := result.get('coins'), dict) and
+                coin_id not in coins_result
+            ):
+                self._cache_first_price_timestamp(coin_id)
             raise NoPriceForGivenTimestamp(
                 from_asset=from_asset,
                 to_asset=to_asset,
