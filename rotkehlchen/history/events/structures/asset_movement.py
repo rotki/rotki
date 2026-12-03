@@ -2,7 +2,6 @@ import logging
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from rotkehlchen.accounting.mixins.event import AccountingEventType
-from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.location_details import get_formatted_location_name
 from rotkehlchen.errors.serialization import DeserializationError
@@ -32,6 +31,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.mixins.event import AccountingEventMixin
     from rotkehlchen.accounting.pot import AccountingPot
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.fval import FVal
 
 logger = logging.getLogger(__name__)
@@ -133,7 +133,11 @@ class AssetMovement(HistoryBaseEntry[AssetMovementExtraData | None]):
         return (self._serialize_base_tuple_for_db(),)
 
     @classmethod
-    def deserialize_from_db(cls: type[AssetMovement], entry: tuple) -> AssetMovement:
+    def deserialize_from_db(
+            cls: type[AssetMovement],
+            entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,
+    ) -> AssetMovement:
         """Deserialize an AssetMovement DB tuple.
         May raise:
         - DeserializationError
@@ -166,7 +170,7 @@ class AssetMovement(HistoryBaseEntry[AssetMovementExtraData | None]):
             location=LocationIdentifier(entry[4]),
             location_label=entry[5],
             event_subtype=event_subtype,
-            asset=Asset(entry[6]).check_existence(),
+            asset=cls.deserialize_asset(entry[6], asset_cache),
             amount=amount,
             extra_data=cls.deserialize_extra_data(entry=entry, extra_data=entry[11]),
             notes=entry[8],

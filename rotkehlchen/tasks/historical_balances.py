@@ -229,18 +229,24 @@ class Bucket(NamedTuple):
             cls,
             event: HistoryBaseEntry,
             treat_eth2_as_eth: bool = False,
+            swapped_asset_ids: Mapping[str, str] | None = None,
     ) -> BucketEffects:
         """Returns list of (Bucket, direction) pairs affected by this event.
 
         See effects_with_rule for the cases handled.
         """
-        return cls.effects_with_rule(event=event, treat_eth2_as_eth=treat_eth2_as_eth)[1]
+        return cls.effects_with_rule(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+        )[1]
 
     @classmethod
     def effects_with_rule(
             cls,
             event: HistoryBaseEntry,
             treat_eth2_as_eth: bool = False,
+            swapped_asset_ids: Mapping[str, str] | None = None,
     ) -> tuple[BucketEffectRule, BucketEffects]:
         """Returns the rule deciding the event's effects and the (Bucket, direction) pairs.
 
@@ -257,10 +263,16 @@ class Bucket(NamedTuple):
         """
         location = event.location
         wallet_protocol = _get_wallet_protocol(event)
-        asset = (
-            A_ETH.identifier if treat_eth2_as_eth is True and event.asset == A_ETH2 else
-            event.asset.resolve_swapped_for().identifier
-        )
+        if (
+            swapped_asset_ids is not None and
+            (cached_asset := swapped_asset_ids.get(event.asset.identifier)) is not None
+        ):
+            asset = cached_asset
+        else:
+            asset = (
+                A_ETH.identifier if treat_eth2_as_eth is True and event.asset == A_ETH2 else
+                event.asset.resolve_swapped_for().identifier
+            )
         event_key = (event.event_type, event.event_subtype)
         counterparty = getattr(event, 'counterparty', None)
         address = getattr(event, 'address', None)
@@ -403,11 +415,33 @@ def _load_bucket_balances_before_ts(
     return bucket_balances
 
 
+def resolve_bucket_asset_ids(
+        events: Sequence[HistoryBaseEntry],
+        treat_eth2_as_eth: bool,
+) -> dict[str, str]:
+    """Pre-resolve each distinct event asset identifier to its bucket asset identifier.
+
+    Folds ``treat_eth2_as_eth`` and ``Asset.resolve_swapped_for()`` into a plain dict once per
+    pass so hot loops avoid repeated ``AssetResolver`` LRU lock acquisitions and lowercasing.
+    """
+    resolved: dict[str, str] = {}
+    for event in events:
+        asset_id = event.asset.identifier
+        if asset_id in resolved:
+            continue
+        resolved[asset_id] = (
+            A_ETH.identifier if treat_eth2_as_eth is True and event.asset == A_ETH2 else
+            event.asset.resolve_swapped_for().identifier
+        )
+    return resolved
+
+
 def _get_rebasing_reconciliation_points(
         database: DBHandler,
         events: Sequence[HistoryBaseEntry],
         rebasing_assets: frozenset[str],
         treat_eth2_as_eth: bool,
+        swapped_asset_ids: Mapping[str, str] | None = None,
 ) -> RebasingReconciliationPoints:
     """Return the final rebasing event per timestamp and bucket with its highest block.
 
@@ -433,6 +467,7 @@ def _get_rebasing_reconciliation_points(
             bucket for bucket, _direction in Bucket.from_event(
                 event=event,
                 treat_eth2_as_eth=treat_eth2_as_eth,
+                swapped_asset_ids=swapped_asset_ids,
             )
         ]) == 0:
             continue
@@ -635,11 +670,16 @@ def process_historical_balances(
             if modification_ts_at_start else None
         )
 
+    swapped_asset_ids = resolve_bucket_asset_ids(
+        events=events,
+        treat_eth2_as_eth=treat_eth2_as_eth,
+    )
     rebasing_reconciliation_points = _get_rebasing_reconciliation_points(
         database=database,
         events=events,
         rebasing_assets=rebasing_assets,
         treat_eth2_as_eth=treat_eth2_as_eth,
+        swapped_asset_ids=swapped_asset_ids,
     )
 
     if (total_events := len(events)) == 0:
@@ -657,33 +697,63 @@ def process_historical_balances(
             )
         return True
 
+    auto_create_profit_events = (
+        CachedSettings().get_entry('auto_create_profit_events') is not False
+    )
     metrics_batch: list[MetricRow] = []
     modified_buckets: ModifiedBuckets = {}
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
     resolved_rebasing_events: list[EventIssueScope] = []
     first_batch_written, send_ws_every = False, msg_aggregator.how_many_events_per_ws(total_events)
     for idx, event in enumerate(events):
-        for event_to_apply in events_to_apply if (events_to_apply := _maybe_add_profit_event(
-            database=database,
+        if len(bucket_directions := Bucket.from_event(
             event=event,
-            bucket_balances=bucket_balances,
-            rebasing_assets=rebasing_assets,
             treat_eth2_as_eth=treat_eth2_as_eth,
-        )) is not None else (event,):
-            _apply_to_buckets(
+            swapped_asset_ids=swapped_asset_ids,
+        )) != 0:
+            events_to_apply = _maybe_add_profit_event(
                 database=database,
-                event=event_to_apply,
+                event=event,
                 bucket_balances=bucket_balances,
-                chains_aggregator=chains_aggregator,
-                metrics_batch=metrics_batch,
-                modified_buckets=modified_buckets,
-                run_state=run_state,
-                resolved_rebasing_events=resolved_rebasing_events,
-                last_run_ts=last_run_ts,
                 rebasing_assets=rebasing_assets,
-                rebasing_reconciliation_points=rebasing_reconciliation_points,
                 treat_eth2_as_eth=treat_eth2_as_eth,
-            )
+                bucket_directions=bucket_directions,
+                auto_create_profit_events=auto_create_profit_events,
+            ) if auto_create_profit_events else None
+            if events_to_apply is None:
+                _apply_to_buckets(
+                    database=database,
+                    event=event,
+                    bucket_balances=bucket_balances,
+                    chains_aggregator=chains_aggregator,
+                    metrics_batch=metrics_batch,
+                    modified_buckets=modified_buckets,
+                    run_state=run_state,
+                    resolved_rebasing_events=resolved_rebasing_events,
+                    last_run_ts=last_run_ts,
+                    rebasing_assets=rebasing_assets,
+                    rebasing_reconciliation_points=rebasing_reconciliation_points,
+                    treat_eth2_as_eth=treat_eth2_as_eth,
+                    bucket_directions=bucket_directions,
+                    swapped_asset_ids=swapped_asset_ids,
+                )
+            else:
+                for event_to_apply in events_to_apply:
+                    _apply_to_buckets(
+                        database=database,
+                        event=event_to_apply,
+                        bucket_balances=bucket_balances,
+                        chains_aggregator=chains_aggregator,
+                        metrics_batch=metrics_batch,
+                        modified_buckets=modified_buckets,
+                        run_state=run_state,
+                        resolved_rebasing_events=resolved_rebasing_events,
+                        last_run_ts=last_run_ts,
+                        rebasing_assets=rebasing_assets,
+                        rebasing_reconciliation_points=rebasing_reconciliation_points,
+                        treat_eth2_as_eth=treat_eth2_as_eth,
+                        swapped_asset_ids=swapped_asset_ids,
+                    )
 
         if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
             time.sleep(0)  # release the GIL so concurrent DB readers interleave
@@ -985,12 +1055,17 @@ def _apply_to_buckets(
         rebasing_assets: frozenset[str],
         rebasing_reconciliation_points: RebasingReconciliationPoints,
         treat_eth2_as_eth: bool,
+        bucket_directions: BucketEffects | None = None,
+        swapped_asset_ids: Mapping[str, str] | None = None,
 ) -> None:
     """Apply the given event to the buckets it affects."""
-    if len(bucket_directions := Bucket.from_event(
-        event=event,
-        treat_eth2_as_eth=treat_eth2_as_eth,
-    )) == 0:
+    if bucket_directions is None:
+        bucket_directions = Bucket.from_event(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+        )
+    if len(bucket_directions) == 0:
         return
 
     for bucket_idx, (bucket, direction) in enumerate(bucket_directions):
@@ -1202,6 +1277,8 @@ def _maybe_add_profit_event(
         bucket_balances: dict[Bucket, FVal],
         rebasing_assets: frozenset[str],
         treat_eth2_as_eth: bool,
+        bucket_directions: BucketEffects | None = None,
+        auto_create_profit_events: bool | None = None,
 ) -> tuple[OnchainEvent, ...] | None:
     """Maybe add a receive/reward event for the profit earned while an asset was in a protocol.
     If the profit event is already present, take no action and return None. Otherwise, update the
@@ -1209,13 +1286,21 @@ def _maybe_add_profit_event(
     Returns a tuple containing the new profit event and the updated withdrawal event or None
     if there is no profit event needed or if it is already present.
     """
-    if CachedSettings().get_entry('auto_create_profit_events') is False:
+    if (
+        auto_create_profit_events is False or
+        (
+            auto_create_profit_events is None and
+            CachedSettings().get_entry('auto_create_profit_events') is False
+        )
+    ):
         return None
 
-    if len(bucket_directions := Bucket.from_event(
-        event=event,
-        treat_eth2_as_eth=treat_eth2_as_eth,
-    )) == 0:
+    if bucket_directions is None:
+        bucket_directions = Bucket.from_event(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+        )
+    if len(bucket_directions) == 0:
         return None
 
     for bucket, direction in bucket_directions:

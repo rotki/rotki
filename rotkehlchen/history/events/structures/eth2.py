@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from rotkehlchen.accounting.pot import AccountingPot
+    from rotkehlchen.assets.asset import Asset
 
     from .onchain_event import CHAIN_EVENT_FIELDS_TYPE
 
@@ -191,7 +192,11 @@ class EthWithdrawalEvent(EthStakingEvent):
         return super().serialize() | {'validator_index': self.validator_index, 'is_exit': self.is_exit_or_blocknumber}  # noqa: E501
 
     @classmethod
-    def deserialize_from_db(cls: type[EthWithdrawalEvent], entry: tuple) -> EthWithdrawalEvent:
+    def deserialize_from_db(
+            cls: type[EthWithdrawalEvent],
+            entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,  # pylint: disable=unused-argument
+    ) -> EthWithdrawalEvent:
         entry = cast('ETH_STAKING_EVENT_DB_TUPLE_READ', entry)
         amount = deserialize_fval(entry[5], 'amount', 'eth withdrawal event')
         return cls(
@@ -565,7 +570,11 @@ class EthDepositEvent(EvmEvent, EthStakingEvent):  # noqa: PLW1641  # hash in su
         return super().serialize() | {'validator_index': self.validator_index}
 
     @classmethod
-    def deserialize_from_db(cls: type[EthDepositEvent], entry: tuple) -> EthDepositEvent:
+    def deserialize_from_db(
+            cls: type[EthDepositEvent],
+            entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,  # pylint: disable=unused-argument
+    ) -> EthDepositEvent:
         entry = cast('EVM_DEPOSIT_EVENT_DB_TUPLE_READ', entry)
         amount = deserialize_fval(entry[5], 'amount', 'eth deposit event')
         return cls(

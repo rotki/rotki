@@ -14,9 +14,26 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.tasks.historical_balances import Bucket
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+
+
+type EventBucketsCache = dict[int, Sequence[tuple[Bucket, EventDirection]]]
+
+
+def is_fiat_asset(
+        asset: Asset,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+) -> bool:
+    """Return whether `asset` is fiat, using a pre-resolved map when provided."""
+    if (
+        fiat_asset_ids is not None and
+        (cached := fiat_asset_ids.get(asset.identifier)) is not None
+    ):
+        return cached
+    return asset.is_fiat()
 
 
 class EventRuleLookup(Protocol):
@@ -49,17 +66,38 @@ RELEVANT_IGNORED_FEE_SUBTYPES: Final = frozenset((
 def event_buckets(
         event: HistoryBaseEntry,
         treat_eth2_as_eth: bool,
+        *,
+        swapped_asset_ids: Mapping[str, str] | None = None,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+        bucket_cache: EventBucketsCache | None = None,
 ) -> Sequence[tuple[Bucket, EventDirection]]:
-    if event.asset.is_fiat():
-        return ()
-    return Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+    if (
+        bucket_cache is not None and
+        event.identifier is not None and
+        (cached := bucket_cache.get(event.identifier)) is not None
+    ):
+        return cached
+
+    result: Sequence[tuple[Bucket, EventDirection]] = (
+        () if is_fiat_asset(event.asset, fiat_asset_ids) else
+        Bucket.from_event(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+        )
+    )
+    if bucket_cache is not None and event.identifier is not None:
+        bucket_cache[event.identifier] = result
+    return result
 
 
 def swap_leg_direction(
         event: HistoryBaseEntry,
         bucket_directions: Sequence[tuple[Bucket, EventDirection]],
+        *,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
 ) -> EventDirection | None:
-    if event.asset.is_fiat():
+    if is_fiat_asset(event.asset, fiat_asset_ids):
         return event.maybe_get_direction()
 
     return bucket_directions[0][1] if len(bucket_directions) == 1 else None
@@ -69,6 +107,8 @@ def _out_leg_treatment(
         event: HistoryBaseEntry,
         rule: BaseEventSettings | None,
         bucket_directions: Sequence[tuple[Bucket, EventDirection]],
+        *,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
 ) -> TxAccountingTreatment | None:
     """Return the pairing treatment if `event` is a valid OUT leg under `rule`, else None."""
     if event.amount <= ZERO or rule is None or rule.accounting_treatment is None:
@@ -80,7 +120,7 @@ def _out_leg_treatment(
             return treatment
         return None
 
-    if swap_leg_direction(event, bucket_directions) == EventDirection.OUT:
+    if swap_leg_direction(event, bucket_directions, fiat_asset_ids=fiat_asset_ids) == EventDirection.OUT:  # noqa: E501
         return treatment
     return None
 
@@ -90,6 +130,8 @@ def is_pair_receive_leg(
         candidate: HistoryBaseEntry,
         treatment: TxAccountingTreatment,
         candidate_buckets: Sequence[tuple[Bucket, EventDirection]],
+        *,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
 ) -> bool:
     """Whether `candidate` can serve as the receiving leg for `out_event` under `treatment`.
 
@@ -106,12 +148,16 @@ def is_pair_receive_leg(
 
     if treatment == TxAccountingTreatment.BASIS_TRANSFER:
         return (
-            not candidate.asset.is_fiat() and
+            not is_fiat_asset(candidate.asset, fiat_asset_ids) and
             len(candidate_buckets) == 1 and
             candidate_buckets[0][1] == EventDirection.IN
         )
 
-    return swap_leg_direction(candidate, candidate_buckets) == EventDirection.IN
+    return swap_leg_direction(
+        candidate,
+        candidate_buckets,
+        fiat_asset_ids=fiat_asset_ids,
+    ) == EventDirection.IN
 
 
 def pair_treatment(
@@ -120,12 +166,19 @@ def pair_treatment(
         rule: BaseEventSettings | None,
         bucket_directions: Sequence[tuple[Bucket, EventDirection]],
         next_buckets: Sequence[tuple[Bucket, EventDirection]],
+        *,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
 ) -> TxAccountingTreatment | None:
     """Return the pairing treatment if cost basis will pair `event` with `next_event`, else None."""  # noqa: E501
     if next_event is None:
         return None
 
-    if (treatment := _out_leg_treatment(event, rule, bucket_directions)) is None:
+    if (treatment := _out_leg_treatment(
+        event,
+        rule,
+        bucket_directions,
+        fiat_asset_ids=fiat_asset_ids,
+    )) is None:
         return None
 
     if is_pair_receive_leg(
@@ -133,6 +186,7 @@ def pair_treatment(
         candidate=next_event,
         treatment=treatment,
         candidate_buckets=next_buckets,
+        fiat_asset_ids=fiat_asset_ids,
     ):
         return treatment
 
@@ -143,6 +197,10 @@ def can_start_pair(
         event: HistoryBaseEntry,
         rules: EventRuleLookup,
         treat_eth2_as_eth: bool,
+        *,
+        swapped_asset_ids: Mapping[str, str] | None = None,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+        bucket_cache: EventBucketsCache | None = None,
 ) -> TxAccountingTreatment | None:
     """Return the pairing treatment if `event` can start a paired swap or basis transfer."""
     if event.identifier is None or event.amount <= ZERO:
@@ -152,7 +210,14 @@ def can_start_pair(
     return _out_leg_treatment(
         event=event,
         rule=rule,
-        bucket_directions=event_buckets(event, treat_eth2_as_eth),
+        bucket_directions=event_buckets(
+            event,
+            treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+            fiat_asset_ids=fiat_asset_ids,
+            bucket_cache=bucket_cache,
+        ),
+        fiat_asset_ids=fiat_asset_ids,
     )
 
 
@@ -200,9 +265,16 @@ class IgnoredAwarePairLookup:
             events: Sequence[HistoryBaseEntry],
             ignored_asset_ids: set[str],
             treat_eth2_as_eth: bool,
+            *,
+            swapped_asset_ids: Mapping[str, str] | None = None,
+            fiat_asset_ids: Mapping[str, bool] | None = None,
+            bucket_cache: EventBucketsCache | None = None,
     ) -> None:
         self._events = events
         self._treat_eth2_as_eth = treat_eth2_as_eth
+        self._swapped_asset_ids = swapped_asset_ids
+        self._fiat_asset_ids = fiat_asset_ids
+        self._bucket_cache = bucket_cache
         non_ignored_by_group: defaultdict[str, list[int]] = defaultdict(list)
         ignored_pair_by_group: defaultdict[str, list[int]] = defaultdict(list)
         ignored_fee_by_group: defaultdict[str, list[int]] = defaultdict(list)
@@ -247,19 +319,39 @@ class IgnoredAwarePairLookup:
         pos = bisect_right(group_indices, idx)
         while pos < len(group_indices) and (cand_idx := group_indices[pos]) < stop:
             candidate = self._events[cand_idx]
-            candidate_buckets = event_buckets(candidate, self._treat_eth2_as_eth)
+            candidate_buckets = event_buckets(
+                candidate,
+                self._treat_eth2_as_eth,
+                swapped_asset_ids=self._swapped_asset_ids,
+                fiat_asset_ids=self._fiat_asset_ids,
+                bucket_cache=self._bucket_cache,
+            )
             if (
                 candidate.event_type == out_event.event_type and
                 candidate.event_subtype == out_event.event_subtype and
-                swap_leg_direction(candidate, candidate_buckets) == EventDirection.OUT
+                swap_leg_direction(
+                    candidate,
+                    candidate_buckets,
+                    fiat_asset_ids=self._fiat_asset_ids,
+                ) == EventDirection.OUT
             ):
                 result = cand_idx
                 break
-            if is_pair_receive_leg(
-                out_event=out_event,
-                candidate=candidate,
-                treatment=treatment,
-                candidate_buckets=candidate_buckets,
+            if (
+                is_pair_receive_leg(
+                    out_event=out_event,
+                    candidate=candidate,
+                    treatment=treatment,
+                    candidate_buckets=candidate_buckets,
+                    fiat_asset_ids=self._fiat_asset_ids,
+                )
+                if self._fiat_asset_ids is not None else
+                is_pair_receive_leg(
+                    out_event=out_event,
+                    candidate=candidate,
+                    treatment=treatment,
+                    candidate_buckets=candidate_buckets,
+                )
             ):
                 result = cand_idx
                 break
@@ -342,6 +434,10 @@ def resolve_pair_lookahead(
         rules: EventRuleLookup,
         treat_eth2_as_eth: bool,
         pair_lookup: IgnoredAwarePairLookup | None,
+        *,
+        swapped_asset_ids: Mapping[str, str] | None = None,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+        bucket_cache: EventBucketsCache | None = None,
 ) -> PairLookahead:
     """Resolve the candidate pair index, paired event, and trailing swap fee events for `idx`."""
     total_events = len(events)
@@ -354,6 +450,9 @@ def resolve_pair_lookahead(
             event=event,
             rules=rules,
             treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+            fiat_asset_ids=fiat_asset_ids,
+            bucket_cache=bucket_cache,
         )
     ) is not None:
         if pair_lookup is not None:
@@ -370,7 +469,14 @@ def resolve_pair_lookahead(
                 out_event=event,
                 candidate=pair_event,
                 treatment=start_treatment,
-                candidate_buckets=event_buckets(pair_event, treat_eth2_as_eth),
+                candidate_buckets=event_buckets(
+                    pair_event,
+                    treat_eth2_as_eth,
+                    swapped_asset_ids=swapped_asset_ids,
+                    fiat_asset_ids=fiat_asset_ids,
+                    bucket_cache=bucket_cache,
+                ),
+                fiat_asset_ids=fiat_asset_ids,
             )
         ):
             if pair_lookup is not None:

@@ -1,7 +1,6 @@
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rotkehlchen.accounting.mixins.event import AccountingEventType
-from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
@@ -14,6 +13,7 @@ from .solana_event import SolanaEvent
 from .swap import SwapEvent
 
 if TYPE_CHECKING:
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.types import CHAIN_EVENT_DB_TUPLE_READ
 
@@ -70,7 +70,11 @@ class SolanaSwapEvent(SolanaEvent, SwapEvent):
         return HistoryBaseEntryType.SOLANA_SWAP_EVENT
 
     @classmethod
-    def deserialize_from_db(cls: type[SolanaSwapEvent], entry: tuple) -> SolanaSwapEvent:
+    def deserialize_from_db(
+            cls: type[SolanaSwapEvent],
+            entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,
+    ) -> SolanaSwapEvent:
         """Deserialize a SolanaSwapEvent DB tuple.
         May raise:
         - DeserializationError
@@ -86,7 +90,7 @@ class SolanaSwapEvent(SolanaEvent, SwapEvent):
             sequence_index=entry[2],
             timestamp=TimestampMS(entry[3]),
             location_label=entry[5],
-            asset=Asset(entry[6]).check_existence(),
+            asset=cls.deserialize_asset(entry[6], asset_cache),
             amount=amount,
             notes=entry[8] or None,
             event_type=HistoryEventType.deserialize(entry[9]),  # type: ignore  # event type and subtype should always be correct from the DB

@@ -324,6 +324,20 @@ class HistoryBaseEntry[
             )
             return None
 
+    @staticmethod
+    def deserialize_asset(
+            asset_id: str,
+            asset_cache: dict[str, Asset] | None = None,
+    ) -> Asset:
+        """Resolve and validate an asset identifier, reusing a per-query cache when provided."""
+        if asset_cache is not None and (cached := asset_cache.get(asset_id)) is not None:
+            return cached
+
+        asset = Asset(asset_id).check_existence()
+        if asset_cache is not None:
+            asset_cache[asset_id] = asset
+        return asset
+
     @abstractmethod
     def serialize_for_db(self) -> tuple:
         """Serialize the event for writing to DB.
@@ -334,7 +348,11 @@ class HistoryBaseEntry[
 
     @classmethod
     @abstractmethod
-    def deserialize_from_db(cls: type[T], entry: tuple) -> T:
+    def deserialize_from_db(
+            cls: type[T],
+            entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,
+    ) -> T:
         """
         Deserialize a DB tuple to a proper class object.
 
@@ -624,6 +642,7 @@ class HistoryEvent(HistoryBaseEntry):
     def deserialize_from_db(
             cls: type[HistoryEvent],
             entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,
     ) -> HistoryEvent:
         """
         May raise:
@@ -638,7 +657,7 @@ class HistoryEvent(HistoryBaseEntry):
             timestamp=TimestampMS(entry[3]),
             location=LocationIdentifier(entry[4]),
             location_label=entry[5],
-            asset=Asset(entry[6]).check_existence(),
+            asset=cls.deserialize_asset(entry[6], asset_cache),
             amount=amount,
             notes=entry[8],
             event_type=HistoryEventType.deserialize(entry[9]),

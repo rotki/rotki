@@ -3,7 +3,6 @@ from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
 
 from rotkehlchen.accounting.mixins.event import AccountingEventMixin, AccountingEventType
-from rotkehlchen.assets.asset import Asset
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.base import (
     HISTORY_EVENT_DB_TUPLE_WRITE,
@@ -26,6 +25,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.accounting.types import EventAccountingRuleStatus
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.constants import HistoryMappingState
     from rotkehlchen.history.events.structures.types import CHAIN_EVENT_DB_TUPLE_READ
 
@@ -213,7 +213,11 @@ class OnchainEvent[T_TxRef, T_Address](HistoryBaseEntry):
         return result
 
     @classmethod
-    def deserialize_from_db(cls, entry: tuple) -> Self:
+    def deserialize_from_db(
+            cls,
+            entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,
+    ) -> Self:
         entry = cast('CHAIN_EVENT_DB_TUPLE_READ', entry)
         amount = deserialize_fval(entry[7], 'amount', 'onchain event')
         return cls(
@@ -223,7 +227,7 @@ class OnchainEvent[T_TxRef, T_Address](HistoryBaseEntry):
             timestamp=TimestampMS(entry[3]),
             location=LocationIdentifier(entry[4]),
             location_label=entry[5],
-            asset=Asset(entry[6]).check_existence(),
+            asset=cls.deserialize_asset(entry[6], asset_cache),
             amount=amount,
             notes=entry[8],
             event_type=HistoryEventType.deserialize(entry[9]),
