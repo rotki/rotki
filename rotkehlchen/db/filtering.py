@@ -987,7 +987,11 @@ class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWith
         - InvalidFilter for invalid combination of filters
         """
         if order_by_rules is None:
-            order_by_rules = [('timestamp', True), ('sequence_index', True)]
+            order_by_rules = [
+                ('timestamp', True),
+                ('group_identifier', True),
+                ('sequence_index', True),
+            ]
 
         filter_query = cls.create(
             and_op=and_op,
