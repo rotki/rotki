@@ -81,11 +81,13 @@ from rotkehlchen.tasks.assets import (
     detect_tokens_from_decoded_events,
     maybe_detect_new_tokens,
 )
+from rotkehlchen.tasks.bridges import process_bridge_transactions
 from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.data_issues import (
     retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
+from rotkehlchen.tasks.events import process_asset_movements
 from rotkehlchen.tasks.manager import (
     COST_BASIS_PROCESSING_RETRY,
     CURRENT_BALANCE_DETECTION_TASK_NAME,
@@ -183,27 +185,47 @@ def test_periodic_historical_balances_skip_active_remediation(task_manager: Task
     ]
 
 
-@pytest.mark.parametrize('lock_attr', [
-    'match_asset_movements_lock',
-    'match_bridge_transactions_lock',
+@pytest.mark.parametrize(('process_fn', 'match_target'), [
+    (process_asset_movements, 'rotkehlchen.tasks.events.match_asset_movements'),
+    (process_bridge_transactions, 'rotkehlchen.tasks.bridges.match_bridge_transactions'),
 ])
-def test_periodic_historical_balances_skip_active_event_matching(
+def test_event_matching_blocks_balance_admission_sites(
         task_manager: TaskManager,
-        lock_attr: str,
+        process_fn: Any,
+        match_target: str,
 ) -> None:
-    lock = getattr(task_manager.database, lock_attr)
+    checked_while_matching = False
+
+    def assert_blocked_during_matching(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal checked_while_matching
+        checked_while_matching = True
+        assert task_manager.history_processing_coordinator.is_history_fetching() is True
+        assert task_manager._maybe_process_historical_balances() is None
+        assert task_manager.trigger_historical_balance_processing() is False
+        assert task_manager.trigger_cost_basis_reprocessing() is False
+        assert task_manager.retry_data_issue_auto_remediation(
+            issue_id=1,
+            from_ts=TimestampMS(1000),
+        ) is False
+        assert task_manager._maybe_run_data_issue_remediation(force=True) is None
+        assert task_manager._maybe_detect_current_balance_mismatches(force=True) is None
+
     with (
-        patch.object(
-            task_manager.history_processing_coordinator,
-            'is_history_fetching',
-            return_value=False,
-        ),
+        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
         patch.object(task_manager.task_supervisor, 'has_task', return_value=False),
         patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
+        patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task,
+        patch(match_target, side_effect=assert_blocked_during_matching),
     ):
-        with lock:
-            assert task_manager._maybe_process_historical_balances() is None
-            spawn.assert_not_called()
+        process_fn(
+            database=task_manager.database,
+            history_processing_coordinator=task_manager.history_processing_coordinator,
+            should_auto_match=True,
+        )
+        assert checked_while_matching is True
+        assert task_manager.history_processing_coordinator.is_history_fetching() is False
+        spawn.assert_not_called()
+        spawn_task.assert_not_called()
 
         assert task_manager._maybe_process_historical_balances() == spawn.return_value
         spawn.assert_called_once_with(from_ts=None, skip_balances=False)

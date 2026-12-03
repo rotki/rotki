@@ -839,22 +839,10 @@ class TaskManager:
         )
         return True
 
-    def _is_event_matching_running(self) -> bool:
-        """Return whether asset movement or bridge auto-matching currently holds its lock."""
-        for lock in (
-            self.database.match_asset_movements_lock,
-            self.database.match_bridge_transactions_lock,
-        ):
-            if lock.acquire(blocking=False) is False:
-                return True
-            lock.release()
-        return False
-
     @_admitting_balance_work
     def _maybe_process_historical_balances(self) -> list[Task] | None:
         if (
             self.history_processing_coordinator.is_history_fetching() or
-            self._is_event_matching_running() or
             self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME) or
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME) or
             self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME)

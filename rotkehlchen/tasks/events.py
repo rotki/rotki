@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.settings import DBSettings
+    from rotkehlchen.history.processing import HistoryProcessingCoordinator
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -220,9 +221,10 @@ def process_eth2_events(
 
 def process_asset_movements(
         database: DBHandler,
+        history_processing_coordinator: HistoryProcessingCoordinator,
         should_auto_match: bool = True,
 ) -> None:
-    with database.match_asset_movements_lock:
+    with history_processing_coordinator.history_fetch(), database.match_asset_movements_lock:
         match_asset_movements(database=database, should_auto_match=should_auto_match)
 
 

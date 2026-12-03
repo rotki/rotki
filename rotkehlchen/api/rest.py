@@ -4749,11 +4749,13 @@ class RestAPI:
             if task == TaskName.ASSET_MOVEMENT_MATCHING:
                 process_asset_movements(
                     database=self.rotkehlchen.data.db,
+                    history_processing_coordinator=self.rotkehlchen.history_processing_coordinator,
                     should_auto_match=True,
                 )
             else:  # task == TaskName.BRIDGE_MATCHING
                 process_bridge_transactions(
                     database=self.rotkehlchen.data.db,
+                    history_processing_coordinator=self.rotkehlchen.history_processing_coordinator,
                     should_auto_match=True,
                 )
 
