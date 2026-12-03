@@ -7,6 +7,12 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from rotkehlchen.accounting.cost_basis import AssetAcquisitionEvent
+from rotkehlchen.accounting.cost_basis.base import (
+    AverageCostBasisMethod,
+    FIFOCostBasisMethod,
+    LIFOCostBasisMethod,
+)
+from rotkehlchen.accounting.cost_basis.lots import BucketLots
 from rotkehlchen.accounting.export.csv import FILENAME_ALL_CSV, CSVExporter
 from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.accounting.pnl import PNL, PnlTotals
@@ -48,7 +54,6 @@ from rotkehlchen.utils.misc import ts_ms_to_sec
 
 if TYPE_CHECKING:
     from rotkehlchen.accounting.accountant import Accountant
-    from rotkehlchen.accounting.cost_basis.base import AverageCostBasisMethod
     from rotkehlchen.accounting.pot import AccountingPot
     from rotkehlchen.db.dbhandler import DBHandler
 
@@ -1563,3 +1568,129 @@ def test_asset_collections_enabled(accountant: Accountant) -> None:
     )
     assert result is True
     assert len(cost_basis.missing_acquisitions) == 0
+
+
+@pytest.mark.parametrize('method', [
+    CostBasisMethod.FIFO,
+    CostBasisMethod.LIFO,
+    CostBasisMethod.HIFO,
+    CostBasisMethod.ACB,
+])
+def test_bucket_lots_incremental_totals_match_heap_sum(method: CostBasisMethod) -> None:
+    """Verify O(1) basis_remaining/amount_remaining match heap sums across all mutations."""
+    settings = DBSettings(cost_basis_method=method)
+    lots: BucketLots[str] = BucketLots(settings)
+
+    def assert_matches_heap(bucket: str, *, exact: bool = True) -> None:
+        if not lots.has_bucket(bucket):
+            assert lots.amount_remaining(bucket) == ZERO
+            assert lots.basis_remaining(bucket) == ZERO
+            return
+        manager = lots._buckets[bucket]
+        if isinstance(manager, AverageCostBasisMethod):
+            assert lots.amount_remaining(bucket) == manager.current_amount
+            assert lots.basis_remaining(bucket) == manager.current_total_acb
+            return
+        acqs = manager.get_acquisitions()
+        expected_amount = sum((lot.remaining_amount for lot in acqs), start=ZERO)
+        expected_basis = sum((lot.remaining_amount * lot.rate for lot in acqs), start=ZERO)
+        if exact:
+            assert lots.amount_remaining(bucket) == expected_amount
+            assert lots.basis_remaining(bucket) == expected_basis
+        else:
+            assert abs(lots.amount_remaining(bucket) - expected_amount) <= FVal('1e-70')
+            assert abs(lots.basis_remaining(bucket) - expected_basis) <= FVal('1e-70')
+
+    # Reading an unknown bucket returns ZERO without creating a bucket entry
+    assert lots.amount_remaining('missing') == ZERO
+    assert lots.basis_remaining('missing') == ZERO
+    assert lots.has_bucket('missing') is False
+
+    # Exact finite decimals stay bit-for-bit identical across obtain, partial/multi spend, transfer
+    lots.obtain('exact', 'e1', FVal('10.5'), FVal('100.25'), Timestamp(100))
+    lots.obtain('exact', 'e2', FVal('4.25'), FVal('200.5'), Timestamp(200))
+    assert_matches_heap('exact')
+    lots.spend('exact', A_ETH, FVal('2.25'), Timestamp(300))
+    assert_matches_heap('exact')
+    lots.spend('exact', A_ETH, FVal('9.5'), Timestamp(400))
+    assert_matches_heap('exact')
+    lots.transfer('exact', 'exact_dst', A_ETH, FVal('1.5'))
+    assert_matches_heap('exact')
+    assert_matches_heap('exact_dst')
+
+    # Obtain lots with repeating decimal rates to exercise 78-digit Decimal precision
+    rate_a = FVal(100) / FVal(3)
+    rate_b = FVal(250) / FVal(7)
+    rate_c = FVal(500) / FVal(9)
+    lots.obtain('src', 'lot-1', FVal(10), rate_a, Timestamp(1000))
+    lots.obtain('src', 'lot-2', FVal(5), rate_b, Timestamp(2000))
+    lots.obtain('src', 'lot-3', FVal(7), rate_c, Timestamp(3000))
+    assert_matches_heap('src', exact=False)
+
+    # Single-lot partial spend with repeating decimal amount
+    lots.spend('src', A_ETH, FVal(1) / FVal(7), Timestamp(4000))
+    assert_matches_heap('src', exact=False)
+
+    # Multi-lot spend ending in a partial lot
+    lots.spend('src', A_ETH, FVal(12), Timestamp(5000))
+    assert_matches_heap('src', exact=False)
+
+    # Extract + deposit_lots with non-unit ratio (wrapped token scaling)
+    moved = lots.extract('src', A_ETH, FVal(4), event=None)
+    assert_matches_heap('src', exact=False)
+    lots.deposit_lots('dst', moved, ratio=FVal(95) / FVal(100))
+    assert_matches_heap('dst', exact=False)
+
+    # Serialize and restore with partially-consumed lots
+    next_order, serialized = lots.serialize_state()
+    restored: BucketLots[str] = BucketLots(settings)
+    restored.restore_state(next_order, serialized)
+    assert restored.amount_remaining('exact') == lots.amount_remaining('exact')
+    assert restored.basis_remaining('exact') == lots.basis_remaining('exact')
+    assert restored.amount_remaining('exact_dst') == lots.amount_remaining('exact_dst')
+    assert restored.basis_remaining('exact_dst') == lots.basis_remaining('exact_dst')
+    assert abs(restored.amount_remaining('src') - lots.amount_remaining('src')) <= FVal('1e-70')
+    assert abs(restored.basis_remaining('src') - lots.basis_remaining('src')) <= FVal('1e-70')
+    assert abs(restored.amount_remaining('dst') - lots.amount_remaining('dst')) <= FVal('1e-70')
+    assert abs(restored.basis_remaining('dst') - lots.basis_remaining('dst')) <= FVal('1e-70')
+
+    # Draining a bucket completely must reset totals to exact ZERO (no Decimal dust)
+    lots.spend('src', A_ETH, FVal(1000), Timestamp(6000))
+    assert lots.amount_remaining('src') == ZERO
+    assert lots.basis_remaining('src') == ZERO
+    assert str(lots.basis_remaining('src')) == '0'
+    assert_matches_heap('src')
+
+    # Dropping a bucket removes its totals too
+    lots.drop_bucket('dst')
+    assert lots.has_bucket('dst') is False
+    assert lots.amount_remaining('dst') == ZERO
+    assert lots.basis_remaining('dst') == ZERO
+
+
+def test_fifo_lifo_int_counter_and_out_of_order_transfers() -> None:
+    """FIFO/LIFO/ACB use plain int counters and still honor out-of-order transferred lots."""
+    for cls in (FIFOCostBasisMethod, LIFOCostBasisMethod, AverageCostBasisMethod):
+        mgr = cls()
+        assert type(mgr._count) is int
+        mgr.add_in_event(AssetAcquisitionEvent(
+            amount=ONE,
+            timestamp=Timestamp(1000),
+            rate=Price(FVal(10)),
+            index=0,
+        ))
+        assert type(mgr._count) is int
+        assert mgr._count == 1
+        assert type(mgr._acquisitions_heap[0].priority) is int
+
+    # Out-of-order deposit into a bucket must preserve original acquisition order
+    for method, expected_first_lot in (
+        (CostBasisMethod.FIFO, 'older'),
+        (CostBasisMethod.LIFO, 'newer'),
+    ):
+        lots: BucketLots[str] = BucketLots(DBSettings(cost_basis_method=method))
+        lots.obtain('a', 'older', FVal(2), FVal(100), Timestamp(1000))  # order 0
+        lots.obtain('b', 'newer', FVal(2), FVal(200), Timestamp(2000))  # order 1
+        lots.transfer('a', 'b', A_ETH, FVal(2))  # arrives in 'b' after 'newer' with order 0
+        spend_res = lots.spend('b', A_ETH, FVal(1), Timestamp(3000))
+        assert spend_res.consumed[0].lot.lot_id == expected_first_lot

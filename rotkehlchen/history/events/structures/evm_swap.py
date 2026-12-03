@@ -1,7 +1,6 @@
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rotkehlchen.accounting.mixins.event import AccountingEventType
-from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
@@ -15,6 +14,7 @@ from .evm_event import EvmEvent
 from .swap import SwapEvent
 
 if TYPE_CHECKING:
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.types import CHAIN_EVENT_DB_TUPLE_READ
     from rotkehlchen.types import ChecksumEvmAddress
@@ -74,7 +74,11 @@ class EvmSwapEvent(EvmEvent, SwapEvent):
         return HistoryBaseEntryType.EVM_SWAP_EVENT
 
     @classmethod
-    def deserialize_from_db(cls: type[EvmSwapEvent], entry: tuple) -> EvmSwapEvent:
+    def deserialize_from_db(
+            cls: type[EvmSwapEvent],
+            entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,
+    ) -> EvmSwapEvent:
         """Deserialize a EvmSwapEvent DB tuple.
         May raise:
         - DeserializationError
@@ -91,7 +95,7 @@ class EvmSwapEvent(EvmEvent, SwapEvent):
             timestamp=TimestampMS(entry[3]),
             location=LocationIdentifier(entry[4]),
             location_label=entry[5],
-            asset=Asset(entry[6]).check_existence(),
+            asset=cls.deserialize_asset(entry[6], asset_cache),
             amount=amount,
             notes=entry[8] or None,
             event_type=HistoryEventType.deserialize(entry[9]),  # type: ignore  # event type and subtype should always be correct from the DB

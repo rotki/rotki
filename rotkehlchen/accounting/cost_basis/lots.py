@@ -113,6 +113,8 @@ class BucketLots[K: Hashable]:
     def __init__(self, settings: DBSettings) -> None:
         self.settings = settings
         self._buckets: dict[K, BaseCostBasisMethod] = {}
+        self._total_amount: dict[K, FVal] = {}
+        self._total_basis: dict[K, FVal] = {}
         self._next_order = 0
 
     def _get(self, bucket: K) -> BaseCostBasisMethod:
@@ -141,15 +143,23 @@ class BucketLots[K: Hashable]:
 
     def restore_state(self, next_order: int, buckets: list[tuple[K, dict[str, Any]]]) -> None:
         """Replace the lots with ones serialized by `serialize_state`."""
-        self._buckets, self._next_order = {}, next_order
+        self._buckets, self._total_amount, self._total_basis, self._next_order = {}, {}, {}, next_order  # noqa: E501
         for bucket, state in buckets:
             manager = self._get(bucket)
+            is_acb = isinstance(manager, AverageCostBasisMethod)
+            total_amount = total_basis = ZERO
             for lot_state in state['lots']:
                 lot = Lot.from_state(lot_state)
                 manager.add_in_event(lot, order=lot.index)
+                if not is_acb:
+                    total_amount += lot.remaining_amount
+                    total_basis += lot.remaining_amount * lot.rate
             if isinstance(manager, AverageCostBasisMethod):
                 manager.current_amount = FVal(state['acb'][0])
                 manager.current_total_acb = FVal(state['acb'][1])
+            else:
+                self._total_amount[bucket] = total_amount
+                self._total_basis[bucket] = total_basis
 
     @staticmethod
     def _average_basis(manager: BaseCostBasisMethod) -> FVal | None:
@@ -189,7 +199,11 @@ class BucketLots[K: Hashable]:
             index=lot_order,
             lot_id=lot_id,
         )
-        self._get(bucket).add_in_event(lot, order=lot.index)
+        manager = self._get(bucket)
+        manager.add_in_event(lot, order=lot.index)
+        if not isinstance(manager, AverageCostBasisMethod):
+            self._total_amount[bucket] = self._total_amount.get(bucket, ZERO) + amount
+            self._total_basis[bucket] = self._total_basis.get(bucket, ZERO) + amount * basis_per_unit  # noqa: E501
 
     def spend(
             self,
@@ -221,6 +235,28 @@ class BucketLots[K: Hashable]:
             taxable=matched.taxable,
         ) for matched in info.matched_acquisitions if matched.amount > ZERO]
         covered = sum((entry.amount for entry in consumed), start=ZERO)
+        if not isinstance(manager, AverageCostBasisMethod) and covered > ZERO:
+            if len(manager) == 0:
+                self._total_amount[bucket] = ZERO
+                self._total_basis[bucket] = ZERO
+            else:
+                self._total_amount[bucket] = self._total_amount.get(bucket, ZERO) - covered
+                basis_removed = info.taxable_bought_cost + info.taxfree_bought_cost
+                if (last := consumed[-1]).lot.remaining_amount > ZERO:
+                    # Telescope the partially-consumed lot so 78-digit Decimal rounding
+                    # matches sum(lot.remaining_amount * lot.rate) without drift.
+                    rem_after = last.lot.remaining_amount
+                    rem_before = rem_after + last.amount
+                    if len(consumed) == 1:
+                        basis_removed = rem_before * last.lot.rate - rem_after * last.lot.rate
+                    else:
+                        basis_removed = (
+                            basis_removed
+                            - last.amount * last.lot.rate
+                            + rem_before * last.lot.rate
+                            - rem_after * last.lot.rate
+                        )
+                self._total_basis[bucket] = self._total_basis.get(bucket, ZERO) - basis_removed
         return SpendResult(
             consumed=consumed,
             taxable_amount=info.taxable_amount,
@@ -243,19 +279,37 @@ class BucketLots[K: Hashable]:
         destination leg is reached and calls `deposit_lots`.
         """
         average_basis = self._average_basis(manager := self._get(source))
+        is_acb = isinstance(manager, AverageCostBasisMethod)
         remaining, moved = amount, []
+        amount_removed = basis_removed = ZERO
         for lot in manager.processing_iterator():
             if remaining <= ZERO:
                 break
 
+            rem_before = lot.remaining_amount
+            used = min(remaining, rem_before)
             moved.append(ConsumedLot(
                 lot=lot,  # type: ignore[arg-type]  # only lots are added to the buckets
-                amount=(used := min(remaining, lot.remaining_amount)),
+                amount=used,
                 basis_per_unit=lot.rate if average_basis is None else average_basis,
                 taxable=False,
             ))
             remaining -= used
             manager.consume_result(used_amount=used, asset=asset, event=event)
+            if not is_acb:
+                amount_removed += used
+                if lot.remaining_amount == ZERO:
+                    basis_removed += rem_before * lot.rate
+                else:
+                    basis_removed += rem_before * lot.rate - lot.remaining_amount * lot.rate
+
+        if not is_acb and amount_removed > ZERO:
+            if len(manager) == 0:
+                self._total_amount[source] = ZERO
+                self._total_basis[source] = ZERO
+            else:
+                self._total_amount[source] = self._total_amount.get(source, ZERO) - amount_removed
+                self._total_basis[source] = self._total_basis.get(source, ZERO) - basis_removed
 
         return moved
 
@@ -267,14 +321,25 @@ class BucketLots[K: Hashable]:
     ) -> None:
         """Deposit previously extracted lots into `destination`, preserving identity and basis."""
         destination_manager = self._get(destination)
+        is_acb = isinstance(destination_manager, AverageCostBasisMethod)
+        amount_added = basis_added = ZERO
         for entry in moved:
+            lot_amount = entry.amount * ratio
+            lot_rate = Price(entry.basis_per_unit / ratio)
             destination_manager.add_in_event(Lot(
-                amount=entry.amount * ratio,
+                amount=lot_amount,
                 timestamp=entry.lot.timestamp,
-                rate=Price(entry.basis_per_unit / ratio),
+                rate=lot_rate,
                 index=entry.lot.index,
                 lot_id=entry.lot.lot_id,
             ), order=entry.lot.index)
+            if not is_acb:
+                amount_added += lot_amount
+                basis_added += lot_amount * lot_rate
+
+        if not is_acb and moved:
+            self._total_amount[destination] = self._total_amount.get(destination, ZERO) + amount_added  # noqa: E501
+            self._total_basis[destination] = self._total_basis.get(destination, ZERO) + basis_added
 
     def transfer(
             self,
@@ -303,23 +368,21 @@ class BucketLots[K: Hashable]:
 
     def basis_remaining(self, bucket: K) -> FVal:
         """The total basis of what the bucket still holds."""
-        if isinstance(manager := self._get(bucket), AverageCostBasisMethod):
+        if (manager := self._buckets.get(bucket)) is None:
+            return ZERO
+        if isinstance(manager, AverageCostBasisMethod):
             return manager.current_total_acb
 
-        return sum(
-            (lot.remaining_amount * lot.rate for lot in manager.get_acquisitions()),
-            start=ZERO,
-        )
+        return self._total_basis.get(bucket, ZERO)
 
     def amount_remaining(self, bucket: K) -> FVal:
         """The total amount of what the bucket still holds."""
-        if isinstance(manager := self._get(bucket), AverageCostBasisMethod):
+        if (manager := self._buckets.get(bucket)) is None:
+            return ZERO
+        if isinstance(manager, AverageCostBasisMethod):
             return manager.current_amount
 
-        return sum(
-            (lot.remaining_amount for lot in manager.get_acquisitions()),
-            start=ZERO,
-        )
+        return self._total_amount.get(bucket, ZERO)
 
     def has_bucket(self, bucket: K) -> bool:
         """Whether the bucket currently exists in the lot table."""
@@ -332,3 +395,5 @@ class BucketLots[K: Hashable]:
     def drop_bucket(self, bucket: K) -> None:
         """Unconditionally remove a bucket from the lot table."""
         self._buckets.pop(bucket, None)
+        self._total_amount.pop(bucket, None)
+        self._total_basis.pop(bucket, None)
