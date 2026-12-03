@@ -10,6 +10,7 @@ from freezegun import freeze_time
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH
@@ -20,6 +21,7 @@ from rotkehlchen.db.constants import (
 )
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.l2withl1feestx import DBL2WithL1FeesTx
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
@@ -39,6 +41,7 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tasks.data_issues import (
     RedecodeCustomizedTransactionsStrategy,
+    preview_transaction,
     retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
@@ -60,6 +63,7 @@ if TYPE_CHECKING:
     from unittest.mock import _patch
 
     from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
+    from rotkehlchen.chain.optimism.decoding.decoder import OptimismTransactionDecoder
     from rotkehlchen.concurrency import Task
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.tasks.manager import TaskManager
@@ -1199,3 +1203,68 @@ def test_retry_unmatched_exchange_transfer_handles_concurrent_deletion_or_state_
 
     assert any(str(issue_id) in record.getMessage() for record in caplog.records)
     _assert_remediation_phase_messages(database)
+
+
+@pytest.mark.parametrize('optimism_accounts', [[TEST_ADDR1]])
+def test_preview_transaction_uses_chain_specific_dbtx(
+        database: DBHandler,
+        optimism_transaction_decoder: OptimismTransactionDecoder,
+) -> None:
+    """Previewing an L2 transaction loads the chain-specific transaction subclass via decoder.dbtx."""  # noqa: E501
+    tx_hash = make_evm_tx_hash()
+    transaction = L2WithL1FeesTransaction(
+        tx_hash=tx_hash,
+        chain_id=ChainID.OPTIMISM,
+        timestamp=Timestamp(1_000),
+        block_number=100,
+        from_address=TEST_ADDR1,
+        to_address=TEST_ADDR2,
+        value=10**18,
+        gas=21_000,
+        gas_price=1_000_000_000,
+        gas_used=21_000,
+        input_data=b'',
+        nonce=1,
+        l1_fee=1_000_000_000_000,
+        tx_type=2,
+    )
+    dbtx = DBL2WithL1FeesTx(database)
+    with database.user_write() as write_cursor:
+        dbtx.add_transactions(
+            write_cursor=write_cursor,
+            evm_transactions=[transaction],
+            relevant_address=TEST_ADDR1,
+        )
+        dbtx.add_or_ignore_receipt_data(write_cursor, ChainID.OPTIMISM, {
+            'transactionHash': str(tx_hash),
+            'type': '0x2',
+            'status': 1,
+            'contractAddress': None,
+            'logs': [],
+        })
+
+    chains_aggregator = MagicMock()
+    chains_aggregator.get_evm_manager.return_value.transactions_decoder = (
+        optimism_transaction_decoder
+    )
+
+    with patch.object(
+        optimism_transaction_decoder,
+        'decode_transaction_without_persistence',
+        wraps=optimism_transaction_decoder.decode_transaction_without_persistence,
+    ) as decode_spy:
+        events = preview_transaction(
+            database=database,
+            chains_aggregator=chains_aggregator,
+            chain_id=ChainID.OPTIMISM,
+            tx_hash=tx_hash,
+            reload=False,
+        )
+
+    decode_spy.assert_called_once()
+    passed_tx = decode_spy.call_args.kwargs['transaction']
+    assert isinstance(passed_tx, L2WithL1FeesTransaction)
+    assert passed_tx.tx_type == 2
+    assert passed_tx.l1_fee == 1_000_000_000_000
+    assert len(events) > 0
+    assert any(event.event_subtype == HistoryEventSubType.FEE for event in events)
