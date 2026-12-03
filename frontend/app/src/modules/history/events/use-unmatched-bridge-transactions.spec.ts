@@ -80,6 +80,10 @@ vi.mock('@/modules/premium/use-feature-access', async () => ({
   }),
 }));
 
+vi.mock('@/modules/premium/use-fetch-premium-capabilities', () => ({
+  useFetchPremiumCapabilities: (): object => ({ fetchCapabilities: vi.fn() }),
+}));
+
 describe('use-unmatched-bridge-transactions', () => {
   beforeEach(() => {
     vi.clearAllMocks();

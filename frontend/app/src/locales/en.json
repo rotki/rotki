@@ -674,6 +674,12 @@
         }
       }
     },
+    "auto_matching": {
+      "skipped": {
+        "requires_premium": "Automatic matching needs a rotki Premium plan",
+        "requires_tier": "Automatic matching needs the {tier} tier"
+      }
+    },
     "balances": {
       "all_balances": {
         "skipped": {
