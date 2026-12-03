@@ -575,6 +575,12 @@ class MacPackaging:
             encoding='utf8',
         ).strip()
 
+        # A --build python run imports the certificate and exits without removing the keychain,
+        # so a later --build frontend on the same machine finds it there and create would fail.
+        subprocess.call(  # noqa: S603
+            ['security', 'delete-keychain', keychain],
+            stderr=subprocess.DEVNULL,
+        )
         run_security('create keychain', 'create-keychain', '-p', 'actions', keychain)
         # A new keychain auto-locks 300 s after it is unlocked, and unlocking it again does not
         # reset that. This runs before the cargo builds and PyInstaller signs rotki-core long
