@@ -19,6 +19,7 @@ mod globaldb;
 mod http;
 mod icons;
 mod logging;
+mod request_guard;
 mod session;
 mod spam_detection;
 mod types;
@@ -78,6 +79,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("Session cookie gate enabled for colibri app routes");
     }
 
+    let cors_patterns = cors::parse_patterns(&parsed_args.api_cors);
+    let cors_layer = cors::cors_layer_with_patterns(cors_patterns.clone());
+
+    let request_guard = Arc::new(request_guard::RequestGuard {
+        loopback_hosts_only: parsed_args.api_loopback_hosts_only,
+        cors_patterns,
+    });
+    if parsed_args.api_loopback_hosts_only {
+        info!("Refusing requests whose Host is not a loopback name");
+    }
+
     let stateless_routes = Router::new().route("/health", routing::get(api::health::status));
     let app_routes = Router::new()
         .route(
@@ -86,7 +98,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .put(api::configuration::set_configuration),
         )
         .route("/assets/icon", routing::get(api::icons::get_icon))
-        .route("/assets/icon", routing::head(api::icons::check_icon))
+        // HEAD queries icon sources and writes files, so a cross-site page may not
+        // send it. GET only reads, and `<img>` loads it without an Origin.
+        .route(
+            "/assets/icon",
+            routing::head(api::icons::check_icon).route_layer(
+                axum::middleware::from_fn_with_state(
+                    request_guard.clone(),
+                    request_guard::guard_cross_site_reads,
+                ),
+            ),
+        )
         .route(
             "/assets/collections",
             routing::get(api::globaldb_endpoints::assets_collections::query_collection_assets),
@@ -127,9 +149,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             session_gate,
             session::require_session,
         ))
+        // Outermost, so a refused Host or a cross-site write never reaches the
+        // session gate or a handler. See `request_guard` for the rules.
+        .layer(axum::middleware::from_fn_with_state(
+            request_guard.clone(),
+            request_guard::guard_requests,
+        ))
         .with_state(state);
-
-    let cors_layer = cors::cors_layer(&parsed_args.api_cors);
 
     let app = Router::new()
         .merge(stateless_routes)

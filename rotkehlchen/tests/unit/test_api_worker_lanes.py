@@ -82,7 +82,12 @@ def test_liveness_lane_answers_with_main_pool_saturated() -> None:
 
     async def run() -> None:
         with patch('rotkehlchen.api.asgi.WSGI_BRIDGE_WORKERS', 2):
-            app = create_asgi_app(flask_app=flask_app, rotki_notifier=MagicMock(), rest_api=MagicMock())  # noqa: E501
+            app = create_asgi_app(
+                flask_app=flask_app,
+                rotki_notifier=MagicMock(),
+                rest_api=MagicMock(),
+                admits_websocket=lambda _host, _origin: True,
+            )
 
         slow_requests = [asyncio.create_task(_get(app, '/api/1/history/events')) for _ in range(3)]
         liveness_requests = []

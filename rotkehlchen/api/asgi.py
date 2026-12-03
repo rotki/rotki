@@ -261,14 +261,7 @@ def _check_ws_session(rest_api: RestAPI, scope: Scope) -> tuple[bool, SessionCla
         return True, None  # feature off (Electron/dev)
     if rest_api.session_store is None:
         return False, None
-    raw_cookie = ''
-    # ASGI scope headers are an iterable of (name, value) byte pairs; the Scope union
-    # types `.get` as `object`, so narrow it for the loop below.
-    headers = cast('Iterable[tuple[bytes, bytes]]', scope.get('headers', []))
-    for name, value in headers:
-        if name == b'cookie':
-            raw_cookie = value.decode('latin-1')
-            break
+    raw_cookie = _scope_header(scope, b'cookie') or ''
     morsel = SimpleCookie(raw_cookie).get(SESSION_COOKIE_NAME)
     claims = read_session_token(rest_api.session_key, morsel.value if morsel is not None else '')
     if claims is None or not rest_api.session_store.is_active(claims.username, claims.sid):
@@ -276,10 +269,22 @@ def _check_ws_session(rest_api: RestAPI, scope: Scope) -> tuple[bool, SessionCla
     return True, claims
 
 
+def _scope_header(scope: Scope, header_name: bytes) -> str | None:
+    """The first value of a header in an ASGI scope, or None when it is absent."""
+    # ASGI scope headers are an iterable of (name, value) byte pairs; the Scope union
+    # types `.get` as `object`, so narrow it for the loop below.
+    headers = cast('Iterable[tuple[bytes, bytes]]', scope.get('headers', []))
+    for name, value in headers:
+        if name == header_name:
+            return value.decode('latin-1')
+    return None
+
+
 def create_asgi_app(
         flask_app: Flask,
         rotki_notifier: RotkiNotifier,
         rest_api: RestAPI,
+        admits_websocket: Callable[[str | None, str | None], bool],
 ) -> ASGIApp:
     """Compose the rotki ASGI app: /ws and /ws/ go to the native websocket handler,
     everything else to the Flask REST app through a WSGI bridge. The liveness
@@ -303,6 +308,12 @@ def create_asgi_app(
             await _handle_lifespan(receive=receive, send=send)
         elif scope['type'] == 'websocket':
             if scope['path'] not in {'/ws', '/ws/'}:
+                await send({'type': 'websocket.close'})  # reject the handshake
+                return
+            if not admits_websocket(
+                _scope_header(scope, b'host'),
+                _scope_header(scope, b'origin'),
+            ):
                 await send({'type': 'websocket.close'})  # reject the handshake
                 return
             allowed, claims = _check_ws_session(rest_api, scope)

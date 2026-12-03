@@ -6,7 +6,6 @@ import time
 import traceback
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
-from urllib.parse import urlsplit
 
 import uvicorn
 from flask import Blueprint, Flask, Response, abort, g, request
@@ -16,6 +15,7 @@ from webargs.flaskparser import parser
 from werkzeug.exceptions import NotFound
 
 from rotkehlchen.api.asgi import create_asgi_app
+from rotkehlchen.api.request_guards import host_is_loopback, origin_is_allowed
 from rotkehlchen.api.result import (
     AUTH_REQUIRED,
     FailResult,
@@ -97,6 +97,7 @@ from rotkehlchen.api.v1.resources import (
     DataImportResource,
     DataIssueDismissResource,
     DataIssueExplanationResource,
+    DataIssueReopenResource,
     DataIssueResolveManuallyResource,
     DataIssueResource,
     DataIssueRetryAutoRemediationResource,
@@ -472,6 +473,7 @@ URLS_V1: URLS = [
     ('/data_issues/<int:issue_id>', DataIssueResource),
     ('/data_issues/<int:issue_id>/dismiss', DataIssueDismissResource),
     ('/data_issues/<int:issue_id>/resolve_manually', DataIssueResolveManuallyResource),
+    ('/data_issues/<int:issue_id>/reopen', DataIssueReopenResource),
     ('/data_issues/<int:issue_id>/retry_auto_remediation', DataIssueRetryAutoRemediationResource),
     ('/data_issues/<int:issue_id>/explanation', DataIssueExplanationResource),
     ('/data_issues/diagnostics/health', AccountingHealthResource),
@@ -638,15 +640,19 @@ class APIServer:
         (f'{_api_prefix}/users/<string:name>/authenticate', 'POST'),
     })
 
-    # Views whose GET writes to disk. The origin check below covers non-GET verbs only,
-    # and a cross-site page can send a GET or HEAD without CORS (an <img>, a no-cors
-    # fetch). The frontend calls these with fetch, which sends an Origin, so a cross-site
-    # browser request for them is refused unless that Origin is allowed. Non-browser
-    # clients send no Sec-Fetch-Site and are unaffected. Matched on the view class, not
-    # the URL rule, so every route that mounts the view is covered.
+    # Views whose GET has a side effect: writing to disk, or consuming state that only
+    # one reader gets (an async task's result, the held backend messages). The origin
+    # check below covers non-GET verbs only, and a cross-site page can send a GET or
+    # HEAD without CORS (an <img>, a no-cors fetch). The frontend calls these with
+    # fetch, which sends an Origin, so a cross-site browser request for them is refused
+    # unless that Origin is allowed. Non-browser clients send no Sec-Fetch-Site and are
+    # unaffected. Matched on the view class, not the URL rule, so every route that
+    # mounts the view is covered.
     _cross_site_guarded_views: Final = frozenset({
         DBSnapshotsResource,
         AccountingReportExportResource,
+        AsyncTasksResource,
+        MessagesResource,
     })
 
     def __init__(
@@ -654,9 +660,11 @@ class APIServer:
             rest_api: RestAPI,
             ws_notifier: RotkiNotifier,
             cors_domain_list: list[str] | None = None,
+            loopback_hosts_only: bool = False,
     ) -> None:
         flask_app = Flask(__name__)
         self.cors_origins = cors_origin_patterns(cors_domain_list or [])
+        self.loopback_hosts_only = loopback_hosts_only  # set by the desktop app only
         if self.cors_origins:
             CORS(flask_app, origins=self.cors_origins)
         blueprint = create_blueprint(self._api_prefix)
@@ -708,6 +716,13 @@ class APIServer:
         Returning a Response short-circuits the request; returning None lets it
         proceed as normal.
         """
+        if self.loopback_hosts_only and not host_is_loopback(request.host):
+            return api_response(FailResult(
+                'Requests to this host are not allowed',
+                HTTPStatus.FORBIDDEN,
+                FailureCause.FORBIDDEN,
+            ))
+
         if (
                 request.method not in ('GET', 'HEAD', 'OPTIONS') and
                 (origin := request.headers.get('Origin')) is not None and
@@ -820,32 +835,22 @@ class APIServer:
         )
 
     def _is_allowed_origin(self, origin: str) -> bool:
-        """Return whether a request's origin can access this API.
+        """Return whether the current request's origin can access this API."""
+        return origin_is_allowed(origin=origin, host=request.host, cors_origins=self.cors_origins)
 
-        An origin passes when it matches the same `--api-cors` patterns flask-cors
-        uses, or when it names the API's own host and port.
+    def admits_websocket(self, host: str | None, origin: str | None) -> bool:
+        """Return whether a /ws handshake may proceed, by the rules the REST hook uses.
+
+        A browser always sends Origin on a websocket handshake and CORS does not apply
+        to websockets, so any page could otherwise subscribe to the app's broadcasts.
+        A handshake without Origin comes from a non-browser client and passes.
         """
-        if any(pattern.match(origin) for pattern in self.cors_origins):
-            return True
-
-        parsed_origin = urlsplit(origin)
-        if (
-                parsed_origin.scheme.casefold() not in ('http', 'https') or
-                parsed_origin.path or
-                parsed_origin.query or
-                parsed_origin.fragment
-        ):
+        if self.loopback_hosts_only and not host_is_loopback(host):
             return False
-
-        parsed_host = urlsplit(f'//{request.host}')
-        is_https = parsed_origin.scheme.casefold() == 'https'
-        origin_port = parsed_origin.port or (443 if is_https else 80)
-        host_port = parsed_host.port or (443 if is_https else 80)
-        origin_host = (parsed_origin.hostname or '').casefold()
-        request_host = (parsed_host.hostname or '').casefold()
-        return (
-            origin_host == request_host and
-            origin_port == host_port
+        return origin is None or origin_is_allowed(
+            origin=origin,
+            host=host,
+            cors_origins=self.cors_origins,
         )
 
     def after_request_callback(self, response: Response) -> Response:
@@ -921,6 +926,7 @@ class APIServer:
                 flask_app=self.flask_app,
                 rotki_notifier=self.rotki_notifier,
                 rest_api=self.rest_api,
+                admits_websocket=self.admits_websocket,
             ),
             host=host,
             port=rest_port,

@@ -60,6 +60,7 @@ class RotkehlchenServer:
             rest_api=RestAPI(rotkehlchen=self.rotkehlchen),
             ws_notifier=self.rotkehlchen.rotki_notifier,
             cors_domain_list=domain_list,
+            loopback_hosts_only=self.args.api_loopback_hosts_only,
         )
 
     def shutdown(self, *args: Any) -> None:

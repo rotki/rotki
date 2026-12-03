@@ -3,25 +3,38 @@ import type { Collection } from '@/modules/core/common/collection';
 import type { FieldDef } from '@/modules/core/table/pill/core/types';
 import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
 import type { DataIssue, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
-import type { StateCounts } from '@/modules/history/data-issues/use-data-issues-inbox-store';
 import { startPromise } from '@shared/utils';
 import { useIntervalFn, useTimeoutFn } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
-import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, shallowRef, watch, type WritableComputedRef } from 'vue';
-import { routeWhen, useServerTable } from '@/modules/core/table/use-server-table';
+import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue, watch, type WritableComputedRef } from 'vue';
+import { useRouter } from 'vue-router';
+import { useServerTable } from '@/modules/core/table/use-server-table';
 import { DEFAULT_LIST_STATES, IssueState } from '@/modules/history/data-issues/constants';
+import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssueFields } from '@/modules/history/data-issues/use-data-issue-fields';
+import { useDataIssueSurfaceActions, type UseDataIssueSurfaceActionsReturn } from '@/modules/history/data-issues/use-data-issue-surface-actions';
 import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
+import { type DetectionResult, useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 
-interface UseDataIssuesPageListReturn {
+interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsReturn, 'detailBusy' | 'detailFailure'> {
   /** The page of issues the table shows. */
   collection: Ref<Collection<DataIssue>>;
-  counts: Ref<StateCounts>;
+  confirmedActive: ComputedRef<boolean>;
+  confirmedCount: Ref<number>;
+  counts: ReturnType<typeof useDataIssuesSummary>['counts'];
+  detect: () => Promise<DetectionResult>;
+  detectFailure: ReturnType<typeof useDataIssuesDetection>['detectFailure'];
+  detecting: Readonly<Ref<boolean>>;
+  /** Whether a detail or remediation action is in flight for the open drawer. */
+  drawerBusy: ComputedRef<boolean>;
+  /** Failure scoped to the currently selected issue in the drawer. */
+  drawerFailure: UseDataIssueSurfaceActionsReturn['detailFailure'];
   /** The last summary refresh failed, so `counts` are stale and a 0 does not mean all clear. */
   summaryFailed: Ref<boolean>;
   dismissInlinePanels: () => void;
+  fetchIssue: (id: number) => Promise<{ issue?: DataIssue; error?: string }>;
   fields: FieldDef[];
   /** The table's pill filters, bound two-way to the filter bar. */
   modelFilters: WritableComputedRef<Filters>;
@@ -36,6 +49,7 @@ interface UseDataIssuesPageListReturn {
   isEmpty: ComputedRef<boolean>;
   /** Reloads the table and the summary together. */
   reloadAll: () => Promise<void>;
+  selectConfirmed: () => void;
   selectState: (issueState: IssueState) => void;
   clearFilters: () => void;
 }
@@ -47,29 +61,61 @@ interface UseDataIssuesPageListReturn {
  * @param mainPage - whether the list is shown as its own page, which keeps its state in the URL
  */
 export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseDataIssuesPageListReturn {
-  const { fetchData } = useDataIssues();
-  const { baselineTotal, counts, dismissInlinePanels, refreshSummary, summaryFailed } = useDataIssuesSummary();
-
+  const router = useRouter();
+  const { fetchData, fetchIssue } = useDataIssues();
+  const { baselineTotal, confirmedCount, counts, dismissInlinePanels, refreshSummary, summaryFailed } = useDataIssuesSummary();
   const fields = useDataIssueFields();
+  const tableFilters = ref<Filters>({});
 
   const {
     collection: state,
     error: fetchError,
-    filter: filters,
+    filter: modelFilters,
     isLoading,
-    pagination,
+    pagination: modelPagination,
     refetch: refresh,
     setFilter: updateFilter,
   } = useServerTable<DataIssue, DataIssuesRequestPayload, Filters>({
     fetch: fetchData,
     fields,
+    filters: tableFilters,
     params: [{
       isDefault: true,
       to: 'request',
-      values: computed<Record<string, unknown>>(() => ({ state: [...DEFAULT_LIST_STATES] })),
+      values: computed<Record<string, unknown>>(() => (isManualOnlyFilter(get(tableFilters).manualOnly) ? {} : { state: [...DEFAULT_LIST_STATES] })),
     }],
-    urlState: routeWhen(mainPage),
+    urlState: toValue(mainPage) ? { keep: ['issue'], mode: 'route' } : { mode: 'none' },
   });
+
+  const activeStates = computed<string[]>(() => {
+    const value = get(modelFilters).state;
+    if (Array.isArray(value))
+      return value.map(item => item.toString());
+    return value ? [value.toString()] : [];
+  });
+
+  const confirmedActive = computed<boolean>(() => isManualOnlyFilter(get(modelFilters).manualOnly));
+  const hasActiveFilters = computed<boolean>(() => Object.keys(get(modelFilters)).length > 0);
+  const isEmpty = computed<boolean>(() => get(state).data.length === 0);
+  const hasRemediatingRows = computed<boolean>(() =>
+    get(state).data.some(issue => issue.state === IssueState.AUTO_REMEDIATING),
+  );
+
+  function selectState(issueState: IssueState): void {
+    const next = { ...get(modelFilters) };
+    delete next.manualOnly;
+    updateFilter({ ...next, state: [issueState] }, 'user');
+  }
+
+  function selectConfirmed(): void {
+    const next = { ...get(modelFilters) };
+    delete next.state;
+    updateFilter({ ...next, manualOnly: true }, 'user');
+  }
+
+  function clearFilters(): void {
+    updateFilter({}, 'user');
+  }
 
   // The all-clear screen keys off this, not the transient `isLoading`, so a refresh cannot flash the table.
   const loadedOnce = shallowRef<boolean>(false);
@@ -83,23 +129,10 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     }
   }
 
-  const activeStates = computed<string[]>(() => {
-    const value = get(filters).state;
-    if (Array.isArray(value))
-      return value.map(state => state.toString());
-    return value ? [value.toString()] : [];
-  });
-
   const hasAnyIssues = computed<boolean>(() => get(baselineTotal) > 0);
 
   /** All clear only when both the table and the summary read succeeded: a failed one leaves the table up to say why. */
   const isAllClear = computed<boolean>(() => get(loadedOnce) && !get(hasAnyIssues) && !get(fetchError) && !get(summaryFailed));
-  const hasActiveFilters = computed<boolean>(() => Object.keys(get(filters)).length > 0);
-  const isEmpty = computed<boolean>(() => get(state).data.length === 0);
-
-  const hasRemediatingRows = computed<boolean>(() =>
-    get(state).data.some(issue => issue.state === IssueState.AUTO_REMEDIATING),
-  );
 
   // Holding the indicator this long keeps a fast fetch, or the remediation poll, from flickering it.
   const MIN_LOADING_MS = 500;
@@ -134,14 +167,6 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
 
   watch(isLoading, trackLoading);
 
-  function selectState(issueState: IssueState): void {
-    updateFilter({ ...get(filters), state: [issueState] });
-  }
-
-  function clearFilters(): void {
-    updateFilter({});
-  }
-
   const { pause, resume } = useIntervalFn(() => {
     startPromise(reloadAll());
   }, 10_000, { immediate: false });
@@ -155,19 +180,39 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
 
   useDataIssuesAutoReload(reloadAll);
 
+  const { detect, detectFailure, detecting } = useDataIssuesDetection(reloadAll);
+
+  const { detailBusy: drawerBusy, detailFailure: drawerFailure, ...surfaceActions } = useDataIssueSurfaceActions(
+    reloadAll,
+    () => get(state).data,
+    async (target) => {
+      await router.push(target);
+    },
+  );
+
   return {
+    ...surfaceActions,
     activeStates,
     clearFilters,
     collection: state,
+    confirmedActive,
+    confirmedCount,
     counts,
+    detect,
+    detectFailure,
+    detecting,
     dismissInlinePanels,
+    drawerBusy,
+    drawerFailure,
+    fetchIssue,
     fields,
     hasActiveFilters,
     isAllClear,
     isEmpty,
-    modelFilters: filters,
-    modelPagination: pagination,
+    modelFilters,
+    modelPagination,
     reloadAll,
+    selectConfirmed,
     selectState,
     showLoading: readonly(showLoading),
     summaryFailed,

@@ -370,8 +370,8 @@ describe('buildStarlingInvocation (CORS origins)', () => {
     return flagValue(buildStarlingInvocation({ ...devInput, ...input }).args, '--api-cors');
   }
 
-  it('should allow only the app://localhost renderer origin when packaged, never every app:// host', async () => {
-    expect(await corsFlag({ isDev: false })).toBe('app://localhost,http://localhost:*');
+  it('should allow only the app://localhost renderer origin when packaged, never every app:// or localhost host', async () => {
+    expect(await corsFlag({ isDev: false })).toBe('app://localhost');
   });
 
   it('should allow the dev server origin without its trailing slash in dev', async () => {

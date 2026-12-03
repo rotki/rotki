@@ -19,12 +19,14 @@ from rotkehlchen.chain.arbitrum_one.modules.hyperliquid.constants import (
 )
 from rotkehlchen.chain.bitcoin.bch.validation import is_valid_bitcoin_cash_address
 from rotkehlchen.chain.bitcoin.validation import is_valid_btc_address
+from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
 from rotkehlchen.db.cache import (
     IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
     DBCacheDynamic,
     DBCacheStatic,
+    bump_cost_basis_match_cache_version,
     mark_stale_from_ts,
 )
 from rotkehlchen.db.constants import (
@@ -101,6 +103,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN_CASH,
     LOCATION_EXTERNAL,
     LOCATION_SOLANA,
+    LOCATION_ZKSYNC_LITE,
 )
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -119,7 +122,7 @@ from rotkehlchen.user_messages import LocalDbProblem, UnknownAssetSeen
 from rotkehlchen.utils.misc import ts_ms_to_sec, ts_sec_to_ms
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from rotkehlchen.chain.solana.rpc import Signature
     from rotkehlchen.db.dbhandler import DBHandler
@@ -411,10 +414,11 @@ class DBHistoryEvents:
             ),
         )
 
+    @staticmethod
     def _mark_events_modified(
-            self,
             write_cursor: DBCursor,
             timestamp: TimestampMS,
+            cost_basis_from_ts: TimestampMS | None = None,
     ) -> None:
         """Track earliest modified event timestamp and when modification occurred.
 
@@ -423,11 +427,29 @@ class DBHistoryEvents:
         - STALE_*_FROM_TS: the minimum event timestamp that may need re-processing
         - STALE_*_MODIFICATION_TS: monotonically advancing modification marker (for detecting
           concurrent modifications during processing)
+
+        When ``cost_basis_from_ts`` is earlier than ``timestamp`` (for example, when a modified
+        event belongs to an ``ASSET_MOVEMENT_MATCH`` component with an earlier leg), balances are
+        marked stale from ``timestamp`` while cost basis is marked stale from
+        ``cost_basis_from_ts`` in a single write per marker pair.
         """
         if is_accounting_update_enabled() is False:
             return
 
-        mark_stale_from_ts(write_cursor=write_cursor, from_ts=timestamp)
+        if cost_basis_from_ts is None or cost_basis_from_ts >= timestamp:
+            mark_stale_from_ts(write_cursor=write_cursor, from_ts=timestamp)
+            return
+
+        mark_stale_from_ts(
+            write_cursor=write_cursor,
+            from_ts=timestamp,
+            include_cost_basis=False,
+        )
+        mark_stale_from_ts(
+            write_cursor=write_cursor,
+            from_ts=cost_basis_from_ts,
+            include_balances=False,
+        )
 
     def mark_asset_events_modified(self, write_cursor: DBCursor, asset: str) -> None:
         """Mark historical balances stale from the first event holding the given asset."""
@@ -565,6 +587,31 @@ class DBHistoryEvents:
             result=write_cursor.execute(query, bindings),
         )
 
+    @staticmethod
+    def get_min_linked_movement_timestamp(
+            cursor: DBCursor,
+            target_where_clause: str,
+            target_bindings: Sequence[Any],
+    ) -> TimestampMS | None:
+        """Return the earliest timestamp of any `ASSET_MOVEMENT_MATCH` counterpart linked to
+        `history_events` rows matching `target_where_clause` (aliased as `target`), or None.
+        """
+        if not is_accounting_update_enabled():
+            return None
+        row = cursor.execute(
+            'SELECT MIN(other.timestamp) '
+            'FROM history_events target '
+            'JOIN history_event_links l '
+            'ON l.link_type = ? AND '
+            '(l.left_event_id = target.identifier OR l.right_event_id = target.identifier) '
+            'JOIN history_events other '
+            'ON other.identifier = CASE WHEN l.left_event_id = target.identifier '
+            'THEN l.right_event_id ELSE l.left_event_id END '
+            f'WHERE {target_where_clause}',
+            (HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(), *target_bindings),
+        ).fetchone()
+        return TimestampMS(row[0]) if row is not None and row[0] is not None else None
+
     def delete_events_and_track(
             self,
             write_cursor: DBCursor,
@@ -576,13 +623,56 @@ class DBHistoryEvents:
 
         Returns the number of rows deleted.
         """
-        deleted_ids, timestamps, group_ids, accounts = [], [], set(), set()
+        matched_min_ts: TimestampMS | None = None
+        if is_accounting_update_enabled():
+            # Resolve the earliest timestamp across connected ASSET_MOVEMENT_MATCH components
+            # before DELETE cascades away their history_event_links rows. Split seed and
+            # recursive lookups by left/right endpoint with CROSS JOIN so SQLCipher uses
+            # idx_history_event_links_composite and UNIQUE(right_event_id, link_type) instead
+            # of scanning every link for each target.
+            link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+            if write_cursor.execute(
+                'SELECT 1 FROM history_event_links WHERE link_type = ? LIMIT 1',
+                (link_type,),
+            ).fetchone() is not None and (row := write_cursor.execute(
+                f'WITH RECURSIVE target_ids(identifier) AS MATERIALIZED ('
+                f'SELECT identifier FROM history_events {where_clause}'
+                '), seeds(event_id) AS ('
+                'SELECT hel.left_event_id FROM target_ids t '
+                'CROSS JOIN history_event_links hel '
+                'WHERE hel.link_type = ? AND hel.left_event_id = t.identifier '
+                'UNION '
+                'SELECT hel.right_event_id FROM target_ids t '
+                'CROSS JOIN history_event_links hel '
+                'WHERE hel.right_event_id = t.identifier AND hel.link_type = ?'
+                '), comp(event_id) AS ('
+                'SELECT event_id FROM seeds '
+                'UNION '
+                'SELECT hel.right_event_id FROM comp '
+                'CROSS JOIN history_event_links hel '
+                'WHERE hel.link_type = ? AND hel.left_event_id = comp.event_id '
+                'UNION '
+                'SELECT hel.left_event_id FROM comp '
+                'CROSS JOIN history_event_links hel '
+                'WHERE hel.right_event_id = comp.event_id AND hel.link_type = ?'
+                ') '
+                'SELECT MIN(timestamp) FROM history_events '
+                'WHERE identifier IN (SELECT event_id FROM comp)',
+                (*where_bindings, link_type, link_type, link_type, link_type),
+            ).fetchone()) is not None and row[0] is not None:
+                matched_min_ts = TimestampMS(row[0])
+
+        deleted_ids, group_ids, accounts = [], set(), set()
         if len(rows := write_cursor.execute(
             f'DELETE FROM history_events {where_clause} RETURNING timestamp, identifier, group_identifier, location, location_label',  # noqa: E501
             where_bindings,
         ).fetchall()) > 0:
+            bump_cost_basis_match_cache_version(write_cursor)
+            min_ts: TimestampMS | None = None
             for row in rows:
-                timestamps.append((row[0],))
+                ts = TimestampMS(row[0])
+                if min_ts is None or ts < min_ts:
+                    min_ts = ts
                 deleted_ids.append(row[1])
                 group_ids.add(row[2])
                 accounts.add((row[3], row[4]))
@@ -607,10 +697,18 @@ class DBHistoryEvents:
                 f"DELETE FROM history_events_backup WHERE identifier IN ({','.join('?' * len(deleted_ids))})",  # noqa: E501
                 deleted_ids,
             )
-        return self._execute_and_track_modified(
-            write_cursor=write_cursor,
-            result=timestamps,
-        )
+            if min_ts is not None:
+                group_min_ts = (
+                    self.get_earliest_group_ts(cursor=write_cursor, group_identifiers=group_ids)
+                    if is_accounting_update_enabled()
+                    else None
+                )
+                self._mark_events_modified(
+                    write_cursor=write_cursor,
+                    timestamp=min_ts,
+                    cost_basis_from_ts=self._earliest_ts(matched_min_ts, group_min_ts),
+                )
+        return len(rows)
 
     def update_events_and_track(
             self,
@@ -627,13 +725,33 @@ class DBHistoryEvents:
 
         Returns the number of rows updated.
         """
-        return self._execute_and_track_modified(
+        rows = write_cursor.execute(
+            f'UPDATE history_events {set_clause} {where_clause} '
+            'RETURNING timestamp, identifier, group_identifier',
+            set_bindings + where_bindings,
+        ).fetchall()
+        if len(rows) == 0:
+            return 0
+
+        bump_cost_basis_match_cache_version(write_cursor)
+        min_ts = TimestampMS(min(row[0] for row in rows))
+        cost_basis_from_ts: TimestampMS | None = None
+        if is_accounting_update_enabled():
+            matched_min_ts = self.get_earliest_matched_component_ts(
+                cursor=write_cursor,
+                event_ids=[row[1] for row in rows],
+            )
+            group_min_ts = self.get_earliest_group_ts(
+                cursor=write_cursor,
+                group_identifiers={row[2] for row in rows},
+            )
+            cost_basis_from_ts = self._earliest_ts(matched_min_ts, group_min_ts)
+        self._mark_events_modified(
             write_cursor=write_cursor,
-            result=write_cursor.execute(
-                f'UPDATE history_events {set_clause} {where_clause} RETURNING timestamp',
-                set_bindings + where_bindings,
-            ),
+            timestamp=min_ts,
+            cost_basis_from_ts=cost_basis_from_ts,
         )
+        return len(rows)
 
     @staticmethod
     def _store_bitcoin_event_counterparty_addresses(
@@ -747,7 +865,19 @@ class DBHistoryEvents:
         )
 
         if not skip_tracking:
-            self._mark_events_modified(write_cursor=write_cursor, timestamp=event.timestamp)
+            group_min_ts = (
+                self.get_earliest_group_ts(
+                    cursor=write_cursor,
+                    group_identifiers=(event.group_identifier,),
+                )
+                if is_accounting_update_enabled()
+                else None
+            )
+            self._mark_events_modified(
+                write_cursor=write_cursor,
+                timestamp=event.timestamp,
+                cost_basis_from_ts=group_min_ts,
+            )
         return identifier
 
     def add_history_events(
@@ -773,6 +903,8 @@ class DBHistoryEvents:
 
         inserted_count = 0
         min_timestamp: TimestampMS | None = None
+        updated_ids: list[int] = []
+        affected_groups: set[str] = set()
         # Load the ignored-asset set once for the whole batch (the call is cached) so each event
         # insert avoids a per-event correlated subquery to compute its `ignored` flag.
         ignored_assets = self.db.get_ignored_asset_ids(cursor=write_cursor)
@@ -786,6 +918,7 @@ class DBHistoryEvents:
                 ignored_assets=ignored_assets,
             ) is not None:  # Only track if event was actually added (not a duplicate)
                 inserted_count += 1
+                affected_groups.add(event.group_identifier)
                 if min_timestamp is None or event.timestamp < min_timestamp:
                     # Track the minimum timestamp
                     min_timestamp = event.timestamp
@@ -827,6 +960,8 @@ class DBHistoryEvents:
                             'THEN 1 ELSE 0 END) WHERE identifier=?',
                             (*bindings, event.asset.identifier, existing[0]),
                         )
+                    updated_ids.append(existing[0])
+                    affected_groups.add(event.group_identifier)
                     if min_timestamp is None:
                         min_timestamp = min(existing[4], event.timestamp)
                     elif (earliest := min(existing[4], event.timestamp)) < min_timestamp:
@@ -834,7 +969,28 @@ class DBHistoryEvents:
 
         # Call tracking ONCE for the entire batch with minimum timestamp
         if min_timestamp is not None:
-            self._mark_events_modified(write_cursor=write_cursor, timestamp=min_timestamp)
+            if len(updated_ids) != 0:
+                bump_cost_basis_match_cache_version(write_cursor)
+            cost_basis_from_ts: TimestampMS | None = None
+            if is_accounting_update_enabled():
+                matched_min_ts = (
+                    self.get_earliest_matched_component_ts(
+                        cursor=write_cursor,
+                        event_ids=updated_ids,
+                    )
+                    if len(updated_ids) != 0
+                    else None
+                )
+                group_min_ts = self.get_earliest_group_ts(
+                    cursor=write_cursor,
+                    group_identifiers=affected_groups,
+                )
+                cost_basis_from_ts = self._earliest_ts(matched_min_ts, group_min_ts)
+            self._mark_events_modified(
+                write_cursor=write_cursor,
+                timestamp=min_timestamp,
+                cost_basis_from_ts=cost_basis_from_ts,
+            )
 
         return inserted_count
 
@@ -861,43 +1017,210 @@ class DBHistoryEvents:
         )
 
     @staticmethod
+    def _restore_match_extra_data(
+            current_extra_raw: str | None,
+            backup_extra_raw: str | None,
+    ) -> str | None:
+        """Undo match-managed keys in ``extra_data`` while preserving other user-edited keys."""
+        if current_extra_raw == backup_extra_raw:
+            return current_extra_raw
+
+        try:
+            backup_extra = json.loads(backup_extra_raw) if backup_extra_raw is not None else None
+        except json.JSONDecodeError:
+            backup_extra = None
+        backup_dict = backup_extra if isinstance(backup_extra, dict) else {}
+
+        if current_extra_raw is None:
+            restored_from_backup = {
+                key: backup_dict[key]
+                for key in ('matched_asset_movement', 'matched_bridge')
+                if key in backup_dict
+            }
+            return json.dumps(restored_from_backup) if len(restored_from_backup) != 0 else None
+
+        try:
+            current_extra = json.loads(current_extra_raw)
+        except json.JSONDecodeError:
+            return backup_extra_raw
+
+        if not isinstance(current_extra, dict):
+            return backup_extra_raw
+
+        restored = dict(current_extra)
+        removed_bridge_match = (
+            'matched_bridge' in restored and 'matched_bridge' not in backup_dict
+        )
+        for key in ('matched_asset_movement', 'matched_bridge'):
+            if key in backup_dict:
+                restored[key] = backup_dict[key]
+            else:
+                restored.pop(key, None)
+
+        if removed_bridge_match and 'bridge' in restored and 'bridge' not in backup_dict:
+            restored.pop('bridge', None)
+
+        if len(restored) == 0:
+            return None if backup_extra_raw is None else '{}'
+
+        return json.dumps(restored)
+
+    @staticmethod
     def maybe_restore_history_events_from_backup(
             write_cursor: DBCursor,
             identifiers: list[int],
     ) -> None:
-        """Restore multiple history events to their original backed-up state in bulk.
-        Events without a backup are silently skipped.
+        """Restore match-modified fields of history events from their backups in bulk.
+
+        Events without a backup are silently skipped. Preserves later user edits to
+        user-controlled fields (such as amount, timestamp, asset, location, location_label,
+        sequence_index, group_identifier, AssetMovement/Monerium/untouched bridge notes,
+        non-match extra_data keys, and onchain address), restores zkSync Lite exit amounts
+        promoted by bridge matching, and recomputes ``ignored`` from the current
+        ``ignored_asset`` settings in the same transaction.
         """
-        for chunk, placeholders in get_query_chunks(identifiers):
-            # Replacing an event deletes its row first, which cascades all its mappings away.
-            # Keep them so that state such as the CSV import marker survives the restore.
-            # Callers drop the mappings the restore is meant to undo (e.g. MATCHED).
-            mappings = write_cursor.execute(
-                'SELECT parent_identifier, name, value FROM history_events_mappings '
-                f'WHERE parent_identifier IN ({placeholders})',
+        accounting_enabled = is_accounting_update_enabled()
+        asset_movement_entry_type_db = HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db()
+        informational_type_db = HistoryEventType.INFORMATIONAL.serialize()
+        none_subtype_db = HistoryEventSubType.NONE.serialize()
+        bridge_subtype_db = HistoryEventSubType.BRIDGE.serialize()
+        min_restored_ts: TimestampMS | None = None
+        matched_min_ts: TimestampMS | None = None
+        restored_groups: set[str] = set()
+        for chunk, placeholders in get_query_chunks(
+            data=identifiers,
+            # UPDATE below binds 7 fixed parameters in addition to chunk.
+            chunk_size=SQL_VARIABLE_CHUNK_SIZE - 7,
+        ):
+            if (ts_row := write_cursor.execute(
+                'SELECT MIN(COALESCE(h.timestamp, b.timestamp)) FROM history_events_backup b '
+                'LEFT JOIN history_events h ON h.identifier = b.identifier '
+                f'WHERE b.identifier IN ({placeholders})',
                 chunk,
-            ).fetchall()
-            for table in ('history_events', 'chain_events_info'):
-                write_cursor.execute(
-                    f'INSERT OR REPLACE INTO {table} '
-                    f'SELECT * FROM {table}_backup WHERE identifier IN ({placeholders})',
-                    chunk,
+            ).fetchone()) is not None and ts_row[0] is not None:
+                if min_restored_ts is None or ts_row[0] < min_restored_ts:
+                    min_restored_ts = TimestampMS(ts_row[0])
+
+                if accounting_enabled:
+                    # Pre-invalidate connected ASSET_MOVEMENT_MATCH components and affected groups
+                    # for events that actually have a backup before restoring their fields.
+                    backed_up_ids: list[int] = []
+                    for ev_id, group_id in write_cursor.execute(
+                        'SELECT b.identifier, COALESCE(h.group_identifier, b.group_identifier) '
+                        'FROM history_events_backup b '
+                        'LEFT JOIN history_events h ON h.identifier = b.identifier '
+                        f'WHERE b.identifier IN ({placeholders})',
+                        chunk,
+                    ):
+                        backed_up_ids.append(ev_id)
+                        restored_groups.add(group_id)
+
+                    if (
+                        len(backed_up_ids) != 0 and
+                        (chunk_matched_ts := DBHistoryEvents.get_earliest_matched_component_ts(
+                            cursor=write_cursor,
+                            event_ids=backed_up_ids,
+                        )) is not None and
+                        (matched_min_ts is None or chunk_matched_ts < matched_min_ts)
+                    ):
+                        matched_min_ts = chunk_matched_ts
+
+            restored_extra_data_updates: list[tuple[str | None, int]] = []
+            for ev_id, curr_extra_raw, backup_extra_raw in write_cursor.execute(
+                'SELECT b.identifier, h.extra_data, b.extra_data '
+                'FROM history_events_backup AS b '
+                'INNER JOIN history_events AS h ON h.identifier = b.identifier '
+                f'WHERE b.identifier IN ({placeholders})',
+                chunk,
+            ).fetchall():
+                restored_extra_raw = DBHistoryEvents._restore_match_extra_data(
+                    current_extra_raw=curr_extra_raw,
+                    backup_extra_raw=backup_extra_raw,
                 )
-            write_cursor.executemany(
-                'INSERT OR IGNORE INTO history_events_mappings(parent_identifier, name, value) '
-                'VALUES (?, ?, ?)',
-                mappings,
+                if restored_extra_raw != curr_extra_raw:
+                    restored_extra_data_updates.append((restored_extra_raw, ev_id))
+
+            # Update existing history_events rows in place instead of using INSERT OR REPLACE,
+            # which deletes the row first and fires ON DELETE CASCADE across child tables
+            # (history_events_mappings, history_event_links, history_event_link_ignores,
+            # eth_staking_events_info, and accounting_rule_events). Callers explicitly drop
+            # whichever links or mappings the restore is meant to undo.
+            # Only restore fields modified by matching so later user edits to amount, timestamp,
+            # asset, location, location_label, etc. are preserved (except zkSync Lite exit amounts
+            # promoted from 0 during bridge matching), and recompute `ignored` from the event's
+            # asset and current `ignored_asset` settings.
+            write_cursor.execute(
+                'UPDATE history_events SET '
+                'entry_type = b.entry_type, '
+                'amount = CASE '
+                'WHEN b.location = ? AND b.type = ? AND b.subtype = ? THEN b.amount '
+                'ELSE history_events.amount END, '
+                'notes = CASE '
+                'WHEN (history_events.entry_type = ? AND b.entry_type = ?) '
+                'OR (b.subtype = ? AND history_events.type = b.type '
+                'AND history_events.subtype = b.subtype) '
+                'OR EXISTS (SELECT 1 FROM chain_events_info_backup AS cb '
+                'WHERE cb.identifier = b.identifier AND cb.counterparty = ?) '
+                'THEN history_events.notes '
+                'ELSE b.notes END, '
+                'type = b.type, '
+                'subtype = b.subtype, '
+                'ignored = CASE WHEN EXISTS ('
+                "SELECT 1 FROM multisettings WHERE name = 'ignored_asset' "
+                'AND value = history_events.asset'
+                ') THEN 1 ELSE 0 END '
+                'FROM history_events_backup AS b '
+                'WHERE history_events.identifier = b.identifier '
+                f'AND history_events.identifier IN ({placeholders})',
+                (
+                    LOCATION_ZKSYNC_LITE,
+                    informational_type_db,
+                    none_subtype_db,
+                    asset_movement_entry_type_db,
+                    asset_movement_entry_type_db,
+                    bridge_subtype_db,
+                    CPT_MONERIUM,
+                    *chunk,
+                ),
+            )
+            if len(restored_extra_data_updates) != 0:
+                write_cursor.executemany(
+                    'UPDATE history_events SET extra_data = ? WHERE identifier = ?',
+                    restored_extra_data_updates,
+                )
+            bump_cost_basis_match_cache_version(write_cursor)
+            write_cursor.execute(
+                'INSERT OR IGNORE INTO history_events('
+                'identifier, entry_type, group_identifier, sequence_index, timestamp, '
+                'location, location_label, asset, amount, notes, type, subtype, extra_data, '
+                'ignored) '
+                'SELECT b.identifier, b.entry_type, b.group_identifier, b.sequence_index, '
+                'b.timestamp, b.location, b.location_label, b.asset, b.amount, b.notes, '
+                'b.type, b.subtype, b.extra_data, '
+                "CASE WHEN EXISTS (SELECT 1 FROM multisettings WHERE name = 'ignored_asset' "
+                'AND value = b.asset) THEN 1 ELSE 0 END '
+                f'FROM history_events_backup AS b WHERE b.identifier IN ({placeholders})',
+                chunk,
+            )
+            write_cursor.execute(
+                'UPDATE chain_events_info SET counterparty = b.counterparty '
+                'FROM chain_events_info_backup AS b '
+                'WHERE chain_events_info.identifier = b.identifier '
+                f'AND chain_events_info.identifier IN ({placeholders})',
+                chunk,
+            )
+            write_cursor.execute(
+                'INSERT OR IGNORE INTO chain_events_info '
+                f'SELECT * FROM chain_events_info_backup WHERE identifier IN ({placeholders})',
+                chunk,
             )
             # Delete backup entries (also deletes backup chain info via foreign key)
             write_cursor.execute(
                 f'DELETE FROM history_events_backup WHERE identifier IN ({placeholders})',
                 chunk,
             )
-            # Replacing an event deletes its row first, which cascades its counterparty
-            # addresses away. Those have no backup table of their own, but the notes they
-            # are taken from do, so derive them from the restored ones again. Without this
-            # a restored bitcoin event stops being found by its counterparty address, in
-            # the per-address balances as much as in the event filters.
+            # Re-derive bitcoin counterparty addresses from the restored notes (clear_existing
+            # drops addresses extracted from the pre-restore edited notes).
             for identifier, raw_location, raw_type, notes in write_cursor.execute(
                 f'SELECT identifier, location, type, notes FROM history_events '
                 f'WHERE identifier IN ({placeholders}) AND location IN (?, ?)',
@@ -911,6 +1234,130 @@ class DBHistoryEvents:
                     notes=notes,
                     decoded_addresses=None,  # re-derived from the restored notes
                 )
+        if min_restored_ts is not None:
+            group_min_ts = (
+                DBHistoryEvents.get_earliest_group_ts(
+                    cursor=write_cursor,
+                    group_identifiers=restored_groups,
+                )
+                if accounting_enabled
+                else None
+            )
+            DBHistoryEvents._mark_events_modified(
+                write_cursor=write_cursor,
+                timestamp=min_restored_ts,
+                cost_basis_from_ts=DBHistoryEvents._earliest_ts(matched_min_ts, group_min_ts),
+            )
+
+    @staticmethod
+    def _earliest_ts(*timestamps: TimestampMS | None) -> TimestampMS | None:
+        return min((ts for ts in timestamps if ts is not None), default=None)
+
+    @staticmethod
+    def get_earliest_group_ts(
+            cursor: DBCursor,
+            group_identifiers: Collection[str],
+    ) -> TimestampMS | None:
+        """Return the earliest timestamp across all history events in ``group_identifiers``."""
+        if len(group_identifiers) == 0:
+            return None
+
+        min_ts: TimestampMS | None = None
+        for chunk, placeholders in get_query_chunks(list(set(group_identifiers))):
+            if (row := cursor.execute(
+                f'SELECT MIN(timestamp) FROM history_events '
+                f'WHERE group_identifier IN ({placeholders})',
+                chunk,
+            ).fetchone()) is not None and row[0] is not None and (
+                min_ts is None or row[0] < min_ts
+            ):
+                min_ts = TimestampMS(row[0])
+
+        return min_ts
+
+    @staticmethod
+    def get_earliest_matched_component_ts(
+            cursor: DBCursor,
+            event_ids: Collection[int],
+    ) -> TimestampMS | None:
+        """Return the earliest timestamp across the full connected ``ASSET_MOVEMENT_MATCH``
+        component(s) containing any linked event in ``event_ids``, or ``None`` if none of
+        ``event_ids`` participate in a match link.
+
+        Callers that delete, replace, or unlink match edges must invoke this before removing
+        rows from ``history_event_links`` so the traversal still reaches every event in the
+        affected component(s).
+        """
+        if len(event_ids) == 0:
+            return None
+
+        link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+        if cursor.execute(
+            'SELECT 1 FROM history_event_links WHERE link_type = ? LIMIT 1',
+            (link_type,),
+        ).fetchone() is None:
+            return None
+
+        min_ts: TimestampMS | None = None
+        unique_ids = list(set(event_ids))
+        for chunk, placeholders in get_query_chunks(
+            data=unique_ids,
+            # seeds binds chunk twice + 4 link_type bindings across seeds and recursive joins
+            chunk_size=(SQL_VARIABLE_CHUNK_SIZE - 4) // 2,
+        ):
+            if (row := cursor.execute(
+                'WITH RECURSIVE seeds(event_id) AS ('
+                'SELECT hel.left_event_id FROM history_event_links hel '
+                f'WHERE hel.link_type = ? AND hel.left_event_id IN ({placeholders}) '
+                'UNION '
+                'SELECT hel.right_event_id FROM history_event_links hel '
+                f'WHERE hel.right_event_id IN ({placeholders}) AND hel.link_type = ?'
+                '), comp(event_id) AS ('
+                'SELECT event_id FROM seeds '
+                'UNION '
+                'SELECT hel.right_event_id FROM comp '
+                'CROSS JOIN history_event_links hel '
+                'WHERE hel.link_type = ? AND hel.left_event_id = comp.event_id '
+                'UNION '
+                'SELECT hel.left_event_id FROM comp '
+                'CROSS JOIN history_event_links hel '
+                'WHERE hel.right_event_id = comp.event_id AND hel.link_type = ?'
+                ') '
+                'SELECT MIN(timestamp) FROM history_events '
+                'WHERE identifier IN (SELECT event_id FROM comp)',
+                (link_type, *chunk, *chunk, link_type, link_type, link_type),
+            ).fetchone()) is not None and row[0] is not None and (
+                min_ts is None or row[0] < min_ts
+            ):
+                min_ts = TimestampMS(row[0])
+
+        return min_ts
+
+    @staticmethod
+    def mark_cost_basis_stale_for_matched_components(
+            write_cursor: DBCursor,
+            event_ids: Collection[int],
+    ) -> None:
+        """Mark materialized cost basis stale from the earliest timestamp across the full
+        connected ``ASSET_MOVEMENT_MATCH`` component(s) of ``event_ids``.
+
+        Callers that delete or unlink match edges must invoke this before removing rows from
+        ``history_event_links`` so the traversal still reaches every event in the affected
+        component(s).
+        """
+        bump_cost_basis_match_cache_version(write_cursor)
+        if is_accounting_update_enabled() is False:
+            return
+
+        if (min_ts := DBHistoryEvents.get_earliest_matched_component_ts(
+            cursor=write_cursor,
+            event_ids=event_ids,
+        )) is not None:
+            mark_stale_from_ts(
+                write_cursor=write_cursor,
+                from_ts=min_ts,
+                include_balances=False,
+            )
 
     def restore_matched_events_before_purge(
             self,
@@ -946,10 +1393,38 @@ class DBHistoryEvents:
         if len(linked_events) == 0:
             return
 
+        self.mark_cost_basis_stale_for_matched_components(
+            write_cursor=write_cursor,
+            event_ids=linked_events,
+        )
+
+        # Preserve surviving matches on non-purged endpoints whose other edge is not being purged
+        # (e.g. a Coinbase deposit matched to both a purged Kraken withdrawal and a wallet send).
+        still_matched_left_ids: set[int] = set()
+        still_matched_right_ids: set[int] = set()
+        for chunk, placeholders in get_query_chunks(list(events_to_restore)):
+            for left_id, right_id in write_cursor.execute(
+                'SELECT left_event_id, right_event_id FROM history_event_links '
+                f'WHERE link_type=? AND left_event_id IN ({placeholders})',
+                (link_type_db, *chunk),
+            ):
+                if right_id not in identifiers:
+                    still_matched_left_ids.add(left_id)
+            for left_id, right_id in write_cursor.execute(
+                'SELECT left_event_id, right_event_id FROM history_event_links '
+                f'WHERE right_event_id IN ({placeholders}) AND link_type=?',
+                (*chunk, link_type_db),
+            ):
+                if left_id not in identifiers:
+                    still_matched_right_ids.add(right_id)
+
         # clean up any adjustment events auto-created during matching on either side of the
-        # match. They are not necessarily part of the purge selection (a CSV purge only
-        # selects CSV-imported events), so they would otherwise outlive the purged match.
-        for chunk, placeholders in get_query_chunks(list(linked_events)):
+        # match, skipping non-purged movements that still own a surviving left-side match.
+        adjustment_cleanup_ids = [
+            ev_id for ev_id in linked_events
+            if ev_id not in still_matched_left_ids
+        ]
+        for chunk, placeholders in get_query_chunks(adjustment_cleanup_ids):
             self.delete_events_and_track(
                 write_cursor=write_cursor,
                 where_clause=(
@@ -967,17 +1442,39 @@ class DBHistoryEvents:
                 ),
             )
 
-        if len(events_to_restore) == 0:
+        restore_ids = [
+            ev_id for ev_id in events_to_restore
+            if ev_id not in still_matched_right_ids
+        ]
+        if len(restore_ids) == 0:
             return
 
-        # put each surviving event back to its pre-match state
+        # Mark stale from the earliest surviving matched event timestamp even if it has no
+        # backup row (e.g., an exchange AssetMovement whose onchain counterpart is purged).
+        min_surviving_ts: int | None = None
+        for chunk, placeholders in get_query_chunks(list(events_to_restore)):
+            if (ts_row := write_cursor.execute(
+                f'SELECT MIN(timestamp) FROM history_events WHERE identifier IN ({placeholders})',
+                chunk,
+            ).fetchone()) is not None and ts_row[0] is not None:
+                min_surviving_ts = (
+                    ts_row[0] if min_surviving_ts is None else min(min_surviving_ts, ts_row[0])
+                )
+
+        # put each surviving event back to its pre-match state (in-place update keeps surviving
+        # left-side links intact)
         self.maybe_restore_history_events_from_backup(
             write_cursor=write_cursor,
-            identifiers=list(events_to_restore),
+            identifiers=restore_ids,
         )
+        if min_surviving_ts is not None:
+            mark_stale_from_ts(
+                write_cursor=write_cursor,
+                from_ts=TimestampMS(min_surviving_ts),
+            )
 
         # and drop their MATCHED mappings in one go
-        for chunk, placeholders in get_query_chunks(list(events_to_restore)):
+        for chunk, placeholders in get_query_chunks(restore_ids):
             write_cursor.execute(
                 f'DELETE FROM history_events_mappings '
                 f'WHERE parent_identifier IN ({placeholders}) '
@@ -1157,6 +1654,10 @@ class DBHistoryEvents:
         new_address = (
             str(address) if (address := getattr(event, 'address', None)) is not None else None
         )
+        old_extra = old_extra_data or {}
+        new_extra = event.extra_data or {}
+        old_matched_movement = old_extra.get('matched_asset_movement')
+        new_matched_movement = new_extra.get('matched_asset_movement')
         if (
             old_data[:7] == (
                 event.timestamp,
@@ -1174,12 +1675,45 @@ class DBHistoryEvents:
                 new_address,
             ) and
             old_btc_notes == new_btc_notes and
-            (old_extra_data or {}).get('liquidity_pool') == (event.extra_data or {}).get('liquidity_pool')  # noqa: E501
+            old_extra.get('liquidity_pool') == new_extra.get('liquidity_pool') and
+            old_extra.get('source_validator_index') == new_extra.get('source_validator_index') and
+            old_extra.get('target_validator_index') == new_extra.get('target_validator_index') and
+            old_matched_movement == new_matched_movement
         ):
             return
 
-        min_ts = min(old_data[0], event.timestamp)
-        self._mark_events_modified(write_cursor=write_cursor, timestamp=min_ts)
+        bump_cost_basis_match_cache_version(write_cursor)
+        min_ts = TimestampMS(min(old_data[0], event.timestamp))
+        if old_matched_movement != new_matched_movement:
+            linked_groups = [
+                group_id
+                for matched in (old_matched_movement, new_matched_movement)
+                if isinstance(matched, dict) and isinstance(group_id := matched.get('group_identifier'), str)  # noqa: E501
+            ]
+            if len(linked_groups) > 0:
+                placeholders = ','.join('?' * len(linked_groups))
+                row = write_cursor.execute(
+                    f'SELECT MIN(timestamp) FROM history_events WHERE group_identifier IN ({placeholders})',  # noqa: E501
+                    linked_groups,
+                ).fetchone()
+                if row is not None and row[0] is not None:
+                    min_ts = TimestampMS(min(min_ts, row[0]))
+        cost_basis_from_ts: TimestampMS | None = None
+        if is_accounting_update_enabled():
+            matched_min_ts = self.get_earliest_matched_component_ts(
+                cursor=write_cursor,
+                event_ids=(event.identifier,),
+            )
+            group_min_ts = self.get_earliest_group_ts(
+                cursor=write_cursor,
+                group_identifiers=(old_data[9], event.group_identifier),
+            )
+            cost_basis_from_ts = self._earliest_ts(matched_min_ts, group_min_ts)
+        self._mark_events_modified(
+            write_cursor=write_cursor,
+            timestamp=min_ts,
+            cost_basis_from_ts=cost_basis_from_ts,
+        )
 
     @staticmethod
     def set_event_mapping_state(

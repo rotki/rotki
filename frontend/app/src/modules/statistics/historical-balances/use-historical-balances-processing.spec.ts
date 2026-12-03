@@ -6,9 +6,14 @@ import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/
 import { ProcessingState, useHistoricalBalancesProcessing } from './use-historical-balances-processing';
 
 const triggerProcessing = vi.fn<() => Promise<boolean>>();
+const triggerCostBasisReprocessing = vi.fn<() => Promise<boolean>>();
 
 vi.mock('@/modules/history/balances/use-historical-balances', () => ({
-  useHistoricalBalances: (): { triggerHistoricalBalancesProcessing: typeof triggerProcessing } => ({
+  useHistoricalBalances: (): {
+    triggerCostBasisReprocessing: typeof triggerCostBasisReprocessing;
+    triggerHistoricalBalancesProcessing: typeof triggerProcessing;
+  } => ({
+    triggerCostBasisReprocessing,
     triggerHistoricalBalancesProcessing: triggerProcessing,
   }),
 }));
@@ -32,6 +37,7 @@ describe('useHistoricalBalancesProcessing', () => {
     setActivePinia(createPinia());
     scope = effectScope();
     triggerProcessing.mockReset().mockResolvedValue(true);
+    triggerCostBasisReprocessing.mockReset().mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -99,5 +105,25 @@ describe('useHistoricalBalancesProcessing', () => {
     await processing;
 
     expect(get(state)).toBe(ProcessingState.DONE);
+  });
+
+  it('should track cost basis reprocessing through running, done, not-started, and failure states', async () => {
+    const { failure, reprocessCostBasis, state } = setup();
+
+    await reprocessCostBasis();
+    expect(triggerCostBasisReprocessing).toHaveBeenCalledTimes(1);
+    expect(get(state)).toBe(ProcessingState.RUNNING);
+
+    await completeProcessing();
+    expect(get(state)).toBe(ProcessingState.DONE);
+
+    triggerCostBasisReprocessing.mockResolvedValueOnce(false);
+    await reprocessCostBasis();
+    expect(get(state)).toBe(ProcessingState.NOT_STARTED);
+
+    triggerCostBasisReprocessing.mockRejectedValueOnce(new Error('wipe failed'));
+    await reprocessCostBasis();
+    expect(get(state)).toBe(ProcessingState.FAILED);
+    expect(get(failure)).toBe('wipe failed');
   });
 });

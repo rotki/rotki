@@ -38,26 +38,30 @@ impl SpamCollectionIndex {
             if key.is_empty() {
                 return false;
             }
-            self.by_chain_symbol.get(&(chain_id, key)).is_some_and(|cids| {
-                !cids.iter().any(|cid| {
-                    self.collection_members
-                        .get(cid)
-                        .is_some_and(|members| members.contains(&token_key))
+            self.by_chain_symbol
+                .get(&(chain_id, key))
+                .is_some_and(|cids| {
+                    !cids.iter().any(|cid| {
+                        self.collection_members
+                            .get(cid)
+                            .is_some_and(|members| members.contains(&token_key))
+                    })
                 })
-            })
         });
         let name_conflict = name.map(|raw| {
             let key = canonical_skeleton(raw);
             if key.is_empty() {
                 return false;
             }
-            self.by_chain_name.get(&(chain_id, key)).is_some_and(|cids| {
-                !cids.iter().any(|cid| {
-                    self.collection_members
-                        .get(cid)
-                        .is_some_and(|members| members.contains(&token_key))
+            self.by_chain_name
+                .get(&(chain_id, key))
+                .is_some_and(|cids| {
+                    !cids.iter().any(|cid| {
+                        self.collection_members
+                            .get(cid)
+                            .is_some_and(|members| members.contains(&token_key))
+                    })
                 })
-            })
         });
         (symbol_conflict, name_conflict)
     }

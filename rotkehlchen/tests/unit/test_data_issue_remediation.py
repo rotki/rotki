@@ -29,13 +29,17 @@ from rotkehlchen.history.data_issues.remediation.base import (
     RemediationOutcome,
     RemediationWorkerStuckError,
 )
+from rotkehlchen.history.data_issues.types import DataIssueFilters
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
+    LOCATION_KRAKEN,
 )
 from rotkehlchen.tasks.data_issues import (
     RedecodeCustomizedTransactionsStrategy,
+    retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
 from rotkehlchen.tests.fixtures.messages import MockedWsMessage, MockRotkiNotifier
@@ -372,7 +376,7 @@ def test_negative_balance_customized_spend_is_compared_with_real_decoder(
     assert task_manager._maybe_run_data_issue_remediation() is None
     _wait_for_background_task(task_manager._maybe_process_historical_balances())
     issues_manager = DataIssuesManager(database)
-    issues = issues_manager.list_issues()
+    issues = issues_manager.list_issues(DataIssueFilters(kind=IssueKind.NEGATIVE_BALANCE))
     assert len(issues) == 1
     assert issues[0].kind == IssueKind.NEGATIVE_BALANCE
     assert issues[0].state == IssueState.OPEN
@@ -989,3 +993,209 @@ def test_unresolved_issue_without_attempts_is_retried(database: DBHandler) -> No
     assert [attempt['result'] for attempt in issue.auto_remediation_attempts] == [
         'redecoding_would_not_change_balance',
     ]
+
+
+def _add_unmatched_exchange_transfer_issue(database: DBHandler) -> int:
+    with database.user_write() as write_cursor:
+        movement_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='kraken-uet-unmatched',
+                timestamp=TimestampMS(1_000),
+                location=LOCATION_KRAKEN,
+                location_label='Kraken',
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name = ?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        )
+    assert movement_id is not None
+    manager = DataIssuesManager(database)
+    issue_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': movement_id,
+            'group_identifier': 'kraken-uet-unmatched',
+            'subtype': 'spend',
+            'amount': '1',
+        },
+        ts_start=1_000,
+        ts_end=1_000,
+    )
+    manager.retry_auto_remediation(issue_id)
+    return issue_id
+
+
+def _assert_remediation_phase_messages(database: DBHandler) -> None:
+    notifier = cast('MockRotkiNotifier', database.msg_aggregator.rotki_notifier)
+    assert notifier.pop_message() == MockedWsMessage(
+        message_type=WSMessageType.PROGRESS_UPDATES,
+        data={
+            'subtype': str(ProgressUpdateSubType.DATA_ISSUE_REMEDIATION),
+            'phase': 'running',
+        },
+    )
+    assert notifier.pop_message() == MockedWsMessage(
+        message_type=WSMessageType.PROGRESS_UPDATES,
+        data={
+            'subtype': str(ProgressUpdateSubType.DATA_ISSUE_REMEDIATION),
+            'phase': 'completed',
+        },
+    )
+
+
+@pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])
+@pytest.mark.parametrize('outcome', ['no_match', 'missing_premium', 'failure', 'cancelled'])
+def test_retry_unmatched_exchange_transfer_sends_phase_websocket_updates(
+        database: DBHandler,
+        outcome: str,
+) -> None:
+    """Explicit single-issue retries always emit running and completed remediation phase events."""
+    issue_id = _add_unmatched_exchange_transfer_issue(database)
+    chains_aggregator = MagicMock()
+    if outcome == 'missing_premium':
+        chains_aggregator.premium.fetch_limits.return_value = {'asset_movement_matching': False}
+        retry_unmatched_exchange_transfer_issue(
+            database=database,
+            chains_aggregator=chains_aggregator,
+            issue_id=issue_id,
+        )
+        issue = DataIssuesManager(database).get_issue(issue_id)
+        assert issue.state == IssueState.UNRESOLVED
+        assert issue.auto_remediation_attempts[-1]['attribution'] == 'missing_capability'
+    elif outcome == 'no_match':
+        retry_unmatched_exchange_transfer_issue(
+            database=database,
+            chains_aggregator=chains_aggregator,
+            issue_id=issue_id,
+        )
+        issue = DataIssuesManager(database).get_issue(issue_id)
+        assert issue.state == IssueState.UNRESOLVED
+        assert issue.auto_remediation_attempts[-1]['attribution'] == 'no_match'
+    elif outcome == 'failure':
+        with (
+            patch(
+                'rotkehlchen.tasks.data_issues.CexOnchainMatchingStrategy',
+                side_effect=RuntimeError('boom'),
+            ),
+            pytest.raises(RuntimeError, match='boom'),
+        ):
+            retry_unmatched_exchange_transfer_issue(
+                database=database,
+                chains_aggregator=chains_aggregator,
+                issue_id=issue_id,
+            )
+        issue = DataIssuesManager(database).get_issue(issue_id)
+        assert issue.state == IssueState.UNRESOLVED
+        assert issue.auto_remediation_attempts[-1]['reason'] == 'processing_failed'
+    else:
+        with (
+            patch(
+                'rotkehlchen.tasks.data_issues.CexOnchainMatchingStrategy',
+                side_effect=TaskCancelledError('cancelled'),
+            ),
+            pytest.raises(TaskCancelledError),
+        ):
+            retry_unmatched_exchange_transfer_issue(
+                database=database,
+                chains_aggregator=chains_aggregator,
+                issue_id=issue_id,
+            )
+        issue = DataIssuesManager(database).get_issue(issue_id)
+        assert issue.state == IssueState.UNRESOLVED
+        assert issue.auto_remediation_attempts[-1]['reason'] == 'processing_cancelled'
+
+    _assert_remediation_phase_messages(database)
+
+
+@pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])
+@pytest.mark.parametrize('scenario', [
+    'deleted_before_start',
+    'dismissed_before_start',
+    'dismissed_before_non_premium_update',
+    'deleted_before_non_premium_update',
+    'deleted_after_matching',
+    'deleted_after_reprocess',
+    'dismissed_after_reprocess',
+    'deleted_after_verification',
+])
+def test_retry_unmatched_exchange_transfer_handles_concurrent_deletion_or_state_change(
+        database: DBHandler,
+        caplog: pytest.LogCaptureFixture,
+        scenario: str,
+) -> None:
+    """Concurrent deletion or dismissal of an issue returns cleanly with a warning."""
+    issue_id = _add_unmatched_exchange_transfer_issue(database)
+    manager = DataIssuesManager(database)
+    chains_aggregator = MagicMock()
+
+    def _delete_issue() -> None:
+        with database.user_write() as write_cursor:
+            write_cursor.execute('DELETE FROM data_issues WHERE id = ?', (issue_id,))
+
+    with caplog.at_level('WARNING'):
+        if scenario == 'deleted_before_start':
+            _delete_issue()
+            retry_unmatched_exchange_transfer_issue(database, chains_aggregator, issue_id)
+        elif scenario == 'dismissed_before_start':
+            manager.dismiss(issue_id)
+            retry_unmatched_exchange_transfer_issue(database, chains_aggregator, issue_id)
+            assert manager.get_issue(issue_id).state == IssueState.DISMISSED
+        elif scenario in {'dismissed_before_non_premium_update', 'deleted_before_non_premium_update'}:  # noqa: E501
+            def _check_premium(**_kwargs: object) -> bool:
+                if scenario == 'dismissed_before_non_premium_update':
+                    manager.dismiss(issue_id)
+                else:
+                    _delete_issue()
+                return False
+
+            with patch(
+                'rotkehlchen.tasks.data_issues.has_premium_capability',
+                side_effect=_check_premium,
+            ):
+                retry_unmatched_exchange_transfer_issue(database, chains_aggregator, issue_id)
+            if scenario == 'dismissed_before_non_premium_update':
+                assert manager.get_issue(issue_id).state == IssueState.DISMISSED
+        elif scenario == 'deleted_after_matching':
+            with patch(
+                'rotkehlchen.tasks.data_issues.RemediationPipeline.run',
+                side_effect=lambda _issue: _delete_issue(),
+            ):
+                retry_unmatched_exchange_transfer_issue(database, chains_aggregator, issue_id)
+        elif scenario in {'deleted_after_reprocess', 'dismissed_after_reprocess'}:
+            with patch(
+                'rotkehlchen.tasks.data_issues.reprocess_balances_for_pending_matches',
+                side_effect=lambda **_kwargs: (
+                    _delete_issue()
+                    if scenario == 'deleted_after_reprocess'
+                    else manager.dismiss(issue_id)
+                ),
+            ):
+                retry_unmatched_exchange_transfer_issue(database, chains_aggregator, issue_id)
+            if scenario == 'dismissed_after_reprocess':
+                assert manager.get_issue(issue_id).state == IssueState.DISMISSED
+        else:  # deleted_after_verification
+            call_count = 0
+
+            def _delete_on_second_pipeline_run(_issue: object) -> None:
+                nonlocal call_count
+                call_count += 1
+                if call_count == 2:
+                    _delete_issue()
+
+            with patch(
+                'rotkehlchen.tasks.data_issues.RemediationPipeline.run',
+                side_effect=_delete_on_second_pipeline_run,
+            ):
+                retry_unmatched_exchange_transfer_issue(database, chains_aggregator, issue_id)
+
+    assert any(str(issue_id) in record.getMessage() for record in caplog.records)
+    _assert_remediation_phase_messages(database)

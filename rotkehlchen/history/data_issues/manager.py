@@ -2,12 +2,14 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.misc import InputError, NotFoundError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import (
     ALLOWED_STATE_TRANSITIONS,
+    COST_BASIS_ISSUE_KINDS,
     ISSUE_KIND_SEVERITY,
     IssueKind,
     IssueSeverity,
@@ -23,6 +25,7 @@ from rotkehlchen.history.data_issues.types import (
     EventIssuePayload,
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.types import TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -41,6 +44,7 @@ DATA_ISSUE_COLUMN_NAMES = (
     'location_label',
     'protocol',
     'asset',
+    'event_identifier',
     'ts_start',
     'ts_end',
     'severity',
@@ -80,6 +84,33 @@ MAX_REMEDIATION_ATTEMPTS: Final = 20
 """How many remediation attempts a data issue keeps. They are a diagnostic timeline, not an
 audit log, and unbounded growth would bloat every read of the issue."""
 
+MANUAL_RESOLVE_DISPOSITIONS: Final[dict[str, IssueKind]] = {
+    'confirm_zero_basis': IssueKind.MISSING_COST_BASIS,
+    'dismiss_as_standalone': IssueKind.INCOMPLETE_SWAP,
+}
+"""Allowed `disposition` values for manual resolution mapped to their required issue kind."""
+
+type EventIssueKey = tuple[str, str, str, str, int]
+"""Natural key of an event-scoped data issue:
+`(location, location_label, protocol, asset, event_identifier)`."""
+
+
+def event_issue_key(
+        location: str,
+        location_label: str | None,
+        protocol: str | None,
+        asset: str | None,
+        event_identifier: int,
+) -> EventIssueKey:
+    """Build the normalized natural key stored in `data_issues` for an event-scoped issue."""
+    return (
+        location,
+        '' if location_label is None else location_label,
+        '' if protocol is None else protocol,
+        '' if asset is None else asset,
+        event_identifier,
+    )
+
 
 def _with_remediation_attempt(
         attempts: list[Any],
@@ -101,6 +132,10 @@ def _row_to_data_issue(
         row: tuple[Any, ...],
         group_identifier: str | None = None,
 ) -> DataIssue:
+    payload = json.loads(row[12])
+    joined_group = row[15] if len(row) > 15 else group_identifier
+    resolved_group = joined_group if joined_group is not None else payload.get('group_identifier')
+    event_identifier = row[6] if row[6] is not None else payload.get('event_identifier')
     return DataIssue(
         id=row[0],
         kind=row[1],
@@ -108,15 +143,16 @@ def _row_to_data_issue(
         location_label=row[3],
         protocol=row[4],
         asset=row[5],
-        group_identifier=row[14] if len(row) > 14 else group_identifier,
-        ts_start=row[6],
-        ts_end=row[7],
-        severity=row[8],
-        state=row[9],
-        auto_remediation_attempts=json.loads(row[10]),
-        payload=json.loads(row[11]),
-        created_at=row[12],
-        resolved_at=row[13],
+        event_identifier=event_identifier,
+        group_identifier=resolved_group,
+        ts_start=row[7],
+        ts_end=row[8],
+        severity=row[9],
+        state=row[10],
+        auto_remediation_attempts=json.loads(row[11]),
+        payload=payload,
+        created_at=row[13],
+        resolved_at=row[14],
     )
 
 
@@ -140,6 +176,34 @@ def _check_expected_state(issue: DataIssue, expected_state: IssueState | None) -
         )
 
 
+def _is_manual_resolution(payload: Mapping[str, Any]) -> bool:
+    """Whether `payload` carries a user-authored manual resolution."""
+    resolution = payload.get('resolution')
+    return isinstance(resolution, dict) and resolution.get('manual') is True
+
+
+def _resolution_disposition(payload: Mapping[str, Any]) -> str | None:
+    """Return the manual resolution disposition stored in `payload`, if any."""
+    resolution = payload.get('resolution')
+    return resolution.get('disposition') if isinstance(resolution, dict) else None
+
+
+def _is_standalone_swap_disposition(issue: DataIssue, disposition: str | None) -> bool:
+    return (
+        issue.kind == IssueKind.INCOMPLETE_SWAP and
+        disposition == 'dismiss_as_standalone'
+    )
+
+
+def _mark_cost_basis_stale_for_issue(write_cursor: DBCursor, issue: DataIssue) -> None:
+    """Mark cost basis stale from ``issue.ts_start`` without invalidating balances."""
+    mark_stale_from_ts(
+        write_cursor=write_cursor,
+        from_ts=TimestampMS(issue.ts_start),
+        include_balances=False,
+    )
+
+
 def _is_unchanged_manual_resolution(stored_payload_json: str, payload: DataIssuePayload) -> bool:
     """Whether a resolved issue was resolved by the user and `payload` rediscovers it unchanged.
 
@@ -150,10 +214,10 @@ def _is_unchanged_manual_resolution(stored_payload_json: str, payload: DataIssue
     ``manual: true``; any other value means the user did not resolve it.
     """
     stored_payload = dict(json.loads(stored_payload_json))
-    resolution = stored_payload.pop('resolution', None)
-    if not isinstance(resolution, dict) or resolution.get('manual') is not True:
+    if not _is_manual_resolution(stored_payload):
         return False
 
+    stored_payload.pop('resolution', None)
     return stored_payload == payload
 
 
@@ -406,20 +470,32 @@ class DataIssuesManager:
     def resolve_event_issues_except(
             self,
             kind: IssueKind,
-            still_active_ids: set[int],
+            still_active_ids: set[int] | None = None,
+            *,
+            still_active_keys: set[EventIssueKey] | None = None,
+            from_ts: int | None = None,
+            to_ts: int | None = None,
     ) -> None:
         """Resolve unseen event issues unless a historical balance stop still backs them.
 
         Cost basis and historical balances can see different events and report the same kind.
         An event missing from the cost basis pass does not clear a balance stop's issue.
+        When `still_active_keys` is provided, rows are matched on their full natural key
+        `(location, location_label, protocol, asset, event_identifier)` so editing an event's
+        asset or bucket resolves the superseded row instead of stranding it.
+        When `from_ts` / `to_ts` are given, only issues with `ts_start >= from_ts` and
+        `ts_start < to_ts` are eligible to be auto-resolved.
         """
+        if still_active_ids is None and still_active_keys is None:
+            raise ValueError('Either still_active_ids or still_active_keys must be provided')
+
         sources_clause, sources = _source_states_clause(IssueState.RESOLVED)
-        query = (
-            'UPDATE data_issues SET state = ?, resolved_at = ? WHERE kind = ? '
-            f'AND {sources_clause}'
+        select_query = (
+            'SELECT id, location, location_label, protocol, asset, event_identifier '
+            f'FROM data_issues WHERE kind = ? AND {sources_clause}'
         )
         if kind == IssueKind.INVALID_EVENT_AMOUNT:
-            query += (
+            select_query += (
                 ' AND NOT EXISTS (SELECT 1 FROM bucket_processing_stops s '
                 'WHERE s.location = data_issues.location '
                 'AND s.location_label = data_issues.location_label '
@@ -427,17 +503,36 @@ class DataIssuesManager:
                 'AND s.event_identifier = data_issues.event_identifier '
                 'AND s.issue_kind = data_issues.kind)'
             )
-        bindings: list[Any] = [
-            IssueState.RESOLVED,
-            _resolved_at_for(IssueState.RESOLVED),
-            kind,
-            *sources,
-        ]
-        if len(still_active_ids) > 0:
-            query += f' AND event_identifier NOT IN ({",".join("?" * len(still_active_ids))})'
-            bindings.extend(still_active_ids)
+        select_bindings: list[Any] = [kind, *sources]
+        if from_ts is not None:
+            select_query += ' AND ts_start >= ?'
+            select_bindings.append(from_ts)
+        if to_ts is not None:
+            select_query += ' AND ts_start < ?'
+            select_bindings.append(to_ts)
+
+        resolved_at = _resolved_at_for(IssueState.RESOLVED)
         with self.db.user_write() as write_cursor:
-            write_cursor.execute(query, bindings)
+            ids_to_resolve = [
+                issue_id
+                for issue_id, location, location_label, protocol, asset, event_id in (
+                    write_cursor.execute(select_query, select_bindings)
+                )
+                if (
+                    (still_active_keys is not None and (
+                        location, location_label, protocol, asset, event_id,
+                    ) not in still_active_keys) or
+                    (still_active_keys is None and still_active_ids is not None and (
+                        event_id not in still_active_ids
+                    ))
+                )
+            ]
+            for chunk, placeholders in get_query_chunks(data=ids_to_resolve):
+                write_cursor.execute(
+                    f'UPDATE data_issues SET state = ?, resolved_at = ? '
+                    f'WHERE id IN ({placeholders})',
+                    [IssueState.RESOLVED, resolved_at, *chunk],
+                )
 
     def resolve_unmatched_bridge_issues_except(self, still_unmatched_ids: set[int]) -> None:
         """Resolve unmatched bridge issues whose event is no longer unmatched."""
@@ -685,15 +780,31 @@ class DataIssuesManager:
                     issue_id,
                 ),
             ).fetchone()
+            if _is_standalone_swap_disposition(issue, _resolution_disposition(issue.payload)):
+                _mark_cost_basis_stale_for_issue(write_cursor, issue)
         return _row_to_data_issue(row, group_identifier=issue.group_identifier)
 
-    def resolve_manually(self, issue_id: int, note: str | None = None) -> DataIssue:
+    def resolve_manually(
+            self,
+            issue_id: int,
+            note: str | None = None,
+            disposition: str | None = None,
+    ) -> DataIssue:
         resolution: dict[str, Any] = {'manual': True}
+        if disposition is not None:
+            resolution['disposition'] = disposition
         if note is not None:
             resolution['note'] = note
 
         with self.db.user_write() as write_cursor:
             issue = self._get_issue_with_cursor(write_cursor, issue_id)
+            if (
+                disposition is not None and
+                issue.kind != MANUAL_RESOLVE_DISPOSITIONS.get(disposition)
+            ):
+                raise InputError(
+                    f'Disposition {disposition!r} is not valid for {issue.kind} data issues',
+                )
             if issue.state == IssueState.DISMISSED:
                 raise InputError(
                     f'Cannot resolve a dismissed data issue. Current state is {issue.state}',
@@ -715,11 +826,48 @@ class DataIssuesManager:
                     issue_id,
                 ),
             ).fetchone()
+            if _is_standalone_swap_disposition(issue, disposition):
+                _mark_cost_basis_stale_for_issue(write_cursor, issue)
+        return _row_to_data_issue(row, group_identifier=issue.group_identifier)
+
+    def reopen(self, issue_id: int) -> DataIssue:
+        """Reopen a previously resolved or dismissed issue, clearing its resolution metadata.
+
+        Marks cost basis stale at ``issue.ts_start`` when undoing a standalone swap disposition
+        or reopening a non-manually-resolved (auto-resolved or dismissed) cost-basis issue so
+        the next pass re-evaluates it.
+        """
+        with self.db.user_write() as write_cursor:
+            issue = self._get_issue_with_cursor(write_cursor, issue_id)
+            if issue.state not in {IssueState.RESOLVED, IssueState.DISMISSED}:
+                raise InputError(
+                    f'Cannot reopen a data issue in state {issue.state}. '
+                    'Only resolved or dismissed issues can be reopened',
+                )
+
+            _validate_state_transition(issue.state, IssueState.OPEN)
+            payload = dict(issue.payload)
+            payload.pop('resolution', None)
+            row = write_cursor.execute(
+                'UPDATE data_issues SET state = ?, payload_json = ?, resolved_at = ? '
+                f'WHERE id = ? RETURNING {DATA_ISSUE_COLUMNS}',
+                (
+                    IssueState.OPEN,
+                    json.dumps(payload, separators=(',', ':')),
+                    _resolved_at_for(IssueState.OPEN),
+                    issue_id,
+                ),
+            ).fetchone()
+            if (
+                _is_standalone_swap_disposition(issue, _resolution_disposition(issue.payload)) or
+                (issue.kind in COST_BASIS_ISSUE_KINDS and not _is_manual_resolution(issue.payload))
+            ):
+                _mark_cost_basis_stale_for_issue(write_cursor, issue)
         return _row_to_data_issue(row, group_identifier=issue.group_identifier)
 
     def retry_auto_remediation(self, issue_id: int) -> tuple[DataIssue, bool]:
         issue = self.get_issue(issue_id)
-        if issue.kind != IssueKind.REBASING_TOKEN:
+        if issue.kind not in {IssueKind.REBASING_TOKEN, IssueKind.UNMATCHED_EXCHANGE_TRANSFER}:
             raise InputError(f'Auto-remediation is not supported for {issue.kind} data issues')
         if issue.state == IssueState.AUTO_REMEDIATING:
             return issue, False

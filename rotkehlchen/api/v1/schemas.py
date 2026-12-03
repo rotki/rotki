@@ -118,11 +118,12 @@ from rotkehlchen.exchanges.okx import OkxLocation
 from rotkehlchen.externalapis.ipfs import normalize_ipfs_gateway_url
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_checks import BucketStatus
-from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind, IssueState
 from rotkehlchen.history.data_issues.diagnostics import (
     DEFAULT_TRACE_PAGE_SIZE,
     MAX_TRACE_PAGE_SIZE,
 )
+from rotkehlchen.history.data_issues.manager import MANUAL_RESOLVE_DISPOSITIONS
 from rotkehlchen.history.data_issues.reconciliation import (
     DEFAULT_PAGE_SIZE as DEFAULT_RECONCILIATION_PAGE_SIZE,
     MAX_PAGE_SIZE as MAX_RECONCILIATION_PAGE_SIZE,
@@ -5023,13 +5024,14 @@ class DataIssuesFilterSchema(DBPaginationSchema):
     to_timestamp = TimestampField(load_default=None)
     state = DelimitedOrNormalList(
         StrEnumField(enum_class=IssueState),
-        load_default=lambda: [IssueState.OPEN, IssueState.AUTO_REMEDIATING, IssueState.UNRESOLVED],
+        load_default=lambda: list(OPEN_ISSUE_STATES),
     )
     kind = DelimitedOrNormalList(StrEnumField(enum_class=IssueKind), load_default=None)
     location = LocationField(load_default=None)
     location_scope = StrEnumField(enum_class=LocationScope, load_default=LocationScope.EXACT)
     location_label = EmptyAsNoneStringField(load_default=None)
     asset = AssetField(expected_type=Asset, load_default=None)
+    manual_only = fields.Boolean(load_default=False)
 
     @validates_schema
     def validate_schema(
@@ -5064,11 +5066,27 @@ class DataIssuesFilterSchema(DBPaginationSchema):
             location_scope=data['location_scope'],
             location_label=data['location_label'],
             asset=data['asset'],
+            manual_only=data['manual_only'],
         )}
 
 
 class DataIssueManualResolveSchema(Schema):
     note = EmptyAsNoneStringField(load_default=None)
+    disposition = fields.String(
+        load_default=None,
+        allow_none=True,
+        validate=validate.OneOf(sorted(MANUAL_RESOLVE_DISPOSITIONS)),
+    )
+
+    @pre_load
+    def normalize_empty_disposition(
+            self,
+            data: dict[str, Any],
+            **_kwargs: Any,
+    ) -> dict[str, Any]:
+        if isinstance(data, dict) and data.get('disposition') == '':
+            return {**data, 'disposition': None}
+        return data
 
 
 class BucketTraceSchema(Schema):

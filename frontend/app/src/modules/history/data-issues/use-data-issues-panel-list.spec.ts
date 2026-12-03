@@ -40,6 +40,7 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     asset: 'ETH',
     autoRemediationAttempts: [],
     createdAt: 1710000100,
+    eventIdentifier: null,
     groupIdentifier: null,
     id: 1,
     kind: IssueKind.NEGATIVE_BALANCE,

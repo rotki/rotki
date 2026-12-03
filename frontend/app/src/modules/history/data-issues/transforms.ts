@@ -1,5 +1,5 @@
 import type { BigNumber } from '@rotki/common';
-import type { RouteLocationRaw } from 'vue-router';
+import type { LocationQueryRaw, RouteLocationRaw } from 'vue-router';
 import type {
   IssueDescription,
   RemediationTimelineItem,
@@ -7,7 +7,13 @@ import type {
 import { fromNullable, getOr } from 'plainfp/option';
 import { pipe } from 'plainfp/pipe';
 import { type MessageKey, msg } from '@/message-key';
-import { IssueKind } from '@/modules/history/data-issues/constants';
+import { isKnownIssueKind, IssueKind } from '@/modules/history/data-issues/constants';
+import {
+  describeIncompleteSwap,
+  describeMissingCostBasis,
+  describeMissingPrice,
+  describeUnmatchedExchangeTransfer,
+} from '@/modules/history/data-issues/pnl-transforms';
 import {
   type AutoRemediationAttempt,
   CurrentBalanceMismatchPayload,
@@ -167,14 +173,18 @@ function describeInvalidEventAmount(issue: DataIssue): IssueDescription | undefi
 
 const KIND_DESCRIBERS: Partial<Record<IssueKind, (issue: DataIssue) => IssueDescription | undefined>> = {
   [IssueKind.CURRENT_BALANCE_MISMATCH]: describeBalanceMismatch,
+  [IssueKind.INCOMPLETE_SWAP]: describeIncompleteSwap,
   [IssueKind.INVALID_EVENT_AMOUNT]: describeInvalidEventAmount,
+  [IssueKind.MISSING_COST_BASIS]: describeMissingCostBasis,
+  [IssueKind.MISSING_PRICE]: describeMissingPrice,
   [IssueKind.NEGATIVE_BALANCE]: describeNegativeBalance,
   [IssueKind.REBASING_TOKEN]: describeRebasingToken,
   [IssueKind.UNMATCHED_BRIDGE]: describeUnmatchedBridge,
+  [IssueKind.UNMATCHED_EXCHANGE_TRANSFER]: describeUnmatchedExchangeTransfer,
 };
 
 export function describeIssue(issue: DataIssue): IssueDescription {
-  const described = KIND_DESCRIBERS[issue.kind]?.(issue);
+  const described = isKnownIssueKind(issue.kind) ? KIND_DESCRIBERS[issue.kind]?.(issue) : undefined;
   return described ?? {
     amounts: {},
     messageKey: msg.$t('data_issues.description.unknown'),
@@ -203,44 +213,70 @@ export function negativeBalanceValues(issue: DataIssue): NegativeBalanceValues |
   };
 }
 
+/** Route name for the dedicated data-issues page. */
+export const DATA_ISSUES_ROUTE_NAME = '/history/data-issues/[[tab]]' as const;
+
+/** Builds a route to the data-issues list tab, omitting empty or undefined query entries. */
+export function dataIssuesRoute(query?: LocationQueryRaw): RouteLocationRaw {
+  const filtered = query
+    ? Object.fromEntries(Object.entries(query).filter(([, value]) => value !== undefined))
+    : undefined;
+  return filtered && Object.keys(filtered).length > 0
+    ? { name: DATA_ISSUES_ROUTE_NAME, params: { tab: 'issues' }, query: filtered }
+    : { name: DATA_ISSUES_ROUTE_NAME, params: { tab: 'issues' } };
+}
+
+/** Resolves an issue's history-event identifier from top-level metadata or its kind-specific payload. */
+export function issueEventIdentifier(issue: DataIssue): number | undefined {
+  return issue.eventIdentifier ?? describeIssue(issue).eventIdentifier;
+}
+
+/** Resolves an issue's history group identifier from top-level metadata or its payload fallback. */
+export function issueGroupIdentifier(issue: DataIssue): string | undefined {
+  if (issue.groupIdentifier)
+    return issue.groupIdentifier;
+  const raw = issue.payload?.groupIdentifier;
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+}
+
+const HIGHLIGHTED_EVENT_KINDS: ReadonlySet<IssueKind> = new Set([
+  IssueKind.NEGATIVE_BALANCE,
+  IssueKind.INVALID_EVENT_AMOUNT,
+  IssueKind.REBASING_TOKEN,
+  IssueKind.MISSING_PRICE,
+  IssueKind.MISSING_COST_BASIS,
+  IssueKind.INCOMPLETE_SWAP,
+]);
+
 /**
  * Deep-link to the offending history event for an issue, or `undefined` when the
- * issue carries no event identifier. For a negative-balance issue the events view
+ * issue carries no event identifier. For highlighted issue kinds the events view
  * needs both `highlightedNegativeBalanceEvent` (the event) and
  * `targetGroupIdentifier` (its group) to page to and highlight the row, so we pass
- * both when the backend supplied the group identifier. When the issue carries an
- * asset we also add it to the query so the events view filters to that asset on
- * arrival (the `asset` matcher key is read straight from the route). Shared by the
- * detail drawer and the inbox panel so both navigate consistently.
+ * both when a group identifier is present. When the issue carries an asset we also
+ * add it to the query so the events view filters to that asset on arrival.
  */
-export function relatedEventRoute(
-  kind: IssueKind,
-  eventIdentifier: number | undefined,
-  groupIdentifier?: string | null,
-  asset?: string | null,
-): RouteLocationRaw | undefined {
+export function relatedEventRoute(issue: DataIssue): RouteLocationRaw | undefined {
+  const eventIdentifier = issueEventIdentifier(issue);
   if (eventIdentifier === undefined)
     return undefined;
 
   const name = '/history/events/';
-  const query: Record<string, string> = {};
-
-  if (kind === IssueKind.UNMATCHED_BRIDGE) {
+  if (issue.kind === IssueKind.UNMATCHED_BRIDGE)
     return { name, query: { openMatchBridgesDialog: 'true' } };
-  }
+  if (issue.kind === IssueKind.UNMATCHED_EXCHANGE_TRANSFER)
+    return { name, query: { openMatchAssetMovementsDialog: 'true' } };
 
-  if (
-    kind === IssueKind.NEGATIVE_BALANCE
-    || kind === IssueKind.INVALID_EVENT_AMOUNT
-    || kind === IssueKind.REBASING_TOKEN
-  ) {
+  const query: Record<string, string> = {};
+  if (isKnownIssueKind(issue.kind) && HIGHLIGHTED_EVENT_KINDS.has(issue.kind)) {
     query.highlightedNegativeBalanceEvent = eventIdentifier.toString();
+    const groupIdentifier = issueGroupIdentifier(issue);
     if (groupIdentifier)
       query.targetGroupIdentifier = groupIdentifier;
   }
 
-  if (asset)
-    query.asset = asset;
+  if (issue.asset)
+    query.asset = issue.asset;
 
   return Object.keys(query).length > 0 ? { name, query } : { name };
 }

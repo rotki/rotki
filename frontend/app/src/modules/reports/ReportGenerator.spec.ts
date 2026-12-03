@@ -3,6 +3,8 @@ import { libraryDefaults } from '@test/utils/provide-defaults';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { nextTick } from 'vue';
+import RangeSelector from '@/modules/reports/RangeSelector.vue';
 import ReportGenerator from '@/modules/reports/ReportGenerator.vue';
 
 const mocks = await vi.hoisted(async () => {
@@ -67,5 +69,16 @@ describe('modules/reports/ReportGenerator', () => {
     const wrapper = mountGenerator();
 
     expect(wrapper.find('[data-testid="report-generator-sync-history"]').exists()).toBe(false);
+  });
+
+  it('should not emit update:range on initial mount until RangeSelector updates the range', async () => {
+    const wrapper = mountGenerator();
+
+    expect(wrapper.emitted('update:range')).toBeUndefined();
+
+    wrapper.findComponent(RangeSelector).vm.$emit('update:modelValue', { end: 1710000000, start: 1700000000 });
+    await nextTick();
+
+    expect(wrapper.emitted('update:range')).toStrictEqual([[{ end: 1710000000, start: 1700000000 }]]);
   });
 });

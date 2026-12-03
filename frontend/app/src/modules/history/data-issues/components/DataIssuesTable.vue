@@ -13,7 +13,7 @@ import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import DataIssueCardActions from '@/modules/history/data-issues/components/DataIssueCardActions.vue';
 import DataIssueKindChip from '@/modules/history/data-issues/components/DataIssueKindChip.vue';
 import DataIssueStateChip from '@/modules/history/data-issues/components/DataIssueStateChip.vue';
-import { describeIssue, relatedEventRoute } from '@/modules/history/data-issues/transforms';
+import { relatedEventRoute } from '@/modules/history/data-issues/transforms';
 import HistoryEventAccount from '@/modules/history/events/HistoryEventAccount.vue';
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
@@ -41,6 +41,7 @@ const emit = defineEmits<{
   'open': [issue: DataIssue];
   'goto': [route: RouteLocationRaw];
   'dismiss': [issue: DataIssue];
+  'reopen': [issue: DataIssue];
   'retry': [issue: DataIssue];
   'resolve': [issue: DataIssue];
   'clear-filters': [];
@@ -57,7 +58,7 @@ const emptyState = useTableEmptyState({ fallback: () => ({ description: emptyDes
 
 /** Deep-link to the offending history event for a row's quick "go to event" action. */
 function eventRouteFor(issue: DataIssue): RouteLocationRaw | undefined {
-  return relatedEventRoute(issue.kind, describeIssue(issue).eventIdentifier, issue.groupIdentifier, issue.asset);
+  return relatedEventRoute(issue);
 }
 
 const { spamMarker } = useSpamMarker();
@@ -165,6 +166,7 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => [
             :event-route="eventRouteFor(row)"
             @goto="emit('goto', $event)"
             @dismiss="emit('dismiss', $event)"
+            @reopen="emit('reopen', $event)"
             @retry="emit('retry', $event)"
             @resolve="emit('resolve', $event)"
           />

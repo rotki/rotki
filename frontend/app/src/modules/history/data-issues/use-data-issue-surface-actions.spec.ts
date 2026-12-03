@@ -1,0 +1,183 @@
+import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import { get, set } from '@vueuse/shared';
+import { createPinia, setActivePinia } from 'pinia';
+import { err, ok } from 'plainfp/result';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { nextTick, ref } from 'vue';
+import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
+import { useDataIssueSurfaceActions } from '@/modules/history/data-issues/use-data-issue-surface-actions';
+
+const { spies } = vi.hoisted(() => ({
+  spies: {
+    dismiss: vi.fn(),
+    getIssue: vi.fn(),
+    ignoreActions: vi.fn(),
+    ignoreAsset: vi.fn(),
+    matchAssetMovements: vi.fn(),
+    notifyInfo: vi.fn(),
+    push: vi.fn(),
+    reopen: vi.fn(),
+    resolveManually: vi.fn(),
+    retry: vi.fn(),
+    unignoreAsset: vi.fn(),
+  },
+}));
+
+vi.mock('@/modules/core/notifications/use-notifications', () => ({
+  useNotifications: (): Record<string, unknown> => ({ notifyInfo: spies.notifyInfo }),
+}));
+
+vi.mock('@/modules/premium/use-feature-access', () => ({
+  PremiumFeature: { ASSET_MOVEMENT_MATCHING: 'asset_movement_matching' },
+  useFeatureAccess: (): { allowed: ReturnType<typeof ref<boolean>> } => ({ allowed: ref<boolean>(true) }),
+}));
+
+vi.mock('vue-router', () => ({
+  useRouter: (): Record<string, unknown> => ({ push: spies.push }),
+}));
+
+vi.mock('@/modules/assets/use-ignored-asset-operations', () => ({
+  useIgnoredAssetOperations: (): Record<string, unknown> => ({
+    ignoreAsset: spies.ignoreAsset,
+    unignoreAsset: spies.unignoreAsset,
+  }),
+}));
+
+vi.mock('@/modules/history/api/use-history-ignoring-api', () => ({
+  useHistoryIgnoringApi: (): Record<string, unknown> => ({
+    ignoreActions: spies.ignoreActions,
+  }),
+}));
+
+vi.mock('@/modules/history/api/events/use-asset-movement-matching-api', () => ({
+  useAssetMovementMatchingApi: (): Record<string, unknown> => ({
+    matchAssetMovements: spies.matchAssetMovements,
+  }),
+}));
+
+vi.mock('@/modules/history/data-issues/api/use-data-issues-api', () => ({
+  useDataIssuesApi: (): Record<string, unknown> => ({
+    getIssue: spies.getIssue,
+  }),
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issues', () => ({
+  useDataIssues: (): Record<string, unknown> => ({
+    dismiss: spies.dismiss,
+    reopen: spies.reopen,
+    resolveManually: spies.resolveManually,
+    retry: spies.retry,
+  }),
+}));
+
+function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
+  return {
+    asset: 'ETH',
+    autoRemediationAttempts: [],
+    createdAt: 1710000100,
+    eventIdentifier: 42,
+    groupIdentifier: 'grp-1',
+    id: 10,
+    kind: IssueKind.INCOMPLETE_SWAP,
+    location: 'ethereum',
+    locationLabel: null,
+    payload: {
+      eventIdentifier: 42,
+      eventIdentifiers: [42],
+      excludedAssets: ['DUST'],
+      groupIdentifier: 'grp-1',
+      missingOrExcludedReason: 'ignored_asset',
+      presentLegs: [],
+    },
+    protocol: null,
+    resolvedAt: null,
+    severity: IssueSeverity.WARNING,
+    state: IssueState.OPEN,
+    tsEnd: 1710000000000,
+    tsStart: 1710000000000,
+    ...overrides,
+  };
+}
+
+describe('useDataIssueSurfaceActions', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.clearAllMocks();
+  });
+
+  it('should refresh modelSelectedIssue and close the drawer when unignore_asset resolves the issue', async () => {
+    const issue = createIssue({ id: 10 });
+    const resolved = createIssue({ id: 10, state: IssueState.RESOLVED });
+    spies.unignoreAsset.mockResolvedValue({ success: true });
+    spies.getIssue.mockResolvedValue(ok(resolved));
+    const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => [], vi.fn());
+    surface.openDetail(issue);
+
+    await surface.runRemediation({ action: 'unignore_asset', issue });
+
+    expect(spies.getIssue).toHaveBeenCalledExactlyOnceWith(10);
+    expect(get(surface.modelSelectedIssue)).toStrictEqual(resolved);
+    expect(get(surface.modelDrawerOpen)).toBe(false);
+  });
+
+  it('should close and clear the drawer when ignore_asset deletes the selected issue (404)', async () => {
+    const issue = createIssue({ asset: 'SPAM', id: 11, kind: IssueKind.MISSING_PRICE, payload: {} });
+    spies.ignoreAsset.mockResolvedValue({ success: true });
+    spies.getIssue.mockResolvedValue(err({ cause: new Error('not found'), message: 'not found', type: 'not-found' }));
+    const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => [], vi.fn());
+    surface.openDetail(issue);
+
+    await surface.runRemediation({ action: 'ignore_asset', issue });
+
+    expect(spies.getIssue).toHaveBeenCalledExactlyOnceWith(11);
+    expect(get(surface.modelDrawerOpen)).toBe(false);
+    expect(get(surface.modelSelectedIssue)).toBeUndefined();
+  });
+
+  it('should update modelSelectedIssue in place when ignore_group leaves the issue non-terminal', async () => {
+    const issue = createIssue({ groupIdentifier: 'grp-1', id: 12 });
+    const updated = createIssue({ groupIdentifier: 'grp-1', id: 12, state: IssueState.AUTO_REMEDIATING });
+    spies.ignoreActions.mockResolvedValue(true);
+    spies.getIssue.mockResolvedValue(ok(updated));
+    const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => [], vi.fn());
+    surface.openDetail(issue);
+
+    await surface.runRemediation({ action: 'ignore_group', issue });
+
+    expect(spies.getIssue).toHaveBeenCalledExactlyOnceWith(12);
+    expect(get(surface.modelSelectedIssue)).toStrictEqual(updated);
+    expect(get(surface.modelDrawerOpen)).toBe(true);
+  });
+
+  it('should close the drawer when resolve_as_external resolves the selected issue', async () => {
+    const issue = createIssue({ eventIdentifier: 77, id: 13, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER, payload: {} });
+    const resolved = createIssue({ eventIdentifier: 77, id: 13, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER, payload: {}, state: IssueState.RESOLVED });
+    spies.matchAssetMovements.mockResolvedValue(true);
+    spies.getIssue.mockResolvedValue(ok(resolved));
+    const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => [], vi.fn());
+    surface.openDetail(issue);
+
+    await surface.runRemediation({ action: 'resolve_as_external', issue });
+
+    expect(spies.getIssue).toHaveBeenCalledExactlyOnceWith(13);
+    expect(get(surface.modelSelectedIssue)).toStrictEqual(resolved);
+    expect(get(surface.modelDrawerOpen)).toBe(false);
+  });
+
+  it('should share one failure slot across detail and remediation actions and clear it when closing the drawer', async () => {
+    const issue = createIssue({ id: 20, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER });
+    spies.retry.mockResolvedValue(err({ cause: new Error('conflict'), message: 'conflict', type: 'conflict' }));
+    const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => [], vi.fn());
+    surface.openDetail(issue);
+
+    await surface.runRemediation({ action: 'auto_match_exchange_transfer', issue });
+    expect(get(surface.detailFailure)?.title).toBe('data_issues.action.retry.error');
+    expect(get(surface.combinedActionFailure)?.title).toBe('data_issues.action.retry.error');
+
+    set(surface.modelDrawerOpen, false);
+    await nextTick();
+
+    expect(get(surface.detailFailure)).toBeUndefined();
+    expect(get(surface.combinedActionFailure)).toBeUndefined();
+  });
+});

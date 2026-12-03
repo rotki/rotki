@@ -8,8 +8,10 @@ import pytest
 import requests
 from freezegun import freeze_time
 
+from rotkehlchen.accounting.cost_basis.lots import BasisSource
+from rotkehlchen.accounting.cost_basis.pnl import query_events_cost_basis
 from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind
-from rotkehlchen.assets.asset import EvmToken, UnderlyingToken
+from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.bitcoin.hdkey import HDKey
 from rotkehlchen.chain.bitcoin.xpub import XpubData
@@ -22,11 +24,22 @@ from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError, cancellable_sleep, wait
 from rotkehlchen.constants import HOUR_IN_SECONDS
-from rotkehlchen.constants.assets import A_COMP, A_DAI, A_GRT, A_LUSD, A_USDC, A_USDT
+from rotkehlchen.constants.assets import (
+    A_BTC,
+    A_COMP,
+    A_DAI,
+    A_ETH,
+    A_GRT,
+    A_LUSD,
+    A_USDC,
+    A_USDT,
+    A_WETH,
+)
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.constants.timing import DATA_UPDATES_REFRESH, DAY_IN_SECONDS, WEEK_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.calendar import CalendarEntry, CalendarFilterQuery, DBCalendar, ReminderEntry
+from rotkehlchen.db.constants import HistoryEventLinkType
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -36,7 +49,11 @@ from rotkehlchen.errors.api import PremiumAuthenticationError, PremiumPermission
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.feature_flags import is_accounting_update_enabled
+from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.data_issues.constants import IssueKind
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
+from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
@@ -46,6 +63,7 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.locations.constants import (
     LOCATION_ARBITRUM_ONE,
     LOCATION_ETHEREUM,
+    LOCATION_KRAKEN,
     LOCATION_OPTIMISM,
     LOCATION_POLONIEX,
     LOCATION_TOTAL,
@@ -63,7 +81,11 @@ from rotkehlchen.tasks.assets import (
     detect_tokens_from_decoded_events,
     maybe_detect_new_tokens,
 )
-from rotkehlchen.tasks.data_issues import run_data_issue_remediation
+from rotkehlchen.tasks.cost_basis import process_cost_basis
+from rotkehlchen.tasks.data_issues import (
+    retry_unmatched_exchange_transfer_issue,
+    run_data_issue_remediation,
+)
 from rotkehlchen.tasks.manager import (
     COST_BASIS_PROCESSING_RETRY,
     CURRENT_BALANCE_DETECTION_TASK_NAME,
@@ -99,6 +121,7 @@ from rotkehlchen.types import (
     Eth2PubKey,
     EvmTransaction,
     EVMTxHash,
+    Price,
     SupportedBlockchain,
     Timestamp,
     TimestampMS,
@@ -237,8 +260,168 @@ def test_trigger_historical_balance_processing_reports_whether_it_runs(
         spawn.assert_called_once_with(from_ts=None)
 
 
+def test_retry_data_issue_auto_remediation_guards_against_running_remediation(
+        task_manager: TaskManager,
+) -> None:
+    """Single-issue retries reject concurrent remediation runs, track CEX retries under
+    DATA_ISSUE_REMEDIATION_TASK_NAME, and prevent trigger_historical_balance_processing from
+    falsely reporting True while remediation is running."""
+    with (
+        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
+        patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task,
+    ):
+        with patch.object(
+            task_manager.task_supervisor,
+            'has_task',
+            side_effect=lambda name: name == DATA_ISSUE_REMEDIATION_TASK_NAME,
+        ):
+            assert task_manager.retry_data_issue_auto_remediation(
+                issue_id=7,
+                from_ts=TimestampMS(1000),
+                kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+            ) is False
+            assert task_manager.retry_data_issue_auto_remediation(
+                issue_id=8,
+                from_ts=TimestampMS(1000),
+                kind=IssueKind.REBASING_TOKEN,
+            ) is False
+            assert task_manager.trigger_historical_balance_processing() is False
+        spawn_task.assert_not_called()
+
+        assert task_manager.retry_data_issue_auto_remediation(
+            issue_id=7,
+            from_ts=TimestampMS(1000),
+            kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        ) is True
+        spawn_task.assert_called_once_with(
+            after_seconds=None,
+            task_name=f'{DATA_ISSUE_REMEDIATION_TASK_NAME} for data issue 7',
+            exception_is_error=True,
+            kind=BackgroundTaskKind.HISTORICAL_BALANCES,
+            method=retry_unmatched_exchange_transfer_issue,
+            database=task_manager.database,
+            chains_aggregator=task_manager.chains_aggregator,
+            issue_id=7,
+        )
+
+    running_retry = task_manager.task_supervisor.spawn_and_track(
+        after_seconds=None,
+        task_name=f'{DATA_ISSUE_REMEDIATION_TASK_NAME} for data issue 7',
+        exception_is_error=True,
+        kind=BackgroundTaskKind.HISTORICAL_BALANCES,
+        method=cancellable_sleep,
+        seconds=10,
+    )
+    try:
+        with (
+            patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
+            patch.object(task_manager, '_spawn_historical_balance_processing') as spawn_manual,
+        ):
+            assert task_manager.trigger_historical_balance_processing() is False
+            assert task_manager.retry_data_issue_auto_remediation(
+                issue_id=9,
+                from_ts=TimestampMS(1000),
+                kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+            ) is False
+            spawn_manual.assert_not_called()
+    finally:
+        running_retry.request_cancellation('test cleanup')
+        running_retry.join(timeout=5)
+
+
+def test_trigger_cost_basis_reprocessing_wipes_and_respects_running_and_freshness(
+        task_manager: TaskManager,
+) -> None:
+    """Cost basis reprocessing wipes under the lock, returns True without spawning when a pass
+    is already running, and derives skip_balances from historical balance freshness.
+    """
+    def insert_checkpoint() -> None:
+        with task_manager.database.user_write() as write_cursor:
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO cost_basis_checkpoints(timestamp, state) VALUES (?, ?)',
+                (1000, '{}'),
+            )
+
+    def set_cache(name: DBCacheStatic, value: int) -> None:
+        with task_manager.database.user_write() as write_cursor:
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
+                (name.value, str(value)),
+            )
+
+    insert_checkpoint()
+
+    with (
+        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
+        patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
+        patch.object(
+            task_manager.history_processing_coordinator,
+            'is_history_fetching',
+            return_value=True,
+        ) as is_history_fetching,
+    ):
+        assert task_manager.trigger_cost_basis_reprocessing() is False
+        spawn.assert_not_called()
+        with task_manager.database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 1
+
+        is_history_fetching.return_value = False
+        # When data issue remediation is running, reject without wiping or spawning
+        with patch.object(
+            task_manager.task_supervisor,
+            'has_task',
+            side_effect=lambda name: name == DATA_ISSUE_REMEDIATION_TASK_NAME,
+        ):
+            assert task_manager.trigger_cost_basis_reprocessing() is False
+        spawn.assert_not_called()
+        with task_manager.database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 1
+
+        # When a processing pass is already running, wipe cost basis without spawning a second pass
+        with patch.object(
+            task_manager.task_supervisor,
+            'has_task',
+            side_effect=lambda name: name == HISTORICAL_BALANCE_PROCESSING_TASK_NAME,
+        ):
+            assert task_manager.trigger_cost_basis_reprocessing() is True
+        spawn.assert_not_called()
+        with task_manager.database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 0
+            assert task_manager.database.get_static_cache(
+                cursor=cursor,
+                name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            ) == '0'
+
+        # Balances never processed -> runs full balance + cost basis pass
+        insert_checkpoint()
+        assert task_manager.trigger_cost_basis_reprocessing() is True
+        spawn.assert_called_once_with(from_ts=None, skip_balances=False)
+
+        # Fresh balances -> skips balance pass
+        spawn.reset_mock()
+        insert_checkpoint()
+        set_cache(DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, ts_now())
+        assert task_manager.trigger_cost_basis_reprocessing() is True
+        spawn.assert_called_once_with(from_ts=None, skip_balances=True)
+
+        # Stale balances -> runs balance pass from stale_from_ts as well
+        spawn.reset_mock()
+        insert_checkpoint()
+        set_cache(DBCacheStatic.STALE_BALANCES_FROM_TS, 5000)
+        assert task_manager.trigger_cost_basis_reprocessing() is True
+        spawn.assert_called_once_with(from_ts=TimestampMS(5000), skip_balances=False)
+
+    with task_manager.database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM cost_basis_checkpoints').fetchone()[0] == 0
+        assert task_manager.database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) == '0'
+
+
 @pytest.mark.parametrize('start_processing', [
     lambda task_manager: task_manager.trigger_historical_balance_processing(),
+    lambda task_manager: task_manager.trigger_cost_basis_reprocessing(),
     lambda task_manager: task_manager.retry_data_issue_auto_remediation(
         issue_id=1,
         from_ts=TimestampMS(0),
@@ -2562,3 +2745,170 @@ def test_cost_basis_modified_during_pass_is_reprocessed_immediately(
 
         assert task_manager._maybe_process_historical_balances() == [spawn_task.return_value]
         assert spawn_task.call_args.kwargs['skip_balances'] is True
+
+
+@pytest.mark.accounting_update
+def test_scheduler_reprocesses_cost_basis_when_global_collection_changes(
+        task_manager: TaskManager,
+) -> None:
+    """Removing a matched asset from its GlobalDB collection while the profile is otherwise
+    current must cause the production scheduler to start a cost-basis pass and report the
+    affected events as stale until that pass completes.
+    """
+    database = task_manager.database
+    dbevents = DBHistoryEvents(database)
+
+    def _mock_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        del to_asset, timestamp
+        if from_asset == A_ETH:
+            return Price(FVal(1000))
+        if from_asset == A_WETH:
+            return Price(FVal(2500))
+        return Price(FVal(1))
+
+    with database.user_write() as write_cursor:
+        eth_buy = HistoryEvent(
+            group_identifier='cb-sched-1',
+            sequence_index=0,
+            timestamp=TimestampMS(1),
+            location=LOCATION_KRAKEN,
+            location_label='kraken',
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=FVal('1'),
+        )
+        wd = AssetMovement(
+            location=LOCATION_KRAKEN,
+            location_label='kraken',
+            event_subtype=HistoryEventSubType.SPEND,
+            timestamp=TimestampMS(2),
+            asset=A_ETH,
+            amount=FVal('1'),
+            unique_id='cb-sched-wd',
+        )
+        weth_recv = EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(3),
+            location=LOCATION_ETHEREUM,
+            location_label=TEST_ADDR1,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_WETH,
+            amount=FVal('1'),
+        )
+        eth_buy_id = dbevents.add_history_event(write_cursor=write_cursor, event=eth_buy)
+        wd_id = dbevents.add_history_event(write_cursor=write_cursor, event=wd)
+        weth_recv_id = dbevents.add_history_event(write_cursor=write_cursor, event=weth_recv)
+        assert eth_buy_id is not None and wd_id is not None and weth_recv_id is not None
+        write_cursor.execute(
+            'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (
+                wd_id,
+                weth_recv_id,
+                HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+            ),
+        )
+
+    event_ids = [eth_buy_id, wd_id, weth_recv_id]
+    with GlobalDBHandler().conn.read_ctx() as gcursor:
+        saved_weth_mappings = gcursor.execute(
+            'SELECT collection_id, asset FROM multiasset_mappings WHERE asset = ?',
+            (A_WETH.identifier,),
+        ).fetchall()
+        saved_btc_mappings = gcursor.execute(
+            'SELECT collection_id, asset FROM multiasset_mappings WHERE asset = ?',
+            (A_BTC.identifier,),
+        ).fetchall()
+    assert len(saved_weth_mappings) != 0 and len(saved_btc_mappings) != 0
+
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task,
+    ):
+        historian.return_value.query_historical_price.side_effect = _mock_price
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        initial_query = query_events_cost_basis(database=database, event_identifiers=event_ids)
+        assert initial_query['stale'] == []
+        assert initial_query['entries'][str(weth_recv_id)][0]['basis_per_unit'] == '1000'
+        assert initial_query['entries'][str(weth_recv_id)][0]['basis_source'] == (
+            BasisSource.TRANSFER_IN.value
+        )
+
+        # Keep balances fresh so only cost basis can trigger the scheduler.
+        with database.user_write() as write_cursor:
+            write_cursor.execute(
+                'DELETE FROM key_value_cache WHERE name = ?',
+                (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
+            )
+            database.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                value=ts_now(),
+            )
+
+        assert task_manager._maybe_process_historical_balances() is None
+        spawn_task.assert_not_called()
+
+        try:
+            # Unrelated GlobalDB collection edits must not trigger a pass.
+            with GlobalDBHandler().conn.write_ctx() as gwrite:
+                gwrite.execute(
+                    'DELETE FROM multiasset_mappings WHERE asset = ?',
+                    (A_BTC.identifier,),
+                )
+            assert task_manager._maybe_process_historical_balances() is None
+            spawn_task.assert_not_called()
+
+            # Removing WETH from its collection without touching user DB events makes both
+            # the scheduler and the cost-basis query see the invalidation immediately.
+            with GlobalDBHandler().conn.write_ctx() as gwrite:
+                gwrite.execute(
+                    'DELETE FROM multiasset_mappings WHERE asset = ?',
+                    (A_WETH.identifier,),
+                )
+
+            assert task_manager._maybe_process_historical_balances() == [spawn_task.return_value]
+            assert spawn_task.call_args.kwargs['skip_balances'] is True
+
+            stale_query = query_events_cost_basis(database=database, event_identifiers=event_ids)
+            assert stale_query['stale'] == sorted([wd_id, weth_recv_id])
+            assert str(weth_recv_id) not in stale_query['entries']
+
+            # If a pass crashes unexpectedly before persisting the new revision, the scheduler
+            # respects the failure retry cooldown instead of tight-looping.
+            spawn_task.reset_mock()
+            with database.user_write() as write_cursor:
+                database.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+                    value=ts_now(),
+                )
+            assert task_manager._maybe_process_historical_balances() is None
+            spawn_task.assert_not_called()
+
+            # Once the pass runs to completion, WETH gets standalone basis, `stale` is empty,
+            # and the scheduler declines to start another pass.
+            assert process_cost_basis(database, database.msg_aggregator) is True
+            refreshed_query = query_events_cost_basis(
+                database=database,
+                event_identifiers=event_ids,
+            )
+            assert refreshed_query['stale'] == []
+            assert refreshed_query['entries'][str(weth_recv_id)][0]['basis_per_unit'] == (
+                '2500'
+            )
+            assert refreshed_query['entries'][str(weth_recv_id)][0]['basis_source'] == (
+                BasisSource.PRICE_ORACLE.value
+            )
+
+            assert task_manager._maybe_process_historical_balances() is None
+            spawn_task.assert_not_called()
+        finally:
+            with GlobalDBHandler().conn.write_ctx() as gwrite:
+                gwrite.executemany(
+                    'INSERT OR IGNORE INTO multiasset_mappings(collection_id, asset) VALUES (?, ?)',  # noqa: E501
+                    [*saved_weth_mappings, *saved_btc_mappings],
+                )

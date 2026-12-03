@@ -15,6 +15,7 @@ function isCounted(count: Count): count is number {
 interface UseDataIssuesSummaryReturn {
   counts: Ref<StateCounts>;
   baselineTotal: Ref<number>;
+  confirmedCount: Ref<number>;
   /** The last refresh failed, so `counts` are stale and a 0 does not mean all clear. */
   summaryFailed: Ref<boolean>;
   actionableCount: Ref<number>;
@@ -27,13 +28,15 @@ interface UseDataIssuesSummaryReturn {
  * store. Any consumer can read the shared counts from here and trigger a refresh
  * after an action, keeping the badge and the panel in agreement.
  */
+let inFlightSummary: Promise<void> | undefined;
+
 export function useDataIssuesSummary(): UseDataIssuesSummaryReturn {
   const { listIssues } = useDataIssuesApi();
   const store = useDataIssuesInboxStore();
-  const { actionableCount, baselineTotal, counts, summaryFailed } = storeToRefs(store);
+  const { actionableCount, baselineTotal, confirmedCount, counts, summaryFailed } = storeToRefs(store);
 
-  async function countForStates(states: IssueState[]): Promise<Count> {
-    const result = await listIssues({ limit: 1, offset: 0, state: states });
+  async function countForQuery(query: { manualOnly?: boolean; state?: IssueState[] }): Promise<Count> {
+    const result = await listIssues({ limit: 1, offset: 0, ...query });
     if (result.ok)
       return result.value.found;
 
@@ -41,7 +44,8 @@ export function useDataIssuesSummary(): UseDataIssuesSummaryReturn {
   }
 
   /**
-   * Counts the issues per summary state and stores them.
+   * Counts the issues per summary state and stores them, coalescing concurrent refreshes into
+   * one batch of requests.
    *
    * @remarks
    * The counts are only replaced when every request succeeded. A failed count would read as 0,
@@ -49,31 +53,47 @@ export function useDataIssuesSummary(): UseDataIssuesSummaryReturn {
    * summary as failed. A cancellation says nothing about the inbox and changes nothing.
    */
   const refreshSummary = async (): Promise<void> => {
-    const results = await Promise.all([
-      countForStates([IssueState.OPEN]),
-      countForStates([IssueState.AUTO_REMEDIATING]),
-      countForStates([IssueState.UNRESOLVED]),
-      countForStates(Object.values(IssueState)),
-    ]);
+    if (inFlightSummary)
+      return inFlightSummary;
 
-    const [open, remediating, unresolved, baseline] = results;
-    if (!isCounted(open) || !isCounted(remediating) || !isCounted(unresolved) || !isCounted(baseline)) {
-      if (results.includes('failed'))
-        store.markSummaryFailed();
-      return;
+    const run = (async (): Promise<void> => {
+      const results = await Promise.all([
+        countForQuery({ state: [IssueState.OPEN] }),
+        countForQuery({ state: [IssueState.AUTO_REMEDIATING] }),
+        countForQuery({ state: [IssueState.UNRESOLVED] }),
+        countForQuery({ state: Object.values(IssueState) }),
+        countForQuery({ manualOnly: true }),
+      ]);
+
+      const [open, remediating, unresolved, baseline, confirmed] = results;
+      if (!isCounted(open) || !isCounted(remediating) || !isCounted(unresolved) || !isCounted(baseline) || !isCounted(confirmed)) {
+        if (results.includes('failed'))
+          store.markSummaryFailed();
+        return;
+      }
+
+      store.setSummary({
+        ...emptyCounts(),
+        [IssueState.OPEN]: open,
+        [IssueState.AUTO_REMEDIATING]: remediating,
+        [IssueState.UNRESOLVED]: unresolved,
+      }, baseline, confirmed);
+    })();
+
+    inFlightSummary = run;
+    try {
+      await run;
     }
-
-    store.setSummary({
-      ...emptyCounts(),
-      [IssueState.OPEN]: open,
-      [IssueState.AUTO_REMEDIATING]: remediating,
-      [IssueState.UNRESOLVED]: unresolved,
-    }, baseline);
+    finally {
+      if (inFlightSummary === run)
+        inFlightSummary = undefined;
+    }
   };
 
   return {
     actionableCount,
     baselineTotal,
+    confirmedCount,
     counts,
     dismissInlinePanels: store.dismissInlinePanels,
     refreshSummary,

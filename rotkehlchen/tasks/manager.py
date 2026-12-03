@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from functools import wraps
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, cast
 
+from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
 from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind, WSMessageType
 from rotkehlchen.chain.bitcoin.xpub import XpubManager
 from rotkehlchen.chain.ethereum.modules.makerdao.cache import (
@@ -44,6 +45,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.google_calendar import GoogleCalendarAPI
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.detectors.current_balance import (
     run_current_balance_detection,
 )
@@ -65,7 +67,10 @@ from rotkehlchen.tasks.calendar import (
     notify_reminders,
 )
 from rotkehlchen.tasks.cost_basis import process_balances_and_cost_basis
-from rotkehlchen.tasks.data_issues import run_data_issue_remediation
+from rotkehlchen.tasks.data_issues import (
+    retry_unmatched_exchange_transfer_issue,
+    run_data_issue_remediation,
+)
 from rotkehlchen.tasks.historical_balances import retry_rebasing_token_issue
 from rotkehlchen.tasks.internal_tx_conflicts import (
     repull_internal_tx_conflicts,
@@ -701,7 +706,8 @@ class TaskManager:
 
         Returns True when a run was started or one is already running, so a
         HISTORICAL_BALANCE_PROCESSING_COMPLETED message will follow. Returns False
-        when nothing started, because the feature is disabled or a PnL report is gathering history.
+        when nothing started, because the feature is disabled, a PnL report is gathering
+        history, or data issue remediation is running.
         A running current balance detection is cancelled to let the run start.
         """
         return self._preempting_current_balance_detection(self._admit_manual_processing)
@@ -712,7 +718,8 @@ class TaskManager:
             return True
         if (
             is_accounting_update_enabled() is False or
-            self.history_processing_coordinator.is_history_fetching()
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
             return False
         if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
@@ -720,29 +727,103 @@ class TaskManager:
         self._spawn_historical_balance_processing(from_ts=None)
         return True
 
+    @staticmethod
+    def _are_historical_balances_fresh(
+            stale_from_ts: Timestamp | str | None,
+            last_processing_ts: Timestamp | str | None,
+    ) -> bool:
+        return (
+            stale_from_ts is None and
+            last_processing_ts is not None and
+            ts_now() - Timestamp(int(last_processing_ts)) < HISTORICAL_BALANCE_PROCESSING_REFRESH
+        )
+
+    def trigger_cost_basis_reprocessing(self) -> bool:
+        """Wipe materialized cost basis and trigger reprocessing.
+
+        Returns True when a pass was started or one is already running (in which case
+        cost basis is still wiped so the scheduler picks it up again), so a
+        HISTORICAL_BALANCE_PROCESSING_COMPLETED message will follow. Returns False when
+        nothing started, because the feature is disabled, history is being fetched,
+        or data issue remediation is running.
+        """
+        return self._preempting_current_balance_detection(self._admit_cost_basis_reprocessing)
+
+    @_admitting_balance_work
+    def _admit_cost_basis_reprocessing(self) -> bool | None:
+        if (
+            is_accounting_update_enabled() is False or
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
+        ):
+            return False
+        if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
+            return None
+        with self.database.user_write() as write_cursor:
+            self.database.wipe_cost_basis(write_cursor)
+        if self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME):
+            return True
+        with self.database.conn.read_ctx() as cursor:
+            stale_from_ts, last_processing_ts = self.database.get_static_caches(
+                cursor=cursor,
+                names=(
+                    DBCacheStatic.STALE_BALANCES_FROM_TS,
+                    DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                ),
+            )
+        self._spawn_historical_balance_processing(
+            from_ts=TimestampMS(int(stale_from_ts)) if stale_from_ts is not None else None,
+            skip_balances=self._are_historical_balances_fresh(
+                stale_from_ts=stale_from_ts,
+                last_processing_ts=last_processing_ts,
+            ),
+        )
+        return True
+
     def retry_data_issue_auto_remediation(
             self,
             issue_id: int,
             from_ts: TimestampMS,
+            kind: IssueKind | str = IssueKind.REBASING_TOKEN,
     ) -> bool:
-        """Reprocess the balances of a data issue. Returns False if processing is running.
+        """Reprocess or auto-remediate a data issue. Returns False if processing is running.
 
         A running current balance detection is cancelled to let the reprocessing start.
         """
         return self._preempting_current_balance_detection(lambda: self._admit_issue_reprocessing(
             issue_id=issue_id,
             from_ts=from_ts,
+            kind=kind,
         ))
 
     @_admitting_balance_work
-    def _admit_issue_reprocessing(self, issue_id: int, from_ts: TimestampMS) -> bool | None:
+    def _admit_issue_reprocessing(
+            self,
+            issue_id: int,
+            from_ts: TimestampMS,
+            kind: IssueKind | str = IssueKind.REBASING_TOKEN,
+    ) -> bool | None:
         if (
             self.history_processing_coordinator.is_history_fetching() or
-            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME)
+            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME) or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME)
         ):
             return False
         if self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME):
             return None
+
+        if kind == IssueKind.UNMATCHED_EXCHANGE_TRANSFER:
+            self.task_supervisor.spawn_and_track(
+                after_seconds=None,
+                task_name=f'{DATA_ISSUE_REMEDIATION_TASK_NAME} for data issue {issue_id}',
+                exception_is_error=True,
+                kind=BackgroundTaskKind.HISTORICAL_BALANCES,
+                method=retry_unmatched_exchange_transfer_issue,
+                database=self.database,
+                chains_aggregator=self.chains_aggregator,
+                issue_id=issue_id,
+            )
+            return True
 
         self.task_supervisor.spawn_and_track(
             after_seconds=None,
@@ -787,22 +868,29 @@ class TaskManager:
                     DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
                 ),
             )
+            collections_stale_from_ts = (
+                get_collections_stale_from_ts(cursor=cursor, database=self.database)
+                if last_cost_basis_processing_ts is not None
+                else None
+            )
 
         last_cost_basis_attempt_ts = max(
             int(last_cost_basis_processing_ts or 0),
             int(last_cost_basis_failure_ts or 0),
         )
         is_cost_basis_due = (
-            last_cost_basis_processing_ts is None or stale_cost_basis_from_ts is not None
+            last_cost_basis_processing_ts is None or
+            stale_cost_basis_from_ts is not None or
+            collections_stale_from_ts is not None
         ) and (
             last_cost_basis_attempt_ts == 0 or
             int(cost_basis_modification_ts or 0) > 0 or
+            (collections_stale_from_ts is not None and last_cost_basis_failure_ts is None) or
             ts_now() - Timestamp(last_cost_basis_attempt_ts) >= COST_BASIS_PROCESSING_RETRY
         )
-        if (skip_balances := (
-            stale_from_ts is None and
-            last_processing_ts is not None and
-            ts_now() - Timestamp(int(last_processing_ts)) < HISTORICAL_BALANCE_PROCESSING_REFRESH
+        if (skip_balances := self._are_historical_balances_fresh(
+            stale_from_ts=stale_from_ts,
+            last_processing_ts=last_processing_ts,
         )) and not is_cost_basis_due:
             return None
 

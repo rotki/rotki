@@ -714,6 +714,9 @@ async fn main() -> std::process::ExitCode {
         mcp_autostart: false,
         api_host: cli.api_host,
         api_cors: cli.api_cors,
+        // Same condition as the proxy's `loopback_hosts_only` below: the desktop
+        // app reaches every service on loopback, docker by the host's own name.
+        loopback_hosts_only: !docker,
         // Docker resolved these from file+env above. Embedded defaults them here;
         // the renderer's first `start` supplies the real values via BackendOptions
         // (applied onto this layout before spawn).

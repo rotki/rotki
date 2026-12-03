@@ -1,0 +1,392 @@
+"""Swap and basis-transfer pairing rules and ignored-asset lookahead for cost basis."""
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
+
+from rotkehlchen.chain.decoding.constants import CPT_GAS
+from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
+from rotkehlchen.constants import ZERO
+from rotkehlchen.history.events.structures.types import (
+    EventDirection,
+    HistoryEventSubType,
+    HistoryEventType,
+)
+from rotkehlchen.tasks.historical_balances import Bucket
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+
+
+class EventRuleLookup(Protocol):
+    """Lookup interface for resolving accounting rules on history events."""
+
+    def get(self, event: HistoryBaseEntry) -> BaseEventSettings | None: ...
+
+
+class PairLookahead(NamedTuple):
+    """Resolved pair candidate and trailing swap fee events for an event in a pass."""
+    pair_idx: int
+    pair_event: HistoryBaseEntry | None
+    swap_fee_events: Sequence[HistoryBaseEntry]
+
+
+NON_PAIR_RECEIVE_SUBTYPES: Final = frozenset((
+    HistoryEventSubType.AIRDROP,
+    HistoryEventSubType.APPROVE,
+    HistoryEventSubType.FEE,
+    HistoryEventSubType.REWARD,
+))
+RELEVANT_IGNORED_FEE_SUBTYPES: Final = frozenset((
+    HistoryEventSubType.FEE,
+    HistoryEventSubType.NONE,
+    HistoryEventSubType.SPEND,
+    HistoryEventSubType.RECEIVE,
+))
+
+
+def event_buckets(
+        event: HistoryBaseEntry,
+        treat_eth2_as_eth: bool,
+) -> Sequence[tuple[Bucket, EventDirection]]:
+    if event.asset.is_fiat():
+        return ()
+    return Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+
+
+def swap_leg_direction(
+        event: HistoryBaseEntry,
+        bucket_directions: Sequence[tuple[Bucket, EventDirection]],
+) -> EventDirection | None:
+    if event.asset.is_fiat():
+        return event.maybe_get_direction()
+
+    return bucket_directions[0][1] if len(bucket_directions) == 1 else None
+
+
+def _out_leg_treatment(
+        event: HistoryBaseEntry,
+        rule: BaseEventSettings | None,
+        bucket_directions: Sequence[tuple[Bucket, EventDirection]],
+) -> TxAccountingTreatment | None:
+    """Return the pairing treatment if `event` is a valid OUT leg under `rule`, else None."""
+    if event.amount <= ZERO or rule is None or rule.accounting_treatment is None:
+        return None
+
+    treatment = rule.accounting_treatment
+    if treatment == TxAccountingTreatment.BASIS_TRANSFER:
+        if len(bucket_directions) == 1 and bucket_directions[0][1] == EventDirection.OUT:
+            return treatment
+        return None
+
+    if swap_leg_direction(event, bucket_directions) == EventDirection.OUT:
+        return treatment
+    return None
+
+
+def is_pair_receive_leg(
+        out_event: HistoryBaseEntry,
+        candidate: HistoryBaseEntry,
+        treatment: TxAccountingTreatment,
+        candidate_buckets: Sequence[tuple[Bucket, EventDirection]],
+) -> bool:
+    """Whether `candidate` can serve as the receiving leg for `out_event` under `treatment`.
+
+    Shared by both ignored-asset lookahead and pair application so lookahead never skips or
+    selects a receiving leg differently from the cost-basis pass.
+    """
+    if (
+        candidate.identifier is None or
+        candidate.group_identifier != out_event.group_identifier or
+        candidate.amount <= ZERO or
+        candidate.event_subtype in NON_PAIR_RECEIVE_SUBTYPES
+    ):
+        return False
+
+    if treatment == TxAccountingTreatment.BASIS_TRANSFER:
+        return (
+            not candidate.asset.is_fiat() and
+            len(candidate_buckets) == 1 and
+            candidate_buckets[0][1] == EventDirection.IN
+        )
+
+    return swap_leg_direction(candidate, candidate_buckets) == EventDirection.IN
+
+
+def pair_treatment(
+        event: HistoryBaseEntry,
+        next_event: HistoryBaseEntry | None,
+        rule: BaseEventSettings | None,
+        bucket_directions: Sequence[tuple[Bucket, EventDirection]],
+        next_buckets: Sequence[tuple[Bucket, EventDirection]],
+) -> TxAccountingTreatment | None:
+    """Return the pairing treatment if cost basis will pair `event` with `next_event`, else None."""  # noqa: E501
+    if next_event is None:
+        return None
+
+    if (treatment := _out_leg_treatment(event, rule, bucket_directions)) is None:
+        return None
+
+    if is_pair_receive_leg(
+        out_event=event,
+        candidate=next_event,
+        treatment=treatment,
+        candidate_buckets=next_buckets,
+    ):
+        return treatment
+
+    return None
+
+
+def can_start_pair(
+        event: HistoryBaseEntry,
+        rules: EventRuleLookup,
+        treat_eth2_as_eth: bool,
+) -> TxAccountingTreatment | None:
+    """Return the pairing treatment if `event` can start a paired swap or basis transfer."""
+    if event.identifier is None or event.amount <= ZERO:
+        return None
+    if (rule := rules.get(event)) is None or rule.accounting_treatment is None:
+        return None
+    return _out_leg_treatment(
+        event=event,
+        rule=rule,
+        bucket_directions=event_buckets(event, treat_eth2_as_eth),
+    )
+
+
+def _is_informational_approval(event: HistoryBaseEntry) -> bool:
+    """Whether `event` is an informational approval that remains transparent to swap lookahead."""
+    return (
+        event.event_type == HistoryEventType.INFORMATIONAL and
+        event.event_subtype == HistoryEventSubType.APPROVE
+    )
+
+
+def _is_matching_swap_fee(
+        candidate: HistoryBaseEntry,
+        group_identifier: str,
+        out_type: HistoryEventType,
+) -> bool:
+    return (
+        candidate.group_identifier == group_identifier and
+        candidate.event_type == out_type and
+        candidate.event_subtype == HistoryEventSubType.FEE and
+        getattr(candidate, 'counterparty', None) != CPT_GAS
+    )
+
+
+def _append_valid_fee(
+        fee_events: list[HistoryBaseEntry],
+        candidate: HistoryBaseEntry,
+) -> None:
+    if candidate.identifier is not None and candidate.amount > ZERO:
+        fee_events.append(candidate)
+
+
+class IgnoredAwarePairLookup:
+    """Linear-time pair and swap-fee lookahead scoped per `group_identifier`.
+
+    Unrelated groups (whether ignored or non-ignored) are transparent so inserting or deleting
+    an unrelated event cannot alter whether an earlier swap or basis transfer pairs. Within a
+    group, informational approvals (regardless of ignore status) and ignored non-pair legs
+    (such as airdrops) are skipped while same-group ignored swap/fee legs remain visible so
+    ignored-group suppression can skip the whole group.
+    """
+
+    def __init__(
+            self,
+            events: Sequence[HistoryBaseEntry],
+            ignored_asset_ids: set[str],
+            treat_eth2_as_eth: bool,
+    ) -> None:
+        self._events = events
+        self._treat_eth2_as_eth = treat_eth2_as_eth
+        non_ignored_by_group: defaultdict[str, list[int]] = defaultdict(list)
+        ignored_pair_by_group: defaultdict[str, list[int]] = defaultdict(list)
+        ignored_fee_by_group: defaultdict[str, list[int]] = defaultdict(list)
+
+        for idx, ev in enumerate(events):
+            if _is_informational_approval(ev):
+                continue
+            if ev.asset.identifier in ignored_asset_ids:
+                if ev.event_subtype not in NON_PAIR_RECEIVE_SUBTYPES:
+                    ignored_pair_by_group[ev.group_identifier].append(idx)
+                if ev.event_subtype in RELEVANT_IGNORED_FEE_SUBTYPES:
+                    ignored_fee_by_group[ev.group_identifier].append(idx)
+            else:
+                non_ignored_by_group[ev.group_identifier].append(idx)
+
+        self._non_ignored_by_group: dict[str, list[int]] = dict(non_ignored_by_group)
+        self._ignored_pair_by_group: dict[str, list[int]] = dict(ignored_pair_by_group)
+        self._ignored_fee_by_group: dict[str, list[int]] = dict(ignored_fee_by_group)
+        self._pair_scan_cache: dict[
+            tuple[str, HistoryEventType, HistoryEventSubType, TxAccountingTreatment],
+            int,
+        ] = {}
+
+    def pair_candidate_idx(self, idx: int, treatment: TxAccountingTreatment) -> int:
+        """Index of the event that `events[idx]` may pair with under `treatment`."""
+        out_event = self._events[idx]
+        group_identifier = out_event.group_identifier
+        total = len(self._events)
+        if (non_ignored := self._non_ignored_by_group.get(group_identifier)) is None:
+            stop = total
+        else:
+            next_pos = bisect_right(non_ignored, idx)
+            stop = non_ignored[next_pos] if next_pos < len(non_ignored) else total
+        if (group_indices := self._ignored_pair_by_group.get(group_identifier)) is None:
+            return stop
+
+        cache_key = (group_identifier, out_event.event_type, out_event.event_subtype, treatment)
+        if (cached := self._pair_scan_cache.get(cache_key)) is not None and idx < cached <= stop:
+            return cached
+
+        result = stop
+        pos = bisect_right(group_indices, idx)
+        while pos < len(group_indices) and (cand_idx := group_indices[pos]) < stop:
+            candidate = self._events[cand_idx]
+            candidate_buckets = event_buckets(candidate, self._treat_eth2_as_eth)
+            if (
+                candidate.event_type == out_event.event_type and
+                candidate.event_subtype == out_event.event_subtype and
+                swap_leg_direction(candidate, candidate_buckets) == EventDirection.OUT
+            ):
+                result = cand_idx
+                break
+            if is_pair_receive_leg(
+                out_event=out_event,
+                candidate=candidate,
+                treatment=treatment,
+                candidate_buckets=candidate_buckets,
+            ):
+                result = cand_idx
+                break
+            pos += 1
+
+        self._pair_scan_cache[cache_key] = result
+        return result
+
+    def collect_swap_fee_events(self, out_idx: int, fee_idx: int) -> list[HistoryBaseEntry]:
+        """Collect fee events from `fee_idx` on, right after the (out, in) pair of a swap group.
+
+        Events from other groups, informational approvals (regardless of ignore status), and
+        unrelated ignored events in the same group are skipped, while ignored fee legs of the
+        swap remain visible so ignored-group suppression can skip the whole swap group.
+        """
+        out_event = self._events[out_idx]
+        group_identifier = out_event.group_identifier
+        out_type = out_event.event_type
+        total = len(self._events)
+        non_ignored: Sequence[int] = self._non_ignored_by_group.get(group_identifier, ())
+        group_fee_indices = self._ignored_fee_by_group.get(group_identifier)
+        fee_events: list[HistoryBaseEntry] = []
+        cursor = fee_idx
+        ni_pos = bisect_left(non_ignored, cursor)
+        while cursor < total:
+            stop = non_ignored[ni_pos] if ni_pos < len(non_ignored) else total
+            if group_fee_indices is not None and cursor < stop:
+                pos = bisect_left(group_fee_indices, cursor)
+                while pos < len(group_fee_indices) and (cand_idx := group_fee_indices[pos]) < stop:
+                    candidate = self._events[cand_idx]
+                    if candidate.event_type == out_type:
+                        if (
+                            candidate.event_subtype == HistoryEventSubType.FEE and
+                            getattr(candidate, 'counterparty', None) != CPT_GAS
+                        ):
+                            _append_valid_fee(fee_events, candidate)
+                        else:
+                            return fee_events
+                    pos += 1
+
+            if stop >= total:
+                break
+
+            candidate = self._events[stop]
+            if _is_matching_swap_fee(candidate, group_identifier, out_type):
+                _append_valid_fee(fee_events, candidate)
+                cursor = stop + 1
+                ni_pos += 1
+                continue
+            break
+
+        return fee_events
+
+
+def collect_swap_fee_events(
+        events: Sequence[HistoryBaseEntry],
+        out_idx: int,
+        fee_idx: int,
+) -> Sequence[HistoryBaseEntry]:
+    """Collect fee events from `fee_idx` on, right after the (out, in) pair of a swap group."""
+    out_event = events[out_idx]
+    group_identifier = out_event.group_identifier
+    out_type = out_event.event_type
+    fee_events: list[HistoryBaseEntry] = []
+    while fee_idx < len(events):
+        candidate = events[fee_idx]
+        if _is_informational_approval(candidate):
+            fee_idx += 1
+            continue
+        if not _is_matching_swap_fee(candidate, group_identifier, out_type):
+            break
+        _append_valid_fee(fee_events, candidate)
+        fee_idx += 1
+    return fee_events
+
+
+def resolve_pair_lookahead(
+        events: Sequence[HistoryBaseEntry],
+        idx: int,
+        rules: EventRuleLookup,
+        treat_eth2_as_eth: bool,
+        pair_lookup: IgnoredAwarePairLookup | None,
+) -> PairLookahead:
+    """Resolve the candidate pair index, paired event, and trailing swap fee events for `idx`."""
+    total_events = len(events)
+    event = events[idx]
+    pair_idx = idx + 1
+    pair_event: HistoryBaseEntry | None = None
+    swap_fee_events: Sequence[HistoryBaseEntry] = ()
+    if (
+        start_treatment := can_start_pair(
+            event=event,
+            rules=rules,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+        )
+    ) is not None:
+        if pair_lookup is not None:
+            pair_idx = pair_lookup.pair_candidate_idx(idx, treatment=start_treatment)
+        else:
+            while pair_idx < total_events and _is_informational_approval(events[pair_idx]):
+                pair_idx += 1
+        pair_event = events[pair_idx] if pair_idx < total_events else None
+        if (
+            start_treatment != TxAccountingTreatment.BASIS_TRANSFER and
+            pair_event is not None and
+            pair_idx + 1 < total_events and
+            is_pair_receive_leg(
+                out_event=event,
+                candidate=pair_event,
+                treatment=start_treatment,
+                candidate_buckets=event_buckets(pair_event, treat_eth2_as_eth),
+            )
+        ):
+            if pair_lookup is not None:
+                swap_fee_events = pair_lookup.collect_swap_fee_events(
+                    out_idx=idx,
+                    fee_idx=pair_idx + 1,
+                )
+            else:
+                swap_fee_events = collect_swap_fee_events(
+                    events=events,
+                    out_idx=idx,
+                    fee_idx=pair_idx + 1,
+                )
+
+    return PairLookahead(
+        pair_idx=pair_idx,
+        pair_event=pair_event,
+        swap_fee_events=swap_fee_events,
+    )

@@ -2,6 +2,7 @@ import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments'
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { createDecodingComparison } from '@test/fixtures/decoding-comparison';
 import { mount, type VueWrapper } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, nextTick, type VNode } from 'vue';
 import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
@@ -34,6 +35,7 @@ function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
     asset: 'ETH',
     autoRemediationAttempts: [],
     createdAt: 1710000100,
+    eventIdentifier: 123,
     groupIdentifier: 'grp-1',
     id: 1,
     kind: IssueKind.NEGATIVE_BALANCE,
@@ -60,7 +62,7 @@ function createWrapper(
 ): VueWrapper<InstanceType<typeof DataIssueDetailDrawer>> {
   return mount(DataIssueDetailDrawer, {
     global: {
-      plugins: [createRuiPlugin({})],
+      plugins: [createPinia(), createRuiPlugin({})],
       stubs: {
         AssetDetails: true,
         CounterpartyDisplay: true,
@@ -89,6 +91,7 @@ function createWrapper(
 
 describe('dataIssueDetailDrawer', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     vi.clearAllMocks();
   });
 
@@ -356,5 +359,85 @@ describe('dataIssueDetailDrawer', () => {
     const wrapper = createWrapper(createIssue({ asset: 'ETH' }));
 
     expect(wrapper.find('[data-testid="data-issue-spam-estimate"]').exists()).toBe(false);
+  });
+
+  it('should render the manual confirmation audit section and emit reopen for confirmed issues', async () => {
+    const wrapper = createWrapper(createIssue({
+      id: 9,
+      kind: IssueKind.MISSING_COST_BASIS,
+      payload: {
+        coveredAmount: '0',
+        eventIdentifier: 123,
+        fallbackBasis: '0',
+        groupIdentifier: 'grp-1',
+        requestedAmount: '2',
+        resolution: { disposition: 'confirm_zero_basis', manual: true, note: 'airdropped' },
+        uncoveredAmount: '2',
+      },
+      resolvedAt: 1710000500,
+      state: IssueState.RESOLVED,
+    }));
+
+    expect(wrapper.find('[data-testid="data-issue-confirmed-audit"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="data-issue-confirmed-disposition"]').text()).toBe('data_issues.disposition.confirm_zero_basis');
+    expect(wrapper.find('[data-testid="data-issue-confirmed-audit"]').text()).toContain('airdropped');
+
+    await wrapper.find('[data-testid="data-issue-detail-reopen"]').trigger('click');
+    expect(wrapper.emitted('reopen')?.[0]).toStrictEqual([9]);
+  });
+
+  it('should not show the reopen button while an issue is still open', () => {
+    const wrapper = createWrapper(createIssue({ state: IssueState.OPEN }));
+
+    expect(wrapper.find('[data-testid="data-issue-detail-reopen"]').exists()).toBe(false);
+  });
+
+  it('should not duplicate Match in history or footer Retry in the unmatched exchange transfer drawer', () => {
+    const wrapper = createWrapper(createIssue({
+      eventIdentifier: 40,
+      kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+      payload: { amount: '500', eventIdentifier: 40, groupIdentifier: 'g-4', subtype: 'spend' },
+      state: IssueState.OPEN,
+    }));
+
+    expect(wrapper.find('[data-testid="data-issue-inline-auto_match_exchange_transfer"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="data-issue-inline-match_transfer"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="data-issue-related-event"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="data-issue-detail-retry"]').exists()).toBe(false);
+  });
+
+  it('should render recorded payload entries for unknown kinds while omitting resolution metadata', () => {
+    const wrapper = createWrapper(createIssue({
+      kind: 'tracked_address_transfer',
+      payload: {
+        fromAddress: '0x1234',
+        metadata: { hop: 2 },
+        resolution: { note: 'handled' },
+        txCount: 3,
+      },
+    }));
+
+    const payloadList = wrapper.get('[data-testid="data-issue-fallback-payload"]');
+    expect(payloadList.text()).toContain('From address');
+    expect(payloadList.text()).toContain('0x1234');
+    expect(payloadList.text()).toContain('Metadata');
+    expect(payloadList.text()).toContain('{"hop":2}');
+    expect(payloadList.text()).toContain('Tx count');
+    expect(payloadList.text()).toContain('3');
+    expect(payloadList.text()).not.toContain('Resolution');
+  });
+
+  it('should omit the fallback payload list when an unknown kind has no displayable payload or when a describer matched', () => {
+    const emptyUnknown = createWrapper(createIssue({
+      kind: 'tracked_address_transfer',
+      payload: { resolution: { note: 'only resolution' } },
+    }));
+    expect(emptyUnknown.find('[data-testid="data-issue-fallback-payload"]').exists()).toBe(false);
+
+    const knownDescribed = createWrapper(createIssue({
+      kind: IssueKind.UNMATCHED_BRIDGE,
+      payload: { direction: 'deposit', eventIdentifier: 123, groupIdentifier: 'grp-1' },
+    }));
+    expect(knownDescribed.find('[data-testid="data-issue-fallback-payload"]').exists()).toBe(false);
   });
 });

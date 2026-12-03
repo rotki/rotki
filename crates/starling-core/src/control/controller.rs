@@ -1180,6 +1180,7 @@ mod tests {
             mcp_autostart: false,
             api_host: "127.0.0.1".to_string(),
             api_cors: "http://localhost:*/*".to_string(),
+            loopback_hosts_only: false,
             log_level: "critical".to_string(),
             log_from_other_modules: false,
             max_logfiles_num: None,

@@ -26,6 +26,7 @@ export function emptyCounts(): StateCounts {
 export const useDataIssuesInboxStore = defineStore('history/data-issues-inbox', () => {
   const counts = ref<StateCounts>(emptyCounts());
   const baselineTotal = ref<number>(0);
+  const confirmedCount = ref<number>(0);
   /** The last summary refresh failed, so the counts are the previous ones and a 0 is not all clear. */
   const summaryFailed = ref<boolean>(false);
   /** Counter bumped whenever issues change outside the inbox (e.g. marking tokens as spam). */
@@ -50,9 +51,10 @@ export const useDataIssuesInboxStore = defineStore('history/data-issues-inbox', 
     set(activeReloadListeners, Math.max(0, get(activeReloadListeners) - 1));
   }
 
-  function setSummary(newCounts: StateCounts, baseline: number): void {
+  function setSummary(newCounts: StateCounts, baseline: number, confirmed = 0): void {
     set(counts, newCounts);
     set(baselineTotal, baseline);
+    set(confirmedCount, confirmed);
     set(summaryFailed, false);
   }
 
@@ -82,6 +84,7 @@ export const useDataIssuesInboxStore = defineStore('history/data-issues-inbox', 
     actionableCount,
     activeReloadListeners,
     baselineTotal,
+    confirmedCount,
     counts,
     decrementReloadListeners,
     dismissInlinePanels,

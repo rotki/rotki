@@ -1863,7 +1863,7 @@ Trigger an async task
 
           {"task": "historical_balance_processing"}
 
-        :reqjson str task: Name of the task to run. Valid values are ``historical_balance_processing``, ``current_balance_detection``, ``asset_movement_matching`` and ``bridge_matching``. Both matching tasks require the premium capability ``asset_movement_matching``. ``current_balance_detection`` compares the balances derived from history events with the chain balances cached by the last balance refresh and records a data issue for each mismatch. Chains and addresses skipped through ``disabled_chain_queries`` are not compared, and neither are balances with an event newer than the last refresh of their chain. The request returns only once the comparison has finished, and a ``current_balance_detection_completed`` websocket message is sent when it ends. Starting ``historical_balance_processing`` cancels a running current balance detection, since the detection must not read the balances that processing rewrites.
+        :reqjson str task: Name of the task to run. Valid values are ``historical_balance_processing``, ``cost_basis_reprocessing``, ``current_balance_detection``, ``asset_movement_matching`` and ``bridge_matching``. Both matching tasks require the premium capability ``asset_movement_matching``. ``cost_basis_reprocessing`` wipes materialized cost basis and triggers reprocessing, skipping the historical balance calculation when balances are already fresh (otherwise running it first), and reuses the ``historical_balance_processing_completed`` websocket message. ``current_balance_detection`` compares the balances derived from history events with the chain balances cached by the last balance refresh and records a data issue for each mismatch. Chains and addresses skipped through ``disabled_chain_queries`` are not compared, and neither are balances with an event newer than the last refresh of their chain. The request returns only once the comparison has finished, and a ``current_balance_detection_completed`` websocket message is sent when it ends. Starting ``historical_balance_processing`` or ``cost_basis_reprocessing`` cancels a running current balance detection, since the detection must not read the balances that processing rewrites.
 
       **Example Response:**
 
@@ -1878,11 +1878,11 @@ Trigger an async task
             "status_code": 200
           }
 
-        :resjson bool result: True on success. For ``historical_balance_processing`` it is true when a run started or one is already running, so a ``historical_balance_processing_completed`` websocket message will follow, and false when nothing started because a profit and loss report is gathering history events.
+        :resjson bool result: True on success. For ``historical_balance_processing`` and ``cost_basis_reprocessing`` it is true when a run started or one is already running (in which case ``cost_basis_reprocessing`` still wipes materialized cost basis so the scheduler reprocesses it next), so a ``historical_balance_processing_completed`` websocket message will follow, and false when nothing started because a profit and loss report is gathering history events.
         :statuscode 200: Task started successfully
         :statuscode 401: User is not logged in
         :statuscode 403: Task is not available for the current premium tier
-        :statuscode 404: ``current_balance_detection`` was requested but the accounting update is disabled
+        :statuscode 404: ``cost_basis_reprocessing`` or ``current_balance_detection`` was requested but the accounting update is disabled
         :statuscode 409: ``current_balance_detection`` could not start, because historical balance processing has not completed yet or history work, processing or another detection is running, or it was cancelled before finishing, for example by a historical balance processing run
         :statuscode 500: Internal Rotki error. For ``current_balance_detection`` also returned when the detection failed
 
@@ -14488,12 +14488,22 @@ Realized PnL of history events
               "total_realized_pnl": "1520.5",
               "total_taxfree_pnl": "0",
               "num_unpriced_events": 0,
+              "num_unruled_events": 0,
               "breakdown": [
                   {"group_key": "BTC", "realized_pnl": "1020.5", "taxfree_pnl": "0", "basis_removed": "30000", "num_events": 2, "num_unpriced_events": 0},
                   {"group_key": "ETH", "realized_pnl": "500", "taxfree_pnl": "0", "basis_removed": "1000", "num_events": 1, "num_unpriced_events": 0}
               ],
               "stale": false,
-              "method": "fifo"
+              "method": "fifo",
+              "report_readiness": {
+                  "ready": true,
+                  "stale": false,
+                  "open_issues_count": 0,
+                  "open_issues_by_kind": {},
+                  "num_unpriced_events": 0,
+                  "num_unruled_events": 0,
+                  "evaluated_through_ts": 1704067199000
+              }
           },
           "message": ""
       }
@@ -14501,9 +14511,11 @@ Realized PnL of history events
    :resjson string total_realized_pnl: The sum of the taxable realized PnL of all matching priced events.
    :resjson string total_taxfree_pnl: The sum of the tax-free realized PnL of all matching priced events (e.g. gains on lots held past ``taxfree_after_period``).
    :resjson int num_unpriced_events: The number of matching taxable events (spends and taxable acquisitions) whose realized PnL is unknown because no historical price was available.
+   :resjson int num_unruled_events: The number of distinct matching lot-affecting events that have no accounting rule, excluding internal transfers, asset movements, ETH2 staking events, and swap or basis-transfer companion legs whose group already has a treatment rule.
    :resjson list breakdown: One entry per group, ordered by ``group_key``. Empty if no event matches. ``group_key`` is the value of the grouping, e.g. the asset identifier or ``"2023-05"`` for a month, and is null when no grouping was requested or when the bucket has no value for it, e.g. no protocol. ``realized_pnl`` is the taxable PnL, ``taxfree_pnl`` the tax-free PnL, ``basis_removed`` the cost basis of what was spent, ``num_events`` the number of events in the group, and ``num_unpriced_events`` how many of those had no price for their realized PnL.
    :resjson bool stale: True if the cost basis has not been processed yet or is waiting to be processed again, in which case the amounts may be incomplete.
    :resjson string method: The cost basis method of the amounts.
+   :resjson dict report_readiness: Readiness summary for generating a PnL report over the requested filter. ``ready`` is ``true`` when ``stale`` is ``false`` and ``open_issues_count`` is ``0``. ``stale`` mirrors the top-level ``stale`` flag. ``open_issues_count`` is the total count of non-terminal (``open``, ``auto_remediating``, ``unresolved``) data issues within the evaluated scope (``ts_start <= evaluated_through_ts`` when ``to_timestamp`` is set, ignoring ``from_timestamp``, and scoped by any ``asset``, ``location`` / ``location_scope`` / ``excluded_locations``, and ``location_labels`` filters on the request), and ``open_issues_by_kind`` maps each issue kind with a non-zero count to its count. ``num_unpriced_events`` and ``num_unruled_events`` mirror the top-level counts. ``evaluated_through_ts`` is the upper timestamp bound of the request in milliseconds, or ``null`` when unbounded.
 
    :statuscode 200: The realized PnL was returned successfully.
    :statuscode 400: Provided JSON is in some way malformed.
@@ -16143,9 +16155,36 @@ Managing calendar reminders
 Data Issues
 ==============================
 
-  Data issue response objects include a ``group_identifier`` for navigating to the history event
-  group associated with the issue. It is ``null`` only for ``current_balance_mismatch`` issues,
-  which are bucket-scoped and do not reference a history event.
+  All data issues endpoints require the experimental accounting update and return ``404`` when it
+  is disabled.
+
+  Data issue response objects include ``event_identifier`` and ``group_identifier`` for navigating
+  to the history event and event group associated with the issue. Both are ``null`` for
+  ``current_balance_mismatch`` issues, which are bucket-scoped and do not reference a history event.
+  They also include ``suggested_actions``, a dynamically computed ordered list of machine-readable
+  remediation hints (empty for terminal ``resolved`` or ``dismissed`` issues); each entry contains
+  ``action``, ``params``, ``endpoint``, and ``requires_input``.
+
+  Supported issue ``kind`` values are:
+
+  * ``current_balance_mismatch``: Derived bucket balance differs from the observed current balance.
+  * ``incomplete_swap``: Swap group missing a valid counterpart leg or containing an excluded leg.
+    Payload includes ``group_identifier``, ``event_identifiers``, ``present_legs``,
+    ``missing_or_excluded_reason`` (``ignored_asset``, ``ignored_action``, or
+    ``missing_counterpart_leg``), and ``excluded_assets``.
+  * ``invalid_event_amount``: History event has an invalid or negative amount.
+  * ``missing_cost_basis``: Spend or transfer whose quantity exceeded available lots. Payload
+    includes ``group_identifier``, ``requested_amount``, ``covered_amount``, ``uncovered_amount``,
+    and ``fallback_basis`` (``"0"``).
+  * ``missing_price``: Priced cost-basis event whose asset lacked a historical price. Payload
+    includes ``group_identifier``, ``to_asset``, ``amount``, and ``direction`` (``receive``,
+    ``spend``, ``fee``, or ``swap``).
+  * ``negative_balance``: Derived bucket balance went negative at a history event.
+  * ``rebasing_token``: Rebasing token bucket requiring historical balance reprocessing.
+  * ``unmatched_bridge``: Bridge transaction leg with no matched counterpart.
+  * ``unmatched_exchange_transfer``: Exchange transfer movement with no matched counterpart link.
+    Payload includes ``group_identifier``, ``subtype`` (``spend`` or ``receive``), ``amount``, and
+    optional ``tx_ref`` and ``address``.
 
   .. http:get:: /api/(version)/data_issues
 
@@ -16176,9 +16215,10 @@ Data Issues
             "location_label": "0x0000000000000000000000000000000000000001",
             "protocol": null,
             "asset": "ETH",
+            "event_identifier": 42,
             "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
-            "ts_start": 1710000000,
-            "ts_end": 1710000000,
+            "ts_start": 1710000000000,
+            "ts_end": 1710000000000,
             "severity": "warning",
             "state": "open",
             "auto_remediation_attempts": [],
@@ -16187,6 +16227,7 @@ Data Issues
               "in_memory_negative_amount": "-1",
               "derived_balance_before_event": "0"
             },
+            "suggested_actions": [],
             "created_at": 1710000100,
             "resolved_at": null
           }],
@@ -16196,18 +16237,23 @@ Data Issues
         "message": ""
       }
 
-    :query state: Optional comma separated or repeated list of states.
-    :query kind: Optional comma separated or repeated list of issue kinds.
+    :query state: Optional comma separated or repeated list of states (``open``, ``auto_remediating``, ``unresolved``, ``resolved``, ``dismissed``). Ignored when ``manual_only`` is ``true``.
+    :query kind: Optional comma separated or repeated list of issue kinds (``current_balance_mismatch``, ``incomplete_swap``, ``invalid_event_amount``, ``missing_cost_basis``, ``missing_price``, ``negative_balance``, ``rebasing_token``, ``unmatched_bridge``, ``unmatched_exchange_transfer``).
     :query location: Optional location filter.
     :query location_scope: Optional. How ``location`` matches. ``exact`` (default) matches only the given location. ``subtree`` also matches every location below it in the location tree, so ``{"location": "banks", "location_scope": "subtree"}`` matches every bank. The subtree of ``total`` is every location.
     :query location_label: Optional account/location label filter.
     :query asset: Optional asset identifier filter.
-    :query from_timestamp: Optional lower bound for issue time range overlap.
-    :query to_timestamp: Optional upper bound for issue time range overlap.
+    :query manual_only: Optional boolean (default ``false``). When ``true``, returns only ``resolved`` issues that were manually resolved (``payload.resolution.manual`` is ``true``), overriding any ``state`` filter.
+    :query from_timestamp: Optional lower bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_end``, which is stored and returned in milliseconds).
+    :query to_timestamp: Optional upper bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_start``, which is stored and returned in milliseconds).
     :query limit: Optional pagination limit.
     :query offset: Optional pagination offset.
-    :resjson list entries: Matching data issues, with parsed ``payload`` and expanded ``auto_remediation_attempts``.
+    :resjson list entries: Matching data issues, with parsed ``payload``, expanded ``auto_remediation_attempts``, and computed ``suggested_actions``.
+    :resjson int entries.event_identifier: Identifier of the history event referenced by the issue, or ``null`` for bucket-scoped issues such as ``current_balance_mismatch``.
     :resjson string entries.group_identifier: Group identifier of the history event referenced by the issue. ``null`` for ``current_balance_mismatch`` issues.
+    :resjson int entries.ts_start: Start of the issue time range as a Unix timestamp in milliseconds.
+    :resjson int entries.ts_end: End of the issue time range as a Unix timestamp in milliseconds.
+    :resjson list entries.suggested_actions: Ordered list of machine-readable remediation hints (``action``, ``params``, ``endpoint``, ``requires_input``). Empty for ``resolved`` and ``dismissed`` issues.
     :resjson int entries_found: Total matching entries before pagination.
     :resjson int entries_limit: The number of entries the user is allowed to query. Always ``-1`` because this endpoint is unlimited.
     :statuscode 200: Query was successful.
@@ -16216,7 +16262,8 @@ Data Issues
 
   .. http:get:: /api/(version)/data_issues/(issue_id)
 
-    Returns a single data issue with parsed ``payload`` and expanded ``auto_remediation_attempts``.
+    Returns a single data issue with parsed ``payload``, expanded ``auto_remediation_attempts``,
+    and computed ``suggested_actions``.
 
     **Example Request**:
 
@@ -16241,9 +16288,10 @@ Data Issues
           "location_label": "0x0000000000000000000000000000000000000001",
           "protocol": null,
           "asset": "ETH",
+          "event_identifier": 42,
           "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
-          "ts_start": 1710000000,
-          "ts_end": 1710000000,
+          "ts_start": 1710000000000,
+          "ts_end": 1710000000000,
           "severity": "warning",
           "state": "auto_remediating",
           "auto_remediation_attempts": [{"strategy": "reprocess_event", "success": false}],
@@ -16252,6 +16300,7 @@ Data Issues
             "in_memory_negative_amount": "-1",
             "derived_balance_before_event": "0"
           },
+          "suggested_actions": [],
           "created_at": 1710000100,
           "resolved_at": null
         },
@@ -16290,9 +16339,10 @@ Data Issues
           "location_label": "0x0000000000000000000000000000000000000001",
           "protocol": null,
           "asset": "ETH",
+          "event_identifier": 42,
           "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
-          "ts_start": 1710000000,
-          "ts_end": 1710000000,
+          "ts_start": 1710000000000,
+          "ts_end": 1710000000000,
           "severity": "warning",
           "auto_remediation_attempts": [],
           "payload": {
@@ -16300,6 +16350,7 @@ Data Issues
             "in_memory_negative_amount": "-1",
             "derived_balance_before_event": "0"
           },
+          "suggested_actions": [],
           "created_at": 1710000100,
           "resolved_at": null
         },
@@ -16312,7 +16363,8 @@ Data Issues
 
   .. http:patch:: /api/(version)/data_issues/(issue_id)/resolve_manually
 
-    Marks a data issue as manually resolved.
+    Marks a data issue as manually resolved, optionally recording a resolution ``note`` and a
+    structured ``disposition``.
 
     **Example Request**:
 
@@ -16322,7 +16374,7 @@ Data Issues
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"note": "Fixed the source event manually"}
+      {"disposition": "confirm_zero_basis", "note": "Confirmed zero acquisition cost"}
 
     **Example Response**:
 
@@ -16335,22 +16387,31 @@ Data Issues
         "result": {
           "id": 1,
           "state": "resolved",
-          "kind": "negative_balance",
+          "kind": "missing_cost_basis",
           "location": "ethereum",
           "location_label": "0x0000000000000000000000000000000000000001",
           "protocol": null,
           "asset": "ETH",
+          "event_identifier": 42,
           "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
-          "ts_start": 1710000000,
-          "ts_end": 1710000000,
+          "ts_start": 1710000000000,
+          "ts_end": 1710000000000,
           "severity": "warning",
           "auto_remediation_attempts": [],
           "payload": {
             "event_identifier": 42,
-            "in_memory_negative_amount": "-1",
-            "derived_balance_before_event": "0",
-            "resolution": {"manual": true, "note": "Fixed the source event manually"}
+            "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
+            "requested_amount": "1",
+            "covered_amount": "0",
+            "uncovered_amount": "1",
+            "fallback_basis": "0",
+            "resolution": {
+              "manual": true,
+              "disposition": "confirm_zero_basis",
+              "note": "Confirmed zero acquisition cost"
+            }
           },
+          "suggested_actions": [],
           "created_at": 1710000100,
           "resolved_at": 1710000200
         },
@@ -16358,16 +16419,101 @@ Data Issues
       }
 
     :reqjson string note: Optional resolution note.
+    :reqjson string disposition: Optional structured resolution disposition. Supported values are ``"confirm_zero_basis"`` (valid only for ``missing_cost_basis`` issues) and ``"dismiss_as_standalone"`` (valid only for ``incomplete_swap`` issues, marking cost basis stale from ``ts_start`` so the leg is reprocessed as standalone). Recorded under ``payload.resolution.disposition``.
     :statuscode 200: Issue was manually resolved.
-    :statuscode 400: Validation error.
+    :statuscode 400: Validation error (including an unknown ``disposition``).
     :statuscode 401: No user is currently logged in.
     :statuscode 404: The issue id does not exist.
-    :statuscode 409: The issue cannot be resolved from its current state.
+    :statuscode 409: The issue cannot be resolved from its current state (for example ``dismissed``) or ``disposition`` is not valid for the issue kind.
+
+  .. http:patch:: /api/(version)/data_issues/(issue_id)/reopen
+
+    Reopens a previously ``resolved`` or ``dismissed`` data issue, transitioning it back to
+    ``open``, clearing ``payload.resolution``, and resetting ``resolved_at`` to ``null``. Marks
+    cost basis stale from ``ts_start`` when reopening an auto-resolved or dismissed cost-basis
+    issue or an ``incomplete_swap`` issue resolved with ``dismiss_as_standalone``.
+
+    **Example Request**:
+
+    .. sourcecode:: http
+
+      PATCH /api/1/data_issues/1/reopen HTTP/1.1
+      Host: localhost:5042
+      Accept: application/json
+
+    **Example Response**:
+
+    .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+        "result": {
+          "id": 1,
+          "state": "open",
+          "kind": "missing_cost_basis",
+          "location": "ethereum",
+          "location_label": "0x0000000000000000000000000000000000000001",
+          "protocol": null,
+          "asset": "ETH",
+          "event_identifier": 42,
+          "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
+          "ts_start": 1710000000000,
+          "ts_end": 1710000000000,
+          "severity": "warning",
+          "auto_remediation_attempts": [],
+          "payload": {
+            "event_identifier": 42,
+            "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
+            "requested_amount": "1",
+            "covered_amount": "0",
+            "uncovered_amount": "1",
+            "fallback_basis": "0"
+          },
+          "suggested_actions": [
+            {
+              "action": "add_acquisition",
+              "params": {
+                "asset": "ETH",
+                "amount": "1",
+                "timestamp": 1710000000000,
+                "location": "ethereum",
+                "location_label": "0x0000000000000000000000000000000000000001"
+              },
+              "endpoint": "PUT /api/1/history/events",
+              "requires_input": ["entry_type", "sequence_index", "timestamp", "event_type", "event_subtype", "amount"]
+            },
+            {
+              "action": "match_transfer",
+              "params": {"external": false},
+              "endpoint": "PUT /api/1/history/events/match/asset_movements",
+              "requires_input": ["asset_movement", "matched_events"]
+            },
+            {
+              "action": "confirm_zero_basis",
+              "params": {"disposition": "confirm_zero_basis"},
+              "endpoint": "PATCH /api/1/data_issues/1/resolve_manually",
+              "requires_input": []
+            }
+          ],
+          "created_at": 1710000100,
+          "resolved_at": null
+        },
+        "message": ""
+      }
+
+    :statuscode 200: Issue was reopened.
+    :statuscode 401: No user is currently logged in.
+    :statuscode 404: The issue id does not exist.
+    :statuscode 409: The issue cannot be reopened from its current state (only ``resolved`` or ``dismissed`` issues can be reopened).
 
   .. http:post:: /api/(version)/data_issues/(issue_id)/retry_auto_remediation
 
-    Transitions a data issue back to ``open`` so the remediation pipeline can retry it. This is
-    idempotent for issues that are already ``open`` or ``auto_remediating``.
+    Transitions an ``open`` or ``unresolved`` data issue to ``auto_remediating`` and schedules its
+    background remediation task. Supported for ``rebasing_token`` (reprocesses historical balances
+    from ``ts_start``) and ``unmatched_exchange_transfer`` (runs CEX transfer matching and
+    verification for the issue). Idempotent for issues that are already ``auto_remediating``.
 
     **Example Request**:
 
@@ -16387,22 +16533,44 @@ Data Issues
       {
         "result": {
           "id": 1,
-          "state": "open",
-          "kind": "negative_balance",
-          "location": "ethereum",
-          "location_label": "0x0000000000000000000000000000000000000001",
+          "state": "auto_remediating",
+          "kind": "unmatched_exchange_transfer",
+          "location": "kraken",
+          "location_label": "main",
           "protocol": null,
           "asset": "ETH",
-          "group_identifier": "10x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
-          "ts_start": 1710000000,
-          "ts_end": 1710000000,
+          "event_identifier": 42,
+          "group_identifier": "kraken-withdrawal-1",
+          "ts_start": 1710000000000,
+          "ts_end": 1710000000000,
           "severity": "warning",
           "auto_remediation_attempts": [],
           "payload": {
             "event_identifier": 42,
-            "in_memory_negative_amount": "-1",
-            "derived_balance_before_event": "0"
+            "group_identifier": "kraken-withdrawal-1",
+            "subtype": "spend",
+            "amount": "1.5"
           },
+          "suggested_actions": [
+            {
+              "action": "auto_match_exchange_transfer",
+              "params": {},
+              "endpoint": "POST /api/1/data_issues/1/retry_auto_remediation",
+              "requires_input": []
+            },
+            {
+              "action": "manual_match_event",
+              "params": {"asset_movement": 42, "external": false},
+              "endpoint": "PUT /api/1/history/events/match/asset_movements",
+              "requires_input": ["matched_events"]
+            },
+            {
+              "action": "resolve_as_external",
+              "params": {"asset_movement": 42, "matched_events": [], "external": true},
+              "endpoint": "PUT /api/1/history/events/match/asset_movements",
+              "requires_input": []
+            }
+          ],
           "created_at": 1710000100,
           "resolved_at": null
         },
@@ -16412,7 +16580,7 @@ Data Issues
     :statuscode 200: Retry was queued or was already pending.
     :statuscode 401: No user is currently logged in.
     :statuscode 404: The issue id does not exist.
-    :statuscode 409: The issue cannot be retried from its current state.
+    :statuscode 409: Auto-remediation is not supported for the issue kind, the issue is in a terminal state, logout is in progress, or balance/remediation processing is already running.
 
 Accounting Diagnosis
 ====================
@@ -16501,25 +16669,30 @@ All of them require the accounting update feature and return 404 when it is disa
 
   .. http:get:: /api/(version)/data_issues/diagnostics/issues
 
-    Lists data issues like ``GET /data_issues``, accepting the same filters, in a compact form.
-    ``groups`` gathers issues raised on the same transaction; that they share a cause is a
-    hypothesis (``"shared_cause": "hypothesis"``). A ``current_balance_mismatch`` entry says
-    whether it is ``observed_only``, a holding the account has no history of at all, and
-    ``asset_signals`` flags the listed assets whose metadata looks deceptive.
+    Lists data issues like ``GET /data_issues``, accepting the same filters, in a compact form
+    (including ``event_identifier`` and ``suggested_actions`` on each entry). ``groups`` gathers
+    issues raised on the same transaction; that they share a cause is a hypothesis
+    (``"shared_cause": "hypothesis"``). A ``current_balance_mismatch`` entry says whether it is
+    ``observed_only``, a holding the account has no history of at all, and ``asset_signals`` flags
+    the listed assets whose metadata looks deceptive.
 
     :statuscode 200: Issues returned, as ``{"entries": [...], "entries_found": 2, "asset_signals": {}, "groups": [{"group_identifier": "...", "issue_ids": [1, 2], "shared_cause": "hypothesis"}]}``.
     :statuscode 401: No user is currently logged in.
 
   .. http:get:: /api/(version)/data_issues/(issue_id)/explanation
 
-    Explains one issue. ``facts`` holds what the evidence establishes (for a negative balance
-    ``derived_balance_before_event``, ``balance_after_event``, ``shortfall`` and
-    ``bucket_stopped_at_this_event``), ``hypotheses`` possible causes with their ``basis``
-    (``missing_inflow_history``, ``decimal_residue``, ``customized_transaction`` …),
+    Explains one issue. ``facts`` holds what the evidence establishes (for example, for a negative
+    balance ``derived_balance_before_event``, ``balance_after_event``, ``shortfall`` and
+    ``bucket_stopped_at_this_event``, and for cost-basis issues their respective payload fields:
+    ``to_asset``, ``amount`` and ``direction``; ``requested_amount``, ``covered_amount``,
+    ``uncovered_amount`` and ``fallback_basis``; ``event_identifiers``, ``present_legs``,
+    ``missing_or_excluded_reason`` and ``excluded_assets``; or ``subtype``, ``amount``,
+    ``tx_ref`` and ``address``), ``hypotheses`` possible causes with their
+    ``basis`` (``missing_inflow_history``, ``decimal_residue``, ``customized_transaction`` …),
     ``confirmed_conflicts`` contradictions between the issue and the bucket's real state (for
     example ``closed_issue_but_bucket_still_stopped``), plus ``trigger_event``,
     ``same_transaction_effects_on_bucket``, ``affected_later_history``,
-    ``missing_prerequisites``, ``remediation_history`` and ``next_actions``.
+    ``missing_prerequisites``, ``remediation_history``, ``suggested_actions`` and ``next_actions``.
 
     :statuscode 200: Explanation returned.
     :statuscode 401: No user is currently logged in.

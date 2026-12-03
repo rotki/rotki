@@ -197,6 +197,7 @@ mod tests {
             max_size_in_mb: 50,
             log_level: RotkiLogLevel::Info,
             api_cors: vec![],
+            api_loopback_hosts_only: false,
         })
         .is_none());
         let output = tempfile::NamedTempFile::new().unwrap();

@@ -33,10 +33,13 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.locations.constants import (
     LOCATION_BINANCE,
     LOCATION_ETHEREUM,
+    LOCATION_EXTERNAL,
+    LOCATION_KRAK,
     LOCATION_KRAKEN,
 )
 from rotkehlchen.tasks.data_issues import (
     REDECODE_CUSTOMIZED_TRANSACTIONS,
+    retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
 from rotkehlchen.tasks.events import get_unmatched_asset_movements, match_asset_movements
@@ -48,6 +51,7 @@ from rotkehlchen.types import (
     ChecksumEvmAddress,
     EventMetricKey,
     EvmTransaction,
+    Price,
     Timestamp,
     TimestampMS,
 )
@@ -56,6 +60,7 @@ from rotkehlchen.utils.misc import ts_now_in_ms
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.data_issues.types import DataIssue
+    from rotkehlchen.locations.types import LocationIdentifier
 
 pytestmark = [
     pytest.mark.accounting_update,
@@ -1406,6 +1411,266 @@ def test_single_match_affects_multiple_issues_in_same_bucket(database: DBHandler
     resolved_mismatch = manager.get_issue(mismatch_id)
     assert resolved_mismatch.state == IssueState.RESOLVED
     assert _attributions(resolved_mismatch) == [
+        'reprocessing_pending',
+        ATTRIBUTION_MATCHED_WITHDRAWAL,
+    ]
+
+
+def test_unmatched_exchange_transfer_issue_auto_remediated_and_resolved(
+        database: DBHandler,
+) -> None:
+    """UNMATCHED_EXCHANGE_TRANSFER issues are matched directly by CexOnchainMatchingStrategy and
+    verified as RESOLVED once the ASSET_MOVEMENT_MATCH link is written."""
+    _nb_issue, _onchain_event_id = _add_kraken_withdrawal_issue(database)
+    unmatched_movements, _ = get_unmatched_asset_movements(database)
+    movement = unmatched_movements[0]
+    assert movement.identifier is not None
+    manager = DataIssuesManager(database)
+    uet_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': movement.identifier,
+            'group_identifier': movement.group_identifier,
+            'subtype': 'spend',
+            'amount': '1',
+        },
+        ts_start=movement.timestamp,
+        ts_end=movement.timestamp,
+    )
+    issue, scheduled = manager.retry_auto_remediation(uet_id)
+    assert scheduled is True
+    assert issue.state == IssueState.AUTO_REMEDIATING
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.return_value = Price(FVal(2000))
+        retry_unmatched_exchange_transfer_issue(
+            database=database,
+            chains_aggregator=MagicMock(),
+            issue_id=uet_id,
+        )
+    resolved = manager.get_issue(uet_id)
+    assert resolved.state == IssueState.RESOLVED
+    assert _attributions(resolved) == [
+        'reprocessing_pending',
+        ATTRIBUTION_MATCHED_WITHDRAWAL,
+    ]
+
+
+def test_retry_unmatched_exchange_transfer_recovers_from_cancellation(database: DBHandler) -> None:
+    """If remediation raises TaskCancelledError or an unexpected error, the issue transitions
+    from AUTO_REMEDIATING -> UNRESOLVED instead of sticking in AUTO_REMEDIATING."""
+    manager = DataIssuesManager(database)
+    uet_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': 999,
+            'group_identifier': 'kraken-cancel',
+            'subtype': 'spend',
+            'amount': '1',
+        },
+        ts_start=ONCHAIN_TS,
+        ts_end=ONCHAIN_TS,
+    )
+    manager.retry_auto_remediation(uet_id)
+
+    with (
+        patch(
+            'rotkehlchen.tasks.data_issues.CexOnchainMatchingStrategy',
+            side_effect=TaskCancelledError('cancelled'),
+        ),
+        pytest.raises(TaskCancelledError),
+    ):
+        retry_unmatched_exchange_transfer_issue(
+            database=database,
+            chains_aggregator=MagicMock(),
+            issue_id=uet_id,
+        )
+
+    failed = manager.get_issue(uet_id)
+    assert failed.state == IssueState.UNRESOLVED
+    assert failed.auto_remediation_attempts[-1]['reason'] == 'processing_cancelled'
+
+
+def test_cex_to_cex_match_resolves_both_unmatched_exchange_transfer_issues(
+        database: DBHandler,
+) -> None:
+    """Matching one side of a CEX-to-CEX transfer records pending verification on both sides'
+    UNMATCHED_EXCHANGE_TRANSFER issues so both resolve in the same remediation run."""
+    withdrawal_ts = TimestampMS(ONCHAIN_TS)
+    deposit_ts = TimestampMS(ONCHAIN_TS + 60_000)
+    with database.user_write() as write_cursor:
+        events_db = DBHistoryEvents(database)
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='kraken-cex-funding',
+                sequence_index=0,
+                timestamp=TimestampMS(withdrawal_ts - 1000),
+                location=LOCATION_KRAKEN,
+                location_label='Kraken',
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('2'),
+            ),
+        )
+        withdrawal_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='kraken-to-binance-out',
+                timestamp=withdrawal_ts,
+                location=LOCATION_KRAKEN,
+                location_label='Kraken',
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+        deposit_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='kraken-to-binance-in',
+                timestamp=deposit_ts,
+                location=LOCATION_BINANCE,
+                location_label='Binance',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+    assert withdrawal_id is not None and deposit_id is not None
+
+    manager = DataIssuesManager(database)
+    withdrawal_issue_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': withdrawal_id,
+            'group_identifier': 'kraken-to-binance-out',
+            'subtype': 'spend',
+            'amount': '1',
+        },
+        ts_start=withdrawal_ts,
+        ts_end=withdrawal_ts,
+    )
+    deposit_issue_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_BINANCE,
+        location_label='Binance',
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': deposit_id,
+            'group_identifier': 'kraken-to-binance-in',
+            'subtype': 'receive',
+            'amount': '1',
+        },
+        ts_start=deposit_ts,
+        ts_end=deposit_ts,
+    )
+
+    run_data_issue_remediation(database, MagicMock())
+
+    resolved_withdrawal = manager.get_issue(withdrawal_issue_id)
+    resolved_deposit = manager.get_issue(deposit_issue_id)
+    assert resolved_withdrawal.state == IssueState.RESOLVED
+    assert _attributions(resolved_withdrawal) == [
+        'reprocessing_pending',
+        ATTRIBUTION_MATCHED_WITHDRAWAL,
+    ]
+    assert resolved_deposit.state == IssueState.RESOLVED
+    assert _attributions(resolved_deposit) == [
+        'reprocessing_pending',
+        ATTRIBUTION_MATCHED_DEPOSIT,
+    ]
+
+
+@pytest.mark.parametrize(('movement_location', 'movement_label'), [
+    (LOCATION_KRAK, 'Krak'),
+    (LOCATION_EXTERNAL, ''),
+])
+def test_unmatched_exchange_transfer_applies_to_non_exchange_locations(
+        database: DBHandler,
+        movement_location: LocationIdentifier,
+        movement_label: str,
+) -> None:
+    """UNMATCHED_EXCHANGE_TRANSFER issues from non-supported-exchange locations (e.g., Krak or
+    external/manual imports) must still be eligible for CEX matching and explicit retry."""
+    withdrawal_ts = TimestampMS(ONCHAIN_TS)
+    deposit_ts = TimestampMS(ONCHAIN_TS + 60_000)
+    with database.user_write() as write_cursor:
+        events_db = DBHistoryEvents(database)
+        movement_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier=f'{movement_location}-to-binance-out',
+                timestamp=withdrawal_ts,
+                location=movement_location,
+                location_label=movement_label or None,
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier=f'{movement_location}-to-binance-in',
+                timestamp=deposit_ts,
+                location=LOCATION_BINANCE,
+                location_label='Binance',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+    assert movement_id is not None
+
+    manager = DataIssuesManager(database)
+    issue_id = manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=movement_location,
+        location_label=movement_label,
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': movement_id,
+            'group_identifier': f'{movement_location}-to-binance-out',
+            'subtype': 'spend',
+            'amount': '1',
+        },
+        ts_start=withdrawal_ts,
+        ts_end=withdrawal_ts,
+    )
+    issue = manager.get_issue(issue_id)
+    assert CexOnchainMatchingStrategy(database).applies_to(issue) is True
+
+    issue, scheduled = manager.retry_auto_remediation(issue_id)
+    assert scheduled is True
+    assert issue.state == IssueState.AUTO_REMEDIATING
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price.return_value = Price(FVal(2000))
+        retry_unmatched_exchange_transfer_issue(
+            database=database,
+            chains_aggregator=MagicMock(),
+            issue_id=issue_id,
+        )
+
+    resolved = manager.get_issue(issue_id)
+    assert resolved.state == IssueState.RESOLVED
+    assert _attributions(resolved) == [
         'reprocessing_pending',
         ATTRIBUTION_MATCHED_WITHDRAWAL,
     ]

@@ -6,11 +6,13 @@ from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
     MAX_EFFECTIVE_BALANCE,
     MIN_EFFECTIVE_BALANCE,
+    UNKNOWN_VALIDATOR_INDEX,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
@@ -24,8 +26,8 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.settings import DBSettings
+    from rotkehlchen.history.data_issues.types import MissingPriceDirection
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
-    from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
     from rotkehlchen.types import Price, Timestamp
 
     class Eth2CostBasisHost(Protocol):
@@ -35,7 +37,25 @@ if TYPE_CHECKING:
         lots: BucketLots[Bucket]
         blocked_buckets: set[Bucket]
 
+        def next_lot_order(self) -> int | None: ...
+
         def get_price(self, asset: Asset, timestamp: Timestamp) -> Price | None: ...
+
+        def record_missing_price(
+                self,
+                event: HistoryBaseEntry,
+                bucket: Bucket,
+                direction: MissingPriceDirection,
+                amount: FVal | None = None,
+        ) -> None: ...
+
+        def record_missing_cost_basis(
+                self,
+                event: HistoryBaseEntry,
+                bucket: Bucket,
+                requested_amount: FVal,
+                covered_amount: FVal,
+        ) -> None: ...
 
         def add_row(
                 self,
@@ -62,6 +82,8 @@ if TYPE_CHECKING:
                 move_amount: FVal,
                 dest_amount: FVal,
                 received: HistoryBaseEntry,
+                is_stale: bool = False,
+                issue_bucket: Bucket | None = None,
         ) -> tuple[list[ConsumedLot], list[str], FVal]: ...
 
         def transfer(
@@ -360,6 +382,8 @@ class Eth2StakingCostBasis:
                 move_amount=move_amount,
                 dest_amount=move_amount,
                 received=event,
+                is_stale=is_stale and loss_result is None,
+                issue_bucket=eth2_row_bucket,
             )
         else:
             moved, lot_ids, transferred_basis = [], [], ZERO
@@ -398,6 +422,7 @@ class Eth2StakingCostBasis:
                 amount=excess_eth,
                 basis_per_unit=excess_basis,
                 timestamp=timestamp,
+                order=self._host.next_lot_order(),
             )
             if lot_id not in lot_ids:
                 lot_ids.append(lot_id)
@@ -417,11 +442,30 @@ class Eth2StakingCostBasis:
                 (drained.basis_removed if drained is not None else ZERO)
             )
             if loss_result is not None:
+                total_requested = loss_eth + move_amount
+                total_covered = (
+                    (loss_eth - loss_result.uncovered_amount) +
+                    sum((entry.amount for entry in moved), start=ZERO)
+                )
+                if total_requested > total_covered:
+                    self._host.record_missing_cost_basis(
+                        event=event,
+                        bucket=eth2_row_bucket,
+                        requested_amount=total_requested,
+                        covered_amount=total_covered,
+                    )
                 taxable_loss = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
                 rate = (
                     self._host.get_price(asset=event.asset, timestamp=timestamp)
                     if taxable_loss else None
                 )
+                if taxable_loss and rate is None:
+                    self._host.record_missing_price(
+                        event=event,
+                        bucket=eth2_row_bucket,
+                        direction='spend',
+                        amount=loss_eth,
+                    )
                 proceeds, spend_realized_pnl, spend_taxfree_pnl = self._host.compute_spend_pnl(
                     amount=loss_eth,
                     rate=rate,
@@ -449,6 +493,13 @@ class Eth2StakingCostBasis:
         if event.amount > ZERO:
             if excess_eth > ZERO:
                 is_taxable = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
+                if excess_basis_source == BasisSource.ZERO_COST:
+                    self._host.record_missing_price(
+                        event=event,
+                        bucket=wallet_bucket,
+                        direction='receive',
+                        amount=excess_eth,
+                    )
                 recv_realized_pnl, recv_taxfree_pnl = self._host.compute_receive_pnl(
                     amount=excess_eth,
                     basis=excess_basis,
@@ -566,3 +617,36 @@ class Eth2StakingCostBasis:
             excess_eth=max(ZERO, net_pnl_eth),
             drain_validator=drain_validator,
         )
+
+    @staticmethod
+    def extra_touched_buckets(event: HistoryBaseEntry) -> tuple[Bucket, ...]:
+        """Validator buckets touched by `event` beyond `Bucket.from_event`."""
+        if (
+            isinstance(event, EthDepositEvent | EthWithdrawalEvent) and
+            event.validator_index != UNKNOWN_VALIDATOR_INDEX
+        ):
+            return (validator_eth2_bucket(event.validator_index),)
+        if (
+            isinstance(event, OnchainEvent) and
+            event.counterparty == CPT_ETH2 and
+            event.event_type == HistoryEventType.INFORMATIONAL and
+            event.event_subtype == HistoryEventSubType.CONSOLIDATE and
+            event.extra_data is not None and
+            isinstance(source_validator := event.extra_data.get('source_validator_index'), int) and
+            isinstance(target_validator := event.extra_data.get('target_validator_index'), int) and
+            source_validator != target_validator
+        ):
+            return (
+                validator_eth2_bucket(source_validator),
+                validator_eth2_bucket(target_validator),
+            )
+        return ()
+
+    @staticmethod
+    def lot_order_slots(event: HistoryBaseEntry) -> int:
+        """Number of monotonic lot-order slots to reserve when deferring `event`.
+
+        An `EthWithdrawalEvent` can create both an uncovered-principal lot and an `excess_eth`
+        lot in LIFO/FIFO order during replay, so it reserves two consecutive slots.
+        """
+        return 2 if isinstance(event, EthWithdrawalEvent) else 1
