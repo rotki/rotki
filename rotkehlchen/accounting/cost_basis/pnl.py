@@ -38,12 +38,15 @@ OPEN_ISSUE_STATES: Final = (
     IssueState.AUTO_REMEDIATING.value,
     IssueState.UNRESOLVED.value,
 )
-SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset({
-    HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db(),
-    HistoryBaseEntryType.ETH_BLOCK_EVENT.serialize_for_db(),
-    HistoryBaseEntryType.ETH_DEPOSIT_EVENT.serialize_for_db(),
-    HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
-})
+BUILTIN_RULE_FREE_ENTRY_TYPES: Final = frozenset((
+    HistoryBaseEntryType.ASSET_MOVEMENT_EVENT,
+    HistoryBaseEntryType.ETH_BLOCK_EVENT,
+    HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
+    HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+))
+SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset(
+    entry_type.serialize_for_db() for entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES
+)
 
 
 def evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:

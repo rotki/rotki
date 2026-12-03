@@ -11,6 +11,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     RuleResolver,
     classify_pnl_event_category,
     format_rule_label,
+    get_disposal_lots_and_amount,
     get_missing_lot_remainder,
     includes_lot_disposals,
     is_acquisition_or_transfer_row,
@@ -36,7 +37,11 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueSeverity, IssueState
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
-from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
+from rotkehlchen.history.events.structures.eth2 import (
+    EthBlockEvent,
+    EthDepositEvent,
+    EthWithdrawalEvent,
+)
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
@@ -1721,3 +1726,281 @@ def test_summary_open_data_issues_bounded_by_to_ts(database: DBHandler) -> None:
         ),
     )
     assert or_query['health']['open_data_issues'] == boundary_2025['health']['open_data_issues']
+
+
+def test_summary_unpriced_eth2_slashing_exit_excludes_moved_principal_basis(
+        database: DBHandler,
+) -> None:
+    """Unpriced taxable ETH2 slashing exits exclude moved principal lots and basis from totals,
+    breakdowns, and lot counts (matching preloaded rows), while missing-basis fallback holds."""
+    assert get_disposal_lots_and_amount(
+        entry_type=HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+        direction=CostBasisDirection.SPEND.value,
+        is_taxable=1,
+        realized_pnl=None,
+        taxfree_pnl=None,
+        amount=FVal('30'),
+        lots_consumed=[],
+    ) == ([], FVal('30'))
+
+    add_accounting_rule(
+        database,
+        HistoryEventType.RECEIVE,
+        taxable=False,
+        count_cost_basis_pnl=False,
+    )
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+            ],
+        )
+        write_cursor.execute(
+            'INSERT INTO eth2_validators('
+            'validator_index, public_key, ownership_proportion, withdrawal_address, validator_type'
+            ') VALUES (?, ?, ?, ?, ?)',
+            (42, '0x' + 'bb' * 48, '1', TEST_ADDR1, ValidatorType.DISTRIBUTING.serialize_for_db()),
+        )
+
+    deposit_ts = Timestamp(TS_2025_JAN - 600)
+    run_cost_basis(
+        database=database,
+        eth_staking_taxable_after_withdrawal_enabled=True,
+        events=[
+            # 1 ETH long-term (> 1y -> tax-free) @ 1000 + 31 ETH short-term (taxable) @ 1500
+            make_evm_event(TS_2023_JUN, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(Timestamp(TS_2025_JAN - 1200), HistoryEventType.RECEIVE, amount='31'),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=42,
+                sequence_index=0,
+                timestamp=TimestampMS(deposit_ts * 1000),
+                amount=FVal('32'),
+                depositor=TEST_ADDR1,
+            ),
+            # Slashed exit: 30 ETH returned -> 2 ETH lost (1 tax-free @ 1000 + 1 taxable @ 1500)
+            EthWithdrawalEvent(
+                validator_index=42,
+                timestamp=TimestampMS(TS_2025_JAN * 1000),
+                amount=FVal('30'),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=True,
+            ),
+        ],
+        price_map={
+            (A_ETH, TS_2023_JUN): FVal('1000'),
+            (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('1500'),
+            (A_ETH, deposit_ts): FVal('1500'),
+            # No price at TS_2025_JAN -> unpriced slashing exit
+        },
+    )
+
+    filter_query = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
+    summary = query_pnl_report_summary(database=database, filter_query=filter_query)
+    with database.conn.read_ctx() as cursor:
+        preloaded = query_pnl_report_summary(
+            database=database,
+            filter_query=filter_query,
+            cursor=cursor,
+            settings=database.get_settings(cursor),
+            rule_resolver=RuleResolver(database, cursor=cursor),
+            rows=load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query),
+            unprocessed_from_ts=None,
+        )
+    assert preloaded == summary
+
+    assert summary['totals']['num_events'] == 1
+    assert summary['totals']['num_unpriced_events'] == 1
+    assert summary['totals']['basis_removed'] == '2500'
+    assert summary['totals']['lots_consumed_count'] == 2
+    assert summary['totals']['taxfree_lots_count'] == 1
+    assert summary['export_counts']['lot_disposals'] == 0
+    by_asset = {row['key']: row for row in summary['breakdowns']['by_asset']}
+    assert by_asset[A_ETH.identifier]['basis_removed'] == '2500'
+    assert by_asset[A_ETH.identifier]['num_unpriced_events'] == 1
+
+
+def test_summary_unruled_events_eth2_non_taxable_rewards_and_blocks(database: DBHandler) -> None:
+    """Non-taxable EthWithdrawalEvent consensus rewards and EthBlockEvent rows are built-in
+    rule-free events and do not inflate `unruled_events_count`."""
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+            ],
+        )
+        write_cursor.execute(
+            'INSERT INTO eth2_validators('
+            'validator_index, public_key, ownership_proportion, withdrawal_address, validator_type'
+            ') VALUES (?, ?, ?, ?, ?)',
+            (42, '0x' + 'cc' * 48, '1', TEST_ADDR1, ValidatorType.DISTRIBUTING.serialize_for_db()),
+        )
+
+    run_cost_basis(
+        database=database,
+        eth_staking_taxable_after_withdrawal_enabled=False,
+        events=[
+            EthWithdrawalEvent(
+                validator_index=42,
+                timestamp=TimestampMS(TS_2025_JAN * 1000),
+                amount=FVal('0.5'),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=False,
+            ),
+            EthBlockEvent(
+                validator_index=42,
+                timestamp=TimestampMS((TS_2025_JAN + 60) * 1000),
+                amount=FVal('0.2'),
+                fee_recipient=TEST_ADDR1,
+                fee_recipient_tracked=True,
+                block_number=19_000_000,
+                is_mev_reward=False,
+            ),
+            EthBlockEvent(
+                validator_index=42,
+                timestamp=TimestampMS((TS_2025_JAN + 120) * 1000),
+                amount=FVal('0.1'),
+                fee_recipient=TEST_ADDR1,
+                fee_recipient_tracked=False,
+                block_number=19_000_001,
+                is_mev_reward=False,
+            ),
+        ],
+        price_map=lambda _asset, _to, _ts: Price(FVal('2000')),
+    )
+
+    summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+    )
+    assert summary['unruled_events_count'] == 0
+    assert summary['export_counts']['acquisitions_and_transfers'] >= 1
+
+
+def test_summary_unruled_events_group_companion_resolution(database: DBHandler) -> None:
+    """Group-based companion resolution covers non-TRADE swaps (even when filtered to the received
+    asset), counts standalone unpaired TRADE/RECEIVE as unruled, and never lets a swap mask an
+    unruled RECEIVE/AIRDROP in the same transaction."""
+    add_accounting_rule(
+        database,
+        HistoryEventType.RECEIVE,
+        taxable=False,
+        count_cost_basis_pnl=False,
+    )
+    add_accounting_rule(
+        database,
+        HistoryEventType.DEPOSIT,
+        HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(
+        database,
+        HistoryEventType.TRADE,
+        HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+
+    wrap_tx = make_evm_tx_hash()
+    swap_with_airdrop_tx = make_evm_tx_hash()
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='5'),
+            # 1) Non-TRADE swap: DEPOSIT/DEPOSIT_TO_PROTOCOL (SWAP rule) -> RECEIVE/RECEIVE_WRAPPED
+            make_evm_event(
+                TS_2025_JAN,
+                HistoryEventType.DEPOSIT,
+                amount='1',
+                event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                asset=A_ETH,
+                tx_ref=wrap_tx,
+                sequence_index=0,
+            ),
+            make_evm_event(
+                TS_2025_JAN,
+                HistoryEventType.RECEIVE,
+                amount='1',
+                event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                asset=A_BTC,
+                tx_ref=wrap_tx,
+                sequence_index=1,
+            ),
+            # 2) Standalone unpaired TRADE/RECEIVE (no spend leg in group) -> must be unruled
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 60),
+                HistoryEventType.TRADE,
+                amount='10',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_DAI,
+            ),
+            # 3) Ruled swap + unruled RECEIVE/AIRDROP sharing the same tx_ref -> airdrop is unruled
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventType.TRADE,
+                amount='1',
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                tx_ref=swap_with_airdrop_tx,
+                sequence_index=0,
+            ),
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventType.TRADE,
+                amount='100',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_DAI,
+                tx_ref=swap_with_airdrop_tx,
+                sequence_index=1,
+            ),
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventType.RECEIVE,
+                amount='5',
+                event_subtype=HistoryEventSubType.AIRDROP,
+                asset=A_USDC,
+                tx_ref=swap_with_airdrop_tx,
+                sequence_index=2,
+            ),
+        ],
+        price_map=lambda _asset, _to, _ts: Price(FVal('100')),
+    )
+
+    # Non-TRADE swap: 0 unruled both unfiltered (narrowed to its window) and filtered to BTC only
+    non_trade_unfiltered = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, to_ts=TS_2025_JAN),
+    )
+    assert non_trade_unfiltered['unruled_events_count'] == 0
+
+    non_trade_filtered_asset = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_BTC,)),
+    )
+    assert non_trade_filtered_asset['unruled_events_count'] == 0
+    assert non_trade_filtered_asset['export_counts']['acquisitions_and_transfers'] == 1
+
+    # Standalone unpaired TRADE/RECEIVE -> 1 unruled
+    unpaired_summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(
+            from_ts=Timestamp(TS_2025_JAN + 60),
+            to_ts=Timestamp(TS_2025_JAN + 60),
+        ),
+    )
+    assert unpaired_summary['unruled_events_count'] == 1
+
+    # Ruled swap sharing tx_ref with unruled RECEIVE/AIRDROP -> 1 unruled (airdrop not masked)
+    airdrop_summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=Timestamp(TS_2025_JAN + 120)),
+    )
+    assert airdrop_summary['unruled_events_count'] == 1
+
+    # Full period combines standalone TRADE/RECEIVE + unruled RECEIVE/AIRDROP = 2 unruled
+    full_summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+    )
+    assert full_summary['unruled_events_count'] == 2
