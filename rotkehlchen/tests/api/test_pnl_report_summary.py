@@ -5,13 +5,15 @@ from unittest.mock import patch
 import pytest
 import requests
 
-from rotkehlchen.constants.assets import A_BTC
+from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import COST_BASIS_SETTINGS
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueSeverity, IssueState
-from rotkehlchen.history.events.structures.types import HistoryEventType
-from rotkehlchen.locations.constants import LOCATION_OPTIMISM
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_OPTIMISM
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_response,
@@ -23,6 +25,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
+from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import Price, Timestamp
 
 if TYPE_CHECKING:
@@ -295,3 +298,180 @@ def test_trigger_cost_basis_reprocessing_endpoint(rotkehlchen_api_server: APISer
         contained_in_msg='Cost basis reprocessing is disabled',
         status_code=HTTPStatus.NOT_FOUND,
     )
+
+
+@pytest.mark.usefixtures('materialized_summary_pnl')
+def test_pnl_report_summary_open_data_issues_bounded_by_to_timestamp(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Post-window open data issues on an active bucket are excluded when `to_timestamp` is set,
+    while pre-window and in-window issues are included and unbounded queries return all of them."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    with database.user_write() as write_cursor:
+        for kind, ts in (
+            (IssueKind.NEGATIVE_BALANCE, Timestamp(JAN_10_2024 - 86400)),
+            (IssueKind.CURRENT_BALANCE_MISMATCH, JAN_10_2024),
+            (IssueKind.REBASING_TOKEN, FEB_20_2025),
+        ):
+            write_cursor.execute(
+                'INSERT INTO data_issues('
+                'kind, location, location_label, protocol, asset, event_identifier, '
+                'ts_start, ts_end, severity, state, payload_json, created_at'
+                ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    kind.value,
+                    LOCATION_ETHEREUM,
+                    TEST_ADDR1,
+                    '',
+                    A_ETH.identifier,
+                    None,
+                    ts * 1000,
+                    ts * 1000,
+                    IssueSeverity.WARNING.value,
+                    IssueState.OPEN.value,
+                    '{}',
+                    ts,
+                ),
+            )
+
+    bounded_2024 = _query_summary(
+        rotkehlchen_api_server,
+        from_timestamp=JAN_10_2024 - 10,
+        to_timestamp=JAN_10_2024 + 10,
+    )
+    assert bounded_2024['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {
+            IssueKind.CURRENT_BALANCE_MISMATCH.value: 1,
+            IssueKind.NEGATIVE_BALANCE.value: 1,
+        },
+    }
+
+    unbounded = _query_summary(rotkehlchen_api_server)
+    assert unbounded['health']['open_data_issues'] == {
+        'total': 3,
+        'by_kind': {
+            IssueKind.CURRENT_BALANCE_MISMATCH.value: 1,
+            IssueKind.NEGATIVE_BALANCE.value: 1,
+            IssueKind.REBASING_TOKEN.value: 1,
+        },
+    }
+
+
+def test_pnl_report_summary_excludes_non_taxable_spends(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Non-taxable spends (swap fee with include_fees_in_cost_basis=True, taxable=False spend
+    override, and unruled spend) do not inflate API PnL totals, breakdowns, or pnl_events."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    add_accounting_rule(
+        database,
+        HistoryEventType.RECEIVE,
+        taxable=False,
+        count_cost_basis_pnl=False,
+    )
+    swap_rule_id = add_accounting_rule(
+        database,
+        HistoryEventType.TRADE,
+        HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+
+    events_db = DBHistoryEvents(database)
+    swap_tx = make_evm_tx_hash()
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            make_evm_event(
+                Timestamp(JAN_10_2024 - 600),
+                HistoryEventType.RECEIVE,
+                amount='5',
+                asset=A_ETH,
+            ),
+            make_evm_event(
+                Timestamp(JAN_10_2024 - 600),
+                HistoryEventType.RECEIVE,
+                amount='10',
+                asset=A_DAI,
+            ),
+            # Taxable swap spend (5 DAI) + non-taxable receive + non-taxable fee (0.5 ETH)
+            make_evm_event(
+                JAN_10_2024,
+                HistoryEventType.TRADE,
+                amount='5',
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_DAI,
+                tx_ref=swap_tx,
+                sequence_index=0,
+            ),
+            make_evm_event(
+                JAN_10_2024,
+                HistoryEventType.TRADE,
+                amount='0.01',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_BTC,
+                tx_ref=swap_tx,
+                sequence_index=1,
+            ),
+            make_evm_event(
+                JAN_10_2024,
+                HistoryEventType.TRADE,
+                amount='0.5',
+                event_subtype=HistoryEventSubType.FEE,
+                asset=A_ETH,
+                tx_ref=swap_tx,
+                sequence_index=2,
+            ),
+            # Unruled non-taxable spend
+            make_evm_event(
+                Timestamp(JAN_10_2024 + 60),
+                HistoryEventType.SPEND,
+                amount='1',
+                event_subtype=HistoryEventSubType.DONATE,
+                asset=A_ETH,
+            ),
+        ])
+        override_ev_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(
+                Timestamp(JAN_10_2024 + 120),
+                HistoryEventType.SPEND,
+                amount='1',
+                asset=A_ETH,
+            ),
+        )
+    assert override_ev_id is not None
+    override_rule_id = add_accounting_rule(
+        database,
+        HistoryEventType.SPEND,
+        taxable=False,
+        count_cost_basis_pnl=False,
+        event_ids=[override_ev_id],
+    )
+
+    run_cost_basis(
+        database=database,
+        include_fees_in_cost_basis=True,
+        price_map=lambda asset, _to, ts: Price(
+            FVal('1000') if asset == A_BTC
+            else (FVal('1') if ts < JAN_10_2024 else FVal('2')) if asset == A_DAI
+            else (FVal('100') if ts < JAN_10_2024 else FVal('200')),
+        ),
+    )
+
+    result = _query_summary(rotkehlchen_api_server, from_timestamp=JAN_10_2024)
+    assert result['totals']['num_events'] == 1
+    assert result['totals']['proceeds'] == '10'
+    assert result['totals']['basis_removed'] == '5'
+    assert result['totals']['taxable_pnl'] == '5'
+    assert result['totals']['total_pnl'] == '5'
+    assert [row['key'] for row in result['breakdowns']['by_category']] == ['disposal']
+    assert [row['key'] for row in result['breakdowns']['by_asset']] == [A_DAI.identifier]
+    assert result['export_counts']['pnl_events'] == 1
+    assert result['export_counts']['lot_disposals'] == 1
+    assert result['export_counts']['acquisitions_and_transfers'] == 4
+    assert result['unruled_events_count'] == 1
+    rules_by_id = {rule['identifier']: rule for rule in result['applied_rules']}
+    assert set(rules_by_id.keys()) == {swap_rule_id, override_rule_id}
+    assert rules_by_id[swap_rule_id]['pnl_impact'] == '5'
+    assert rules_by_id[override_rule_id]['pnl_impact'] == '0'
+    assert rules_by_id[override_rule_id]['matched_events'] == 1

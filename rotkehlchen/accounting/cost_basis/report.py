@@ -9,7 +9,10 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
-from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
+from rotkehlchen.accounting.cost_basis.pnl import (
+    evaluated_through_ts_ms,
+    get_unprocessed_from_ts,
+)
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.constants import ZERO
@@ -281,37 +284,14 @@ def is_internal_transfer_spend(
     )
 
 
-def is_acquisition_or_transfer_row(
-        direction: str,
-        is_taxable: int,
-        proceeds: str | None,
-        taxfree_pnl: str | None,
-) -> bool:
+def is_acquisition_or_transfer_row(is_taxable: int) -> bool:
     """Whether an event_cost_basis row belongs to acquisitions/transfers rather than PnL events."""
-    return (
-        (direction == CostBasisDirection.RECEIVE.value and is_taxable == 0) or
-        is_internal_transfer_spend(
-            direction=direction,
-            is_taxable=is_taxable,
-            proceeds=proceeds,
-            taxfree_pnl=taxfree_pnl,
-        )
-    )
+    return is_taxable == 0
 
 
-def is_pnl_event_row(
-        direction: str,
-        is_taxable: int,
-        proceeds: str | None,
-        taxfree_pnl: str | None,
-) -> bool:
+def is_pnl_event_row(is_taxable: int) -> bool:
     """Whether an event_cost_basis row belongs to realized PnL events."""
-    return not is_acquisition_or_transfer_row(
-        direction=direction,
-        is_taxable=is_taxable,
-        proceeds=proceeds,
-        taxfree_pnl=taxfree_pnl,
-    )
+    return is_taxable == 1
 
 
 def classify_pnl_event_category(
@@ -653,10 +633,19 @@ def _count_open_data_issues(
         active_bucket_prefixes: set[tuple[str, str, str]],
 ) -> tuple[int, dict[str, int]]:
     """Count open data issues affecting buckets or events in the filtered query."""
+    issue_clauses = ['state IN (?, ?, ?)']
+    issue_bindings: list[Any] = [*OPEN_ISSUE_STATES]
+    if (
+        filter_query.and_op and
+        (evaluated_through_ts := evaluated_through_ts_ms(filter_query)) is not None
+    ):
+        issue_clauses.append('ts_start <= ?')
+        issue_bindings.append(evaluated_through_ts)
+
     open_issues = read_cursor.execute(
         'SELECT kind, location, location_label, protocol, asset, event_identifier '
-        'FROM data_issues WHERE state IN (?, ?, ?)',
-        OPEN_ISSUE_STATES,
+        f'FROM data_issues WHERE {" AND ".join(issue_clauses)}',
+        issue_bindings,
     ).fetchall()
     if len(open_issues) == 0:
         return 0, {}
@@ -822,23 +811,24 @@ def query_pnl_report_summary(
                 counterparty=row.counterparty,
             )
 
-            transfer_spend = is_internal_transfer_spend(
-                direction=row.direction,
-                is_taxable=row.is_taxable,
-                proceeds=row.proceeds_raw,
-                taxfree_pnl=row.taxfree_pnl_raw,
-            )
-            if transfer_spend or (
-                row.direction == CostBasisDirection.RECEIVE.value and row.is_taxable == 0
-            ):
+            if is_acquisition_or_transfer_row(row.is_taxable):
                 acquisitions_and_transfers_count += 1
+                transfer_spend = is_internal_transfer_spend(
+                    direction=row.direction,
+                    is_taxable=row.is_taxable,
+                    proceeds=row.proceeds_raw,
+                    taxfree_pnl=row.taxfree_pnl_raw,
+                )
                 is_basis_transfer_spend = (
                     transfer_spend and
                     rule_info is not None and
                     rule_info.rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
                 )
                 if is_basis_transfer_spend or (
-                    not transfer_spend and row.basis_source != BasisSource.TRANSFER_IN.value
+                    not transfer_spend and (
+                        row.direction == CostBasisDirection.SPEND.value or
+                        row.basis_source != BasisSource.TRANSFER_IN.value
+                    )
                 ):
                     if rule_info is not None:
                         record_rule(rule_info, row.event_id)
@@ -955,11 +945,6 @@ def query_pnl_report_summary(
 
             if rule_info is not None:
                 record_rule(rule_info, row.event_id, row_realized_pnl + row_taxfree_pnl)
-            elif row.is_taxable == 0 and not _is_builtin_cost_basis_event(
-                row=row,
-                include_fees_in_cost_basis=resolved_settings.include_fees_in_cost_basis,
-            ):
-                unruled_event_ids.add(row.event_id)
 
         open_issues_total, issues_by_kind = _count_open_data_issues(
             read_cursor=read_cursor,
