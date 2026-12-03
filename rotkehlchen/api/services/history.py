@@ -349,6 +349,7 @@ class HistoryService:
                     if self.rotkehlchen.monerium.get_and_process_orders():
                         process_bridge_transactions(  # match the legs this run created
                             database=self.rotkehlchen.data.db,
+                            history_processing_coordinator=self.rotkehlchen.history_processing_coordinator,
                             should_auto_match=has_premium_capability(
                                 premium=self.rotkehlchen.premium,
                                 capability_name=ASSET_MOVEMENT_MATCHING_CAPABILITY,

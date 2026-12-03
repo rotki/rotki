@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.fval import FVal
+    from rotkehlchen.history.processing import HistoryProcessingCoordinator
     from rotkehlchen.locations.types import LocationIdentifier
 
 logger = logging.getLogger(__name__)
@@ -1135,7 +1136,8 @@ def match_bridge_transactions(
 
 def process_bridge_transactions(
         database: DBHandler,
+        history_processing_coordinator: HistoryProcessingCoordinator,
         should_auto_match: bool = True,
 ) -> None:
-    with database.match_bridge_transactions_lock:
+    with history_processing_coordinator.history_fetch(), database.match_bridge_transactions_lock:
         match_bridge_transactions(database=database, should_auto_match=should_auto_match)
