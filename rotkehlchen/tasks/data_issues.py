@@ -8,7 +8,6 @@ from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
-from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
     DataIssuesFilterQuery,
     EvmEventFilterQuery,
@@ -164,20 +163,19 @@ def preview_transaction(
         tx_hash: EVMTxHash,
         reload: bool,
 ) -> list[EvmEvent]:
-    dbtx = DBEvmTx(database)
+    decoder = chains_aggregator.get_evm_manager(chain_id).transactions_decoder
     with database.conn.read_ctx() as cursor:
-        transactions = dbtx.get_transactions(
+        transactions = decoder.dbtx.get_transactions(
             cursor=cursor,
             filter_=EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=chain_id),
         )
-        receipt = dbtx.get_receipt(cursor=cursor, tx_hash=tx_hash, chain_id=chain_id)
+        receipt = decoder.dbtx.get_receipt(cursor=cursor, tx_hash=tx_hash, chain_id=chain_id)
 
     if len(transactions) != 1 or receipt is None:
         raise RuntimeError(
             f'Missing transaction data needed to preview {tx_hash!s} on {chain_id!s}',
         )
 
-    decoder = chains_aggregator.get_evm_manager(chain_id).transactions_decoder
     return decoder.decode_transaction_without_persistence(
         transaction=transactions[0],
         tx_receipt=receipt,
