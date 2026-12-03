@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import pytest
 
@@ -8,7 +8,6 @@ from rotkehlchen.accounting.cost_basis.report import (
     RULES_AND_SETTINGS_STATIC_ROWS,
     PnlEventCategory,
     PnlRuleScope,
-    RuleResolver,
     classify_pnl_event_category,
     format_rule_label,
     get_disposal_lots_and_amount,
@@ -16,11 +15,11 @@ from rotkehlchen.accounting.cost_basis.report import (
     includes_lot_disposals,
     is_acquisition_or_transfer_row,
     is_pnl_event_row,
-    load_cost_basis_event_rows,
     query_pnl_report_summary,
 )
+from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.chain.accounts import BlockchainAccountData
-from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
+from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_KFEE, A_USD, A_USDC
@@ -34,7 +33,7 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.data_issues.constants import IssueKind, IssueSeverity, IssueState
+from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import (
@@ -50,14 +49,28 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
+    add_eth2_validators,
+    add_nontaxable_receive_rule,
+    assert_preloaded_parity,
+    insert_data_issue,
     make_evm_event,
+    make_swap_events,
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.types import BTCAddress, Price, SupportedBlockchain, Timestamp, TimestampMS
+from rotkehlchen.types import (
+    BTCAddress,
+    CostBasisMethod,
+    Price,
+    SupportedBlockchain,
+    Timestamp,
+    TimestampMS,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
 
@@ -69,112 +82,329 @@ TS_2024_JUN: Final = Timestamp(1717200000)
 TS_2025_JAN: Final = Timestamp(1736899200)
 TS_2025_FEB: Final = Timestamp(1739577600)
 
+_D = CostBasisDirection
+_T = HistoryEventType
+_S = HistoryEventSubType
+_E = HistoryBaseEntryType
+_C = PnlEventCategory
 
-def _insert_data_issue(
+_DISPOSAL_RULE: Final = BaseEventSettings(
+    taxable=True,
+    count_entire_amount_spend=False,
+    count_cost_basis_pnl=True,
+)
+_FEE_RULE: Final = BaseEventSettings(
+    taxable=True,
+    count_entire_amount_spend=True,
+    count_cost_basis_pnl=True,
+)
+_EXPENSE_ONLY_RULE: Final = BaseEventSettings(
+    taxable=True,
+    count_entire_amount_spend=True,
+    count_cost_basis_pnl=False,
+)
+_NON_TAXABLE_RULE: Final = BaseEventSettings(
+    taxable=False,
+    count_entire_amount_spend=False,
+    count_cost_basis_pnl=False,
+)
+_ZERO_TOTALS: Final[dict[str, Any]] = {
+    'taxable_pnl': '0',
+    'taxfree_pnl': '0',
+    'total_pnl': '0',
+    'proceeds': '0',
+    'basis_removed': '0',
+    'disposals_taxable_pnl': '0',
+    'income_taxable_pnl': '0',
+    'fees_taxable_pnl': '0',
+    'num_events': 0,
+    'num_unpriced_events': 0,
+    'lots_consumed_count': 0,
+    'taxfree_lots_count': 0,
+}
+
+
+def _add_swap_rule(
         database: DBHandler,
-        *,
-        kind: IssueKind,
-        location: str,
-        location_label: str = '',
-        protocol: str = '',
-        asset: str = '',
-        event_identifier: int | None = None,
-        state: IssueState = IssueState.OPEN,
-        ts_start: Timestamp = TS_2025_JAN,
-        ts_end: Timestamp | None = None,
-) -> None:
-    resolved_ts_end = (
-        TS_2025_FEB if ts_end is None and ts_start == TS_2025_JAN
-        else ts_start if ts_end is None
-        else ts_end
+        event_type: HistoryEventType = HistoryEventType.TRADE,
+        event_subtype: HistoryEventSubType = HistoryEventSubType.SPEND,
+        counterparty: str | None = None,
+) -> int:
+    return add_accounting_rule(
+        database,
+        event_type,
+        event_subtype,
+        counterparty=counterparty,
+        accounting_treatment=TxAccountingTreatment.SWAP,
     )
-    with database.user_write() as write_cursor:
-        write_cursor.execute(
-            'INSERT INTO data_issues('
-            'kind, location, location_label, protocol, asset, event_identifier, '
-            'ts_start, ts_end, severity, state, payload_json, created_at'
-            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (
-                kind.value,
-                location,
-                location_label,
-                protocol,
-                asset,
-                event_identifier,
-                ts_start * 1000,
-                resolved_ts_end * 1000,
-                IssueSeverity.WARNING.value,
-                state.value,
-                '{}',
-                ts_start,
-            ),
+
+
+def _add_expense_fee_rule(
+        database: DBHandler,
+        event_type: HistoryEventType = HistoryEventType.TRADE,
+) -> int:
+    return add_accounting_rule(
+        database,
+        event_type,
+        HistoryEventSubType.FEE,
+        taxable=True,
+        count_cost_basis_pnl=False,
+        count_entire_amount_spend=True,
+    )
+
+
+def _eth_deposit(ts: Timestamp, amount: str, validator_index: int = 42) -> EthDepositEvent:
+    return EthDepositEvent(
+        tx_ref=make_evm_tx_hash(),
+        validator_index=validator_index,
+        sequence_index=0,
+        timestamp=TimestampMS(ts * 1000),
+        amount=FVal(amount),
+        depositor=TEST_ADDR1,
+    )
+
+
+def _eth_withdrawal(
+        ts: Timestamp,
+        amount: str,
+        *,
+        validator_index: int = 42,
+        is_exit: bool = False,
+) -> EthWithdrawalEvent:
+    return EthWithdrawalEvent(
+        validator_index=validator_index,
+        timestamp=TimestampMS(ts * 1000),
+        amount=FVal(amount),
+        withdrawal_address=TEST_ADDR1,
+        is_exit=is_exit,
+    )
+
+
+def _eth_block(
+        ts: Timestamp,
+        amount: str,
+        *,
+        block_number: int,
+        fee_recipient_tracked: bool = True,
+        validator_index: int = 42,
+) -> EthBlockEvent:
+    return EthBlockEvent(
+        validator_index=validator_index,
+        timestamp=TimestampMS(ts * 1000),
+        amount=FVal(amount),
+        fee_recipient=TEST_ADDR1,
+        fee_recipient_tracked=fee_recipient_tracked,
+        block_number=block_number,
+        is_mev_reward=False,
+    )
+
+
+def _kraken_event(
+        ts: Timestamp,
+        event_type: HistoryEventType,
+        event_subtype: HistoryEventSubType,
+        asset: Asset,
+        amount: str,
+        group_id: str,
+) -> HistoryEvent:
+    return HistoryEvent(
+        group_identifier=group_id,
+        sequence_index=0,
+        timestamp=TimestampMS(ts * 1000),
+        location=LOCATION_KRAKEN,
+        location_label='kraken',
+        event_type=event_type,
+        event_subtype=event_subtype,
+        asset=asset,
+        amount=FVal(amount),
+    )
+
+
+def _kraken_movement(
+        ts: Timestamp,
+        subtype: Literal[
+            HistoryEventSubType.RECEIVE,
+            HistoryEventSubType.SPEND,
+            HistoryEventSubType.FEE,
+        ],
+        asset: Asset,
+        amount: str,
+        group_id: str,
+) -> AssetMovement:
+    return AssetMovement(
+        location=LOCATION_KRAKEN,
+        event_subtype=subtype,
+        asset=asset,
+        amount=FVal(amount),
+        timestamp=TimestampMS(ts * 1000),
+        group_identifier=group_id,
+        location_label='kraken',
+    )
+
+
+def _insert_issues(database: DBHandler, specs: Sequence[dict[str, Any]]) -> None:
+    """Batch-insert `data_issues` rows defaulting to Ethereum / `TEST_ADDR1` / `TS_2025_JAN`."""
+    for spec in specs:
+        insert_data_issue(
+            database=database,
+            location=spec.get('location', LOCATION_ETHEREUM),
+            location_label=spec.get('location_label', TEST_ADDR1),
+            ts_start=spec.get('ts_start', TS_2025_JAN),
+            **{
+                k: v for k, v in spec.items()
+                if k not in ('location', 'location_label', 'ts_start')
+            },
         )
 
 
-def test_classify_pnl_event_category() -> None:
-    disposal_rule = BaseEventSettings(
-        taxable=True,
-        count_entire_amount_spend=False,
-        count_cost_basis_pnl=True,
-    )
-    fee_rule = BaseEventSettings(
-        taxable=True,
-        count_entire_amount_spend=True,
-        count_cost_basis_pnl=True,
-    )
+def _assert_breakdowns_reconcile(summary: dict[str, Any]) -> None:
+    totals = summary['totals']
+    for name in ('by_category', 'by_asset', 'by_location', 'by_month'):
+        rows = summary['breakdowns'][name]
+        assert sum(
+            (FVal(r['realized_pnl']) for r in rows),
+            start=ZERO,
+        ) == FVal(totals['taxable_pnl']), name
+        assert sum(
+            (FVal(r['taxfree_pnl']) for r in rows),
+            start=ZERO,
+        ) == FVal(totals['taxfree_pnl']), name
+        assert sum(
+            (FVal(r['total_pnl']) for r in rows),
+            start=ZERO,
+        ) == FVal(totals['total_pnl']), name
+        assert sum(
+            (FVal(r['proceeds']) for r in rows),
+            start=ZERO,
+        ) == FVal(totals['proceeds']), name
+        assert sum(
+            (FVal(r['basis_removed']) for r in rows),
+            start=ZERO,
+        ) == FVal(totals['basis_removed']), name
+        assert sum(r['num_events'] for r in rows) == totals['num_events'], name
 
+
+@pytest.mark.parametrize(
+    ('direction', 'event_type', 'event_subtype', 'entry_type', 'rule', 'expected'),
+    [
+        (_D.RECEIVE, _T.STAKING, _S.REWARD, _E.HISTORY_EVENT, None, _C.STAKING_REWARD),
+        (_D.RECEIVE, _T.RECEIVE, _S.BLOCK_PRODUCTION, _E.ETH_BLOCK_EVENT, None, _C.STAKING_REWARD),
+        (_D.RECEIVE, _T.STAKING, _S.REWARD, _E.ETH_WITHDRAWAL_EVENT, None, _C.STAKING_REWARD),
+        (_D.RECEIVE, _T.RECEIVE, _S.AIRDROP, _E.EVM_EVENT, None, _C.INCOME),
+        (_D.SPEND, _T.SPEND, _S.FEE, _E.EVM_EVENT, _DISPOSAL_RULE, _C.FEE),
+        (_D.SPEND, _T.SPEND, _S.NONE, _E.EVM_EVENT, _FEE_RULE, _C.FEE),
+        (_D.SPEND, _T.TRADE, _S.SPEND, _E.EVM_EVENT, _DISPOSAL_RULE, _C.DISPOSAL),
+        (_D.SPEND, _T.STAKING, _S.REMOVE_ASSET, _E.ETH_WITHDRAWAL_EVENT, None, _C.DISPOSAL),
+        (_D.SPEND, _T.SPEND, _S.NONE, _E.EVM_EVENT, None, _C.DISPOSAL),
+    ],
+)
+def test_classify_pnl_event_category(
+        direction: CostBasisDirection,
+        event_type: HistoryEventType,
+        event_subtype: HistoryEventSubType,
+        entry_type: HistoryBaseEntryType,
+        rule: BaseEventSettings | None,
+        expected: PnlEventCategory,
+) -> None:
     assert classify_pnl_event_category(
-        direction=CostBasisDirection.RECEIVE,
-        event_type=HistoryEventType.STAKING,
-        event_subtype=HistoryEventSubType.REWARD,
-        entry_type=HistoryBaseEntryType.HISTORY_EVENT,
-        rule=None,
-    ) == PnlEventCategory.STAKING_REWARD
-    assert classify_pnl_event_category(
-        direction=CostBasisDirection.RECEIVE,
-        event_type=HistoryEventType.RECEIVE,
-        event_subtype=HistoryEventSubType.BLOCK_PRODUCTION,
-        entry_type=HistoryBaseEntryType.ETH_BLOCK_EVENT,
-        rule=None,
-    ) == PnlEventCategory.STAKING_REWARD
-    assert classify_pnl_event_category(
-        direction=CostBasisDirection.RECEIVE,
-        event_type=HistoryEventType.RECEIVE,
-        event_subtype=HistoryEventSubType.AIRDROP,
-        entry_type=HistoryBaseEntryType.EVM_EVENT,
-        rule=None,
-    ) == PnlEventCategory.INCOME
-    assert classify_pnl_event_category(
-        direction=CostBasisDirection.SPEND,
-        event_type=HistoryEventType.SPEND,
-        event_subtype=HistoryEventSubType.FEE,
-        entry_type=HistoryBaseEntryType.EVM_EVENT,
-        rule=disposal_rule,
-    ) == PnlEventCategory.FEE
-    assert classify_pnl_event_category(
-        direction=CostBasisDirection.SPEND,
-        event_type=HistoryEventType.SPEND,
-        event_subtype=HistoryEventSubType.NONE,
-        entry_type=HistoryBaseEntryType.EVM_EVENT,
-        rule=fee_rule,
-    ) == PnlEventCategory.FEE
-    assert classify_pnl_event_category(
-        direction=CostBasisDirection.SPEND,
-        event_type=HistoryEventType.TRADE,
-        event_subtype=HistoryEventSubType.SPEND,
-        entry_type=HistoryBaseEntryType.EVM_EVENT,
-        rule=disposal_rule,
-    ) == PnlEventCategory.DISPOSAL
+        direction=direction,
+        event_type=event_type,
+        event_subtype=event_subtype,
+        entry_type=entry_type,
+        rule=rule,
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    ('asset_identifier', 'event_amount', 'consumed_lots', 'rule', 'counts_cost_basis', 'expected'),
+    [
+        (A_ETH.identifier, FVal('2'), [{'amount_consumed': '1'}], _DISPOSAL_RULE, None, FVal('1')),
+        (A_USD.identifier, FVal('5'), [], _DISPOSAL_RULE, None, ZERO),
+        (A_ETH.identifier, FVal('2'), [{'amount_consumed': '1'}], _EXPENSE_ONLY_RULE, None, ZERO),
+        (
+            A_ETH.identifier,
+            FVal('2'),
+            [{'amount_consumed': '1'}],
+            _EXPENSE_ONLY_RULE,
+            True,
+            FVal('1'),
+        ),
+    ],
+)
+def test_get_missing_lot_remainder(
+        asset_identifier: str,
+        event_amount: FVal,
+        consumed_lots: list[dict[str, Any]],
+        rule: BaseEventSettings,
+        counts_cost_basis: bool | None,
+        expected: FVal,
+) -> None:
+    assert get_missing_lot_remainder(
+        asset_identifier=asset_identifier,
+        event_amount=event_amount,
+        consumed_lots=consumed_lots,
+        rule=rule,
+        counts_cost_basis=counts_cost_basis,
+    ) == expected
+
+
+def test_get_disposal_lots_and_amount_empty_eth_withdrawal_fallback() -> None:
+    assert get_disposal_lots_and_amount(
+        entry_type=HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+        direction=CostBasisDirection.SPEND.value,
+        is_taxable=1,
+        realized_pnl=None,
+        taxfree_pnl=None,
+        amount=FVal('30'),
+        lots_consumed=[],
+    ) == ([], FVal('30'))
+
+
+@pytest.mark.parametrize(
+    ('rule', 'proceeds', 'realized_pnl', 'taxfree_pnl', 'basis_removed', 'override', 'expected'),
+    [
+        (_EXPENSE_ONLY_RULE, '100', '-100', '0', '40', False, False),
+        (_EXPENSE_ONLY_RULE, '100', '-40', '0', '40', False, True),
+        (_NON_TAXABLE_RULE, '5', '-5', '0', '5', False, True),
+        (_EXPENSE_ONLY_RULE, '5', '-5', '0', '5', True, True),
+        # Repeating-decimal cancellation residual: amount=7, rate=10000/17, taxable_basis=1/7
+        (
+            _EXPENSE_ONLY_RULE,
+            FVal(7) * (FVal(10_000) / FVal(17)),
+            -(FVal(7) * (FVal(10_000) / FVal(17))) + (
+                FVal(7) * (FVal(10_000) / FVal(17)) - (FVal(1) / FVal(7))
+            ),
+            ZERO,
+            FVal(1) / FVal(7),
+            False,
+            True,
+        ),
+        # taxfree_after_period split where realized_pnl == -proceeds but taxfree_pnl != 0
+        (_EXPENSE_ONLY_RULE, '100', '-100', '60', '40', False, True),
+    ],
+)
+def test_includes_lot_disposals(
+        rule: BaseEventSettings,
+        proceeds: FVal | str,
+        realized_pnl: FVal | str,
+        taxfree_pnl: FVal | str,
+        basis_removed: FVal | str,
+        override: bool,
+        expected: bool,
+) -> None:
+    assert includes_lot_disposals(
+        rule=rule,
+        proceeds=proceeds,
+        realized_pnl=realized_pnl,
+        taxfree_pnl=taxfree_pnl,
+        basis_removed=basis_removed,
+        is_swap_fee_override=override,
+    ) is expected
 
 
 def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> None:
     """All 4 breakdowns reconcile exactly to totals with FVal precision across categories."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
+    add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
     add_accounting_rule(
         database,
@@ -227,16 +457,13 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
                 event_subtype=HistoryEventSubType.FEE,
             ),
             # C) Kraken staking reward: 0.3 ETH at 2000.2 = +600.06
-            HistoryEvent(
-                group_identifier='kraken-stake-1',
-                sequence_index=0,
-                timestamp=TimestampMS((TS_2025_JAN + 120) * 1000),
-                location=LOCATION_KRAKEN,
-                location_label='kraken',
-                event_type=HistoryEventType.STAKING,
-                event_subtype=HistoryEventSubType.REWARD,
-                asset=A_ETH,
-                amount=FVal('0.3'),
+            _kraken_event(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventType.STAKING,
+                HistoryEventSubType.REWARD,
+                A_ETH,
+                '0.3',
+                'kraken-stake-1',
             ),
             # D) Tax-free BTC disposal: proceeds=5000.03, basis=2000.01, taxfree_pnl=+3000.02
             make_evm_event(
@@ -288,19 +515,7 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
         to_ts=Timestamp(TS_2025_FEB + 1000),
     )
     summary = query_pnl_report_summary(database=database, filter_query=filter_query)
-
-    # Preloaded rows/settings/rule_resolver path must match standalone query verbatim
-    with database.conn.read_ctx() as cursor:
-        preloaded_summary = query_pnl_report_summary(
-            database=database,
-            filter_query=filter_query,
-            cursor=cursor,
-            settings=database.get_settings(cursor),
-            rule_resolver=RuleResolver(database, cursor=cursor),
-            rows=load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query),
-            unprocessed_from_ts=None,
-        )
-    assert preloaded_summary == summary
+    assert_preloaded_parity(database, filter_query, summary)
 
     assert summary['profit_currency'] == 'EUR'
     assert summary['method'] == 'fifo'
@@ -334,22 +549,13 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
         FVal(totals['income_taxable_pnl']) +
         FVal(totals['fees_taxable_pnl']) == FVal(totals['taxable_pnl'])
     )
-
     assert summary['insights'] == {
         'top_gainer': {'asset': A_BTC.identifier, 'total_pnl': '3000.02'},
         'largest_loss': {'asset': A_DAI.identifier, 'total_pnl': '-40'},
         'deductible_fees': '-100.01',
     }
 
-    for name in ('by_category', 'by_asset', 'by_location', 'by_month'):
-        rows = summary['breakdowns'][name]
-        assert sum((FVal(r['realized_pnl']) for r in rows), start=ZERO) == FVal(totals['taxable_pnl']), name  # noqa: E501
-        assert sum((FVal(r['taxfree_pnl']) for r in rows), start=ZERO) == FVal(totals['taxfree_pnl']), name  # noqa: E501
-        assert sum((FVal(r['total_pnl']) for r in rows), start=ZERO) == FVal(totals['total_pnl']), name  # noqa: E501
-        assert sum((FVal(r['proceeds']) for r in rows), start=ZERO) == FVal(totals['proceeds']), name  # noqa: E501
-        assert sum((FVal(r['basis_removed']) for r in rows), start=ZERO) == FVal(totals['basis_removed']), name  # noqa: E501
-        assert sum(r['num_events'] for r in rows) == totals['num_events'], name
-
+    _assert_breakdowns_reconcile(summary)
     assert [r['key'] for r in summary['breakdowns']['by_category']] == [
         'disposal',
         'staking_reward',
@@ -373,20 +579,9 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
 
 def test_summary_rule_attribution(database: DBHandler) -> None:
     """Verify default, protocol, event override, and unruled event attribution."""
-    recv_rule_id = add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
+    recv_rule_id = add_nontaxable_receive_rule(database)
     default_spend_rule_id = add_accounting_rule(database, HistoryEventType.SPEND)
-    protocol_rule_id = add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.SPEND,
-        counterparty='uniswap-v3',
-        accounting_treatment=TxAccountingTreatment.SWAP,
-    )
+    protocol_rule_id = _add_swap_rule(database, counterparty='uniswap-v3')
 
     events_db = DBHistoryEvents(database)
     with database.user_write() as write_cursor:
@@ -442,13 +637,18 @@ def test_summary_rule_attribution(database: DBHandler) -> None:
         price_map=lambda _from, _to, ts: Price(FVal(100) if ts < TS_2025_JAN else FVal(500)),
     )
 
-    resolver = RuleResolver(database)
+    resolver = CostBasisRules(database)
     assert format_rule_label(None) == 'none'
     assert format_rule_label(
-        resolver.resolve(default_ev_id, HistoryEventType.SPEND, HistoryEventSubType.NONE, None),
+        resolver.resolve_info(
+            default_ev_id,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.NONE,
+            None,
+        ),
     ) == 'spend/none'
     assert format_rule_label(
-        resolver.resolve(
+        resolver.resolve_info(
             protocol_ev_id,
             HistoryEventType.TRADE,
             HistoryEventSubType.SPEND,
@@ -456,7 +656,12 @@ def test_summary_rule_attribution(database: DBHandler) -> None:
         ),
     ) == 'trade/spend (uniswap-v3)'
     assert format_rule_label(
-        resolver.resolve(override_ev_id, HistoryEventType.SPEND, HistoryEventSubType.NONE, None),
+        resolver.resolve_info(
+            override_ev_id,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.NONE,
+            None,
+        ),
     ) == f'override #{override_rule_id}'
 
     summary = query_pnl_report_summary(
@@ -579,75 +784,51 @@ def test_summary_data_health(database: DBHandler) -> None:
     )
     skipped_ev_id = ids[4]
 
-    # Open issues on active bucket (OPEN + UNRESOLVED + AUTO_REMEDIATING)
-    _insert_data_issue(
-        database,
-        kind=IssueKind.NEGATIVE_BALANCE,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_ETH.identifier,
-        state=IssueState.OPEN,
-    )
-    _insert_data_issue(
-        database,
-        kind=IssueKind.UNMATCHED_BRIDGE,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_BTC.identifier,
-        state=IssueState.UNRESOLVED,
-    )
-    _insert_data_issue(
-        database,
-        kind=IssueKind.CURRENT_BALANCE_MISMATCH,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_ETH.identifier,
-        state=IssueState.AUTO_REMEDIATING,
-    )
-    # Event-scoped open issue on an event in period without an event_cost_basis row
-    _insert_data_issue(
-        database,
-        kind=IssueKind.INVALID_EVENT_AMOUNT,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_USDC.identifier,
-        event_identifier=skipped_ev_id,
-        state=IssueState.OPEN,
-    )
-    # Bucket-wide (asset == '') open issue on active wallet prefix
-    _insert_data_issue(
-        database,
-        kind=IssueKind.REBASING_TOKEN,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset='',
-        state=IssueState.OPEN,
-    )
-    # Excluded: resolved, dismissed, and inactive bucket issues
-    _insert_data_issue(
-        database,
-        kind=IssueKind.REBASING_TOKEN,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_ETH.identifier,
-        state=IssueState.RESOLVED,
-    )
-    _insert_data_issue(
-        database,
-        kind=IssueKind.NEGATIVE_BALANCE,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_BTC.identifier,
-        state=IssueState.DISMISSED,
-    )
-    _insert_data_issue(
-        database,
-        kind=IssueKind.NEGATIVE_BALANCE,
-        location=LOCATION_OPTIMISM,
-        location_label=TEST_ADDR2,
-        asset=A_ETH.identifier,
-        state=IssueState.OPEN,
-    )
+    _insert_issues(database, [
+        # Open issues on active bucket (OPEN + UNRESOLVED + AUTO_REMEDIATING)
+        {'kind': IssueKind.NEGATIVE_BALANCE, 'asset': A_ETH.identifier, 'ts_end': TS_2025_FEB},
+        {
+            'kind': IssueKind.UNMATCHED_BRIDGE,
+            'asset': A_BTC.identifier,
+            'state': IssueState.UNRESOLVED,
+            'ts_end': TS_2025_FEB,
+        },
+        {
+            'kind': IssueKind.CURRENT_BALANCE_MISMATCH,
+            'asset': A_ETH.identifier,
+            'state': IssueState.AUTO_REMEDIATING,
+            'ts_end': TS_2025_FEB,
+        },
+        # Event-scoped open issue on an event in period without an event_cost_basis row
+        {
+            'kind': IssueKind.INVALID_EVENT_AMOUNT,
+            'asset': A_USDC.identifier,
+            'event_identifier': skipped_ev_id,
+            'ts_end': TS_2025_FEB,
+        },
+        # Bucket-wide (asset == '') open issue on active wallet prefix
+        {'kind': IssueKind.REBASING_TOKEN, 'asset': '', 'ts_end': TS_2025_FEB},
+        # Excluded: resolved, dismissed, and inactive bucket issues
+        {
+            'kind': IssueKind.REBASING_TOKEN,
+            'asset': A_ETH.identifier,
+            'state': IssueState.RESOLVED,
+            'ts_end': TS_2025_FEB,
+        },
+        {
+            'kind': IssueKind.NEGATIVE_BALANCE,
+            'asset': A_BTC.identifier,
+            'state': IssueState.DISMISSED,
+            'ts_end': TS_2025_FEB,
+        },
+        {
+            'kind': IssueKind.NEGATIVE_BALANCE,
+            'location': LOCATION_OPTIMISM,
+            'location_label': TEST_ADDR2,
+            'asset': A_ETH.identifier,
+            'ts_end': TS_2025_FEB,
+        },
+    ])
 
     summary = query_pnl_report_summary(
         database=database,
@@ -690,133 +871,12 @@ def test_summary_data_health(database: DBHandler) -> None:
     assert stale_summary['health']['unprocessed_from_ts'] == stale_ts_ms
 
 
-def test_summary_basis_transfer_rule_attribution(database: DBHandler) -> None:
-    """BASIS_TRANSFER rules appear in applied_rules even though they write transfer rows."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
-    basis_transfer_rule_id = add_accounting_rule(
-        database,
-        HistoryEventType.MIGRATE,
-        HistoryEventSubType.SPEND,
-        taxable=False,
-        count_cost_basis_pnl=False,
-        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
-    )
-
-    tx_hash = make_evm_tx_hash()
-    run_cost_basis(
-        database=database,
-        events=[
-            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='2'),
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.MIGRATE,
-                amount='2',
-                event_subtype=HistoryEventSubType.SPEND,
-                tx_ref=tx_hash,
-                sequence_index=0,
-            ),
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.MIGRATE,
-                amount='2',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_BTC,
-                tx_ref=tx_hash,
-                sequence_index=1,
-            ),
-        ],
-        price_map=lambda _from, _to, _ts: Price(FVal(1000)),
-    )
-
-    summary = query_pnl_report_summary(
-        database=database,
-        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
-    )
-    assert summary['totals']['num_events'] == 0
-    assert summary['unruled_events_count'] == 0
-    assert summary['export_counts']['acquisitions_and_transfers'] == 2
-    assert summary['applied_rules'] == [{
-        'identifier': basis_transfer_rule_id,
-        'scope': PnlRuleScope.DEFAULT.value,
-        'event_type': 'migrate',
-        'event_subtype': 'spend',
-        'counterparty': None,
-        'event_ids': None,
-        'taxable': False,
-        'count_cost_basis_pnl': False,
-        'count_entire_amount_spend': False,
-        'accounting_treatment': 'basis transfer',
-        'matched_events': 1,
-        'pnl_impact': '0',
-    }]
-
-
 def test_summary_lot_disposals_missing_lot_fiat_fee_and_swap_fee_override(
         database: DBHandler,
 ) -> None:
     """Missing-lot crypto disposals (including swap-fee overrides) count a remainder row, while
     fiat fees and plain expense-only spends do not."""
-    cost_basis_rule = BaseEventSettings(
-        taxable=True,
-        count_entire_amount_spend=False,
-        count_cost_basis_pnl=True,
-    )
-    expense_only_rule = BaseEventSettings(
-        taxable=True,
-        count_entire_amount_spend=True,
-        count_cost_basis_pnl=False,
-    )
-    assert get_missing_lot_remainder(
-        asset_identifier=A_ETH.identifier,
-        event_amount=FVal('2'),
-        consumed_lots=[{'amount_consumed': '1'}],
-        rule=cost_basis_rule,
-    ) == FVal('1')
-    assert get_missing_lot_remainder(
-        asset_identifier=A_USD.identifier,
-        event_amount=FVal('5'),
-        consumed_lots=[],
-        rule=cost_basis_rule,
-    ) == ZERO
-    assert get_missing_lot_remainder(
-        asset_identifier=A_ETH.identifier,
-        event_amount=FVal('2'),
-        consumed_lots=[{'amount_consumed': '1'}],
-        rule=expense_only_rule,
-    ) == ZERO
-    assert get_missing_lot_remainder(
-        asset_identifier=A_ETH.identifier,
-        event_amount=FVal('2'),
-        consumed_lots=[{'amount_consumed': '1'}],
-        rule=expense_only_rule,
-        counts_cost_basis=True,
-    ) == FVal('1')
-    assert includes_lot_disposals(
-        rule=expense_only_rule,
-        proceeds='100',
-        realized_pnl='-100',
-        taxfree_pnl='0',
-        basis_removed='40',
-    ) is False
-    assert includes_lot_disposals(
-        rule=expense_only_rule,
-        proceeds='100',
-        realized_pnl='-40',
-        taxfree_pnl='0',
-        basis_removed='40',
-    ) is True
-
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
+    add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
     add_accounting_rule(
         database,
@@ -824,22 +884,11 @@ def test_summary_lot_disposals_missing_lot_fiat_fee_and_swap_fee_override(
         HistoryEventSubType.FEE,
         count_entire_amount_spend=True,
     )
-    add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.SPEND,
-        accounting_treatment=TxAccountingTreatment.SWAP,
-    )
-    # Expense-only rule on trade fee; swap-fee pricing overrides it when include_fees_in_cost_basis=False  # noqa: E501
-    add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.FEE,
-        count_cost_basis_pnl=False,
-        count_entire_amount_spend=True,
-    )
+    _add_swap_rule(database)
+    # Expense-only rule on trade fee; swap-fee pricing overrides it when fees are excluded
+    # from cost basis
+    _add_expense_fee_rule(database)
 
-    swap_tx = make_evm_tx_hash()
     run_cost_basis(
         database=database,
         include_fees_in_cost_basis=False,
@@ -848,44 +897,21 @@ def test_summary_lot_disposals_missing_lot_fiat_fee_and_swap_fee_override(
             # Dispose 2 ETH when only 1 ETH lot exists -> 1 consumed lot + 1 missing_lot row
             make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, amount='2'),
             # Taxable fiat fee -> 0 lot disposal rows
-            HistoryEvent(
-                group_identifier='fiat-fee-1',
-                sequence_index=0,
-                timestamp=TimestampMS((TS_2025_JAN + 60) * 1000),
-                location=LOCATION_KRAKEN,
-                location_label='kraken',
-                event_type=HistoryEventType.SPEND,
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_USD,
-                amount=FVal('5'),
+            _kraken_event(
+                Timestamp(TS_2025_JAN + 60),
+                HistoryEventType.SPEND,
+                HistoryEventSubType.FEE,
+                A_USD,
+                '5',
+                'fiat-fee-1',
             ),
-            # Swap with crypto fee leg whose lots are missing -> swap-fee override counts 1 missing_lot row  # noqa: E501
-            make_evm_event(
+            # Swap with crypto fee leg whose lots are missing -> swap-fee override counts
+            # 1 missing_lot row
+            *make_swap_events(
                 Timestamp(TS_2025_JAN + 120),
-                HistoryEventType.TRADE,
-                amount='10',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_DAI,
-                tx_ref=swap_tx,
-                sequence_index=0,
-            ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 120),
-                HistoryEventType.TRADE,
-                amount='1',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_BTC,
-                tx_ref=swap_tx,
-                sequence_index=1,
-            ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 120),
-                HistoryEventType.TRADE,
-                amount='0.5',
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_ETH,
-                tx_ref=swap_tx,
-                sequence_index=2,
+                spend=(A_DAI, '10'),
+                receive=(A_BTC, '1'),
+                fee=(A_ETH, '0.5'),
             ),
         ],
         price_map=lambda from_asset, _to, ts: Price(
@@ -900,9 +926,11 @@ def test_summary_lot_disposals_missing_lot_fiat_fee_and_swap_fee_override(
     )
     assert summary['totals']['num_events'] == 4
     assert summary['totals']['lots_consumed_count'] == 1
-    assert summary['totals']['fees_taxable_pnl'] == '-5'  # -5 USD fiat fee + 0 ETH swap fee (missing basis)  # noqa: E501
+    # -5 USD fiat fee + 0 ETH swap fee (missing basis)
+    assert summary['totals']['fees_taxable_pnl'] == '-5'
     assert summary['export_counts']['pnl_events'] == 4
-    # 2 (ETH spend: 1 consumed + 1 missing) + 0 (fiat fee) + 1 (DAI swap spend missing) + 1 (ETH swap fee missing)  # noqa: E501
+    # 2 (ETH spend: 1 consumed + 1 missing) + 0 (fiat fee) + 1 (DAI swap spend missing)
+    # + 1 (ETH swap fee missing)
     assert summary['export_counts']['lot_disposals'] == 4
     assert summary['unruled_events_count'] == 0
 
@@ -910,8 +938,8 @@ def test_summary_lot_disposals_missing_lot_fiat_fee_and_swap_fee_override(
 def test_summary_prior_period_blocked_bucket_and_protocol_issues(
         database: DBHandler,
 ) -> None:
-    """Open issues on prior-period blocked buckets (wallet, protocol, and asset-wide prefix)
-    surface in health while unrelated buckets/protocols stay excluded."""
+    """Open issues on prior-period blocked buckets (wallet, protocol, asset-wide prefix, and
+    `eth2` validator bucket) surface in health while unrelated buckets/protocols stay excluded."""
     events_db = DBHistoryEvents(database)
     with database.user_write() as write_cursor:
         prior_ev_id = events_db.add_history_event(
@@ -919,9 +947,10 @@ def test_summary_prior_period_blocked_bucket_and_protocol_issues(
             event=make_evm_event(TS_2023_JUN, HistoryEventType.SPEND),
         )
         events_db.add_history_events(write_cursor=write_cursor, history=[
-            make_evm_event(TS_2025_JAN, HistoryEventType.SPEND),
+            _eth_withdrawal(TS_2025_JAN, '0.5'),
+            make_evm_event(Timestamp(TS_2025_JAN + 60), HistoryEventType.SPEND),
             make_evm_event(
-                Timestamp(TS_2025_JAN + 60),
+                Timestamp(TS_2025_JAN + 120),
                 HistoryEventType.DEPOSIT,
                 event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
                 asset=A_DAI,
@@ -930,49 +959,47 @@ def test_summary_prior_period_blocked_bucket_and_protocol_issues(
         ])
     assert prior_ev_id is not None
 
-    # 1) Prior-period wallet bucket issue (no event_cost_basis rows in 2025)
-    _insert_data_issue(
-        database,
-        kind=IssueKind.NEGATIVE_BALANCE,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_ETH.identifier,
-        event_identifier=prior_ev_id,
-    )
-    # 2) Protocol-scoped issue matching filtered event counterparty
-    _insert_data_issue(
-        database,
-        kind=IssueKind.CURRENT_BALANCE_MISMATCH,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        protocol='aave-v3',
-        asset=A_DAI.identifier,
-    )
-    # 3) Asset-wide (asset == '') protocol prefix issue matching filtered counterparty
-    _insert_data_issue(
-        database,
-        kind=IssueKind.REBASING_TOKEN,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        protocol='aave-v3',
-        asset='',
-    )
-    # Excluded: unrelated protocol on same address/asset + unrelated chain/address
-    _insert_data_issue(
-        database,
-        kind=IssueKind.NEGATIVE_BALANCE,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        protocol='compound-v3',
-        asset=A_DAI.identifier,
-    )
-    _insert_data_issue(
-        database,
-        kind=IssueKind.UNMATCHED_BRIDGE,
-        location=LOCATION_OPTIMISM,
-        location_label=TEST_ADDR2,
-        asset=A_BTC.identifier,
-    )
+    _insert_issues(database, [
+        # 1) Prior-period wallet bucket issue (no event_cost_basis rows in 2025)
+        {
+            'kind': IssueKind.NEGATIVE_BALANCE,
+            'asset': A_ETH.identifier,
+            'event_identifier': prior_ev_id,
+        },
+        # 2) Protocol-scoped issue matching filtered event counterparty
+        {
+            'kind': IssueKind.CURRENT_BALANCE_MISMATCH,
+            'protocol': 'aave-v3',
+            'asset': A_DAI.identifier,
+        },
+        # 3) Asset-wide (asset == '') protocol prefix issue matching filtered counterparty
+        {'kind': IssueKind.REBASING_TOKEN, 'protocol': 'aave-v3', 'asset': ''},
+        # 4) Prior-period eth2 validator bucket issue matched via EthWithdrawalEvent entry_type
+        {
+            'kind': IssueKind.NEGATIVE_BALANCE,
+            'protocol': CPT_ETH2,
+            'asset': A_ETH.identifier,
+            'ts_start': TS_2023_JUN,
+        },
+        # Excluded: unrelated protocol on same address/asset + unrelated chain/address
+        {
+            'kind': IssueKind.NEGATIVE_BALANCE,
+            'protocol': 'compound-v3',
+            'asset': A_DAI.identifier,
+        },
+        {
+            'kind': IssueKind.CURRENT_BALANCE_MISMATCH,
+            'protocol': 'compound-v3',
+            'asset': A_ETH.identifier,
+            'ts_start': TS_2023_JUN,
+        },
+        {
+            'kind': IssueKind.UNMATCHED_BRIDGE,
+            'location': LOCATION_OPTIMISM,
+            'location_label': TEST_ADDR2,
+            'asset': A_BTC.identifier,
+        },
+    ])
 
     summary = query_pnl_report_summary(
         database=database,
@@ -980,23 +1007,30 @@ def test_summary_prior_period_blocked_bucket_and_protocol_issues(
     )
     assert summary['totals']['num_events'] == 0
     assert summary['health']['open_data_issues'] == {
-        'total': 3,
+        'total': 4,
         'by_kind': {
             IssueKind.CURRENT_BALANCE_MISMATCH.value: 1,
-            IssueKind.NEGATIVE_BALANCE.value: 1,
+            IssueKind.NEGATIVE_BALANCE.value: 2,
             IssueKind.REBASING_TOKEN.value: 1,
         },
     }
 
-
-def test_summary_insights_alphabetical_tie_breaking(database: DBHandler) -> None:
-    """Equal top-gainer or largest-loss totals break ties alphabetically by asset key."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
+    # Narrowed strictly to the EthWithdrawalEvent timestamp: wallet + eth2 issues match,
+    # compound-v3 stays excluded
+    eth2_only = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, to_ts=TS_2025_JAN),
     )
+    assert eth2_only['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {IssueKind.NEGATIVE_BALANCE.value: 2},
+    }
+
+
+def test_summary_insights_tie_breaking_positive_only_and_zero_pnl(database: DBHandler) -> None:
+    """Insights break equal top-gainer/largest-loss ties alphabetically, leave `largest_loss` as
+    `None` when only gains exist, and leave both `None` for break-even (`0` PnL) summaries."""
+    add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
 
     run_cost_basis(
@@ -1009,9 +1043,12 @@ def test_summary_insights_alphabetical_tie_breaking(database: DBHandler) -> None
             # Both BTC and ETH gain +100 -> BTC wins alphabetically
             make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, asset=A_ETH),
             make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, asset=A_BTC),
-            # Both DAI and USDC lose -50 -> DAI's identifier sorts vs USDC's deterministically
+            # Both DAI and USDC lose -50 -> alphabetical tie-break on identifier
             make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, asset=A_USDC),
             make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, asset=A_DAI),
+            # Break-even (0 PnL) disposal in Feb
+            make_evm_event(Timestamp(TS_2025_FEB - 600), HistoryEventType.RECEIVE, asset=A_DAI),
+            make_evm_event(TS_2025_FEB, HistoryEventType.SPEND, asset=A_DAI),
         ],
         price_map={
             (A_ETH, Timestamp(TS_2025_JAN - 600)): 100,
@@ -1022,33 +1059,56 @@ def test_summary_insights_alphabetical_tie_breaking(database: DBHandler) -> None
             (A_BTC, TS_2025_JAN): 200,
             (A_DAI, TS_2025_JAN): 50,
             (A_USDC, TS_2025_JAN): 50,
+            (A_DAI, Timestamp(TS_2025_FEB - 600)): 1,
+            (A_DAI, TS_2025_FEB): 1,
         },
     )
 
-    summary = query_pnl_report_summary(
+    jan_summary = query_pnl_report_summary(
         database=database,
-        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, to_ts=TS_2025_JAN),
     )
-    assert summary['insights']['top_gainer'] == {'asset': 'BTC', 'total_pnl': '100'}
+    assert jan_summary['insights']['top_gainer'] == {'asset': 'BTC', 'total_pnl': '100'}
     expected_loser = min(A_DAI.identifier, A_USDC.identifier)
-    assert summary['insights']['largest_loss'] == {'asset': expected_loser, 'total_pnl': '-50'}
-    assert [row['key'] for row in summary['breakdowns']['by_asset']] == [
+    assert jan_summary['insights']['largest_loss'] == {'asset': expected_loser, 'total_pnl': '-50'}
+    assert [row['key'] for row in jan_summary['breakdowns']['by_asset']] == [
         'BTC',
         'ETH',
         *sorted([A_DAI.identifier, A_USDC.identifier]),
     ]
 
+    positive_only = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(
+            from_ts=TS_2025_JAN,
+            to_ts=TS_2025_JAN,
+            assets=(A_ETH,),
+        ),
+    )
+    assert positive_only['insights'] == {
+        'top_gainer': {'asset': A_ETH.identifier, 'total_pnl': '100'},
+        'largest_loss': None,
+        'deductible_fees': '0',
+    }
+
+    zero_pnl = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_FEB),
+    )
+    assert zero_pnl['totals']['num_events'] == 1
+    assert zero_pnl['totals']['total_pnl'] == '0'
+    assert zero_pnl['insights'] == {
+        'top_gainer': None,
+        'largest_loss': None,
+        'deductible_fees': '0',
+    }
+
 
 def test_summary_open_data_issues_with_alias_filters(database: DBHandler) -> None:
     """`_count_open_data_issues` handles filters referencing `history_events_identifier`
-    (`state_markers`, `identifiers`, `ignored_ids`, Bitcoin `addresses`) for both
-    `and_op=True` and `and_op=False` when unmatched open data issues exist."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
+    (`state_markers`, `identifiers`, `ignored_ids`, Bitcoin `addresses`) and Step 2 `and_op=False`
+    (`OR`) filters without leaking unrelated open data issues."""
+    add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
 
     event_ids = run_cost_basis(
@@ -1068,24 +1128,21 @@ def test_summary_open_data_issues_with_alias_filters(database: DBHandler) -> Non
     )
     spend_id, zero_spend_id = event_ids[1], event_ids[2]
 
-    # Event-scoped open issue on an event without an event_cost_basis row
-    _insert_data_issue(
-        database,
-        kind=IssueKind.INVALID_EVENT_AMOUNT,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_USDC.identifier,
-        event_identifier=zero_spend_id,
-    )
-    # Unmatched open issue on an unrelated wallet/chain so the fallback bucket query always runs
-    _insert_data_issue(
-        database,
-        kind=IssueKind.NEGATIVE_BALANCE,
-        location=LOCATION_OPTIMISM,
-        location_label=TEST_ADDR2,
-        asset=A_BTC.identifier,
-        event_identifier=999_999,
-    )
+    _insert_issues(database, [
+        {
+            'kind': IssueKind.INVALID_EVENT_AMOUNT,
+            'asset': A_USDC.identifier,
+            'event_identifier': zero_spend_id,
+        },
+        # Unmatched open issue on an unrelated wallet/chain so fallback bucket query always runs
+        {
+            'kind': IssueKind.NEGATIVE_BALANCE,
+            'location': LOCATION_OPTIMISM,
+            'location_label': TEST_ADDR2,
+            'asset': A_BTC.identifier,
+            'event_identifier': 999_999,
+        },
+    ])
 
     btc_addr = BTCAddress('1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa')
     for filter_query, expected_issues in (
@@ -1097,282 +1154,279 @@ def test_summary_open_data_issues_with_alias_filters(database: DBHandler) -> Non
         (HistoryEventFilterQuery.make(ignored_ids=[zero_spend_id]), 0),
         (HistoryEventFilterQuery.make(and_op=False, ignored_ids=[spend_id]), 1),
         (HistoryEventWithCounterpartyFilterQuery.make(addresses=[btc_addr]), 0),
-        # and_op=False ORs HistoryEventWithCounterpartyFilterQuery's entry_type filter with addresses  # noqa: E501
+        # and_op=False ORs entry_type filter with addresses
         (HistoryEventWithCounterpartyFilterQuery.make(and_op=False, addresses=[btc_addr]), 1),
     ):
         summary = query_pnl_report_summary(database=database, filter_query=filter_query)
         assert summary['health']['open_data_issues']['total'] == expected_issues, filter_query
 
-
-def test_summary_eth2_slashing_exit_excludes_moved_principal_basis(database: DBHandler) -> None:
-    """ETH2 slashing exits count only lost-lot cost basis in summary totals and breakdowns,
-    not the principal basis moved back to the withdrawal wallet."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
+    # Step 2 OR-filter verification: multi-branch OR matches only its target event-scoped issues
+    events_db = DBHistoryEvents(database)
     with database.user_write() as write_cursor:
-        database.add_blockchain_accounts(
+        ev_eth = events_db.add_history_event(
             write_cursor=write_cursor,
-            account_data=[
-                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
-            ],
+            event=make_evm_event(Timestamp(TS_2025_JAN + 120), HistoryEventType.SPEND, amount='0'),
         )
-        write_cursor.execute(
-            'INSERT INTO eth2_validators('
-            'validator_index, public_key, ownership_proportion, withdrawal_address, validator_type'
-            ') VALUES (?, ?, ?, ?, ?)',
-            (42, '0x' + 'aa' * 48, '1', TEST_ADDR1, ValidatorType.DISTRIBUTING.serialize_for_db()),
+        ev_btc = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(
+                Timestamp(TS_2025_JAN + 180),
+                HistoryEventType.SPEND,
+                amount='0',
+                asset=A_BTC,
+            ),
         )
+        ev_dai = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(
+                Timestamp(TS_2025_JAN + 240),
+                HistoryEventType.SPEND,
+                amount='0',
+                asset=A_DAI,
+            ),
+        )
+    assert ev_eth is not None
+    assert ev_btc is not None
+    assert ev_dai is not None
+    _insert_issues(database, [
+        {
+            'kind': IssueKind.INVALID_EVENT_AMOUNT,
+            'location': LOCATION_OPTIMISM,
+            'location_label': TEST_ADDR2,
+            'asset': A_ETH.identifier,
+            'event_identifier': ev_eth,
+        },
+        {
+            'kind': IssueKind.UNMATCHED_BRIDGE,
+            'location': LOCATION_OPTIMISM,
+            'location_label': TEST_ADDR2,
+            'asset': A_BTC.identifier,
+            'event_identifier': ev_btc,
+        },
+        {
+            'kind': IssueKind.REBASING_TOKEN,
+            'location': LOCATION_OPTIMISM,
+            'location_label': TEST_ADDR2,
+            'asset': A_DAI.identifier,
+            'event_identifier': ev_dai,
+        },
+    ])
 
-    deposit_ts = Timestamp(TS_2025_JAN - 600)
+    or_summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(
+            and_op=False,
+            identifiers=[ev_eth],
+            assets=(A_BTC,),
+        ),
+    )
+    assert or_summary['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {
+            IssueKind.INVALID_EVENT_AMOUNT.value: 1,
+            IssueKind.UNMATCHED_BRIDGE.value: 1,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    (
+        'validator_indices',
+        'events',
+        'price_map',
+        'expected_totals',
+        'expected_lot_disposals',
+        'check_preloaded',
+    ),
+    [
+        pytest.param(
+            (42,),
+            [
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 1200),
+                    HistoryEventType.RECEIVE,
+                    amount='32',
+                ),
+                _eth_deposit(Timestamp(TS_2025_JAN - 600), '32'),
+                # Slashed exit: 30 ETH returned -> 2 ETH lost at 1000 EUR/ETH
+                _eth_withdrawal(TS_2025_JAN, '30', is_exit=True),
+            ],
+            {
+                (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('1000'),
+                (A_ETH, Timestamp(TS_2025_JAN - 600)): FVal('1000'),
+                (A_ETH, TS_2025_JAN): FVal('2500'),
+            },
+            {
+                'proceeds': '5000',
+                'basis_removed': '2000',
+                'taxable_pnl': '-2000',
+                'total_pnl': '-2000',
+                'num_events': 1,
+                'num_unpriced_events': 0,
+                'lots_consumed_count': 1,
+                'taxfree_lots_count': 0,
+            },
+            1,
+            True,
+            id='priced_standard',
+        ),
+        pytest.param(
+            (42,),
+            [
+                # Validator holds 2 ETH across 2 lots: 1 ETH @ 2000 + 1 ETH @ 0
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 1200),
+                    HistoryEventType.RECEIVE,
+                    amount='1',
+                ),
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 900),
+                    HistoryEventType.RECEIVE,
+                    amount='1',
+                ),
+                _eth_deposit(Timestamp(TS_2025_JAN - 600), '2'),
+                # Slashed exit: 28 ETH returned -> 4 ETH lost, moved=[], drained=None
+                _eth_withdrawal(TS_2025_JAN, '28', is_exit=True),
+            ],
+            {
+                (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('2000'),
+                (A_ETH, Timestamp(TS_2025_JAN - 900)): FVal('0'),
+                (A_ETH, Timestamp(TS_2025_JAN - 600)): FVal('2000'),
+                (A_ETH, TS_2025_JAN): FVal('2500'),
+            },
+            {
+                'basis_removed': '2000',
+                'taxable_pnl': '-2000',
+                'num_events': 1,
+                'num_unpriced_events': 0,
+                'lots_consumed_count': 2,
+                'taxfree_lots_count': 0,
+            },
+            2,
+            False,
+            id='priced_partial_missing_zero_basis',
+        ),
+        pytest.param(
+            (42,),
+            [
+                # 1 ETH long-term (> 1y -> tax-free) @ 1000 + 31 ETH short-term @ 1500
+                make_evm_event(TS_2023_JUN, HistoryEventType.RECEIVE, amount='1'),
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 1200),
+                    HistoryEventType.RECEIVE,
+                    amount='31',
+                ),
+                _eth_deposit(Timestamp(TS_2025_JAN - 600), '32'),
+                # Unpriced slashed exit: 2 ETH lost (1 tax-free @ 1000 + 1 taxable @ 1500)
+                _eth_withdrawal(TS_2025_JAN, '30', is_exit=True),
+            ],
+            {
+                (A_ETH, TS_2023_JUN): FVal('1000'),
+                (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('1500'),
+                (A_ETH, Timestamp(TS_2025_JAN - 600)): FVal('1500'),
+            },
+            {
+                'basis_removed': '2500',
+                'num_events': 1,
+                'num_unpriced_events': 1,
+                'lots_consumed_count': 2,
+                'taxfree_lots_count': 1,
+            },
+            0,
+            False,
+            id='unpriced_taxfree_split',
+        ),
+        pytest.param(
+            (43, 44),
+            [
+                # 56 ETH wallet: 20 ETH into validator 43 (missing 12) + 36 ETH into 44 (4 extra)
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 1200),
+                    HistoryEventType.RECEIVE,
+                    amount='56',
+                ),
+                _eth_deposit(Timestamp(TS_2025_JAN - 600), '20', validator_index=43),
+                _eth_deposit(Timestamp(TS_2025_JAN - 590), '36', validator_index=44),
+                # Validator 43: loss=2, moved=18; Validator 44: loss=2, moved=30, drained=4
+                _eth_withdrawal(TS_2025_JAN, '30', validator_index=43, is_exit=True),
+                _eth_withdrawal(
+                    Timestamp(TS_2025_JAN + 60),
+                    '30',
+                    validator_index=44,
+                    is_exit=True,
+                ),
+            ],
+            {
+                (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('1000'),
+                (A_ETH, Timestamp(TS_2025_JAN - 600)): FVal('1000'),
+                (A_ETH, Timestamp(TS_2025_JAN - 590)): FVal('1000'),
+            },
+            {
+                'basis_removed': '4000',
+                'num_events': 2,
+                'num_unpriced_events': 2,
+                'lots_consumed_count': 2,
+                'taxfree_lots_count': 0,
+            },
+            0,
+            False,
+            id='unpriced_missing_basis_and_drained',
+        ),
+    ],
+)
+def test_summary_eth2_slashing_exit_lot_accounting(
+        database: DBHandler,
+        validator_indices: tuple[int, ...],
+        events: list[Any],
+        price_map: dict[tuple[Asset, Timestamp], FVal],
+        expected_totals: dict[str, Any],
+        expected_lot_disposals: int,
+        check_preloaded: bool,
+) -> None:
+    """ETH2 slashing exits count only lost-lot cost basis and lots (including trailing 0-basis
+    lots when `moved == []`), excluding moved principal and drained leftover lots."""
+    add_nontaxable_receive_rule(database)
+    add_eth2_validators(database, validator_indices=validator_indices)
+
     run_cost_basis(
         database=database,
         eth_staking_taxable_after_withdrawal_enabled=True,
-        events=[
-            make_evm_event(Timestamp(TS_2025_JAN - 1200), HistoryEventType.RECEIVE, amount='32'),
-            EthDepositEvent(
-                tx_ref=make_evm_tx_hash(),
-                validator_index=42,
-                sequence_index=0,
-                timestamp=TimestampMS(deposit_ts * 1000),
-                amount=FVal('32'),
-                depositor=TEST_ADDR1,
-            ),
-            # Slashed exit: 30 ETH returned out of 32 ETH principal -> 2 ETH lost at 1000 EUR/ETH
-            EthWithdrawalEvent(
-                validator_index=42,
-                timestamp=TimestampMS(TS_2025_JAN * 1000),
-                amount=FVal('30'),
-                withdrawal_address=TEST_ADDR1,
-                is_exit=True,
-            ),
-        ],
-        price_map={
-            (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('1000'),
-            (A_ETH, deposit_ts): FVal('1000'),
-            (A_ETH, TS_2025_JAN): FVal('2500'),
-        },
+        events=events,
+        price_map=price_map,
     )
 
     filter_query = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
     summary = query_pnl_report_summary(database=database, filter_query=filter_query)
-    with database.conn.read_ctx() as cursor:
-        preloaded = query_pnl_report_summary(
-            database=database,
-            filter_query=filter_query,
-            cursor=cursor,
-            settings=database.get_settings(cursor),
-            rule_resolver=RuleResolver(database, cursor=cursor),
-            rows=load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query),
-            unprocessed_from_ts=None,
-        )
-    assert preloaded == summary
+    if check_preloaded:
+        assert_preloaded_parity(database, filter_query, summary)
 
-    assert summary['totals']['proceeds'] == '5000'
-    assert summary['totals']['basis_removed'] == '2000'
-    assert summary['totals']['taxable_pnl'] == '-2000'
-    assert summary['totals']['total_pnl'] == '-2000'
-    assert summary['totals']['lots_consumed_count'] == 1
-    assert summary['export_counts']['lot_disposals'] == 1
+    for key, value in expected_totals.items():
+        assert summary['totals'][key] == value, key
+    assert summary['export_counts']['lot_disposals'] == expected_lot_disposals
     by_asset = {row['key']: row for row in summary['breakdowns']['by_asset']}
-    assert by_asset[A_ETH.identifier]['basis_removed'] == '2000'
-
-
-def test_summary_unruled_events_excludes_builtin_mechanics(database: DBHandler) -> None:
-    """Built-in cost-basis events (swap receive/fee legs, AssetMovement CEX transfers, and KFEE)
-    do not inflate `unruled_events_count`, while genuinely unruled events still do."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
-    add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.SPEND,
-        accounting_treatment=TxAccountingTreatment.SWAP,
-    )
-    add_accounting_rule(
-        database,
-        HistoryEventType.MULTI_TRADE,
-        HistoryEventSubType.SPEND,
-        accounting_treatment=TxAccountingTreatment.SWAP,
+    assert by_asset[A_ETH.identifier]['basis_removed'] == expected_totals['basis_removed']
+    assert (
+        by_asset[A_ETH.identifier]['num_unpriced_events'] ==
+        expected_totals['num_unpriced_events']
     )
 
-    swap_tx = make_evm_tx_hash()
-    multi_tx = make_evm_tx_hash()
-    fiat_buy_tx = make_evm_tx_hash()
-    run_cost_basis(
-        database=database,
-        include_fees_in_cost_basis=True,
-        events=[
-            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='10', asset=A_DAI),  # noqa: E501
-            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='2', asset=A_ETH),  # noqa: E501
-            # 1) Standard crypto-to-crypto swap with fee folded into basis (no TRADE/RECEIVE or TRADE/FEE rule)  # noqa: E501
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.TRADE,
-                amount='5',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_DAI,
-                tx_ref=swap_tx,
-                sequence_index=0,
-            ),
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.TRADE,
-                amount='1',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_BTC,
-                tx_ref=swap_tx,
-                sequence_index=1,
-            ),
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.TRADE,
-                amount='0.1',
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_ETH,
-                tx_ref=swap_tx,
-                sequence_index=2,
-            ),
-            # 2) Fiat-to-crypto buy (spend leg is fiat -> only TRADE/RECEIVE in event_cost_basis)
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 30),
-                HistoryEventType.TRADE,
-                amount='100',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_USD,
-                tx_ref=fiat_buy_tx,
-                sequence_index=0,
-            ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 30),
-                HistoryEventType.TRADE,
-                amount='0.5',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_ETH,
-                tx_ref=fiat_buy_tx,
-                sequence_index=1,
-            ),
-            # 3) MULTI_TRADE swap with receive + fee legs
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 60),
-                HistoryEventType.MULTI_TRADE,
-                amount='5',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_DAI,
-                tx_ref=multi_tx,
-                sequence_index=0,
-            ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 60),
-                HistoryEventType.MULTI_TRADE,
-                amount='1',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_USDC,
-                tx_ref=multi_tx,
-                sequence_index=1,
-            ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 60),
-                HistoryEventType.MULTI_TRADE,
-                amount='0.1',
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_ETH,
-                tx_ref=multi_tx,
-                sequence_index=2,
-            ),
-            # 4) CEX AssetMovement deposit and unmatched withdrawal (no EXCHANGE_TRANSFER rules)
-            AssetMovement(
-                location=LOCATION_KRAKEN,
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_ETH,
-                amount=FVal('1'),
-                timestamp=TimestampMS((TS_2025_JAN + 120) * 1000),
-                group_identifier='cex-dep-1',
-                location_label='kraken',
-            ),
-            AssetMovement(
-                location=LOCATION_KRAKEN,
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_ETH,
-                amount=FVal('0.5'),
-                timestamp=TimestampMS((TS_2025_JAN + 180) * 1000),
-                group_identifier='cex-wd-1',
-                location_label='kraken',
-            ),
-            # 5) Kraken KFEE spend (hardcoded non-taxable in cost basis regardless of rules)
-            HistoryEvent(
-                group_identifier='kraken-kfee-1',
-                sequence_index=0,
-                timestamp=TimestampMS((TS_2025_JAN + 240) * 1000),
-                location=LOCATION_KRAKEN,
-                location_label='kraken',
-                event_type=HistoryEventType.SPEND,
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_KFEE,
-                amount=FVal('10'),
-            ),
-            # 6) Two genuinely unruled events (must still be counted)
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 300),
-                HistoryEventType.SPEND,
-                amount='0.2',
-                event_subtype=HistoryEventSubType.DONATE,
-                asset=A_ETH,
-            ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 360),
-                HistoryEventType.RECEIVE,
-                amount='5',
-                event_subtype=HistoryEventSubType.AIRDROP,
-                asset=A_DAI,
-            ),
-        ],
-        price_map=lambda _f, _t, _ts: Price(FVal('100')),
-    )
 
-    summary = query_pnl_report_summary(
-        database=database,
-        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
-    )
-    assert summary['unruled_events_count'] == 2
-    # Only the two taxable swap spends (TRADE/SPEND + MULTI_TRADE/SPEND) enter PnL events
-    assert summary['totals']['num_events'] == 2
-    assert summary['export_counts']['pnl_events'] == 2
-
-
-def test_summary_excludes_non_taxable_spends_from_pnl(database: DBHandler) -> None:
-    """Non-taxable spend rows (swap fees with include_fees_in_cost_basis=True, taxable=False
-    overrides, unmatched AssetMovement withdrawals, KFEE spends, and unruled spends) stay out of
-    PnL totals/breakdowns/pnl_events while preserving acquisitions_and_transfers, applied_rules,
-    and unruled_events_count."""
+def test_summary_excludes_non_taxable_spends_and_builtin_unruled(database: DBHandler) -> None:
+    """Non-taxable spends and built-in cost-basis mechanics (swap receive/fee legs, fiat buys,
+    MULTI_TRADE swaps, AssetMovement CEX transfers, KFEE spends, and taxable=False overrides)
+    stay out of PnL totals/breakdowns/pnl_events and do not inflate `unruled_events_count`, while
+    genuinely unruled spends/receives still do."""
     assert is_acquisition_or_transfer_row(0) is True
     assert is_acquisition_or_transfer_row(1) is False
     assert is_pnl_event_row(0) is False
     assert is_pnl_event_row(1) is True
 
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
+    add_nontaxable_receive_rule(database)
     spend_rule_id = add_accounting_rule(database, HistoryEventType.SPEND)
-    swap_rule_id = add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.SPEND,
-        accounting_treatment=TxAccountingTreatment.SWAP,
-    )
+    swap_rule_id = _add_swap_rule(database)
+    multi_swap_rule_id = _add_swap_rule(database, event_type=HistoryEventType.MULTI_TRADE)
 
     events_db = DBHistoryEvents(database)
-    swap_tx = make_evm_tx_hash()
     with database.user_write() as write_cursor:
         events_db.add_history_events(write_cursor=write_cursor, history=[
             make_evm_event(
@@ -1384,71 +1438,57 @@ def test_summary_excludes_non_taxable_spends_from_pnl(database: DBHandler) -> No
             make_evm_event(
                 Timestamp(TS_2025_JAN - 600),
                 HistoryEventType.RECEIVE,
-                amount='10',
+                amount='20',
                 asset=A_DAI,
             ),
             # 1) Taxable ETH disposal: proceeds=200, basis=100, pnl=+100
             make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, amount='1', asset=A_ETH),
             # 2) Crypto swap with fee leg folded into cost basis (fee_taxable=False)
-            make_evm_event(
+            *make_swap_events(
+                Timestamp(TS_2025_JAN + 30),
+                spend=(A_DAI, '5'),
+                receive=(A_BTC, '0.01'),
+                fee=(A_ETH, '0.5'),
+            ),
+            # 3) Fiat-to-crypto buy (spend leg is fiat -> only TRADE/RECEIVE in event_cost_basis)
+            *make_swap_events(
                 Timestamp(TS_2025_JAN + 60),
-                HistoryEventType.TRADE,
-                amount='5',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_DAI,
-                tx_ref=swap_tx,
-                sequence_index=0,
+                spend=(A_USD, '100'),
+                receive=(A_ETH, '0.5'),
             ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 60),
-                HistoryEventType.TRADE,
-                amount='0.01',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_BTC,
-                tx_ref=swap_tx,
-                sequence_index=1,
+            # 4) MULTI_TRADE swap with receive + fee folded into basis
+            *make_swap_events(
+                Timestamp(TS_2025_JAN + 90),
+                spend=(A_DAI, '5'),
+                receive=(A_USDC, '1'),
+                fee=(A_ETH, '0.1'),
+                event_type=HistoryEventType.MULTI_TRADE,
             ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 60),
-                HistoryEventType.TRADE,
-                amount='0.5',
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_ETH,
-                tx_ref=swap_tx,
-                sequence_index=2,
+            # 5) Unmatched CEX AssetMovement deposit + withdrawal (non-taxable, built-in)
+            _kraken_movement(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventSubType.RECEIVE,
+                A_ETH,
+                '1',
+                'cex-dep-non-taxable',
             ),
-            # 3) Unmatched CEX AssetMovement deposit + withdrawal (non-taxable spend, built-in)
-            AssetMovement(
-                location=LOCATION_KRAKEN,
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_ETH,
-                amount=FVal('1'),
-                timestamp=TimestampMS((TS_2025_JAN + 120) * 1000),
-                group_identifier='cex-dep-non-taxable',
-                location_label='kraken',
+            _kraken_movement(
+                Timestamp(TS_2025_JAN + 180),
+                HistoryEventSubType.SPEND,
+                A_ETH,
+                '0.5',
+                'cex-wd-non-taxable',
             ),
-            AssetMovement(
-                location=LOCATION_KRAKEN,
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_ETH,
-                amount=FVal('0.5'),
-                timestamp=TimestampMS((TS_2025_JAN + 180) * 1000),
-                group_identifier='cex-wd-non-taxable',
-                location_label='kraken',
+            # 6) Kraken KFEE spend (hardcoded non-taxable, built-in)
+            _kraken_event(
+                Timestamp(TS_2025_JAN + 240),
+                HistoryEventType.SPEND,
+                HistoryEventSubType.FEE,
+                A_KFEE,
+                '10',
+                'kraken-kfee-non-taxable',
             ),
-            # 4) Kraken KFEE spend (non-taxable spend, built-in)
-            HistoryEvent(
-                group_identifier='kraken-kfee-non-taxable',
-                sequence_index=0,
-                timestamp=TimestampMS((TS_2025_JAN + 240) * 1000),
-                location=LOCATION_KRAKEN,
-                location_label='kraken',
-                event_type=HistoryEventType.SPEND,
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_KFEE,
-                amount=FVal('10'),
-            ),
-            # 5) Unruled spend (non-taxable spend, must be counted as unruled)
+            # 7) Two genuinely unruled events (must be counted as unruled)
             make_evm_event(
                 Timestamp(TS_2025_JAN + 300),
                 HistoryEventType.SPEND,
@@ -1456,8 +1496,15 @@ def test_summary_excludes_non_taxable_spends_from_pnl(database: DBHandler) -> No
                 event_subtype=HistoryEventSubType.DONATE,
                 asset=A_ETH,
             ),
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 330),
+                HistoryEventType.RECEIVE,
+                amount='5',
+                event_subtype=HistoryEventSubType.AIRDROP,
+                asset=A_DAI,
+            ),
         ])
-        # 6) Event-specific taxable=False spend override
+        # 8) Event-specific taxable=False spend override
         override_ev_id = events_db.add_history_event(
             write_cursor=write_cursor,
             event=make_evm_event(
@@ -1480,7 +1527,7 @@ def test_summary_excludes_non_taxable_spends_from_pnl(database: DBHandler) -> No
         database=database,
         include_fees_in_cost_basis=True,
         price_map=lambda asset, _to, ts: Price(
-            FVal('1') if asset == A_KFEE
+            FVal('1') if asset in (A_KFEE, A_USD, A_USDC)
             else FVal('1000') if asset == A_BTC
             else (FVal('1') if ts < TS_2025_JAN else FVal('2')) if asset == A_DAI
             else (FVal('100') if ts < TS_2025_JAN else FVal('200')),
@@ -1491,19 +1538,19 @@ def test_summary_excludes_non_taxable_spends_from_pnl(database: DBHandler) -> No
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
-    # Only the 1 ETH disposal (proceeds=200, basis=100) and 5 DAI swap spend (proceeds=10, basis=5)
+    # Only the 1 ETH disposal (200/100) and the two 5 DAI swap spends (10/5 each) enter PnL
     assert summary['totals'] == {
-        'taxable_pnl': '105',
+        'taxable_pnl': '110',
         'taxfree_pnl': '0',
-        'total_pnl': '105',
-        'proceeds': '210',
-        'basis_removed': '105',
-        'disposals_taxable_pnl': '105',
+        'total_pnl': '110',
+        'proceeds': '220',
+        'basis_removed': '110',
+        'disposals_taxable_pnl': '110',
         'income_taxable_pnl': '0',
         'fees_taxable_pnl': '0',
-        'num_events': 2,
+        'num_events': 3,
         'num_unpriced_events': 0,
-        'lots_consumed_count': 2,
+        'lots_consumed_count': 3,
         'taxfree_lots_count': 0,
     }
     assert [r['key'] for r in summary['breakdowns']['by_category']] == ['disposal']
@@ -1513,22 +1560,25 @@ def test_summary_excludes_non_taxable_spends_from_pnl(database: DBHandler) -> No
     }
     assert [r['key'] for r in summary['breakdowns']['by_location']] == [LOCATION_ETHEREUM]
     assert [r['key'] for r in summary['breakdowns']['by_month']] == ['2025-01']
-    for name in ('by_category', 'by_asset', 'by_location', 'by_month'):
-        rows = summary['breakdowns'][name]
-        assert sum((FVal(r['proceeds']) for r in rows), start=ZERO) == FVal('210'), name
-        assert sum((FVal(r['basis_removed']) for r in rows), start=ZERO) == FVal('105'), name
-        assert sum(r['num_events'] for r in rows) == 2, name
+    _assert_breakdowns_reconcile(summary)
 
-    assert summary['export_counts']['pnl_events'] == 2
-    assert summary['export_counts']['lot_disposals'] == 2
-    # swap receive + swap fee + CEX deposit + CEX withdrawal + KFEE spend + unruled spend + override spend  # noqa: E501
-    assert summary['export_counts']['acquisitions_and_transfers'] == 7
-    assert summary['unruled_events_count'] == 1
+    assert summary['export_counts']['pnl_events'] == 3
+    assert summary['export_counts']['lot_disposals'] == 3
+    # swap receive + swap fee + fiat buy receive + multi receive + multi fee + CEX dep + CEX wd
+    # + KFEE + unruled spend + unruled airdrop + override spend
+    assert summary['export_counts']['acquisitions_and_transfers'] == 11
+    assert summary['unruled_events_count'] == 2
 
     rules_by_id = {rule['identifier']: rule for rule in summary['applied_rules']}
-    assert set(rules_by_id.keys()) == {spend_rule_id, swap_rule_id, override_rule_id}
+    assert set(rules_by_id.keys()) == {
+        spend_rule_id,
+        swap_rule_id,
+        multi_swap_rule_id,
+        override_rule_id,
+    }
     assert rules_by_id[spend_rule_id]['pnl_impact'] == '100'
     assert rules_by_id[swap_rule_id]['pnl_impact'] == '5'
+    assert rules_by_id[multi_swap_rule_id]['pnl_impact'] == '5'
     assert rules_by_id[override_rule_id]['matched_events'] == 1
     assert rules_by_id[override_rule_id]['pnl_impact'] == '0'
     assert rules_by_id[override_rule_id]['event_ids'] == [override_ev_id]
@@ -1538,20 +1588,9 @@ def test_summary_excludes_non_taxable_crypto2crypto_swap_spends(database: DBHand
     """When include_crypto2crypto=False, non-taxable crypto swap spends do not inflate PnL totals,
     breakdowns, or pnl_events, while remaining attributed in applied_rules and
     acquisitions_and_transfers."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
-    swap_rule_id = add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.SPEND,
-        accounting_treatment=TxAccountingTreatment.SWAP,
-    )
+    add_nontaxable_receive_rule(database)
+    swap_rule_id = _add_swap_rule(database)
 
-    swap_tx = make_evm_tx_hash()
     run_cost_basis(
         database=database,
         include_crypto2crypto=False,
@@ -1562,24 +1601,7 @@ def test_summary_excludes_non_taxable_crypto2crypto_swap_spends(database: DBHand
                 amount='2',
                 asset=A_ETH,
             ),
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.TRADE,
-                amount='1',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_ETH,
-                tx_ref=swap_tx,
-                sequence_index=0,
-            ),
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.TRADE,
-                amount='1',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_BTC,
-                tx_ref=swap_tx,
-                sequence_index=1,
-            ),
+            *make_swap_events(TS_2025_JAN, spend=(A_ETH, '1'), receive=(A_BTC, '1')),
         ],
         price_map=lambda _asset, _to, ts: Price(FVal('100') if ts < TS_2025_JAN else FVal('500')),
     )
@@ -1588,20 +1610,7 @@ def test_summary_excludes_non_taxable_crypto2crypto_swap_spends(database: DBHand
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
-    assert summary['totals'] == {
-        'taxable_pnl': '0',
-        'taxfree_pnl': '0',
-        'total_pnl': '0',
-        'proceeds': '0',
-        'basis_removed': '0',
-        'disposals_taxable_pnl': '0',
-        'income_taxable_pnl': '0',
-        'fees_taxable_pnl': '0',
-        'num_events': 0,
-        'num_unpriced_events': 0,
-        'lots_consumed_count': 0,
-        'taxfree_lots_count': 0,
-    }
+    assert summary['totals'] == _ZERO_TOTALS
     assert summary['breakdowns'] == {
         'by_category': [],
         'by_asset': [],
@@ -1632,12 +1641,7 @@ def test_summary_open_data_issues_bounded_by_to_ts(database: DBHandler) -> None:
     """Open data issues after `to_ts` on an active bucket are excluded when `and_op=True`, while
     pre-window, in-window, and boundary issues are included, and unbounded or `and_op=False`
     queries keep all matching issues."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
+    add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
 
     run_cost_basis(
@@ -1649,33 +1653,15 @@ def test_summary_open_data_issues_bounded_by_to_ts(database: DBHandler) -> None:
         price_map=lambda _asset, _to, ts: Price(FVal('100') if ts < TS_2024_JUN else FVal('200')),
     )
 
-    # Pre-window open issue (2023) on active bucket
-    _insert_data_issue(
-        database,
-        kind=IssueKind.NEGATIVE_BALANCE,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_ETH.identifier,
-        ts_start=TS_2023_JUN,
-    )
-    # In-window open issue (2024) on active bucket
-    _insert_data_issue(
-        database,
-        kind=IssueKind.CURRENT_BALANCE_MISMATCH,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_ETH.identifier,
-        ts_start=TS_2024_JUN,
-    )
-    # Post-window open issue (2025) on the same active bucket
-    _insert_data_issue(
-        database,
-        kind=IssueKind.REBASING_TOKEN,
-        location=LOCATION_ETHEREUM,
-        location_label=TEST_ADDR1,
-        asset=A_ETH.identifier,
-        ts_start=TS_2025_JAN,
-    )
+    _insert_issues(database, [
+        {'kind': IssueKind.NEGATIVE_BALANCE, 'asset': A_ETH.identifier, 'ts_start': TS_2023_JUN},
+        {
+            'kind': IssueKind.CURRENT_BALANCE_MISMATCH,
+            'asset': A_ETH.identifier,
+            'ts_start': TS_2024_JUN,
+        },
+        {'kind': IssueKind.REBASING_TOKEN, 'asset': A_ETH.identifier, 'ts_start': TS_2025_JAN},
+    ])
 
     bounded_2024 = query_pnl_report_summary(
         database=database,
@@ -1728,144 +1714,22 @@ def test_summary_open_data_issues_bounded_by_to_ts(database: DBHandler) -> None:
     assert or_query['health']['open_data_issues'] == boundary_2025['health']['open_data_issues']
 
 
-def test_summary_unpriced_eth2_slashing_exit_excludes_moved_principal_basis(
-        database: DBHandler,
-) -> None:
-    """Unpriced taxable ETH2 slashing exits exclude moved principal lots and basis from totals,
-    breakdowns, and lot counts (matching preloaded rows), while missing-basis fallback holds."""
-    assert get_disposal_lots_and_amount(
-        entry_type=HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
-        direction=CostBasisDirection.SPEND.value,
-        is_taxable=1,
-        realized_pnl=None,
-        taxfree_pnl=None,
-        amount=FVal('30'),
-        lots_consumed=[],
-    ) == ([], FVal('30'))
-
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
-    with database.user_write() as write_cursor:
-        database.add_blockchain_accounts(
-            write_cursor=write_cursor,
-            account_data=[
-                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
-            ],
-        )
-        write_cursor.execute(
-            'INSERT INTO eth2_validators('
-            'validator_index, public_key, ownership_proportion, withdrawal_address, validator_type'
-            ') VALUES (?, ?, ?, ?, ?)',
-            (42, '0x' + 'bb' * 48, '1', TEST_ADDR1, ValidatorType.DISTRIBUTING.serialize_for_db()),
-        )
-
-    deposit_ts = Timestamp(TS_2025_JAN - 600)
-    run_cost_basis(
-        database=database,
-        eth_staking_taxable_after_withdrawal_enabled=True,
-        events=[
-            # 1 ETH long-term (> 1y -> tax-free) @ 1000 + 31 ETH short-term (taxable) @ 1500
-            make_evm_event(TS_2023_JUN, HistoryEventType.RECEIVE, amount='1'),
-            make_evm_event(Timestamp(TS_2025_JAN - 1200), HistoryEventType.RECEIVE, amount='31'),
-            EthDepositEvent(
-                tx_ref=make_evm_tx_hash(),
-                validator_index=42,
-                sequence_index=0,
-                timestamp=TimestampMS(deposit_ts * 1000),
-                amount=FVal('32'),
-                depositor=TEST_ADDR1,
-            ),
-            # Slashed exit: 30 ETH returned -> 2 ETH lost (1 tax-free @ 1000 + 1 taxable @ 1500)
-            EthWithdrawalEvent(
-                validator_index=42,
-                timestamp=TimestampMS(TS_2025_JAN * 1000),
-                amount=FVal('30'),
-                withdrawal_address=TEST_ADDR1,
-                is_exit=True,
-            ),
-        ],
-        price_map={
-            (A_ETH, TS_2023_JUN): FVal('1000'),
-            (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('1500'),
-            (A_ETH, deposit_ts): FVal('1500'),
-            # No price at TS_2025_JAN -> unpriced slashing exit
-        },
-    )
-
-    filter_query = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
-    summary = query_pnl_report_summary(database=database, filter_query=filter_query)
-    with database.conn.read_ctx() as cursor:
-        preloaded = query_pnl_report_summary(
-            database=database,
-            filter_query=filter_query,
-            cursor=cursor,
-            settings=database.get_settings(cursor),
-            rule_resolver=RuleResolver(database, cursor=cursor),
-            rows=load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query),
-            unprocessed_from_ts=None,
-        )
-    assert preloaded == summary
-
-    assert summary['totals']['num_events'] == 1
-    assert summary['totals']['num_unpriced_events'] == 1
-    assert summary['totals']['basis_removed'] == '2500'
-    assert summary['totals']['lots_consumed_count'] == 2
-    assert summary['totals']['taxfree_lots_count'] == 1
-    assert summary['export_counts']['lot_disposals'] == 0
-    by_asset = {row['key']: row for row in summary['breakdowns']['by_asset']}
-    assert by_asset[A_ETH.identifier]['basis_removed'] == '2500'
-    assert by_asset[A_ETH.identifier]['num_unpriced_events'] == 1
-
-
 def test_summary_unruled_events_eth2_non_taxable_rewards_and_blocks(database: DBHandler) -> None:
     """Non-taxable EthWithdrawalEvent consensus rewards and EthBlockEvent rows are built-in
     rule-free events and do not inflate `unruled_events_count`."""
-    with database.user_write() as write_cursor:
-        database.add_blockchain_accounts(
-            write_cursor=write_cursor,
-            account_data=[
-                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
-            ],
-        )
-        write_cursor.execute(
-            'INSERT INTO eth2_validators('
-            'validator_index, public_key, ownership_proportion, withdrawal_address, validator_type'
-            ') VALUES (?, ?, ?, ?, ?)',
-            (42, '0x' + 'cc' * 48, '1', TEST_ADDR1, ValidatorType.DISTRIBUTING.serialize_for_db()),
-        )
+    add_eth2_validators(database)
 
     run_cost_basis(
         database=database,
         eth_staking_taxable_after_withdrawal_enabled=False,
         events=[
-            EthWithdrawalEvent(
-                validator_index=42,
-                timestamp=TimestampMS(TS_2025_JAN * 1000),
-                amount=FVal('0.5'),
-                withdrawal_address=TEST_ADDR1,
-                is_exit=False,
-            ),
-            EthBlockEvent(
-                validator_index=42,
-                timestamp=TimestampMS((TS_2025_JAN + 60) * 1000),
-                amount=FVal('0.2'),
-                fee_recipient=TEST_ADDR1,
-                fee_recipient_tracked=True,
-                block_number=19_000_000,
-                is_mev_reward=False,
-            ),
-            EthBlockEvent(
-                validator_index=42,
-                timestamp=TimestampMS((TS_2025_JAN + 120) * 1000),
-                amount=FVal('0.1'),
-                fee_recipient=TEST_ADDR1,
-                fee_recipient_tracked=False,
+            _eth_withdrawal(TS_2025_JAN, '0.5'),
+            _eth_block(Timestamp(TS_2025_JAN + 60), '0.2', block_number=19_000_000),
+            _eth_block(
+                Timestamp(TS_2025_JAN + 120),
+                '0.1',
                 block_number=19_000_001,
-                is_mev_reward=False,
+                fee_recipient_tracked=False,
             ),
         ],
         price_map=lambda _asset, _to, _ts: Price(FVal('2000')),
@@ -1876,31 +1740,20 @@ def test_summary_unruled_events_eth2_non_taxable_rewards_and_blocks(database: DB
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
     assert summary['unruled_events_count'] == 0
-    assert summary['export_counts']['acquisitions_and_transfers'] >= 1
+    assert summary['totals']['num_events'] == 2
+    assert summary['totals']['income_taxable_pnl'] == '600'
+    assert summary['export_counts']['pnl_events'] == 2
+    assert summary['export_counts']['acquisitions_and_transfers'] == 1
+    assert summary['applied_rules'] == []
 
 
 def test_summary_unruled_events_group_companion_resolution(database: DBHandler) -> None:
     """Group-based companion resolution covers non-TRADE swaps (even when filtered to the received
     asset), counts standalone unpaired TRADE/RECEIVE as unruled, and never lets a swap mask an
     unruled RECEIVE/AIRDROP in the same transaction."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
-    add_accounting_rule(
-        database,
-        HistoryEventType.DEPOSIT,
-        HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
-        accounting_treatment=TxAccountingTreatment.SWAP,
-    )
-    add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.SPEND,
-        accounting_treatment=TxAccountingTreatment.SWAP,
-    )
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL)
+    _add_swap_rule(database)
 
     wrap_tx = make_evm_tx_hash()
     swap_with_airdrop_tx = make_evm_tx_hash()
@@ -1936,23 +1789,11 @@ def test_summary_unruled_events_group_companion_resolution(database: DBHandler) 
                 asset=A_DAI,
             ),
             # 3) Ruled swap + unruled RECEIVE/AIRDROP sharing the same tx_ref -> airdrop is unruled
-            make_evm_event(
+            *make_swap_events(
                 Timestamp(TS_2025_JAN + 120),
-                HistoryEventType.TRADE,
-                amount='1',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_ETH,
+                spend=(A_ETH, '1'),
+                receive=(A_DAI, '100'),
                 tx_ref=swap_with_airdrop_tx,
-                sequence_index=0,
-            ),
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 120),
-                HistoryEventType.TRADE,
-                amount='100',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_DAI,
-                tx_ref=swap_with_airdrop_tx,
-                sequence_index=1,
             ),
             make_evm_event(
                 Timestamp(TS_2025_JAN + 120),
@@ -1967,7 +1808,6 @@ def test_summary_unruled_events_group_companion_resolution(database: DBHandler) 
         price_map=lambda _asset, _to, _ts: Price(FVal('100')),
     )
 
-    # Non-TRADE swap: 0 unruled both unfiltered (narrowed to its window) and filtered to BTC only
     non_trade_unfiltered = query_pnl_report_summary(
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, to_ts=TS_2025_JAN),
@@ -1981,7 +1821,6 @@ def test_summary_unruled_events_group_companion_resolution(database: DBHandler) 
     assert non_trade_filtered_asset['unruled_events_count'] == 0
     assert non_trade_filtered_asset['export_counts']['acquisitions_and_transfers'] == 1
 
-    # Standalone unpaired TRADE/RECEIVE -> 1 unruled
     unpaired_summary = query_pnl_report_summary(
         database=database,
         filter_query=HistoryEventFilterQuery.make(
@@ -1991,14 +1830,12 @@ def test_summary_unruled_events_group_companion_resolution(database: DBHandler) 
     )
     assert unpaired_summary['unruled_events_count'] == 1
 
-    # Ruled swap sharing tx_ref with unruled RECEIVE/AIRDROP -> 1 unruled (airdrop not masked)
     airdrop_summary = query_pnl_report_summary(
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=Timestamp(TS_2025_JAN + 120)),
     )
     assert airdrop_summary['unruled_events_count'] == 1
 
-    # Full period combines standalone TRADE/RECEIVE + unruled RECEIVE/AIRDROP = 2 unruled
     full_summary = query_pnl_report_summary(
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
@@ -2009,16 +1846,11 @@ def test_summary_unruled_events_group_companion_resolution(database: DBHandler) 
 def test_summary_builtin_rule_ignored_events_bypass_matching_user_rules(
         database: DBHandler,
 ) -> None:
-    """Built-in rule-ignored events (ETH2 withdrawals/blocks/deposits, CEX AssetMovement receives,
-    and KFEE spends) do not pick up unrelated user rules for categorization, lot disposals, or
-    `applied_rules` attribution."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
-    # Unrelated user rules that share `(event_type, event_subtype, counterparty=None)`
+    """Built-in rule-ignored events (ETH2 withdrawals/blocks/deposits, Kraken staking rewards,
+    CEX AssetMovement receives, and KFEE spends) do not pick up unrelated user rules for
+    categorization, lot disposals, or `applied_rules` attribution."""
+    add_nontaxable_receive_rule(database)
+    # Unrelated user rules sharing `(event_type, event_subtype, counterparty=None)`
     unstake_rule_id = add_accounting_rule(
         database,
         HistoryEventType.STAKING,
@@ -2050,19 +1882,7 @@ def test_summary_builtin_rule_ignored_events_bypass_matching_user_rules(
         count_entire_amount_spend=True,
     )
 
-    with database.user_write() as write_cursor:
-        database.add_blockchain_accounts(
-            write_cursor=write_cursor,
-            account_data=[
-                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
-            ],
-        )
-        write_cursor.execute(
-            'INSERT INTO eth2_validators('
-            'validator_index, public_key, ownership_proportion, withdrawal_address, validator_type'
-            ') VALUES (?, ?, ?, ?, ?)',
-            (42, '0x' + 'dd' * 48, '1', TEST_ADDR1, ValidatorType.DISTRIBUTING.serialize_for_db()),
-        )
+    add_eth2_validators(database)
 
     deposit_ts = Timestamp(TS_2025_JAN - 600)
     run_cost_basis(
@@ -2070,53 +1890,36 @@ def test_summary_builtin_rule_ignored_events_bypass_matching_user_rules(
         eth_staking_taxable_after_withdrawal_enabled=True,
         events=[
             make_evm_event(Timestamp(TS_2025_JAN - 1200), HistoryEventType.RECEIVE, amount='32'),
-            EthDepositEvent(
-                tx_ref=make_evm_tx_hash(),
-                validator_index=42,
-                sequence_index=0,
-                timestamp=TimestampMS(deposit_ts * 1000),
-                amount=FVal('32'),
-                depositor=TEST_ADDR1,
-            ),
+            _eth_deposit(deposit_ts, '32'),
             # Slashed exit: 2 ETH lost @ 1000 basis, 2500 spot
-            EthWithdrawalEvent(
-                validator_index=42,
-                timestamp=TimestampMS(TS_2025_JAN * 1000),
-                amount=FVal('30'),
-                withdrawal_address=TEST_ADDR1,
-                is_exit=True,
-            ),
-            # Tracked ETH2 block reward
-            EthBlockEvent(
-                validator_index=42,
-                timestamp=TimestampMS((TS_2025_JAN + 60) * 1000),
-                amount=FVal('0.5'),
-                fee_recipient=TEST_ADDR1,
-                fee_recipient_tracked=True,
-                block_number=19_000_002,
-                is_mev_reward=False,
+            _eth_withdrawal(TS_2025_JAN, '30', is_exit=True),
+            # Tracked ETH2 block reward (+1250)
+            _eth_block(Timestamp(TS_2025_JAN + 60), '0.5', block_number=19_000_002),
+            # Kraken STAKING/REWARD (+1250; hardcoded taxable despite taxable=False user rule)
+            _kraken_event(
+                Timestamp(TS_2025_JAN + 90),
+                HistoryEventType.STAKING,
+                HistoryEventSubType.REWARD,
+                A_ETH,
+                '0.5',
+                'kraken-stake-builtin',
             ),
             # CEX AssetMovement receive
-            AssetMovement(
-                location=LOCATION_KRAKEN,
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_ETH,
-                amount=FVal('1'),
-                timestamp=TimestampMS((TS_2025_JAN + 120) * 1000),
-                group_identifier='cex-dep-builtin',
-                location_label='kraken',
+            _kraken_movement(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventSubType.RECEIVE,
+                A_ETH,
+                '1',
+                'cex-dep-builtin',
             ),
             # Kraken KFEE spend
-            HistoryEvent(
-                group_identifier='kraken-kfee-builtin',
-                sequence_index=0,
-                timestamp=TimestampMS((TS_2025_JAN + 180) * 1000),
-                location=LOCATION_KRAKEN,
-                location_label='kraken',
-                event_type=HistoryEventType.SPEND,
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_KFEE,
-                amount=FVal('10'),
+            _kraken_event(
+                Timestamp(TS_2025_JAN + 180),
+                HistoryEventType.SPEND,
+                HistoryEventSubType.FEE,
+                A_KFEE,
+                '10',
+                'kraken-kfee-builtin',
             ),
         ],
         price_map=lambda _asset, _to, ts: Price(
@@ -2128,9 +1931,9 @@ def test_summary_builtin_rule_ignored_events_bypass_matching_user_rules(
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
-    # Slashing exit stays categorized as disposal (not fee) and counts 1 lot disposal
+    # Slashing exit stays disposal (not fee), Kraken + ETH2 block rewards sum to +2500 income
     assert summary['totals']['disposals_taxable_pnl'] == '-2000'
-    assert summary['totals']['income_taxable_pnl'] == '1250'
+    assert summary['totals']['income_taxable_pnl'] == '2500'
     assert summary['totals']['fees_taxable_pnl'] == '0'
     assert summary['insights']['deductible_fees'] == '0'
     assert summary['export_counts']['lot_disposals'] == 1
@@ -2144,240 +1947,194 @@ def test_summary_builtin_rule_ignored_events_bypass_matching_user_rules(
     })
 
 
-def test_summary_unpriced_eth2_slashing_exit_missing_basis_and_drained_lots(
-        database: DBHandler,
-) -> None:
-    """Unpriced ETH2 slashing exits exclude moved principal and drained leftover lots even when
-    the validator bucket has partial missing cost basis or excess deposited lots."""
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
-    with database.user_write() as write_cursor:
-        database.add_blockchain_accounts(
-            write_cursor=write_cursor,
-            account_data=[
-                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
-            ],
-        )
-        for v_idx, pk_byte in ((43, 'ee'), (44, 'ff')):
-            write_cursor.execute(
-                'INSERT INTO eth2_validators('
-                'validator_index, public_key, ownership_proportion, '
-                'withdrawal_address, validator_type'
-                ') VALUES (?, ?, ?, ?, ?)',
-                (
-                    v_idx,
-                    '0x' + pk_byte * 48,
-                    '1',
-                    TEST_ADDR1,
-                    ValidatorType.DISTRIBUTING.serialize_for_db(),
+@pytest.mark.parametrize(
+    (
+        'method',
+        'settings',
+        'events',
+        'price_map',
+        'from_ts',
+        'expected_lot_disposals',
+        'expected_taxfree_lots',
+        'extra_asset_filter',
+        'expected_filtered_disposals',
+    ),
+    [
+        pytest.param(
+            CostBasisMethod.FIFO,
+            {},
+            [
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 600),
+                    HistoryEventType.RECEIVE,
+                    amount='10',
+                    asset=A_DAI,
                 ),
-            )
-
-    deposit_ts = Timestamp(TS_2025_JAN - 600)
-    run_cost_basis(
-        database=database,
-        eth_staking_taxable_after_withdrawal_enabled=True,
-        events=[
-            # 56 ETH wallet balance: 20 ETH into validator 43 (missing 12 ETH) + 36 ETH into 44 (4 ETH extra)  # noqa: E501
-            make_evm_event(Timestamp(TS_2025_JAN - 1200), HistoryEventType.RECEIVE, amount='56'),
-            EthDepositEvent(
-                tx_ref=make_evm_tx_hash(),
-                validator_index=43,
-                sequence_index=0,
-                timestamp=TimestampMS(deposit_ts * 1000),
-                amount=FVal('20'),
-                depositor=TEST_ADDR1,
-            ),
-            EthDepositEvent(
-                tx_ref=make_evm_tx_hash(),
-                validator_index=44,
-                sequence_index=0,
-                timestamp=TimestampMS((deposit_ts + 10) * 1000),
-                amount=FVal('36'),
-                depositor=TEST_ADDR1,
-            ),
-            # Validator 43: 20 ETH lots, exits at 30 ETH -> loss=2 ETH, moved=18 ETH (12 ETH missing)  # noqa: E501
-            EthWithdrawalEvent(
-                validator_index=43,
-                timestamp=TimestampMS(TS_2025_JAN * 1000),
-                amount=FVal('30'),
-                withdrawal_address=TEST_ADDR1,
-                is_exit=True,
-            ),
-            # Validator 44: 36 ETH lots, exits at 30 ETH -> loss=2 ETH, moved=30 ETH, drained=4 ETH
-            EthWithdrawalEvent(
-                validator_index=44,
-                timestamp=TimestampMS((TS_2025_JAN + 60) * 1000),
-                amount=FVal('30'),
-                withdrawal_address=TEST_ADDR1,
-                is_exit=True,
-            ),
-        ],
-        price_map={
-            (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('1000'),
-            (A_ETH, deposit_ts): FVal('1000'),
-            (A_ETH, Timestamp(deposit_ts + 10)): FVal('1000'),
-            # Unpriced at both exit timestamps
-        },
-    )
-
-    filter_query = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
-    summary = query_pnl_report_summary(database=database, filter_query=filter_query)
-    with database.conn.read_ctx() as cursor:
-        preloaded = query_pnl_report_summary(
-            database=database,
-            filter_query=filter_query,
-            cursor=cursor,
-            settings=database.get_settings(cursor),
-            rule_resolver=RuleResolver(database, cursor=cursor),
-            rows=load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query),
-            unprocessed_from_ts=None,
-        )
-    assert preloaded == summary
-
-    # Each validator lost 2 ETH @ 1000 = 2000 basis -> 4000 total across 2 lost lots
-    assert summary['totals']['num_events'] == 2
-    assert summary['totals']['num_unpriced_events'] == 2
-    assert summary['totals']['basis_removed'] == '4000'
-    assert summary['totals']['lots_consumed_count'] == 2
-    assert summary['totals']['taxfree_lots_count'] == 0
-    assert summary['export_counts']['lot_disposals'] == 0
-
-
-def test_summary_swap_fee_override_lot_disposals_when_basis_equals_proceeds(
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 600),
+                    HistoryEventType.RECEIVE,
+                    amount='20',
+                    asset=A_USDC,
+                ),
+                # Swap with USDC fee where basis == proceeds (5 == 5)
+                *make_swap_events(
+                    TS_2025_JAN,
+                    spend=(A_DAI, '10'),
+                    receive=(A_BTC, '1'),
+                    fee=(A_USDC, '5'),
+                ),
+                # Standalone non-swap expense-only USDC fee with basis == proceeds -> excluded
+                make_evm_event(
+                    Timestamp(TS_2025_JAN + 60),
+                    HistoryEventType.SPEND,
+                    amount='5',
+                    event_subtype=HistoryEventSubType.FEE,
+                    asset=A_USDC,
+                ),
+            ],
+            lambda asset, _to, _ts: Price(FVal('10') if asset == A_BTC else FVal('1')),
+            TS_2025_JAN,
+            2,
+            0,
+            A_USDC,
+            1,
+            id='basis_equals_proceeds',
+        ),
+        pytest.param(
+            CostBasisMethod.ACB,
+            {},
+            [
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 600),
+                    HistoryEventType.RECEIVE,
+                    amount='7',
+                    asset=A_ETH,
+                ),
+                make_evm_event(
+                    Timestamp(TS_2025_JAN - 600),
+                    HistoryEventType.RECEIVE,
+                    amount='10',
+                    asset=A_DAI,
+                ),
+                *make_swap_events(
+                    TS_2025_JAN,
+                    spend=(A_DAI, '10'),
+                    receive=(A_BTC, '1'),
+                    fee=(A_ETH, '7'),
+                ),
+            ],
+            {
+                (A_ETH, Timestamp(TS_2025_JAN - 600)): FVal(1) / FVal(49),
+                (A_DAI, Timestamp(TS_2025_JAN - 600)): FVal('1'),
+                (A_DAI, TS_2025_JAN): FVal('1'),
+                (A_BTC, TS_2025_JAN): FVal('10'),
+                (A_ETH, TS_2025_JAN): FVal(10_000) / FVal(17),
+            },
+            TS_2025_JAN,
+            2,
+            0,
+            None,
+            None,
+            id='repeating_decimal_acb',
+        ),
+        pytest.param(
+            CostBasisMethod.FIFO,
+            {'taxfree_after_period': YEAR_IN_SECONDS},
+            [
+                make_evm_event(TS_2023_JUN, HistoryEventType.RECEIVE, amount='0.2', asset=A_ETH),
+                make_evm_event(
+                    Timestamp(TS_2025_FEB - 600),
+                    HistoryEventType.RECEIVE,
+                    amount='0.5',
+                    asset=A_ETH,
+                ),
+                make_evm_event(
+                    Timestamp(TS_2025_FEB - 600),
+                    HistoryEventType.RECEIVE,
+                    amount='10',
+                    asset=A_DAI,
+                ),
+                *make_swap_events(
+                    TS_2025_FEB,
+                    spend=(A_DAI, '10'),
+                    receive=(A_BTC, '1'),
+                    fee=(A_ETH, '0.5'),
+                ),
+            ],
+            {
+                (A_ETH, TS_2023_JUN): FVal('100'),
+                (A_ETH, Timestamp(TS_2025_FEB - 600)): FVal('100'),
+                (A_DAI, Timestamp(TS_2025_FEB - 600)): FVal('1'),
+                (A_DAI, TS_2025_FEB): FVal('1'),
+                (A_BTC, TS_2025_FEB): FVal('10'),
+                (A_ETH, TS_2025_FEB): FVal('300'),
+            },
+            TS_2025_FEB,
+            3,
+            1,
+            None,
+            None,
+            id='taxfree_split',
+        ),
+    ],
+)
+def test_summary_swap_fee_override_lot_disposals(
         database: DBHandler,
+        method: CostBasisMethod,
+        settings: dict[str, Any],
+        events: list[Any],
+        price_map: Any,
+        from_ts: Timestamp,
+        expected_lot_disposals: int,
+        expected_taxfree_lots: int,
+        extra_asset_filter: Asset | None,
+        expected_filtered_disposals: int | None,
 ) -> None:
-    """Overridden swap fees with a `count_cost_basis_pnl=False` rule count toward `lot_disposals`
-    even when `basis_removed == proceeds` (e.g., stablecoin fee), while non-swap expense-only fees
-    with `basis_removed == proceeds` remain excluded."""
-    non_taxable_rule = BaseEventSettings(
-        taxable=False,
-        count_entire_amount_spend=False,
-        count_cost_basis_pnl=False,
-    )
-    assert includes_lot_disposals(
-        rule=non_taxable_rule,
-        proceeds='5',
-        realized_pnl='-5',
-        taxfree_pnl='0',
-        basis_removed='5',
-    ) is True
-    expense_only_rule = BaseEventSettings(
-        taxable=True,
-        count_entire_amount_spend=True,
-        count_cost_basis_pnl=False,
-    )
-    assert includes_lot_disposals(
-        rule=expense_only_rule,
-        proceeds='5',
-        realized_pnl='-5',
-        taxfree_pnl='0',
-        basis_removed='5',
-        is_swap_fee_override=True,
-    ) is True
+    """Overridden expense-only swap fees count toward `lot_disposals` even when
+    `basis_removed == proceeds`, under repeating-decimal ACB basis/rates, and under
+    `taxfree_after_period` splits, while standalone expense-only fees remain excluded."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+    _add_expense_fee_rule(database, HistoryEventType.TRADE)
+    _add_expense_fee_rule(database, HistoryEventType.SPEND)
 
-    add_accounting_rule(
-        database,
-        HistoryEventType.RECEIVE,
-        taxable=False,
-        count_cost_basis_pnl=False,
-    )
-    add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.SPEND,
-        accounting_treatment=TxAccountingTreatment.SWAP,
-    )
-    add_accounting_rule(
-        database,
-        HistoryEventType.TRADE,
-        HistoryEventSubType.FEE,
-        taxable=True,
-        count_cost_basis_pnl=False,
-        count_entire_amount_spend=True,
-    )
-    add_accounting_rule(
-        database,
-        HistoryEventType.SPEND,
-        HistoryEventSubType.FEE,
-        taxable=True,
-        count_cost_basis_pnl=False,
-        count_entire_amount_spend=True,
-    )
-
-    swap_tx = make_evm_tx_hash()
     run_cost_basis(
         database=database,
+        method=method,
         include_fees_in_cost_basis=False,
-        events=[
-            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='10', asset=A_DAI),  # noqa: E501
-            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='20', asset=A_USDC),  # noqa: E501
-            # Swap with USDC fee where cost basis == proceeds (5 EUR == 5 EUR)
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.TRADE,
-                amount='10',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_DAI,
-                tx_ref=swap_tx,
-                sequence_index=0,
-            ),
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.TRADE,
-                amount='1',
-                event_subtype=HistoryEventSubType.RECEIVE,
-                asset=A_BTC,
-                tx_ref=swap_tx,
-                sequence_index=1,
-            ),
-            make_evm_event(
-                TS_2025_JAN,
-                HistoryEventType.TRADE,
-                amount='5',
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_USDC,
-                tx_ref=swap_tx,
-                sequence_index=2,
-            ),
-            # Standalone non-swap expense-only USDC fee with basis == proceeds -> excluded
-            make_evm_event(
-                Timestamp(TS_2025_JAN + 60),
-                HistoryEventType.SPEND,
-                amount='5',
-                event_subtype=HistoryEventSubType.FEE,
-                asset=A_USDC,
-            ),
-        ],
-        price_map=lambda asset, _to, _ts: Price(FVal('10') if asset == A_BTC else FVal('1')),
+        events=events,
+        price_map=price_map,
+        **settings,
     )
 
-    # Unfiltered: 1 DAI swap spend + 1 USDC swap fee override (standalone USDC fee excluded)
     full = query_pnl_report_summary(
         database=database,
-        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+        filter_query=HistoryEventFilterQuery.make(from_ts=from_ts),
     )
-    assert full['export_counts']['lot_disposals'] == 2
+    assert full['export_counts']['lot_disposals'] == expected_lot_disposals
+    assert full['totals']['taxfree_lots_count'] == expected_taxfree_lots
 
-    # Filtered to USDC only (spend leg outside filter): sibling lookup resolves swap fee override
-    usdc_only = query_pnl_report_summary(
-        database=database,
-        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_USDC,)),
-    )
-    assert usdc_only['export_counts']['lot_disposals'] == 1
+    if extra_asset_filter is not None:
+        filtered = query_pnl_report_summary(
+            database=database,
+            filter_query=HistoryEventFilterQuery.make(
+                from_ts=from_ts,
+                assets=(extra_asset_filter,),
+            ),
+        )
+        assert filtered['export_counts']['lot_disposals'] == expected_filtered_disposals
 
 
-def test_summary_basis_transfer_group_does_not_mask_unruled_receive(database: DBHandler) -> None:
-    """A `BASIS_TRANSFER` pair in a transaction does not suppress an unrelated unruled non-transfer
-    receive sharing the same `group_identifier`."""
-    add_accounting_rule(
+def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHandler) -> None:
+    """`BASIS_TRANSFER` rules appear in `applied_rules` even though they write transfer rows,
+    and a `BASIS_TRANSFER` pair does not suppress an unrelated unruled non-transfer receive
+    sharing the same `group_identifier`."""
+    basis_transfer_rule_id = add_accounting_rule(
         database,
         HistoryEventType.DEPOSIT,
         HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+        taxable=False,
+        count_cost_basis_pnl=False,
         accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
     )
 
@@ -2405,7 +2162,7 @@ def test_summary_basis_transfer_group_does_not_mask_unruled_receive(database: DB
                 tx_ref=tx_ref,
                 sequence_index=1,
             ),
-            # Unrelated unruled receive in the same transaction (not TRANSFER_IN) -> must be unruled  # noqa: E501
+            # Unrelated unruled receive in the same transaction (not TRANSFER_IN)
             make_evm_event(
                 TS_2025_JAN,
                 HistoryEventType.RECEIVE,
@@ -2423,4 +2180,224 @@ def test_summary_basis_transfer_group_does_not_mask_unruled_receive(database: DB
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
+    assert summary['totals']['num_events'] == 0
     assert summary['unruled_events_count'] == 1
+    assert summary['export_counts']['acquisitions_and_transfers'] == 3
+    assert summary['applied_rules'] == [{
+        'identifier': basis_transfer_rule_id,
+        'scope': PnlRuleScope.DEFAULT.value,
+        'event_type': 'deposit',
+        'event_subtype': 'deposit to protocol',
+        'counterparty': None,
+        'event_ids': None,
+        'taxable': False,
+        'count_cost_basis_pnl': False,
+        'count_entire_amount_spend': False,
+        'accounting_treatment': 'basis transfer',
+        'matched_events': 1,
+        'pnl_impact': '0',
+    }]
+
+    dai_summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_DAI,)),
+    )
+    assert dai_summary['unruled_events_count'] == 0
+
+    usdc_summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_USDC,)),
+    )
+    assert usdc_summary['unruled_events_count'] == 1
+
+
+def test_summary_swap_groups_ignore_ignored_zero_amount_and_receive_swap_rules(
+        database: DBHandler,
+) -> None:
+    """`_populate_swap_groups` ignores `ignored=1` and zero-amount `OUT` legs, and a `RECEIVE`
+    row with a `SWAP` rule does not populate `ruled_swap_types_by_group`."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+    _add_expense_fee_rule(database)
+    add_accounting_rule(
+        database,
+        HistoryEventType.RECEIVE,
+        HistoryEventSubType.AIRDROP,
+        taxable=False,
+        count_cost_basis_pnl=False,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+
+    ignored_swap_tx = make_evm_tx_hash()
+    zero_swap_tx = make_evm_tx_hash()
+    receive_swap_tx = make_evm_tx_hash()
+    run_cost_basis(
+        database=database,
+        include_fees_in_cost_basis=False,
+        events=[
+            make_evm_event(
+                Timestamp(TS_2025_JAN - 600),
+                HistoryEventType.RECEIVE,
+                amount='20',
+                asset=A_USDC,
+            ),
+            # 1) Companions of an ignored TRADE/SPEND leg (inserted with ignored=1 below)
+            make_evm_event(
+                TS_2025_JAN,
+                HistoryEventType.TRADE,
+                amount='5',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_BTC,
+                tx_ref=ignored_swap_tx,
+                sequence_index=1,
+            ),
+            make_evm_event(
+                TS_2025_JAN,
+                HistoryEventType.TRADE,
+                amount='2',
+                event_subtype=HistoryEventSubType.FEE,
+                asset=A_USDC,
+                tx_ref=ignored_swap_tx,
+                sequence_index=2,
+            ),
+            # 2) Zero-amount TRADE/SPEND + active TRADE/RECEIVE
+            *make_swap_events(
+                Timestamp(TS_2025_JAN + 60),
+                spend=(A_DAI, '0'),
+                receive=(A_BTC, '1'),
+                tx_ref=zero_swap_tx,
+            ),
+            # 3) RECEIVE/AIRDROP with a SWAP rule sharing tx_ref with unruled TRADE/RECEIVE
+            #    and expense-only TRADE/FEE (basis == proceeds)
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventType.RECEIVE,
+                amount='1',
+                event_subtype=HistoryEventSubType.AIRDROP,
+                asset=A_ETH,
+                tx_ref=receive_swap_tx,
+                sequence_index=0,
+            ),
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventType.TRADE,
+                amount='5',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_BTC,
+                tx_ref=receive_swap_tx,
+                sequence_index=1,
+            ),
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 120),
+                HistoryEventType.TRADE,
+                amount='2',
+                event_subtype=HistoryEventSubType.FEE,
+                asset=A_USDC,
+                tx_ref=receive_swap_tx,
+                sequence_index=2,
+            ),
+        ],
+        price_map=lambda _asset, _to, _ts: Price(FVal('1')),
+    )
+
+    # Insert the ignored TRADE/SPEND leg (no event_cost_basis row, history_events.ignored = 1)
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        ignored_spend_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(
+                TS_2025_JAN,
+                HistoryEventType.TRADE,
+                amount='5',
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_DAI,
+                tx_ref=ignored_swap_tx,
+                sequence_index=0,
+            ),
+        )
+        assert ignored_spend_id is not None
+        write_cursor.execute(
+            'UPDATE history_events SET ignored = 1 WHERE identifier = ?',
+            (ignored_spend_id,),
+        )
+
+    summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+    )
+    # All 3 companion TRADE/RECEIVE events remain unruled and neither expense-only fee is
+    # misclassified as a swap-fee override
+    assert summary['unruled_events_count'] == 3
+    assert summary['export_counts']['lot_disposals'] == 0
+
+
+def test_summary_non_fifo_method_and_custom_profit_currency(database: DBHandler) -> None:
+    """Non-FIFO cost basis method (`ACB`) and custom `main_currency` (`USD`) propagate into
+    summary metadata, settings, and totals."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+
+    run_cost_basis(
+        database=database,
+        method=CostBasisMethod.ACB,
+        main_currency=A_USD,
+        events=[
+            make_evm_event(Timestamp(TS_2025_JAN - 1200), HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, amount='1'),
+        ],
+        price_map={
+            (A_ETH, Timestamp(TS_2025_JAN - 1200)): FVal('100'),
+            (A_ETH, Timestamp(TS_2025_JAN - 600)): FVal('250'),
+            (A_ETH, TS_2025_JAN): FVal('300'),
+        },
+    )
+
+    summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+    )
+    assert summary['method'] == 'acb'
+    assert summary['profit_currency'] == 'USD'
+    assert summary['settings']['cost_basis_method'] == 'acb'
+    assert summary['settings']['main_currency'] == 'USD'
+    assert summary['totals']['basis_removed'] == '175'
+    assert summary['totals']['taxable_pnl'] == '125'
+    assert summary['totals']['total_pnl'] == '125'
+
+
+def test_summary_mixed_long_term_and_short_term_single_disposal(database: DBHandler) -> None:
+    """A single priced disposal splitting across a long-term (tax-free) lot and a short-term
+    (taxable) lot reports exact lot counts, split PnL, and reconciled breakdowns."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+
+    run_cost_basis(
+        database=database,
+        taxfree_after_period=YEAR_IN_SECONDS,
+        events=[
+            make_evm_event(TS_2023_JUN, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, amount='2'),
+        ],
+        price_map={
+            (A_ETH, TS_2023_JUN): FVal('1000'),
+            (A_ETH, Timestamp(TS_2025_JAN - 600)): FVal('1500'),
+            (A_ETH, TS_2025_JAN): FVal('2000'),
+        },
+    )
+
+    summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+    )
+    assert summary['totals']['proceeds'] == '4000'
+    assert summary['totals']['basis_removed'] == '2500'
+    assert summary['totals']['taxfree_pnl'] == '1000'
+    assert summary['totals']['taxable_pnl'] == '500'
+    assert summary['totals']['total_pnl'] == '1500'
+    assert summary['totals']['num_events'] == 1
+    assert summary['totals']['lots_consumed_count'] == 2
+    assert summary['totals']['taxfree_lots_count'] == 1
+    assert summary['export_counts']['lot_disposals'] == 2
+    _assert_breakdowns_reconcile(summary)
