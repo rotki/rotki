@@ -392,6 +392,9 @@ class DBHandler:
         self.conn.disable_read_pool()
         try:
             with self.conn.cursor() as cursor:
+                # Restore FULL durability before switching out of WAL mode so DELETE
+                # journal mode never runs with synchronous=NORMAL.
+                cursor.execute('PRAGMA synchronous = FULL')
                 journal_mode = cursor.execute('PRAGMA journal_mode=DELETE').fetchone()
         except sqlcipher.OperationalError as e:  # pylint: disable=no-member
             raise DBUpgradeError(

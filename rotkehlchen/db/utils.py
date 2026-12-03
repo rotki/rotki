@@ -494,8 +494,8 @@ def unlock_database(
     Applies the decryption key and sets up standard pragmas for rotkehlchen databases.
     This includes foreign keys, cache optimization, and WAL mode.
 
-    If `apply_optimizations` is True, also sets cache size
-    and enables WAL mode for better performance.
+    If `apply_optimizations` is True, also sets cache size, enables WAL mode,
+    and sets `synchronous=NORMAL` when WAL mode is active.
 
     Note: Remember to close the connection in case of failures/exceptions.
 
@@ -517,4 +517,8 @@ def unlock_database(
             # Optimizations for the combined trades view
             write_cursor.execute('PRAGMA cache_size = -32768')
             # switch to WAL mode: https://www.sqlite.org/wal.html
-            write_cursor.execute('PRAGMA journal_mode=WAL;')
+            journal_mode = write_cursor.execute('PRAGMA journal_mode=WAL;').fetchone()
+            if journal_mode is not None and journal_mode[0].lower() == 'wal':
+                # In WAL mode, synchronous=NORMAL is safe against corruption and avoids
+                # fsync on every commit (syncing on WAL checkpoints instead).
+                write_cursor.execute('PRAGMA synchronous = NORMAL')
