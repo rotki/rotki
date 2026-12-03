@@ -328,7 +328,7 @@ class FIFOCostBasisMethod(BaseCostBasisMethod):
     """
     def __init__(self) -> None:
         super().__init__()
-        self._count = ZERO
+        self._count = 0
 
     def add_in_event(self, acquisition: AssetAcquisitionEvent, order: int | None = None) -> None:
         """Adds an acquisition to the `_acquisitions_heap` using a counter to achieve the FIFO order."""  # noqa: E501
@@ -343,7 +343,7 @@ class LIFOCostBasisMethod(BaseCostBasisMethod):
     """
     def __init__(self) -> None:
         super().__init__()
-        self._count = ZERO
+        self._count = 0
 
     def add_in_event(self, acquisition: AssetAcquisitionEvent, order: int | None = None) -> None:
         """Adds an acquisition to the `_acquisitions_heap` using a negated counter to achieve the LIFO order."""  # noqa: E501
@@ -380,7 +380,7 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
     """  # noqa: E501
     def __init__(self) -> None:
         super().__init__()
-        self._count = ZERO
+        self._count = 0
         # keeps track of the amount of the asset remaining after every acquisition or spend
         self.current_amount = ZERO
         # the current total cost basis of the asset
