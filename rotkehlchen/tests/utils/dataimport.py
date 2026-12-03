@@ -1073,14 +1073,6 @@ def assert_nexo_results(rotki: Rotkehlchen, websocket_connection: WebsocketReade
         asset=A_GBP,
         amount=FVal('54'),
         notes='Exchange from Nexo',
-    ), AssetMovement(
-        identifier=10,
-        group_identifier='fd3b3af4503ed66ab961365e9ae94cd4d301a1db2e944889c0ba00c43e3bcf9b',
-        location=Location.NEXO,
-        event_subtype=HistoryEventSubType.RECEIVE,
-        timestamp=TimestampMS(1650192060000),
-        asset=A_GBP,
-        amount=FVal('54'),
     ), SwapEvent(
         identifier=9,
         timestamp=TimestampMS(1650192060000),
@@ -1089,6 +1081,14 @@ def assert_nexo_results(rotki: Rotkehlchen, websocket_connection: WebsocketReade
         location=Location.NEXO,
         asset=A_BTC,
         amount=FVal('0.0017316'),
+    ), AssetMovement(
+        identifier=10,
+        group_identifier='fd3b3af4503ed66ab961365e9ae94cd4d301a1db2e944889c0ba00c43e3bcf9b',
+        location=Location.NEXO,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        timestamp=TimestampMS(1650192060000),
+        asset=A_GBP,
+        amount=FVal('54'),
     ), AssetMovement(
         identifier=13,
         group_identifier='22d48c31b52037480e31c626d6d38c34fc2ee501819cfea78b2e512e2900f140',
@@ -3009,18 +3009,34 @@ def assert_rotki_generic_trades_import_results(rotki: Rotkehlchen, websocket_con
         asset=A_USD,
         amount=FVal('0.1040'),
     ), SwapEvent(
-        identifier=8,
+        identifier=11,
         timestamp=TimestampMS(1659344900000),
-        group_identifier=trade4_id,
+        group_identifier=trade4_second_fill_id,
         location=Location.EXTERNAL,
         event_subtype=HistoryEventSubType.SPEND,
         asset=A_ADA,
         amount=FVal('4576.6400'),
         notes='Trade ADA for BCH',
     ), SwapEvent(
-        identifier=11,
+        identifier=12,
         timestamp=TimestampMS(1659344900000),
         group_identifier=trade4_second_fill_id,
+        location=Location.EXTERNAL,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_BCH,
+        amount=FVal('16.3444'),
+    ), SwapEvent(
+        identifier=13,
+        timestamp=TimestampMS(1659344900000),
+        group_identifier=trade4_second_fill_id,
+        location=Location.EXTERNAL,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_USD,
+        amount=FVal('5.1345'),
+    ), SwapEvent(
+        identifier=8,
+        timestamp=TimestampMS(1659344900000),
+        group_identifier=trade4_id,
         location=Location.EXTERNAL,
         event_subtype=HistoryEventSubType.SPEND,
         asset=A_ADA,
@@ -3035,25 +3051,9 @@ def assert_rotki_generic_trades_import_results(rotki: Rotkehlchen, websocket_con
         asset=A_BCH,
         amount=FVal('16.3444'),
     ), SwapEvent(
-        identifier=12,
-        timestamp=TimestampMS(1659344900000),
-        group_identifier=trade4_second_fill_id,
-        location=Location.EXTERNAL,
-        event_subtype=HistoryEventSubType.RECEIVE,
-        asset=A_BCH,
-        amount=FVal('16.3444'),
-    ), SwapEvent(
         identifier=10,
         timestamp=TimestampMS(1659344900000),
         group_identifier=trade4_id,
-        location=Location.EXTERNAL,
-        event_subtype=HistoryEventSubType.FEE,
-        asset=A_USD,
-        amount=FVal('5.1345'),
-    ), SwapEvent(
-        identifier=13,
-        timestamp=TimestampMS(1659344900000),
-        group_identifier=trade4_second_fill_id,
         location=Location.EXTERNAL,
         event_subtype=HistoryEventSubType.FEE,
         asset=A_USD,
@@ -3931,7 +3931,7 @@ def assert_coinbasepro_import_results(rotki: Rotkehlchen) -> None:
     assert len(history_events) == 21
 
     gid = '1xyz'  # placeholder; comparison is done without group_identifier
-    # Events are ordered by (timestamp ASC, sequence_index ASC)
+    # Events are ordered by (timestamp ASC, group_identifier ASC, sequence_index ASC)
     expected_history_events: list[HistoryBaseEntry] = [
         # deposit 2.5 BTC
         AssetMovement(
@@ -4049,8 +4049,7 @@ def assert_coinbasepro_import_results(rotki: Rotkehlchen) -> None:
             event_subtype=HistoryEventSubType.SPEND,
             amount=FVal('1.5'),
         ),
-        # Trades 305441-305443 all at same timestamp, ordered by (seq_index, rowid)
-        # seq=0 (SPEND) events first
+        # Trades 305441-305443 all at same timestamp, ordered by (group_identifier, sequence_index)
         SwapEvent(
             identifier=13,
             group_identifier=gid,
@@ -4059,6 +4058,24 @@ def assert_coinbasepro_import_results(rotki: Rotkehlchen) -> None:
             asset=A_BTC,
             event_subtype=HistoryEventSubType.SPEND,
             amount=FVal('0.000531'),
+        ),
+        SwapEvent(
+            identifier=14,
+            group_identifier=gid,
+            timestamp=TimestampMS(1562019258000),
+            location=Location.COINBASEPRO,
+            asset=A_ETH,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            amount=FVal('0.015'),
+        ),
+        SwapEvent(
+            identifier=15,
+            group_identifier=gid,
+            timestamp=TimestampMS(1562019258000),
+            location=Location.COINBASEPRO,
+            asset=A_BTC,
+            event_subtype=HistoryEventSubType.FEE,
+            amount=FVal('0.00000159'),
         ),
         SwapEvent(
             identifier=16,
@@ -4070,25 +4087,6 @@ def assert_coinbasepro_import_results(rotki: Rotkehlchen) -> None:
             amount=FVal('0.000885'),
         ),
         SwapEvent(
-            identifier=19,
-            group_identifier=gid,
-            timestamp=TimestampMS(1562019258000),
-            location=Location.COINBASEPRO,
-            asset=A_BTC,
-            event_subtype=HistoryEventSubType.SPEND,
-            amount=FVal('0.653286'),
-        ),
-        # seq=1 (RECEIVE) events
-        SwapEvent(
-            identifier=14,
-            group_identifier=gid,
-            timestamp=TimestampMS(1562019258000),
-            location=Location.COINBASEPRO,
-            asset=A_ETH,
-            event_subtype=HistoryEventSubType.RECEIVE,
-            amount=FVal('0.015'),
-        ),
-        SwapEvent(
             identifier=17,
             group_identifier=gid,
             timestamp=TimestampMS(1562019258000),
@@ -4096,25 +4094,6 @@ def assert_coinbasepro_import_results(rotki: Rotkehlchen) -> None:
             asset=A_ETH,
             event_subtype=HistoryEventSubType.RECEIVE,
             amount=FVal('0.025'),
-        ),
-        SwapEvent(
-            identifier=20,
-            group_identifier=gid,
-            timestamp=TimestampMS(1562019258000),
-            location=Location.COINBASEPRO,
-            asset=A_ETH,
-            event_subtype=HistoryEventSubType.RECEIVE,
-            amount=FVal('18.46'),
-        ),
-        # seq=2 (FEE) events
-        SwapEvent(
-            identifier=15,
-            group_identifier=gid,
-            timestamp=TimestampMS(1562019258000),
-            location=Location.COINBASEPRO,
-            asset=A_BTC,
-            event_subtype=HistoryEventSubType.FEE,
-            amount=FVal('0.00000159'),
         ),
         SwapEvent(
             identifier=18,
@@ -4126,6 +4105,24 @@ def assert_coinbasepro_import_results(rotki: Rotkehlchen) -> None:
             amount=FVal('0.00000266'),
         ),
         SwapEvent(
+            identifier=19,
+            group_identifier=gid,
+            timestamp=TimestampMS(1562019258000),
+            location=Location.COINBASEPRO,
+            asset=A_BTC,
+            event_subtype=HistoryEventSubType.SPEND,
+            amount=FVal('0.653286'),
+        ),
+        SwapEvent(
+            identifier=20,
+            group_identifier=gid,
+            timestamp=TimestampMS(1562019258000),
+            location=Location.COINBASEPRO,
+            asset=A_ETH,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            amount=FVal('18.46'),
+        ),
+        SwapEvent(
             identifier=21,
             group_identifier=gid,
             timestamp=TimestampMS(1562019258000),
@@ -4135,6 +4132,13 @@ def assert_coinbasepro_import_results(rotki: Rotkehlchen) -> None:
             amount=FVal('0.00195986'),
         ),
     ]
+
+    # Trades 305441-305443 share a timestamp and get random CBP_<uuid> group_identifiers.
+    # Verify each trade's 3 events (spend, receive, fee) are returned contiguously, then
+    # normalize order by (timestamp, identifier) for deterministic comparison.
+    for start in (12, 15, 18):
+        assert len({e.group_identifier for e in history_events[start:start + 3]}) == 1
+    history_events.sort(key=lambda e: (e.timestamp, e.identifier or 0))
 
     for actual, expected in zip(history_events, expected_history_events, strict=True):
         assert_is_equal_history_event(actual=actual, expected=expected)
