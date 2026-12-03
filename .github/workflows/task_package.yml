@@ -1,16 +1,15 @@
 name: Package
 
-# Builds the desktop app on linux, windows and macOS (arm64 and x86_64) as a tree of jobs:
+# Builds the desktop app on linux, windows and macOS (arm64 and x86_64):
 #
-#   frontend (once) ─┐
-#   rust (per OS)   ─┼─> app (per OS): electron-builder, signing, uploads
-#   python (per OS) ─┘
+#   frontend (once) ─> platform (per OS): rust ∥ python, then electron-builder, signing, uploads
 #
-# The vite build does not depend on the platform, so it runs once. The rust binaries and the
-# PyInstaller backend do not depend on each other, so they build in parallel. The app job puts
-# the three outputs where package.py expects them and runs electron-builder. The rust and python
-# handoffs are tarballs because upload-artifact drops executable bits and symlinks, which the
-# PyInstaller bundle and its macOS signatures need.
+# The vite build does not depend on the platform, so it runs once and each platform downloads it.
+# Everything else for a platform runs in one job, on one runner: the rust binaries and the
+# PyInstaller backend build at the same time, since neither needs the other, and electron-builder
+# packages them once both are done. Splitting those stages into jobs of their own needs three
+# runners per platform instead of one, and macOS arm64 runners are often scarce enough that
+# GitHub gives up on a queued job; each extra job is another chance of that, and of setup time.
 #
 # The dev builds keep the binaries as workflow artifacts. A release publishes them to the draft
 # release for the pushed tag instead and attests them; electron-builder uploads the installers
@@ -88,7 +87,6 @@ jobs:
           ROTKI_VERSION: ${{ steps.version.outputs.version }}
         run: pnpm run build:app
 
-      # Uploaded as is: unlike the rust and python handoffs, it has no executables or symlinks.
       - name: Upload the build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -97,23 +95,26 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # One job per platform and stage, not a matrix per stage: `needs` on a matrix job waits for
-  # every leg, so each platform's app job would wait for the slowest platform's rust and python
-  # jobs, and one platform without a runner would block all four. A single-entry matrix keeps the
-  # steps reading `matrix.*`, and the anchors keep the platform entries and steps in one place.
-  # Every entry carries every key, empty where it does not apply, so the shared steps type-check.
-
-  rust-linux:
-    name: 'Build rust ${{ matrix.name }}'
+  platform:
+    name: 'Build ${{ matrix.name }} app'
+    needs: frontend
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - &linux {id: linux, name: linux, runner: ubuntu-22.04, arch: '', target: '', environment: ''}
+          - {id: linux, name: linux, runner: ubuntu-22.04, arch: '', target: '', environment: ''}
+          - {id: windows, name: windows, runner: windows-latest, arch: '', target: '', environment: windows_sign}
+          - {id: macos-arm64, name: macOS arm64, runner: macos-15, arch: arm64, target: 11, environment: macos_sign}
+          - {id: macos-x86_64, name: macOS x86_64, runner: macos-15-intel, arch: x86_64, target: 11, environment: macos_sign}
+    environment: ${{ matrix.environment }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45  # cargo build observed max 11m on windows, on a slow day
+    # numpy compiles from source on macOS x86_64, releases build without a cache, and signing
+    # waits on Apple's notary service and, for windows releases, a timestamp server.
+    timeout-minutes: ${{ inputs.release && 120 || 60 }}
     env:
       CI: true
-    steps: &rust-steps
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -135,104 +136,6 @@ jobs:
         if: ${{ matrix.arch == 'arm64' }}
         run: rustup target add aarch64-apple-darwin
 
-      # package.py itself needs only the packaging group, not the backend's dependencies.
-      - name: Setup python and uv
-        uses: $/.github/actions/setup-python-uv
-        with:
-          cache: 'false'
-
-      - name: Build
-        shell: bash
-        run: |
-          uv sync --locked --only-group packaging
-          uv run --no-sync ./package.py --build rust
-
-      # Every tar path is relative to the workspace and the tarballs live in the git-ignored
-      # build/: Git Bash's GNU tar mangles `D:\...` paths on windows, both as the archive and
-      # after -C. The build steps run in Git Bash there too, so each stage is one step for all.
-      - name: Pack the binaries
-        shell: bash
-        run: tar -cf build/rust.tar -C build colibri starling
-
-      - name: Upload the binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: package-rust-${{ matrix.id }}
-          path: build/rust.tar
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Upload colibri files
-        if: ${{ !inputs.release && runner.os == 'macOS' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: macos-colibri-${{ matrix.arch }}
-          path: |
-            dist/colibri
-
-  rust-windows:
-    name: 'Build rust ${{ matrix.name }}'
-    strategy:
-      matrix:
-        include:
-          - &windows {id: windows, name: windows, runner: windows-latest, arch: '', target: '', environment: windows_sign}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45  # cargo build observed max 11m on windows, on a slow day
-    env:
-      CI: true
-    steps: *rust-steps
-
-  rust-macos-arm64:
-    name: 'Build rust ${{ matrix.name }}'
-    strategy:
-      matrix:
-        include:
-          - &macos-arm64 {id: macos-arm64, name: macOS arm64, runner: macos-15, arch: arm64, target: 11, environment: macos_sign}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45  # cargo build observed max 11m on windows, on a slow day
-    env:
-      CI: true
-    steps: *rust-steps
-
-  rust-macos-x86_64:
-    name: 'Build rust ${{ matrix.name }}'
-    strategy:
-      matrix:
-        include:
-          - &macos-x86_64 {id: macos-x86_64, name: macOS x86_64, runner: macos-15-intel, arch: x86_64, target: 11, environment: macos_sign}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45  # cargo build observed max 11m on windows, on a slow day
-    env:
-      CI: true
-    steps: *rust-steps
-
-  python-linux:
-    name: 'Build python ${{ matrix.name }}'
-    strategy:
-      matrix:
-        include:
-          - *linux
-    # PyInstaller signs the macOS backend, so its secrets have to be here.
-    environment: ${{ matrix.environment }}
-    runs-on: ${{ matrix.runner }}
-    # numpy compiles from source on macOS x86_64, and releases build without a cache.
-    timeout-minutes: ${{ inputs.release && 60 || 45 }}
-    env:
-      CI: true
-    steps: &python-steps
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set the macOS build environment
-        if: ${{ runner.os == 'macOS' }}
-        uses: $/.github/actions/macos-build-env
-        with:
-          arch: ${{ matrix.arch }}
-          target: ${{ matrix.target }}
-
       # On macOS this loads .github/.env.ci (the python pkg cache key below needs it) and installs
       # uv; Python itself comes from the python.org framework build the next steps install.
       - name: Setup python and uv
@@ -252,126 +155,6 @@ jobs:
         if: ${{ runner.os == 'macOS' }}
         run: packaging/setup-macos-python.sh "${PYTHON_VERSION}" "${PYTHON_MACOS}"
 
-      - name: Build
-        shell: bash
-        run: |
-          echo "::group::packaging dependencies"
-          uv sync --locked --no-dev --group packaging ${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"}
-          echo "::endgroup::"
-          uv run --no-sync ./package.py --build python
-        env:
-          CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
-          CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
-          IDENTITY: ${{ secrets.IDENTITY }}
-          APPLEID: ${{ secrets.APPLEID }}
-          APPLEIDPASS: ${{ secrets.APPLEIDPASS }}
-
-      - name: Pack the backend
-        shell: bash
-        env:
-          COPYFILE_DISABLE: 1  # no AppleDouble ._ files inside the signed macOS bundle
-        run: tar -cf build/python.tar -C build backend
-
-      - name: Upload the backend
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: package-python-${{ matrix.id }}
-          path: build/python.tar
-          if-no-files-found: error
-          retention-days: 1
-
-      # The app job publishes and attests it, once the macOS floor and windows resources checks it
-      # runs over the backend and the rust binaries together have passed.
-      - name: Upload the standalone backend
-        if: ${{ inputs.release }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: package-core-${{ matrix.id }}
-          path: |
-            dist/rotki-core-*.zip
-            dist/rotki-core-*.zip.sha512
-          if-no-files-found: error
-          retention-days: 1
-
-  python-windows:
-    name: 'Build python ${{ matrix.name }}'
-    strategy:
-      matrix:
-        include:
-          - *windows
-    # PyInstaller signs the macOS backend, so its secrets have to be here.
-    environment: ${{ matrix.environment }}
-    runs-on: ${{ matrix.runner }}
-    # numpy compiles from source on macOS x86_64, and releases build without a cache.
-    timeout-minutes: ${{ inputs.release && 60 || 45 }}
-    env:
-      CI: true
-    steps: *python-steps
-
-  python-macos-arm64:
-    name: 'Build python ${{ matrix.name }}'
-    strategy:
-      matrix:
-        include:
-          - *macos-arm64
-    # PyInstaller signs the macOS backend, so its secrets have to be here.
-    environment: ${{ matrix.environment }}
-    runs-on: ${{ matrix.runner }}
-    # numpy compiles from source on macOS x86_64, and releases build without a cache.
-    timeout-minutes: ${{ inputs.release && 60 || 45 }}
-    env:
-      CI: true
-    steps: *python-steps
-
-  python-macos-x86_64:
-    name: 'Build python ${{ matrix.name }}'
-    strategy:
-      matrix:
-        include:
-          - *macos-x86_64
-    # PyInstaller signs the macOS backend, so its secrets have to be here.
-    environment: ${{ matrix.environment }}
-    runs-on: ${{ matrix.runner }}
-    # numpy compiles from source on macOS x86_64, and releases build without a cache.
-    timeout-minutes: ${{ inputs.release && 60 || 45 }}
-    env:
-      CI: true
-    steps: *python-steps
-
-  app-linux:
-    name: 'Build ${{ matrix.name }} app'
-    needs: [frontend, rust-linux, python-linux]
-    strategy:
-      matrix:
-        include:
-          - *linux
-    environment: ${{ matrix.environment }}
-    runs-on: ${{ matrix.runner }}
-    # Signing waits on Apple's notary service and, for windows releases, a timestamp server.
-    timeout-minutes: ${{ inputs.release && 90 || 45 }}
-    env:
-      CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps: &app-steps
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set the macOS build environment
-        if: ${{ runner.os == 'macOS' }}
-        uses: $/.github/actions/macos-build-env
-        with:
-          arch: ${{ matrix.arch }}
-          target: ${{ matrix.target }}
-
-      # package.py itself needs only the packaging group, not the backend's dependencies.
-      - name: Setup python and uv
-        uses: $/.github/actions/setup-python-uv
-        with:
-          cache: 'false'
-
       - name: Setup frontend
         uses: $/.github/actions/setup-frontend
         with:
@@ -384,30 +167,28 @@ jobs:
           name: package-frontend
           path: frontend/app/dist
 
-      - name: Download the rust binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: package-rust-${{ matrix.id }}
-          path: build
-
-      - name: Download the backend
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: package-python-${{ matrix.id }}
-          path: build
-
-      - name: Unpack
+      # cargo in the background, PyInstaller in the foreground. The rust log goes to a file and is
+      # printed once both are done, so the two builds' log groups do not interleave. Both always
+      # finish before the step fails, so a failure in one does not hide the other's result.
+      - name: Build the backend and the rust binaries
         shell: bash
         run: |
-          tar -xf build/rust.tar -C build
-          tar -xf build/python.tar -C build
-          rm build/rust.tar build/python.tar
-
-      - name: Package
-        shell: bash
-        run: |
-          uv sync --locked --only-group packaging
-          uv run --no-sync ./package.py --build frontend --prebuilt-frontend
+          echo "::group::packaging dependencies"
+          uv sync --locked --no-dev --group packaging ${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"}
+          echo "::endgroup::"
+          mkdir -p build
+          uv run --no-sync ./package.py --build rust > build/rust.log 2>&1 &
+          rust_pid=$!
+          python_status=0
+          uv run --no-sync ./package.py --build python || python_status=$?
+          rust_status=0
+          wait "$rust_pid" || rust_status=$?
+          echo "rust build log (exit ${rust_status}):"
+          cat build/rust.log
+          if (( python_status != 0 || rust_status != 0 )); then
+            echo "::error::python build exited ${python_status}, rust build exited ${rust_status}"
+            exit 1
+          fi
         env:
           CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
           CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
@@ -415,13 +196,17 @@ jobs:
           APPLEID: ${{ secrets.APPLEID }}
           APPLEIDPASS: ${{ secrets.APPLEIDPASS }}
 
-      # After Package, so the standalone backend reaches the release only once the checks passed.
-      - name: Download the standalone backend
-        if: ${{ inputs.release }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: package-core-${{ matrix.id }}
-          path: dist
+      # Runs the macOS floor and windows resources checks over the backend and the rust binaries
+      # first, then electron-builder.
+      - name: Package
+        shell: bash
+        run: uv run --no-sync ./package.py --build frontend --prebuilt-frontend
+        env:
+          CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
+          CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.IDENTITY }}
+          APPLEID: ${{ secrets.APPLEID }}
+          APPLEIDPASS: ${{ secrets.APPLEIDPASS }}
 
       - name: Upload files
         if: ${{ !inputs.release }}
@@ -437,6 +222,14 @@ jobs:
             dist/rotki-win32*.exe.sha512
           if-no-files-found: error
 
+      - name: Upload colibri files
+        if: ${{ !inputs.release && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: macos-colibri-${{ matrix.arch }}
+          path: |
+            dist/colibri
+
       # Each arch writes its own latest-mac.yml. The release's macos_updater job merges them.
       - name: Append architecture to latest-mac.yml
         if: ${{ inputs.release && runner.os == 'macOS' }}
@@ -451,7 +244,8 @@ jobs:
           name: latest-mac-${{ matrix.arch }}
           path: dist/latest-mac-*.yml
 
-      # electron-builder already published the installers themselves.
+      # electron-builder already published the installers themselves. After Package, so the
+      # standalone backend reaches the release only once the checks passed.
       - name: Upload checksums and the standalone backend to release
         if: ${{ inputs.release }}
         shell: bash
@@ -489,51 +283,3 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: dist/*.exe
-
-  app-windows:
-    name: 'Build ${{ matrix.name }} app'
-    needs: [frontend, rust-windows, python-windows]
-    strategy:
-      matrix:
-        include:
-          - *windows
-    environment: ${{ matrix.environment }}
-    runs-on: ${{ matrix.runner }}
-    # Signing waits on Apple's notary service and, for windows releases, a timestamp server.
-    timeout-minutes: ${{ inputs.release && 90 || 45 }}
-    env:
-      CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps: *app-steps
-
-  app-macos-arm64:
-    name: 'Build ${{ matrix.name }} app'
-    needs: [frontend, rust-macos-arm64, python-macos-arm64]
-    strategy:
-      matrix:
-        include:
-          - *macos-arm64
-    environment: ${{ matrix.environment }}
-    runs-on: ${{ matrix.runner }}
-    # Signing waits on Apple's notary service and, for windows releases, a timestamp server.
-    timeout-minutes: ${{ inputs.release && 90 || 45 }}
-    env:
-      CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps: *app-steps
-
-  app-macos-x86_64:
-    name: 'Build ${{ matrix.name }} app'
-    needs: [frontend, rust-macos-x86_64, python-macos-x86_64]
-    strategy:
-      matrix:
-        include:
-          - *macos-x86_64
-    environment: ${{ matrix.environment }}
-    runs-on: ${{ matrix.runner }}
-    # Signing waits on Apple's notary service and, for windows releases, a timestamp server.
-    timeout-minutes: ${{ inputs.release && 90 || 45 }}
-    env:
-      CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps: *app-steps
