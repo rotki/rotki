@@ -250,6 +250,7 @@ export const useUnmatchedBridgeTransactions = createSharedComposable((): UseUnma
     allowed: isBridgeMatchingAllowed,
     failureLog: 'Failed to trigger bridge auto match:',
     loading: triggerAutoMatchLoading,
+    minimumTier: bridgeMatchingMinimumTier,
     onMatched: async (): Promise<void> => refreshUnmatchedBridgeTransactions(true),
     trigger: triggerBridgeMatching,
   });

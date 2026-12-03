@@ -1,13 +1,17 @@
 import type { ActivityDescriptor } from '@/modules/task-center/core/activity-descriptor';
 import { logicOr } from '@vueuse/math';
 import { set } from '@vueuse/shared';
-import { isErr, map as mapResult, type Result } from 'plainfp/result';
+import { err, isErr, map as mapResult, type Result } from 'plainfp/result';
+import { hasTag } from 'plainfp/tagged';
 import { type ComputedRef, type MaybeRefOrGetter, type Ref, ref, type ShallowRef, shallowRef, toValue } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { FailureCause } from '@/modules/core/api/failure-cause';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
+import { failureCauseOf } from '@/modules/core/api/request-result';
 import { logger } from '@/modules/core/common/logging/logging';
-import { isActionable, type TaskError } from '@/modules/core/tasks/task-result';
+import { isActionable, Skipped, type TaskError } from '@/modules/core/tasks/task-result';
 import { useHistoryStore } from '@/modules/history/use-history-store';
+import { useFetchPremiumCapabilities } from '@/modules/premium/use-fetch-premium-capabilities';
 import { activityLabelOf } from '@/modules/task-center/activity-labels';
 import { useNativeTask } from '@/modules/task-center/use-native-task';
 import { useTaskCenter } from '@/modules/task-center/use-task-center';
@@ -17,6 +21,15 @@ interface UseAutoMatchingTaskOptions {
   activity: ActivityDescriptor<void, readonly []>;
   /** Whether the user's tier may run the matching; a run is skipped when it may not. */
   allowed: MaybeRefOrGetter<boolean>;
+  /**
+   * The tier the matching needs, named when the backend refuses a run for the user's tier.
+   *
+   * @remarks
+   * The refusal only happens when `allowed` was stale, such as premium ending mid-session, so the
+   * run ends as a skip that names the tier rather than as a failure, and the capabilities are
+   * fetched again so the matching surfaces show their locked state from then on.
+   */
+  minimumTier: MaybeRefOrGetter<string | null>;
   /**
    * Set while a run this composable started is in flight. Module-level in the caller, so the
    * state outlives a `createSharedComposable` teardown.
@@ -39,13 +52,21 @@ interface UseAutoMatchingTaskReturn {
 
 /** Runs a backend auto-matching task through the task center and refreshes what it changed. */
 export function useAutoMatchingTask(options: UseAutoMatchingTaskOptions): UseAutoMatchingTaskReturn {
-  const { activity, allowed, failureLog, loading, onMatched, trigger } = options;
+  const { activity, allowed, failureLog, loading, minimumTier, onMatched, trigger } = options;
   const { t } = useI18n({ useScope: 'global' });
   const { statusOf, submitTask } = useNativeTask();
+  const { fetchCapabilities } = useFetchPremiumCapabilities();
   const { useIsActive } = useTaskCenter();
   const { signalEventsModified } = useHistoryStore();
 
   const autoMatchLoading = logicOr(loading, useIsActive(activity.kind, ...activity.partsOf()));
+
+  const tierRefusalMessage = (): string => {
+    const tier = toValue(minimumTier);
+    return tier
+      ? t('actions.auto_matching.skipped.requires_tier', { tier })
+      : t('actions.auto_matching.skipped.requires_premium');
+  };
 
   const triggerAutoMatching = async (): Promise<void> => {
     if (!toValue(allowed) || statusOf(activity.kind, ...activity.partsOf()).active)
@@ -57,12 +78,12 @@ export function useAutoMatchingTask(options: UseAutoMatchingTaskOptions): UseAut
       id: activity.id(),
       kind: activity.kind,
       rerunnable: true,
-      run: async ({ runTask }): Promise<Result<void, TaskError>> => mapResult(
-        await runTask<boolean>(
-          async () => trigger(),
-        ),
-        () => {},
-      ),
+      run: async ({ runTask }): Promise<Result<void, TaskError>> => {
+        const result = await runTask<boolean>(async () => trigger());
+        if (isErr(result) && failureCauseOf(result.error) === FailureCause.FORBIDDEN)
+          return err(Skipped({ message: tierRefusalMessage() }));
+        return mapResult(result, () => {});
+      },
       subtitle: activityLabelOf(activity),
       title: t('task_center.group.history_events'),
     });
@@ -70,6 +91,9 @@ export function useAutoMatchingTask(options: UseAutoMatchingTaskOptions): UseAut
     if (!isErr(outcome)) {
       await onMatched();
       signalEventsModified();
+    }
+    else if (hasTag(outcome.error, 'Skipped')) {
+      await fetchCapabilities();
     }
     else if (isActionable(outcome.error)) {
       logger.error(failureLog, outcome.error);
