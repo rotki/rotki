@@ -419,7 +419,9 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                 endpoint=endpoint,
                 options=options,
             )
-            result.extend(single_result)
+            # Gemini results have the most recent entry first, so reverse each
+            # page to keep the accumulated result strictly oldest-first.
+            result.extend(reversed(single_result))
             if len(single_result) < limit:
                 break
             # Use millisecond timestamp as pagination mechanism for lack of better option
@@ -431,8 +433,6 @@ class Gemini(ExchangeInterface, SignatureGeneratorMixin):
                 break
             options['timestamp'] = last_ts_ms + 1
 
-        # Gemini results have the most recent first, but we want the oldest first.
-        result.reverse()
         # If any entry falls outside the end_ts skip it
         checked_result = []
         for entry in result:

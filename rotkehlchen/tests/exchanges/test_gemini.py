@@ -505,6 +505,63 @@ def test_gemini_v2_transfers(sandbox_gemini):
     assert fee.group_identifier == withdrawal.group_identifier
 
 
+def test_gemini_v2_transfers_pagination(sandbox_gemini):
+    """Test that a multi-page transfers query stays strictly oldest-first and that
+    the end_ts cutoff only drops entries past it instead of whole pages.
+
+    Regression test for the pagination bug reported in
+    https://github.com/rotki/rotki/pull/13805
+    """
+    limit = 50  # the transfers pagination limit set in _get_paginated_query
+
+    def make_page(first_ts_ms: int, count: int) -> list[dict]:
+        # Gemini returns the most recent entry of a page first
+        return [{
+            'type': 'Deposit',
+            'status': 'Complete',
+            'timestampms': first_ts_ms - i * 100,
+            'eid': first_ts_ms - i * 100,
+            'currency': 'USD',
+            'amount': '1',
+        } for i in range(count)]
+
+    pages = {
+        0: make_page(5900, limit),
+        5901: make_page(10900, limit),
+        10901: make_page(11900, 10),
+    }
+    api_calls = []
+
+    def mock_private_api_query(*, endpoint: str, options: dict | None = None) -> list[dict]:
+        api_calls.append((endpoint, dict(options)))
+        return pages[options['timestamp']]
+
+    with patch.object(sandbox_gemini, '_private_api_query', side_effect=mock_private_api_query):
+        result = sandbox_gemini._get_paginated_query(
+            endpoint='transfers',
+            start_ts=Timestamp(0),
+            end_ts=Timestamp(7),  # falls inside the second page
+        )
+
+    assert [call[0] for call in api_calls] == ['transfers'] * 2
+    assert api_calls[0][1]['timestamp'] == Timestamp(0)
+    assert api_calls[1][1]['timestamp'] == 5901
+    # page 1 (1000-5900ms) plus the entries of page 2 up to end_ts (6000-7000ms);
+    # the loop stops after page 2 since its newest entry is past end_ts
+    assert [entry['timestampms'] for entry in result] == list(range(1000, 7001, 100))
+
+    api_calls.clear()
+    with patch.object(sandbox_gemini, '_private_api_query', side_effect=mock_private_api_query):
+        result = sandbox_gemini._get_paginated_query(
+            endpoint='transfers',
+            start_ts=Timestamp(0),
+            end_ts=Timestamp(20),
+        )
+
+    assert len(api_calls) == 3
+    assert [entry['timestampms'] for entry in result] == list(range(1000, 11901, 100))
+
+
 def test_gemini_credit_card_reward(sandbox_gemini):
     """Test that a credit card reward transfer is saved as a reward instead of being
     reported as an error, next to a regular deposit.
