@@ -18,7 +18,7 @@ from rotkehlchen.db.filtering import (
 )
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.data_issues.constants import IssueState
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
@@ -33,16 +33,15 @@ if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import DBFilter, HistoryBaseEntryFilterQuery
 
-OPEN_ISSUE_STATES: Final = (
-    IssueState.OPEN.value,
-    IssueState.AUTO_REMEDIATING.value,
-    IssueState.UNRESOLVED.value,
-)
 BUILTIN_RULE_FREE_ENTRY_TYPES: Final = frozenset((
     HistoryBaseEntryType.ASSET_MOVEMENT_EVENT,
     HistoryBaseEntryType.ETH_BLOCK_EVENT,
     HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
     HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+))
+BUILTIN_RULE_FREE_EVENT_TYPES: Final = frozenset((
+    HistoryEventType.TRANSFER,
+    HistoryEventType.EXCHANGE_TRANSFER,
 ))
 SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset(
     entry_type.serialize_for_db() for entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES
@@ -105,7 +104,8 @@ def _query_open_issues_by_kind(
 ) -> dict[str, int]:
     """Count open/unresolved/auto-remediating issues matching `filter_query`'s asset/location
     scope with `ts_start <= evaluated_through_ts`."""
-    clauses = ['state IN (?, ?, ?)']
+    open_state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
+    clauses = [f'state IN ({open_state_placeholders})']
     bindings: list[Any] = [*OPEN_ISSUE_STATES]
     if evaluated_through_ts is not None:
         clauses.append('ts_start <= ?')
@@ -195,7 +195,7 @@ def _count_unruled_events(
         if (
             rule is not None or
             entry_type_raw in SPECIAL_ENTRY_TYPES_WITHOUT_RULES or
-            event_type in {HistoryEventType.TRANSFER, HistoryEventType.EXCHANGE_TRANSFER} or
+            event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
             len(dirs) > 1 or
             BasisSource.TRANSFER_IN.value in sources
         ):
@@ -419,7 +419,9 @@ def load_lot_acquisitions(
         lot_ids: Iterable[str],
 ) -> dict[str, dict[str, Any]]:
     """Batch-load acquisition metadata from `history_events` for numeric `lot_id`s."""
-    numeric_ids = list({int(lot_id) for lot_id in lot_ids if lot_id.isdigit()})
+    numeric_ids = list({
+        int(lot_id) for lot_id in lot_ids if lot_id.isascii() and lot_id.isdigit()
+    })
     acquisitions: dict[str, dict[str, Any]] = {}
     for chunk, placeholders in get_query_chunks(data=numeric_ids):
         for identifier, group_identifier, location, location_label, timestamp in cursor.execute(
