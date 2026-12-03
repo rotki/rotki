@@ -183,6 +183,32 @@ def test_periodic_historical_balances_skip_active_remediation(task_manager: Task
     ]
 
 
+@pytest.mark.parametrize('lock_attr', [
+    'match_asset_movements_lock',
+    'match_bridge_transactions_lock',
+])
+def test_periodic_historical_balances_skip_active_event_matching(
+        task_manager: TaskManager,
+        lock_attr: str,
+) -> None:
+    lock = getattr(task_manager.database, lock_attr)
+    with (
+        patch.object(
+            task_manager.history_processing_coordinator,
+            'is_history_fetching',
+            return_value=False,
+        ),
+        patch.object(task_manager.task_supervisor, 'has_task', return_value=False),
+        patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
+    ):
+        with lock:
+            assert task_manager._maybe_process_historical_balances() is None
+            spawn.assert_not_called()
+
+        assert task_manager._maybe_process_historical_balances() == spawn.return_value
+        spawn.assert_called_once_with(from_ts=None, skip_balances=False)
+
+
 def test_cost_basis_failure_applies_retry_cooldown(task_manager: TaskManager) -> None:
     now = ts_now()
     with task_manager.database.user_write() as write_cursor:  # left by the settings of the setup
