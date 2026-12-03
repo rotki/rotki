@@ -5,10 +5,12 @@ import { notarize } from '@electron/notarize';
 import consola from 'consola';
 import { config } from 'dotenv';
 
-const LINUX_TARGETS = ['AppImage', 'tar.xz'];
-
 const isCI = !!process.env.CI;
-const includeDebPackage = isCI || !!process.env.LINUX_BUILD_DEB;
+/** CI dev builds make only the installers they upload; tar.xz, deb and the updater's macOS zip are for releases. */
+const isDevBuild = process.env.ROTKI_DEV_BUILD === 'true';
+const includeDebPackage = !isDevBuild && (isCI || !!process.env.LINUX_BUILD_DEB);
+
+const LINUX_TARGETS = isDevBuild ? ['AppImage'] : ['AppImage', 'tar.xz'];
 
 console.log(`\nBuilding on ${platform()}: targeting ${process.arch}\n`);
 
@@ -95,7 +97,7 @@ export default {
   electronLanguages: ['en-US', 'de', 'es', 'fr', 'el', 'ru', 'tr', 'zh-CN'],
   mac: {
     target: [{
-      target: 'default',
+      target: isDevBuild ? 'dmg' : 'default',
     }],
     category: 'public.app-category.finance',
     icon: 'public/assets/images/rotki.icns',
