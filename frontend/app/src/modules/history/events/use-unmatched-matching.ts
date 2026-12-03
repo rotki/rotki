@@ -1,6 +1,7 @@
 import type { ActivityDescriptor } from '@/modules/task-center/core/activity-descriptor';
+import { until } from '@vueuse/core';
 import { logicOr } from '@vueuse/math';
-import { set } from '@vueuse/shared';
+import { get, set } from '@vueuse/shared';
 import { err, isErr, map as mapResult, type Result } from 'plainfp/result';
 import { hasTag } from 'plainfp/tagged';
 import { type ComputedRef, type MaybeRefOrGetter, type Ref, ref, type ShallowRef, shallowRef, toValue } from 'vue';
@@ -46,7 +47,7 @@ interface UseAutoMatchingTaskOptions {
 interface UseAutoMatchingTaskReturn {
   /** A run this composable started, or any run of the activity, is in flight. */
   autoMatchLoading: ComputedRef<boolean>;
-  /** Submits the matching run, unless it is not allowed or one is already active. */
+  /** Submits the matching run, or waits for an already-active one to finish; no-op when not allowed. */
   triggerAutoMatching: () => Promise<void>;
 }
 
@@ -59,7 +60,8 @@ export function useAutoMatchingTask(options: UseAutoMatchingTaskOptions): UseAut
   const { useIsActive } = useTaskCenter();
   const { signalEventsModified } = useHistoryStore();
 
-  const autoMatchLoading = logicOr(loading, useIsActive(activity.kind, ...activity.partsOf()));
+  const isActive = useIsActive(activity.kind, ...activity.partsOf());
+  const autoMatchLoading = logicOr(loading, isActive);
 
   const tierRefusalMessage = (): string => {
     const tier = toValue(minimumTier);
@@ -69,37 +71,44 @@ export function useAutoMatchingTask(options: UseAutoMatchingTaskOptions): UseAut
   };
 
   const triggerAutoMatching = async (): Promise<void> => {
-    if (!toValue(allowed) || statusOf(activity.kind, ...activity.partsOf()).active)
+    if (!toValue(allowed))
       return;
 
+    if (get(loading) || statusOf(activity.kind, ...activity.partsOf()).active) {
+      await until(autoMatchLoading).toBe(false);
+      return;
+    }
+
     set(loading, true);
+    try {
+      const outcome = await submitTask({
+        id: activity.id(),
+        kind: activity.kind,
+        rerunnable: true,
+        run: async ({ runTask }): Promise<Result<void, TaskError>> => {
+          const result = await runTask<boolean>(async () => trigger());
+          if (isErr(result) && failureCauseOf(result.error) === FailureCause.FORBIDDEN)
+            return err(Skipped({ message: tierRefusalMessage() }));
+          return mapResult(result, () => {});
+        },
+        subtitle: activityLabelOf(activity),
+        title: t('task_center.group.history_events'),
+      });
 
-    const outcome = await submitTask({
-      id: activity.id(),
-      kind: activity.kind,
-      rerunnable: true,
-      run: async ({ runTask }): Promise<Result<void, TaskError>> => {
-        const result = await runTask<boolean>(async () => trigger());
-        if (isErr(result) && failureCauseOf(result.error) === FailureCause.FORBIDDEN)
-          return err(Skipped({ message: tierRefusalMessage() }));
-        return mapResult(result, () => {});
-      },
-      subtitle: activityLabelOf(activity),
-      title: t('task_center.group.history_events'),
-    });
-
-    if (!isErr(outcome)) {
-      await onMatched();
-      signalEventsModified();
+      if (!isErr(outcome)) {
+        await onMatched();
+        signalEventsModified();
+      }
+      else if (hasTag(outcome.error, 'Skipped')) {
+        await fetchCapabilities();
+      }
+      else if (isActionable(outcome.error)) {
+        logger.error(failureLog, outcome.error);
+      }
     }
-    else if (hasTag(outcome.error, 'Skipped')) {
-      await fetchCapabilities();
+    finally {
+      set(loading, false);
     }
-    else if (isActionable(outcome.error)) {
-      logger.error(failureLog, outcome.error);
-    }
-
-    set(loading, false);
   };
 
   return { autoMatchLoading, triggerAutoMatching };

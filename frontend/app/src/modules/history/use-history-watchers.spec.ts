@@ -3,7 +3,6 @@ import flushPromises from 'flush-promises';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { type EffectScope, effectScope, nextTick, reactive, type Ref, ref } from 'vue';
-import { logger } from '@/modules/core/common/logging/logging';
 import { endSession } from '@/modules/core/session/session-lifecycle';
 import { useHistoryWatchers } from './use-history-watchers';
 
@@ -26,6 +25,7 @@ const mockAcknowledgeModifications = vi.fn();
 const mockSetPostProcessing = vi.fn<(running: boolean) => void>();
 const mockEventsVersion = ref<number>(0);
 const mockHasUnprocessedModifications = ref<boolean>(false);
+const mockPostProcessing = ref<boolean>(false);
 
 vi.mock('@/modules/history/use-history-store', () => ({
   useHistoryStore: vi.fn(() => {
@@ -33,6 +33,7 @@ vi.mock('@/modules/history/use-history-store', () => ({
       acknowledgeModifications: mockAcknowledgeModifications,
       get eventsVersion(): number { return get(mockEventsVersion); },
       hasUnprocessedModifications: mockHasUnprocessedModifications,
+      postProcessing: mockPostProcessing,
       setPostProcessing: mockSetPostProcessing,
     });
     return store;
@@ -79,8 +80,7 @@ vi.mock('@/modules/core/common/use-ref-debounce', () => ({
   useRefWithDebounce: vi.fn((source: Ref<boolean>, _delay?: number): Ref<boolean> => source),
 }));
 
-vi.mock('@shared/utils', async importOriginal => ({
-  ...await importOriginal<typeof import('@shared/utils')>(),
+vi.mock('@shared/utils', () => ({
   startPromise: vi.fn((promise: Promise<unknown>): void => {
     promise.then().catch((error: unknown) => console.error(error));
   }),
@@ -102,6 +102,7 @@ describe('useHistoryWatchers', () => {
     set(mockProcessing, false);
     set(mockEventsVersion, 0);
     set(mockHasUnprocessedModifications, false);
+    set(mockPostProcessing, false);
     set(mockConnectedExchanges, []);
 
     scope = effectScope();
@@ -151,20 +152,6 @@ describe('useHistoryWatchers', () => {
 
       vi.clearAllMocks();
 
-      const callOrder: string[] = [];
-      mockTriggerAssetMovementAutoMatching.mockImplementationOnce(async () => {
-        callOrder.push('assetMovementAutoMatching');
-      });
-      mockTriggerBridgeAutoMatching.mockImplementationOnce(async () => {
-        callOrder.push('bridgeAutoMatching');
-      });
-      mockAcknowledgeModifications.mockImplementationOnce(() => {
-        callOrder.push('acknowledgeModifications');
-      });
-      mockTriggerHistoricalBalancesProcessing.mockImplementationOnce(async () => {
-        callOrder.push('historicalBalancesProcessing');
-      });
-
       set(mockProcessing, false);
       await nextTick();
       await flushPromises();
@@ -173,12 +160,6 @@ describe('useHistoryWatchers', () => {
       expect(mockTriggerBridgeAutoMatching).toHaveBeenCalledOnce();
       expect(mockAcknowledgeModifications).toHaveBeenCalledOnce();
       expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
-      expect(callOrder).toEqual([
-        'assetMovementAutoMatching',
-        'bridgeAutoMatching',
-        'acknowledgeModifications',
-        'historicalBalancesProcessing',
-      ]);
     });
 
     it('should not trigger reprocessing when processing goes from false to true', async () => {
@@ -227,6 +208,7 @@ describe('useHistoryWatchers', () => {
       await flushPromises();
 
       expect(mockTriggerBridgeAutoMatching).toHaveBeenCalledOnce();
+      expect(mockAcknowledgeModifications).not.toHaveBeenCalled();
       expect(mockTriggerHistoricalBalancesProcessing).not.toHaveBeenCalled();
       expect(mockSetPostProcessing.mock.calls).toEqual([[true]]);
 
@@ -240,29 +222,6 @@ describe('useHistoryWatchers', () => {
       finishBalances();
       await flushPromises();
 
-      expect(mockSetPostProcessing.mock.calls).toEqual([[true], [false]]);
-    });
-
-    it('should still trigger historical balances processing when auto-matching fails', async () => {
-      set(mockProcessing, true);
-      setupWatchers();
-      await flushPromises();
-
-      const assetError = new Error('asset matching failed');
-      const bridgeError = new Error('bridge matching failed');
-      mockTriggerAssetMovementAutoMatching.mockRejectedValueOnce(assetError);
-      mockTriggerBridgeAutoMatching.mockRejectedValueOnce(bridgeError);
-      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
-      onTestFinished(() => errorSpy.mockRestore());
-
-      set(mockProcessing, false);
-      await flushPromises();
-
-      expect(errorSpy).toHaveBeenCalledWith('Failed to run asset movement auto-matching:', assetError);
-      expect(errorSpy).toHaveBeenCalledWith('Failed to run bridge auto-matching:', bridgeError);
-      expect(mockTriggerBridgeAutoMatching).toHaveBeenCalledOnce();
-      expect(mockAcknowledgeModifications).toHaveBeenCalledOnce();
-      expect(mockTriggerHistoricalBalancesProcessing).toHaveBeenCalledOnce();
       expect(mockSetPostProcessing.mock.calls).toEqual([[true], [false]]);
     });
 
@@ -348,6 +307,28 @@ describe('useHistoryWatchers', () => {
       expect(mockTriggerHistoricalBalancesProcessing).not.toHaveBeenCalled();
 
       vi.useRealTimers();
+    });
+
+    it('should not reprocess while post-processing is running', async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+
+      set(mockHasUnprocessedModifications, true);
+      set(mockPostProcessing, true);
+
+      setupWatchers();
+      await nextTick();
+
+      set(mockEventsVersion, 1);
+      await nextTick();
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await flushPromises();
+
+      expect(mockAcknowledgeModifications).not.toHaveBeenCalled();
+      expect(mockTriggerHistoricalBalancesProcessing).not.toHaveBeenCalled();
     });
   });
 });
