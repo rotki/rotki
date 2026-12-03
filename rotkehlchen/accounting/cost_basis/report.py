@@ -106,6 +106,11 @@ _BUILTIN_RULE_FREE_EVENT_TYPES: Final = frozenset((
     HistoryEventType.TRANSFER,
     HistoryEventType.EXCHANGE_TRANSFER,
 ))
+_RULE_IGNORED_ENTRY_TYPES: Final = frozenset((
+    HistoryBaseEntryType.ETH_BLOCK_EVENT,
+    HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
+    HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+))
 
 
 class CostBasisEventRow(NamedTuple):
@@ -359,6 +364,11 @@ def get_disposal_lots_and_amount(
     ):
         return lots_consumed, amount
 
+    if any('moved' in lot for lot in lots_consumed):
+        tagged_loss_lots = [lot for lot in lots_consumed if not lot.get('moved', False)]
+        tagged_amount = sum((FVal(lot['amount_consumed']) for lot in tagged_loss_lots), start=ZERO)
+        return tagged_loss_lots, tagged_amount if tagged_amount > ZERO else amount
+
     lot_metrics = [
         (lot, amt := FVal(lot['amount_consumed']), amt * FVal(lot['basis_per_unit']))
         for lot in lots_consumed
@@ -441,6 +451,8 @@ def includes_lot_disposals(
         realized_pnl: str | None,
         taxfree_pnl: str | None,
         basis_removed: str | None,
+        *,
+        is_swap_fee_override: bool = False,
 ) -> bool:
     """Whether a priced taxable spend row belongs in `lot_disposals.csv`.
 
@@ -448,10 +460,12 @@ def includes_lot_disposals(
     gain/loss (just like fiat fees) and are excluded unless swap-fee pricing overrode them
     to realize `-basis_removed`.
     """
-    if rule is None or rule.count_cost_basis_pnl:
+    if rule is None or rule.count_cost_basis_pnl or is_swap_fee_override:
         return True
     if proceeds is None or realized_pnl is None:
         return False
+    if not rule.taxable or not rule.count_entire_amount_spend:
+        return True
 
     event_proceeds = FVal(proceeds)
     event_basis = ZERO if basis_removed is None else FVal(basis_removed)
@@ -620,6 +634,21 @@ def _iter_summary_rows(
         )
 
 
+def _ignores_accounting_rule(row: _SummaryRow) -> bool:
+    """Whether `_CostBasisPass` ignores user accounting rules when processing `row`."""
+    return (
+        row.entry_type in _RULE_IGNORED_ENTRY_TYPES or
+        (
+            row.entry_type == HistoryBaseEntryType.ASSET_MOVEMENT_EVENT and
+            row.direction == CostBasisDirection.RECEIVE.value
+        ) or
+        (
+            row.asset == A_KFEE.identifier and
+            row.direction == CostBasisDirection.SPEND.value
+        )
+    )
+
+
 def _is_builtin_cost_basis_event(row: _SummaryRow) -> bool:
     """Whether an event without a matching rule is handled by built-in cost-basis mechanics."""
     return (
@@ -634,7 +663,7 @@ def _is_companion_leg_candidate(
         *,
         include_fees_in_cost_basis: bool,
 ) -> bool:
-    """Whether an unruled row matches a swap or basis-transfer companion-leg shape."""
+    """Whether an unruled row matches a swap companion-leg shape."""
     if row.direction == CostBasisDirection.RECEIVE.value:
         return row.event_subtype not in NON_PAIR_RECEIVE_SUBTYPES
     return (
@@ -649,48 +678,43 @@ def _is_companion_candidate_covered(
         group_id: str,
         direction: str,
         event_type: HistoryEventType,
-        ruled_groups: set[str],
         ruled_swap_types_by_group: Mapping[str, set[HistoryEventType]],
 ) -> bool:
     if direction == CostBasisDirection.RECEIVE.value:
-        return group_id in ruled_groups
+        return group_id in ruled_swap_types_by_group
     return event_type in ruled_swap_types_by_group.get(group_id, ())
 
 
-def _find_uncovered_companion_events(
+def _populate_swap_groups(
         read_cursor: DBCursor,
         rules: RuleResolver,
-        candidates: Sequence[tuple[int, str, str, HistoryEventType]],
-        ruled_groups: set[str],
+        group_ids: Sequence[str],
         ruled_swap_types_by_group: dict[str, set[HistoryEventType]],
-) -> set[int]:
-    """Return candidate companion-leg event IDs not covered by a sibling treatment rule."""
-    unresolved = [
-        candidate for candidate in candidates
-        if not _is_companion_candidate_covered(
-            group_id=candidate[1],
-            direction=candidate[2],
-            event_type=candidate[3],
-            ruled_groups=ruled_groups,
-            ruled_swap_types_by_group=ruled_swap_types_by_group,
-        )
-    ]
-    if len(unresolved) == 0:
-        return set()
-
-    unresolved_groups = sorted({group_id for _, group_id, _, _ in unresolved})
-    for chunk, placeholders in get_query_chunks(data=unresolved_groups):
-        for sib_id, sib_group, sib_type_raw, sib_subtype_raw, sib_cpt in read_cursor.execute(
-            'SELECT he.identifier, he.group_identifier, he.type, he.subtype, cei.counterparty '
+) -> None:
+    """Resolve `SWAP` event types from sibling `history_events` for `group_ids`."""
+    for chunk, placeholders in get_query_chunks(data=group_ids):
+        for (
+            sib_id,
+            sib_group,
+            sib_entry_type_raw,
+            sib_type_raw,
+            sib_subtype_raw,
+            sib_cpt,
+        ) in read_cursor.execute(
+            'SELECT he.identifier, he.group_identifier, he.entry_type, '
+            'he.type, he.subtype, cei.counterparty '
             'FROM history_events AS he '
             'LEFT JOIN chain_events_info AS cei ON cei.identifier = he.identifier '
             f'WHERE he.group_identifier IN ({placeholders})',
             chunk,
         ):
             try:
+                sib_entry_type = HistoryBaseEntryType.deserialize_from_db(sib_entry_type_raw)
                 sib_type = HistoryEventType.deserialize(sib_type_raw)
                 sib_subtype = HistoryEventSubType.deserialize(sib_subtype_raw)
             except ValueError:
+                continue
+            if sib_entry_type in _RULE_IGNORED_ENTRY_TYPES:
                 continue
             sib_rule_info = rules.resolve(
                 event_identifier=sib_id,
@@ -698,22 +722,11 @@ def _find_uncovered_companion_events(
                 event_subtype=sib_subtype,
                 counterparty=sib_cpt,
             )
-            if sib_rule_info is None or sib_rule_info.rule.accounting_treatment is None:
-                continue
-            ruled_groups.add(sib_group)
-            if sib_rule_info.rule.accounting_treatment == TxAccountingTreatment.SWAP:
+            if (
+                sib_rule_info is not None and
+                sib_rule_info.rule.accounting_treatment == TxAccountingTreatment.SWAP
+            ):
                 ruled_swap_types_by_group.setdefault(sib_group, set()).add(sib_type)
-
-    return {
-        event_id for event_id, group_id, direction, event_type in unresolved
-        if not _is_companion_candidate_covered(
-            group_id=group_id,
-            direction=direction,
-            event_type=event_type,
-            ruled_groups=ruled_groups,
-            ruled_swap_types_by_group=ruled_swap_types_by_group,
-        )
-    }
 
 
 def _count_open_data_issues(
@@ -856,9 +869,9 @@ def query_pnl_report_summary(
 
     rule_accumulators: dict[int, _RuleAccumulator] = {}
     unruled_event_ids: set[int] = set()
-    ruled_groups: set[str] = set()
     ruled_swap_types_by_group: dict[str, set[HistoryEventType]] = defaultdict(set)
     companion_leg_candidates: list[tuple[int, str, str, HistoryEventType]] = []
+    ambiguous_swap_fee_disposals: list[tuple[str, HistoryEventType, int]] = []
     active_buckets: set[tuple[str, str, str, str]] = set()
     active_bucket_prefixes: set[tuple[str, str, str]] = set()
     fiat_cache: dict[str, bool] = {}
@@ -899,16 +912,20 @@ def query_pnl_report_summary(
             active_buckets.add((row.location, normalized_label, normalized_protocol, row.asset))
             active_bucket_prefixes.add((row.location, normalized_label, normalized_protocol))
 
-            rule_info = rules.resolve(
-                event_identifier=row.event_id,
-                event_type=row.event_type,
-                event_subtype=row.event_subtype,
-                counterparty=row.counterparty,
+            rule_info = (
+                None if _ignores_accounting_rule(row)
+                else rules.resolve(
+                    event_identifier=row.event_id,
+                    event_type=row.event_type,
+                    event_subtype=row.event_subtype,
+                    counterparty=row.counterparty,
+                )
             )
-            if rule_info is not None and rule_info.rule.accounting_treatment is not None:
-                ruled_groups.add(row.group_identifier)
-                if rule_info.rule.accounting_treatment == TxAccountingTreatment.SWAP:
-                    ruled_swap_types_by_group[row.group_identifier].add(row.event_type)
+            if (
+                rule_info is not None and
+                rule_info.rule.accounting_treatment == TxAccountingTreatment.SWAP
+            ):
+                ruled_swap_types_by_group[row.group_identifier].add(row.event_type)
 
             if is_acquisition_or_transfer_row(row.is_taxable):
                 acquisitions_and_transfers_count += 1
@@ -999,18 +1016,7 @@ def query_pnl_report_summary(
                 taxfree_lots_count += sum(
                     1 for lot in disposal_lots if not lot.get('taxable', True)
                 )
-                if (
-                    not is_unpriced and
-                    row.proceeds_raw is not None and
-                    includes_lot_disposals(
-                        rule=rule,
-                        proceeds=row.proceeds_raw,
-                        realized_pnl=row.realized_pnl_raw,
-                        taxfree_pnl=row.taxfree_pnl_raw,
-                        basis_removed=row.basis_removed_raw,
-                    )
-                ):
-                    lot_disposals_count += len(disposal_lots)
+                if not is_unpriced and row.proceeds_raw is not None:
                     missing_remainder = (
                         ZERO if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT
                         else get_missing_lot_remainder(
@@ -1022,8 +1028,29 @@ def query_pnl_report_summary(
                             counts_cost_basis=True,
                         )
                     )
-                    if missing_remainder > ZERO:
-                        lot_disposals_count += 1
+                    event_disposal_rows = len(disposal_lots) + (
+                        1 if missing_remainder > ZERO else 0
+                    )
+                    if includes_lot_disposals(
+                        rule=rule,
+                        proceeds=row.proceeds_raw,
+                        realized_pnl=row.realized_pnl_raw,
+                        taxfree_pnl=row.taxfree_pnl_raw,
+                        basis_removed=str(row_basis_removed),
+                    ):
+                        lot_disposals_count += event_disposal_rows
+                    elif (
+                        not resolved_settings.include_fees_in_cost_basis and
+                        row.event_subtype == HistoryEventSubType.FEE and
+                        row.counterparty != CPT_GAS and
+                        event_disposal_rows > 0 and
+                        row_realized_pnl + row_taxfree_pnl == -row_basis_removed
+                    ):
+                        ambiguous_swap_fee_disposals.append((
+                            row.group_identifier,
+                            row.event_type,
+                            event_disposal_rows,
+                        ))
 
             category = classify_pnl_event_category(
                 direction=row.direction,
@@ -1053,14 +1080,46 @@ def query_pnl_report_summary(
             if rule_info is not None:
                 record_rule(rule_info, row.event_id, row_realized_pnl + row_taxfree_pnl)
 
-        if len(companion_leg_candidates) > 0:
-            unruled_event_ids.update(_find_uncovered_companion_events(
+        unresolved_companions = [
+            candidate for candidate in companion_leg_candidates
+            if not _is_companion_candidate_covered(
+                group_id=candidate[1],
+                direction=candidate[2],
+                event_type=candidate[3],
+                ruled_swap_types_by_group=ruled_swap_types_by_group,
+            )
+        ]
+        unresolved_fee_disposals: list[tuple[str, HistoryEventType, int]] = []
+        for group_id, event_type, event_disposal_rows in ambiguous_swap_fee_disposals:
+            if event_type in ruled_swap_types_by_group.get(group_id, ()):
+                lot_disposals_count += event_disposal_rows
+            else:
+                unresolved_fee_disposals.append((group_id, event_type, event_disposal_rows))
+
+        unresolved_groups = sorted({
+            *(group_id for _, group_id, _, _ in unresolved_companions),
+            *(group_id for group_id, _, _ in unresolved_fee_disposals),
+        })
+        if len(unresolved_groups) > 0:
+            _populate_swap_groups(
                 read_cursor=read_cursor,
                 rules=rules,
-                candidates=companion_leg_candidates,
-                ruled_groups=ruled_groups,
+                group_ids=unresolved_groups,
                 ruled_swap_types_by_group=ruled_swap_types_by_group,
-            ))
+            )
+
+        for event_id, group_id, direction, event_type in unresolved_companions:
+            if not _is_companion_candidate_covered(
+                group_id=group_id,
+                direction=direction,
+                event_type=event_type,
+                ruled_swap_types_by_group=ruled_swap_types_by_group,
+            ):
+                unruled_event_ids.add(event_id)
+
+        for group_id, event_type, event_disposal_rows in unresolved_fee_disposals:
+            if event_type in ruled_swap_types_by_group.get(group_id, ()):
+                lot_disposals_count += event_disposal_rows
 
         open_issues_total, issues_by_kind = _count_open_data_issues(
             read_cursor=read_cursor,

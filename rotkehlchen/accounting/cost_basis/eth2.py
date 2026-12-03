@@ -477,11 +477,23 @@ class Eth2StakingCostBasis:
                 taxable_loss = False
                 proceeds, spend_realized_pnl, spend_taxfree_pnl = None, ZERO, None
 
+            if loss_result is not None:
+                serialized_lots = [
+                    *(entry.serialize() for entry in loss_result.consumed),
+                    *({**entry.serialize(), 'moved': True} for entry in moved),
+                    *(
+                        {**entry.serialize(), 'moved': True}
+                        for entry in (drained.consumed if drained is not None else ())
+                    ),
+                ]
+            else:
+                serialized_lots = [entry.serialize() for entry in all_consumed]
+
             self._host.add_row(
                 event=event,
                 bucket=eth2_row_bucket,
                 direction=CostBasisDirection.SPEND,
-                lots_consumed=[entry.serialize() for entry in all_consumed],
+                lots_consumed=serialized_lots,
                 proceeds=proceeds,
                 realized_pnl=spend_realized_pnl,
                 taxfree_pnl=spend_taxfree_pnl,
