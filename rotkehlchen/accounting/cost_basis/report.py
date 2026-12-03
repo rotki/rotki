@@ -311,7 +311,6 @@ def classify_pnl_event_category(
         event_type: HistoryEventType,
         event_subtype: HistoryEventSubType,
         entry_type: HistoryBaseEntryType,
-        rule: BaseEventSettings | None,
 ) -> PnlEventCategory:
     """Deterministically classify a realized event_cost_basis row into a report category."""
     if direction == CostBasisDirection.RECEIVE.value:
@@ -322,10 +321,7 @@ def classify_pnl_event_category(
             return PnlEventCategory.STAKING_REWARD
         return PnlEventCategory.INCOME
 
-    if (
-        event_subtype == HistoryEventSubType.FEE or
-        (rule is not None and rule.count_entire_amount_spend)
-    ):
+    if event_subtype == HistoryEventSubType.FEE:
         return PnlEventCategory.FEE
 
     return PnlEventCategory.DISPOSAL
@@ -794,14 +790,36 @@ def _prepare_constrained_filter(
     return ' '.join(query_parts), bindings
 
 
+def _load_lot_lineage_buckets(
+        read_cursor: DBCursor,
+        consumed_lot_event_ids: set[int],
+) -> tuple[set[tuple[str, str, str, str]], set[tuple[str, str, str]]]:
+    """Load acquiring `(location, location_label, protocol, asset)` buckets for consumed lots."""
+    buckets: set[tuple[str, str, str, str]] = set()
+    prefixes: set[tuple[str, str, str]] = set()
+    for chunk, placeholders in get_query_chunks(data=list(consumed_lot_event_ids)):
+        for location, label, protocol, asset in read_cursor.execute(
+            'SELECT DISTINCT location, '
+            "COALESCE(location_label, ''), "
+            "COALESCE(protocol, ''), "
+            'asset '
+            f'FROM event_cost_basis WHERE event_identifier IN ({placeholders})',
+            chunk,
+        ):
+            buckets.add((location, label, protocol, asset))
+            prefixes.add((location, label, protocol))
+    return buckets, prefixes
+
+
 def _count_open_data_issues(
         read_cursor: DBCursor,
         filter_query: HistoryBaseEntryFilterQuery,
         prepared_conditions: tuple[list[str], list[str], list[Any]],
         active_buckets: set[tuple[str, str, str, str]],
         active_bucket_prefixes: set[tuple[str, str, str]],
+        consumed_lot_event_ids: set[int],
 ) -> tuple[int, dict[str, int]]:
-    """Count open data issues affecting buckets or events in the filtered query."""
+    """Count open data issues affecting buckets, lot-lineage buckets, or events in the query."""
     open_state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
     issue_clauses = [f'state IN ({open_state_placeholders})']
     issue_bindings: list[Any] = [*OPEN_ISSUE_STATES]
@@ -830,17 +848,25 @@ def _count_open_data_issues(
             issues: Sequence[_OpenIssueRow],
             buckets: set[tuple[str, str, str, str]],
             prefixes: set[tuple[str, str, str]],
+            event_ids: set[int] | None = None,
     ) -> list[_OpenIssueRow]:
         nonlocal open_issues_total
         remaining: list[_OpenIssueRow] = []
         for issue in issues:
-            if _matches_active_bucket(
-                issue.location,
-                issue.location_label,
-                issue.protocol,
-                issue.asset,
-                buckets,
-                prefixes,
+            if (
+                (
+                    event_ids is not None and
+                    issue.event_identifier is not None and
+                    issue.event_identifier in event_ids
+                ) or
+                _matches_active_bucket(
+                    location=issue.location,
+                    label=issue.location_label,
+                    protocol=issue.protocol,
+                    asset=issue.asset,
+                    buckets=buckets,
+                    prefixes=prefixes,
+                )
             ):
                 issues_by_kind[issue.kind] += 1
                 open_issues_total += 1
@@ -850,6 +876,19 @@ def _count_open_data_issues(
 
     if not (unmatched := record_bucket_matches(open_issues, active_buckets, active_bucket_prefixes)):  # noqa: E501
         return open_issues_total, dict(issues_by_kind)
+
+    if len(consumed_lot_event_ids) > 0:
+        lineage_buckets, lineage_prefixes = _load_lot_lineage_buckets(
+            read_cursor=read_cursor,
+            consumed_lot_event_ids=consumed_lot_event_ids,
+        )
+        if not (unmatched := record_bucket_matches(
+            issues=unmatched,
+            buckets=lineage_buckets,
+            prefixes=lineage_prefixes,
+            event_ids=consumed_lot_event_ids,
+        )):
+            return open_issues_total, dict(issues_by_kind)
 
     candidate_event_ids = list({
         issue.event_identifier for issue in unmatched if issue.event_identifier is not None
@@ -963,6 +1002,7 @@ class _SummaryAggregator:
     ambiguous_swap_fee_disposals: list[_AmbiguousSwapFeeDisposal] = field(default_factory=list)
     active_buckets: set[tuple[str, str, str, str]] = field(default_factory=set)
     active_bucket_prefixes: set[tuple[str, str, str]] = field(default_factory=set)
+    consumed_lot_event_ids: set[int] = field(default_factory=set)
     fiat_cache: dict[str, bool] = field(default_factory=dict)
 
     def record_rule(
@@ -982,6 +1022,19 @@ class _SummaryAggregator:
         normalized_protocol = row.protocol or ''
         self.active_buckets.add((row.location, normalized_label, normalized_protocol, row.asset))
         self.active_bucket_prefixes.add((row.location, normalized_label, normalized_protocol))
+
+        consumed_lots: list[dict[str, Any]]
+        if isinstance(row.lots_consumed_or_json, list):
+            consumed_lots = row.lots_consumed_or_json
+        elif row.lots_consumed_or_json:
+            consumed_lots = json.loads(row.lots_consumed_or_json)
+        else:
+            consumed_lots = []
+
+        for lot in consumed_lots:
+            lot_id = lot.get('lot_id')
+            if isinstance(lot_id, str) and lot_id.isascii() and lot_id.isdigit():
+                self.consumed_lot_event_ids.add(int(lot_id))
 
         rule_info = (
             None if _ignores_accounting_rule(row)
@@ -1003,7 +1056,7 @@ class _SummaryAggregator:
             self._process_non_taxable_row(row, rule_info)
             return
 
-        self._process_taxable_row(row, rule_info)
+        self._process_taxable_row(row, rule_info, consumed_lots)
 
     def _process_non_taxable_row(
             self,
@@ -1072,6 +1125,7 @@ class _SummaryAggregator:
             self,
             row: _SummaryRow,
             rule: BaseEventSettings | None,
+            consumed_lots: list[dict[str, Any]],
             row_proceeds: FVal,
             row_realized_pnl: FVal,
             row_taxfree_pnl: FVal,
@@ -1079,12 +1133,6 @@ class _SummaryAggregator:
             *,
             is_unpriced: bool,
     ) -> FVal:
-        if isinstance(row.lots_consumed_or_json, list):
-            consumed_lots = row.lots_consumed_or_json
-        else:
-            consumed_lots = (
-                json.loads(row.lots_consumed_or_json) if row.lots_consumed_or_json else []
-            )
         event_amount = _to_fval(row.amount_or_raw)
         disposal_lots, _ = get_disposal_lots_and_amount(
             entry_type=row.entry_type,
@@ -1145,6 +1193,7 @@ class _SummaryAggregator:
             self,
             row: _SummaryRow,
             rule_info: RuleInformation | None,
+            consumed_lots: list[dict[str, Any]],
     ) -> None:
         self.pnl_events_count += 1
         is_unpriced = row.realized_pnl_raw is None
@@ -1171,6 +1220,7 @@ class _SummaryAggregator:
             row_basis_removed = self._process_taxable_spend(
                 row=row,
                 rule=rule,
+                consumed_lots=consumed_lots,
                 row_proceeds=row_proceeds,
                 row_realized_pnl=row_realized_pnl,
                 row_taxfree_pnl=row_taxfree_pnl,
@@ -1183,7 +1233,6 @@ class _SummaryAggregator:
             event_type=row.event_type,
             event_subtype=row.event_subtype,
             entry_type=row.entry_type,
-            rule=rule,
         )
         month_key = _month_key_utc(row.timestamp_ms)
         for acc in (
@@ -1433,6 +1482,7 @@ def query_pnl_report_summary(
             prepared_conditions=prepared_conditions,
             active_buckets=agg.active_buckets,
             active_bucket_prefixes=agg.active_bucket_prefixes,
+            consumed_lot_event_ids=agg.consumed_lot_event_ids,
         )
 
     return _build_summary_response(

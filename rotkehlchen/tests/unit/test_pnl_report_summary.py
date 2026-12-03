@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 import pytest
 
 from rotkehlchen.accounting.cost_basis.lots import CostBasisDirection
+from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_realized_pnl
 from rotkehlchen.accounting.cost_basis.report import (
     DEFAULT_PNL_EXPORT_FILES,
     RULES_AND_SETTINGS_STATIC_ROWS,
@@ -58,7 +59,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
-from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.types import (
     BTCAddress,
     CostBasisMethod,
@@ -91,11 +92,6 @@ _C = PnlEventCategory
 _DISPOSAL_RULE: Final = BaseEventSettings(
     taxable=True,
     count_entire_amount_spend=False,
-    count_cost_basis_pnl=True,
-)
-_FEE_RULE: Final = BaseEventSettings(
-    taxable=True,
-    count_entire_amount_spend=True,
     count_cost_basis_pnl=True,
 )
 _EXPENSE_ONLY_RULE: Final = BaseEventSettings(
@@ -285,17 +281,18 @@ def _assert_breakdowns_reconcile(summary: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
-    ('direction', 'event_type', 'event_subtype', 'entry_type', 'rule', 'expected'),
+    ('direction', 'event_type', 'event_subtype', 'entry_type', 'expected'),
     [
-        (_D.RECEIVE, _T.STAKING, _S.REWARD, _E.HISTORY_EVENT, None, _C.STAKING_REWARD),
-        (_D.RECEIVE, _T.RECEIVE, _S.BLOCK_PRODUCTION, _E.ETH_BLOCK_EVENT, None, _C.STAKING_REWARD),
-        (_D.RECEIVE, _T.STAKING, _S.REWARD, _E.ETH_WITHDRAWAL_EVENT, None, _C.STAKING_REWARD),
-        (_D.RECEIVE, _T.RECEIVE, _S.AIRDROP, _E.EVM_EVENT, None, _C.INCOME),
-        (_D.SPEND, _T.SPEND, _S.FEE, _E.EVM_EVENT, _DISPOSAL_RULE, _C.FEE),
-        (_D.SPEND, _T.SPEND, _S.NONE, _E.EVM_EVENT, _FEE_RULE, _C.FEE),
-        (_D.SPEND, _T.TRADE, _S.SPEND, _E.EVM_EVENT, _DISPOSAL_RULE, _C.DISPOSAL),
-        (_D.SPEND, _T.STAKING, _S.REMOVE_ASSET, _E.ETH_WITHDRAWAL_EVENT, None, _C.DISPOSAL),
-        (_D.SPEND, _T.SPEND, _S.NONE, _E.EVM_EVENT, None, _C.DISPOSAL),
+        (_D.RECEIVE, _T.STAKING, _S.REWARD, _E.HISTORY_EVENT, _C.STAKING_REWARD),
+        (_D.RECEIVE, _T.RECEIVE, _S.BLOCK_PRODUCTION, _E.ETH_BLOCK_EVENT, _C.STAKING_REWARD),
+        (_D.RECEIVE, _T.STAKING, _S.REWARD, _E.ETH_WITHDRAWAL_EVENT, _C.STAKING_REWARD),
+        (_D.RECEIVE, _T.RECEIVE, _S.AIRDROP, _E.EVM_EVENT, _C.INCOME),
+        (_D.SPEND, _T.SPEND, _S.FEE, _E.EVM_EVENT, _C.FEE),
+        (_D.SPEND, _T.TRADE, _S.FEE, _E.EVM_EVENT, _C.FEE),
+        (_D.SPEND, _T.WITHDRAWAL, _S.FEE, _E.ASSET_MOVEMENT_EVENT, _C.FEE),
+        (_D.SPEND, _T.TRADE, _S.SPEND, _E.EVM_EVENT, _C.DISPOSAL),
+        (_D.SPEND, _T.STAKING, _S.REMOVE_ASSET, _E.ETH_WITHDRAWAL_EVENT, _C.DISPOSAL),
+        (_D.SPEND, _T.SPEND, _S.NONE, _E.EVM_EVENT, _C.DISPOSAL),
     ],
 )
 def test_classify_pnl_event_category(
@@ -303,7 +300,6 @@ def test_classify_pnl_event_category(
         event_type: HistoryEventType,
         event_subtype: HistoryEventSubType,
         entry_type: HistoryBaseEntryType,
-        rule: BaseEventSettings | None,
         expected: PnlEventCategory,
 ) -> None:
     assert classify_pnl_event_category(
@@ -311,7 +307,6 @@ def test_classify_pnl_event_category(
         event_type=event_type,
         event_subtype=event_subtype,
         entry_type=entry_type,
-        rule=rule,
     ) == expected
 
 
@@ -2400,4 +2395,234 @@ def test_summary_mixed_long_term_and_short_term_single_disposal(database: DBHand
     assert summary['totals']['lots_consumed_count'] == 2
     assert summary['totals']['taxfree_lots_count'] == 1
     assert summary['export_counts']['lot_disposals'] == 2
+    _assert_breakdowns_reconcile(summary)
+
+
+def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHandler) -> None:
+    """Open issues on an acquiring bucket surface when its lot is transferred across owned
+    addresses (single- or multi-hop) and disposed of in a later report period, while unrelated
+    buckets stay excluded."""
+    addr3 = make_evm_address()
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=addr3),
+            ],
+        )
+
+    def query_historical_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        if from_asset == A_ETH and timestamp == TS_2023_JUN:
+            raise NoPriceForGivenTimestamp(
+                from_asset=from_asset,
+                to_asset=to_asset,
+                time=timestamp,
+            )
+        return Price(FVal('2000'))
+
+    run_cost_basis(
+        database=database,
+        events=[
+            # 2023: TEST_ADDR1 receives 2 ETH with no price -> missing_price issue + zero-basis lot
+            make_evm_event(
+                timestamp=TS_2023_JUN,
+                event_type=HistoryEventType.RECEIVE,
+                amount='2',
+                location_label=TEST_ADDR1,
+            ),
+            # 2023: internal transfer 1 ETH TEST_ADDR1 -> TEST_ADDR2
+            make_evm_event(
+                timestamp=Timestamp(TS_2023_JUN + 60),
+                event_type=HistoryEventType.TRANSFER,
+                amount='1',
+                location_label=TEST_ADDR1,
+                address=TEST_ADDR2,
+            ),
+            # 2023: multi-hop internal transfer 1 ETH TEST_ADDR1 -> TEST_ADDR2 -> addr3
+            make_evm_event(
+                timestamp=Timestamp(TS_2023_JUN + 120),
+                event_type=HistoryEventType.TRANSFER,
+                amount='1',
+                location_label=TEST_ADDR1,
+                address=TEST_ADDR2,
+            ),
+            make_evm_event(
+                timestamp=Timestamp(TS_2023_JUN + 180),
+                event_type=HistoryEventType.TRANSFER,
+                amount='1',
+                location_label=TEST_ADDR2,
+                address=addr3,
+            ),
+            # 2024: TEST_ADDR2 spends 1 ETH (single-hop lineage from TEST_ADDR1)
+            make_evm_event(
+                timestamp=TS_2024_JUN,
+                event_type=HistoryEventType.SPEND,
+                amount='1',
+                location_label=TEST_ADDR2,
+            ),
+            # 2025: addr3 spends 1 ETH (multi-hop lineage from TEST_ADDR1)
+            make_evm_event(
+                timestamp=TS_2025_JAN,
+                event_type=HistoryEventType.SPEND,
+                amount='1',
+                location_label=addr3,
+            ),
+        ],
+        price_map=query_historical_price,
+    )
+
+    # Unrelated issue on a different asset/chain must stay excluded
+    _insert_issues(
+        database=database,
+        specs=[{
+            'kind': IssueKind.NEGATIVE_BALANCE,
+            'location': LOCATION_OPTIMISM,
+            'location_label': TEST_ADDR1,
+            'asset': A_BTC.identifier,
+            'ts_start': TS_2023_JUN,
+        }],
+    )
+
+    # 2024 report: single-hop disposal on TEST_ADDR2 surfaces TEST_ADDR1's missing_price issue
+    filter_2024 = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(TS_2024_JUN - 3600),
+        to_ts=Timestamp(TS_2024_JUN + 3600),
+    )
+    summary_2024 = query_pnl_report_summary(database=database, filter_query=filter_2024)
+    assert_preloaded_parity(database, filter_2024, summary_2024)
+    assert summary_2024['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+
+    # Parity with query_realized_pnl on the same ETH/Ethereum scope
+    eth_2024 = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(TS_2024_JUN - 3600),
+        to_ts=Timestamp(TS_2024_JUN + 3600),
+        assets=(A_ETH,),
+        location=LOCATION_ETHEREUM,
+    )
+    realized_2024 = query_realized_pnl(
+        database=database,
+        filter_query=eth_2024,
+        group_by=RealizedPnlGroupBy.ASSET,
+    )
+    assert realized_2024['report_readiness']['ready'] is False
+    assert realized_2024['report_readiness']['open_issues_count'] == 1
+    assert (
+        query_pnl_report_summary(
+            database=database,
+            filter_query=eth_2024,
+        )['health']['open_data_issues'] ==
+        {'total': 1, 'by_kind': {IssueKind.MISSING_PRICE.value: 1}}
+    )
+
+    # Bucket-level (event_identifier=None) issue on the acquiring bucket also surfaces via lineage
+    _insert_issues(
+        database=database,
+        specs=[{
+            'kind': IssueKind.NEGATIVE_BALANCE,
+            'location': LOCATION_ETHEREUM,
+            'location_label': TEST_ADDR1,
+            'asset': A_ETH.identifier,
+            'ts_start': TS_2023_JUN,
+        }],
+    )
+
+    # 2025 report: multi-hop disposal on addr3 surfaces both TEST_ADDR1 issues
+    filter_2025 = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
+    summary_2025 = query_pnl_report_summary(database=database, filter_query=filter_2025)
+    assert_preloaded_parity(database, filter_2025, summary_2025)
+    assert summary_2025['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {
+            IssueKind.MISSING_PRICE.value: 1,
+            IssueKind.NEGATIVE_BALANCE.value: 1,
+        },
+    }
+
+
+def test_summary_default_spend_rule_stays_disposal_while_fee_subtypes_classify_as_fee(
+        database: DBHandler,
+) -> None:
+    """Default-style `spend/none` rules with `count_entire_amount_spend=True` and
+    `count_cost_basis_pnl=True` keep plain spends in `disposal` (`disposals_taxable_pnl`), while
+    `HistoryEventSubType.FEE` spends and asset-movement fees classify as `fee`."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=True,
+    )
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=True,
+    )
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.FEE,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=True,
+    )
+
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='3'),
+            _kraken_movement(
+                ts=Timestamp(TS_2025_JAN - 600),
+                subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount='1',
+                group_id='kraken-dep-1',
+            ),
+            # Plain spend with default-style rule: basis=100, proceeds=200, realized_pnl=-100
+            make_evm_event(TS_2025_JAN, HistoryEventType.SPEND, amount='1'),
+            # Explicit SPEND/FEE: basis=100, proceeds=200, realized_pnl=-100
+            make_evm_event(
+                timestamp=Timestamp(TS_2025_JAN + 60),
+                event_type=HistoryEventType.SPEND,
+                amount='1',
+                event_subtype=HistoryEventSubType.FEE,
+            ),
+            # AssetMovement withdrawal fee: basis=100, proceeds=200, realized_pnl=-100
+            _kraken_movement(
+                ts=Timestamp(TS_2025_JAN + 120),
+                subtype=HistoryEventSubType.FEE,
+                asset=A_ETH,
+                amount='1',
+                group_id='kraken-wd-fee-1',
+            ),
+        ],
+        price_map=lambda _asset, _to, ts: Price(FVal('100') if ts < TS_2025_JAN else FVal('200')),
+    )
+
+    summary = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
+    )
+    assert summary['totals']['disposals_taxable_pnl'] == '-100'
+    assert summary['totals']['fees_taxable_pnl'] == '-200'
+    assert summary['totals']['taxable_pnl'] == '-300'
+    assert summary['insights']['deductible_fees'] == '-200'
+    by_category = {row['key']: row for row in summary['breakdowns']['by_category']}
+    assert set(by_category.keys()) == {'disposal', 'fee'}
+    assert by_category['disposal']['num_events'] == 1
+    assert by_category['disposal']['realized_pnl'] == '-100'
+    assert by_category['fee']['num_events'] == 2
+    assert by_category['fee']['realized_pnl'] == '-200'
     _assert_breakdowns_reconcile(summary)
