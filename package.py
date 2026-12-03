@@ -1040,7 +1040,7 @@ class FrontendBuilder:
         os.chdir(self.__frontend_directory)
         frontend_env = self.__env.get_frontend_env()
 
-        self.__restore_pnpm_dependencies(prebuilt=self.__prebuilt)
+        self.__restore_pnpm_dependencies()
         self.__ensure_backend_executable()
 
         sign_env = {}
@@ -1094,7 +1094,7 @@ class FrontendBuilder:
 
     @staticmethod
     @log_group('pnpm install')
-    def __restore_pnpm_dependencies(prebuilt: bool) -> None:
+    def __restore_pnpm_dependencies() -> None:
         node_version = subprocess.check_output(
             'node --version',
             shell=True,
@@ -1108,15 +1108,7 @@ class FrontendBuilder:
         logger.info(
             f'Restoring dependencies using Node.js {node_version} and pnpm@{pnpm_version}',
         )
-        command = 'pnpm install --frozen-lockfile'
-        if prebuilt:
-            # Packaging a prebuilt frontend needs only electron-builder and what the app and its
-            # config import, so skip dev-proxy, and skip the install scripts: the app's postinstall
-            # rebuilds native modules that electron-builder rebuilds again and copies a file the
-            # prebuilt dist already has, and electron's downloads a binary electron-builder does
-            # not use, since it fetches its own.
-            command += ' --filter "rotki..." --ignore-scripts'
-        ret_code = subprocess.call(command, shell=True)
+        ret_code = subprocess.call('pnpm install --frozen-lockfile', shell=True)
         if ret_code != 0:
             logger.error('pnpm install failed')
             sys.exit(1)
