@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.lots import BucketLots
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -21,6 +22,7 @@ from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingSt
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EvmEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.settings import DBSettings
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -28,10 +30,12 @@ from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
 from rotkehlchen.serialization.deserialize import deserialize_evm_tx_hash
+from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
     ChainID,
     ChecksumEvmAddress,
+    CostBasisMethod,
     EvmTransaction,
     Timestamp,
     TimestampMS,
@@ -260,3 +264,101 @@ def test_events_filter_query_construction(benchmark: Callable) -> None:
         return filter_query.prepare()
 
     benchmark(build)
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize(
+    'method',
+    [CostBasisMethod.FIFO, CostBasisMethod.LIFO, CostBasisMethod.HIFO],
+    ids=['fifo', 'lifo', 'hifo'],
+)
+def test_bucket_lots_spend_and_basis_remaining(
+        benchmark: Callable,
+        method: CostBasisMethod,
+) -> None:
+    """DCA/staking lot tracking hot path: obtains, spends, transfers, and basis_remaining().
+
+    Exercises incremental `_total_amount`/`_total_basis` tracking and integer heap ordering
+    across 1,000 open lots and 500 spends/transfers.
+    """
+    settings = DBSettings(cost_basis_method=method, taxfree_after_period=31_536_000)
+    base_ts = 1_700_000_000
+    obtain_specs = [
+        (
+            f'lot_{idx}',
+            FVal(f'0.{(idx % 90) + 10:02d}'),
+            FVal(f'{1500 + (idx % 200) * 10}.00'),
+            Timestamp(base_ts + idx * 3600),
+        )
+        for idx in range(1_000)
+    ]
+    spend_base_ts = base_ts + 1_000 * 3600
+    spend_specs = [
+        (FVal(f'0.{(idx % 20) + 5:02d}'), Timestamp(spend_base_ts + idx * 1800))
+        for idx in range(500)
+    ]
+
+    def run() -> FVal:
+        lots: BucketLots[str] = BucketLots(settings=settings)
+        b0, b1 = 'main', 'staking'
+        for lot_id, amount, rate, ts in obtain_specs:
+            lots.obtain(
+                bucket=b0,
+                lot_id=lot_id,
+                amount=amount,
+                basis_per_unit=rate,
+                timestamp=ts,
+            )
+        for idx, (spend_amt, ts) in enumerate(spend_specs):
+            lots.spend(bucket=b0, asset=A_ETH, amount=spend_amt, timestamp=ts)
+            lots.basis_remaining(b0)
+            if idx % 10 == 0:
+                lots.amount_remaining(b0)
+                lots.transfer(source=b0, destination=b1, asset=A_ETH, amount=FVal('0.05'))
+            if idx % 25 == 24:
+                moved = lots.extract(source=b1, asset=A_ETH, amount=FVal('0.03'))
+                lots.deposit_lots(destination=b0, moved=moved)
+        return lots.basis_remaining(b0) + lots.basis_remaining(b1)
+
+    result = benchmark(run)
+    assert result > 0
+
+
+@pytest.mark.benchmark
+def test_history_events_db_deserialization(benchmark: Callable, database: DBHandler) -> None:
+    """Read-path deserialization of history events from SQLite (`get_history_events_internal`)."""
+    db = DBHistoryEvents(database)
+    events = _make_events()
+    with database.user_write() as write_cursor:
+        for event in events:
+            db.add_history_event(write_cursor=write_cursor, event=event)
+
+    filter_query = EvmEventFilterQuery.make()
+
+    def run() -> int:
+        with database.conn.read_ctx() as cursor:
+            loaded = db.get_history_events_internal(cursor=cursor, filter_query=filter_query)
+        return len(loaded)
+
+    assert benchmark(run) == N_EVENTS
+
+
+@pytest.mark.benchmark
+@pytest.mark.accounting_update
+def test_historical_balances_processing(benchmark: Callable, database: DBHandler) -> None:
+    """Historical balance bucket processing over `N_EVENTS` persisted events."""
+    db = DBHistoryEvents(database)
+    events = _make_events()
+    with database.user_write() as write_cursor:
+        for event in events:
+            db.add_history_event(write_cursor=write_cursor, event=event)
+
+    def run() -> bool:
+        return process_historical_balances(
+            database=database,
+            msg_aggregator=database.msg_aggregator,
+            from_ts=TimestampMS(0),
+            notify_completion=False,
+        )
+
+    assert benchmark(run) is True
