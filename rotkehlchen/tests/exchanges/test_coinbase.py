@@ -572,6 +572,15 @@ def test_coinbase_query_history_events(
             'reference': 'id1',
         },
     ), AssetMovement(
+        identifier=2,
+        group_identifier='157b922cd6b7d3be91d0d3c2e197153dfb91dd9f8d2507eb83b9e3d477a5e6fd',
+        location=Location.COINBASE,
+        location_label=coinbase.name,
+        event_subtype=HistoryEventSubType.FEE,
+        timestamp=TimestampMS(1566726126000),
+        asset=A_ETH,
+        amount=FVal('0.00021'),
+    ), AssetMovement(
         identifier=3,
         group_identifier='af84752f7e7bcdd99c91dd856a117086df6205e26f0c8f6e530dfd5f3ff5add1',
         location=Location.COINBASE,
@@ -584,15 +593,6 @@ def test_coinbase_query_history_events(
             'address': '0x6dcD6449dbCa615e40d696328209686eA95327b2',
             'reference': 'id2',
         },
-    ), AssetMovement(
-        identifier=2,
-        group_identifier='157b922cd6b7d3be91d0d3c2e197153dfb91dd9f8d2507eb83b9e3d477a5e6fd',
-        location=Location.COINBASE,
-        location_label=coinbase.name,
-        event_subtype=HistoryEventSubType.FEE,
-        timestamp=TimestampMS(1566726126000),
-        asset=A_ETH,
-        amount=FVal('0.00021'),
     ), SwapEvent(
         identifier=10,
         timestamp=TimestampMS(1569366095000),
