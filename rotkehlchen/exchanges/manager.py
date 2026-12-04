@@ -7,6 +7,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.api.websockets.typedefs import HistoryEventsStep
+from rotkehlchen.concurrency import CancellationToken, Task, result_of
 from rotkehlchen.db.constants import (
     BINANCE_MARKETS_KEY,
     KRAKEN_ACCOUNT_TYPE_KEY,
@@ -51,6 +52,9 @@ log = RotkehlchenLogsAdapter(logger)
 # How long an edit waits for a running balance or history query of a regional exchange
 # before giving up. A history query can run for minutes, far longer than an API request.
 REGIONAL_EDIT_LOCK_TIMEOUT: Final = 5
+# Leave time to return the result before the frontend's 30-second request timeout.
+REGIONAL_EDIT_TIMEOUT: Final = 25
+REGIONAL_EDIT_TIMEOUT_MESSAGE: Final = 'Exchange edit timed out. Try again.'
 
 
 class ExchangeManager:
@@ -126,13 +130,16 @@ class ExchangeManager:
         if not exchangeobj:
             return False, f'Could not find {location!s} exchange {name} for editing'
 
+        deadline = None
         # Keep a regional edit from switching endpoints during a balance or history query.
         with ExitStack() as locks:
             if isinstance(exchangeobj, ExchangeWithRegion):
-                deadline = time.monotonic() + REGIONAL_EDIT_LOCK_TIMEOUT
+                start = time.monotonic()
+                deadline = start + REGIONAL_EDIT_TIMEOUT
+                lock_deadline = min(deadline, start + REGIONAL_EDIT_LOCK_TIMEOUT)
                 for query in ('query_history_events', 'requery_exchange_history_events', 'query_balances'):  # noqa: E501
                     lock = exchangeobj.get_query_lock(function_sig_key(query, False, False))
-                    if not lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                    if not lock.acquire(timeout=max(0, lock_deadline - time.monotonic())):
                         return False, (
                             f'{location!s} exchange {name} is being queried. '
                             'Try again once the query finishes'
@@ -148,11 +155,12 @@ class ExchangeManager:
                 passphrase=passphrase,
             )
             if isinstance(exchangeobj, ExchangeWithRegion):
+                assert deadline is not None
                 valid, msg = self._validate_regional_exchange_edit(
-                    exchangeobj, credentials, region,
+                    exchangeobj, credentials, region, deadline,
                 )
                 if not valid:
-                    return False, f'New credentials are invalid. {msg}'
+                    return False, msg
             else:
                 if exchangeobj.edit_exchange_credentials(credentials):
                     valid = False
@@ -182,6 +190,8 @@ class ExchangeManager:
                     return False, f'Could not find {location!s} exchange {name} for editing'
                 try:
                     with self.database.user_write() as cursor:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise InputError(REGIONAL_EDIT_TIMEOUT_MESSAGE)
                         self.database.edit_exchange(
                             cursor,
                             name=name,
@@ -196,6 +206,8 @@ class ExchangeManager:
                             binance_selected_trade_pairs=binance_selected_trade_pairs,
                             region=region,
                         )
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise InputError(REGIONAL_EDIT_TIMEOUT_MESSAGE)
                 except InputError as e:
                     if not isinstance(exchangeobj, ExchangeWithRegion):
                         exchangeobj.reset_to_db_credentials()
@@ -216,6 +228,7 @@ class ExchangeManager:
             exchange: ExchangeWithRegion,
             credentials: ExchangeAuthCredentials,
             region: ExchangeRegion | None,
+            deadline: float,
     ) -> tuple[bool, str]:
         effective_region = exchange.region if region is None else region
         if effective_region == exchange.region and all(value is None for value in credentials):
@@ -239,11 +252,29 @@ class ExchangeManager:
             reuse_existing=False,
             region=effective_region,
         )
-        with candidate.session:
+
+        def validate() -> tuple[bool, str]:
             try:
                 return candidate.validate_api_key()
             except (RemoteError, ValueError) as e:
                 return False, str(e)
+            finally:
+                candidate.session.close()
+
+        # Only the caller can persist the edit. A request still blocked in network I/O
+        # after the deadline can finish on the candidate without touching the live exchange.
+        validation = Task(
+            name='validate_regional_exchange_edit',
+            target=validate,
+            token=CancellationToken(),
+        ).start()
+        validation.join(timeout=max(0, deadline - time.monotonic()))
+        if not validation.dead or time.monotonic() >= deadline:
+            validation.request_cancellation(REGIONAL_EDIT_TIMEOUT_MESSAGE)
+            return False, REGIONAL_EDIT_TIMEOUT_MESSAGE
+
+        valid, msg = result_of(validation)
+        return (True, '') if valid else (False, f'New credentials are invalid. {msg}')
 
     def delete_exchange(self, name: str, location: Location) -> tuple[bool, str]:
         """

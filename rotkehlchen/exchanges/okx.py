@@ -111,7 +111,8 @@ class Okx(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
         if credentials.api_key is not None:
             self.session.headers.update({'OK-ACCESS-KEY': self.api_key})
         if credentials.passphrase is not None:
-            self.session.headers.update({'OK-ACCESS-PASSPHRASE': credentials.passphrase})
+            self.passphrase = credentials.passphrase
+            self.session.headers.update({'OK-ACCESS-PASSPHRASE': self.passphrase})
         return changed
 
     def _generate_signature(
