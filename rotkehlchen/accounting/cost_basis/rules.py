@@ -1,6 +1,7 @@
 """Accounting rule lookup shared by cost basis processing and realized PnL reads."""
 from typing import TYPE_CHECKING
 
+from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
@@ -31,6 +32,13 @@ class CostBasisRules:
                 self._by_type[rule_info.event_key] = rule_info
             elif rule_info.event_ids is not None:
                 self._by_event.update(dict.fromkeys(rule_info.event_ids, rule_info))
+
+    def has_swap_rules(self) -> bool:
+        return any(
+            info.rule.accounting_treatment == TxAccountingTreatment.SWAP
+            for rules in (self._by_type.values(), self._by_event.values())
+            for info in rules
+        )
 
     def get(self, event: HistoryBaseEntry) -> BaseEventSettings | None:
         """The rule of the event itself, else of its type and counterparty, else of its type."""

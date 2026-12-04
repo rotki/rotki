@@ -18,9 +18,11 @@ from rotkehlchen.accounting.cost_basis.base import (
 )
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.fval import FVal
-from rotkehlchen.types import Price, Timestamp
+from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
@@ -28,6 +30,12 @@ if TYPE_CHECKING:
 
 # RECEIVE rows have no consumed lots. The JSON column can instead hold acquisition metadata.
 BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
+# Stored on the first consumed-lot entry when an ACB spend empties the pool.
+ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'
+# Spend events that funded an internal ACB pool, which has no rows of its own.
+ACB_SOURCE_EVENT_IDS: Final = 'acb_source_event_ids'
+# Stored on the first spend-list entry for a swap fee, even when it consumes no lots.
+SWAP_OUT_EVENT_ID: Final = 'swap_out_event_id'
 
 
 class BasisSource(StrEnum):
@@ -119,6 +127,7 @@ class BucketLots[K: Hashable]:
         self._buckets: dict[K, BaseCostBasisMethod] = {}
         self._total_amount: dict[K, FVal] = {}
         self._total_basis: dict[K, FVal] = {}
+        self._acb_sources: dict[K, set[int]] = {}
         self._next_order = 0
 
     def _get(self, bucket: K) -> BaseCostBasisMethod:
@@ -143,11 +152,16 @@ class BucketLots[K: Hashable]:
                 [str(manager.current_amount), str(manager.current_total_acb)]
                 if isinstance(manager, AverageCostBasisMethod) else None
             ),
+            **(
+                {'acb_sources': sorted(sources)}
+                if (sources := self._acb_sources.get(bucket)) else {}
+            ),
         }) for bucket, manager in self._buckets.items()]
 
     def restore_state(self, next_order: int, buckets: list[tuple[K, dict[str, Any]]]) -> None:
         """Replace the lots with ones serialized by `serialize_state`."""
         self._buckets, self._total_amount, self._total_basis, self._next_order = {}, {}, {}, next_order  # noqa: E501
+        self._acb_sources.clear()
         for bucket, state in buckets:
             manager = self._get(bucket)
             is_acb = isinstance(manager, AverageCostBasisMethod)
@@ -161,6 +175,8 @@ class BucketLots[K: Hashable]:
             if isinstance(manager, AverageCostBasisMethod):
                 manager.current_amount = FVal(state['acb'][0])
                 manager.current_total_acb = FVal(state['acb'][1])
+                if sources := state.get('acb_sources'):
+                    self._acb_sources[bucket] = set(sources)
             else:
                 self._total_amount[bucket] = total_amount
                 self._total_basis[bucket] = total_basis
@@ -239,7 +255,10 @@ class BucketLots[K: Hashable]:
             taxable=matched.taxable,
         ) for matched in info.matched_acquisitions if matched.amount > ZERO]
         covered = sum((entry.amount for entry in consumed), start=ZERO)
-        if not isinstance(manager, AverageCostBasisMethod) and covered > ZERO:
+        if isinstance(manager, AverageCostBasisMethod):
+            if manager.current_amount == ZERO:
+                self._acb_sources.pop(bucket, None)
+        elif covered > ZERO:
             if len(manager) == 0:
                 self._total_amount[bucket] = ZERO
                 self._total_basis[bucket] = ZERO
@@ -307,7 +326,10 @@ class BucketLots[K: Hashable]:
                 else:
                     basis_removed += rem_before * lot.rate - lot.remaining_amount * lot.rate
 
-        if not is_acb and amount_removed > ZERO:
+        if isinstance(manager, AverageCostBasisMethod):
+            if manager.current_amount == ZERO:
+                self._acb_sources.pop(source, None)
+        elif amount_removed > ZERO:
             if len(manager) == 0:
                 self._total_amount[source] = ZERO
                 self._total_basis[source] = ZERO
@@ -370,6 +392,15 @@ class BucketLots[K: Hashable]:
         self.deposit_lots(destination=destination, moved=moved, ratio=ratio)
         return moved
 
+    def add_acb_sources(self, bucket: K, event_ids: Iterable[int]) -> None:
+        """Record inputs to an internal ACB pool that cannot be reconstructed from rows."""
+        if self.settings.cost_basis_method == CostBasisMethod.ACB:
+            self._acb_sources.setdefault(bucket, set()).update(event_ids)
+
+    def acb_sources(self, bucket: K) -> tuple[int, ...]:
+        """Return the sources of the current pool, including lots already partly consumed."""
+        return tuple(sorted(self._acb_sources.get(bucket, ())))
+
     def basis_remaining(self, bucket: K) -> FVal:
         """The total basis of what the bucket still holds."""
         if (manager := self._buckets.get(bucket)) is None:
@@ -399,5 +430,6 @@ class BucketLots[K: Hashable]:
     def drop_bucket(self, bucket: K) -> None:
         """Unconditionally remove a bucket from the lot table."""
         self._buckets.pop(bucket, None)
+        self._acb_sources.pop(bucket, None)
         self._total_amount.pop(bucket, None)
         self._total_basis.pop(bucket, None)
