@@ -1,5 +1,6 @@
 import json
 import time
+import tracemalloc
 from contextlib import suppress
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
@@ -33,7 +34,7 @@ from rotkehlchen.db.filtering import (
     EvmEventFilterQuery,
     HistoryEventFilterQuery,
 )
-from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.history_events import HISTORY_EVENT_INSERT_CHUNK_SIZE, DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import (
@@ -71,6 +72,7 @@ from rotkehlchen.tests.utils.factories import (
     make_evm_tx_hash,
 )
 from rotkehlchen.types import (
+    BTCAddress,
     BTCTxId,
     ChainID,
     EvmTransaction,
@@ -2812,3 +2814,679 @@ def test_restore_preserves_user_edited_notes_on_bridge_leg_but_restores_external
             HistoryEventSubType.BRIDGE.serialize(),
             'User edited bridge deposit note',
         )
+
+
+def test_add_history_events_bulk_mixed_types_and_chunking(database: DBHandler) -> None:
+    """Bulk add_history_events inserts mixed HistoryBaseEntry subclasses across chunks,
+    populates every secondary table, and tracks modification once with the earliest timestamp."""
+    events_db = DBHistoryEvents(database)
+    user_addr = make_evm_address()
+    counterparty_addr = make_evm_address()
+    btc_counterparty = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'
+    evm_tx = make_evm_tx_hash()
+    deposit_tx = make_evm_tx_hash()
+    btc_tx = BTCTxId('ab' * 32)
+
+    events: list[HistoryBaseEntry] = [
+        HistoryEvent(
+            group_identifier='plain-group-1',
+            sequence_index=0,
+            timestamp=TimestampMS(1700000500000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=ONE,
+            notes='plain event',
+        ),
+        AssetMovement(
+            location=LOCATION_COINBASE,
+            event_subtype=HistoryEventSubType.SPEND,
+            timestamp=TimestampMS(1700000400000),
+            asset=A_USDC,
+            amount=FVal('10'),
+            unique_id='am-bulk-1',
+        ),
+        EvmEvent(
+            tx_ref=evm_tx,
+            sequence_index=1,
+            timestamp=TimestampMS(1700000100000),  # earliest timestamp in the batch
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_DAI,
+            amount=FVal('25'),
+            location_label=user_addr,
+            counterparty=CPT_AAVE_V3,
+            address=counterparty_addr,
+        ),
+        EthWithdrawalEvent(
+            validator_index=42,
+            timestamp=TimestampMS(1700000300000),
+            amount=FVal('0.5'),
+            withdrawal_address=user_addr,
+            is_exit=False,
+        ),
+        EthDepositEvent(
+            tx_ref=deposit_tx,
+            validator_index=77,
+            sequence_index=2,
+            timestamp=TimestampMS(1700000200000),
+            amount=FVal('32'),
+            depositor=user_addr,
+        ),
+        BitcoinEvent(
+            tx_ref=btc_tx,
+            sequence_index=0,
+            timestamp=TimestampMS(1700000600000),
+            location=LOCATION_BITCOIN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_BTC,
+            amount=ONE,
+            notes=f'Receive 1 BTC from {btc_counterparty}',
+        ),
+    ]
+
+    with (
+        patch('rotkehlchen.db.history_events.HISTORY_EVENT_INSERT_CHUNK_SIZE', 2),
+        patch.object(
+            events_db,
+            '_mark_events_modified',
+            wraps=events_db._mark_events_modified,
+        ) as mock_mark_modified,
+        database.user_write() as write_cursor,
+    ):
+        inserted = events_db.add_history_events(write_cursor=write_cursor, history=events)
+
+    assert inserted == len(events)
+    assert mock_mark_modified.call_count == 1
+    assert mock_mark_modified.call_args.kwargs['timestamp'] == TimestampMS(1700000100000)
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == len(events)
+        chain_rows = cursor.execute(
+            'SELECT h.group_identifier, c.tx_ref, c.counterparty, c.address '
+            'FROM chain_events_info c JOIN history_events h ON h.identifier = c.identifier '
+            'ORDER BY h.timestamp',
+        ).fetchall()
+        assert len(chain_rows) == 3  # EvmEvent, EthDepositEvent, BitcoinEvent
+        assert chain_rows[0][1:] == (bytes(evm_tx), CPT_AAVE_V3, counterparty_addr)
+        assert chain_rows[1][1] == bytes(deposit_tx)
+        assert chain_rows[2][1] == bytes.fromhex(btc_tx)
+
+        staking_rows = cursor.execute(
+            'SELECT validator_index, is_exit_or_blocknumber FROM eth_staking_events_info '
+            'ORDER BY validator_index',
+        ).fetchall()
+        assert staking_rows == [(42, 0), (77, 0)]
+
+        btc_addrs = cursor.execute(
+            'SELECT address FROM bitcoin_events_addresses',
+        ).fetchall()
+        assert btc_addrs == [(btc_counterparty,)]
+
+
+def test_add_history_events_duplicates_in_db_and_in_batch(database: DBHandler) -> None:
+    """In-DB and in-batch duplicates are skipped when update_existing=False (first wins)
+    and refreshed in order when update_existing=True, returning only newly inserted counts."""
+    events_db = DBHistoryEvents(database)
+    existing_event = HistoryEvent(
+        group_identifier='dup-group',
+        sequence_index=0,
+        timestamp=TimestampMS(1700000100000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+        notes='original db row',
+    )
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[existing_event],
+        ) == 1
+
+    # Batch with: (1) in-DB duplicate, (2) new event, (3) in-batch duplicate of the new event
+    in_db_dup = HistoryEvent(
+        group_identifier='dup-group',
+        sequence_index=0,
+        timestamp=TimestampMS(1700000100000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('2'),
+        notes='should be ignored when update_existing=False',
+    )
+    new_first = HistoryEvent(
+        group_identifier='dup-group',
+        sequence_index=1,
+        timestamp=TimestampMS(1700000200000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('3'),
+        notes='first in batch',
+    )
+    new_second_dup = HistoryEvent(
+        group_identifier='dup-group',
+        sequence_index=1,
+        timestamp=TimestampMS(1700000200000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('4'),
+        notes='second in batch',
+    )
+
+    with database.user_write() as write_cursor:
+        inserted = events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[in_db_dup, new_first, new_second_dup],
+            update_existing=False,
+        )
+    assert inserted == 1
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT sequence_index, amount, notes FROM history_events '
+            'WHERE group_identifier=? ORDER BY sequence_index',
+            ('dup-group',),
+        ).fetchall() == [
+            (0, '1', 'original db row'),
+            (1, '3', 'first in batch'),
+        ]
+
+    # Pure duplicate batch with update_existing=False must not trigger modification tracking.
+    with (
+        patch.object(events_db, '_mark_events_modified') as mock_mark_modified,
+        database.user_write() as write_cursor,
+    ):
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[in_db_dup, new_second_dup],
+            update_existing=False,
+        ) == 0
+    assert mock_mark_modified.call_count == 0
+
+    # With update_existing=True, an in-batch duplicate after a brand-new insert refreshes it,
+    # and multiple in-batch duplicates for an existing row apply in order.
+    brand_new_v1 = HistoryEvent(
+        group_identifier='dup-group',
+        sequence_index=2,
+        timestamp=TimestampMS(1700000300000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('5'),
+        notes='v1',
+    )
+    brand_new_v2 = HistoryEvent(
+        group_identifier='dup-group',
+        sequence_index=2,
+        timestamp=TimestampMS(1700000300000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('6'),
+        notes='v2',
+    )
+    existing_v3 = HistoryEvent(
+        group_identifier='dup-group',
+        sequence_index=0,
+        timestamp=TimestampMS(1700000100000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('9'),
+        notes='final db row',
+    )
+    with database.user_write() as write_cursor:
+        inserted = events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[in_db_dup, existing_v3, brand_new_v1, brand_new_v2],
+            update_existing=True,
+        )
+    assert inserted == 1  # only sequence_index=2 was newly inserted
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT sequence_index, amount, notes FROM history_events '
+            'WHERE group_identifier=? ORDER BY sequence_index',
+            ('dup-group',),
+        ).fetchall() == [
+            (0, '9', 'final db row'),
+            (1, '3', 'first in batch'),
+            (2, '6', 'v2'),
+        ]
+
+
+def test_add_history_events_ignored_assets_inline_and_update(database: DBHandler) -> None:
+    """Bulk insert populates the ignored column inline from ignored_assets, and
+    update_existing=True refreshes the ignored column without a per-row subquery."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor=write_cursor, asset=A_DAI)
+
+    dai_event = HistoryEvent(
+        group_identifier='ign-group',
+        sequence_index=0,
+        timestamp=TimestampMS(1700000100000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_DAI,
+        amount=ONE,
+    )
+    eth_event = HistoryEvent(
+        group_identifier='ign-group',
+        sequence_index=1,
+        timestamp=TimestampMS(1700000200000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+    )
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[dai_event, eth_event],
+        ) == 2
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT asset, ignored FROM history_events '
+            'WHERE group_identifier=? ORDER BY sequence_index',
+            ('ign-group',),
+        ).fetchall() == [(A_DAI.identifier, 1), (A_ETH.identifier, 0)]
+
+    # Swap assets on the two uncustomized events via update_existing=True so ignored must flip.
+    dai_to_eth = HistoryEvent(
+        group_identifier='ign-group',
+        sequence_index=0,
+        timestamp=TimestampMS(1700000100000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+    )
+    eth_to_dai = HistoryEvent(
+        group_identifier='ign-group',
+        sequence_index=1,
+        timestamp=TimestampMS(1700000200000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_DAI,
+        amount=ONE,
+    )
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[dai_to_eth, eth_to_dai],
+            update_existing=True,
+        ) == 0
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT asset, ignored FROM history_events '
+            'WHERE group_identifier=? ORDER BY sequence_index',
+            ('ign-group',),
+        ).fetchall() == [(A_ETH.identifier, 0), (A_DAI.identifier, 1)]
+
+
+def test_add_history_events_update_existing_customized_unchanged_and_secondary(
+        database: DBHandler,
+) -> None:
+    """update_existing=True skips unchanged and customized events, updates uncustomized
+    events (including secondary tables), bumps cost basis match cache version, and tracks
+    modification using the minimum of old and new timestamps."""
+    events_db = DBHistoryEvents(database)
+    user_addr = make_evm_address()
+    tx_customized = make_evm_tx_hash()
+    tx_uncustomized = make_evm_tx_hash()
+    tx_unchanged = make_evm_tx_hash()
+
+    customized_ev = EvmEvent(
+        tx_ref=tx_customized,
+        sequence_index=0,
+        timestamp=TimestampMS(1700000100000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+        location_label=user_addr,
+        counterparty=CPT_AAVE_V3,
+        notes='user custom note',
+    )
+    uncustomized_ev = EvmEvent(
+        tx_ref=tx_uncustomized,
+        sequence_index=0,
+        timestamp=TimestampMS(1700000200000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('2'),
+        location_label=user_addr,
+        counterparty=CPT_AAVE_V3,
+        notes='old note',
+    )
+    unchanged_ev = EvmEvent(
+        tx_ref=tx_unchanged,
+        sequence_index=0,
+        timestamp=TimestampMS(1700000050000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('3'),
+        location_label=user_addr,
+        notes='unchanged note',
+    )
+
+    with database.user_write() as write_cursor:
+        customized_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=customized_ev,
+            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED},
+        )
+        assert customized_id is not None
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[uncustomized_ev, unchanged_ev],
+        ) == 2
+
+    # Unchanged-only update_existing=True call must not bump cache version or mark modified.
+    with (
+        patch('rotkehlchen.db.history_events.bump_cost_basis_match_cache_version') as mock_bump,
+        patch.object(events_db, '_mark_events_modified') as mock_mark,
+        database.user_write() as write_cursor,
+    ):
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[unchanged_ev],
+            update_existing=True,
+        ) == 0
+    assert mock_bump.call_count == 0
+    assert mock_mark.call_count == 0
+
+    # Now send updated versions of all three; only uncustomized_ev should update.
+    customized_attempt = EvmEvent(
+        tx_ref=tx_customized,
+        sequence_index=0,
+        timestamp=TimestampMS(1700000010000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('99'),
+        location_label=user_addr,
+        counterparty=CPT_ONEINCH_V6,
+        notes='must not overwrite customized',
+    )
+    uncustomized_refreshed = EvmEvent(
+        tx_ref=tx_uncustomized,
+        sequence_index=0,
+        timestamp=TimestampMS(1700000250000),  # later than old timestamp 1700000200000
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('20'),
+        location_label=user_addr,
+        counterparty=CPT_ONEINCH_V6,
+        notes='refreshed note',
+    )
+
+    with (
+        patch('rotkehlchen.db.history_events.bump_cost_basis_match_cache_version') as mock_bump,
+        patch.object(events_db, '_mark_events_modified') as mock_mark,
+        database.user_write() as write_cursor,
+    ):
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[customized_attempt, uncustomized_refreshed, unchanged_ev],
+            update_existing=True,
+        ) == 0
+
+    assert mock_bump.call_count == 1
+    assert mock_mark.call_count == 1
+    # Must use min(existing_ts=1700000200000, new_ts=1700000250000), ignoring untouched/customized
+    assert mock_mark.call_args.kwargs['timestamp'] == TimestampMS(1700000200000)
+
+    with database.conn.read_ctx() as cursor:
+        rows = cursor.execute(
+            'SELECT c.tx_ref, h.amount, h.notes, c.counterparty '
+            'FROM history_events h JOIN chain_events_info c ON c.identifier = h.identifier',
+        ).fetchall()
+    by_tx = {row[0]: row[1:] for row in rows}
+    assert by_tx[bytes(tx_customized)] == ('1', 'user custom note', CPT_AAVE_V3)
+    assert by_tx[bytes(tx_uncustomized)] == ('20', 'refreshed note', CPT_ONEINCH_V6)
+    assert by_tx[bytes(tx_unchanged)] == ('3', 'unchanged note', None)
+
+
+def test_add_history_events_bitcoin_counterparty_addresses(database: DBHandler) -> None:
+    """Bulk insert stores bitcoin/BCH counterparty addresses via executemany, respecting
+    explicit decoded addresses (including empty list), notes fallback, and event_type filter."""
+    events_db = DBHistoryEvents(database)
+    addr1 = BTCAddress('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4')
+    addr2 = BTCAddress('bc1qdlt2jrplkf0v7ucvhhjhs0qf7cqr0j27k7j7p0')
+
+    ev_explicit = BitcoinEvent(
+        tx_ref=BTCTxId('11' * 32),
+        sequence_index=0,
+        timestamp=TimestampMS(1700000100000),
+        location=LOCATION_BITCOIN,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_BTC,
+        amount=ONE,
+        notes=f'Send 1 BTC to {addr2}',
+        counterparty_addresses=[addr1],
+    )
+    ev_explicit_empty = BitcoinEvent(
+        tx_ref=BTCTxId('22' * 32),
+        sequence_index=0,
+        timestamp=TimestampMS(1700000200000),
+        location=LOCATION_BITCOIN,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_BTC,
+        amount=ONE,
+        notes=f'Send 1 BTC to {addr2}',
+        counterparty_addresses=[],  # must NOT fall back to parsing notes
+    )
+    ev_notes_fallback = BitcoinEvent(
+        tx_ref=BTCTxId('33' * 32),
+        sequence_index=0,
+        timestamp=TimestampMS(1700000300000),
+        location=LOCATION_BITCOIN_CASH,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_BCH,
+        amount=ONE,
+        notes=f'Receive 1 BCH from {addr1}, {addr2}',
+        counterparty_addresses=None,
+    )
+    ev_info_skipped = BitcoinEvent(
+        tx_ref=BTCTxId('44' * 32),
+        sequence_index=0,
+        timestamp=TimestampMS(1700000400000),
+        location=LOCATION_BITCOIN,
+        event_type=HistoryEventType.INFORMATIONAL,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_BTC,
+        amount=ZERO,
+        notes=f'Info to {addr1}',
+        counterparty_addresses=[addr1],
+    )
+
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[ev_explicit, ev_explicit_empty, ev_notes_fallback, ev_info_skipped],
+        ) == 4
+
+    with database.conn.read_ctx() as cursor:
+        rows = cursor.execute(
+            'SELECT h.group_identifier, b.address '
+            'FROM bitcoin_events_addresses b '
+            'JOIN history_events h ON h.identifier = b.event_identifier '
+            'ORDER BY h.timestamp, b.address',
+        ).fetchall()
+
+    assert rows == [
+        (ev_explicit.group_identifier, addr1),
+        (ev_notes_fallback.group_identifier, addr2),
+        (ev_notes_fallback.group_identifier, addr1),
+    ]
+
+
+def test_add_history_events_cross_chunk_duplicates_and_bounded_memory(
+        database: DBHandler,
+) -> None:
+    """Verify chunked add_history_events preserves input-order semantics across chunk
+    boundaries and bounds Python allocations during large unchanged resyncs."""
+    events_db = DBHistoryEvents(database)
+    base_ts = 1700000000000
+
+    # Pre-seed an event that will be updated across chunks.
+    preseeded = HistoryEvent(
+        group_identifier='cross_chunk_preseeded',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('1'),
+        notes='initial',
+    )
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(write_cursor, [preseeded]) == 1
+
+    # Build > 2 chunks of events with cross-chunk duplicates for both a newly inserted event
+    # and the pre-seeded event.
+    filler = [
+        HistoryEvent(
+            group_identifier=f'filler_{idx}',
+            sequence_index=0,
+            timestamp=TimestampMS(base_ts + idx * 1000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=ONE,
+            notes=f'filler {idx}',
+        )
+        for idx in range(HISTORY_EVENT_INSERT_CHUNK_SIZE + 5)
+    ]
+    new_v1 = HistoryEvent(
+        group_identifier='cross_chunk_new',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts + 100),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('10'),
+        notes='v1',
+    )
+    new_v2 = HistoryEvent(
+        group_identifier='cross_chunk_new',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts + 100),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('20'),
+        notes='v2',
+    )
+    preseeded_v1 = HistoryEvent(
+        group_identifier='cross_chunk_preseeded',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('5'),
+        notes='mid',
+    )
+    preseeded_v2 = HistoryEvent(
+        group_identifier='cross_chunk_preseeded',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('9'),
+        notes='final',
+    )
+
+    with database.user_write() as write_cursor:
+        inserted = events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[new_v1, preseeded_v1, *filler, new_v2, preseeded_v2],
+            update_existing=True,
+        )
+    assert inserted == len(filler) + 1
+
+    with database.conn.read_ctx() as cursor:
+        saved = {
+            row[0]: (row[1], row[2])
+            for row in cursor.execute(
+                'SELECT group_identifier, amount, notes FROM history_events '
+                "WHERE group_identifier IN ('cross_chunk_new', 'cross_chunk_preseeded')",
+            )
+        }
+    assert saved == {
+        'cross_chunk_new': ('20', 'v2'),
+        'cross_chunk_preseeded': ('9', 'final'),
+    }
+
+    # Verify peak Python allocations stay bounded regardless of batch size on unchanged resyncs.
+    unchanged_batch = [
+        HistoryEvent(
+            group_identifier=f'mem_event_{idx}',
+            sequence_index=0,
+            timestamp=TimestampMS(base_ts + idx * 1000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=ONE,
+            notes=f'unchanged event payload {idx}',
+        )
+        for idx in range(10_000)
+    ]
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(write_cursor, unchanged_batch) == 10_000
+
+    tracemalloc.start()
+    try:
+        with database.user_write() as write_cursor:
+            assert events_db.add_history_events(
+                write_cursor=write_cursor,
+                history=unchanged_batch,
+                update_existing=True,
+            ) == 0
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Unbounded buffering of 10,000 events allocates ~18+ MiB; chunked buffering stays under 2 MiB.
+    assert peak_bytes < 2 * 1024 * 1024, f'Peak allocation too high: {peak_bytes} bytes'

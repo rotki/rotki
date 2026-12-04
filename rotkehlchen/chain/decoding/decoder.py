@@ -14,6 +14,7 @@ from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.constants import TX_DECODED, TX_SPAM
 from rotkehlchen.db.dbtx import DBCommonTx
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import ConversionError, DeserializationError
@@ -26,7 +27,7 @@ from .tools import BaseDecoderTools
 from .types import CounterpartyDetails, DecodingRulesBase
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Sequence
 
     from rotkehlchen.assets.asset import AssetWithOracles
     from rotkehlchen.chain.solana.rpc import Signature
@@ -579,19 +580,17 @@ class TransactionDecoder[
             write_buffer: list[tuple[list[T_Event], str, int]],
     ) -> None:
         """Writes all buffered per-tx event payloads to the DB in a single write
-        transaction and clears the buffer. Amortizes the per-commit cost over the batch
-        while keeping the write lock hold short, since only the inserts happen here."""
+        transaction using batched SQL operations and clears the buffer. Amortizes the
+        per-commit cost and modification tracking over the whole batch while keeping the
+        write lock hold short."""
         if len(write_buffer) == 0:
             return
 
         with self.database.user_write() as write_cursor:
-            for events, action_id, db_id in write_buffer:
-                self._write_tx_events(
-                    write_cursor=write_cursor,
-                    events=events,
-                    action_id=action_id,
-                    db_id=db_id,
-                )
+            self._write_tx_events_batch(
+                write_cursor=write_cursor,
+                batch=write_buffer,
+            )
 
         write_buffer.clear()
 
@@ -604,25 +603,69 @@ class TransactionDecoder[
     ) -> None:
         """Writes a single tx's events to the DB with the given cursor and sets the
         decoded flag. See _write_new_tx_events_to_the_db for the arguments."""
-        if len(events) == 0:
-            # This is probably a phishing zero value token transfer tx.
+        self._write_tx_events_batch(
+            write_cursor=write_cursor,
+            batch=[(events, action_id, db_id)],
+        )
+
+    def _write_tx_events_batch(
+            self,
+            write_cursor: DBCursor,
+            batch: Sequence[tuple[list[T_Event], str, int]],
+    ) -> None:
+        """Write one or more decoded transactions' events, ignored action IDs, and
+        tx_mappings rows in batched SQL statements using the given write cursor."""
+        empty_action_ids: list[str] = []
+        all_events: list[T_Event] = []
+        tx_mapping_rows: list[tuple[int, int]] = []
+        for events, action_id, db_id in batch:
+            if len(events) == 0:
+                empty_action_ids.append(action_id)
+            else:
+                all_events.extend(events)
+            tx_mapping_rows.append((db_id, TX_DECODED))
+
+        if len(empty_action_ids) != 0:
+            # These are probably phishing zero value token transfer txs.
             # Details here: https://github.com/rotki/rotki/issues/5749
-            with suppress(InputError):  # We don't care if it's already in the DB
-                self.database.add_to_ignored_action_ids(
-                    write_cursor=write_cursor,
-                    identifiers=[action_id],
+            unique_empty_action_ids = list(dict.fromkeys(empty_action_ids))
+            existing_ignored: set[str] = set()
+            for chunk, placeholders in get_query_chunks(unique_empty_action_ids):
+                existing_ignored.update(
+                    row[0] for row in write_cursor.execute(
+                        f'SELECT identifier FROM ignored_actions WHERE identifier IN ({placeholders})',  # noqa: E501
+                        chunk,
+                    )
                 )
-        else:  # Filter out events at positions previously customized to prevent duplicates
-            event_keys = [DBCacheDynamic.CUSTOMIZED_EVENT_ORIGINAL_SEQ_IDX.get_db_key(
-                group_identifier=event.group_identifier,
-                sequence_index=event.sequence_index,
-            ) for event in events]
-            cached_keys = {row[0] for row in write_cursor.execute(
-                f'SELECT name FROM key_value_cache WHERE name IN ({",".join("?" * len(event_keys))})',  # noqa: E501
-                event_keys,
-            )}
+            if len(new_ignored_action_ids := [
+                action_id for action_id in unique_empty_action_ids
+                if action_id not in existing_ignored
+            ]) != 0:
+                with suppress(InputError):  # We don't care if it's already in the DB
+                    self.database.add_to_ignored_action_ids(
+                        write_cursor=write_cursor,
+                        identifiers=new_ignored_action_ids,
+                    )
+
+        if len(all_events) != 0:
+            # Filter out events at positions previously customized to prevent duplicates
+            event_keys = [
+                DBCacheDynamic.CUSTOMIZED_EVENT_ORIGINAL_SEQ_IDX.get_db_key(
+                    group_identifier=event.group_identifier,
+                    sequence_index=event.sequence_index,
+                )
+                for event in all_events
+            ]
+            cached_keys: set[str] = set()
+            for chunk, placeholders in get_query_chunks(list(set(event_keys))):
+                cached_keys.update(
+                    row[0] for row in write_cursor.execute(
+                        f'SELECT name FROM key_value_cache WHERE name IN ({placeholders})',
+                        chunk,
+                    )
+                )
             if len(filtered_events := [
-                event for event, key in zip(events, event_keys, strict=True)
+                event for event, key in zip(all_events, event_keys, strict=True)
                 if key not in cached_keys
             ]) != 0:
                 self.dbevents.add_history_events(
@@ -630,9 +673,9 @@ class TransactionDecoder[
                     history=filtered_events,
                 )
 
-        write_cursor.execute(
+        write_cursor.executemany(
             f'INSERT OR IGNORE INTO {self.tx_mappings_table}(tx_id, value) VALUES(?, ?)',
-            (db_id, TX_DECODED),
+            tx_mapping_rows,
         )
 
     def _process_swaps(

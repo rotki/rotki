@@ -21,6 +21,7 @@ from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import EvmAccount, string_to_evm_address
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_SAI
+from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
     TX_DECODED,
@@ -1104,3 +1105,161 @@ def test_one_failing_enricher_does_not_hide_the_rest(
         enricher_rules[:] = original_rules
 
     assert len(reached) == 1
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
+def test_flush_buffered_tx_event_writes_batches_events_cache_ignored_and_mappings(
+        database: DBHandler,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+) -> None:
+    """Buffered decoder flushes batch key_value_cache lookups, issue a single
+    add_history_events call across the buffer, safely batch ignored_action_ids even when
+    some already exist or repeat in the buffer, and mark all buffered txs decoded."""
+    user_address = ethereum_accounts[0]
+    txs = [
+        EvmTransaction(
+            tx_hash=make_evm_tx_hash(),
+            chain_id=ChainID.ETHEREUM,
+            timestamp=Timestamp(1700000000 + idx),
+            block_number=18000000 + idx,
+            from_address=user_address,
+            to_address=make_evm_address(),
+            value=0,
+            gas=21000,
+            gas_price=1,
+            gas_used=21000,
+            input_data=b'',
+            nonce=idx,
+        )
+        for idx in range(5)
+    ]
+    with database.user_write() as write_cursor:
+        DBEvmTx(database).add_transactions(write_cursor, txs, relevant_address=user_address)
+    with database.conn.read_ctx() as cursor:
+        db_ids = [tx.get_or_query_db_id(cursor) for tx in txs]
+
+    ev_tx0_keep = EvmEvent(
+        tx_ref=txs[0].tx_hash,
+        sequence_index=0,
+        timestamp=TimestampMS(1700000000000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_ETH,
+        amount=FVal('0.001'),
+        location_label=user_address,
+    )
+    ev_tx0_customized_cached = EvmEvent(
+        tx_ref=txs[0].tx_hash,
+        sequence_index=1,
+        timestamp=TimestampMS(1700000000000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('1'),
+        location_label=user_address,
+    )
+    ev_tx1_keep = EvmEvent(
+        tx_ref=txs[1].tx_hash,
+        sequence_index=0,
+        timestamp=TimestampMS(1700000001000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_ETH,
+        amount=FVal('0.002'),
+        location_label=user_address,
+    )
+
+    # Pre-seed a customized-position cache key for ev_tx0_customized_cached and an existing
+    # ignored_action_id for txs[2] so the batch flush must handle both cleanly.
+    cached_key = DBCacheDynamic.CUSTOMIZED_EVENT_ORIGINAL_SEQ_IDX.get_db_key(
+        group_identifier=ev_tx0_customized_cached.group_identifier,
+        sequence_index=ev_tx0_customized_cached.sequence_index,
+    )
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO key_value_cache(name, value) VALUES (?, ?)',
+            (cached_key, '999'),
+        )
+        database.add_to_ignored_action_ids(
+            write_cursor=write_cursor,
+            identifiers=[txs[2].identifier],
+        )
+
+    write_buffer: list[tuple[list[EvmEvent], str, int]] = []
+    ethereum_transaction_decoder._write_new_tx_events_to_the_db(
+        events=[ev_tx0_keep, ev_tx0_customized_cached],
+        action_id=txs[0].identifier,
+        db_id=db_ids[0],
+        write_buffer=write_buffer,
+    )
+    ethereum_transaction_decoder._write_new_tx_events_to_the_db(
+        events=[ev_tx1_keep],
+        action_id=txs[1].identifier,
+        db_id=db_ids[1],
+        write_buffer=write_buffer,
+    )
+    # Empty-event txs: already ignored (txs[2]), brand new (txs[3]), and duplicate in buffer
+    ethereum_transaction_decoder._write_new_tx_events_to_the_db(
+        events=[],
+        action_id=txs[2].identifier,
+        db_id=db_ids[2],
+        write_buffer=write_buffer,
+    )
+    ethereum_transaction_decoder._write_new_tx_events_to_the_db(
+        events=[],
+        action_id=txs[3].identifier,
+        db_id=db_ids[3],
+        write_buffer=write_buffer,
+    )
+    ethereum_transaction_decoder._write_new_tx_events_to_the_db(
+        events=[],
+        action_id=txs[3].identifier,
+        db_id=db_ids[3],
+        write_buffer=write_buffer,
+    )
+
+    with patch.object(
+        ethereum_transaction_decoder.dbevents,
+        'add_history_events',
+        wraps=ethereum_transaction_decoder.dbevents.add_history_events,
+    ) as spy_add_events:
+        ethereum_transaction_decoder._flush_buffered_tx_event_writes(write_buffer)
+
+    assert write_buffer == []
+    assert spy_add_events.call_count == 1
+    assert len(spy_add_events.call_args.kwargs['history']) == 2
+
+    # Unbuffered single empty-tx write (write_buffer=None) must also work cleanly.
+    ethereum_transaction_decoder._write_new_tx_events_to_the_db(
+        events=[],
+        action_id=txs[4].identifier,
+        db_id=db_ids[4],
+        write_buffer=None,
+    )
+
+    with database.conn.read_ctx() as cursor:
+        saved_events = DBHistoryEvents(database).get_history_events_internal(
+            cursor=cursor,
+            filter_query=EvmEventFilterQuery.make(tx_hashes=[txs[0].tx_hash, txs[1].tx_hash]),
+        )
+        assert {(ev.tx_ref, ev.sequence_index) for ev in saved_events} == {
+            (txs[0].tx_hash, 0),
+            (txs[1].tx_hash, 0),
+        }
+
+        ignored_ids = {
+            row[0] for row in cursor.execute('SELECT identifier FROM ignored_actions')
+        }
+        assert ignored_ids == {txs[2].identifier, txs[3].identifier, txs[4].identifier}
+
+        decoded_tx_ids = {
+            row[0] for row in cursor.execute(
+                'SELECT tx_id FROM evm_tx_mappings WHERE value=?',
+                (TX_DECODED,),
+            )
+        }
+        assert decoded_tx_ids == set(db_ids)
