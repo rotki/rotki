@@ -1689,6 +1689,8 @@ Adding information for web3 nodes
 Query the result of an ongoing backend task
 ===========================================
 
+Async tasks belong to the client that spawned them. A client identifies itself with an optional ``X-Rotki-Client-Id`` header, sent both on the request that spawns a task and on the task endpoints below. Those endpoints only list, return or cancel the tasks spawned with the same header value, and a task of another client is reported as not found. Clients that send no header share the tasks spawned without one. The header only keeps several browsers or devices using the same backend session from taking each other's results. It is not an access control. A completed task whose result is not read within 30 minutes is dropped.
+
 .. http:get:: /api/(version)/tasks
 
    By querying this endpoint without any given task id a list of all pending and all completed tasks is returned.
