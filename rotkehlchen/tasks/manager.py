@@ -1557,7 +1557,9 @@ class TaskManager:
 
     def _schedule(self) -> None:
         """Schedules background tasks"""
-        current_tasks = len(self.task_supervisor.tasks) + len(self.api_tasks)
+        # a finished api task only waits for its client to read the result, so it holds no slot
+        live_api_tasks = sum(1 for task in list(self.api_tasks) if task.dead is False)
+        current_tasks = len(self.task_supervisor.tasks) + live_api_tasks
         not_proceed = current_tasks >= self.max_tasks_num
         log.debug(
             'At task scheduling. Current tasks: %s Max tasks: %s. %s.',
