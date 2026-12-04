@@ -17,13 +17,13 @@ from rotkehlchen.locations.constants import (
     LOCATION_POLONIEX,
 )
 from rotkehlchen.tests.utils.api import (
-    ASYNC_TASK_WAIT_TIMEOUT,
     api_url_for,
     assert_error_response,
     assert_ok_async_response,
     assert_proper_response,
     assert_proper_sync_response_with_result,
     assert_simple_ok_response,
+    wait_for_async_tasks,
 )
 from rotkehlchen.tests.utils.exchanges import try_get_first_exchange
 
@@ -222,12 +222,7 @@ def _spawn_and_wait_for_binance_balances(server: APIServer, headers: dict[str, s
         json={'async_query': True},
         headers=headers,
     ))
-    deadline = time.monotonic() + ASYNC_TASK_WAIT_TIMEOUT
-    while task_id not in assert_proper_sync_response_with_result(
-        requests.get(api_url_for(server, 'asynctasksresource'), headers=headers),
-    )['completed']:
-        assert time.monotonic() < deadline, f'Timed out waiting for task id {task_id}'
-        time.sleep(0.5)
+    wait_for_async_tasks(server, [task_id], headers=headers)
     return task_id
 
 

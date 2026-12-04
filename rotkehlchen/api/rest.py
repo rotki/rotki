@@ -662,35 +662,34 @@ class RestAPI:
 
     def _write_task_result(self, task_id: int, result: ApiResult) -> None:
         with self.task_lock:
-            if (task := next((x for x in self.rotkehlchen.api_tasks if x.task_id == task_id), None)) is None:  # noqa: E501
-                # An abandoned task of a torn-down session finishing late: its entry
-                # was cleared from api_tasks at logout/shutdown (a live task stays
-                # in the list until its outcome is fetched), so the result would be
-                # unreachable through the API and only pin the previous user's data
-                # in memory until the next logout.
-                log.debug('Discarding the result of task %s which is no longer tracked', task_id)
-                return
-            task.completed_at = ts_now()
-            self.task_results[task_id] = result
+            for task in self.rotkehlchen.api_tasks:
+                if task.task_id == task_id:
+                    task.completed_at = ts_now()
+                    self.task_results[task_id] = result
+                    return
+
+        # An abandoned task of a torn-down session finishing late: its entry was
+        # cleared from api_tasks at logout/shutdown (a live task stays in the list
+        # until its outcome is fetched), so the result would be unreachable through
+        # the API and only pin the previous user's data in memory until the next logout.
+        log.debug('Discarding the result of task %s which is no longer tracked', task_id)
 
     def _drop_unread_task_results(self) -> None:
         """Drop the tasks whose result waited longer than UNREAD_TASK_RESULT_TTL_SECONDS
         for its client. Must be called holding the task lock."""
         cutoff = ts_now() - UNREAD_TASK_RESULT_TTL_SECONDS
-        expired = [
-            x for x in self.rotkehlchen.api_tasks
-            if x.completed_at is not None and x.completed_at < cutoff
-        ]
-        if len(expired) == 0:
-            return
+        kept: list[Task] = []
+        expired_ids: list[int | None] = []
+        for task in self.rotkehlchen.api_tasks:
+            if task.completed_at is not None and task.completed_at < cutoff:
+                self.task_results.pop(task.task_id, None)  # type: ignore[arg-type]  # api tasks always have an id
+                expired_ids.append(task.task_id)
+            else:
+                kept.append(task)
 
-        for task in expired:
-            self.task_results.pop(task.task_id, None)  # type: ignore[arg-type]  # api tasks always have an id
-        self.rotkehlchen.api_tasks[:] = [x for x in self.rotkehlchen.api_tasks if x not in expired]
-        log.debug(
-            'Dropped the results of tasks nobody read in time',
-            task_ids=[x.task_id for x in expired],
-        )
+        if len(expired_ids) != 0:
+            self.rotkehlchen.api_tasks[:] = kept
+            log.debug('Dropped the results of tasks nobody read in time', task_ids=expired_ids)
 
     def _handle_task_death(self, task: Task) -> None:
         """Done-callback of the main loop and the async-query tasks. Successful

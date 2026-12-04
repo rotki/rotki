@@ -184,7 +184,7 @@ describe('request-transformers', () => {
 
   describe('transformRequestHeaders', () => {
     it('should add the window client id to a backend request', () => {
-      const headers = new Headers(transformRequestHeaders(undefined));
+      const headers = new Headers(transformRequestHeaders());
 
       expect(headers.get('X-Rotki-Client-Id')).toBe(getClientId());
     });

@@ -89,7 +89,7 @@ export function useTaskApi(): UseTaskApiReturn {
   const queryTaskResult = async <T>(id: number): Promise<CompletedTaskOutcome<T>> => {
     const response = await ofetch.raw<ActionResult<TaskResultResponse<ActionResult<T>>>>(`/tasks/${id}`, {
       baseURL: api.baseURL,
-      headers: transformRequestHeaders(undefined),
+      headers: transformRequestHeaders(),
       timeout: TASKS_TIMEOUT,
       ignoreResponseError: true,
       parseResponse: (text: string) => camelCaseTransformer(JSON.parse(text), CHAIN_KEYED_SETTINGS),
@@ -125,7 +125,7 @@ export function useTaskApi(): UseTaskApiReturn {
     const response = await ofetch.raw<ActionResult<boolean>>(`/tasks/${id}`, {
       method: 'DELETE',
       baseURL: api.baseURL,
-      headers: transformRequestHeaders(undefined),
+      headers: transformRequestHeaders(),
       timeout: DEFAULT_TIMEOUT,
       ignoreResponseError: true,
       parseResponse: (text: string) => camelCaseTransformer(JSON.parse(text)),

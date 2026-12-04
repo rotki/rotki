@@ -90,7 +90,7 @@ export function transformRequestQuery(
  * Colibri has no async tasks, so its requests keep their headers as they are.
  */
 export function transformRequestHeaders(
-  headers: HeadersInit | undefined,
+  headers?: HeadersInit,
   target?: RequestTarget,
 ): HeadersInit | undefined {
   if (target === RequestTarget.COLIBRI)

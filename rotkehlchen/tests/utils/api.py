@@ -251,14 +251,17 @@ def wait_for_async_tasks(
         server: APIServer,
         task_ids: Sequence[int],
         timeout=ASYNC_TASK_WAIT_TIMEOUT,
+        headers: dict[str, str] | None = None,
 ) -> None:
-    """Waits until a number of async tasks are ready"""
+    """Waits until a number of async tasks are ready. Pass the headers of the
+    client that spawned them, since a client only sees its own tasks."""
     searching_set = set(task_ids)
     deadline = time.monotonic() + timeout
     while True:
         assert time.monotonic() < deadline, f'Timed out waiting for task ids {task_ids}'
         response = requests.get(
             api_url_for(server, 'asynctasksresource', task_id=None),
+            headers=headers,
         )
         json_data = response.json()
         data = json_data['result']
