@@ -437,6 +437,14 @@ def test_gemini_v2_transfers(sandbox_gemini):
         'destination': '0x83cFb8C13f06716b449E5D24F5b4cc6Cc64a189A',
         'withdrawalId': '69ab0b0f-3c76-433d-84a5-c8bcc6718411',
     }, {
+        'type': 'AdminCredit',
+        'status': 'Complete',
+        'timestampms': 1772034480500,
+        'eid': 368474658615,
+        'currency': 'ETH',
+        'amount': '0.5',
+        'purpose': 'reimbursement',
+    }, {
         'type': 'AdminDebit',
         'status': 'Complete',
         'timestampms': 1772034480391,
@@ -473,8 +481,8 @@ def test_gemini_v2_transfers(sandbox_gemini):
     assert payload['request'] == '/v2/transfers'
     assert payload['limit_transfers'] == 50
 
-    assert len(movements) == 4
-    deposit, admin_debit, withdrawal, fee = movements
+    assert len(movements) == 5
+    deposit, admin_debit, admin_credit, withdrawal, fee = movements
     assert deposit.event_subtype == HistoryEventSubType.RECEIVE
     assert deposit.asset == A_USD
     assert deposit.amount == FVal('100')
@@ -489,6 +497,14 @@ def test_gemini_v2_transfers(sandbox_gemini):
     assert admin_debit.group_identifier == create_group_identifier_from_unique_id(
         location=LOCATION_GEMINI,
         unique_id='368474658614',
+    )
+
+    assert admin_credit.event_subtype == HistoryEventSubType.RECEIVE
+    assert admin_credit.asset == A_ETH
+    assert admin_credit.amount == FVal('0.5')
+    assert admin_credit.group_identifier == create_group_identifier_from_unique_id(
+        location=LOCATION_GEMINI,
+        unique_id='368474658615',
     )
 
     assert withdrawal.event_subtype == HistoryEventSubType.SPEND
@@ -533,6 +549,7 @@ def test_gemini_v2_transfers_pagination(sandbox_gemini):
     api_calls = []
 
     def mock_private_api_query(*, endpoint: str, options: dict | None = None) -> list[dict]:
+        assert options is not None
         api_calls.append((endpoint, dict(options)))
         return pages[options['timestamp']]
 
