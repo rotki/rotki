@@ -159,8 +159,10 @@ class _StubHost:
             is_taxable: bool = False,
             *,
             basis_dependency_event_ids: Sequence[int] = (),
+            acb_source_event_ids: Sequence[int] | None = None,
     ) -> None:
         del (
+            acb_source_event_ids,
             basis_dependency_event_ids,
             bucket,
             lot_created_id,
