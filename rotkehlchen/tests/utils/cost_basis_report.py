@@ -237,7 +237,7 @@ def assert_preloaded_parity(
         unprocessed_from_ts: TimestampMS | None = None,
 ) -> None:
     """Verify `query_pnl_report_summary` with preloaded rows/settings/rules matches `summary`."""
-    with database.conn.read_ctx() as cursor:
+    with database.conn.read_snapshot_ctx() as cursor:
         preloaded = query_pnl_report_summary(
             database=database,
             filter_query=filter_query,

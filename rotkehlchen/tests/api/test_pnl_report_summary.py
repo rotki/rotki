@@ -105,7 +105,7 @@ def test_pnl_report_summary_endpoint_full_and_filtered(
     assert full['insights'] == {
         'top_gainer': {'asset': 'ETH', 'total_pnl': '900'},
         'largest_loss': {'asset': 'BTC', 'total_pnl': '-50'},
-        'deductible_fees': '0',
+        'net_fee_pnl': '0',
     }
     assert set(full['settings'].keys()) == set(COST_BASIS_SETTINGS)
     assert full['unruled_events_count'] == 0
@@ -130,7 +130,7 @@ def test_pnl_report_summary_endpoint_full_and_filtered(
     assert filtered_2025['insights'] == {
         'top_gainer': None,
         'largest_loss': {'asset': 'BTC', 'total_pnl': '-50'},
-        'deductible_fees': '0',
+        'net_fee_pnl': '0',
     }
     assert [row['key'] for row in filtered_2025['breakdowns']['by_asset']] == ['BTC']
     assert [row['key'] for row in filtered_2025['breakdowns']['by_location']] == ['optimism']
@@ -246,7 +246,7 @@ def test_pnl_report_summary_stale_marker_and_empty_period(
     )
     assert empty['totals']['num_events'] == 0
     assert empty['totals']['total_pnl'] == '0'
-    assert empty['insights'] == {'top_gainer': None, 'largest_loss': None, 'deductible_fees': '0'}
+    assert empty['insights'] == {'top_gainer': None, 'largest_loss': None, 'net_fee_pnl': '0'}
     assert all(len(rows) == 0 for rows in empty['breakdowns'].values())
     assert empty['applied_rules'] == []
     assert empty['health']['stale'] is False

@@ -507,7 +507,7 @@ def query_events_cost_basis(
                             'basis_per_unit': lot['basis_per_unit'],
                             'taxable': lot['taxable'],
                             'acquisition': None,
-                        } for lot in json.loads(row[10])]),
+                        } for lot in json.loads(row[10]) if 'lot_id' in lot]),
                         'proceeds': row[11],
                         'realized_pnl': row[12],
                         'taxfree_pnl': row[13],

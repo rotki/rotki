@@ -476,6 +476,10 @@ class Eth2StakingCostBasis:
             if loss_result is not None:
                 serialized_lots = [
                     *({**entry.serialize(), 'moved': False} for entry in loss_result.consumed),
+                    *(
+                        ({'uncovered_amount': str(loss_result.uncovered_amount), 'moved': False},)
+                        if loss_result.uncovered_amount > ZERO else ()
+                    ),
                     *({**entry.serialize(), 'moved': True} for entry in moved_and_drained),
                 ]
             else:

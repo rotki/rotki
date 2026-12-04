@@ -8,7 +8,7 @@ The order in which lots are consumed is still decided by the same FIFO/LIFO/HIFO
 from collections.abc import Hashable
 from dataclasses import dataclass
 from enum import StrEnum, auto
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from rotkehlchen.accounting.cost_basis.base import (
     AssetAcquisitionEvent,
@@ -24,6 +24,10 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import DBSettings
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+
+
+# RECEIVE rows have no consumed lots. The JSON column can instead hold acquisition metadata.
+BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
 
 
 class BasisSource(StrEnum):
