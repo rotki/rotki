@@ -1,9 +1,10 @@
 import logging
 import threading
+import time
 from collections import defaultdict
 from contextlib import ExitStack, nullcontext
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.api.websockets.typedefs import HistoryEventsStep
 from rotkehlchen.db.constants import (
@@ -46,6 +47,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+# How long an edit waits for a running balance or history query of a regional exchange
+# before giving up. A history query can run for minutes, far longer than an API request.
+REGIONAL_EDIT_LOCK_TIMEOUT: Final = 5
 
 
 class ExchangeManager:
@@ -124,8 +129,15 @@ class ExchangeManager:
         # Keep a regional edit from switching endpoints during a balance or history query.
         with ExitStack() as locks:
             if isinstance(exchangeobj, ExchangeWithRegion):
+                deadline = time.monotonic() + REGIONAL_EDIT_LOCK_TIMEOUT
                 for query in ('query_history_events', 'requery_exchange_history_events', 'query_balances'):  # noqa: E501
-                    locks.enter_context(exchangeobj.get_query_lock(function_sig_key(query, False, False)))  # noqa: E501
+                    lock = exchangeobj.get_query_lock(function_sig_key(query, False, False))
+                    if not lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                        return False, (
+                            f'{location!s} exchange {name} is being queried. '
+                            'Try again once the query finishes'
+                        )
+                    locks.callback(lock.release)
 
             if self.get_exchange(name=name, location=location) is not exchangeobj:
                 return False, f'Could not find {location!s} exchange {name} for editing'
