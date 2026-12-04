@@ -174,7 +174,9 @@ jobs:
         shell: bash
         run: |
           echo "::group::packaging dependencies"
-          uv sync --locked --no-dev --group packaging ${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"}
+          # --no-editable installs rotkehlchen as a built package, which package.py then uses
+          # instead of building and installing it a second time.
+          uv sync --locked --no-dev --no-editable --group packaging ${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"}
           echo "::endgroup::"
           mkdir -p build
           uv run --no-sync ./package.py --build rust > build/rust.log 2>&1 &

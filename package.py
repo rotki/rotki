@@ -2,6 +2,8 @@
 import argparse
 import base64
 import functools
+import importlib.metadata
+import json
 import logging
 import os
 import platform
@@ -743,7 +745,10 @@ class BackendBuilder:
             win.setup_miniupnpc()
 
         os.chdir(self.__storage.working_directory)
-        self.pip_install('.', use_pep_517=True)
+        if self.__rotki_installed():
+            logger.info('rotkehlchen %s is already installed, not reinstalling', self.__env.rotki_version)  # noqa: E501
+        else:
+            self.pip_install('.', use_pep_517=True)
 
         if github_ref is not None:
             os.environ.setdefault('GITHUB_REF', github_ref)
@@ -756,14 +761,30 @@ class BackendBuilder:
         self.__package()
         self.__move_to_dist()
 
+    def __rotki_installed(self) -> bool:
+        """
+        Whether this environment already has a regular install of rotkehlchen at the version
+        being packaged, as `uv sync --no-editable` leaves it in CI. The editable install a plain
+        `uv sync` makes does not count, so a local build still installs the package itself.
+        """
+        try:
+            distribution = importlib.metadata.distribution('rotkehlchen')
+        except importlib.metadata.PackageNotFoundError:
+            return False
+        if distribution.version != self.__env.rotki_version:
+            return False
+        direct_url = distribution.read_text('direct_url.json')
+        if direct_url is None:
+            return False
+        return json.loads(direct_url).get('dir_info', {}).get('editable', False) is False
+
     @log_group('rust build')
     def build_rust(self) -> None:
         """
         Builds the colibri and starling binaries and copies them to dist/
         """
         self.__env.sanity_check()
-        self.__create_rust_binary()
-        self.__create_starling_binary()
+        self.__create_rust_binaries()
         self._move_colibri_to_dist()
         self._move_starling_to_dist()
 
@@ -824,9 +845,11 @@ class BackendBuilder:
         return env
 
     @log_group('cargo build')
-    def __create_rust_binary(self) -> None:
-        colibri_directory = self.__storage.colibri_directory
-
+    def __create_rust_binaries(self) -> None:
+        """
+        Builds colibri and starling in one cargo run, so the crates only one of them needs
+        compile alongside the other's, and copies each binary to its bin directory.
+        """
         build_env: dict[str, str] = os.environ.copy()
         if self.__win is not None:
             build_env = self.__get_windows_cargo_env()
@@ -837,69 +860,27 @@ class BackendBuilder:
 
         build_ret_code = subprocess.call(
             f'cargo build --target-dir {self.__storage.rust_target_directory} '
-            '--manifest-path ./Cargo.toml --release --locked -p colibri',
+            '--manifest-path ./Cargo.toml --release --locked -p colibri -p starling',
             shell=True,
             env=build_env,
         )
         if build_ret_code != 0:
-            logger.error('packaging failed')
+            logger.error('cargo build of colibri and starling failed')
             sys.exit(1)
 
-        binary_name = 'colibri'
-        if self.__win is not None:
-            binary_name = f'{binary_name}.exe'
+        for name, directory in (
+            ('colibri', self.__storage.colibri_directory),
+            ('starling', self.__storage.starling_directory),
+        ):
+            binary_name = f'{name}.exe' if self.__win is not None else name
+            binary = self.__storage.rust_target_directory / 'release' / binary_name
+            if subprocess.call(f'{binary} --version', shell=True) != 0:
+                logger.error('%s binary check failed', name)
+                sys.exit(1)
 
-        backend_binary = self.__storage.rust_target_directory / 'release' / binary_name
-
-        ret_code = subprocess.call(f'{backend_binary} --version', shell=True)
-
-        if ret_code != 0:
-            logger.error('colibri binary check failed')
-            sys.exit(1)
-
-        binary_directory = colibri_directory / 'bin'
-
-        binary_directory.mkdir(exist_ok=True, parents=True)
-        shutil.copy(backend_binary, binary_directory / binary_name)
-
-    @log_group('starling cargo build')
-    def __create_starling_binary(self) -> None:
-        starling_directory = self.__storage.starling_directory
-
-        build_env: dict[str, str] = os.environ.copy()
-        if self.__win is not None:
-            build_env = self.__get_windows_cargo_env()
-        if self.__debug_symbols:
-            # Keep release optimizations while emitting debug symbols for symbolization/testing.
-            build_env['CARGO_PROFILE_RELEASE_DEBUG'] = '1'
-            build_env['CARGO_PROFILE_RELEASE_STRIP'] = 'none'
-
-        build_ret_code = subprocess.call(
-            f'cargo build --target-dir {self.__storage.rust_target_directory} '
-            '--manifest-path ./Cargo.toml --release --locked -p starling',
-            shell=True,
-            env=build_env,
-        )
-        if build_ret_code != 0:
-            logger.error('starling packaging failed')
-            sys.exit(1)
-
-        binary_name = 'starling'
-        if self.__win is not None:
-            binary_name = f'{binary_name}.exe'
-
-        starling_binary = self.__storage.rust_target_directory / 'release' / binary_name
-
-        ret_code = subprocess.call(f'{starling_binary} --version', shell=True)
-
-        if ret_code != 0:
-            logger.error('starling binary check failed')
-            sys.exit(1)
-
-        binary_directory = starling_directory / 'bin'
-
-        binary_directory.mkdir(exist_ok=True, parents=True)
-        shutil.copy(starling_binary, binary_directory / binary_name)
+            binary_directory = directory / 'bin'
+            binary_directory.mkdir(exist_ok=True, parents=True)
+            shutil.copy(binary, binary_directory / binary_name)
 
     @log_group('package')
     def __package(self) -> None:
