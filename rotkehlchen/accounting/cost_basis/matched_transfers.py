@@ -81,6 +81,8 @@ if TYPE_CHECKING:
                 basis_removed: FVal | None = None,
                 post_spend_basis_remaining: FVal | None = None,
                 is_taxable: bool = False,
+                *,
+                basis_dependency_event_ids: Sequence[int] = (),
         ) -> None: ...
 
         def record_missing_cost_basis(
@@ -1262,4 +1264,5 @@ class MatchedTransferState:
                 lot_created_id=','.join(lot_ids),
                 basis_per_unit=basis / event.amount,
                 basis_source=BasisSource.TRANSFER_IN,
+                basis_dependency_event_ids=match.out_ids if str(event.identifier) in lot_ids else (),  # noqa: E501
             )
