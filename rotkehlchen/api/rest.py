@@ -358,6 +358,22 @@ log = RotkehlchenLogsAdapter(logger)
 # that ignore their cancellation)
 LOGOUT_DRAIN_TIMEOUT_SECONDS: Final = 10
 
+# Sent by each frontend so it only sees and consumes the async tasks it spawned.
+# Several browsers or devices can use one backend session at the same time, and
+# without it each would collect the others' results. Not an authorization
+# boundary: the session gate is.
+CLIENT_ID_HEADER: Final = 'X-Rotki-Client-Id'
+
+# How long a completed task result waits for its client before it is dropped. Only
+# the spawning client can read it, so a client that went away for good would
+# otherwise leave it in memory until logout. A live client reads it within seconds.
+UNREAD_TASK_RESULT_TTL_SECONDS: Final = 1800
+
+
+def _request_client_id() -> str | None:
+    """The calling client's id, or None for a client that sends none"""
+    return request.headers.get(CLIENT_ID_HEADER) or None
+
 
 def _wrap_remote_query[T](
         query: Callable[[], T],
@@ -646,7 +662,7 @@ class RestAPI:
 
     def _write_task_result(self, task_id: int, result: ApiResult) -> None:
         with self.task_lock:
-            if not any(x.task_id == task_id for x in self.rotkehlchen.api_tasks):
+            if (task := next((x for x in self.rotkehlchen.api_tasks if x.task_id == task_id), None)) is None:  # noqa: E501
                 # An abandoned task of a torn-down session finishing late: its entry
                 # was cleared from api_tasks at logout/shutdown (a live task stays
                 # in the list until its outcome is fetched), so the result would be
@@ -654,7 +670,27 @@ class RestAPI:
                 # in memory until the next logout.
                 log.debug('Discarding the result of task %s which is no longer tracked', task_id)
                 return
+            task.completed_at = ts_now()
             self.task_results[task_id] = result
+
+    def _drop_unread_task_results(self) -> None:
+        """Drop the tasks whose result waited longer than UNREAD_TASK_RESULT_TTL_SECONDS
+        for its client. Must be called holding the task lock."""
+        cutoff = ts_now() - UNREAD_TASK_RESULT_TTL_SECONDS
+        expired = [
+            x for x in self.rotkehlchen.api_tasks
+            if x.completed_at is not None and x.completed_at < cutoff
+        ]
+        if len(expired) == 0:
+            return
+
+        for task in expired:
+            self.task_results.pop(task.task_id, None)  # type: ignore[arg-type]  # api tasks always have an id
+        self.rotkehlchen.api_tasks[:] = [x for x in self.rotkehlchen.api_tasks if x not in expired]
+        log.debug(
+            'Dropped the results of tasks nobody read in time',
+            task_ids=[x.task_id for x in expired],
+        )
 
     def _handle_task_death(self, task: Task) -> None:
         """Done-callback of the main loop and the async-query tasks. Successful
@@ -710,6 +746,7 @@ class RestAPI:
             token=CancellationToken(),
         )
         task.task_id = task_id
+        task.client_id = _request_client_id()
         task.api_command = command  # inspected by maybe_cancel_running_tx_query_tasks
         task.add_done_callback(self._handle_task_death)
         with self.task_lock:
@@ -793,12 +830,18 @@ class RestAPI:
         return api_response(OkResult(settings))
 
     def query_tasks_outcome(self, task_id: int | None) -> Response:
+        """A client only sees the tasks it spawned: another client's task is
+        reported as not found, so it can never consume that task's result"""
+        client_id = _request_client_id()
         if task_id is None:
             # If no task id is given return list of all pending and completed tasks
             completed = []
             pending = []
             with self.task_lock:
+                self._drop_unread_task_results()
                 for task in self.rotkehlchen.api_tasks:
+                    if task.client_id != client_id:
+                        continue
                     task_id = task.task_id
                     if task_id in self.task_results:
                         completed.append(task_id)
@@ -810,7 +853,7 @@ class RestAPI:
         task_result: ApiResult | None = None
         with self.task_lock:
             for idx, task in enumerate(self.rotkehlchen.api_tasks):
-                if task.task_id == task_id:
+                if task.task_id == task_id and task.client_id == client_id:
                     if task_id not in self.task_results:
                         return api_response(OkResult(
                             {'status': 'pending', 'outcome': None},
@@ -833,10 +876,12 @@ class RestAPI:
         ))
 
     def delete_async_task(self, task_id: int) -> Response:
-        """Tries to find and cancel the async task with the given task id"""
+        """Tries to find and cancel the async task with the given task id, if the
+        calling client spawned it"""
+        client_id = _request_client_id()
         with self.task_lock:
             for idx, task in enumerate(self.rotkehlchen.api_tasks):  # noqa: B007 # var used right after loop
-                if task.dead is False and task.task_id == task_id:
+                if task.dead is False and task.task_id == task_id and task.client_id == client_id:
                     log.debug('Cancelling api task with task_id=%s', task_id)
                     task.request_cancellation('Cancelled due to api request')
                     break
