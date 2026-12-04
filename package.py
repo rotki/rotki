@@ -2,6 +2,8 @@
 import argparse
 import base64
 import functools
+import importlib.metadata
+import json
 import logging
 import os
 import platform
@@ -10,6 +12,7 @@ import stat
 import struct
 import subprocess  # noqa: S404
 import sys
+import sysconfig
 import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -456,6 +459,8 @@ class Storage:
     def move_to_dist(self, file: Path) -> None:
         self.dist_directory.mkdir(exist_ok=True)
         logger.info(f'moving {file.name} to {self.dist_directory}')
+        # A --build python or rust run does not clean, so an earlier run's file may be there.
+        (self.dist_directory / file.name).unlink(missing_ok=True)
         shutil.move(src=file, dst=self.dist_directory)
 
     def check_backend(self) -> None:
@@ -463,6 +468,12 @@ class Storage:
         if not backend.exists() or not any(backend.iterdir()):
             logger.error(f'{backend} was missing or empty')
             sys.exit(1)
+
+    def check_rust(self) -> None:
+        for directory in (self.colibri_directory / 'bin', self.starling_directory / 'bin'):
+            if not directory.exists() or not any(directory.iterdir()):
+                logger.error('%s was missing or empty', directory)
+                sys.exit(1)
 
     def copy_to_dist(self, src: Path, sub_dir: str | None = None) -> None:
         self.dist_directory.mkdir(exist_ok=True)
@@ -474,7 +485,7 @@ class Storage:
         logger.info(f'copying {src.name} to {dst}')
 
         if src.is_dir():
-            shutil.copytree(src, dst)
+            shutil.copytree(src, dst, dirs_exist_ok=True)
         else:
             shutil.copy(src=src, dst=dst)
 
@@ -567,6 +578,12 @@ class MacPackaging:
             encoding='utf8',
         ).strip()
 
+        # A --build python run imports the certificate and exits without removing the keychain,
+        # so a later --build frontend on the same machine finds it there and create would fail.
+        subprocess.call(  # noqa: S603
+            ['security', 'delete-keychain', keychain],
+            stderr=subprocess.DEVNULL,
+        )
         run_security('create keychain', 'create-keychain', '-p', 'actions', keychain)
         # A new keychain auto-locks 300 s after it is unlocked, and unlocking it again does not
         # reset that. This runs before the cargo builds and PyInstaller signs rotki-core long
@@ -700,8 +717,15 @@ class BackendBuilder:
 
     @log_group('backend_build')
     def build(self) -> None:
+        """Builds the python backend and the rust binaries, then checks them together."""
+        self.build_python()
+        self.build_rust()
+        self.check_binaries()
+
+    @log_group('python build')
+    def build_python(self) -> None:
         """
-        Packages the backend using PyInstaller and creates the rust binary
+        Packages the backend with PyInstaller and zips it into dist/
         """
         # When packaging on macOS one of the dependencies will try to access
         # GITHUB_REF during pip install and will throw an error. For this reason
@@ -715,12 +739,17 @@ class BackendBuilder:
 
         mac = self.__mac
         win = self.__win
+        if mac is not None:
+            # Fails now rather than at the floor check after the build, when it is unset
+            self.__env.macos_deployment_target()
         if win is not None:
             win.setup_miniupnpc()
-        macos_target = self.__env.macos_deployment_target() if mac is not None else None
 
         os.chdir(self.__storage.working_directory)
-        self.pip_install('.', use_pep_517=True)
+        if self.__rotki_installed():
+            logger.info('rotkehlchen %s is already installed, not reinstalling', self.__env.rotki_version)  # noqa: E501
+        else:
+            self.pip_install('.', use_pep_517=True)
 
         if github_ref is not None:
             os.environ.setdefault('GITHUB_REF', github_ref)
@@ -728,21 +757,62 @@ class BackendBuilder:
         if mac is not None:
             mac.import_signing_certificates()
 
-        self.__create_rust_binary()
-        self.__create_starling_binary()
         self.__install_pyinstaller()
         self.__sanity_check()
         self.__package()
-
-        if mac is not None and macos_target is not None:
-            self.__check_macos_floor(macos_target)
-
-        if win is not None:
-            self.__check_windows_resources()
-
         self.__move_to_dist()
+
+    def __rotki_installed(self) -> bool:
+        """
+        Whether this environment already has a regular install of rotkehlchen at the version
+        being packaged, as `uv sync --no-editable` leaves it in CI. The editable install a plain
+        `uv sync` makes does not count, so a local build still installs the package itself.
+        """
+        # Only site-packages: building the package leaves rotkehlchen.egg-info in the source
+        # tree, which is on sys.path first and has no direct_url.json.
+        site_packages = list({sysconfig.get_path('purelib'), sysconfig.get_path('platlib')})
+        distribution = next(
+            iter(importlib.metadata.distributions(name='rotkehlchen', path=site_packages)),
+            None,
+        )
+        if distribution is None:
+            return False
+        if distribution.version != self.__env.rotki_version:
+            return False
+        direct_url = distribution.read_text('direct_url.json')
+        if direct_url is None:
+            return False
+        return json.loads(direct_url).get('dir_info', {}).get('editable', False) is False
+
+    @log_group('rust build')
+    def build_rust(self) -> None:
+        """
+        Builds the colibri and starling binaries and copies them to dist/
+        """
+        self.__env.sanity_check()
+        self.__create_rust_binaries()
         self._move_colibri_to_dist()
         self._move_starling_to_dist()
+
+    def check_binaries(self) -> None:
+        """
+        Runs the platform checks that need the backend, colibri and starling side by side
+        """
+        storage = self.__storage
+        storage.check_backend()
+        storage.check_rust()
+
+        if self.__mac is not None:
+            if not self.__env.is_ci() and os.environ.get('MACOSX_DEPLOYMENT_TARGET') is None:
+                # A local --build frontend over an earlier backend build. CI always sets it.
+                logger.warning(
+                    'MACOSX_DEPLOYMENT_TARGET is not set, so the macOS floor check was skipped',
+                )
+            else:
+                self.__check_macos_floor(self.__env.macos_deployment_target())
+
+        if self.__win is not None:
+            self.__check_windows_resources()
 
     @staticmethod
     def __rust_add_target(target: str) -> None:
@@ -781,9 +851,11 @@ class BackendBuilder:
         return env
 
     @log_group('cargo build')
-    def __create_rust_binary(self) -> None:
-        colibri_directory = self.__storage.colibri_directory
-
+    def __create_rust_binaries(self) -> None:
+        """
+        Builds colibri and starling in one cargo run, so the crates only one of them needs
+        compile alongside the other's, and copies each binary to its bin directory.
+        """
         build_env: dict[str, str] = os.environ.copy()
         if self.__win is not None:
             build_env = self.__get_windows_cargo_env()
@@ -794,69 +866,27 @@ class BackendBuilder:
 
         build_ret_code = subprocess.call(
             f'cargo build --target-dir {self.__storage.rust_target_directory} '
-            '--manifest-path ./Cargo.toml --release --locked -p colibri',
+            '--manifest-path ./Cargo.toml --release --locked -p colibri -p starling',
             shell=True,
             env=build_env,
         )
         if build_ret_code != 0:
-            logger.error('packaging failed')
+            logger.error('cargo build of colibri and starling failed')
             sys.exit(1)
 
-        binary_name = 'colibri'
-        if self.__win is not None:
-            binary_name = f'{binary_name}.exe'
+        for name, directory in (
+            ('colibri', self.__storage.colibri_directory),
+            ('starling', self.__storage.starling_directory),
+        ):
+            binary_name = f'{name}.exe' if self.__win is not None else name
+            binary = self.__storage.rust_target_directory / 'release' / binary_name
+            if subprocess.call(f'{binary} --version', shell=True) != 0:
+                logger.error('%s binary check failed', name)
+                sys.exit(1)
 
-        backend_binary = self.__storage.rust_target_directory / 'release' / binary_name
-
-        ret_code = subprocess.call(f'{backend_binary} --version', shell=True)
-
-        if ret_code != 0:
-            logger.error('colibri binary check failed')
-            sys.exit(1)
-
-        binary_directory = colibri_directory / 'bin'
-
-        binary_directory.mkdir(exist_ok=True, parents=True)
-        shutil.copy(backend_binary, binary_directory / binary_name)
-
-    @log_group('starling cargo build')
-    def __create_starling_binary(self) -> None:
-        starling_directory = self.__storage.starling_directory
-
-        build_env: dict[str, str] = os.environ.copy()
-        if self.__win is not None:
-            build_env = self.__get_windows_cargo_env()
-        if self.__debug_symbols:
-            # Keep release optimizations while emitting debug symbols for symbolization/testing.
-            build_env['CARGO_PROFILE_RELEASE_DEBUG'] = '1'
-            build_env['CARGO_PROFILE_RELEASE_STRIP'] = 'none'
-
-        build_ret_code = subprocess.call(
-            f'cargo build --target-dir {self.__storage.rust_target_directory} '
-            '--manifest-path ./Cargo.toml --release --locked -p starling',
-            shell=True,
-            env=build_env,
-        )
-        if build_ret_code != 0:
-            logger.error('starling packaging failed')
-            sys.exit(1)
-
-        binary_name = 'starling'
-        if self.__win is not None:
-            binary_name = f'{binary_name}.exe'
-
-        starling_binary = self.__storage.rust_target_directory / 'release' / binary_name
-
-        ret_code = subprocess.call(f'{starling_binary} --version', shell=True)
-
-        if ret_code != 0:
-            logger.error('starling binary check failed')
-            sys.exit(1)
-
-        binary_directory = starling_directory / 'bin'
-
-        binary_directory.mkdir(exist_ok=True, parents=True)
-        shutil.copy(starling_binary, binary_directory / binary_name)
+            binary_directory = directory / 'bin'
+            binary_directory.mkdir(exist_ok=True, parents=True)
+            shutil.copy(binary, binary_directory / binary_name)
 
     @log_group('package')
     def __package(self) -> None:
@@ -961,12 +991,14 @@ class FrontendBuilder:
             env: Environment,
             mac: MacPackaging | None,
             win: WindowsPackaging | None,
+            prebuilt: bool = False,
     ):
         self.__storage = storage
         self.__frontend_directory = storage.working_directory / 'frontend'
         self.__env = env
         self.__mac = mac
         self.__win = win
+        self.__prebuilt = prebuilt
 
     def __ensure_backend_executable(self) -> None:
         backend_directory = self.__storage.backend_directory
@@ -1003,13 +1035,22 @@ class FrontendBuilder:
             self.__mac.import_signing_certificates()
             sign_env = self.__env.macos_sign_env()
 
-        # build:app is the vite build alone. `pnpm run build` adds a vue-tsc typecheck, which the
-        # PR checks already run and which took 1-3 minutes of every packaging job.
-        logger.info('Calling build')
-        ret_code = subprocess.call('pnpm run build:app', shell=True, env=frontend_env)
-        if ret_code != 0:
-            logger.error('build failed')
-            sys.exit(1)
+        if self.__prebuilt:
+            # CI builds the vite output once and hands it to every platform's packaging job,
+            # since it does not depend on the platform.
+            app_dist = self.__frontend_directory / 'app' / 'dist'
+            if not app_dist.is_dir() or not any(app_dist.iterdir()):
+                logger.error('--prebuilt-frontend was given but %s is missing or empty', app_dist)
+                sys.exit(1)
+            logger.info('using the prebuilt frontend in %s', app_dist)
+        else:
+            # build:app is the vite build alone. `pnpm run build` adds a vue-tsc typecheck,
+            # which the PR checks already run and which took 1-3 minutes of every packaging job.
+            logger.info('Calling build')
+            ret_code = subprocess.call('pnpm run build:app', shell=True, env=frontend_env)
+            if ret_code != 0:
+                logger.error('build failed')
+                sys.exit(1)
 
         package_ret_code = subprocess.call(
             'pnpm run electron:package',
@@ -1054,12 +1095,10 @@ class FrontendBuilder:
         logger.info(
             f'Restoring dependencies using Node.js {node_version} and pnpm@{pnpm_version}',
         )
-        ret_code = subprocess.call(
-            'pnpm install --frozen-lockfile',
-            shell=True,
-        )
+        ret_code = subprocess.call('pnpm install --frozen-lockfile', shell=True)
         if ret_code != 0:
             logger.error('pnpm install failed')
+            sys.exit(1)
 
 
 def main() -> None:
@@ -1069,7 +1108,22 @@ def main() -> None:
     storage = Storage()
 
     parser = argparse.ArgumentParser(description='Build rotki')
-    parser.add_argument('--build', choices=['backend', 'frontend', 'full'], default='full')
+    parser.add_argument(
+        '--build',
+        choices=['backend', 'frontend', 'full', 'python', 'rust'],
+        default='full',
+        help=(
+            'backend is python and rust together; python and rust build one half each and do '
+            'not clean, so CI can run them as separate jobs. frontend packages the app from '
+            'whatever build/ holds.'
+        ),
+    )
+    parser.add_argument(
+        '--prebuilt-frontend',
+        action='store_true',
+        default=False,
+        help='Package frontend/app/dist as an earlier `pnpm run build:app` left it',
+    )
     parser.add_argument(
         '--clean',
         action='store_true',
@@ -1083,6 +1137,9 @@ def main() -> None:
         help='Build backend with debug symbol settings (opt-in, test builds only)',
     )
     args = parser.parse_args()
+    if args.prebuilt_frontend and args.build != 'frontend':
+        # full cleans first, which removes the prebuilt frontend/app/dist
+        parser.error('--prebuilt-frontend only works with --build frontend')
     debug_symbols = args.debug_symbols or env_var_to_bool(
         os.environ.get(BACKEND_DEBUG_SYMBOLS_ENV),
     )
@@ -1099,19 +1156,34 @@ def main() -> None:
     if environment.is_windows():
         win = WindowsPackaging(storage)
 
+    builder = BackendBuilder(
+        storage=storage,
+        env=environment,
+        mac=mac,
+        win=win,
+        debug_symbols=debug_symbols,
+    )
     if args.build in {'backend', 'full'}:
-        builder = BackendBuilder(
-            storage=storage,
-            env=environment,
-            mac=mac,
-            win=win,
-            debug_symbols=debug_symbols,
-        )
         builder.clean()
         builder.build()
+    elif args.build == 'python':
+        builder.build_python()
+    elif args.build == 'rust':
+        builder.build_rust()
+
+    if args.build == 'frontend':
+        # The backend and rust binaries may come from separate builds, so check them together
+        # here; backend and full builds already did.
+        builder.check_binaries()
 
     if args.build in {'full', 'frontend'}:
-        frontend_builder = FrontendBuilder(storage, environment, mac, win)
+        frontend_builder = FrontendBuilder(
+            storage,
+            environment,
+            mac,
+            win,
+            prebuilt=args.prebuilt_frontend,
+        )
         frontend_builder.build()
 
 

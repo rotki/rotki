@@ -1,9 +1,19 @@
 name: Package
 
-# Builds the desktop app on linux, macOS and windows. The dev builds keep the binaries as workflow
-# artifacts. A release publishes them to the draft release for the pushed tag instead and attests
-# them; electron-builder uploads the installers itself there, through GH_TOKEN, because the ref is
-# a tag.
+# Builds the desktop app on linux, windows and macOS (arm64 and x86_64):
+#
+#   frontend (once) ─> platform (per OS): rust ∥ python, then electron-builder, signing, uploads
+#
+# The vite build does not depend on the platform, so it runs once and each platform downloads it.
+# Everything else for a platform runs in one job, on one runner: the rust binaries and the
+# PyInstaller backend build at the same time, since neither needs the other, and electron-builder
+# packages them once both are done. Splitting those stages into jobs of their own needs three
+# runners per platform instead of one, and macOS arm64 runners are often scarce enough that
+# GitHub gives up on a queued job; each extra job is another chance of that, and of setup time.
+#
+# The dev builds keep the binaries as workflow artifacts. A release publishes them to the draft
+# release for the pushed tag instead and attests them; electron-builder uploads the installers
+# itself there, through GH_TOKEN, because the ref is a tag.
 on:
   workflow_call:
     inputs:
@@ -14,10 +24,10 @@ on:
         type: boolean
         default: false
     # The macOS signing secrets live on the macos_sign environment. A called workflow only sees
-    # the secrets its caller passes, so without these the macOS job built unsigned and skipped
+    # the secrets its caller passes, so without these the macOS jobs build unsigned and skip
     # notarization. The callers pass them from their own context, where they are empty because
-    # the caller job has no environment; the macos job's `environment: macos_sign` then supplies
-    # the real values, since an environment secret takes precedence over a passed one.
+    # the caller job has no environment; a job's `environment: macos_sign` then supplies the real
+    # values, since an environment secret takes precedence over a passed one.
     secrets:
       CERTIFICATE_OSX_APPLICATION:
         required: false
@@ -35,105 +45,75 @@ on:
 # could only narrow that, and the two callers need different scopes.
 
 jobs:
-  linux:
-    name: Build linux binary
+  frontend:
+    name: Build frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30  # observed max 14m
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 0  # setuptools-scm derives the version from the tags and history
           persist-credentials: false
-
-      # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
-      - name: Setup Rust
-        run: rustup toolchain install --no-self-update
 
       - name: Setup python and uv
         uses: $/.github/actions/setup-python-uv
         with:
           cache: 'false'
 
+      # The version package.py hands electron-builder as ROTKI_VERSION, e.g. 1.44.4.dev12+gabc1234
+      # on a nightly and the tag's version on a release. Without it the app reports the
+      # package.json version, which only changes on release.
+      - name: Resolve the version
+        id: version
+        run: |
+          uv sync --locked --only-group packaging
+          version="$(uv run --no-sync python -m setuptools_scm)"
+          echo "rotki version: ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Setup frontend
         uses: $/.github/actions/setup-frontend
         with:
-          install: 'false'
           cache: 'false'
 
-      - name: Package
-        run: |
-          echo "::group::packaging dependencies"
-          uv sync --locked --no-dev --group packaging
-          echo "::endgroup::"
-          uv run --no-sync ./package.py --build full
+      # build:app is the vite build alone: package.py's own frontend build, minus the typecheck
+      # the PR checks already ran.
+      - name: Build
+        working-directory: ./frontend
+        env:
+          ROTKI_VERSION: ${{ steps.version.outputs.version }}
+        run: pnpm run build:app
 
-      - name: Upload files
-        if: ${{ !inputs.release }}
+      - name: Upload the build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: linux-app
-          path: |
-            dist/*.AppImage
-            dist/*.AppImage.sha512
+          name: package-frontend
+          path: frontend/app/dist
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Upload to release
-        if: ${{ inputs.release }}
-        env:
-          GH_REPO: ${{ github.repository }}
-        run: |
-          shopt -s failglob
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512 dist/rotki-core-*-linux.zip
-
-      - name: Attest the binaries
-        if: ${{ inputs.release }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-path: |
-            dist/rotki-core-*-linux.zip
-            dist/*.deb
-            dist/*.AppImage
-            dist/*.tar.xz
-
-  macos:
-    name: 'Build macOS binary ${{ matrix.os.arch }}'
+  platform:
+    name: 'Build ${{ matrix.name }} app'
+    needs: frontend
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - runner: macos-15
-            arch: 'arm64'
-            target: 11
-            platform: macosx-11.0-arm64
-            uv-platform: aarch64-apple-darwin
-          - runner: macos-15-intel
-            arch: 'x86_64'
-            target: 11
-            platform: macosx-11.0-x86_64
-            uv-platform: x86_64-apple-darwin
+        include:
+          - {id: linux, name: linux, runner: ubuntu-22.04, arch: '', target: '', environment: ''}
+          - {id: windows, name: windows, runner: windows-latest, arch: '', target: '', environment: windows_sign}
+          - {id: macos-arm64, name: macOS arm64, runner: macos-15, arch: arm64, target: 11, environment: macos_sign}
+          - {id: macos-x86_64, name: macOS x86_64, runner: macos-15-intel, arch: x86_64, target: 11, environment: macos_sign}
+    environment: ${{ matrix.environment }}
+    runs-on: ${{ matrix.runner }}
+    # numpy compiles from source on macOS x86_64, releases build without a cache, and signing
+    # waits on Apple's notary service and, for windows releases, a timestamp server.
+    timeout-minutes: ${{ inputs.release && 120 || 60 }}
     env:
       CI: true
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      ARCHFLAGS: -arch ${{ matrix.os.arch }}
-      _PYTHON_HOST_PLATFORM: ${{ matrix.os.platform }}
-      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.os.target }}
-      # uv otherwise picks wheels for the runner's macOS, e.g. a numpy that needs macOS 14
-      UV_TARGET_PLATFORM: ${{ matrix.os.uv-platform }}
-      # pyyaml builds from source and would link Homebrew's libyaml, built for the runner's macOS
-      PYYAML_FORCE_LIBYAML: 0
-      CMAKE_OSX_ARCHITECTURES: ${{ matrix.os.arch }}
-      NODE_OPTIONS: --max-old-space-size=4096
-    # The signing secrets are environment secrets, which a called workflow's job reads directly.
-    environment: macos_sign
-    runs-on: ${{ matrix.os.runner }}
-    # observed max: dev builds arm64 18m, x86_64 29m; releases arm64 34m, x86_64 58m. x86_64 used
-    # to hang forever in PyInstaller's codesign when the build keychain auto-locked after 300 s;
-    # package.py now raises that limit. Releases run without the dependency cache and wait on
-    # Apple's notary service, so they get the generous limit.
-    timeout-minutes: ${{ inputs.release && 120 || 45 }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -141,29 +121,38 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Set the macOS build environment
+        if: ${{ runner.os == 'macOS' }}
+        uses: $/.github/actions/macos-build-env
+        with:
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
+
       # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
       - name: Setup Rust
         run: rustup toolchain install --no-self-update
 
       - name: Add rust target for building deps
-        if: ${{ matrix.os.arch == 'arm64' }}
+        if: ${{ matrix.arch == 'arm64' }}
         run: rustup target add aarch64-apple-darwin
 
-      # Loads .github/.env.ci (the python pkg cache key below needs it) and installs uv. Python
-      # itself comes from the python.org framework build the next steps install.
-      - name: Setup uv
+      # On macOS this loads .github/.env.ci (the python pkg cache key below needs it) and installs
+      # uv; Python itself comes from the python.org framework build the next steps install.
+      - name: Setup python and uv
         uses: $/.github/actions/setup-python-uv
         with:
-          python: 'false'
+          python: ${{ runner.os != 'macOS' }}
           cache: 'false'
 
       - name: Cache python pkg  # zizmor: ignore[cache-poisoning] setup-macos-python.sh checks the pkg's SHA-256 before installing
+        if: ${{ runner.os == 'macOS' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/python*.pkg
           key: ${{ runner.os }}-python-${{ env.PYTHON_VERSION }}-${{ env.PYTHON_MACOS }}
 
       - name: Set up python
+        if: ${{ runner.os == 'macOS' }}
         run: packaging/setup-macos-python.sh "${PYTHON_VERSION}" "${PYTHON_MACOS}"
 
       - name: Setup frontend
@@ -172,12 +161,36 @@ jobs:
           install: 'false'
           cache: 'false'
 
-      - name: Package
+      - name: Download the frontend
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: package-frontend
+          path: frontend/app/dist
+
+      # cargo in the background, PyInstaller in the foreground. The rust log goes to a file and is
+      # printed once both are done, so the two builds' log groups do not interleave. Both always
+      # finish before the step fails, so a failure in one does not hide the other's result.
+      - name: Build the backend and the rust binaries
+        shell: bash
         run: |
           echo "::group::packaging dependencies"
-          uv sync --locked --no-dev --group packaging --python-platform "${UV_TARGET_PLATFORM}"
+          # --no-editable installs rotkehlchen as a built package, which package.py then uses
+          # instead of building and installing it a second time.
+          uv sync --locked --no-dev --no-editable --group packaging ${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"}
           echo "::endgroup::"
-          uv run --no-sync ./package.py --build full
+          mkdir -p build
+          uv run --no-sync ./package.py --build rust > build/rust.log 2>&1 &
+          rust_pid=$!
+          python_status=0
+          uv run --no-sync ./package.py --build python || python_status=$?
+          rust_status=0
+          wait "$rust_pid" || rust_status=$?
+          echo "rust build log (exit ${rust_status}):"
+          cat build/rust.log
+          if (( python_status != 0 || rust_status != 0 )); then
+            echo "::error::python build exited ${python_status}, rust build exited ${rust_status}"
+            exit 1
+          fi
         env:
           CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
           CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
@@ -185,114 +198,91 @@ jobs:
           APPLEID: ${{ secrets.APPLEID }}
           APPLEIDPASS: ${{ secrets.APPLEIDPASS }}
 
-      - name: Upload files (${{ matrix.os.arch }})
-        if: ${{ !inputs.release }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: macos-app-${{ matrix.os.arch }}
-          path: |
-            dist/rotki-darwin_*.dmg
-            dist/rotki-darwin_*.dmg.sha512
-
-      - name: Upload colibri files
-        if: ${{ !inputs.release }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: macos-colibri-${{ matrix.os.arch }}
-          path: |
-            dist/colibri
-
-      # Each arch writes its own latest-mac.yml. The release's macos_updater job merges them.
-      - name: Append architecture to latest-mac.yml
-        if: ${{ inputs.release }}
+      # Runs the macOS floor and windows resources checks over the backend and the rust binaries
+      # first, then electron-builder.
+      - name: Package
+        shell: bash
+        run: uv run --no-sync ./package.py --build frontend --prebuilt-frontend
         env:
-          ARCH: ${{ matrix.os.arch }}
-        run: mv dist/latest-mac.yml "dist/latest-mac-${ARCH}.yml"
-
-      - name: Upload latest-mac.yml
-        if: ${{ inputs.release }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: latest-mac-${{ matrix.os.arch }}
-          path: dist/latest-mac-*.yml
-
-      - name: Upload to release
-        if: ${{ inputs.release }}
-        env:
-          GH_REPO: ${{ github.repository }}
-        run: |
-          shopt -s failglob
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512 dist/rotki-core-*-macos-*.zip
-
-      - name: Attest the binaries
-        if: ${{ inputs.release }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-path: |
-            dist/*.zip
-            dist/*.dmg
-
-  windows:
-    name: Build windows binary
-    env:
-      CI: true
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    runs-on: windows-latest
-    # observed max: dev builds 24m, releases 33m; a release's signing waits on a timestamp server
-    timeout-minutes: ${{ inputs.release && 60 || 45 }}
-    environment: windows_sign
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      # Installs the version rust-toolchain.toml pins, the one CI lints and tests with.
-      - name: Setup Rust
-        run: rustup toolchain install --no-self-update
-
-      - name: Setup python and uv
-        uses: $/.github/actions/setup-python-uv
-        with:
-          cache: 'false'
-
-      - name: Setup frontend
-        uses: $/.github/actions/setup-frontend
-        with:
-          install: 'false'
-          cache: 'false'
-
-      - name: Build rotki
-        run: |
-          echo ::group::"packaging dependencies"
-          uv sync --locked --no-dev --group packaging
-          echo ::endgroup::
-          uv run --no-sync .\package.py --build full
-        shell: powershell
+          ROTKI_DEV_BUILD: ${{ !inputs.release }}
+          CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
+          CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.IDENTITY }}
+          APPLEID: ${{ secrets.APPLEID }}
+          APPLEIDPASS: ${{ secrets.APPLEIDPASS }}
 
       - name: Upload files
         if: ${{ !inputs.release }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: windows-app
+          name: ${{ runner.os == 'macOS' && format('macos-app-{0}', matrix.arch) || format('{0}-app', matrix.id) }}
           path: |
-            dist\rotki-win32*.exe
-            dist\rotki-win32*.exe.sha512
+            dist/*.AppImage
+            dist/*.AppImage.sha512
+            dist/rotki-darwin_*.dmg
+            dist/rotki-darwin_*.dmg.sha512
+            dist/rotki-win32*.exe
+            dist/rotki-win32*.exe.sha512
+          if-no-files-found: error
 
-      - name: Upload to release
+      - name: Upload colibri files
+        if: ${{ !inputs.release && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: macos-colibri-${{ matrix.arch }}
+          path: |
+            dist/colibri
+
+      # Each arch writes its own latest-mac.yml. The release's macos_updater job merges them.
+      - name: Append architecture to latest-mac.yml
+        if: ${{ inputs.release && runner.os == 'macOS' }}
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: mv dist/latest-mac.yml "dist/latest-mac-${ARCH}.yml"
+
+      - name: Upload latest-mac.yml
+        if: ${{ inputs.release && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: latest-mac-${{ matrix.arch }}
+          path: dist/latest-mac-*.yml
+
+      # electron-builder already published the installers themselves. After Package, so the
+      # standalone backend reaches the release only once the checks passed.
+      - name: Upload checksums and the standalone backend to release
         if: ${{ inputs.release }}
         shell: bash
         env:
           GH_REPO: ${{ github.repository }}
         run: |
           shopt -s failglob
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512 dist/rotki-core-*-windows.zip
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*.sha512 dist/rotki-core-*.zip
 
-      - name: Attest the binaries
+      - name: Attest the standalone backend
         if: ${{ inputs.release }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
+          subject-path: dist/rotki-core-*.zip
+
+      - name: Attest the installers
+        if: ${{ inputs.release && runner.os == 'Linux' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
           subject-path: |
-            dist/*.exe
-            dist/rotki-core-*-windows.zip
+            dist/*.deb
+            dist/*.AppImage
+            dist/*.tar.xz
+
+      - name: Attest the installers
+        if: ${{ inputs.release && runner.os == 'macOS' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: |
+            dist/rotki-darwin_*.zip
+            dist/*.dmg
+
+      - name: Attest the installers
+        if: ${{ inputs.release && runner.os == 'Windows' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: dist/*.exe
