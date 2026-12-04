@@ -807,12 +807,12 @@ class DBHandler:
         (self.user_data_dir / 'rotkehlchen_temp_backup.db').unlink()
 
     @contextmanager
-    def user_write(self, synchronous_normal: bool = False) -> Generator[DBCursor]:
+    def user_write(self) -> Generator[DBCursor]:
         """Get a write context for the user db and after write is finished
         also update the last write timestamp
         """
         # TODO: Rethink this
-        with self.conn.write_ctx(commit_ts=True, synchronous_normal=synchronous_normal) as cursor:
+        with self.conn.write_ctx(commit_ts=True) as cursor:
             yield cursor
 
     @contextmanager

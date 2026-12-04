@@ -811,23 +811,13 @@ class DBConnection:
             checkpoint()  # cancelled tasks should not keep waiting for the DB
 
     @contextmanager
-    def write_ctx(
-            self,
-            commit_ts: bool = False,
-            synchronous_normal: bool = False,
-    ) -> Generator[DBCursor]:
+    def write_ctx(self, commit_ts: bool = False) -> Generator[DBCursor]:
         """Opens a transaction to the database. This should be used kept open for
         as little time as possible.
 
         It's possible that a write transaction tries to be opened when savepoints are being used.
         In order for savepoints to work then, we will need to open a savepoint instead of a write
         transaction in that case. This should be used sparingly.
-
-        When ``synchronous_normal`` is True and the connection is in WAL mode, temporarily
-        switches ``PRAGMA synchronous`` to ``NORMAL`` for this top-level transaction and restores
-        ``FULL`` immediately after commit/rollback. Only use this for writes that can be rebuilt
-        or replayed after a power loss; nested calls inherit the enclosing transaction's
-        durability via savepoints.
         """
         current_id = threading.get_ident()
         if (
@@ -841,41 +831,27 @@ class DBConnection:
         with self._transaction_slot(), self.critical_section():
             cursor = self.cursor()
             self.write_task_ident = current_id
-            downgraded_sync = False
+            cursor.execute('BEGIN TRANSACTION')
             try:
-                if synchronous_normal:
-                    journal_mode = cursor.execute('PRAGMA journal_mode').fetchone()
-                    if journal_mode is not None and journal_mode[0].lower() == 'wal':
-                        cursor.execute('PRAGMA synchronous = NORMAL')
-                        downgraded_sync = True
-                cursor.execute('BEGIN TRANSACTION')
-                try:
-                    yield cursor
-                except BaseException:  # also TaskCancelledError must roll back
-                    with self.statement_lock:
-                        self._conn.rollback()
-                    raise
-                else:
-                    if commit_ts is True:
-                        cursor.execute(
-                            'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
-                            ('last_write_ts', str(ts_now())),
-                        )
-                        # last_write_ts is not cached to cached settings. This is a critical
-                        # section and adding even one more function call can have very ugly and
-                        # detrimental effects in the entire codebase as everything calls this.
-                    with self.statement_lock:
-                        self._conn.commit()
+                yield cursor
+            except BaseException:  # also TaskCancelledError must roll back
+                with self.statement_lock:
+                    self._conn.rollback()
+                raise
+            else:
+                if commit_ts is True:
+                    cursor.execute(
+                        'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
+                        ('last_write_ts', str(ts_now())),
+                    )
+                    # last_write_ts in not cached to cached settings. This is a critical section
+                    # and adding even one more function call can have very ugly and
+                    # detrimental effects in the entire codebase as everything calls this.
+                with self.statement_lock:
+                    self._conn.commit()
             finally:
-                try:
-                    if downgraded_sync:
-                        if self._conn.in_transaction:
-                            with self.statement_lock:
-                                self._conn.rollback()
-                        cursor.execute('PRAGMA synchronous = FULL')
-                finally:
-                    cursor.close()
-                    self.write_task_ident = None
+                cursor.close()
+                self.write_task_ident = None
 
     @contextmanager
     def savepoint_ctx(

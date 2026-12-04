@@ -567,9 +567,7 @@ class TransactionDecoder[
             write_buffer.append((events, action_id, db_id))
             return
 
-        # Decoded events and TX_DECODED markers are written atomically and can be replayed
-        # from raw transactions after a power loss, so NORMAL durability is safe in WAL mode.
-        with self.database.user_write(synchronous_normal=True) as write_cursor:
+        with self.database.user_write() as write_cursor:
             self._write_tx_events(
                 write_cursor=write_cursor,
                 events=events,
@@ -588,7 +586,7 @@ class TransactionDecoder[
         if len(write_buffer) == 0:
             return
 
-        with self.database.user_write(synchronous_normal=True) as write_cursor:
+        with self.database.user_write() as write_cursor:
             self._write_tx_events_batch(
                 write_cursor=write_cursor,
                 batch=write_buffer,

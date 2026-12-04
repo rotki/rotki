@@ -1255,33 +1255,8 @@ def test_check_wal_mode_of_package_db(globaldb: GlobalDBHandler) -> None:
     """
     with globaldb.packaged_db_conn().cursor() as cursor:
         journal_mode = cursor.execute('PRAGMA journal_mode').fetchone()[0]
-        synchronous = cursor.execute('PRAGMA synchronous').fetchone()[0]
 
     assert journal_mode == 'delete'
-    assert synchronous == 2  # FULL: non-WAL packaged DB never downgrades synchronous
-
-
-@pytest.mark.parametrize('use_in_memory_globaldb', [False])
-def test_globaldb_wal_pragmas(globaldb: GlobalDBHandler) -> None:
-    """Verify on-disk global DB keeps FULL durability by default and only downgrades
-    inside opt-in synchronous_normal=True write transactions."""
-    with globaldb.conn.write_ctx() as cursor:
-        assert cursor.execute('PRAGMA journal_mode').fetchone() == ('wal',)
-        assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL
-
-    with globaldb.conn.write_ctx(synchronous_normal=True) as cursor:
-        assert cursor.execute('PRAGMA synchronous').fetchone() == (1,)  # NORMAL
-
-    with globaldb.conn.write_ctx() as cursor:
-        assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL restored
-
-
-@pytest.mark.parametrize('use_in_memory_globaldb', [True])
-def test_globaldb_in_memory_pragmas(globaldb: GlobalDBHandler) -> None:
-    """Verify in-memory global DB keeps FULL synchronous (non-WAL)."""
-    with globaldb.conn.write_ctx(synchronous_normal=True) as cursor:
-        assert cursor.execute('PRAGMA journal_mode').fetchone() == ('memory',)
-        assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL
 
 
 def test_error_bad_underlying_token(globaldb: GlobalDBHandler):
