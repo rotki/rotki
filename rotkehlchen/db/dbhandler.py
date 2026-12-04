@@ -2952,11 +2952,29 @@ class DBHandler:
 
         if region is not None:
             try:
+                region_setting = EXCHANGE_REGIONS[location]
+                exchange_name = new_name if new_name is not None else name
+                stored_region = write_cursor.execute(
+                    'SELECT setting_value FROM user_credentials_mappings '
+                    'WHERE credential_name=? AND credential_location=? AND setting_name=?',
+                    (exchange_name, location.serialize_for_db(), region_setting.db_key),
+                ).fetchone()
+                previous_region = (
+                    stored_region[0] if stored_region is not None
+                    else next(iter(region_setting.regions)).serialize()
+                )
+                if previous_region != region.serialize():
+                    # The old endpoint's coverage cannot establish what the new one has returned.
+                    write_cursor.execute(
+                        'DELETE FROM used_query_ranges WHERE name IN (?, ?)',
+                        (f'{location!s}_history_events_{name}', f'{location!s}_history_events_{exchange_name}'),  # noqa: E501
+                    )
+
                 self._insert_into_credentials_mappings(
                     cursor=write_cursor,
-                    name=new_name if new_name is not None else name,
+                    name=exchange_name,
                     location=location.serialize_for_db(),
-                    settings={EXCHANGE_REGIONS[location].db_key: region.serialize()},
+                    settings={region_setting.db_key: region.serialize()},
                 )
             except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
                 raise InputError(f'Could not update DB user_credentials_mappings due to {e!s}') from e  # noqa: E501

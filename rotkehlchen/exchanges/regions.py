@@ -6,6 +6,10 @@ from rotkehlchen.utils.mixins.enums import SerializableEnumNameMixin
 
 # Name of the region in the API, in the exchange extras and in the exchange constructors
 REGION_KEY: Final = 'region'
+LEGACY_REGION_FIELDS: Final = {
+    Location.GATE: GATE_LOCATION_KEY,
+    Location.OKX: OKX_LOCATION_KEY,
+}
 
 
 class ExchangeRegion(SerializableEnumNameMixin):

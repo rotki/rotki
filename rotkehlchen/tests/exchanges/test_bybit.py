@@ -44,15 +44,7 @@ def bybit_account_mock(
 
     def _mock_authenticated_query(path: str, options: dict[str, Any] | None = None) -> dict[str, Any]:  # pylint: disable=unused-argument  # noqa: E501
         if path == 'user/query-api':
-            return {
-                'retCode': 0,
-                'retMsg': '',
-                'result': {
-                    'note': 'rotki',
-                    'uta': int(is_unified),
-                    'time': 1702310552326,
-                },
-            }
+            return {'note': 'rotki', 'uta': int(is_unified), 'time': 1702310552326}
 
         if (
             options is not None and 'startTime' in options and
@@ -333,8 +325,11 @@ def test_query_trades_range(bybit_exchange: Bybit) -> None:
     """
     range_calls = []
 
-    def mock_fn(path: str, options: dict[str, Any]) -> dict[str, Any]:
-        nonlocal range_calls
+    def mock_fn(path: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        if path == 'user/query-api':
+            return {'uta': 1}
+
+        assert options is not None
         range_calls.append(((int(options['startTime'])) // 1000, int(options['endTime']) // 1000))
         if (
             options is not None and 'startTime' in options and
@@ -346,7 +341,6 @@ def test_query_trades_range(bybit_exchange: Bybit) -> None:
 
         return json.loads('{"nextPageCursor":"","category":"spot","list":[]}')
 
-    bybit_exchange.is_unified_account = True
     with (
         patch.object(bybit_exchange, '_api_query', side_effect=mock_fn),
         patch.object(bybit_exchange, '_query_deposits_withdrawals'),
@@ -363,6 +357,20 @@ def test_query_trades_range(bybit_exchange: Bybit) -> None:
     assert range_calls[-1][1] == end_ts
 
 
+def test_history_does_not_record_coverage_without_account_mode(bybit_exchange: Bybit) -> None:
+    with (
+        patch.object(bybit_exchange, '_api_query', return_value={}) as query_api,
+        pytest.raises(RemoteError, match='missing or invalid account mode'),
+    ):
+        bybit_exchange.query_history_events()
+
+    query_api.assert_called_once_with(path='user/query-api')
+    with bybit_exchange.db.conn.read_ctx() as cursor:
+        assert bybit_exchange.db.get_used_query_range(
+            cursor, f'bybit_history_events_{bybit_exchange.name}',
+        ) is None
+
+
 def test_query_deposit_withdrawal_range(bybit_exchange: Bybit) -> None:
     """Ensure deposits/withdrawals are queried in 30-day windows from
     max(start_ts, BYBIT_LAUNCH_TS) to end_ts, and that start_ts values before
@@ -371,9 +379,11 @@ def test_query_deposit_withdrawal_range(bybit_exchange: Bybit) -> None:
     deposit_calls: list[tuple[int, int]] = []
     withdraw_calls: list[tuple[int, int]] = []
 
-    def mock_fn(path: str, options: dict[str, Any]) -> dict[str, Any]:
+    def mock_fn(path: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
         if path == 'user/query-api':
-            return {'retCode': 0, 'retMsg': '', 'result': {'note': 'rotki', 'uta': 1, 'time': 0}}
+            return {'uta': 1}
+
+        assert options is not None
         if path == 'asset/deposit/query-record':
             deposit_calls.append((options['startTime'] // 1000, options['endTime'] // 1000))
             return {'rows': [], 'nextPageCursor': ''}
@@ -381,8 +391,6 @@ def test_query_deposit_withdrawal_range(bybit_exchange: Bybit) -> None:
             withdraw_calls.append((options['startTime'] // 1000, options['endTime'] // 1000))
             return {'rows': [], 'nextPageCursor': ''}
         return {'nextPageCursor': '', 'category': 'spot', 'list': []}
-
-    bybit_exchange.is_unified_account = True
 
     # Query a range spanning 2.5 windows (75 days) starting after the Bybit launch
     start_ts = Timestamp(BYBIT_LAUNCH_TS + DAY_IN_SECONDS * 5)

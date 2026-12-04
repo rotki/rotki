@@ -102,7 +102,7 @@ from rotkehlchen.exchanges.constants import (
     SUPPORTED_EXCHANGES,
 )
 from rotkehlchen.exchanges.kraken import KrakenAccountType
-from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS, GateRegion, OkxRegion
 from rotkehlchen.externalapis.ipfs import normalize_ipfs_gateway_url
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
@@ -2149,6 +2149,8 @@ class KrakenFutureKeysSchemaMixin(Schema):
 class ExchangeRegionSchemaMixin(Schema):
     """Region of an exchange served by different API endpoints per regional entity"""
     region = NonEmptyStringField(load_default=None)
+    gate_location = SerializableEnumField(enum_class=GateRegion, load_default=None)
+    okx_location = SerializableEnumField(enum_class=OkxRegion, load_default=None)
 
     @post_load
     def deserialize_region(
@@ -2156,10 +2158,16 @@ class ExchangeRegionSchemaMixin(Schema):
             data: dict[str, Any],
             **_kwargs: Any,
     ) -> dict[str, Any]:
+        location = data['location']
+        gate_region = data.pop('gate_location')
+        okx_region = data.pop('okx_location')
+        legacy_region = gate_region if location == Location.GATE else (
+            okx_region if location == Location.OKX else None
+        )
         if (region := data['region']) is None:
+            data['region'] = legacy_region
             return data
 
-        location = data['location']
         if (region_setting := EXCHANGE_REGIONS.get(location)) is None:
             raise ValidationError(
                 f'{location.name.title()} does not support selecting a region',
@@ -2173,6 +2181,9 @@ class ExchangeRegionSchemaMixin(Schema):
                 f'Invalid region {region} for {location.name.title()}',
                 field_name='region',
             ) from e
+
+        if legacy_region is not None and legacy_region != data['region']:
+            raise ValidationError('Conflicting region values', field_name='region')
 
         return data
 
