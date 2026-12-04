@@ -2,6 +2,7 @@ import { server } from '@test/setup-files/server';
 import { http, HttpResponse } from 'msw';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IncompleteUpgradeError, SyncConflictError } from '@/modules/auth/login';
+import { getClientId } from '@/modules/core/api/client-id';
 import { ApiKeyMissingError, ApiRequestError, ApiValidationError, IncompleteQueryError } from '@/modules/core/api/types/errors';
 import { TaskNotFoundError } from '@/modules/core/tasks/types';
 import { useTaskApi } from './use-task-api';
@@ -403,6 +404,34 @@ describe('composables/api/task', () => {
       await expect(cancelAsyncTask(123))
         .rejects
         .toThrow('Failed to cancel task');
+    });
+  });
+
+  describe('client id header', () => {
+    it('should send the window client id when listing, reading and cancelling tasks', async () => {
+      const seen: Record<string, string | null> = {};
+      server.use(
+        http.get(`${backendUrl}/api/1/tasks`, ({ request }) => {
+          seen.list = request.headers.get('X-Rotki-Client-Id');
+          return HttpResponse.json({ result: { pending: [], completed: [] }, message: '' });
+        }),
+        http.get(`${backendUrl}/api/1/tasks/7`, ({ request }) => {
+          seen.read = request.headers.get('X-Rotki-Client-Id');
+          return HttpResponse.json({ result: { status: 'completed', outcome: { result: true, message: '' } }, message: '' });
+        }),
+        http.delete(`${backendUrl}/api/1/tasks/7`, ({ request }) => {
+          seen.cancel = request.headers.get('X-Rotki-Client-Id');
+          return HttpResponse.json({ result: true, message: '' });
+        }),
+      );
+      const { cancelAsyncTask, queryTaskResult, queryTasks } = useTaskApi();
+
+      await queryTasks();
+      await queryTaskResult(7);
+      await cancelAsyncTask(7);
+
+      const id = getClientId();
+      expect(seen).toStrictEqual({ list: id, read: id, cancel: id });
     });
   });
 });

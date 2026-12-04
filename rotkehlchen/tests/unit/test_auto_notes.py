@@ -196,6 +196,8 @@ def test_notes_equal_to_auto_notes_are_not_stored(database: DBHandler) -> None:
         ).fetchall() == [(None,), (extended.notes,), ('My expensive transaction',)]
         events = dbevents.get_history_events_internal(cursor=cursor, filter_query=HistoryEventFilterQuery.make(), aggregate_by_group_ids=False)  # noqa: E501
 
+    # all three share a timestamp, which is all the default query orders by
+    events.sort(key=lambda event: event.identifier)  # type: ignore[arg-type,return-value]  # stored events have an id
     assert events[0].notes is None
     assert events[0].serialize()['auto_notes'] == f'Send 0.5 ETH to {OTHER}'
     assert events[1].serialize()['user_notes'] == extended.notes

@@ -65,8 +65,10 @@ class Task:
         self.exc_info: ExcInfo | None = None
         # bookkeeping set by the orchestration layers after construction
         self.task_id: int | None = None  # the REST async-query task id
+        self.client_id: str | None = None  # the REST client that spawned it, None if it sent none
         self.api_command: Callable[..., Any] | None = None  # the REST command, inspected by cancellation paths  # noqa: E501
         self.started_at = ts_now()  # unix seconds at which the task was spawned
+        self.completed_at: int | None = None  # unix seconds at which its REST result was written
         self.exception_is_error: bool = True  # whether the task supervisor logs a death as error
         self.supervisor_id: int = 0  # the task supervisor's id for clients, not the REST task_id
         self.kind = BackgroundTaskKind.OTHER  # what the task supervisor reports it working on

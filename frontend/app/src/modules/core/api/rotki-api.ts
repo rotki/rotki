@@ -8,7 +8,7 @@ import { DEFAULT_TIMEOUT, DOWNLOAD_TIMEOUT, RequestTarget } from '@/modules/core
 import { RequestCancelledError } from '@/modules/core/api/request-queue/errors';
 import { RequestQueue } from '@/modules/core/api/request-queue/queue';
 import { defaultPriorityFor } from '@/modules/core/api/request-queue/request-priority';
-import { transformRequestBody, transformRequestQuery } from '@/modules/core/api/request-transformers';
+import { transformRequestBody, transformRequestHeaders, transformRequestQuery } from '@/modules/core/api/request-transformers';
 import { createResponseParser, createStatusError, tryParseJson, unwrapResult } from '@/modules/core/api/response-handlers';
 import { SESSION_BOUND_TAG, sessionSignalFor, withSessionSignal } from '@/modules/core/api/session-gate';
 import { queryTransformer } from '@/modules/core/api/transformers';
@@ -244,6 +244,7 @@ export class RotkiApi {
         ...fetchOptions,
         // Resolved per execution, so a request queued before `setup()` follows the new backend.
         baseURL: this.baseUrlFor(target),
+        headers: transformRequestHeaders(fetchOptions.headers, target),
         timeout,
         signal,
         ignoreResponseError: true,

@@ -58,9 +58,15 @@ def test_unhandled_exception_is_internal(rotkehlchen_api_server: APIServer) -> N
 def test_finished_task_failures_carry_their_cause(rotkehlchen_api_server: APIServer) -> None:
     """A cancelled task is not a failure to show, a task that died is a bug to report."""
     rest_api = rotkehlchen_api_server.rest_api
-    cancelled = MagicMock(task_id=9001, exception=TaskCancelledError(), cancellation_token=None)
+    cancelled = MagicMock(
+        task_id=9001,
+        client_id=None,  # spawned without a client id, like the request reading it below
+        exception=TaskCancelledError(),
+        cancellation_token=None,
+    )
     died = MagicMock(
         task_id=9002,
+        client_id=None,
         exception=(error := ValueError('boom')),
         exc_info=(ValueError, error, None),
         cancellation_token=None,

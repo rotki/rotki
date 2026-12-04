@@ -22,7 +22,12 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
-from rotkehlchen.concurrency import TaskCancelledError, cancellable_sleep, wait
+from rotkehlchen.concurrency import (
+    TaskCancelledError,
+    cancellable_sleep,
+    spawn as spawn_concurrent,
+    wait,
+)
 from rotkehlchen.constants import HOUR_IN_SECONDS
 from rotkehlchen.constants.assets import (
     A_BTC,
@@ -162,6 +167,31 @@ def test_potential_maybe_schedule_task(task_manager: TaskManager):
     assert [function.__name__ for function in task_manager.priority_tasks_queue] == [
         '_maybe_trigger_calendar_reminder',
     ]
+
+
+@pytest.mark.parametrize('max_tasks_num', [2])
+def test_finished_api_tasks_do_not_hold_scheduler_slots(task_manager: TaskManager) -> None:
+    """A finished api task waits only for its client to read the result, which a closed
+    window never does, so it must not keep the periodic tasks from being scheduled."""
+    release = threading.Event()
+    finished = [spawn_concurrent(lambda: None) for _ in range(2)]
+    for task in finished:
+        task.join()
+    running = [spawn_concurrent(release.wait) for _ in range(2)]
+    task_manager.potential_tasks = [MagicMock()]
+    try:
+        with patch.object(task_manager, '_run_scheduler_check', return_value=False) as check:
+            task_manager.api_tasks[:] = finished
+            task_manager._schedule()
+            assert check.call_count == 1
+
+            task_manager.api_tasks[:] = running
+            task_manager._schedule()
+            assert check.call_count == 1
+    finally:
+        release.set()
+        for task in running:
+            task.join()
 
 
 def test_periodic_historical_balances_skip_active_remediation(task_manager: TaskManager) -> None:

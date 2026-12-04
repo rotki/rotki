@@ -178,6 +178,7 @@ try {
 
   const preflight = await request('OPTIONS', '/api/1/assets/updates');
   check('preflight for a mocked path is answered locally', preflight.status === 200, String(preflight.status));
+  check('preflight allows the client id header', /x-rotki-client-id/i.test(preflight.headers['access-control-allow-headers'] ?? ''), preflight.headers['access-control-allow-headers']);
 
   check('websocket upgrade forwarded', (await upgrade()) === 101);
 
