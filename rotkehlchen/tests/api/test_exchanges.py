@@ -60,6 +60,7 @@ from rotkehlchen.types import (
     TimestampMS,
 )
 from rotkehlchen.utils.misc import ts_now
+from rotkehlchen.utils.mixins.common import function_sig_key
 
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
@@ -1236,6 +1237,21 @@ def test_edit_exchange_region(rotkehlchen_api_server_with_exchanges: APIServer) 
             'WHERE credential_name=? AND setting_name=?',
             (updated_bybit.name, 'bybit_region'),
         ).fetchone()[0] == 'eea'
+
+    # an edit does not wait for a running history query to finish
+    history_lock = updated_bybit.get_query_lock(function_sig_key('query_history_events', False, False))  # noqa: E501
+    with history_lock, patch('rotkehlchen.exchanges.manager.REGIONAL_EDIT_LOCK_TIMEOUT', 0):
+        assert_error_response(
+            response=requests.patch(exchange_url, json={
+                'name': updated_bybit.name, 'location': 'bybit', 'region': 'global',
+            }),
+            status_code=HTTPStatus.CONFLICT,
+            contained_in_msg=f'bybit exchange {updated_bybit.name} is being queried',
+        )
+    assert updated_bybit.region == BybitRegion.EEA
+    for query in ('query_history_events', 'requery_exchange_history_events', 'query_balances'):
+        assert (lock := updated_bybit.get_query_lock(function_sig_key(query, False, False))).acquire(blocking=False)  # noqa: E501
+        lock.release()
 
     for data, error in (
         (
