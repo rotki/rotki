@@ -4,6 +4,7 @@ import { ofetch } from 'ofetch';
 import { IncompleteUpgradeError, SyncConflictError, SyncConflictPayload } from '@/modules/auth/login';
 import { CHAIN_KEYED_SETTINGS, DEFAULT_TIMEOUT, TASKS_TIMEOUT } from '@/modules/core/api/constants';
 import { type CarriesFailureCause, parseFailureCause } from '@/modules/core/api/failure-cause';
+import { transformRequestHeaders } from '@/modules/core/api/request-transformers';
 import { api } from '@/modules/core/api/rotki-api';
 import { camelCaseTransformer } from '@/modules/core/api/transformers';
 import { ApiKeyMissingError, ApiRequestError, ApiValidationError, IncompleteQueryError } from '@/modules/core/api/types/errors';
@@ -88,6 +89,7 @@ export function useTaskApi(): UseTaskApiReturn {
   const queryTaskResult = async <T>(id: number): Promise<CompletedTaskOutcome<T>> => {
     const response = await ofetch.raw<ActionResult<TaskResultResponse<ActionResult<T>>>>(`/tasks/${id}`, {
       baseURL: api.baseURL,
+      headers: transformRequestHeaders(undefined),
       timeout: TASKS_TIMEOUT,
       ignoreResponseError: true,
       parseResponse: (text: string) => camelCaseTransformer(JSON.parse(text), CHAIN_KEYED_SETTINGS),
@@ -123,6 +125,7 @@ export function useTaskApi(): UseTaskApiReturn {
     const response = await ofetch.raw<ActionResult<boolean>>(`/tasks/${id}`, {
       method: 'DELETE',
       baseURL: api.baseURL,
+      headers: transformRequestHeaders(undefined),
       timeout: DEFAULT_TIMEOUT,
       ignoreResponseError: true,
       parseResponse: (text: string) => camelCaseTransformer(JSON.parse(text)),

@@ -1,4 +1,6 @@
 import type { NonEmptyPropertiesOptions } from '@/modules/core/api/types';
+import { CLIENT_ID_HEADER, getClientId } from '@/modules/core/api/client-id';
+import { RequestTarget } from '@/modules/core/api/constants';
 import { queryTransformer, snakeCaseTransformer } from '@/modules/core/api/transformers';
 import { nonEmptyProperties } from '@/modules/core/common/data/data';
 
@@ -78,4 +80,23 @@ export function transformRequestQuery(
 
   // skipSnakeCase leaves both the keys and the values alone, so the bag is handed back as it is.
   return transformed;
+}
+
+/**
+ * Adds this window's client id to a backend request's headers, so the backend scopes the async
+ * tasks the request spawns or reads to this window.
+ *
+ * @remarks
+ * Colibri has no async tasks, so its requests keep their headers as they are.
+ */
+export function transformRequestHeaders(
+  headers: HeadersInit | undefined,
+  target?: RequestTarget,
+): HeadersInit | undefined {
+  if (target === RequestTarget.COLIBRI)
+    return headers;
+
+  const merged = new Headers(headers);
+  merged.set(CLIENT_ID_HEADER, getClientId());
+  return merged;
 }

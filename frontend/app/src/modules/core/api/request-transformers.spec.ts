@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { transformRequestBody, transformRequestQuery } from './request-transformers';
+import { getClientId } from '@/modules/core/api/client-id';
+import { RequestTarget } from '@/modules/core/api/constants';
+import { transformRequestBody, transformRequestHeaders, transformRequestQuery } from './request-transformers';
 
 describe('request-transformers', () => {
   describe('transformRequestBody', () => {
@@ -177,6 +179,27 @@ describe('request-transformers', () => {
       const result = transformRequestQuery(query, {});
 
       expect(result).toEqual({ limit: 100, offset: 0 });
+    });
+  });
+
+  describe('transformRequestHeaders', () => {
+    it('should add the window client id to a backend request', () => {
+      const headers = new Headers(transformRequestHeaders(undefined));
+
+      expect(headers.get('X-Rotki-Client-Id')).toBe(getClientId());
+    });
+
+    it('should keep the headers the request already carries', () => {
+      const headers = new Headers(transformRequestHeaders({ 'Content-Type': 'application/json' }, RequestTarget.CORE));
+
+      expect(headers.get('Content-Type')).toBe('application/json');
+      expect(headers.get('X-Rotki-Client-Id')).toBe(getClientId());
+    });
+
+    it('should leave a colibri request without the client id', () => {
+      const original = { Accept: 'application/json' };
+
+      expect(transformRequestHeaders(original, RequestTarget.COLIBRI)).toBe(original);
     });
   });
 });
