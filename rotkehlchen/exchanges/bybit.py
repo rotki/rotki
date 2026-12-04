@@ -51,6 +51,7 @@ from rotkehlchen.types import (
     TimestampMS,
 )
 from rotkehlchen.utils.misc import combine_dicts, ts_ms_to_sec, ts_now, ts_now_in_ms, ts_sec_to_ms
+from rotkehlchen.utils.mixins.lockable import protect_with_lock
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -162,25 +163,26 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
         changed = super().edit_exchange_credentials(credentials)
         if changed is True:
             self.session.headers.update({'X-BAPI-API-KEY': self.api_key})
+            self.first_connection_made = False
 
         return changed
+
+    def edit_exchange_extras(self, extras: dict) -> tuple[bool, str]:
+        previous_region = self.region
+        result = super().edit_exchange_extras(extras)
+        if self.region != previous_region:
+            self.first_connection_made = False
+
+        return result
 
     def first_connection(self) -> None:
         if self.first_connection_made is True:
             return
 
-        try:
-            result = self._api_query(path='user/query-api')
-        except RemoteError as e:
-            log.error(f'Could not get api key information at connection for bybit due to {e}')
-            return
-
-        try:
-            self.is_unified_account = result['uta'] == 1
-        except KeyError:
-            log.error('Failed to read uta value from first connection due to key error')
-            return
-
+        result = self._api_query(path='user/query-api')
+        if (account_mode := result.get('uta')) not in (0, 1):
+            raise RemoteError('Bybit returned missing or invalid account mode (uta)')
+        self.is_unified_account = account_mode == 1
         self.first_connection_made = True
 
     def _api_query(
@@ -537,6 +539,7 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
 
         return asset_balances, None
 
+    @protect_with_lock()
     def query_balances(self, **kwargs: Any) -> ExchangeQueryBalances:
         """
         Query balances at bybit.
@@ -544,7 +547,10 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
         Known limitations:
         - It can't query balance deposited in bots. The API doesn't provide this information
         """
-        self.first_connection()
+        try:
+            self.first_connection()
+        except RemoteError as e:
+            return None, str(e)
 
         account_assets_balance, err = self._query_account_balances()
         if err is not None:
@@ -651,6 +657,7 @@ class Bybit(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
             event_queue: HistoryEventQueue | None = None,
     ) -> tuple[Sequence[HistoryBaseEntry], Timestamp]:
         """Query deposits and withdrawals sequentially"""
+        self.first_connection()
         events: list[AssetMovement | SwapEvent] = []
         for event_type in (HistoryEventType.DEPOSIT, HistoryEventType.WITHDRAWAL):
             source_events = self._query_deposits_withdrawals(

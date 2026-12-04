@@ -47,6 +47,10 @@ class LockableQueryMixIn:
         # Accessing and writing to the query_locks map also needs to be protected
         self.query_locks_map_lock = Semaphore()
 
+    def get_query_lock(self, key: int) -> Semaphore:
+        with self.query_locks_map_lock:
+            return self.query_locks_map[key]
+
 
 def protect_with_lock(arguments_matter: bool = False, skip_ignore_cache: bool = False) -> Callable:
     """ This is a decorator for protecting a call of an object with a lock
@@ -68,9 +72,7 @@ def protect_with_lock(arguments_matter: bool = False, skip_ignore_cache: bool = 
                 *args,
                 **kwargs,
             )
-            with wrappingobj.query_locks_map_lock:
-                lock = wrappingobj.query_locks_map[lock_key]
-            with lock:
+            with wrappingobj.get_query_lock(lock_key):
                 return f(wrappingobj, *args, **kwargs)
 
         return wrapper

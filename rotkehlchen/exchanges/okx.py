@@ -49,6 +49,7 @@ from rotkehlchen.types import (
     TimestampMS,
 )
 from rotkehlchen.utils.misc import ts_sec_to_ms
+from rotkehlchen.utils.mixins.lockable import protect_with_lock
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -254,6 +255,7 @@ class Okx(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
             return False, 'Error validating API credentials'
         return True, ''
 
+    @protect_with_lock()
     def query_balances(self, **kwargs: Any) -> ExchangeQueryBalances:
         """
         https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-balance

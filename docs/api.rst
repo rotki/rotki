@@ -2311,7 +2311,7 @@ Get a list of setup exchanges
       {
           "result": [
                {"location": "kraken", "name": "kraken1", "kraken_account_type": "starter"},
-               {"location": "okx", "name": "okx1", "region": "global"},
+               {"location": "okx", "name": "okx1", "region": "global", "okx_location": "global"},
                {"location": "bybit", "name": "bybit1", "region": "eea"},
                {"location": "poloniex", "name": "poloniex1"},
                {"location": "binance", "name": "binance1"}
@@ -2319,7 +2319,7 @@ Get a list of setup exchanges
           "message": ""
       }
 
-   :resjson list result: A list of exchange location/name pairs that have been setup for the logged in user. Kraken entries also have the ``kraken_account_type`` and entries of exchanges with regional entities (Bybit, Gate and OKX) also have the ``region``.
+   :resjson list result: A list of exchange location/name pairs that have been setup for the logged in user. Kraken entries also have the ``kraken_account_type`` and entries of exchanges with regional entities (Bybit, Gate and OKX) also have the ``region``. Gate and OKX also return their legacy ``gate_location`` and ``okx_location`` fields, respectively.
    :statuscode 200: The exchanges list has been successfully setup
    :statuscode 401: No user is logged in.
    :statuscode 500: Internal rotki error
@@ -2347,7 +2347,7 @@ Setup or remove an exchange
    :reqjson string api_secret: The API secret for the exchange. Required for all exchanges except Bitpanda, which only uses API key.
    :reqjson string passphrase: An optional passphrase, only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
-   :reqjson string region: An optional setting. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Defaults to "global" when the exchange is set up.
+   :reqjson string region: An optional setting. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Defaults to "global" when the exchange is set up. Gate and OKX also accept their legacy ``gate_location`` and ``okx_location`` fields, respectively. The legacy field and ``region`` must agree when both are supplied.
    :reqjson list binance_markets: An optional setting for binance and binanceus. A list of string for markets that should be queried.
 
    **Example Response**:
@@ -2429,7 +2429,7 @@ Edit an exchange entry
    :reqjson string api_secret: Optional. If given this will be the new api secret for the exchange credentials.
    :reqjson string passphrase: Optional. If given this will be the new passphrase. Only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: Optional. An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
-   :reqjson string region: Optional. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us").
+   :reqjson string region: Optional. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Gate and OKX also accept their legacy ``gate_location`` and ``okx_location`` fields, respectively. The legacy field and ``region`` must agree when both are supplied.
 
    **Example Response**:
 

@@ -203,6 +203,7 @@ class Gate(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
         else:
             return True, ''
 
+    @protect_with_lock()
     def query_balances(self, **kwargs: Any) -> ExchangeQueryBalances:
         """Query balances at Gate"""
         try:
