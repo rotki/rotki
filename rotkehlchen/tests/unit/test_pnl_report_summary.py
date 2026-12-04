@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.types import ChecksumEvmAddress
 
 pytestmark = pytest.mark.accounting_update
 
@@ -155,14 +156,20 @@ def _add_expense_fee_rule(
     )
 
 
-def _eth_deposit(ts: Timestamp, amount: str, validator_index: int = 42) -> EthDepositEvent:
+def _eth_deposit(
+        ts: Timestamp,
+        amount: str,
+        validator_index: int = 42,
+        *,
+        depositor: ChecksumEvmAddress = TEST_ADDR1,
+) -> EthDepositEvent:
     return EthDepositEvent(
         tx_ref=make_evm_tx_hash(),
         validator_index=validator_index,
         sequence_index=0,
         timestamp=TimestampMS(ts * 1000),
         amount=FVal(amount),
-        depositor=TEST_ADDR1,
+        depositor=depositor,
     )
 
 
@@ -3267,6 +3274,62 @@ def test_summary_acb_pool_lineage_survives_validator_exit(
         assert exit_summary['health']['open_data_issues'] == expected_issues
 
 
+@pytest.mark.parametrize('fully_funded', [True, False])
+def test_summary_acb_validator_lineage_includes_deposit_buckets(
+        database: DBHandler,
+        fully_funded: bool,
+) -> None:
+    add_accounting_rule(database, _T.SPEND)
+    add_eth2_validators(database, withdrawal_address=TEST_ADDR2)
+    funded_wallet = TEST_ADDR1 if fully_funded else make_evm_address()
+    funded_amount = '32' if fully_funded else '16'
+    events: list[HistoryBaseEntry] = [
+        make_evm_event(
+            TS_2025_JAN, _T.RECEIVE, amount=funded_amount, location_label=funded_wallet,
+        ),
+        _eth_deposit(Timestamp(TS_2025_JAN + 60), funded_amount, depositor=funded_wallet),
+    ]
+    if not fully_funded:
+        events.append(_eth_deposit(Timestamp(TS_2025_JAN + 120), '16'))
+    events.extend((
+        EthWithdrawalEvent(
+            validator_index=42,
+            timestamp=TimestampMS((TS_2025_JAN + 180) * 1000),
+            amount=FVal('32'),
+            withdrawal_address=TEST_ADDR2,
+            is_exit=True,
+        ),
+        make_evm_event(TS_2025_FEB, _T.SPEND, location_label=TEST_ADDR2),
+    ))
+    run_cost_basis(
+        database=database,
+        events=events,
+        price_map={(A_ETH, TS_2025_JAN): 100, (A_ETH, TS_2025_FEB): 300},
+        method=CostBasisMethod.ACB,
+    )
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=CPT_ETH2 if fully_funded else '',
+        asset=A_ETH.identifier,
+        ts_start=TS_2025_JAN,
+    )
+
+    report_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB, location_labels=[TEST_ADDR2])
+    summary = query_pnl_report_summary(database, report_filter)
+    assert_preloaded_parity(database, report_filter, summary)
+    assert summary['totals']['basis_removed'] == ('100' if fully_funded else '50')
+    assert summary['health']['open_data_issues'] == {
+        'total': 1 if fully_funded else 2,
+        'by_kind': {IssueKind.NEGATIVE_BALANCE.value: 1} if fully_funded else {
+            IssueKind.NEGATIVE_BALANCE.value: 1,
+            IssueKind.MISSING_COST_BASIS.value: 1,
+        },
+    }
+
+
 def test_summary_lineage_excludes_an_independent_swap_in_the_same_group(
         database: DBHandler,
 ) -> None:
@@ -3896,6 +3959,41 @@ def test_summary_ignored_transfer_does_not_surface_destination_blocked_bucket_is
         from_ts=TS_2025_JAN,
         location_labels=[TEST_ADDR1],
     )
+    summary = query_pnl_report_summary(database, report_filter)
+    assert_preloaded_parity(database, report_filter, summary)
+    assert summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+
+def test_summary_ignored_asset_with_unset_event_flag_does_not_surface_destination_issue(
+        database: DBHandler,
+) -> None:
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(cursor, A_DAI)
+        transfer_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=cursor,
+            event=make_evm_event(
+                TS_2025_JAN, _T.TRANSFER, asset=A_DAI, address=TEST_ADDR2,
+            ),
+            ignored_assets=set(),  # Model a stale per-event flag despite the asset-wide setting.
+        )
+    assert transfer_id is not None
+    run_cost_basis(database)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT ignored FROM history_events WHERE identifier = ?', (transfer_id,),
+        ).fetchone() == (0,)
+        assert cursor.execute(
+            'SELECT 1 FROM event_cost_basis WHERE event_identifier = ?', (transfer_id,),
+        ).fetchone() is None
+
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR2,
+        ts_start=TS_2023_JUN,
+    )
+    report_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, location_labels=[TEST_ADDR1])
     summary = query_pnl_report_summary(database, report_filter)
     assert_preloaded_parity(database, report_filter, summary)
     assert summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}

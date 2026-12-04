@@ -915,7 +915,7 @@ def _load_lot_lineage(
         acb_out_batch = pending_acb_out_ids - visited_acb_out_ids
         pending_event_ids.clear()
         pending_acb_out_ids.clear()
-        visited_event_ids.update(event_batch, acb_out_batch)
+        visited_event_ids.update(event_batch)
         visited_acb_out_ids.update(acb_out_batch)
         for chunk, placeholders in get_query_chunks(data=sorted(event_batch | acb_out_batch)):
             for (
@@ -927,11 +927,10 @@ def _load_lot_lineage(
                 f'FROM event_cost_basis WHERE event_identifier IN ({placeholders})',
                 chunk,
             ):
-                if event_id in event_batch:
-                    prefixes.add(prefix := (location, label or '', protocol or ''))
-                    buckets.add((*prefix, asset))
-                    if direction == CostBasisDirection.RECEIVE.value:
-                        enqueue_receive_dependencies(event_id, lots_json, basis_source)
+                prefixes.add(prefix := (location, label or '', protocol or ''))
+                buckets.add((*prefix, asset))
+                if event_id in event_batch and direction == CostBasisDirection.RECEIVE.value:
+                    enqueue_receive_dependencies(event_id, lots_json, basis_source)
                 if (
                     event_id in acb_out_batch and
                     row_id not in visited_acb_spends and
@@ -939,7 +938,7 @@ def _load_lot_lineage(
                 ):
                     pending_acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
 
-    return buckets, prefixes, visited_event_ids
+    return buckets, prefixes, visited_event_ids | visited_acb_out_ids
 
 
 def _count_open_data_issues(
@@ -1081,6 +1080,13 @@ def _count_open_data_issues(
             (),
         ),
         ('history_events.ignored = 0', ()),
+        (
+            (
+                'NOT EXISTS (SELECT 1 FROM multisettings '
+                "WHERE name = 'ignored_asset' AND value = history_events.asset)"
+            ),
+            (),
+        ),
     ]
     unmatched_locations = sorted({issue.location for issue in still_unmatched})
     if len(unmatched_locations) <= _MAX_INLINE_FILTER_VALUES:
