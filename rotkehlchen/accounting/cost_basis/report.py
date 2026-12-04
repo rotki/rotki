@@ -343,8 +343,6 @@ def get_disposal_lots_and_amount(
         entry_type: HistoryBaseEntryType,
         direction: str,
         is_taxable: int,
-        realized_pnl: str | None,
-        taxfree_pnl: str | None,
         amount: FVal,
         lots_consumed: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], FVal]:
@@ -360,55 +358,9 @@ def get_disposal_lots_and_amount(
     ):
         return lots_consumed, amount
 
-    if any('moved' in lot for lot in lots_consumed):
-        tagged_loss_lots = [lot for lot in lots_consumed if not lot.get('moved', False)]
-        tagged_amount = sum((FVal(lot['amount_consumed']) for lot in tagged_loss_lots), start=ZERO)
-        return tagged_loss_lots, tagged_amount if tagged_amount > ZERO else amount
-
-    # Legacy fallback for `event_cost_basis` rows written prior to `'moved'` tagging in `eth2.py`.
-    lot_metrics = [
-        (lot, amt := FVal(lot['amount_consumed']), amt * FVal(lot['basis_per_unit']))
-        for lot in lots_consumed
-    ]
-    total_consumed = sum((amt for _, amt, _ in lot_metrics), start=ZERO)
-    expected_loss_amount = total_consumed - amount if total_consumed > amount else None
-
-    if realized_pnl is None:
-        if expected_loss_amount is None:
-            return lots_consumed, amount
-
-        loss_lots: list[dict[str, Any]] = []
-        acc_amount = ZERO
-        for lot, lot_amount, _ in lot_metrics:
-            loss_lots.append(lot)
-            acc_amount += lot_amount
-            if acc_amount >= expected_loss_amount:
-                break
-        return loss_lots, acc_amount
-
-    target_loss_basis = -(
-        FVal(realized_pnl) + (ZERO if taxfree_pnl is None else FVal(taxfree_pnl))
-    )
-    loss_lots = []
-    acc_basis = ZERO
-    acc_amount = ZERO
-    for idx, (lot, lot_amount, lot_basis) in enumerate(lot_metrics):
-        loss_lots.append(lot)
-        acc_basis += lot_basis
-        acc_amount += lot_amount
-        next_has_basis = idx + 1 < len(lot_metrics) and lot_metrics[idx + 1][2] > ZERO
-        basis_reached = (
-            acc_basis >= target_loss_basis if target_loss_basis > ZERO else True
-        )
-        if basis_reached and (
-            expected_loss_amount is None or
-            acc_amount >= expected_loss_amount or
-            (target_loss_basis > ZERO and next_has_basis)
-        ):
-            break
-
-    disposal_amount = acc_amount if acc_amount > ZERO else (expected_loss_amount or amount)
-    return loss_lots, disposal_amount
+    loss_lots = [lot for lot in lots_consumed if not lot.get('moved', False)]
+    loss_amount = sum((FVal(lot['amount_consumed']) for lot in loss_lots), start=ZERO)
+    return loss_lots, loss_amount if loss_amount > ZERO else amount
 
 
 def get_missing_lot_remainder(
@@ -790,25 +742,36 @@ def _prepare_constrained_filter(
     return ' '.join(query_parts), bindings
 
 
-def _load_lot_lineage_buckets(
+def _load_lot_lineage(
         read_cursor: DBCursor,
         consumed_lot_event_ids: set[int],
-) -> tuple[set[tuple[str, str, str, str]], set[tuple[str, str, str]]]:
-    """Load acquiring `(location, location_label, protocol, asset)` buckets for consumed lots."""
+) -> tuple[set[tuple[str, str, str, str]], set[tuple[str, str, str]], set[int]]:
+    """Load acquiring buckets and sibling event IDs across lot-creating event groups.
+
+    Expanding via `group_identifier` captures issues recorded on a sibling leg (e.g. the spend
+    or deposit leg of a swap or basis transfer whose receive leg created the consumed lot).
+    """
     buckets: set[tuple[str, str, str, str]] = set()
     prefixes: set[tuple[str, str, str]] = set()
+    event_ids: set[int] = set(consumed_lot_event_ids)
     for chunk, placeholders in get_query_chunks(data=list(consumed_lot_event_ids)):
-        for location, label, protocol, asset in read_cursor.execute(
-            'SELECT DISTINCT location, '
-            "COALESCE(location_label, ''), "
-            "COALESCE(protocol, ''), "
-            'asset '
-            f'FROM event_cost_basis WHERE event_identifier IN ({placeholders})',
-            chunk,
+        for event_id, location, label, protocol, asset in read_cursor.execute(
+            'SELECT DISTINCT cb.event_identifier, cb.location, '
+            "COALESCE(cb.location_label, ''), "
+            "COALESCE(cb.protocol, ''), "
+            'cb.asset '
+            'FROM event_cost_basis AS cb '
+            'JOIN history_events AS he ON he.identifier = cb.event_identifier '
+            f'WHERE cb.event_identifier IN ({placeholders}) '
+            'OR he.group_identifier IN ('
+            f'SELECT group_identifier FROM history_events WHERE identifier IN ({placeholders}) '
+            "AND group_identifier != '')",
+            [*chunk, *chunk],
         ):
+            event_ids.add(event_id)
             buckets.add((location, label, protocol, asset))
             prefixes.add((location, label, protocol))
-    return buckets, prefixes
+    return buckets, prefixes, event_ids
 
 
 def _count_open_data_issues(
@@ -878,7 +841,7 @@ def _count_open_data_issues(
         return open_issues_total, dict(issues_by_kind)
 
     if len(consumed_lot_event_ids) > 0:
-        lineage_buckets, lineage_prefixes = _load_lot_lineage_buckets(
+        lineage_buckets, lineage_prefixes, lineage_event_ids = _load_lot_lineage(
             read_cursor=read_cursor,
             consumed_lot_event_ids=consumed_lot_event_ids,
         )
@@ -886,7 +849,7 @@ def _count_open_data_issues(
             issues=unmatched,
             buckets=lineage_buckets,
             prefixes=lineage_prefixes,
-            event_ids=consumed_lot_event_ids,
+            event_ids=lineage_event_ids,
         )):
             return open_issues_total, dict(issues_by_kind)
 
@@ -1138,8 +1101,6 @@ class _SummaryAggregator:
             entry_type=row.entry_type,
             direction=row.direction,
             is_taxable=row.is_taxable,
-            realized_pnl=row.realized_pnl_raw,
-            taxfree_pnl=row.taxfree_pnl_raw,
             amount=event_amount,
             lots_consumed=consumed_lots,
         )

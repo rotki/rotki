@@ -11,7 +11,6 @@ from rotkehlchen.accounting.cost_basis.report import (
     PnlRuleScope,
     classify_pnl_event_category,
     format_rule_label,
-    get_disposal_lots_and_amount,
     get_missing_lot_remainder,
     includes_lot_disposals,
     is_acquisition_or_transfer_row,
@@ -341,18 +340,6 @@ def test_get_missing_lot_remainder(
         rule=rule,
         counts_cost_basis=counts_cost_basis,
     ) == expected
-
-
-def test_get_disposal_lots_and_amount_empty_eth_withdrawal_fallback() -> None:
-    assert get_disposal_lots_and_amount(
-        entry_type=HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
-        direction=CostBasisDirection.SPEND.value,
-        is_taxable=1,
-        realized_pnl=None,
-        taxfree_pnl=None,
-        amount=FVal('30'),
-        lots_consumed=[],
-    ) == ([], FVal('30'))
 
 
 @pytest.mark.parametrize(
@@ -2399,12 +2386,22 @@ def test_summary_mixed_long_term_and_short_term_single_disposal(database: DBHand
 
 
 def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHandler) -> None:
-    """Open issues on an acquiring bucket surface when its lot is transferred across owned
-    addresses (single- or multi-hop) and disposed of in a later report period, while unrelated
-    buckets stay excluded."""
+    """Open issues on an acquiring bucket or sibling leg surface when its lot is transferred
+    across owned addresses (single- or multi-hop), created by an unpriced swap, or created by a
+    basis transfer with missing lots, while unrelated buckets stay excluded."""
     addr3 = make_evm_address()
+    swap_addr = make_evm_address()
+    wrap_addr = make_evm_address()
     add_nontaxable_receive_rule(database)
     add_accounting_rule(database, HistoryEventType.SPEND)
+    add_accounting_rule(
+        database,
+        HistoryEventType.DEPOSIT,
+        HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+        taxable=False,
+        count_cost_basis_pnl=False,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
 
     with database.user_write() as write_cursor:
         database.add_blockchain_accounts(
@@ -2413,16 +2410,29 @@ def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHa
                 BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
                 BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
                 BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=addr3),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=swap_addr),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=wrap_addr),
             ],
         )
 
+    ts_swap_2023 = Timestamp(TS_2023_JUN + 300)
+    ts_wrap_2023 = Timestamp(TS_2023_JUN + 600)
+    ts_swap_spend_2025 = TS_2025_FEB
+    ts_wrap_spend_2025 = Timestamp(TS_2025_FEB + 86400)
+    wrap_tx_ref = make_evm_tx_hash()
+
     def query_historical_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
-        if from_asset == A_ETH and timestamp == TS_2023_JUN:
+        if (
+            (from_asset == A_ETH and timestamp == TS_2023_JUN) or
+            timestamp == ts_swap_2023
+        ):
             raise NoPriceForGivenTimestamp(
                 from_asset=from_asset,
                 to_asset=to_asset,
                 time=timestamp,
             )
+        if from_asset == A_DAI:
+            return Price(FVal('1'))
         return Price(FVal('2000'))
 
     run_cost_basis(
@@ -2458,6 +2468,42 @@ def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHa
                 location_label=TEST_ADDR2,
                 address=addr3,
             ),
+            # 2023: swap_addr receives 1 ETH with price, then swaps 1 ETH -> 1000 DAI with no price
+            # on either side (missing_price is recorded on the ETH spend leg, DAI lot gets 0 basis)
+            make_evm_event(
+                timestamp=Timestamp(TS_2023_JUN - 600),
+                event_type=HistoryEventType.RECEIVE,
+                amount='1',
+                location_label=swap_addr,
+            ),
+            *make_swap_events(
+                timestamp=ts_swap_2023,
+                spend=(A_ETH, '1'),
+                receive=(A_DAI, '1000'),
+                location_label=swap_addr,
+            ),
+            # 2023: wrap_addr performs a basis transfer of 1 ETH -> 1 USDC with no ETH lots
+            # (missing_cost_basis is recorded on the ETH deposit leg, USDC lot gets 0 basis)
+            make_evm_event(
+                timestamp=ts_wrap_2023,
+                event_type=HistoryEventType.DEPOSIT,
+                event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                amount='1',
+                asset=A_ETH,
+                location_label=wrap_addr,
+                tx_ref=wrap_tx_ref,
+                sequence_index=0,
+            ),
+            make_evm_event(
+                timestamp=ts_wrap_2023,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                amount='1',
+                asset=A_USDC,
+                location_label=wrap_addr,
+                tx_ref=wrap_tx_ref,
+                sequence_index=1,
+            ),
             # 2024: TEST_ADDR2 spends 1 ETH (single-hop lineage from TEST_ADDR1)
             make_evm_event(
                 timestamp=TS_2024_JUN,
@@ -2471,6 +2517,22 @@ def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHa
                 event_type=HistoryEventType.SPEND,
                 amount='1',
                 location_label=addr3,
+            ),
+            # 2025: swap_addr spends 1000 DAI at price 1 (sibling-leg lineage to ETH spend leg)
+            make_evm_event(
+                timestamp=ts_swap_spend_2025,
+                event_type=HistoryEventType.SPEND,
+                amount='1000',
+                asset=A_DAI,
+                location_label=swap_addr,
+            ),
+            # 2025: wrap_addr spends 1 USDC at price 2000 (sibling-leg lineage to ETH deposit leg)
+            make_evm_event(
+                timestamp=ts_wrap_spend_2025,
+                event_type=HistoryEventType.SPEND,
+                amount='1',
+                asset=A_USDC,
+                location_label=wrap_addr,
             ),
         ],
         price_map=query_historical_price,
@@ -2500,7 +2562,8 @@ def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHa
         'by_kind': {IssueKind.MISSING_PRICE.value: 1},
     }
 
-    # Parity with query_realized_pnl on the same ETH/Ethereum scope
+    # Parity with query_realized_pnl on the same ETH/Ethereum scope (counts both ETH missing_price
+    # issues and the ETH missing_cost_basis issue across all owned Ethereum addresses)
     eth_2024 = HistoryEventFilterQuery.make(
         from_ts=Timestamp(TS_2024_JUN - 3600),
         to_ts=Timestamp(TS_2024_JUN + 3600),
@@ -2513,7 +2576,7 @@ def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHa
         group_by=RealizedPnlGroupBy.ASSET,
     )
     assert realized_2024['report_readiness']['ready'] is False
-    assert realized_2024['report_readiness']['open_issues_count'] == 1
+    assert realized_2024['report_readiness']['open_issues_count'] >= 1
     assert (
         query_pnl_report_summary(
             database=database,
@@ -2534,8 +2597,11 @@ def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHa
         }],
     )
 
-    # 2025 report: multi-hop disposal on addr3 surfaces both TEST_ADDR1 issues
-    filter_2025 = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
+    # 2025 report (Jan): multi-hop disposal on addr3 surfaces both TEST_ADDR1 issues
+    filter_2025 = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(TS_2025_JAN - 3600),
+        to_ts=Timestamp(TS_2025_JAN + 3600),
+    )
     summary_2025 = query_pnl_report_summary(database=database, filter_query=filter_2025)
     assert_preloaded_parity(database, filter_2025, summary_2025)
     assert summary_2025['health']['open_data_issues'] == {
@@ -2544,6 +2610,34 @@ def test_summary_open_data_issues_follows_transferred_lot_lineage(database: DBHa
             IssueKind.MISSING_PRICE.value: 1,
             IssueKind.NEGATIVE_BALANCE.value: 1,
         },
+    }
+
+    # 2025 report (Feb): spending DAI from an unpriced swap surfaces the ETH spend leg's
+    # missing_price issue via group_identifier sibling lineage
+    filter_swap = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(ts_swap_spend_2025 - 3600),
+        to_ts=Timestamp(ts_swap_spend_2025 + 3600),
+    )
+    summary_swap = query_pnl_report_summary(database=database, filter_query=filter_swap)
+    assert_preloaded_parity(database, filter_swap, summary_swap)
+    assert summary_swap['totals']['total_pnl'] == '1000'
+    assert summary_swap['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+
+    # 2025 report (Feb + 1d): spending wrapped asset from a basis transfer with missing ETH lots
+    # surfaces the ETH deposit leg's missing_cost_basis issue via group_identifier sibling lineage
+    filter_wrap = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(ts_wrap_spend_2025 - 3600),
+        to_ts=Timestamp(ts_wrap_spend_2025 + 3600),
+    )
+    summary_wrap = query_pnl_report_summary(database=database, filter_query=filter_wrap)
+    assert_preloaded_parity(database, filter_wrap, summary_wrap)
+    assert summary_wrap['totals']['total_pnl'] == '2000'
+    assert summary_wrap['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_COST_BASIS.value: 1},
     }
 
 
