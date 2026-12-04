@@ -12,6 +12,7 @@ import stat
 import struct
 import subprocess  # noqa: S404
 import sys
+import sysconfig
 import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -767,9 +768,14 @@ class BackendBuilder:
         being packaged, as `uv sync --no-editable` leaves it in CI. The editable install a plain
         `uv sync` makes does not count, so a local build still installs the package itself.
         """
-        try:
-            distribution = importlib.metadata.distribution('rotkehlchen')
-        except importlib.metadata.PackageNotFoundError:
+        # Only site-packages: building the package leaves rotkehlchen.egg-info in the source
+        # tree, which is on sys.path first and has no direct_url.json.
+        site_packages = list({sysconfig.get_path('purelib'), sysconfig.get_path('platlib')})
+        distribution = next(
+            iter(importlib.metadata.distributions(name='rotkehlchen', path=site_packages)),
+            None,
+        )
+        if distribution is None:
             return False
         if distribution.version != self.__env.rotki_version:
             return False
