@@ -25,6 +25,7 @@ import time
 from collections import deque
 from contextlib import contextmanager, suppress
 from enum import Enum, auto
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self
 from uuid import uuid4
@@ -359,20 +360,13 @@ CALLBACK_MAP = {
 }
 
 
-def reader_callback() -> int:
-    """Cancellation checkpoint for pooled read-only connections. Readers never
-    commit or modify driver bookkeeping state, so aborting a read statement is
-    always safe and none of the in_callback/in_critical_section guards of the
-    write connection's callback are needed here."""
-    if (token := current_token()) is not None and token.cancelled:
-        return 1
-    return 0
-
-
 class DBConnection:
 
     def _set_progress_handler(self) -> None:
-        callback = reader_callback if self._read_only else CALLBACK_MAP.get(self.connection_type)
+        callback = (
+            partial(_progress_callback, self) if self._read_only
+            else CALLBACK_MAP.get(self.connection_type)
+        )
         self._conn.set_progress_handler(callback, self.sql_vm_instructions_cb)
 
     def __init__(
@@ -448,6 +442,7 @@ class DBConnection:
         # These hold threading.get_ident() of the task where write tx/savepoints are active
         self.savepoint_task_ident: int | None = None
         self.write_task_ident: int | None = None
+        self._snapshot_task_ident: int | None = None
         # whether the current savepoint stack claimed transaction_lock itself
         # (False when the savepoints nest inside this task's own write transaction)
         self._savepoint_holds_transaction_lock = False
@@ -739,11 +734,11 @@ class DBConnection:
     def read_ctx(self) -> Generator[DBCursor]:
         if (
                 (read_pool := self._read_pool) is None or
-                self.write_task_ident == (current_id := threading.get_ident()) or
-                self.savepoint_task_ident == current_id
+                threading.get_ident() in (
+                    self.write_task_ident, self.savepoint_task_ident, self._snapshot_task_ident,
+                )
         ):
-            # No pool, or this task holds the write transaction/savepoint stack and
-            # must keep seeing its own uncommitted data: read on this connection.
+            # No pool, or this task already has a transaction on the shared connection.
             cursor = self.cursor()
             try:
                 yield cursor
@@ -791,15 +786,53 @@ class DBConnection:
             self._borrowed_reader.reader = None
             self._return_reader(reader, read_pool)
 
-    def _acquire_transaction_lock(self) -> None:
-        """Blocking acquire of the transaction slot that stays responsive to task
-        cancellation. The slot serializes write transactions and savepoint stacks
-        of different tasks against each other, replacing the previous poll-a-field
-        wait loops whose check-then-act windows were only race-free thanks to
-        cooperative gevent scheduling.
+    @contextmanager
+    def _read_transaction(self, cursor: DBCursor) -> Generator[DBCursor]:
+        cursor.execute('BEGIN DEFERRED')
+        try:
+            yield cursor
+        finally:
+            # A cancelled statement must not leave the connection pinned to its old snapshot.
+            self.rollback()
 
-        May raise TaskCancelledError.
+    @contextmanager
+    def read_snapshot_ctx(self) -> Generator[DBCursor]:
+        """Read multiple statements from the same snapshot. Do not write through this cursor.
+
+        Pooled readers take a snapshot without blocking writers. If the pool is unavailable,
+        reserve the shared connection's transaction slot instead. Nested snapshots and reads
+        inside this thread's write transaction reuse its transaction.
         """
+        current_id = threading.get_ident()
+        with self.read_ctx() as cursor:
+            connection = cursor.connection
+            if connection._read_only:
+                if connection._conn.in_transaction:
+                    yield cursor
+                else:
+                    with connection._read_transaction(cursor) as snapshot:
+                        yield snapshot
+            elif current_id in (
+                self.write_task_ident, self.savepoint_task_ident, self._snapshot_task_ident,
+            ):
+                yield cursor
+            else:
+                with self._transaction_slot():
+                    self._snapshot_task_ident = current_id
+                    try:
+                        with self._read_transaction(cursor) as snapshot:
+                            yield snapshot
+                    finally:
+                        self._snapshot_task_ident = None
+
+    def _acquire_transaction_lock(self) -> None:
+        """Acquire the shared connection's transaction slot, staying responsive to cancellation.
+
+        Serializes write transactions, savepoint stacks, and read snapshots on that connection.
+        May raise TaskCancelledError or ContextError.
+        """
+        if self._snapshot_task_ident == threading.get_ident():
+            raise ContextError('Cannot start a write or savepoint inside a shared read snapshot')
         if __debug__:
             # lock-order check: the transaction slot must be taken BEFORE entering a
             # critical section (see _transaction_slot docstring) -- the reverse order

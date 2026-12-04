@@ -1,0 +1,1537 @@
+"""History-based PnL report summary queries and shared classification/rule helpers."""
+import json
+from collections import defaultdict
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from itertools import starmap
+from operator import itemgetter
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
+
+from rotkehlchen.accounting.cost_basis.lots import (
+    BASIS_DEPENDENCY_EVENT_IDS,
+    BasisSource,
+    CostBasisDirection,
+)
+from rotkehlchen.accounting.cost_basis.pnl import (
+    BUILTIN_RULE_FREE_ENTRY_TYPES,
+    BUILTIN_RULE_FREE_EVENT_TYPES,
+    evaluated_through_ts_ms,
+    get_unprocessed_from_ts,
+)
+from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
+from rotkehlchen.accounting.cost_basis.swap_lookahead import (
+    NON_PAIR_RECEIVE_SUBTYPES,
+    IgnoredAwarePairLookup,
+    event_buckets,
+    pair_treatment,
+    resolve_pair_lookahead,
+)
+from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.decoding.constants import CPT_GAS
+from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
+from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+from rotkehlchen.constants import ZERO
+from rotkehlchen.constants.assets import A_KFEE
+from rotkehlchen.db.constants import COST_BASIS_SETTINGS
+from rotkehlchen.db.filtering import ALL_EVENTS_DATA_JOIN, HistoryEventFilterQuery
+from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.settings import serialize_db_setting
+from rotkehlchen.db.utils import get_query_chunks
+from rotkehlchen.errors.asset import UnknownAsset
+from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES
+from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
+from rotkehlchen.history.events.structures.types import (
+    HistoryEventSubType,
+    HistoryEventType,
+)
+from rotkehlchen.locations.constants import LOCATION_HYPERLIQUID, LOCATION_KRAKEN
+from rotkehlchen.tasks.historical_balances import (
+    HYPERCORE_BUCKET_PROTOCOL,
+    resolve_bucket_asset_ids,
+)
+from rotkehlchen.types import TimestampMS
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping, Sequence
+
+    from rotkehlchen.accounting.cost_basis.swap_lookahead import EventBucketsCache
+    from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
+    from rotkehlchen.db.accounting_rules import RuleInformation
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.db.filtering import HistoryBaseEntryFilterQuery
+    from rotkehlchen.db.settings import DBSettings
+
+
+class PnlEventCategory(StrEnum):
+    """Deterministic category grouping for realized event_cost_basis rows."""
+    STAKING_REWARD = 'staking_reward'
+    INCOME = 'income'
+    FEE = 'fee'
+    DISPOSAL = 'disposal'
+
+
+class PnlRuleScope(StrEnum):
+    """Scope classification of an applied accounting rule."""
+    DEFAULT = 'default'
+    PROTOCOL = 'protocol'
+    EVENT_OVERRIDE = 'event_override'
+
+
+class PnlExportFile(StrEnum):
+    """Exportable CSV files for the history-based PnL report bundle."""
+    PNL_EVENTS = 'pnl_events'
+    LOT_DISPOSALS = 'lot_disposals'
+    SUMMARY = 'summary'
+    RULES_AND_SETTINGS = 'rules_and_settings'
+    ACQUISITIONS_AND_TRANSFERS = 'acquisitions_and_transfers'
+
+
+DEFAULT_PNL_EXPORT_FILES: Final[tuple[PnlExportFile, ...]] = (
+    PnlExportFile.PNL_EVENTS,
+    PnlExportFile.LOT_DISPOSALS,
+    PnlExportFile.SUMMARY,
+    PnlExportFile.RULES_AND_SETTINGS,
+)
+
+CATEGORY_ORDER: Final[tuple[PnlEventCategory, ...]] = (
+    PnlEventCategory.DISPOSAL,
+    PnlEventCategory.STAKING_REWARD,
+    PnlEventCategory.INCOME,
+    PnlEventCategory.FEE,
+)
+
+RULES_AND_SETTINGS_METADATA_KEYS: Final[tuple[str, ...]] = (
+    'period_start_utc',
+    'period_end_utc',
+    'exported_at_utc',
+    'rotki_version',
+    'profit_currency',
+)
+
+RULES_AND_SETTINGS_HEALTH_KEYS: Final[tuple[str, ...]] = (
+    'stale',
+    'unpriced_events',
+    'open_data_issues',
+    'unruled_events',
+)
+
+RULES_AND_SETTINGS_STATIC_ROWS: Final = (
+    len(RULES_AND_SETTINGS_METADATA_KEYS) +
+    len(COST_BASIS_SETTINGS) +
+    len(RULES_AND_SETTINGS_HEALTH_KEYS)
+)
+
+_UNSET: Final = 'unset'
+_MAX_INLINE_FILTER_VALUES: Final = 500
+_RULE_IGNORED_ENTRY_TYPES: Final = frozenset((
+    HistoryBaseEntryType.ETH_BLOCK_EVENT,
+    HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
+    HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+))
+_ETH2_PROTOCOL_ENTRY_TYPES_DB: Final = frozenset((
+    HistoryBaseEntryType.ETH_DEPOSIT_EVENT.serialize_for_db(),
+    HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
+))
+_EVM_ENTRY_TYPES_DB: Final = frozenset((
+    HistoryBaseEntryType.EVM_EVENT.serialize_for_db(),
+    HistoryBaseEntryType.EVM_SWAP_EVENT.serialize_for_db(),
+    HistoryBaseEntryType.ETH_DEPOSIT_EVENT.serialize_for_db(),
+))
+
+_FULL_COST_BASIS_COLUMNS: Final = (
+    'cost_basis.event_identifier, history_events.group_identifier, '
+    'cost_basis.timestamp, history_events.entry_type, history_events.type, '
+    'history_events.subtype, chain_events_info.counterparty, cost_basis.location, '
+    'cost_basis.location_label, cost_basis.protocol, cost_basis.asset, '
+    'history_events.amount, cost_basis.direction, cost_basis.lot_created_id, '
+    'cost_basis.basis_per_unit, cost_basis.basis_source, cost_basis.lots_consumed_json, '
+    'cost_basis.proceeds, cost_basis.realized_pnl, cost_basis.taxfree_pnl, '
+    'cost_basis.basis_removed, cost_basis.is_taxable, cost_basis.method, '
+    'chain_events_info.tx_ref, history_events.extra_data, history_events.notes'
+)
+_SUMMARY_COST_BASIS_COLUMNS: Final = (
+    'cost_basis.event_identifier, history_events.group_identifier, cost_basis.location, '
+    'cost_basis.location_label, cost_basis.protocol, cost_basis.asset, cost_basis.timestamp, '
+    'cost_basis.direction, cost_basis.basis_source, cost_basis.lots_consumed_json, '
+    'cost_basis.proceeds, cost_basis.realized_pnl, cost_basis.taxfree_pnl, '
+    'cost_basis.basis_removed, cost_basis.is_taxable, history_events.entry_type, '
+    'history_events.type, history_events.subtype, history_events.amount, '
+    'chain_events_info.counterparty'
+)
+
+
+class CostBasisEventRow(NamedTuple):
+    """Materialized `event_cost_basis` row joined with its history event metadata."""
+    event_identifier: int
+    group_identifier: str
+    timestamp_ms: TimestampMS
+    entry_type: HistoryBaseEntryType
+    event_type: HistoryEventType
+    event_subtype: HistoryEventSubType
+    counterparty: str | None
+    location: str
+    location_label: str | None
+    protocol: str | None
+    asset_id: str
+    amount: FVal
+    direction: str
+    lot_created_id: str | None
+    basis_per_unit: str | None
+    basis_source: str | None
+    lots_consumed: list[dict[str, Any]]
+    proceeds: str | None
+    realized_pnl: str | None
+    taxfree_pnl: str | None
+    basis_removed: str | None
+    is_taxable: int
+    method: str
+    tx_ref: bytes | None
+    extra_data: str | None
+    notes: str | None
+
+
+def _build_cost_basis_rows_query(
+        columns: str,
+        filters: str,
+        *,
+        ordered: bool,
+) -> str:
+    order_clause = (
+        ' ORDER BY cost_basis.timestamp ASC, cost_basis.sequence_index ASC, cost_basis.id ASC'
+        if ordered else ''
+    )
+    return (
+        f'SELECT {columns} '
+        'FROM event_cost_basis AS cost_basis '
+        'JOIN history_events ON history_events.identifier = cost_basis.event_identifier '
+        'LEFT JOIN chain_events_info ON chain_events_info.identifier = cost_basis.event_identifier '  # noqa: E501
+        'WHERE cost_basis.event_identifier IN '
+        '(SELECT history_events.identifier AS history_events_identifier '
+        f'{ALL_EVENTS_DATA_JOIN} {filters}){order_clause}'
+    )
+
+
+def iter_cost_basis_event_rows(
+        cursor: DBCursor,
+        filter_query: HistoryBaseEntryFilterQuery,
+) -> Iterator[CostBasisEventRow]:
+    """Stream ordered `event_cost_basis` rows with joined history event metadata."""
+    filters, bindings = filter_query.prepare(with_pagination=False, with_order=False)
+    query_sql = _build_cost_basis_rows_query(
+        columns=_FULL_COST_BASIS_COLUMNS,
+        filters=filters,
+        ordered=True,
+    )
+    for raw in cursor.execute(query_sql, bindings):
+        lots_raw = raw[16] if raw[12] == CostBasisDirection.SPEND.value else None
+        yield CostBasisEventRow(
+            event_identifier=raw[0],
+            group_identifier=raw[1],
+            timestamp_ms=TimestampMS(raw[2]),
+            entry_type=HistoryBaseEntryType.deserialize_from_db(raw[3]),
+            event_type=HistoryEventType.deserialize(raw[4]),
+            event_subtype=HistoryEventSubType.deserialize(raw[5]),
+            counterparty=raw[6],
+            location=raw[7],
+            location_label=raw[8],
+            protocol=raw[9],
+            asset_id=raw[10],
+            amount=FVal(raw[11]),
+            direction=raw[12],
+            lot_created_id=raw[13],
+            basis_per_unit=raw[14],
+            basis_source=raw[15],
+            lots_consumed=json.loads(lots_raw) if lots_raw else [],
+            proceeds=raw[17],
+            realized_pnl=raw[18],
+            taxfree_pnl=raw[19],
+            basis_removed=raw[20],
+            is_taxable=raw[21],
+            method=raw[22],
+            tx_ref=raw[23],
+            extra_data=raw[24],
+            notes=raw[25],
+        )
+
+
+def load_cost_basis_event_rows(
+        cursor: DBCursor,
+        filter_query: HistoryBaseEntryFilterQuery,
+) -> list[CostBasisEventRow]:
+    """Materialize ordered `event_cost_basis` rows for multi-pass consumers (e.g. export)."""
+    return list(iter_cost_basis_event_rows(cursor=cursor, filter_query=filter_query))
+
+
+def get_rule_scope(rule_info: RuleInformation) -> PnlRuleScope:
+    """Classify a rule as an event override, protocol-specific rule, or default rule."""
+    if rule_info.is_event_specific:
+        return PnlRuleScope.EVENT_OVERRIDE
+    if rule_info.event_key[2] is not None:
+        return PnlRuleScope.PROTOCOL
+    return PnlRuleScope.DEFAULT
+
+
+def format_rule_label(rule_info: RuleInformation | None) -> str:
+    """Return a concise human-readable label for an applied accounting rule."""
+    if rule_info is None:
+        return 'none'
+    if rule_info.is_event_specific:
+        return f'override #{rule_info.identifier}'
+
+    event_type, event_subtype, counterparty = rule_info.event_key
+    base = f'{event_type.serialize()}/{event_subtype.serialize()}'
+    if counterparty is not None:
+        return f'{base} ({counterparty})'
+    return base
+
+
+def is_internal_transfer_spend(
+        direction: str,
+        is_taxable: int,
+        proceeds: str | None,
+        taxfree_pnl: str | None,
+) -> bool:
+    """Whether an event_cost_basis row is the spend side of a non-taxable internal transfer.
+
+    `_CostBasisPass.transfer()` and principal-only ETH2 withdrawals write spend rows with
+    `is_taxable=0`, `proceeds=None`, `realized_pnl='0'`, and `taxfree_pnl=None`, whereas
+    non-taxable `_spend()` rows always write `taxfree_pnl='0'`.
+    """
+    return (
+        direction == CostBasisDirection.SPEND.value and
+        is_taxable == 0 and
+        proceeds is None and
+        taxfree_pnl is None
+    )
+
+
+def is_acquisition_or_transfer_row(is_taxable: int) -> bool:
+    """Whether an event_cost_basis row belongs to acquisitions/transfers rather than PnL events."""
+    return is_taxable == 0
+
+
+def is_pnl_event_row(is_taxable: int) -> bool:
+    """Whether an event_cost_basis row belongs to realized PnL events."""
+    return is_taxable == 1
+
+
+def classify_pnl_event_category(
+        direction: CostBasisDirection | str,
+        event_type: HistoryEventType,
+        event_subtype: HistoryEventSubType,
+        entry_type: HistoryBaseEntryType,
+) -> PnlEventCategory:
+    """Deterministically classify a realized event_cost_basis row into a report category."""
+    if direction == CostBasisDirection.RECEIVE.value:
+        if (
+            event_type == HistoryEventType.STAKING or
+            entry_type == HistoryBaseEntryType.ETH_BLOCK_EVENT
+        ):
+            return PnlEventCategory.STAKING_REWARD
+        return PnlEventCategory.INCOME
+
+    if event_subtype == HistoryEventSubType.FEE:
+        return PnlEventCategory.FEE
+
+    return PnlEventCategory.DISPOSAL
+
+
+def _is_fiat_asset(asset_identifier: str, cache: dict[str, bool]) -> bool:
+    if (cached := cache.get(asset_identifier)) is not None:
+        return cached
+
+    try:
+        is_fiat = Asset(asset_identifier).is_fiat()
+    except UnknownAsset:
+        is_fiat = False
+    cache[asset_identifier] = is_fiat
+    return is_fiat
+
+
+def get_disposal_lots_and_amount(
+        entry_type: HistoryBaseEntryType,
+        direction: str,
+        is_taxable: int,
+        amount: FVal,
+        lots_consumed: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], FVal]:
+    """Return `(disposal_lots, disposal_amount)` for a taxable spend row.
+
+    ETH2 slashing/exit-loss spends pack `loss_result.consumed` (plus an optional
+    `uncovered_amount` metadata entry when validator lots do not cover the full slash) followed
+    by `moved` principal lots into `lots_consumed_json` while `proceeds`/`realized_pnl` cover
+    only the lost ETH.
+    """
+    if (
+        entry_type != HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT or
+        direction != CostBasisDirection.SPEND.value or
+        is_taxable != 1
+    ):
+        return lots_consumed, amount
+
+    loss_lots = [
+        lot for lot in lots_consumed
+        if not lot.get('moved', False) and 'lot_id' in lot
+    ]
+    covered_amount = sum((FVal(lot['amount_consumed']) for lot in loss_lots), start=ZERO)
+    uncovered_amount = sum(
+        (FVal(lot['uncovered_amount']) for lot in lots_consumed if 'uncovered_amount' in lot),
+        start=ZERO,
+    )
+    total_loss_amount = covered_amount + uncovered_amount
+    return loss_lots, total_loss_amount if total_loss_amount > ZERO else amount
+
+
+def get_missing_lot_remainder(
+        asset_identifier: str,
+        event_amount: FVal,
+        consumed_lots: Sequence[Mapping[str, Any]],
+        rule: BaseEventSettings | None,
+        *,
+        fiat_cache: dict[str, bool] | None = None,
+        counts_cost_basis: bool | None = None,
+) -> FVal:
+    """Return the uncovered disposal amount needing a `missing_lot` row, or ZERO.
+
+    Fiat spends never track lots. Spends that do not realize cost-basis PnL do not emit
+    missing-lot disposal rows unless `counts_cost_basis=True` is passed (e.g. after
+    `includes_lot_disposals` detects a swap-fee override).
+    """
+    effective_counts = (
+        (rule is None or rule.count_cost_basis_pnl)
+        if counts_cost_basis is None else counts_cost_basis
+    )
+    if not effective_counts:
+        return ZERO
+    if _is_fiat_asset(asset_identifier, {} if fiat_cache is None else fiat_cache):
+        return ZERO
+
+    consumed_sum = sum(
+        (FVal(lot['amount_consumed']) for lot in consumed_lots),
+        start=ZERO,
+    )
+    return max(ZERO, event_amount - consumed_sum)
+
+
+def _to_fval(value: FVal | str) -> FVal:
+    return value if isinstance(value, FVal) else FVal(value)
+
+
+def includes_lot_disposals(
+        rule: BaseEventSettings | None,
+        proceeds: FVal | str | None,
+        realized_pnl: FVal | str | None,
+        taxfree_pnl: FVal | str | None,
+        basis_removed: FVal | str | None = None,  # pylint: disable=unused-argument
+        *,
+        is_swap_fee_override: bool = False,
+) -> bool:
+    """Whether a priced taxable spend row belongs in `lot_disposals.csv`.
+
+    Expense-only spends whose rule has `count_cost_basis_pnl=False` realize exact
+    `realized_pnl = -proceeds` and `taxfree_pnl = 0` (just like fiat fees) and are excluded
+    unless swap-fee pricing overrode them. Checking the exact un-overridden invariant avoids
+    false negatives from `Decimal` cancellation residuals on repeating-decimal basis/rates.
+    """
+    if rule is None or rule.count_cost_basis_pnl or is_swap_fee_override:
+        return True
+    if proceeds is None or realized_pnl is None:
+        return False
+    if not rule.taxable or not rule.count_entire_amount_spend:
+        return True
+
+    event_proceeds = _to_fval(proceeds)
+    event_realized = _to_fval(realized_pnl)
+    event_taxfree = ZERO if taxfree_pnl is None else _to_fval(taxfree_pnl)
+    return event_realized != -event_proceeds or event_taxfree != ZERO
+
+
+@dataclass
+class _BreakdownAccumulator:
+    realized_pnl: FVal = ZERO
+    taxfree_pnl: FVal = ZERO
+    proceeds: FVal = ZERO
+    basis_removed: FVal = ZERO
+    events: set[int] = field(default_factory=set)
+    unpriced_events: set[int] = field(default_factory=set)
+
+    @property
+    def total_pnl(self) -> FVal:
+        return self.realized_pnl + self.taxfree_pnl
+
+    def add(
+            self,
+            event_id: int,
+            realized_pnl: FVal,
+            taxfree_pnl: FVal,
+            proceeds: FVal,
+            basis_removed: FVal,
+            *,
+            is_unpriced: bool,
+    ) -> None:
+        self.events.add(event_id)
+        if is_unpriced:
+            self.unpriced_events.add(event_id)
+        else:
+            self.realized_pnl += realized_pnl
+            self.taxfree_pnl += taxfree_pnl
+            self.proceeds += proceeds
+        self.basis_removed += basis_removed
+
+    def serialize(self, key: str) -> dict[str, Any]:
+        return {
+            'key': key,
+            'realized_pnl': str(self.realized_pnl),
+            'taxfree_pnl': str(self.taxfree_pnl),
+            'total_pnl': str(self.total_pnl),
+            'proceeds': str(self.proceeds),
+            'basis_removed': str(self.basis_removed),
+            'num_events': len(self.events),
+            'num_unpriced_events': len(self.unpriced_events),
+        }
+
+
+@dataclass
+class _RuleAccumulator:
+    rule_info: RuleInformation
+    matched_event_ids: set[int] = field(default_factory=set)
+    pnl_impact: FVal = ZERO
+
+    def serialize(self) -> dict[str, Any]:
+        rule = self.rule_info.rule
+        event_type, event_subtype, counterparty = self.rule_info.event_key
+        return {
+            'identifier': self.rule_info.identifier,
+            'scope': get_rule_scope(self.rule_info).value,
+            'event_type': event_type.serialize(),
+            'event_subtype': event_subtype.serialize(),
+            'counterparty': counterparty,
+            'event_ids': (
+                sorted(self.matched_event_ids) if self.rule_info.is_event_specific else None
+            ),
+            'taxable': rule.taxable,
+            'count_cost_basis_pnl': rule.count_cost_basis_pnl,
+            'count_entire_amount_spend': rule.count_entire_amount_spend,
+            'accounting_treatment': (
+                rule.accounting_treatment.serialize()
+                if rule.accounting_treatment is not None else None
+            ),
+            'matched_events': len(self.matched_event_ids),
+            'pnl_impact': str(self.pnl_impact),
+        }
+
+
+class _SummaryRow(NamedTuple):
+    event_id: int
+    group_identifier: str
+    location: str
+    location_label: str | None
+    protocol: str | None
+    asset: str
+    timestamp_ms: TimestampMS
+    direction: str
+    basis_source: str | None
+    lots_consumed_or_json: list[dict[str, Any]] | str | None
+    proceeds_raw: str | None
+    realized_pnl_raw: str | None
+    taxfree_pnl_raw: str | None
+    basis_removed_raw: str | None
+    is_taxable: int
+    entry_type: HistoryBaseEntryType
+    event_type: HistoryEventType
+    event_subtype: HistoryEventSubType
+    amount_or_raw: FVal | str
+    counterparty: str | None
+
+
+class _CompanionLegCandidate(NamedTuple):
+    event_id: int
+    group_id: str
+    direction: str
+    rule_info: RuleInformation | None
+    pnl_impact: FVal = ZERO
+
+
+class _AmbiguousSwapFeeDisposal(NamedTuple):
+    event_id: int
+    group_id: str
+    disposal_rows: int
+
+
+class _OpenIssueRow(NamedTuple):
+    kind: str
+    location: str
+    location_label: str
+    protocol: str
+    asset: str
+    event_identifier: int | None
+
+
+def _month_key_utc(timestamp_ms: TimestampMS) -> str:
+    return datetime.fromtimestamp(timestamp_ms // 1000, tz=UTC).strftime('%Y-%m')
+
+
+def _matches_active_bucket(
+        location: str,
+        label: str,
+        protocol: str,
+        asset: str,
+        buckets: set[tuple[str, str, str, str]],
+        prefixes: set[tuple[str, str, str]],
+) -> bool:
+    return (
+        (location, label, protocol, asset) in buckets or
+        (asset == '' and (location, label, protocol) in prefixes)
+    )
+
+
+def _iter_summary_rows(
+        read_cursor: DBCursor,
+        filters: str,
+        bindings: Sequence[Any],
+        rows: Sequence[CostBasisEventRow] | None,
+) -> Iterator[_SummaryRow]:
+    if rows is not None:
+        for r in rows:
+            yield _SummaryRow(
+                r.event_identifier, r.group_identifier, r.location, r.location_label, r.protocol,
+                r.asset_id, r.timestamp_ms, r.direction, r.basis_source, r.lots_consumed,
+                r.proceeds, r.realized_pnl, r.taxfree_pnl, r.basis_removed, r.is_taxable,
+                r.entry_type, r.event_type, r.event_subtype, r.amount, r.counterparty,
+            )
+        return
+
+    query_sql = _build_cost_basis_rows_query(
+        columns=_SUMMARY_COST_BASIS_COLUMNS,
+        filters=filters,
+        ordered=False,
+    )
+    for raw in read_cursor.execute(query_sql, bindings):
+        yield _SummaryRow(
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], TimestampMS(raw[6]), raw[7], raw[8],
+            raw[9], raw[10], raw[11], raw[12], raw[13], raw[14],
+            HistoryBaseEntryType.deserialize_from_db(raw[15]),
+            HistoryEventType.deserialize(raw[16]),
+            HistoryEventSubType.deserialize(raw[17]),
+            raw[18], raw[19],
+        )
+
+
+def _ignores_accounting_rule(row: _SummaryRow) -> bool:
+    """Whether `_CostBasisPass` ignores user accounting rules when processing `row`."""
+    return (
+        row.entry_type in _RULE_IGNORED_ENTRY_TYPES or
+        (
+            row.entry_type == HistoryBaseEntryType.ASSET_MOVEMENT_EVENT and
+            row.direction == CostBasisDirection.RECEIVE.value
+        ) or
+        (
+            row.location == LOCATION_KRAKEN and
+            row.event_type == HistoryEventType.STAKING and
+            row.event_subtype == HistoryEventSubType.REWARD and
+            row.direction == CostBasisDirection.RECEIVE.value
+        ) or
+        (
+            row.asset == A_KFEE.identifier and
+            row.direction == CostBasisDirection.SPEND.value
+        )
+    )
+
+
+def _is_builtin_cost_basis_event(row: _SummaryRow) -> bool:
+    """Whether an event without a matching rule is handled by built-in cost-basis mechanics."""
+    return (
+        row.entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES or
+        row.event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
+        row.asset == A_KFEE.identifier
+    )
+
+
+def _is_swap_fee_candidate(row: _SummaryRow) -> bool:
+    return (
+        row.direction == CostBasisDirection.SPEND.value and
+        row.event_subtype == HistoryEventSubType.FEE and
+        row.counterparty != CPT_GAS
+    )
+
+
+def _resolve_paired_swap_legs(
+        read_cursor: DBCursor,
+        database: DBHandler,
+        rules: CostBasisRules,
+        group_ids: Sequence[str],
+        treat_eth2_as_eth: bool,
+        fiat_cache: dict[str, bool],
+) -> tuple[set[int], set[int]]:
+    """Use cost-basis lookahead on full groups, even if the report filters out the OUT leg."""
+    ignored_asset_ids = database.get_ignored_asset_ids(read_cursor)
+    history = DBHistoryEvents(database)
+    paired_receive_ids: set[int] = set()
+    paired_fee_ids: set[int] = set()
+    for chunk, placeholders in get_query_chunks(data=group_ids):
+        # Ignored assets stay visible to lookahead so a swap involving one is not paired
+        # around it. Other events marked ignored cannot start or interrupt a pair.
+        ignored_event_ids = {
+            event_id for event_id, asset in read_cursor.execute(
+                'SELECT identifier, asset FROM history_events WHERE ignored = 1 '
+                f'AND group_identifier IN ({placeholders})',
+                chunk,
+            ) if asset not in ignored_asset_ids
+        }
+        events = history.get_history_events_internal(
+            cursor=read_cursor,
+            filter_query=HistoryEventFilterQuery.make(
+                group_identifiers=list(chunk),
+                order_by_rules=[
+                    ('timestamp', True),
+                    ('group_identifier', True),
+                    ('sequence_index', True),
+                    ('history_events_identifier', True),
+                ],
+                exclude_ignored_actions=True,
+                exclude_untracked_withdrawals=True,
+            ),
+        )
+        if ignored_event_ids:
+            events = [event for event in events if event.identifier not in ignored_event_ids]
+        swapped_asset_ids = resolve_bucket_asset_ids(events, treat_eth2_as_eth)
+        for event in events:
+            _is_fiat_asset(event.asset.identifier, fiat_cache)
+        bucket_cache: EventBucketsCache = {}
+        lookup = IgnoredAwarePairLookup(
+            events=events,
+            ignored_asset_ids=ignored_asset_ids,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+            fiat_asset_ids=fiat_cache,
+            bucket_cache=bucket_cache,
+        )
+        claimed_ids: set[int] = set()
+        for idx, event in enumerate(events):
+            if (
+                event.identifier is None or
+                event.identifier in claimed_ids or
+                event.entry_type in _RULE_IGNORED_ENTRY_TYPES
+            ):
+                continue
+            lookahead = resolve_pair_lookahead(
+                events=events,
+                idx=idx,
+                rules=rules,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                pair_lookup=lookup,
+                swapped_asset_ids=swapped_asset_ids,
+                fiat_asset_ids=fiat_cache,
+                bucket_cache=bucket_cache,
+            )
+            if (
+                (receive := lookahead.pair_event) is None or
+                receive.identifier is None or
+                receive.identifier in claimed_ids
+            ):
+                continue
+            treatment = pair_treatment(
+                event=event,
+                next_event=receive,
+                rule=rules.get(event),
+                bucket_directions=event_buckets(
+                    event, treat_eth2_as_eth,
+                    swapped_asset_ids=swapped_asset_ids,
+                    fiat_asset_ids=fiat_cache,
+                    bucket_cache=bucket_cache,
+                ),
+                next_buckets=event_buckets(
+                    receive, treat_eth2_as_eth,
+                    swapped_asset_ids=swapped_asset_ids,
+                    fiat_asset_ids=fiat_cache,
+                    bucket_cache=bucket_cache,
+                ),
+                fiat_asset_ids=fiat_cache,
+            )
+            if treatment is None:
+                continue
+            fees = lookahead.swap_fee_events
+            fee_ids = {fee.identifier for fee in fees if fee.identifier is not None}
+            claimed_ids.add(receive.identifier)
+            claimed_ids.update(fee_ids)
+            if any(leg.asset.identifier in ignored_asset_ids for leg in (event, receive, *fees)):
+                continue
+            paired_receive_ids.add(receive.identifier)
+            paired_fee_ids.update(fee_ids)
+
+    return paired_receive_ids, paired_fee_ids
+
+
+def _prepare_constrained_filter(
+        filter_query: HistoryBaseEntryFilterQuery,
+        prepared_conditions: tuple[list[str], list[str], list[Any]],
+        extra_conditions: Sequence[tuple[str, Sequence[Any]]],
+) -> tuple[str, list[Any]]:
+    """Append AND-bound `extra_conditions` to `filter_query`, parenthesizing OR predicates."""
+    if filter_query.and_op:
+        return filter_query.prepare(
+            with_pagination=False,
+            with_order=False,
+            extra_conditions=[(sql, list(vals)) for sql, vals in extra_conditions],
+            prepared_conditions=prepared_conditions,
+        )
+
+    query_parts = prepared_conditions[0].copy()
+    filterstrings = prepared_conditions[1]
+    bindings = prepared_conditions[2].copy()
+    and_terms: list[str] = []
+    if len(filterstrings) != 0:
+        and_terms.append(f'({" OR ".join(filterstrings)})')
+    for condition_sql, condition_bindings in extra_conditions:
+        and_terms.append(f'({condition_sql})')
+        bindings.extend(condition_bindings)
+
+    if len(and_terms) != 0:
+        if filter_query.join_clause is None:
+            query_parts.append(f'WHERE {" AND ".join(and_terms)}')
+        else:
+            query_parts.append(f'AND ({" AND ".join(and_terms)})')
+
+    return ' '.join(query_parts), bindings
+
+
+def _load_lot_lineage(
+        read_cursor: DBCursor,
+        consumed_lot_event_ids: set[int],
+) -> tuple[set[tuple[str, str, str, str]], set[tuple[str, str, str]], set[int]]:
+    """Load only the events that the pass used to create each consumed lot."""
+    event_ids = set(consumed_lot_event_ids)
+    for chunk, placeholders in get_query_chunks(data=list(consumed_lot_event_ids)):
+        for (metadata,) in read_cursor.execute(
+            'SELECT lots_consumed_json FROM event_cost_basis '
+            f'WHERE event_identifier IN ({placeholders}) AND direction = ? '
+            'AND lots_consumed_json IS NOT NULL',
+            [*chunk, CostBasisDirection.RECEIVE.value],
+        ):
+            if isinstance(acquisition := json.loads(metadata), dict):
+                event_ids.update(acquisition.get(BASIS_DEPENDENCY_EVENT_IDS, ()))
+
+    buckets: set[tuple[str, str, str, str]] = set()
+    prefixes: set[tuple[str, str, str]] = set()
+    for chunk, placeholders in get_query_chunks(data=list(event_ids)):
+        for location, label, protocol, asset in read_cursor.execute(
+            'SELECT DISTINCT location, '
+            "COALESCE(location_label, ''), "
+            "COALESCE(protocol, ''), "
+            'asset '
+            f'FROM event_cost_basis WHERE event_identifier IN ({placeholders})',
+            chunk,
+        ):
+            buckets.add((location, label, protocol, asset))
+            prefixes.add((location, label, protocol))
+    return buckets, prefixes, event_ids
+
+
+def _count_open_data_issues(
+        read_cursor: DBCursor,
+        filter_query: HistoryBaseEntryFilterQuery,
+        prepared_conditions: tuple[list[str], list[str], list[Any]],
+        active_buckets: set[tuple[str, str, str, str]],
+        active_bucket_prefixes: set[tuple[str, str, str]],
+        consumed_lot_event_ids: set[int],
+) -> tuple[int, dict[str, int]]:
+    """Count open data issues affecting buckets, lot-lineage buckets, or events in the query."""
+    open_state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
+    issue_clauses = [f'state IN ({open_state_placeholders})']
+    issue_bindings: list[Any] = [*OPEN_ISSUE_STATES]
+    if (
+        filter_query.and_op and
+        (evaluated_through_ts := evaluated_through_ts_ms(filter_query)) is not None
+    ):
+        issue_clauses.append('ts_start <= ?')
+        issue_bindings.append(evaluated_through_ts)
+
+    open_issues = list(starmap(
+        _OpenIssueRow,
+        read_cursor.execute(
+            'SELECT kind, location, location_label, protocol, asset, event_identifier '
+            f'FROM data_issues WHERE {" AND ".join(issue_clauses)}',
+            issue_bindings,
+        ),
+    ))
+    if len(open_issues) == 0:
+        return 0, {}
+
+    issues_by_kind: defaultdict[str, int] = defaultdict(int)
+    open_issues_total = 0
+
+    def record_bucket_matches(
+            issues: Sequence[_OpenIssueRow],
+            buckets: set[tuple[str, str, str, str]],
+            prefixes: set[tuple[str, str, str]],
+            event_ids: set[int] | None = None,
+    ) -> list[_OpenIssueRow]:
+        nonlocal open_issues_total
+        remaining: list[_OpenIssueRow] = []
+        for issue in issues:
+            if (
+                (
+                    event_ids is not None and
+                    issue.event_identifier is not None and
+                    issue.event_identifier in event_ids
+                ) or
+                _matches_active_bucket(
+                    location=issue.location,
+                    label=issue.location_label,
+                    protocol=issue.protocol,
+                    asset=issue.asset,
+                    buckets=buckets,
+                    prefixes=prefixes,
+                )
+            ):
+                issues_by_kind[issue.kind] += 1
+                open_issues_total += 1
+            else:
+                remaining.append(issue)
+        return remaining
+
+    if not (unmatched := record_bucket_matches(open_issues, active_buckets, active_bucket_prefixes)):  # noqa: E501
+        return open_issues_total, dict(issues_by_kind)
+
+    if len(consumed_lot_event_ids) > 0:
+        lineage_buckets, lineage_prefixes, lineage_event_ids = _load_lot_lineage(
+            read_cursor=read_cursor,
+            consumed_lot_event_ids=consumed_lot_event_ids,
+        )
+        if not (unmatched := record_bucket_matches(
+            issues=unmatched,
+            buckets=lineage_buckets,
+            prefixes=lineage_prefixes,
+            event_ids=lineage_event_ids,
+        )):
+            return open_issues_total, dict(issues_by_kind)
+
+    candidate_event_ids = list({
+        issue.event_identifier for issue in unmatched if issue.event_identifier is not None
+    })
+    matched_event_ids: set[int] = set()
+    for chunk, placeholders in get_query_chunks(data=candidate_event_ids):
+        ev_filters, ev_bindings = _prepare_constrained_filter(
+            filter_query=filter_query,
+            prepared_conditions=prepared_conditions,
+            extra_conditions=[(f'history_events.identifier IN ({placeholders})', chunk)],
+        )
+        matched_event_ids.update(
+            row[0]
+            for row in read_cursor.execute(
+                'SELECT history_events.identifier AS history_events_identifier '
+                f'{ALL_EVENTS_DATA_JOIN} {ev_filters}',
+                ev_bindings,
+            )
+        )
+
+    still_unmatched: list[_OpenIssueRow] = []
+    for issue in unmatched:
+        if issue.event_identifier is not None and issue.event_identifier in matched_event_ids:
+            issues_by_kind[issue.kind] += 1
+            open_issues_total += 1
+        else:
+            still_unmatched.append(issue)
+
+    if len(still_unmatched) == 0:
+        return open_issues_total, dict(issues_by_kind)
+
+    # Collect buckets directly from filtered history_events so buckets blocked by a prior-period
+    # data issue (which have no event_cost_basis rows in this period) still surface open issues.
+    step3_extra: list[tuple[str, Sequence[Any]]] = []
+    unmatched_locations = sorted({issue.location for issue in still_unmatched})
+    if len(unmatched_locations) <= _MAX_INLINE_FILTER_VALUES:
+        step3_extra.append((
+            f'history_events.location IN ({", ".join("?" * len(unmatched_locations))})',
+            unmatched_locations,
+        ))
+    if all(issue.asset != '' for issue in still_unmatched):
+        unmatched_assets = sorted({issue.asset for issue in still_unmatched})
+        if len(unmatched_assets) <= _MAX_INLINE_FILTER_VALUES:
+            step3_extra.append((
+                f'history_events.asset IN ({", ".join("?" * len(unmatched_assets))})',
+                unmatched_assets,
+            ))
+
+    step3_filters, step3_bindings = _prepare_constrained_filter(
+        filter_query=filter_query,
+        prepared_conditions=prepared_conditions,
+        extra_conditions=step3_extra,
+    )
+    fallback_buckets: set[tuple[str, str, str, str]] = set()
+    fallback_bucket_prefixes: set[tuple[str, str, str]] = set()
+    for ev_location, ev_label, ev_counterparty, ev_asset, ev_entry_type in read_cursor.execute(
+        'SELECT DISTINCT ev_location, ev_label, ev_counterparty, ev_asset, ev_entry_type FROM ('
+        'SELECT history_events.identifier AS history_events_identifier, '
+        'history_events.location AS ev_location, '
+        "COALESCE(history_events.location_label, '') AS ev_label, "
+        "COALESCE(chain_events_info.counterparty, '') AS ev_counterparty, "
+        'history_events.asset AS ev_asset, '
+        'history_events.entry_type AS ev_entry_type '
+        f'{ALL_EVENTS_DATA_JOIN} {step3_filters})',
+        step3_bindings,
+    ):
+        fallback_buckets.add((ev_location, ev_label, '', ev_asset))
+        fallback_bucket_prefixes.add((ev_location, ev_label, ''))
+        if ev_counterparty != '':
+            fallback_buckets.add((ev_location, ev_label, ev_counterparty, ev_asset))
+            fallback_bucket_prefixes.add((ev_location, ev_label, ev_counterparty))
+        if ev_entry_type in _ETH2_PROTOCOL_ENTRY_TYPES_DB:
+            fallback_buckets.add((ev_location, ev_label, CPT_ETH2, ev_asset))
+            fallback_bucket_prefixes.add((ev_location, ev_label, CPT_ETH2))
+        elif ev_location == LOCATION_HYPERLIQUID and ev_entry_type not in _EVM_ENTRY_TYPES_DB:
+            fallback_buckets.add((ev_location, ev_label, HYPERCORE_BUCKET_PROTOCOL, ev_asset))
+            fallback_bucket_prefixes.add((ev_location, ev_label, HYPERCORE_BUCKET_PROTOCOL))
+
+    record_bucket_matches(still_unmatched, fallback_buckets, fallback_bucket_prefixes)
+    return open_issues_total, dict(issues_by_kind)
+
+
+@dataclass
+class _SummaryAggregator:
+    """Streaming accumulator for `query_pnl_report_summary`."""
+    treat_eth2_as_eth: bool
+    unprocessed_from_ts: TimestampMS | None
+    totals_acc: _BreakdownAccumulator = field(default_factory=_BreakdownAccumulator)
+    by_category: defaultdict[str, _BreakdownAccumulator] = field(
+        default_factory=lambda: defaultdict(_BreakdownAccumulator),
+    )
+    by_asset: defaultdict[str, _BreakdownAccumulator] = field(
+        default_factory=lambda: defaultdict(_BreakdownAccumulator),
+    )
+    by_location: defaultdict[str, _BreakdownAccumulator] = field(
+        default_factory=lambda: defaultdict(_BreakdownAccumulator),
+    )
+    by_month: defaultdict[str, _BreakdownAccumulator] = field(
+        default_factory=lambda: defaultdict(_BreakdownAccumulator),
+    )
+    lots_consumed_count: int = 0
+    taxfree_lots_count: int = 0
+    pnl_events_count: int = 0
+    lot_disposals_count: int = 0
+    acquisitions_and_transfers_count: int = 0
+    rule_accumulators: dict[int, _RuleAccumulator] = field(default_factory=dict)
+    unruled_event_ids: set[int] = field(default_factory=set)
+    companion_leg_candidates: list[_CompanionLegCandidate] = field(default_factory=list)
+    ambiguous_swap_fee_disposals: list[_AmbiguousSwapFeeDisposal] = field(default_factory=list)
+    active_buckets: set[tuple[str, str, str, str]] = field(default_factory=set)
+    active_bucket_prefixes: set[tuple[str, str, str]] = field(default_factory=set)
+    consumed_lot_event_ids: set[int] = field(default_factory=set)
+    fiat_cache: dict[str, bool] = field(default_factory=dict)
+
+    def record_rule(
+            self,
+            rule_info: RuleInformation,
+            event_id: int,
+            pnl_impact: FVal = ZERO,
+    ) -> None:
+        if (acc := self.rule_accumulators.get(rule_info.identifier)) is None:
+            acc = _RuleAccumulator(rule_info=rule_info)
+            self.rule_accumulators[rule_info.identifier] = acc
+        acc.matched_event_ids.add(event_id)
+        acc.pnl_impact += pnl_impact
+
+    def process_row(self, row: _SummaryRow, rules: CostBasisRules) -> None:
+        normalized_label = row.location_label or ''
+        normalized_protocol = row.protocol or ''
+        self.active_buckets.add((row.location, normalized_label, normalized_protocol, row.asset))
+        self.active_bucket_prefixes.add((row.location, normalized_label, normalized_protocol))
+
+        consumed_lots: list[dict[str, Any]] = []
+        if row.direction == CostBasisDirection.SPEND.value:
+            if isinstance(row.lots_consumed_or_json, list):
+                consumed_lots = row.lots_consumed_or_json
+            elif row.lots_consumed_or_json:
+                consumed_lots = json.loads(row.lots_consumed_or_json)
+
+        for lot in consumed_lots:
+            lot_id = lot.get('lot_id')
+            if isinstance(lot_id, str) and lot_id.isascii() and lot_id.isdigit():
+                self.consumed_lot_event_ids.add(int(lot_id))
+
+        rule_info = (
+            None if _ignores_accounting_rule(row)
+            else rules.resolve_info(
+                event_identifier=row.event_id,
+                event_type=row.event_type,
+                event_subtype=row.event_subtype,
+                counterparty=row.counterparty,
+            )
+        )
+
+        if is_acquisition_or_transfer_row(row.is_taxable):
+            self._process_non_taxable_row(row, rule_info)
+            return
+
+        self._process_taxable_row(row, rule_info, consumed_lots)
+
+    def _can_attribute_rule(self, row: _SummaryRow) -> bool:
+        return self.unprocessed_from_ts is None or row.timestamp_ms < self.unprocessed_from_ts
+
+    def _process_non_taxable_row(
+            self,
+            row: _SummaryRow,
+            rule_info: RuleInformation | None,
+    ) -> None:
+        self.acquisitions_and_transfers_count += 1
+        if not self._can_attribute_rule(row):
+            return
+
+        transfer_spend = is_internal_transfer_spend(
+            direction=row.direction,
+            is_taxable=row.is_taxable,
+            proceeds=row.proceeds_raw,
+            taxfree_pnl=row.taxfree_pnl_raw,
+        )
+        is_basis_transfer_spend = (
+            transfer_spend and
+            rule_info is not None and
+            rule_info.rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
+        )
+        if not (
+            is_basis_transfer_spend or (
+                not transfer_spend and (
+                    row.direction == CostBasisDirection.SPEND.value or
+                    row.basis_source != BasisSource.TRANSFER_IN.value
+                )
+            )
+        ):
+            return
+
+        if _is_swap_fee_candidate(row) or (
+            row.direction == CostBasisDirection.RECEIVE.value and
+            row.event_subtype not in NON_PAIR_RECEIVE_SUBTYPES
+        ):
+            if rule_info is not None or not _is_builtin_cost_basis_event(row):
+                self.companion_leg_candidates.append(_CompanionLegCandidate(
+                    event_id=row.event_id,
+                    group_id=row.group_identifier,
+                    direction=row.direction,
+                    rule_info=rule_info,
+                ))
+        elif rule_info is not None:
+            self.record_rule(rule_info, row.event_id)
+        elif not _is_builtin_cost_basis_event(row):
+            self.unruled_event_ids.add(row.event_id)
+
+    def _count_event_disposal_rows(
+            self,
+            row: _SummaryRow,
+            rule: BaseEventSettings | None,
+            event_amount: FVal,
+            disposal_lots: Sequence[Mapping[str, Any]],
+    ) -> int:
+        missing_remainder = get_missing_lot_remainder(
+            asset_identifier=row.asset,
+            event_amount=event_amount,
+            consumed_lots=disposal_lots,
+            rule=rule,
+            fiat_cache=self.fiat_cache,
+            counts_cost_basis=True,
+        )
+        return len(disposal_lots) + (1 if missing_remainder > ZERO else 0)
+
+    def _process_taxable_spend(
+            self,
+            row: _SummaryRow,
+            rule: BaseEventSettings | None,
+            consumed_lots: list[dict[str, Any]],
+            row_proceeds: FVal,
+            row_realized_pnl: FVal,
+            row_taxfree_pnl: FVal,
+            row_basis_removed: FVal,
+            *,
+            is_unpriced: bool,
+    ) -> FVal:
+        event_amount = _to_fval(row.amount_or_raw)
+        disposal_lots, disposal_amount = get_disposal_lots_and_amount(
+            entry_type=row.entry_type,
+            direction=row.direction,
+            is_taxable=row.is_taxable,
+            amount=event_amount,
+            lots_consumed=consumed_lots,
+        )
+        if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
+            row_basis_removed = sum(
+                (
+                    FVal(lot['amount_consumed']) * FVal(lot['basis_per_unit'])
+                    for lot in disposal_lots
+                ),
+                start=ZERO,
+            )
+        self.lots_consumed_count += len(disposal_lots)
+        self.taxfree_lots_count += sum(
+            1 for lot in disposal_lots if not lot.get('taxable', True)
+        )
+        if not is_unpriced and row.proceeds_raw is not None:
+            if includes_lot_disposals(
+                rule=rule,
+                proceeds=row_proceeds,
+                realized_pnl=row_realized_pnl,
+                taxfree_pnl=row_taxfree_pnl,
+                basis_removed=row_basis_removed,
+            ):
+                self.lot_disposals_count += self._count_event_disposal_rows(
+                    row=row,
+                    rule=rule,
+                    event_amount=disposal_amount,
+                    disposal_lots=disposal_lots,
+                )
+            elif _is_swap_fee_candidate(row):
+                event_disposal_rows = self._count_event_disposal_rows(
+                    row=row,
+                    rule=rule,
+                    event_amount=disposal_amount,
+                    disposal_lots=disposal_lots,
+                )
+                if event_disposal_rows > 0:
+                    self.ambiguous_swap_fee_disposals.append(_AmbiguousSwapFeeDisposal(
+                        event_id=row.event_id,
+                        group_id=row.group_identifier,
+                        disposal_rows=event_disposal_rows,
+                    ))
+
+        return row_basis_removed
+
+    def _process_taxable_row(
+            self,
+            row: _SummaryRow,
+            rule_info: RuleInformation | None,
+            consumed_lots: list[dict[str, Any]],
+    ) -> None:
+        self.pnl_events_count += 1
+        is_unpriced = row.realized_pnl_raw is None
+        if row.realized_pnl_raw is None:
+            row_realized_pnl = ZERO
+            row_taxfree_pnl = ZERO
+        else:
+            row_realized_pnl = FVal(row.realized_pnl_raw)
+            row_taxfree_pnl = (
+                ZERO if row.taxfree_pnl_raw is None else FVal(row.taxfree_pnl_raw)
+            )
+
+        if row.direction == CostBasisDirection.RECEIVE.value:
+            row_proceeds = ZERO if is_unpriced else row_realized_pnl
+            row_basis_removed = ZERO
+        else:
+            row_proceeds = ZERO if row.proceeds_raw is None else FVal(row.proceeds_raw)
+            row_basis_removed = (
+                ZERO if row.basis_removed_raw is None else FVal(row.basis_removed_raw)
+            )
+
+        rule = None if rule_info is None else rule_info.rule
+        if row.direction == CostBasisDirection.SPEND.value:
+            row_basis_removed = self._process_taxable_spend(
+                row=row,
+                rule=rule,
+                consumed_lots=consumed_lots,
+                row_proceeds=row_proceeds,
+                row_realized_pnl=row_realized_pnl,
+                row_taxfree_pnl=row_taxfree_pnl,
+                row_basis_removed=row_basis_removed,
+                is_unpriced=is_unpriced,
+            )
+
+        category = classify_pnl_event_category(
+            direction=row.direction,
+            event_type=row.event_type,
+            event_subtype=row.event_subtype,
+            entry_type=row.entry_type,
+        )
+        month_key = _month_key_utc(row.timestamp_ms)
+        for acc in (
+            self.totals_acc,
+            self.by_category[category.value],
+            self.by_asset[row.asset],
+            self.by_location[row.location],
+            self.by_month[month_key],
+        ):
+            acc.add(
+                event_id=row.event_id,
+                realized_pnl=row_realized_pnl,
+                taxfree_pnl=row_taxfree_pnl,
+                proceeds=row_proceeds,
+                basis_removed=row_basis_removed,
+                is_unpriced=is_unpriced,
+            )
+
+        if rule_info is not None and self._can_attribute_rule(row):
+            pnl_impact = row_realized_pnl + row_taxfree_pnl
+            if _is_swap_fee_candidate(row):
+                self.companion_leg_candidates.append(_CompanionLegCandidate(
+                    event_id=row.event_id,
+                    group_id=row.group_identifier,
+                    direction=row.direction,
+                    rule_info=rule_info,
+                    pnl_impact=pnl_impact,
+                ))
+            else:
+                self.record_rule(rule_info, row.event_id, pnl_impact)
+
+    def resolve_deferred_swap_groups(
+            self,
+            read_cursor: DBCursor,
+            database: DBHandler,
+            rules: CostBasisRules,
+    ) -> None:
+        candidate_groups = sorted({
+            *(
+                candidate.group_id
+                for candidate in self.companion_leg_candidates
+                if candidate.group_id
+            ),
+            *(
+                fee_disposal.group_id
+                for fee_disposal in self.ambiguous_swap_fee_disposals
+                if fee_disposal.group_id
+            ),
+        })
+        paired_receive_ids: set[int] = set()
+        paired_fee_ids: set[int] = set()
+        if len(candidate_groups) > 0:
+            paired_receive_ids, paired_fee_ids = _resolve_paired_swap_legs(
+                read_cursor=read_cursor,
+                database=database,
+                rules=rules,
+                group_ids=candidate_groups,
+                treat_eth2_as_eth=self.treat_eth2_as_eth,
+                fiat_cache=self.fiat_cache,
+            )
+
+        for candidate in self.companion_leg_candidates:
+            is_paired = (
+                candidate.event_id in paired_receive_ids
+                if candidate.direction == CostBasisDirection.RECEIVE.value
+                else candidate.event_id in paired_fee_ids
+            )
+            if not is_paired:
+                if candidate.rule_info is not None:
+                    self.record_rule(candidate.rule_info, candidate.event_id, candidate.pnl_impact)
+                else:
+                    self.unruled_event_ids.add(candidate.event_id)
+
+        for fee_disposal in self.ambiguous_swap_fee_disposals:
+            if fee_disposal.event_id in paired_fee_ids:
+                self.lot_disposals_count += fee_disposal.disposal_rows
+
+
+def _serialize_breakdown_by_abs_pnl(
+        breakdowns: Mapping[str, _BreakdownAccumulator],
+) -> list[dict[str, Any]]:
+    return [
+        acc.serialize(key)
+        for key, acc in sorted(
+            breakdowns.items(),
+            key=lambda item: (-abs(item[1].total_pnl), item[0]),
+        )
+    ]
+
+
+def _build_summary_response(
+        agg: _SummaryAggregator,
+        *,
+        profit_currency: str,
+        method: str,
+        serialized_settings: dict[str, Any],
+        resolved_unprocessed_from_ts: TimestampMS | None,
+        rules_attribution_complete: bool,
+        open_issues_total: int,
+        issues_by_kind: Mapping[str, int],
+) -> dict[str, Any]:
+    def _category_realized(cat: PnlEventCategory) -> FVal:
+        return acc.realized_pnl if (acc := agg.by_category.get(cat.value)) is not None else ZERO
+
+    by_category_rows = [
+        agg.by_category[cat.value].serialize(cat.value)
+        for cat in CATEGORY_ORDER
+        if cat.value in agg.by_category
+    ]
+    by_asset_rows = _serialize_breakdown_by_abs_pnl(agg.by_asset)
+    by_location_rows = _serialize_breakdown_by_abs_pnl(agg.by_location)
+    by_month_rows = [
+        acc.serialize(key)
+        for key, acc in sorted(agg.by_month.items(), key=itemgetter(0))
+    ]
+
+    best_gainer = min(
+        ((key, acc.total_pnl) for key, acc in agg.by_asset.items() if acc.total_pnl > ZERO),
+        key=lambda item: (-item[1], item[0]),
+        default=None,
+    )
+    top_gainer = (
+        None if best_gainer is None
+        else {'asset': best_gainer[0], 'total_pnl': str(best_gainer[1])}
+    )
+    worst_loss = min(
+        ((key, acc.total_pnl) for key, acc in agg.by_asset.items() if acc.total_pnl < ZERO),
+        key=itemgetter(1, 0),
+        default=None,
+    )
+    largest_loss = (
+        None if worst_loss is None
+        else {'asset': worst_loss[0], 'total_pnl': str(worst_loss[1])}
+    )
+
+    net_fee_pnl = (
+        fee_acc.total_pnl
+        if (fee_acc := agg.by_category.get(PnlEventCategory.FEE.value)) is not None else ZERO
+    )
+
+    applied_rules = [
+        acc.serialize()
+        for acc in sorted(
+            agg.rule_accumulators.values(),
+            key=lambda item: (-len(item.matched_event_ids), item.rule_info.identifier),
+        )
+    ]
+
+    summary_rows_count = (
+        len(by_category_rows) +
+        len(by_asset_rows) +
+        len(by_location_rows) +
+        len(by_month_rows) +
+        (1 if len(agg.totals_acc.events) > 0 else 0)
+    )
+
+    return {
+        'profit_currency': profit_currency,
+        'method': method,
+        'totals': {
+            'taxable_pnl': str(agg.totals_acc.realized_pnl),
+            'taxfree_pnl': str(agg.totals_acc.taxfree_pnl),
+            'total_pnl': str(agg.totals_acc.total_pnl),
+            'proceeds': str(agg.totals_acc.proceeds),
+            'basis_removed': str(agg.totals_acc.basis_removed),
+            'disposals_taxable_pnl': str(_category_realized(PnlEventCategory.DISPOSAL)),
+            'income_taxable_pnl': str(
+                _category_realized(PnlEventCategory.STAKING_REWARD) +
+                _category_realized(PnlEventCategory.INCOME),
+            ),
+            'fees_taxable_pnl': str(_category_realized(PnlEventCategory.FEE)),
+            'num_events': len(agg.totals_acc.events),
+            'num_unpriced_events': len(agg.totals_acc.unpriced_events),
+            'lots_consumed_count': agg.lots_consumed_count,
+            'taxfree_lots_count': agg.taxfree_lots_count,
+        },
+        'insights': {
+            'top_gainer': top_gainer,
+            'largest_loss': largest_loss,
+            'net_fee_pnl': str(net_fee_pnl),
+        },
+        'breakdowns': {
+            'by_category': by_category_rows,
+            'by_asset': by_asset_rows,
+            'by_location': by_location_rows,
+            'by_month': by_month_rows,
+        },
+        'settings': serialized_settings,
+        'applied_rules': applied_rules,
+        'rules_attribution_complete': rules_attribution_complete,
+        'unruled_events_count': len(agg.unruled_event_ids),
+        'health': {
+            'stale': resolved_unprocessed_from_ts is not None,
+            'unprocessed_from_ts': resolved_unprocessed_from_ts,
+            'open_data_issues': {
+                'total': open_issues_total,
+                'by_kind': dict(sorted(issues_by_kind.items())),
+            },
+        },
+        'export_counts': {
+            PnlExportFile.PNL_EVENTS.value: agg.pnl_events_count,
+            PnlExportFile.LOT_DISPOSALS.value: agg.lot_disposals_count,
+            PnlExportFile.SUMMARY.value: summary_rows_count,
+            PnlExportFile.RULES_AND_SETTINGS.value: (
+                RULES_AND_SETTINGS_STATIC_ROWS + len(applied_rules)
+            ),
+            PnlExportFile.ACQUISITIONS_AND_TRANSFERS.value: agg.acquisitions_and_transfers_count,
+        },
+    }
+
+
+def query_pnl_report_summary(
+        database: DBHandler,
+        filter_query: HistoryBaseEntryFilterQuery,
+        cursor: DBCursor | None = None,
+        *,
+        settings: DBSettings | None = None,
+        rule_resolver: CostBasisRules | None = None,
+        rows: Sequence[CostBasisEventRow] | None = None,
+        unprocessed_from_ts: TimestampMS | Literal['unset'] | None = _UNSET,
+) -> dict[str, Any]:
+    """Compute the full history-based PnL report summary in a single read transaction.
+
+    When `cursor` is provided, reuses the caller's read transaction so composite callers
+    such as CSV/ZIP export observe a single consistent database snapshot. Optional
+    `settings`, `rule_resolver`, `rows`, and `unprocessed_from_ts` let callers that already
+    loaded them in the same snapshot avoid duplicate queries.
+    All monetary totals are accumulated in Python using `FVal` to preserve exact precision.
+    Rule attribution and the unruled count only cover events before the unprocessed boundary;
+    the response flags attribution as incomplete if the requested period overlaps that boundary.
+    """
+    prepared_conditions = filter_query.prepare_conditions()
+    filters, bindings = filter_query.prepare(
+        with_pagination=False,
+        with_order=False,
+        prepared_conditions=prepared_conditions,
+    )
+
+    cursor_ctx = database.conn.read_snapshot_ctx() if cursor is None else nullcontext(cursor)
+    with cursor_ctx as read_cursor:
+        resolved_unprocessed_from_ts = (
+            get_unprocessed_from_ts(cursor=read_cursor, database=database)
+            if unprocessed_from_ts == _UNSET else unprocessed_from_ts
+        )
+        resolved_settings = (
+            database.get_settings(read_cursor) if settings is None else settings
+        )
+        profit_currency = resolved_settings.main_currency.serialize()
+        method = resolved_settings.cost_basis_method.serialize()
+        serialized_settings = {
+            key: serialize_db_setting(getattr(resolved_settings, key), key, is_modifiable=False)
+            for key in COST_BASIS_SETTINGS
+        }
+        rules = (
+            CostBasisRules(database=database, cursor=read_cursor)
+            if rule_resolver is None else rule_resolver
+        )
+        agg = _SummaryAggregator(
+            treat_eth2_as_eth=resolved_settings.treat_eth2_as_eth,
+            unprocessed_from_ts=resolved_unprocessed_from_ts,
+        )
+        for row in _iter_summary_rows(read_cursor, filters, bindings, rows):
+            agg.process_row(row, rules)
+
+        agg.resolve_deferred_swap_groups(
+            read_cursor=read_cursor,
+            database=database,
+            rules=rules,
+        )
+        open_issues_total, issues_by_kind = _count_open_data_issues(
+            read_cursor=read_cursor,
+            filter_query=filter_query,
+            prepared_conditions=prepared_conditions,
+            active_buckets=agg.active_buckets,
+            active_bucket_prefixes=agg.active_bucket_prefixes,
+            consumed_lot_event_ids=agg.consumed_lot_event_ids,
+        )
+
+    return _build_summary_response(
+        agg=agg,
+        profit_currency=profit_currency,
+        method=method,
+        serialized_settings=serialized_settings,
+        resolved_unprocessed_from_ts=resolved_unprocessed_from_ts,
+        rules_attribution_complete=(
+            resolved_unprocessed_from_ts is None or (
+                filter_query.and_op and
+                (through := evaluated_through_ts_ms(filter_query)) is not None and
+                through < resolved_unprocessed_from_ts
+            )
+        ),
+        open_issues_total=open_issues_total,
+        issues_by_kind=issues_by_kind,
+    )

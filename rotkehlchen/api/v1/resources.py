@@ -139,6 +139,7 @@ from rotkehlchen.api.v1.schemas import (
     HistoricalPerAssetBalanceSchema,
     HistoricalPriceDeleteSchema,
     HistoricalPricesPerAssetSchema,
+    HistoryEventFilterSchema,
     HistoryEventSchema,
     HistoryEventsDeletionSchema,
     HistoryProcessingExportSchema,
@@ -3657,6 +3658,15 @@ class RealizedPnlResource(BaseMethodView):
             group_by: RealizedPnlGroupBy | None,
     ) -> Response:
         return self.rest_api.get_realized_pnl(filter_query=filter_query, group_by=group_by)
+
+
+class PnlReportSummaryResource(BaseMethodView):
+    post_schema = HistoryEventFilterSchema()
+
+    @require_loggedin_user()
+    @use_kwargs(post_schema, location='json')
+    def post(self, filter_query: HistoryBaseEntryFilterQuery) -> Response:
+        return self.rest_api.get_pnl_report_summary(filter_query=filter_query)
 
 
 class EventsCostBasisResource(BaseMethodView):
