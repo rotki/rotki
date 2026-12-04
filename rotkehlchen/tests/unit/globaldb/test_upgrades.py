@@ -2122,11 +2122,11 @@ def test_foreign_keys_enabled_without_assets_update(tmp_path, messages_aggregato
         mocked_assets_updater.assert_not_called()
         assert observed['foreign_keys'] == 1
         assert observed['journal_mode'].lower() == 'wal'
-        assert observed['synchronous'] == 1  # NORMAL
+        assert observed['synchronous'] == 2  # FULL
         with connection.read_ctx() as cursor:
             assert cursor.execute('PRAGMA foreign_keys;').fetchone()[0] == 1
             assert cursor.execute('PRAGMA journal_mode;').fetchone()[0].lower() == 'wal'
-            assert cursor.execute('PRAGMA synchronous;').fetchone()[0] == 1  # NORMAL
+            assert cursor.execute('PRAGMA synchronous;').fetchone()[0] == 2  # FULL
             cursor.execute("SELECT value FROM settings WHERE name='version';")
             assert cursor.fetchone()[0] == str(GLOBAL_DB_VERSION)
     finally:

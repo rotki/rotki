@@ -91,11 +91,7 @@ def maybe_upgrade_globaldb(
     """
     with connection.write_ctx() as write_cursor:  # ensure that foreign keys are always turned on both for new and existing databases  # noqa: E501
         write_cursor.executescript('PRAGMA foreign_keys=on;')
-        journal_mode = write_cursor.execute('PRAGMA journal_mode=WAL;').fetchone()
-        if journal_mode is not None and journal_mode[0].lower() == 'wal':
-            # In WAL mode, synchronous=NORMAL is safe against corruption and avoids
-            # fsync on every commit (syncing on WAL checkpoints instead).
-            write_cursor.execute('PRAGMA synchronous=NORMAL;')
+        write_cursor.execute('PRAGMA journal_mode=WAL;')
 
     try:
         with connection.read_ctx() as cursor:

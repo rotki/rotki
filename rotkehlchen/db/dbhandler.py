@@ -392,9 +392,6 @@ class DBHandler:
         self.conn.disable_read_pool()
         try:
             with self.conn.cursor() as cursor:
-                # Restore FULL durability before switching out of WAL mode so DELETE
-                # journal mode never runs with synchronous=NORMAL.
-                cursor.execute('PRAGMA synchronous = FULL')
                 journal_mode = cursor.execute('PRAGMA journal_mode=DELETE').fetchone()
         except sqlcipher.OperationalError as e:  # pylint: disable=no-member
             raise DBUpgradeError(
@@ -810,12 +807,12 @@ class DBHandler:
         (self.user_data_dir / 'rotkehlchen_temp_backup.db').unlink()
 
     @contextmanager
-    def user_write(self) -> Generator[DBCursor]:
+    def user_write(self, synchronous_normal: bool = False) -> Generator[DBCursor]:
         """Get a write context for the user db and after write is finished
         also update the last write timestamp
         """
         # TODO: Rethink this
-        with self.conn.write_ctx(commit_ts=True) as cursor:
+        with self.conn.write_ctx(commit_ts=True, synchronous_normal=synchronous_normal) as cursor:
             yield cursor
 
     @contextmanager

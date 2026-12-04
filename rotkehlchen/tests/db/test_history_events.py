@@ -1,5 +1,6 @@
 import json
 import time
+import tracemalloc
 from contextlib import suppress
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
@@ -33,7 +34,7 @@ from rotkehlchen.db.filtering import (
     EvmEventFilterQuery,
     HistoryEventFilterQuery,
 )
-from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.history_events import HISTORY_EVENT_INSERT_CHUNK_SIZE, DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import (
@@ -3350,3 +3351,142 @@ def test_add_history_events_bitcoin_counterparty_addresses(database: DBHandler) 
         (ev_notes_fallback.group_identifier, addr2),
         (ev_notes_fallback.group_identifier, addr1),
     ]
+
+
+def test_add_history_events_cross_chunk_duplicates_and_bounded_memory(
+        database: DBHandler,
+) -> None:
+    """Verify chunked add_history_events preserves input-order semantics across chunk
+    boundaries and bounds Python allocations during large unchanged resyncs."""
+    events_db = DBHistoryEvents(database)
+    base_ts = 1700000000000
+
+    # Pre-seed an event that will be updated across chunks.
+    preseeded = HistoryEvent(
+        group_identifier='cross_chunk_preseeded',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('1'),
+        notes='initial',
+    )
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(write_cursor, [preseeded]) == 1
+
+    # Build > 2 chunks of events with cross-chunk duplicates for both a newly inserted event
+    # and the pre-seeded event.
+    filler = [
+        HistoryEvent(
+            group_identifier=f'filler_{idx}',
+            sequence_index=0,
+            timestamp=TimestampMS(base_ts + idx * 1000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=ONE,
+            notes=f'filler {idx}',
+        )
+        for idx in range(HISTORY_EVENT_INSERT_CHUNK_SIZE + 5)
+    ]
+    new_v1 = HistoryEvent(
+        group_identifier='cross_chunk_new',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts + 100),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('10'),
+        notes='v1',
+    )
+    new_v2 = HistoryEvent(
+        group_identifier='cross_chunk_new',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts + 100),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('20'),
+        notes='v2',
+    )
+    preseeded_v1 = HistoryEvent(
+        group_identifier='cross_chunk_preseeded',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('5'),
+        notes='mid',
+    )
+    preseeded_v2 = HistoryEvent(
+        group_identifier='cross_chunk_preseeded',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('9'),
+        notes='final',
+    )
+
+    with database.user_write() as write_cursor:
+        inserted = events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[new_v1, preseeded_v1, *filler, new_v2, preseeded_v2],
+            update_existing=True,
+        )
+    assert inserted == len(filler) + 1
+
+    with database.conn.read_ctx() as cursor:
+        saved = {
+            row[0]: (row[1], row[2])
+            for row in cursor.execute(
+                'SELECT group_identifier, amount, notes FROM history_events '
+                "WHERE group_identifier IN ('cross_chunk_new', 'cross_chunk_preseeded')",
+            )
+        }
+    assert saved == {
+        'cross_chunk_new': ('20', 'v2'),
+        'cross_chunk_preseeded': ('9', 'final'),
+    }
+
+    # Verify peak Python allocations stay bounded regardless of batch size on unchanged resyncs.
+    unchanged_batch = [
+        HistoryEvent(
+            group_identifier=f'mem_event_{idx}',
+            sequence_index=0,
+            timestamp=TimestampMS(base_ts + idx * 1000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=ONE,
+            notes=f'unchanged event payload {idx}',
+        )
+        for idx in range(10_000)
+    ]
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(write_cursor, unchanged_batch) == 10_000
+
+    tracemalloc.start()
+    try:
+        with database.user_write() as write_cursor:
+            assert events_db.add_history_events(
+                write_cursor=write_cursor,
+                history=unchanged_batch,
+                update_existing=True,
+            ) == 0
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Unbounded buffering of 10,000 events allocates ~18+ MiB; chunked buffering stays under 2 MiB.
+    assert peak_bytes < 2 * 1024 * 1024, f'Peak allocation too high: {peak_bytes} bytes'

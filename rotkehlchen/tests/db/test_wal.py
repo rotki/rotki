@@ -75,11 +75,12 @@ def test_wal_checkpoint_lock(database):
 
 
 def test_user_and_transient_db_wal_pragmas(database: DBHandler) -> None:
-    """Verify WAL PRAGMAs on user write, transient, and rekeyed connections."""
-    def assert_pragmas(db: DBHandler) -> None:
+    """Verify user and transient DBs keep FULL durability by default, during rekey,
+    and only downgrade to synchronous=NORMAL inside opt-in WAL write transactions."""
+    def assert_default_pragmas(db: DBHandler) -> None:
         with db.conn.write_ctx() as cursor:
             assert cursor.execute('PRAGMA journal_mode').fetchone() == ('wal',)
-            assert cursor.execute('PRAGMA synchronous').fetchone() == (1,)  # NORMAL
+            assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL
             assert cursor.execute('PRAGMA cache_size').fetchone() == (-32768,)
 
         with db.conn.read_ctx() as cursor:
@@ -88,14 +89,47 @@ def test_user_and_transient_db_wal_pragmas(database: DBHandler) -> None:
 
         with db.conn_transient.write_ctx() as cursor:
             assert cursor.execute('PRAGMA journal_mode').fetchone() == ('wal',)
-            assert cursor.execute('PRAGMA synchronous').fetchone() == (1,)  # NORMAL
+            assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL
             assert cursor.execute('PRAGMA cache_size').fetchone() == (-32768,)
 
-    assert_pragmas(database)
+    assert_default_pragmas(database)
 
-    # Rekeying rebuilds the read pool and keeps WAL PRAGMAs intact on all connections.
-    assert database.change_password('new_password_123') is True
-    assert_pragmas(database)
+    # Opt-in synchronous_normal=True downgrades only for the WAL transaction and restores FULL.
+    with database.user_write(synchronous_normal=True) as cursor:
+        assert cursor.execute('PRAGMA synchronous').fetchone() == (1,)  # NORMAL
+    with database.conn.write_ctx() as cursor:
+        assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL restored
+
+    # Rollback/exception inside synchronous_normal=True also restores FULL.
+    def _write_and_fail() -> None:
+        with database.user_write(synchronous_normal=True) as cursor:
+            assert cursor.execute('PRAGMA synchronous').fetchone() == (1,)  # NORMAL
+            raise RuntimeError('boom')
+
+    with pytest.raises(RuntimeError, match='boom'):
+        _write_and_fail()
+    with database.conn.write_ctx() as cursor:
+        assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL restored
+
+    # Nested synchronous_normal=True inside a durable write inherits FULL durability.
+    with database.user_write() as outer_cursor:
+        assert outer_cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL
+        with database.user_write(synchronous_normal=True) as inner_cursor:
+            assert inner_cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # stays FULL
+
+    # Rekeying both user and transient DBs must execute PRAGMA rekey with FULL durability.
+    sync_at_rekey: list[tuple[int] | None] = []
+    original_executescript = DBCursor.executescript
+
+    def tracking_executescript(self: DBCursor, sql: str, *args, **kwargs):
+        if 'PRAGMA REKEY' in sql.upper():
+            sync_at_rekey.append(self.execute('PRAGMA synchronous').fetchone())
+        return original_executescript(self, sql, *args, **kwargs)
+
+    with patch.object(DBCursor, 'executescript', tracking_executescript):
+        assert database.change_password('new_password_123') is True
+    assert sync_at_rekey == [(2,), (2,)]  # FULL for both conn and conn_transient
+    assert_default_pragmas(database)
 
     # Plaintext export remains valid and uses standard DELETE journal mode.
     with tempfile.NamedTemporaryFile(delete=False) as temp_file:
@@ -112,7 +146,7 @@ def test_user_and_transient_db_wal_pragmas(database: DBHandler) -> None:
 
 
 def test_unlock_database_pragmas_non_wal_and_no_optimizations(tmp_path: Path) -> None:
-    """Verify unlock_database skips WAL/synchronous=NORMAL when optimizations are off or non-WAL"""
+    """Verify non-WAL and in-memory DBs keep FULL durability even with synchronous_normal=True."""
     file_conn = DBConnection(
         path=str(tmp_path / 'no_opt.db'),
         connection_type=DBConnectionType.USER,
@@ -125,7 +159,7 @@ def test_unlock_database_pragmas_non_wal_and_no_optimizations(tmp_path: Path) ->
             sqlcipher_version=4,
             apply_optimizations=False,
         )
-        with file_conn.read_ctx() as cursor:
+        with file_conn.write_ctx(synchronous_normal=True) as cursor:
             assert cursor.execute('PRAGMA journal_mode').fetchone() == ('delete',)
             assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL
     finally:
@@ -143,7 +177,7 @@ def test_unlock_database_pragmas_non_wal_and_no_optimizations(tmp_path: Path) ->
             sqlcipher_version=4,
             apply_optimizations=True,
         )
-        with mem_conn.read_ctx() as cursor:
+        with mem_conn.write_ctx(synchronous_normal=True) as cursor:
             assert cursor.execute('PRAGMA journal_mode').fetchone() == ('memory',)
             # Non-WAL journal mode must keep FULL synchronous durability.
             assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL
@@ -152,7 +186,7 @@ def test_unlock_database_pragmas_non_wal_and_no_optimizations(tmp_path: Path) ->
 
 
 def test_unfinished_upgrade_restores_synchronous_before_delete_mode(database: DBHandler) -> None:
-    """Verify leaving WAL mode for backup restore resets synchronous=FULL before DELETE mode."""
+    """Verify leaving WAL mode for backup restore runs with synchronous=FULL."""
     user_data_dir = database.user_data_dir
     password = database.password
     with database.conn.read_ctx() as cursor:
@@ -184,6 +218,6 @@ def test_unfinished_upgrade_restores_synchronous_before_delete_mode(database: DB
         assert sync_at_delete == [(2,)]  # FULL before switching to DELETE
         with restored.conn.write_ctx() as cursor:
             assert cursor.execute('PRAGMA journal_mode').fetchone() == ('wal',)
-            assert cursor.execute('PRAGMA synchronous').fetchone() == (1,)  # NORMAL
+            assert cursor.execute('PRAGMA synchronous').fetchone() == (2,)  # FULL
     finally:
         restored.logout()
