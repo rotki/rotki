@@ -104,6 +104,36 @@ def test_own_uncommitted_data_stays_visible(conn: DBConnection):
             assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (3,)
 
 
+def test_shared_read_snapshot_serializes_writer(conn: DBConnection) -> None:
+    """Without pooled readers a writer waits for the read transaction to end."""
+    conn.disable_read_pool()
+    writer_started = threading.Event()
+    writer_done = threading.Event()
+
+    def writer() -> None:
+        writer_started.set()
+        try:
+            with conn.write_ctx() as cursor:
+                cursor.execute('INSERT INTO t(a) VALUES (2)')
+        finally:
+            writer_done.set()
+
+    with conn.read_snapshot_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
+        task = spawn(writer)
+        assert writer_started.wait(timeout=5)
+        assert not writer_done.wait(timeout=0.1)
+        with conn.read_snapshot_ctx() as nested:
+            assert nested.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
+        assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
+
+    assert writer_done.wait(timeout=5)
+    wait([task])
+    assert task.exception is None
+    with conn.read_snapshot_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (2,)
+
+
 def test_readers_are_isolated_from_write_commits(conn: DBConnection):
     """The reason the pool exists: another thread's commit must neither reset an
     in-flight read statement nor leak uncommitted data into it"""
