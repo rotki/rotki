@@ -2082,7 +2082,7 @@ def test_add_edit_remove_kraken_futures(database: DBHandler) -> None:
             kraken_futures_api_key=new_kraken_futures_api_key,
             kraken_futures_api_secret=new_kraken_futures_api_secret,
             binance_selected_trade_pairs=None,
-            okx_location=None,
+            region=None,
         )
 
         credentials = database.get_exchange_credentials(cursor)
@@ -2200,7 +2200,7 @@ def test_edit_binance_pairs_keeps_history_events_query_range(database: DBHandler
             kraken_futures_api_key=None,
             kraken_futures_api_secret=None,
             binance_selected_trade_pairs=['ETHBTC', 'BTCUSDT'],
-            okx_location=None,
+            region=None,
         )
 
     with database.conn.read_ctx() as cursor:
@@ -2433,7 +2433,7 @@ def test_rename_exchange_moves_instance_cache(
                 kraken_futures_api_key=None,
                 kraken_futures_api_secret=None,
                 binance_selected_trade_pairs=None,
-                okx_location=None,
+                region=None,
             )
 
     with database.conn.read_ctx() as cursor:
@@ -2502,7 +2502,7 @@ def test_rename_exchange_replaces_orphan_instance_cache(database: DBHandler) -> 
             kraken_futures_api_key=None,
             kraken_futures_api_secret=None,
             binance_selected_trade_pairs=None,
-            okx_location=None,
+            region=None,
         )
 
     with database.conn.read_ctx() as cursor:

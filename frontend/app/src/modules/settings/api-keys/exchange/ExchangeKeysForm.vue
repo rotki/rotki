@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import type { ValidationErrors } from '@/modules/core/api/types/errors';
+import type { ExchangeRegion } from '@/modules/core/common/location';
 import { RuiRevealableTextField, RuiTextField } from '@rotki/ui-library';
 import { type MessageKey, msg } from '@/message-key';
 import { useConnectedExchangesStore } from '@/modules/balances/exchanges/use-connected-exchanges-store';
-import { type ExchangeFormData, GateLocation, KrakenAccountType, OkxLocation } from '@/modules/balances/types/exchanges';
+import { type ExchangeFormData, KrakenAccountType } from '@/modules/balances/types/exchanges';
 import { useLocationStore } from '@/modules/core/common/use-location-store';
 import { useLocations } from '@/modules/core/common/use-locations';
 import { useMappedModelForm } from '@/modules/core/form/use-model-form';
@@ -14,21 +15,19 @@ import {
   type ExchangeCapabilities,
   type ExchangeKeysFormState,
   exchangeKeysSchema,
-  isGate as gate,
   isEditing,
   isKraken as kraken,
   requiresApiSecret as needsApiSecret,
   requiresPassphrase as needsPassphrase,
   normalizeApiSecret,
-  isOkx as okx,
+  regionsOf,
   showsBinanceHistoryImport,
   toExchangeKeysFormState,
 } from '@/modules/settings/api-keys/exchange/exchange-keys-form';
 import ExchangeKeysFormStructure from '@/modules/settings/api-keys/exchange/ExchangeKeysFormStructure.vue';
 import ExchangeNotices from '@/modules/settings/api-keys/exchange/ExchangeNotices.vue';
-import GateRegionSelectorItem from '@/modules/settings/api-keys/exchange/GateRegionSelectorItem.vue';
+import ExchangeRegionSelectorItem from '@/modules/settings/api-keys/exchange/ExchangeRegionSelectorItem.vue';
 import KrakenFuturesKeys from '@/modules/settings/api-keys/exchange/KrakenFuturesKeys.vue';
-import OkxRegionSelectorItem from '@/modules/settings/api-keys/exchange/OkxRegionSelectorItem.vue';
 import ExchangeInput from '@/modules/shell/components/inputs/ExchangeInput.vue';
 import InternalLink from '@/modules/shell/components/InternalLink.vue';
 
@@ -41,13 +40,14 @@ const editKeys = ref<boolean>(false);
 const editFuturesKeys = ref<boolean>(false);
 
 const locationStore = useLocationStore();
-const { exchangesWithoutApiSecret, exchangesWithPassphrase } = storeToRefs(locationStore);
+const { exchangeRegions, exchangesWithoutApiSecret, exchangesWithPassphrase } = storeToRefs(locationStore);
 
 const { connectedExchanges } = storeToRefs(useConnectedExchangesStore());
 const { getLocationData } = useLocations();
 const { t } = useI18n({ useScope: 'global' });
 
 const capabilities = computed<ExchangeCapabilities>(() => ({
+  regions: get(exchangeRegions),
   withoutApiSecret: get(exchangesWithoutApiSecret),
   withPassphrase: get(exchangesWithPassphrase),
 }));
@@ -57,9 +57,7 @@ const location = computed<string>(() => get(modelValue).location);
 const requiresApiSecret = computed<boolean>(() => needsApiSecret(get(location), get(capabilities)));
 const requiresPassphrase = computed<boolean>(() => needsPassphrase(get(location), get(capabilities)));
 const isBinance = computed<boolean>(() => binance(get(location)));
-const isGate = computed<boolean>(() => gate(get(location)));
 const isKraken = computed<boolean>(() => kraken(get(location)));
-const isOkx = computed<boolean>(() => okx(get(location)));
 
 const editMode = computed<boolean>(() => isEditing(get(modelValue).mode));
 const showBinanceHistoryImport = computed<boolean>(() => {
@@ -174,38 +172,31 @@ function toggleEdit() {
 // Exhaustive per option rather than an interpolated key, so adding an option fails typecheck here
 // instead of silently falling back to the raw identifier, and so the keys are visible to the lint
 // rules. Adding an option to any of these enums requires a matching message.
-const GATE_LOCATION_KEYS: Record<GateLocation, MessageKey> = {
-  europe: msg.$t('backend_mappings.exchanges.gate.location.europe'),
-  global: msg.$t('backend_mappings.exchanges.gate.location.global'),
-  us: msg.$t('backend_mappings.exchanges.gate.location.us'),
-};
-
 const KRAKEN_ACCOUNT_TYPE_KEYS: Record<KrakenAccountType, MessageKey> = {
   intermediate: msg.$t('backend_mappings.exchanges.kraken.type.intermediate'),
   pro: msg.$t('backend_mappings.exchanges.kraken.type.pro'),
   starter: msg.$t('backend_mappings.exchanges.kraken.type.starter'),
 };
 
-const OKX_LOCATION_KEYS: Record<OkxLocation, MessageKey> = {
-  eea: msg.$t('backend_mappings.exchanges.okx.location.eea'),
-  global: msg.$t('backend_mappings.exchanges.okx.location.global'),
-  us: msg.$t('backend_mappings.exchanges.okx.location.us'),
+const REGION_KEYS: Record<ExchangeRegion, MessageKey> = {
+  eea: msg.$t('backend_mappings.exchanges.region.eea'),
+  europe: msg.$t('backend_mappings.exchanges.region.europe'),
+  global: msg.$t('backend_mappings.exchanges.region.global'),
+  us: msg.$t('backend_mappings.exchanges.region.us'),
 };
-
-const gateLocations = GateLocation.options.map(item => ({
-  identifier: item,
-  label: t(GATE_LOCATION_KEYS[item]),
-}));
 
 const krakenAccountTypes = KrakenAccountType.options.map(item => ({
   identifier: item,
   label: t(KRAKEN_ACCOUNT_TYPE_KEYS[item]),
 }));
 
-const okxLocations = OkxLocation.options.map(item => ({
-  identifier: item,
-  label: t(OKX_LOCATION_KEYS[item]),
-}));
+// Only the selected exchange's own regions are offered, in the order the backend gives them.
+const regions = computed<{ identifier: ExchangeRegion; label: string }[]>(() =>
+  regionsOf(get(location), get(capabilities)).map(item => ({
+    identifier: item,
+    label: t(REGION_KEYS[item]),
+  })),
+);
 
 // The dialog keeps its prompt-on-close flag across opens, so hand it back disarmed.
 onUnmounted(() => {
@@ -236,14 +227,13 @@ function onExchangeChange(exchange?: string) {
     binanceMarkets: undefined,
     krakenAccountType: isKraken ? 'starter' : undefined,
     krakenFuturesApiKey: isKraken ? '' : undefined,
-    gateLocation: name === 'gate' ? 'global' : undefined,
     krakenFuturesApiSecret: isKraken ? '' : undefined,
     location: name,
     mode: get(modelValue, 'mode'),
     name: suggestedName(name),
     newName: '',
-    okxLocation: name === 'okx' ? 'global' : undefined,
     passphrase: '',
+    region: regionsOf(name, get(capabilities))[0],
   });
 }
 
@@ -311,47 +301,23 @@ defineExpose({
     />
 
     <RuiMenuSelect
-      v-if="isGate"
-      v-model="form.state.gateLocation"
-      data-testid="gate-location"
-      :options="gateLocations"
+      v-if="regions.length > 0"
+      v-model="form.state.region"
+      data-testid="region"
+      :options="regions"
       :label="t('exchange_keys_form.region')"
       key-attr="identifier"
       text-attr="label"
       variant="outlined"
     >
       <template #selection="{ item }">
-        <GateRegionSelectorItem
+        <ExchangeRegionSelectorItem
           :identifier="item.identifier"
           :label="item.label"
         />
       </template>
       <template #item="{ item }">
-        <GateRegionSelectorItem
-          :identifier="item.identifier"
-          :label="item.label"
-        />
-      </template>
-    </RuiMenuSelect>
-
-    <RuiMenuSelect
-      v-if="isOkx"
-      v-model="form.state.okxLocation"
-      data-testid="okx-location"
-      :options="okxLocations"
-      :label="t('exchange_keys_form.region')"
-      key-attr="identifier"
-      text-attr="label"
-      variant="outlined"
-    >
-      <template #selection="{ item }">
-        <OkxRegionSelectorItem
-          :identifier="item.identifier"
-          :label="item.label"
-        />
-      </template>
-      <template #item="{ item }">
-        <OkxRegionSelectorItem
+        <ExchangeRegionSelectorItem
           :identifier="item.identifier"
           :label="item.label"
         />

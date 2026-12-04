@@ -11,19 +11,17 @@ from rotkehlchen.api.websockets.typedefs import HistoryEventsStep
 from rotkehlchen.assets.converters import asset_from_gate
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_USDT
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
-from rotkehlchen.db.constants import GATE_LOCATION_KEY
 from rotkehlchen.db.ranges import DBQueryRanges
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.exchanges.exchange import HistoryEventQueue
 from rotkehlchen.exchanges.gate import (
-    GATE_BASE_URL,
     GATE_MAX_MOVEMENT_WINDOW,
     GATE_MOVEMENTS_PAGINATION_LIMIT,
     GATE_MOVEMENTS_QUERY_START_TS,
     Gate,
-    GateLocation,
 )
+from rotkehlchen.exchanges.regions import REGION_KEY, GateRegion
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.swap import SwapEvent
@@ -36,14 +34,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def test_gate_location_urls(gate_exchange: Gate) -> None:
-    assert gate_exchange.uri == GATE_BASE_URL
+def test_gate_region_urls(gate_exchange: Gate) -> None:
+    assert gate_exchange.region.value == 'https://api.gateio.ws/api/v4'
 
-    gate_exchange.edit_exchange_extras({GATE_LOCATION_KEY: GateLocation.EUROPE})
-    assert gate_exchange.uri == 'https://api.gateeu.com/api/v4'
+    gate_exchange.edit_exchange_extras({REGION_KEY: GateRegion.EUROPE})
+    assert gate_exchange.region.value == 'https://api.gateeu.com/api/v4'
 
-    gate_exchange.edit_exchange_extras({GATE_LOCATION_KEY: GateLocation.US})
-    assert gate_exchange.uri == 'https://api.gate.us/api/v4'
+    gate_exchange.edit_exchange_extras({REGION_KEY: GateRegion.US})
+    assert gate_exchange.region.value == 'https://api.gate.us/api/v4'
 
 
 def test_gate_signature_uses_full_api_path(gate_exchange: Gate) -> None:

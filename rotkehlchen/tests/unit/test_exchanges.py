@@ -178,7 +178,7 @@ def test_change_credentials(rotkehlchen_api_server: APIServer) -> None:
             kraken_futures_api_key=None,
             kraken_futures_api_secret=None,
             binance_selected_trade_pairs=None,
-            okx_location=None,
+            region=None,
         )
         assert success is False, 'Should not have been able to change credentials'
         with rotki.data.db.conn.read_ctx() as cursor:
@@ -201,7 +201,7 @@ def test_change_credentials(rotkehlchen_api_server: APIServer) -> None:
             kraken_futures_api_key=None,
             kraken_futures_api_secret=None,
             binance_selected_trade_pairs=None,
-            okx_location=None,
+            region=None,
         )
         assert success is True, 'Should have been able to change credentials'
         with rotki.data.db.conn.read_ctx() as cursor:

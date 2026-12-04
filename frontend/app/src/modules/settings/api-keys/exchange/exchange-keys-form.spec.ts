@@ -9,10 +9,9 @@ import {
   isBinance,
   isCoinbase,
   isEditing,
-  isGate,
   isKraken,
-  isOkx,
   normalizeApiSecret,
+  regionsOf,
   requiresApiSecret,
   requiresPassphrase,
   showsBinanceHistoryImport,
@@ -20,6 +19,7 @@ import {
 } from '@/modules/settings/api-keys/exchange/exchange-keys-form';
 
 const capabilities: ExchangeCapabilities = {
+  regions: new Map([['bybit', ['global', 'eea']], ['gate', ['global', 'europe', 'us']], ['okx', ['global', 'eea', 'us']]]),
   withoutApiSecret: ['bitpanda'],
   withPassphrase: ['kucoin', 'okx'],
 };
@@ -36,9 +36,7 @@ describe('settings/api-keys/exchange/exchange-keys-form', () => {
     });
 
     it.each([
-      ['gate', isGate],
       ['kraken', isKraken],
-      ['okx', isOkx],
       ['coinbase', isCoinbase],
     ])('should match %s only against itself', (location, predicate) => {
       expect(predicate(location)).toBe(true);
@@ -48,6 +46,16 @@ describe('settings/api-keys/exchange/exchange-keys-form', () => {
     // `coinbaseprime` is a separate exchange, and only plain coinbase mangles its secret.
     it('should not read coinbaseprime as coinbase', () => {
       expect(isCoinbase('coinbaseprime')).toBe(false);
+    });
+  });
+
+  describe('the regions', () => {
+    it('should list the exchange regions with the default first', () => {
+      expect(regionsOf('bybit', capabilities)).toStrictEqual(['global', 'eea']);
+    });
+
+    it('should list none for an exchange without regions', () => {
+      expect(regionsOf('kraken', capabilities)).toStrictEqual([]);
     });
   });
 
@@ -63,7 +71,7 @@ describe('settings/api-keys/exchange/exchange-keys-form', () => {
     // An empty list is what the store holds before the backend answers; treating every exchange as
     // needing a secret is the safe reading, since that is the common case.
     it('should be required while the capabilities are unknown', () => {
-      expect(requiresApiSecret('bitpanda', { withoutApiSecret: [], withPassphrase: [] })).toBe(true);
+      expect(requiresApiSecret('bitpanda', { regions: new Map(), withoutApiSecret: [], withPassphrase: [] })).toBe(true);
     });
 
     it('should turn coinbase escaped newlines into real ones', () => {
@@ -262,15 +270,27 @@ describe('settings/api-keys/exchange/exchangeKeysSchema', () => {
       )).toStrictEqual([]);
     });
 
-    it('should demand the gate region', () => {
-      expect(errorsFor({ location: 'gate' })).toStrictEqual(['gateLocation']);
+    it.each([
+      [{ location: 'bybit' }, {}],
+      [{ location: 'gate' }, {}],
+      [{ location: 'okx' }, { passphrase: 'phrase' }],
+    ])('should demand the region of an exchange that has regions: %o', (contextOverrides, stateOverrides) => {
+      expect(errorsFor(contextOverrides, stateOverrides)).toStrictEqual(['region']);
     });
 
-    it('should demand the okx region', () => {
-      expect(errorsFor({ location: 'okx' }, { passphrase: 'phrase' })).toStrictEqual(['okxLocation']);
+    it('should accept a region of the exchange', () => {
+      expect(errorsFor({ location: 'bybit' }, { region: 'eea' })).toStrictEqual([]);
     });
 
-    it('should demand neither region from another exchange', () => {
+    it('should reject a region of another exchange', () => {
+      expect(errorsFor({ location: 'bybit' }, { region: 'us' })).toStrictEqual(['region']);
+    });
+
+    it('should reject a region on an exchange without regions', () => {
+      expect(errorsFor({}, { region: 'global' })).toStrictEqual(['region']);
+    });
+
+    it('should demand no region from an exchange without regions', () => {
       expect(errorsFor()).toStrictEqual([]);
     });
   });

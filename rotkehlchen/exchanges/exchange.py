@@ -20,6 +20,7 @@ from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.ranges import DBQueryRanges
 from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.exchanges.regions import REGION_KEY, ExchangeRegion
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
@@ -223,6 +224,20 @@ class ExchangeWithExtras:
         """Resets the exchange extras to the ones saved in the DB"""
         extras = self.db.get_exchange_credentials_extras(location=self.location, name=self.name)
         self.edit_exchange_extras(extras)
+
+
+class ExchangeWithRegion(ExchangeWithExtras):
+    """An exchange whose regional entities are served by different API base URLs.
+
+    The region is its only extra property. Its value is the base URL to query.
+    """
+    region: ExchangeRegion
+
+    def edit_exchange_extras(self, extras: dict) -> tuple[bool, str]:
+        if (region := extras.get(REGION_KEY)) is not None:
+            self.region = region
+
+        return True, ''
 
 
 class ExchangeWithoutApiSecret(CacheableMixIn, LockableQueryMixIn):
