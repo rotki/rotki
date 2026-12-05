@@ -41,4 +41,9 @@ export const supportedLanguages = [
     identifier: SupportedLanguage.TR,
     label: 'Turkish (Türkçe)',
   },
+  {
+    countries: ['jp'],
+    identifier: SupportedLanguage.JA,
+    label: 'Japanese (日本語)',
+  },
 ];

@@ -102,6 +102,7 @@ export enum SupportedLanguage {
   FR = 'fr',
   RU = 'ru',
   TR = 'tr',
+  JA = 'ja',
 }
 
 const SupportedLanguageEnum = z.enum(SupportedLanguage);
