@@ -595,7 +595,47 @@ describe('use-history-event-navigation-consumer', () => {
       scope.run(() => useHistoryEventNavigationConsumer(createPagination()));
       await flushPromises();
       expect(mockGetHistoryEventGroupPosition).toHaveBeenCalledTimes(1);
-      expect(mockRouterPush).toHaveBeenCalledWith(expect.objectContaining({ query: expect.objectContaining({ highlightedAccountingEvent: '100', highlightedNegativeBalanceEvent: '500' }) }));
+      expect(mockRouterReplace).toHaveBeenCalledWith(expect.objectContaining({ query: expect.objectContaining({ highlightedAccountingEvent: '100', highlightedNegativeBalanceEvent: '500' }) }));
+    });
+
+    it('should replace the deep-link entry so one Back leaves the page', async () => {
+      setupMockRoute('/history/events/', {
+        asset: 'ETH',
+        highlightedNegativeBalanceEvent: '123',
+        targetGroupIdentifier: 'kraken-withdrawal-0',
+      });
+      mockGetHistoryEventGroupPosition.mockResolvedValue(10);
+      mockRouterReplace.mockImplementationOnce(async ({ query }: { query: Record<string, unknown> }) => {
+        set(mockRoute, { name: '/history/events/', query });
+      });
+
+      const { useHistoryEventNavigationConsumer } = await importFresh();
+      scope.run(() => useHistoryEventNavigationConsumer(createPagination(10)));
+      await flushPromises();
+
+      // No entry is added, so the one behind the normalized route is the page the user came from.
+      expect(mockRouterPush).not.toHaveBeenCalled();
+      expect(mockRouterReplace).toHaveBeenCalledOnce();
+      expect(get(mockRoute).query).toEqual({
+        asset: 'ETH',
+        highlightedNegativeBalanceEvent: '123',
+        limit: '10',
+        page: '2',
+      });
+    });
+
+    it('should still push a highlight requested from the page itself', async () => {
+      mockGetHistoryEventGroupPosition.mockResolvedValue(0);
+      const { useHistoryEventNavigation, useHistoryEventNavigationConsumer } = await importFresh();
+
+      scope.run(() => {
+        useHistoryEventNavigationConsumer(createPagination(10));
+        useHistoryEventNavigation().requestNavigation({ highlightedNegativeBalanceEvent: 7, targetGroupIdentifier: 'group-1' });
+      });
+      await flushPromises();
+
+      expect(mockRouterReplace).not.toHaveBeenCalled();
+      expect(mockRouterPush).toHaveBeenCalledOnce();
     });
 
     it('should trigger navigation from route query params', async () => {
@@ -615,7 +655,7 @@ describe('use-history-event-navigation-consumer', () => {
       await flushPromises();
 
       expect(mockGetHistoryEventGroupPosition).toHaveBeenCalledWith('group-route', undefined);
-      expect(mockRouterPush).toHaveBeenCalledWith({
+      expect(mockRouterReplace).toHaveBeenCalledWith({
         force: true,
         name: '/history/events/',
         query: {
@@ -644,7 +684,7 @@ describe('use-history-event-navigation-consumer', () => {
       await flushPromises();
 
       expect(mockGetHistoryEventGroupPosition).toHaveBeenCalledWith('group-route', { asset: 'ETH' });
-      expect(mockRouterPush).toHaveBeenCalledWith({
+      expect(mockRouterReplace).toHaveBeenCalledWith({
         force: true,
         name: '/history/events/',
         query: {
@@ -673,7 +713,7 @@ describe('use-history-event-navigation-consumer', () => {
 
       await flushPromises();
 
-      expect(mockRouterPush).toHaveBeenCalledWith({
+      expect(mockRouterReplace).toHaveBeenCalledWith({
         force: true,
         name: '/history/events/',
         query: {
@@ -701,7 +741,7 @@ describe('use-history-event-navigation-consumer', () => {
 
       await flushPromises();
 
-      expect(mockRouterPush).toHaveBeenCalledWith({
+      expect(mockRouterReplace).toHaveBeenCalledWith({
         force: true,
         name: '/history/events/',
         query: {
@@ -713,14 +753,14 @@ describe('use-history-event-navigation-consumer', () => {
       });
     });
 
-    it('should push the asset-filter route before loading and preserve the filter after loading', async () => {
+    it('should replace with the asset-filter route before loading and preserve the filter after loading', async () => {
       setupMockRoute('/history/events/', {
         asset: 'ETH',
         highlightedNegativeBalanceEvent: '500',
         targetGroupIdentifier: 'group-route',
       });
       mockGetHistoryEventGroupPosition.mockResolvedValue(10);
-      mockRouterPush.mockImplementationOnce(async ({ query }: { query: Record<string, unknown> }) => {
+      mockRouterReplace.mockImplementationOnce(async ({ query }: { query: Record<string, unknown> }) => {
         set(mockRoute, { name: '/history/events/', query });
       });
 
@@ -734,13 +774,13 @@ describe('use-history-event-navigation-consumer', () => {
 
       await flushPromises();
       expect(mockGetHistoryEventGroupPosition).toHaveBeenCalledWith('group-route', { asset: 'ETH' });
-      expect(mockRouterPush).toHaveBeenCalledOnce();
+      expect(mockRouterReplace).toHaveBeenCalledOnce();
 
       await runPaginationLoadCycle(loading);
       expect(mockGetHistoryEventGroupPosition).toHaveBeenCalledTimes(1);
       expect(get(mockRoute).query).not.toHaveProperty('targetGroupIdentifier');
 
-      expect(mockRouterPush).toHaveBeenCalledWith({
+      expect(mockRouterReplace).toHaveBeenCalledWith({
         force: true,
         name: '/history/events/',
         query: expect.objectContaining({
@@ -785,7 +825,7 @@ describe('use-history-event-navigation-consumer', () => {
       await flushPromises();
 
       expect(mockGetHistoryEventGroupPosition).toHaveBeenCalledWith('group-1', undefined);
-      expect(mockRouterPush).toHaveBeenCalledWith({
+      expect(mockRouterReplace).toHaveBeenCalledWith({
         force: true,
         name: '/history/events/',
         query: { highlightedGroupIdentifier: 'group-1', limit: '10', page: '3' },

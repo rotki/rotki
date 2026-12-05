@@ -33,6 +33,7 @@ const pillLabels = usePillBarLabels();
 
 const {
   activeRemediationAction,
+  succeededRemediationAction,
   activeStates,
   clearFilters,
   collection: state,
@@ -263,6 +264,7 @@ onMounted(async () => {
       v-model="modelDrawerOpen"
       :issue="modelSelectedIssue"
       :active-action="activeRemediationAction"
+      :succeeded-action="succeededRemediationAction"
       :spam-assessment="getSpamAssessment(modelSelectedIssue?.asset)"
       :busy="drawerBusy"
       :modal-open="remediationModalOpen || modelResolveOpen"

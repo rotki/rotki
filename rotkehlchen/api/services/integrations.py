@@ -223,6 +223,7 @@ class IntegrationsService:
 
         process_bridge_transactions(
             database=self.rotkehlchen.data.db,
+            history_processing_coordinator=self.rotkehlchen.history_processing_coordinator,
             should_auto_match=has_premium_capability(
                 premium=self.rotkehlchen.premium,
                 capability_name=ASSET_MOVEMENT_MATCHING_CAPABILITY,

@@ -5,6 +5,7 @@ import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, ref, shallowReadonly, shallowRef, toValue, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
 import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesInboxStore } from '@/modules/history/data-issues/use-data-issues-inbox-store';
 import { type NamedFailure, useFailureSlot } from '@/modules/shell/components/named-failure';
@@ -66,7 +67,8 @@ interface UseDataIssueDetailActionsReturn {
  * the full page. Owns the selected issue, the drawer/resolve-dialog visibility,
  * a busy flag and the last failure; each successful action triggers the caller-supplied `reload`
  * so both the list and the badge summary refresh from a single place.
- * The selected issue is synchronized from `issues` after polling or an explicit refresh.
+ * The selected issue is synchronized from `issues` after polling or an explicit refresh, and the
+ * drawer closes when that moves the issue out of the open states.
  *
  * The returned refs use the `model` prefix because they are two-way bindings the
  * consumer drives via `v-model` / mutates, which the `composable-return-readonly`
@@ -196,8 +198,13 @@ export function useDataIssueDetailActions(
       return;
 
     const updated = updatedIssues.find(issue => issue.id === selected.id);
-    if (updated)
-      set(modelSelectedIssue, updated);
+    if (!updated)
+      return;
+
+    set(modelSelectedIssue, updated);
+    // Closes only on the way out: a resolved or dismissed issue opened on purpose stays open.
+    if (NON_TERMINAL_STATES.includes(selected.state) && !NON_TERMINAL_STATES.includes(updated.state))
+      set(modelDrawerOpen, false);
   });
 
   return {

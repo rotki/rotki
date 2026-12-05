@@ -8,10 +8,11 @@ import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, 
 import { isRequestFailure, type RequestFailure } from '@/modules/core/api/request-result';
 import { IssueState } from '@/modules/history/data-issues/constants';
 import { buildPanelPayload, PANEL_PAGE_SIZE } from '@/modules/history/data-issues/data-issues-panel-utils';
-import { describeIssue, relatedEventRoute } from '@/modules/history/data-issues/transforms';
+import { describeIssue } from '@/modules/history/data-issues/transforms';
 import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesSpamAssessments } from '@/modules/history/data-issues/use-data-issues-spam-assessments';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
+import { useIssueEventRoute } from '@/modules/history/data-issues/use-issue-retry-state';
 
 /** One rendered card: the issue plus everything derived from it for display. */
 export interface PanelRow {
@@ -42,6 +43,7 @@ interface UseDataIssuesPanelListReturn {
 export function useDataIssuesPanelList(filters: MaybeRefOrGetter<Filters>): UseDataIssuesPanelListReturn {
   const { fetchData } = useDataIssues();
   const { refreshSummary } = useDataIssuesSummary();
+  const issueEventRoute = useIssueEventRoute();
 
   const issues = ref<DataIssue[]>([]);
   const loading = shallowRef<boolean>(false);
@@ -60,7 +62,7 @@ export function useDataIssuesPanelList(filters: MaybeRefOrGetter<Filters>): UseD
 
   const rows = computed<PanelRow[]>(() => get(issues).map(issue => ({
     description: describeIssue(issue),
-    eventRoute: relatedEventRoute(issue),
+    eventRoute: issueEventRoute(issue),
     issue,
     spamAssessment: getSpamAssessment(issue.asset),
   })));

@@ -1,9 +1,11 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import { flushPromises } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { err, ok } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, ref } from 'vue';
+import { RequestCancelledError } from '@/modules/core/api/request-queue/errors';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import { useDataIssueSurfaceActions } from '@/modules/history/data-issues/use-data-issue-surface-actions';
 
@@ -14,17 +16,12 @@ const { spies } = vi.hoisted(() => ({
     ignoreActions: vi.fn(),
     ignoreAsset: vi.fn(),
     matchAssetMovements: vi.fn(),
-    notifyInfo: vi.fn(),
     push: vi.fn(),
     reopen: vi.fn(),
     resolveManually: vi.fn(),
     retry: vi.fn(),
     unignoreAsset: vi.fn(),
   },
-}));
-
-vi.mock('@/modules/core/notifications/use-notifications', () => ({
-  useNotifications: (): Record<string, unknown> => ({ notifyInfo: spies.notifyInfo }),
 }));
 
 vi.mock('@/modules/premium/use-feature-access', () => ({
@@ -179,5 +176,103 @@ describe('useDataIssueSurfaceActions', () => {
 
     expect(get(surface.detailFailure)).toBeUndefined();
     expect(get(surface.combinedActionFailure)).toBeUndefined();
+  });
+
+  describe('when the list reloads in the background', () => {
+    it('should read the open issue missing from the list and close the drawer once it is resolved', async () => {
+      const issue = createIssue({ id: 30 });
+      const issues = ref<DataIssue[]>([issue]);
+      spies.getIssue.mockResolvedValue(ok(createIssue({ id: 30, state: IssueState.RESOLVED })));
+      const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => get(issues), vi.fn());
+      surface.openDetail(issue);
+
+      set(issues, []);
+      await flushPromises();
+
+      expect(spies.getIssue).toHaveBeenCalledExactlyOnceWith(30);
+      expect(get(surface.modelSelectedIssue)?.state).toBe(IssueState.RESOLVED);
+      expect(get(surface.modelDrawerOpen)).toBe(false);
+    });
+
+    it('should close and clear the drawer when the issue missing from the list no longer exists', async () => {
+      const issue = createIssue({ id: 31 });
+      const issues = ref<DataIssue[]>([issue]);
+      spies.getIssue.mockResolvedValue(err({ cause: new Error('not found'), message: 'not found', type: 'not-found' }));
+      const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => get(issues), vi.fn());
+      surface.openDetail(issue);
+
+      set(issues, []);
+      await flushPromises();
+
+      expect(get(surface.modelDrawerOpen)).toBe(false);
+      expect(get(surface.modelSelectedIssue)).toBeUndefined();
+    });
+
+    it('should name a failed read in the drawer and keep it open', async () => {
+      const issue = createIssue({ id: 32 });
+      const issues = ref<DataIssue[]>([issue]);
+      spies.getIssue.mockResolvedValue(err({ cause: new TypeError('fetch failed'), message: 'fetch failed', type: 'network' }));
+      const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => get(issues), vi.fn());
+      surface.openDetail(issue);
+
+      set(issues, []);
+      await flushPromises();
+
+      expect(get(surface.modelDrawerOpen)).toBe(true);
+      expect(get(surface.detailFailure)).toStrictEqual({
+        failure: { cause: new TypeError('fetch failed'), message: 'fetch failed', type: 'network' },
+        title: 'data_issues.detail.refresh_error',
+      });
+    });
+
+    it('should say nothing when the read is cancelled', async () => {
+      const issue = createIssue({ id: 33 });
+      const issues = ref<DataIssue[]>([issue]);
+      spies.getIssue.mockResolvedValue(err({ cause: new RequestCancelledError('All requests cancelled'), message: 'All requests cancelled', type: 'network' }));
+      const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => get(issues), vi.fn());
+      surface.openDetail(issue);
+
+      set(issues, []);
+      await flushPromises();
+
+      expect(get(surface.modelDrawerOpen)).toBe(true);
+      expect(get(surface.detailFailure)).toBeUndefined();
+    });
+
+    it('should not read anything while the drawer is closed or the open issue is already terminal', async () => {
+      const resolved = createIssue({ id: 34, state: IssueState.RESOLVED });
+      const issues = ref<DataIssue[]>([resolved]);
+      const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => get(issues), vi.fn());
+      surface.openDetail(resolved);
+
+      set(issues, []);
+      await flushPromises();
+      set(surface.modelDrawerOpen, false);
+      set(surface.modelSelectedIssue, createIssue({ id: 35 }));
+      set(issues, [createIssue({ id: 36 })]);
+      await flushPromises();
+
+      expect(spies.getIssue).not.toHaveBeenCalled();
+    });
+
+    it('should leave the open issue to a running action instead of reading it twice', async () => {
+      const issue = createIssue({ id: 37 });
+      const issues = ref<DataIssue[]>([issue]);
+      let finishUnignore: (value: { success: boolean }) => void = () => {};
+      spies.unignoreAsset.mockReturnValue(new Promise((resolve) => {
+        finishUnignore = resolve;
+      }));
+      spies.getIssue.mockResolvedValue(ok(createIssue({ id: 37, state: IssueState.RESOLVED })));
+      const surface = useDataIssueSurfaceActions(vi.fn().mockResolvedValue(undefined), () => get(issues), vi.fn());
+      surface.openDetail(issue);
+
+      const running = surface.runRemediation({ action: 'unignore_asset', issue });
+      set(issues, []);
+      await nextTick();
+      finishUnignore({ success: true });
+      await running;
+
+      expect(spies.getIssue).toHaveBeenCalledExactlyOnceWith(37);
+    });
   });
 });

@@ -2,6 +2,9 @@
 Changelog
 =========
 
+* :bug:`13820` Using rotki from more than one browser or device at the same time no longer makes balance and history refreshes in one of them come back empty or fail with "Task with id X not found". Each browser now only receives the results of the queries it started.
+* :bug:`-` The Back and Forward buttons now return to where you had scrolled on the previous page, including pages that load their content after opening, such as the profit and loss report checklist. Before, every page opened at the top.
+* :bug:`-` The Back button now leaves the history events page when it was opened with "Go to event", for example from the Data Issues page. Before, Back kept returning to the same page.
 * :feature:`13749` Profit and loss reports under the experimental accounting update now show a report readiness check before generating a report, highlighting stale cost basis and open data issues (missing historical prices, missing cost basis lots, incomplete swaps, and unmatched exchange transfers) for the selected period. Each issue offers direct actions to fix, match, confirm (such as confirming zero cost basis or treating a swap leg as standalone), or reopen previously resolved or dismissed issues from the checklist or the Data Issues page.
 * :bug:`13697` Gemini deposits, withdrawals and rewards are now queried through the ``/v2/transfers`` endpoint, since Gemini is retiring ``/v1/transfers``. Withdrawal fees reported by the API are now recorded, administrative debits and credits are no longer dropped, and the transfers pagination limit is sent with the correct ``limit_transfers`` parameter.
 * :feature:`-` rotki no longer supports macOS 12 (Monterey). The desktop app now needs macOS 13 (Ventura) or later, since the Electron version it is built on dropped macOS 12.

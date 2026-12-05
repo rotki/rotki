@@ -22,7 +22,7 @@ dependencies = [
     "web3==8.0.0",
     "eth-typing==5.2.1",
     "multiformats==0.3.1.post4",  # decode EIP-1577 content hashes in the ENS decoder
-    "rotki-pysqlcipher3==2026.8.3",
+    "rotki-pysqlcipher3==2026.12.1",
     "rotki-sqlite==2026.07.2",
     "requests==2.34.2",
     "bech32==1.2.0",
@@ -551,7 +551,8 @@ ignored-classes = "rsqlite"
 
 [tool.uv]
 exclude-newer = "1 week"
-exclude-newer-package = { oauthlib = "2026-10-31T10:00:00Z" }
+# rotki-pysqlcipher3 is published by rotki, so its releases need no waiting period.
+exclude-newer-package = { oauthlib = "2026-10-31T10:00:00Z", rotki-pysqlcipher3 = false }
 # setuptools 84.2.0 names free-threaded limited-API extensions `.abi3t.so`, which
 # pycryptodome's loader does not look for. 84.2.1 restored the regular suffix.
 build-constraint-dependencies = ["setuptools==84.2.1"]

@@ -17,9 +17,10 @@ import { IssueKind } from '@/modules/history/data-issues/constants';
 import { describeIssue, type NegativeBalanceValues, negativeBalanceValues, relatedEventRoute } from '@/modules/history/data-issues/transforms';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 
-const { activeAction, busy = false, issue } = defineProps<{
+const { activeAction, busy = false, issue, succeededAction } = defineProps<{
   issue: DataIssue;
   activeAction?: InlineRemediationAction;
+  succeededAction?: InlineRemediationAction;
   busy?: boolean;
 }>();
 
@@ -136,6 +137,7 @@ async function goToRelatedEvent(): Promise<void> {
     <DataIssueInlineActions
       :issue="issue"
       :active-action="activeAction"
+      :succeeded-action="succeededAction"
       :busy="busy"
       class="mt-1"
       @action="emit('remediate', $event)"

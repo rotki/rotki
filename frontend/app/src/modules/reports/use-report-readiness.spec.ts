@@ -564,6 +564,79 @@ describe('useReportReadiness', () => {
     ]);
   });
 
+  it('should keep the kinds that loaded and drop the stale rows of a kind whose request failed', async () => {
+    spies.fetchReportReadiness.mockResolvedValue(createReadiness({
+      evaluatedThroughTs: 200000,
+      openIssuesByKind: {
+        [IssueKind.MISSING_COST_BASIS]: 1,
+        [IssueKind.MISSING_PRICE]: 1,
+      },
+      openIssuesCount: 2,
+      ready: false,
+    }));
+    const priceRows = ok({ data: [createIssue({ id: 1, kind: IssueKind.MISSING_PRICE })], found: 1, limit: 5, total: 1 });
+    const costBasisRows = ok({ data: [createIssue({ id: 2, kind: IssueKind.MISSING_COST_BASIS })], found: 1, limit: 5, total: 1 });
+    spies.listIssues.mockResolvedValueOnce(priceRows).mockResolvedValueOnce(costBasisRows);
+
+    const { state } = mountComposable(100, 200);
+    await flushPromises();
+    set(state.modelExpanded, true);
+    await flushPromises();
+    expect(get(state.groupedIssues).map(group => group.issues.length)).toStrictEqual([1, 1]);
+
+    const failure = new Error('backend down');
+    spies.listIssues
+      .mockResolvedValueOnce(err({ cause: failure, message: failure.message, type: 'network' }))
+      .mockResolvedValueOnce(costBasisRows);
+    await state.refresh();
+
+    expect(get(state.issuesError)).toBeDefined();
+    expect(get(state.groupedIssues).map(group => ({ kind: group.kind, shown: group.issues.map(issue => issue.id) }))).toStrictEqual([
+      { kind: IssueKind.MISSING_PRICE, shown: [] },
+      { kind: IssueKind.MISSING_COST_BASIS, shown: [2] },
+    ]);
+  });
+
+  it('should keep the rows it shows when a kind\'s request is only cancelled', async () => {
+    spies.fetchReportReadiness.mockResolvedValue(createReadiness({
+      evaluatedThroughTs: 200000,
+      openIssuesByKind: { [IssueKind.MISSING_PRICE]: 1 },
+      openIssuesCount: 1,
+      ready: false,
+    }));
+    spies.listIssues.mockResolvedValueOnce(ok({ data: [createIssue({ id: 1 })], found: 1, limit: 5, total: 1 }));
+
+    const { state } = mountComposable(100, 200);
+    await flushPromises();
+    set(state.modelExpanded, true);
+    await flushPromises();
+
+    const cancelled = new RequestCancelledError('cancelled');
+    spies.listIssues.mockResolvedValueOnce(err({ cause: cancelled, message: cancelled.message, type: 'network' }));
+    await state.refresh();
+
+    expect(get(state.issuesError)).toBeUndefined();
+    expect(get(state.groupedIssues)[0]?.issues.map(issue => issue.id)).toStrictEqual([1]);
+  });
+
+  it('should not query issues of kinds the checklist does not show', async () => {
+    spies.fetchReportReadiness.mockResolvedValue(createReadiness({
+      evaluatedThroughTs: 200000,
+      openIssuesByKind: {},
+      openIssuesCount: 2,
+      ready: false,
+    }));
+
+    const { state } = mountComposable(100, 200);
+    await flushPromises();
+    set(state.modelExpanded, true);
+    await flushPromises();
+
+    expect(spies.listIssues).not.toHaveBeenCalled();
+    expect(get(state.groupedIssues)).toStrictEqual([]);
+    expect(get(state.issuesLoading)).toBe(false);
+  });
+
   it('should ignore an in-flight readiness response that settles during the range-change debounce window', async () => {
     vi.useFakeTimers();
     const first = createDeferred<ReportReadiness>();
@@ -680,6 +753,10 @@ describe('useReportReadiness', () => {
     expect(get(state.error)).toBeUndefined();
     expect(get(state.readiness)).toBeUndefined();
     expect(get(state.groupedIssues)).toStrictEqual([]);
+    expect(get(state.invertedRange)).toBe(true);
+
+    set(start, 100);
+    expect(get(state.invertedRange)).toBe(false);
   });
 
   it('should trigger historical balance processing on updateCostBasis and surface errors', async () => {

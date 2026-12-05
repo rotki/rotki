@@ -9,13 +9,15 @@ import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import DataIssueDescription from '@/modules/history/data-issues/components/DataIssueDescription.vue';
 import DataIssueInlineActions from '@/modules/history/data-issues/components/DataIssueInlineActions.vue';
-import { dataIssuesRoute, describeIssue, relatedEventRoute } from '@/modules/history/data-issues/transforms';
+import { dataIssuesRoute, describeIssue } from '@/modules/history/data-issues/transforms';
+import { useIssueEventRoute } from '@/modules/history/data-issues/use-issue-retry-state';
 import HistoryEventAccount from '@/modules/history/events/HistoryEventAccount.vue';
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 
-const { activeAction, busy = false, issue } = defineProps<{
+const { activeAction, busy = false, issue, succeededAction } = defineProps<{
   activeAction?: InlineRemediationAction;
+  succeededAction?: InlineRemediationAction;
   issue: DataIssue;
   busy?: boolean;
 }>();
@@ -25,9 +27,10 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const issueEventRoute = useIssueEventRoute();
 
 const description = computed<IssueDescription>(() => describeIssue(issue));
-const eventRoute = computed<RouteLocationRaw | undefined>(() => relatedEventRoute(issue));
+const eventRoute = computed<RouteLocationRaw | undefined>(() => issueEventRoute(issue));
 const issueDetailRoute = computed<RouteLocationRaw>(() => dataIssuesRoute({ issue: issue.id.toString() }));
 </script>
 
@@ -112,6 +115,7 @@ const issueDetailRoute = computed<RouteLocationRaw>(() => dataIssuesRoute({ issu
       :issue="issue"
       :busy="busy"
       :active-action="activeAction"
+      :succeeded-action="succeededAction"
       compact
       @action="emit('action', $event)"
     />

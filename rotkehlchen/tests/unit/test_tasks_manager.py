@@ -22,7 +22,12 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
-from rotkehlchen.concurrency import TaskCancelledError, cancellable_sleep, wait
+from rotkehlchen.concurrency import (
+    TaskCancelledError,
+    cancellable_sleep,
+    spawn as spawn_concurrent,
+    wait,
+)
 from rotkehlchen.constants import HOUR_IN_SECONDS
 from rotkehlchen.constants.assets import (
     A_BTC,
@@ -81,11 +86,13 @@ from rotkehlchen.tasks.assets import (
     detect_tokens_from_decoded_events,
     maybe_detect_new_tokens,
 )
+from rotkehlchen.tasks.bridges import process_bridge_transactions
 from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.data_issues import (
     retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
+from rotkehlchen.tasks.events import process_asset_movements
 from rotkehlchen.tasks.manager import (
     COST_BASIS_PROCESSING_RETRY,
     CURRENT_BALANCE_DETECTION_TASK_NAME,
@@ -162,6 +169,31 @@ def test_potential_maybe_schedule_task(task_manager: TaskManager):
     ]
 
 
+@pytest.mark.parametrize('max_tasks_num', [2])
+def test_finished_api_tasks_do_not_hold_scheduler_slots(task_manager: TaskManager) -> None:
+    """A finished api task waits only for its client to read the result, which a closed
+    window never does, so it must not keep the periodic tasks from being scheduled."""
+    release = threading.Event()
+    finished = [spawn_concurrent(lambda: None) for _ in range(2)]
+    for task in finished:
+        task.join()
+    running = [spawn_concurrent(release.wait) for _ in range(2)]
+    task_manager.potential_tasks = [MagicMock()]
+    try:
+        with patch.object(task_manager, '_run_scheduler_check', return_value=False) as check:
+            task_manager.api_tasks[:] = finished
+            task_manager._schedule()
+            assert check.call_count == 1
+
+            task_manager.api_tasks[:] = running
+            task_manager._schedule()
+            assert check.call_count == 1
+    finally:
+        release.set()
+        for task in running:
+            task.join()
+
+
 def test_periodic_historical_balances_skip_active_remediation(task_manager: TaskManager) -> None:
     with (
         patch.object(
@@ -181,6 +213,52 @@ def test_periodic_historical_balances_skip_active_remediation(task_manager: Task
         ((HISTORICAL_BALANCE_PROCESSING_TASK_NAME,), {}),
         ((DATA_ISSUE_REMEDIATION_TASK_NAME,), {}),
     ]
+
+
+@pytest.mark.parametrize(('process_fn', 'match_target'), [
+    (process_asset_movements, 'rotkehlchen.tasks.events.match_asset_movements'),
+    (process_bridge_transactions, 'rotkehlchen.tasks.bridges.match_bridge_transactions'),
+])
+def test_event_matching_blocks_balance_admission_sites(
+        task_manager: TaskManager,
+        process_fn: Any,
+        match_target: str,
+) -> None:
+    checked_while_matching = False
+
+    def assert_blocked_during_matching(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal checked_while_matching
+        checked_while_matching = True
+        assert task_manager.history_processing_coordinator.is_history_fetching() is True
+        assert task_manager._maybe_process_historical_balances() is None
+        assert task_manager.trigger_historical_balance_processing() is False
+        assert task_manager.trigger_cost_basis_reprocessing() is False
+        assert task_manager.retry_data_issue_auto_remediation(
+            issue_id=1,
+            from_ts=TimestampMS(1000),
+        ) is False
+        assert task_manager._maybe_run_data_issue_remediation(force=True) is None
+        assert task_manager._maybe_detect_current_balance_mismatches(force=True) is None
+
+    with (
+        patch('rotkehlchen.tasks.manager.is_accounting_update_enabled', return_value=True),
+        patch.object(task_manager.task_supervisor, 'has_task', return_value=False),
+        patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
+        patch.object(task_manager.task_supervisor, 'spawn_and_track') as spawn_task,
+        patch(match_target, side_effect=assert_blocked_during_matching),
+    ):
+        process_fn(
+            database=task_manager.database,
+            history_processing_coordinator=task_manager.history_processing_coordinator,
+            should_auto_match=True,
+        )
+        assert checked_while_matching is True
+        assert task_manager.history_processing_coordinator.is_history_fetching() is False
+        spawn.assert_not_called()
+        spawn_task.assert_not_called()
+
+        assert task_manager._maybe_process_historical_balances() == spawn.return_value
+        spawn.assert_called_once_with(from_ts=None, skip_balances=False)
 
 
 def test_cost_basis_failure_applies_retry_cooldown(task_manager: TaskManager) -> None:

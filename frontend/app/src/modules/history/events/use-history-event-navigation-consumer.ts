@@ -4,7 +4,7 @@ import { until, watchImmediate } from '@vueuse/core';
 import { get } from '@vueuse/shared';
 import { type ComputedRef, type MaybeRefOrGetter, nextTick, type Ref, toRef } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useRoute, useRouter } from 'vue-router';
+import { type LocationQueryRaw, useRoute, useRouter } from 'vue-router';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { useNotifications } from '@/modules/core/notifications/use-notifications';
 import { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
@@ -198,7 +198,24 @@ export function useHistoryEventNavigationConsumer(
   }
 
   /**
-   * Push the highlight route for a resolved position.
+   * Navigate to the highlight route, replacing a deep-link entry rather than stacking on it.
+   *
+   * @remarks
+   * A route that still carries `targetGroupIdentifier` is an unresolved deep link, and the
+   * highlight route is its normalized form. Pushing would leave the raw link behind it in the
+   * history, so Back would land on that link, resolve it again and push it again, trapping the
+   * user on the page. Navigation started from the page itself has no target in its route, so it
+   * still gets an entry of its own.
+   */
+  async function navigateToHighlight(query: LocationQueryRaw): Promise<void> {
+    if (get(route).query.targetGroupIdentifier)
+      await router.replace({ force: true, name: historyEventsName, query });
+    else
+      await router.push({ force: true, name: historyEventsName, query });
+  }
+
+  /**
+   * Navigate to the highlight route for a resolved position.
    *
    * @remarks
    * Asset-filter navigation replaces the current filters to match the position lookup, then
@@ -213,11 +230,7 @@ export function useHistoryEventNavigationConsumer(
     highlightQuery: Record<string, string>,
   ): Promise<boolean> {
     if (request.assetFilter && !request.preserveFilters) {
-      await router.push({
-        force: true,
-        name: historyEventsName,
-        query: { limit: get(pagination).limit.toString(), ...highlightQuery },
-      });
+      await navigateToHighlight({ limit: get(pagination).limit.toString(), ...highlightQuery });
       await nextTick();
       if (groupLoading)
         await waitForFilterLoad(toRef(groupLoading));
@@ -233,20 +246,11 @@ export function useHistoryEventNavigationConsumer(
         return false;
 
       const { targetGroupIdentifier, ...query } = get(route).query;
-      await router.push({
-        force: true,
-        name: historyEventsName,
-        query: { ...query, ...highlightQuery },
-      });
+      await navigateToHighlight({ ...query, ...highlightQuery });
       return true;
     }
 
-    const limit = get(pagination).limit;
-    await router.push({
-      force: true,
-      name: historyEventsName,
-      query: { limit: limit.toString(), ...highlightQuery },
-    });
+    await navigateToHighlight({ limit: get(pagination).limit.toString(), ...highlightQuery });
     return true;
   }
 

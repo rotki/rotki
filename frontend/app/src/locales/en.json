@@ -674,6 +674,12 @@
         }
       }
     },
+    "auto_matching": {
+      "skipped": {
+        "requires_premium": "Automatic matching needs a rotki Premium plan",
+        "requires_tier": "Automatic matching needs the {tier} tier"
+      }
+    },
     "balances": {
       "all_balances": {
         "skipped": {
@@ -3316,6 +3322,7 @@
       "redecoding_failed": "rotki could not compare the customized transactions with the current decoder. Your saved events were left unchanged.",
       "redecoding_would_change_balance": "Current decoding differs from your saved events for this account and asset. Your saved events are unchanged. Whether these differences resolve the negative balance has not been verified.",
       "redecoding_would_not_change_balance": "Current decoding has the same effect on this account and asset balance as your saved events. Your saved events are unchanged.",
+      "refresh_error": "Could not refresh this issue",
       "remediation_history": "Automatic checks and fixes",
       "resolution_note": "Resolution note",
       "title": "Issue details",
@@ -6849,6 +6856,7 @@
       "blocked_hint": "Resolve or confirm open issues through the end of this period before relying on the report.",
       "checklist_error": "Could not load open issues",
       "hide_checklist": "Hide checklist",
+      "inverted_range": "This period starts after it ends, so its readiness cannot be checked.",
       "load_error": "Could not check report readiness",
       "loading_badge": "Checking readiness",
       "loading_hint": "Checking cost basis status and open issues for this period.",

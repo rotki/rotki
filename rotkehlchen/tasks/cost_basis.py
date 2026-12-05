@@ -36,8 +36,10 @@ from rotkehlchen.accounting.cost_basis.matched_transfers import (
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules as _Rules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import (
+    EventBucketsCache,
     IgnoredAwarePairLookup,
     event_buckets,
+    is_fiat_asset,
     pair_treatment,
     resolve_pair_lookahead,
 )
@@ -101,13 +103,14 @@ from rotkehlchen.tasks.historical_balances import (
     Bucket,
     _get_wallet_protocol,
     process_historical_balances,
+    resolve_bucket_asset_ids,
 )
 from rotkehlchen.types import Price, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from rotkehlchen.accounting.cost_basis.lots import SpendResult
     from rotkehlchen.assets.asset import Asset
@@ -188,10 +191,23 @@ def _bucket_issue_key(bucket: Bucket, event_identifier: int) -> EventIssueKey:
     )
 
 
-def _event_issue_bucket(event: HistoryBaseEntry, treat_eth2_as_eth: bool) -> Bucket:
+def _event_issue_bucket(
+        event: HistoryBaseEntry,
+        treat_eth2_as_eth: bool,
+        *,
+        swapped_asset_ids: Mapping[str, str] | None = None,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+        bucket_cache: EventBucketsCache | None = None,
+) -> Bucket:
     """Resolve the primary bucket under which a data issue for `event` is filed."""
-    if not event.asset.is_fiat():
-        buckets = Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+    if not is_fiat_asset(event.asset, fiat_asset_ids):
+        buckets = event_buckets(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+            fiat_asset_ids=fiat_asset_ids,
+            bucket_cache=bucket_cache,
+        )
         if len(buckets) > 0:
             return buckets[0][0]
     return Bucket(
@@ -212,6 +228,10 @@ def _build_incomplete_swap_candidate(
         reason: IncompleteSwapReason,
         excluded_assets: Sequence[str],
         treat_eth2_as_eth: bool,
+        *,
+        swapped_asset_ids: Mapping[str, str] | None = None,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+        bucket_cache: EventBucketsCache | None = None,
 ) -> _IncompleteSwapCandidate | None:
     """Build the canonical `INCOMPLETE_SWAP` issue candidate for a swap slice."""
     candidates = present_legs if len(present_legs) > 0 else group_events
@@ -222,7 +242,13 @@ def _build_incomplete_swap_candidate(
     )
     if anchor is None or anchor.identifier is None:
         return None
-    anchor_bucket = _event_issue_bucket(anchor, treat_eth2_as_eth=treat_eth2_as_eth)
+    anchor_bucket = _event_issue_bucket(
+        anchor,
+        treat_eth2_as_eth=treat_eth2_as_eth,
+        swapped_asset_ids=swapped_asset_ids,
+        fiat_asset_ids=fiat_asset_ids,
+        bucket_cache=bucket_cache,
+    )
     sorted_legs = sorted(
         (ev for ev in present_legs if ev.identifier is not None),
         key=lambda ev: (ev.sequence_index, ev.identifier or 0),
@@ -304,10 +330,40 @@ class _CostBasisPass:
         # Surviving legs of a swap or basis-transfer group skipped due to an ignored asset.
         self._skipped_event_ids: set[int] = set()
         self._current_lot_order: int | None = None
+        self._swapped_asset_ids: Mapping[str, str] | None = None
+        self._fiat_asset_ids: Mapping[str, bool] | None = None
+        self._bucket_cache: EventBucketsCache | None = None
         self.eth2 = Eth2StakingCostBasis(host=self, validator_types=validator_types)
         self.matched_transfers = MatchedTransferState(
             host=self,
             matches=asset_movement_matches,
+        )
+
+    def set_event_caches(
+            self,
+            swapped_asset_ids: Mapping[str, str] | None,
+            fiat_asset_ids: Mapping[str, bool] | None,
+            bucket_cache: EventBucketsCache | None,
+    ) -> None:
+        """Attach pre-resolved asset maps and per-event bucket cache for this pass."""
+        self._swapped_asset_ids = swapped_asset_ids
+        self._fiat_asset_ids = fiat_asset_ids
+        self._bucket_cache = bucket_cache
+
+    def _is_fiat(self, asset: Asset) -> bool:
+        return is_fiat_asset(asset, self._fiat_asset_ids)
+
+    def _event_buckets(
+            self,
+            event: HistoryBaseEntry,
+            treat_eth2_as_eth: bool,
+    ) -> Sequence[tuple[Bucket, EventDirection]]:
+        return event_buckets(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=self._swapped_asset_ids,
+            fiat_asset_ids=self._fiat_asset_ids,
+            bucket_cache=self._bucket_cache,
         )
 
     def is_event_suppressed(self, event_id: int) -> bool:
@@ -468,10 +524,12 @@ class _CostBasisPass:
         assert in_event.identifier is not None
         out_price = self.get_price(asset=out_event.asset, timestamp=timestamp)
         in_price = self.get_price(asset=in_event.asset, timestamp=timestamp)
+        out_is_fiat = self._is_fiat(out_event.asset)
+        in_is_fiat = self._is_fiat(in_event.asset)
         source = BasisSource.PRICE_ORACLE
-        if out_event.asset.is_fiat() and out_price is not None:
+        if out_is_fiat and out_price is not None:
             base_total, source = out_event.amount * out_price, BasisSource.EVENT_AMOUNT
-        elif in_event.asset.is_fiat() and in_price is not None:
+        elif in_is_fiat and in_price is not None:
             base_total = in_event.amount * in_price
         elif out_price is not None:
             base_total = out_event.amount * out_price
@@ -488,7 +546,13 @@ class _CostBasisPass:
         ):
             self.record_missing_price(
                 event=out_event,
-                bucket=_event_issue_bucket(out_event, treat_eth2_as_eth=treat_eth2_as_eth),
+                bucket=_event_issue_bucket(
+                    out_event,
+                    treat_eth2_as_eth=treat_eth2_as_eth,
+                    swapped_asset_ids=self._swapped_asset_ids,
+                    fiat_asset_ids=self._fiat_asset_ids,
+                    bucket_cache=self._bucket_cache,
+                ),
                 direction='swap',
             )
 
@@ -498,7 +562,7 @@ class _CostBasisPass:
                 if (fee_price := self.get_price(asset=fee_event.asset, timestamp=timestamp)) is not None:  # noqa: E501
                     total_fees += fee_event.amount * fee_price
 
-        if in_event.asset.is_fiat():
+        if in_is_fiat:
             out_rate = (base_total - total_fees) / out_event.amount
             in_rate = base_total / in_event.amount
         else:
@@ -530,7 +594,13 @@ class _CostBasisPass:
             ):
                 self.record_missing_price(
                     event=fee_event,
-                    bucket=_event_issue_bucket(fee_event, treat_eth2_as_eth=treat_eth2_as_eth),
+                    bucket=_event_issue_bucket(
+                        fee_event,
+                        treat_eth2_as_eth=treat_eth2_as_eth,
+                        swapped_asset_ids=self._swapped_asset_ids,
+                        fiat_asset_ids=self._fiat_asset_ids,
+                        bucket_cache=self._bucket_cache,
+                    ),
                     direction='fee',
                 )
             fee_proceeds.append((fee_event.identifier, (fee_rate, fee_taxable, fee_taxable)))
@@ -538,7 +608,7 @@ class _CostBasisPass:
         self._swap_basis[in_event.identifier] = (in_rate, source)
         self._swap_proceeds[out_event.identifier] = (
             out_rate if priced else None,
-            is_taxable and (in_event.asset.is_fiat() or self.settings.include_crypto2crypto),
+            is_taxable and (in_is_fiat or self.settings.include_crypto2crypto),
             False,
         )
         for fee_id, entry in fee_proceeds:
@@ -1041,10 +1111,10 @@ class _CostBasisPass:
         the future receipt.
         """
         assert event.identifier is not None and in_event.identifier is not None
-        if len(out_buckets) != 1 or in_event.asset.is_fiat():
+        if len(out_buckets) != 1 or self._is_fiat(in_event.asset):
             return False
 
-        in_buckets = Bucket.from_event(event=in_event, treat_eth2_as_eth=treat_eth2_as_eth)
+        in_buckets = self._event_buckets(event=in_event, treat_eth2_as_eth=treat_eth2_as_eth)
         if (
             len(in_buckets) != 1 or
             out_buckets[0][1] != EventDirection.OUT or
@@ -1255,10 +1325,11 @@ class _CostBasisPass:
                 self.matched_transfers.has_deferred_state and
                 not self.is_event_suppressed(event.identifier)
             ):
-                bucket_directions = event_buckets(event, treat_eth2_as_eth)
+                bucket_directions = self._event_buckets(event, treat_eth2_as_eth)
                 rule = self.rules.get(event)
                 next_buckets = (
-                    () if next_event is None else event_buckets(next_event, treat_eth2_as_eth)
+                    () if next_event is None
+                    else self._event_buckets(next_event, treat_eth2_as_eth)
                 )
                 treatment = pair_treatment(
                     event=event,
@@ -1266,6 +1337,7 @@ class _CostBasisPass:
                     rule=rule,
                     bucket_directions=bucket_directions,
                     next_buckets=next_buckets,
+                    fiat_asset_ids=self._fiat_asset_ids,
                 )
                 if self.matched_transfers.maybe_defer_event(
                     event=event,
@@ -1340,10 +1412,10 @@ class _CostBasisPass:
         if precomputed is not None:
             bucket_directions, rule, treatment = precomputed
         else:
-            bucket_directions = event_buckets(event, treat_eth2_as_eth)
+            bucket_directions = self._event_buckets(event, treat_eth2_as_eth)
             rule = self.rules.get(event)
             next_buckets = (
-                () if next_event is None else event_buckets(next_event, treat_eth2_as_eth)
+                () if next_event is None else self._event_buckets(next_event, treat_eth2_as_eth)
             )
             treatment = pair_treatment(
                 event=event,
@@ -1351,6 +1423,7 @@ class _CostBasisPass:
                 rule=rule,
                 bucket_directions=bucket_directions,
                 next_buckets=next_buckets,
+                fiat_asset_ids=self._fiat_asset_ids,
             )
         if treatment is not None:
             assert next_event is not None
@@ -1424,7 +1497,7 @@ class _CostBasisPass:
                         treat_eth2_as_eth=treat_eth2_as_eth,
                     )
 
-        if event.asset.is_fiat():
+        if self._is_fiat(event.asset):
             self._apply_fiat_event(
                 event=event,
                 timestamp=timestamp,
@@ -1755,6 +1828,10 @@ def _partition_group_slices(
         rules: _Rules,
         ignored_asset_ids: set[str],
         treat_eth2_as_eth: bool,
+        *,
+        swapped_asset_ids: Mapping[str, str] | None = None,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+        bucket_cache: EventBucketsCache | None = None,
 ) -> tuple[
     list[list[HistoryBaseEntry]],
     list[list[HistoryBaseEntry]],
@@ -1773,6 +1850,9 @@ def _partition_group_slices(
             events=group_events,
             ignored_asset_ids=ignored_asset_ids,
             treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+            fiat_asset_ids=fiat_asset_ids,
+            bucket_cache=bucket_cache,
         )
         if total > 1 else None
     )
@@ -1799,6 +1879,9 @@ def _partition_group_slices(
                 rules=rules,
                 treat_eth2_as_eth=treat_eth2_as_eth,
                 pair_lookup=pair_lookup,
+                swapped_asset_ids=swapped_asset_ids,
+                fiat_asset_ids=fiat_asset_ids,
+                bucket_cache=bucket_cache,
             )
             next_idx = lookahead.pair_idx
             next_ev = lookahead.pair_event
@@ -1807,8 +1890,21 @@ def _partition_group_slices(
                     event=event,
                     next_event=next_ev,
                     rule=rule,
-                    bucket_directions=event_buckets(event, treat_eth2_as_eth),
-                    next_buckets=event_buckets(next_ev, treat_eth2_as_eth),
+                    bucket_directions=event_buckets(
+                        event,
+                        treat_eth2_as_eth,
+                        swapped_asset_ids=swapped_asset_ids,
+                        fiat_asset_ids=fiat_asset_ids,
+                        bucket_cache=bucket_cache,
+                    ),
+                    next_buckets=event_buckets(
+                        next_ev,
+                        treat_eth2_as_eth,
+                        swapped_asset_ids=swapped_asset_ids,
+                        fiat_asset_ids=fiat_asset_ids,
+                        bucket_cache=bucket_cache,
+                    ),
+                    fiat_asset_ids=fiat_asset_ids,
                 )
                 if treatment == TxAccountingTreatment.BASIS_TRANSFER:
                     basis_transfer_slices.append([event, next_ev])
@@ -1865,6 +1961,10 @@ def _handle_ignored_swap_slice(
         treat_eth2_as_eth: bool,
         cost_basis_pass: _CostBasisPass,
         confirmed_standalone_ids: set[int],
+        *,
+        swapped_asset_ids: Mapping[str, str] | None = None,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+        bucket_cache: EventBucketsCache | None = None,
 ) -> bool:
     """Detect ignored-asset INCOMPLETE_SWAP issues; return True if any leg was ignored."""
     ignored_legs = [ev for ev in slice_events if ev.asset.identifier in ignored_asset_ids]
@@ -1881,6 +1981,9 @@ def _handle_ignored_swap_slice(
         reason='ignored_asset',
         excluded_assets=[ev.asset.identifier for ev in ignored_legs],
         treat_eth2_as_eth=treat_eth2_as_eth,
+        swapped_asset_ids=swapped_asset_ids,
+        fiat_asset_ids=fiat_asset_ids,
+        bucket_cache=bucket_cache,
     )
     slice_is_stale = (
         cost_basis_pass.from_ts is None or
@@ -1914,6 +2017,10 @@ def _detect_incomplete_swaps(
         standalone_resolutions: _StandaloneSwapResolutions,
         treat_eth2_as_eth: bool,
         cost_basis_pass: _CostBasisPass,
+        *,
+        swapped_asset_ids: Mapping[str, str] | None = None,
+        fiat_asset_ids: Mapping[str, bool] | None = None,
+        bucket_cache: EventBucketsCache | None = None,
 ) -> set[int]:
     """Record INCOMPLETE_SWAP data issues and return active leg IDs confirmed as standalone."""
     groups: dict[str, list[HistoryBaseEntry]] = {}
@@ -1928,6 +2035,9 @@ def _detect_incomplete_swaps(
                 rules=rules,
                 ignored_asset_ids=ignored_asset_ids,
                 treat_eth2_as_eth=treat_eth2_as_eth,
+                swapped_asset_ids=swapped_asset_ids,
+                fiat_asset_ids=fiat_asset_ids,
+                bucket_cache=bucket_cache,
             )
         )
         for slice_events in swap_slices:
@@ -1938,6 +2048,9 @@ def _detect_incomplete_swaps(
                 treat_eth2_as_eth=treat_eth2_as_eth,
                 cost_basis_pass=cost_basis_pass,
                 confirmed_standalone_ids=confirmed_standalone_ids,
+                swapped_asset_ids=swapped_asset_ids,
+                fiat_asset_ids=fiat_asset_ids,
+                bucket_cache=bucket_cache,
             )
 
         if len(unpaired_swap_slice) > 0 and not _handle_ignored_swap_slice(
@@ -1947,6 +2060,9 @@ def _detect_incomplete_swaps(
             treat_eth2_as_eth=treat_eth2_as_eth,
             cost_basis_pass=cost_basis_pass,
             confirmed_standalone_ids=confirmed_standalone_ids,
+            swapped_asset_ids=swapped_asset_ids,
+            fiat_asset_ids=fiat_asset_ids,
+            bucket_cache=bucket_cache,
         ):
             slice_is_stale = (
                 cost_basis_pass.from_ts is None or
@@ -1958,6 +2074,9 @@ def _detect_incomplete_swaps(
                 reason='missing_counterpart_leg',
                 excluded_assets=[],
                 treat_eth2_as_eth=treat_eth2_as_eth,
+                swapped_asset_ids=swapped_asset_ids,
+                fiat_asset_ids=fiat_asset_ids,
+                bucket_cache=bucket_cache,
             )) is not None:
                 anchor_bucket, ts_start, ts_end, payload = candidate
                 cost_basis_pass.record_issue(
@@ -2448,6 +2567,21 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
 
     treat_eth2_as_eth = settings.treat_eth2_as_eth
     events = raw_events
+    swapped_asset_ids = resolve_bucket_asset_ids(
+        events=events,
+        treat_eth2_as_eth=treat_eth2_as_eth,
+    )
+    fiat_asset_ids: dict[str, bool] = {}
+    for ev in events:
+        asset_id = ev.asset.identifier
+        if asset_id not in fiat_asset_ids:
+            fiat_asset_ids[asset_id] = ev.asset.is_fiat()
+    bucket_cache: EventBucketsCache = {}
+    cost_basis_pass.set_event_caches(
+        swapped_asset_ids=swapped_asset_ids,
+        fiat_asset_ids=fiat_asset_ids,
+        bucket_cache=bucket_cache,
+    )
     cost_basis_pass._confirmed_standalone_ids = _detect_incomplete_swaps(
         events=events,
         rules=rules,
@@ -2455,6 +2589,9 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         standalone_resolutions=standalone_resolutions,
         treat_eth2_as_eth=treat_eth2_as_eth,
         cost_basis_pass=cost_basis_pass,
+        swapped_asset_ids=swapped_asset_ids,
+        fiat_asset_ids=fiat_asset_ids,
+        bucket_cache=bucket_cache,
     )
 
     cost_basis_pass.matched_transfers.index_events(events)
@@ -2473,6 +2610,9 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             events=events,
             ignored_asset_ids=ignored_asset_ids,
             treat_eth2_as_eth=treat_eth2_as_eth,
+            swapped_asset_ids=swapped_asset_ids,
+            fiat_asset_ids=fiat_asset_ids,
+            bucket_cache=bucket_cache,
         )
         if total_events != 0 else None
     )
@@ -2497,6 +2637,9 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 rules=rules,
                 treat_eth2_as_eth=treat_eth2_as_eth,
                 pair_lookup=pair_lookup,
+                swapped_asset_ids=swapped_asset_ids,
+                fiat_asset_ids=fiat_asset_ids,
+                bucket_cache=bucket_cache,
             )
             try:
                 cost_basis_pass.apply(

@@ -18,8 +18,10 @@ import DataIssueDetailContent from '@/modules/history/data-issues/components/Dat
  */
 const open = defineModel<boolean>({ required: true });
 
-const { activeAction, busy = false, failure, issue, modalOpen = false, spamAssessment } = defineProps<{
+const { activeAction, busy = false, failure, issue, modalOpen = false, spamAssessment, succeededAction } = defineProps<{
   activeAction?: InlineRemediationAction;
+  /** The inline action that last succeeded on this issue, said beside its buttons. */
+  succeededAction?: InlineRemediationAction;
   issue?: DataIssue;
   busy?: boolean;
   /** Keeps the drawer stateless while a child remediation dialog is open above it. */
@@ -55,6 +57,7 @@ const review = ref<RemediationTimelineItem>();
     <DataIssueDetailContent
       :issue="issue"
       :active-action="activeAction"
+      :succeeded-action="succeededAction"
       :busy="busy"
       :failure="failure"
       :spam-assessment="spamAssessment"

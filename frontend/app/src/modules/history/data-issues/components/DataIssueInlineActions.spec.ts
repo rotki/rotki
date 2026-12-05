@@ -223,4 +223,20 @@ describe('dataIssueInlineActions', () => {
     });
     expect(withPayloadEventId.find('[data-testid="data-issue-inline-edit_event"]').exists()).toBe(true);
   });
+
+  it('should say beside the buttons that the last action worked, and nothing for an action that opens a dialog', async () => {
+    const wrapper = mount(DataIssueInlineActions, {
+      global: { plugins: [createRuiPlugin({})] },
+      props: { issue: createIssue({ kind: IssueKind.MISSING_PRICE }) },
+    });
+    expect(wrapper.find('[data-testid="data-issue-inline-success"]').exists()).toBe(false);
+
+    await wrapper.setProps({ succeededAction: 'ignore_asset' });
+    const status = wrapper.find('[data-testid="data-issue-inline-success"]');
+    expect(status.attributes('role')).toBe('status');
+    expect(status.text()).toContain('data_issues.inline_actions.success.ignore_asset');
+
+    await wrapper.setProps({ succeededAction: 'set_manual_price' });
+    expect(wrapper.find('[data-testid="data-issue-inline-success"]').exists()).toBe(false);
+  });
 });

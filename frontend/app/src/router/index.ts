@@ -1,10 +1,9 @@
 import { useOverlayStack } from '@rotki/ui-library';
-import { startPromise } from '@shared/utils';
-import { nextTick } from 'vue';
 import { createRouter, createWebHashHistory, type RouteLocationRaw, type RouteRecordNameGeneric, type RouteRecordRaw } from 'vue-router';
 import { handleHotUpdate, routes } from 'vue-router/auto-routes';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { ACCOUNTING_UPDATE_ROUTES, isAccountingUpdateEnabled } from '@/modules/core/common/feature-flags';
+import { createBodyScrollRestoration } from '@/modules/shell/layout/body-scroll-restoration';
 import { loginRouteFor } from '@/modules/shell/layout/login-redirect';
 import { createBackNavigationTracker } from '@/modules/shell/overlay/use-back-navigation';
 import NotFound from '@/pages/404.vue';
@@ -37,40 +36,18 @@ const allRoutes = [
   ...errorRoutes,
 ];
 
+const backNavigation = createBackNavigationTracker();
+const scrollRestoration = createBodyScrollRestoration(backNavigation);
+
 export const router = createRouter({
   history: createWebHashHistory(base),
   routes: allRoutes,
-  scrollBehavior: (to, from, savedPosition) => {
-    if (to.hash) {
-      const element = document.getElementById(to.hash.replace(/#/, ''));
-      if (element) {
-        setTimeout(() => {
-          startPromise(nextTick(() => {
-            document.body.scrollTo({
-              behavior: 'smooth',
-              left: 0,
-              top: element.offsetTop - 80,
-            });
-          }));
-        }, 200);
-      }
-
-      return { el: to.hash };
-    }
-    else if (savedPosition && !(savedPosition.left === 0 && savedPosition.top === 0)) {
-      document.body.scrollTo(savedPosition.left, savedPosition.top);
-      return savedPosition;
-    }
-
-    if (from.path !== to.path && !to.query.keepScrollPosition) {
-      document.body.scrollTo(0, 0);
-      return { left: 0, top: 0 };
-    }
-  },
+  scrollBehavior: scrollRestoration.scrollBehavior,
 });
 
 const { dismissTop } = useOverlayStack();
-const backNavigation = createBackNavigationTracker();
+
+router.beforeEach(scrollRestoration.remember);
 
 /**
  * Back with a dialog open used to leave the page underneath it. None of the app's overlays

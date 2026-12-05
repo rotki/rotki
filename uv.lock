@@ -13,6 +13,7 @@ exclude-newer-span = "P1W"
 
 [options.exclude-newer-package]
 oauthlib = "2026-10-31T10:00:00Z"
+rotki-pysqlcipher3 = false
 
 [manifest]
 excludes = [
@@ -2494,7 +2495,7 @@ requires-dist = [
     { name = "pyjwt", specifier = "==2.15.1" },
     { name = "regex", specifier = "==2025.11.3" },
     { name = "requests", specifier = "==2.34.2" },
-    { name = "rotki-pysqlcipher3", specifier = "==2026.8.3" },
+    { name = "rotki-pysqlcipher3", specifier = "==2026.12.1" },
     { name = "rotki-sqlite", specifier = "==2026.7.2" },
     { name = "scalecodec", specifier = "==1.2.12" },
     { name = "substrate-interface", git = "https://github.com/rotki/py-polkadot-sdk?rev=8368cea674b1234dadee0c9575f19b220a7c8b9c" },
@@ -2566,20 +2567,20 @@ profiling = [{ name = "objgraph", specifier = "==3.7.0" }]
 
 [[package]]
 name = "rotki-pysqlcipher3"
-version = "2026.8.3"
+version = "2026.12.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0a/d3/686f7437c254040d741c494107cc1659349481b31ea8823f459455e685d2/rotki_pysqlcipher3-2026.8.3.tar.gz", hash = "sha256:c4c7f7f7536dbc2dcd662c08691370be3e8f8974e857bd0321f04ea29fdbc1d3", size = 2684449, upload-time = "2026-08-27T10:10:56.826Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a7/66/35abd14daca57e8a03156a829d4d251bac2d516bae7c6708ff4ab38b418b/rotki_pysqlcipher3-2026.12.1.tar.gz", hash = "sha256:44514bcdd5effb248d2adfbd2d287b95217035fa419f1ca3869a490a48c67d6d", size = 2799652, upload-time = "2026-12-04T16:54:19.027Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f2/20/debe7bb97714e44622eb3349fcbefca3b009a231026b7026fa0e36a83eb3/rotki_pysqlcipher3-2026.8.3-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:d41b3b5b8118bc4c4d1b3bf12045613806edd7c0d49cd7415efe31b34635feaa", size = 2907470, upload-time = "2026-08-27T10:10:37.037Z" },
-    { url = "https://files.pythonhosted.org/packages/2f/46/b4ddd1e4dd41ad1cc06d1d2138dc6f59eeac1d7840adcda0e09fd2f87a9a/rotki_pysqlcipher3-2026.8.3-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:02982624e30d4558521e127613d30e43498fabe3ccc49674368b22face65f862", size = 3176204, upload-time = "2026-08-27T10:10:39.008Z" },
-    { url = "https://files.pythonhosted.org/packages/91/82/bdbb94b2f4bfe468e04dae8e71cc16f1e9b6b1a52eb2c44e4c60588694f9/rotki_pysqlcipher3-2026.8.3-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:178a31e61c981096e26116a96b5a3ca3c197db9deac1c6efb856fe87d270c9a3", size = 7449179, upload-time = "2026-08-27T10:10:40.808Z" },
-    { url = "https://files.pythonhosted.org/packages/9f/a5/2ed8bc069229b76513a8cf8741eb870fedb5c7cfc88aa2fe22137210fa61/rotki_pysqlcipher3-2026.8.3-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:a52c29c29fcfe64f3eceb7c4bdf442313c80cadf5b0650dbddbe80e140eb3906", size = 7228911, upload-time = "2026-08-27T10:10:42.946Z" },
-    { url = "https://files.pythonhosted.org/packages/cb/4f/f533504d0ef2ddf9c870000785d0b03aa03dbe731a4c9fad8f72524f199b/rotki_pysqlcipher3-2026.8.3-cp314-cp314-win_amd64.whl", hash = "sha256:7fb50da57201cb3b3cb3fa3e10505d905bafd8e4d6c3ca6a1387eea2b5231fda", size = 2625873, upload-time = "2026-08-27T10:10:45.121Z" },
-    { url = "https://files.pythonhosted.org/packages/32/a0/3f02ada9700d1bc59265fc8d2909b0862092beaa3d0fa026a9e5fdf4ef51/rotki_pysqlcipher3-2026.8.3-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:20dff4cdfcb0d267167fe712360d039905ced3238119486de4a6f78789869dd1", size = 2909009, upload-time = "2026-08-27T10:10:47.073Z" },
-    { url = "https://files.pythonhosted.org/packages/5a/d5/a68d57f499ba31cc66b61f54efbb67feda6f527221fe4c7fe8a7a7a38301/rotki_pysqlcipher3-2026.8.3-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:eba7ef2c710ac49231f78d4b5a1e3b7fffcf7044436da3cda9f966385cccf667", size = 3178433, upload-time = "2026-08-27T10:10:48.96Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/fa/8bbe831ba7abd9293425c781aadd35060d8dff23fdb5e0c729592b531eca/rotki_pysqlcipher3-2026.8.3-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:d4bf45b5392dfb28aae93e6e00d4504e7047acb1db89a1ca3ef3ede91b5290ac", size = 7488967, upload-time = "2026-08-27T10:10:50.818Z" },
-    { url = "https://files.pythonhosted.org/packages/e6/ab/de577768db70b73bd0e424192c1c89394bbe34fab771c670072c90765f30/rotki_pysqlcipher3-2026.8.3-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:3784205fbe71c7a169add70cac54570d7e6698cd009cff11d5be94ba259e27fb", size = 7265285, upload-time = "2026-08-27T10:10:53.132Z" },
-    { url = "https://files.pythonhosted.org/packages/d4/9e/306f02227e72bf3a41fdd782218568caf7ff384d6ca6b08c444d1c072e3c/rotki_pysqlcipher3-2026.8.3-cp314-cp314t-win_amd64.whl", hash = "sha256:b7ca762bc08e502eded5a804cd71e676be2fcc5486ed723e227a0a02ae82c2da", size = 2627730, upload-time = "2026-08-27T10:10:55.108Z" },
+    { url = "https://files.pythonhosted.org/packages/17/f8/56e26a21b25a4438385fed93b750e547483d546f90fc623d19f7fa065d8d/rotki_pysqlcipher3-2026.12.1-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:04af2d68ff95fd2c489a194338d04dbaacd2400283dcace68b7733407aae02d6", size = 1774070, upload-time = "2026-12-04T16:54:02.72Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/01/3bdbc3da4df3965914f39c98f4d57f4f678a6b365be100d6077713a2c42e/rotki_pysqlcipher3-2026.12.1-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:703c25acdfff07a4f89a1d013b541b35ac16ffca1d0ab980c30e59089d13263d", size = 1527988, upload-time = "2026-12-04T16:54:04.964Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/f4/537dc8eb409ef14964a3933bb6137b32bafd61189f1f5e48a1a40c8bf58e/rotki_pysqlcipher3-2026.12.1-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:dd619479de9d55d6b0be942f66ffd8d2452322359418323388a847a3b4c994cb", size = 2314931, upload-time = "2026-12-04T16:54:06.481Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/21/906cef71b007f3dcc7737913110294d22fd0072e1f4e02ff4f6ac855f353/rotki_pysqlcipher3-2026.12.1-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:f1737e5c31d737e01f5c8d247d70dd18f4e42a687fe62efefadd4c1d49111a71", size = 2538411, upload-time = "2026-12-04T16:54:07.867Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/23/0286252d3aba08f967b1a4d0cba84fc638e82fb240c8d16e8fddaac77840/rotki_pysqlcipher3-2026.12.1-cp314-cp314-win_amd64.whl", hash = "sha256:159798fd6bd19267934c40d25e78ca2934c74ae19bbb1856a8455003e8b37345", size = 1928354, upload-time = "2026-12-04T16:54:09.678Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/4e/a87c7039852ca1060ae4f68f17d526e589ad9f472b28f241c42f642c0032/rotki_pysqlcipher3-2026.12.1-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:461ba4e9a0767b28211665a36b0e4bb5d1daf4899f24cfb2c8cb84c784ad7b43", size = 1775718, upload-time = "2026-12-04T16:54:11.168Z" },
+    { url = "https://files.pythonhosted.org/packages/c8/07/dba86d91b1cab8abaeadffe5e41a25f06b31099ba71c6c176ac017b653b3/rotki_pysqlcipher3-2026.12.1-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:c4bc85b9b1bf81067bae3629293eaa91d724c612a35820f031531190128223b8", size = 1529989, upload-time = "2026-12-04T16:54:12.793Z" },
+    { url = "https://files.pythonhosted.org/packages/50/79/ad0385c53bacd1585b06f904bf6fc660a0bb69ccfa71aab079bc5158c852/rotki_pysqlcipher3-2026.12.1-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:5c6745f5ab984c37b2db96bdbbd9ac8be7fe5ad493d3ce5cff34413fbca7072b", size = 2316272, upload-time = "2026-12-04T16:54:14.364Z" },
+    { url = "https://files.pythonhosted.org/packages/96/03/3b33c5e79863e120fa7033885c56a15e98234ee0fa2ff64cd665cf4e4b11/rotki_pysqlcipher3-2026.12.1-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:a09be7e1a4e04cd7c6494ba975564e6704beda4c08a6f8ae5f9ecdab20d2d0c0", size = 2539601, upload-time = "2026-12-04T16:54:16.188Z" },
+    { url = "https://files.pythonhosted.org/packages/12/46/a1e78647d63c4b4540a36d3d0f95f6b21dbafa845b51ff826443b17cf83a/rotki_pysqlcipher3-2026.12.1-cp314-cp314t-win_amd64.whl", hash = "sha256:439c24d390af1c5a98d10a45517540c4d14bea83088d1e480bd2e7225a175de5", size = 1930217, upload-time = "2026-12-04T16:54:17.658Z" },
 ]
 
 [[package]]

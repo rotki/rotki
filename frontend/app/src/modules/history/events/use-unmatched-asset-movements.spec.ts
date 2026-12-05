@@ -1,13 +1,19 @@
 import type { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
+import { mockT } from '@test/i18n';
 import { createMock } from '@test/utils/create-mock';
-import { get } from '@vueuse/shared';
+import { get, set } from '@vueuse/shared';
 import { err, ok } from 'plainfp/result';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
-import { TaskFailed } from '@/modules/core/tasks/task-result';
+import { FailureCause } from '@/modules/core/api/failure-cause';
+import { ApiRequestError } from '@/modules/core/api/types/errors';
+import { Skipped, TaskFailed } from '@/modules/core/tasks/task-result';
+
+const minimumTier = ref<string | null>(null);
 
 const { spies } = vi.hoisted(() => ({
   spies: {
+    fetchCapabilities: vi.fn(),
     getUnmatchedAssetMovements: vi.fn<(onlyIgnored?: boolean) => Promise<string[]>>(),
     fetchHistoryEvents: vi.fn(),
     matchAssetMovements: vi.fn(),
@@ -79,14 +85,19 @@ vi.mock('@/modules/premium/use-feature-access', async () => {
     ...actual,
     useFeatureAccess: (): object => ({
       allowed: ref(true),
-      minimumTier: ref(null),
+      minimumTier,
     }),
   };
 });
 
+vi.mock('@/modules/premium/use-fetch-premium-capabilities', () => ({
+  useFetchPremiumCapabilities: (): object => ({ fetchCapabilities: spies.fetchCapabilities }),
+}));
+
 describe('use-unmatched-asset-movements', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    set(minimumTier, null);
   });
 
   afterEach(() => {
@@ -282,6 +293,36 @@ describe('use-unmatched-asset-movements', () => {
 
       expect(spies.submitTask).toHaveBeenCalledOnce();
       expect(spies.signalEventsModified).not.toHaveBeenCalled();
+      expect(spies.fetchCapabilities).not.toHaveBeenCalled();
+    });
+
+    it('should end a run the backend refuses for the tier as a skip naming the tier, and fetch the capabilities again', async () => {
+      const refusal = new ApiRequestError('Automatic matching is not available for your current premium tier.', {
+        failureCause: FailureCause.FORBIDDEN,
+        status: 403,
+      });
+      spies.runTask.mockResolvedValueOnce(err(TaskFailed({ cause: refusal, message: refusal.message })));
+      set(minimumTier, 'Supporter');
+      const { useUnmatchedAssetMovements } = await importFresh();
+
+      await useUnmatchedAssetMovements().triggerAssetMovementAutoMatching();
+
+      await expect(spies.submitTask.mock.results[0]?.value).resolves.toEqual(
+        err(Skipped({ message: mockT('actions.auto_matching.skipped.requires_tier', { tier: 'Supporter' }) })),
+      );
+      expect(spies.fetchCapabilities).toHaveBeenCalledOnce();
+      expect(spies.signalEventsModified).not.toHaveBeenCalled();
+    });
+
+    it('should name the premium plan in the skip when the capabilities give no tier', async () => {
+      spies.runTask.mockResolvedValueOnce(err(TaskFailed({ failureCause: FailureCause.FORBIDDEN, message: 'refused' })));
+      const { useUnmatchedAssetMovements } = await importFresh();
+
+      await useUnmatchedAssetMovements().triggerAssetMovementAutoMatching();
+
+      await expect(spies.submitTask.mock.results[0]?.value).resolves.toEqual(
+        err(Skipped({ message: 'actions.auto_matching.skipped.requires_premium' })),
+      );
     });
   });
 });

@@ -2631,6 +2631,8 @@ class DBHistoryEvents:
         # lets SQLite use LIMIT early termination without evaluating a window function
         # over all rows first.
         data_end_idx = data_start_idx + HISTORY_BASE_ENTRY_LENGTH + CHAIN_FIELD_LENGTH + ETH_STAKING_FIELD_LENGTH  # noqa: E501
+        chain_end_idx = data_start_idx + HISTORY_BASE_ENTRY_LENGTH + CHAIN_FIELD_LENGTH + 1
+        asset_cache: dict[str, Asset] = {}
 
         for entry in cursor:
             if has_entries_count_column and entries_with_limit_count is None:
@@ -2640,11 +2642,10 @@ class DBHistoryEvents:
                 deserialized_event: HistoryBaseEntry
                 # Deserialize event depending on its type
                 if entry_type == HistoryBaseEntryType.EVM_EVENT:
-                    data = (
-                        entry[data_start_idx:data_start_idx + HISTORY_BASE_ENTRY_LENGTH + 1] +
-                        entry[data_start_idx + HISTORY_BASE_ENTRY_LENGTH + 1:data_start_idx + HISTORY_BASE_ENTRY_LENGTH + CHAIN_FIELD_LENGTH + 1]    # noqa: E501
+                    deserialized_event = EvmEvent.deserialize_from_db(
+                        entry=entry[data_start_idx:chain_end_idx],
+                        asset_cache=asset_cache,
                     )
-                    deserialized_event = EvmEvent.deserialize_from_db(data)
                 elif entry_type in (
                         HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
                         HistoryBaseEntryType.ETH_BLOCK_EVENT,
@@ -2687,8 +2688,8 @@ class DBHistoryEvents:
                         SolanaEvent if entry_type == HistoryBaseEntryType.SOLANA_EVENT
                         else BitcoinEvent
                     ).deserialize_from_db(
-                        entry[data_start_idx:data_start_idx + HISTORY_BASE_ENTRY_LENGTH + 1] +
-                        entry[data_start_idx + HISTORY_BASE_ENTRY_LENGTH + 1:data_start_idx + HISTORY_BASE_ENTRY_LENGTH + CHAIN_FIELD_LENGTH + 1],  # noqa: E501
+                        entry=entry[data_start_idx:chain_end_idx],
+                        asset_cache=asset_cache,
                     )
                 else:
                     data = entry[data_start_idx:data_end_idx]
@@ -2699,7 +2700,10 @@ class DBHistoryEvents:
                         EvmSwapEvent if entry_type == HistoryBaseEntryType.EVM_SWAP_EVENT else
                         SolanaSwapEvent if entry_type == HistoryBaseEntryType.SOLANA_SWAP_EVENT else  # noqa: E501
                         HistoryEvent
-                    ).deserialize_from_db(data)
+                    ).deserialize_from_db(
+                        entry=data,
+                        asset_cache=asset_cache,
+                    )
             except (DeserializationError, UnknownAsset) as e:
                 log.error(f'Failed to deserialize history event {entry} due to {e!s}')
                 failed_to_deserialize = True

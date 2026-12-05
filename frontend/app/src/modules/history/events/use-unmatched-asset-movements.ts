@@ -176,6 +176,7 @@ export const useUnmatchedAssetMovements = createSharedComposable((): UseUnmatche
     allowed: isAssetMovementMatchingAllowed,
     failureLog: 'Failed to trigger auto match:',
     loading: triggerAutoMatchLoading,
+    minimumTier: assetMovementMatchingMinimumTier,
     onMatched: async (): Promise<void> => refreshUnmatchedAssetMovements(true),
     trigger: triggerAssetMovementMatching,
   });

@@ -8,7 +8,6 @@ import { computed, type ComputedRef, ref, type Ref, shallowReadonly, shallowRef 
 import { useI18n } from 'vue-i18n';
 import { type RouteLocationRaw, useRouter } from 'vue-router';
 import { useIgnoredAssetOperations } from '@/modules/assets/use-ignored-asset-operations';
-import { useNotifications } from '@/modules/core/notifications/use-notifications';
 import { useAssetMovementMatchingApi } from '@/modules/history/api/events/use-asset-movement-matching-api';
 import { useHistoryIgnoringApi } from '@/modules/history/api/use-history-ignoring-api';
 import {
@@ -58,12 +57,16 @@ interface UseDataIssueRemediationActionsReturn {
   /** The currently running inline remediation request, so only the clicked button shows a spinner. */
   activeRequest: Readonly<Ref<RemediationRequest | undefined>>;
   busy: ComputedRef<boolean>;
+  /** Drops the last success, for a host whose surface closed. */
+  clearSucceeded: () => void;
   hasModalOpen: ComputedRef<boolean>;
   modelEventForm: Ref<GroupEventData | StandaloneEventData | undefined>;
   modelMatchingOpen: Ref<boolean>;
   modelPriceUpdate: Ref<EventPriceUpdatePayload | undefined>;
   modelSubModalOpen: Ref<boolean>;
   runRemediation: (request: RemediationRequest) => Promise<void>;
+  /** The last inline remediation that succeeded, said beside its buttons until the next one starts. */
+  succeededRequest: Readonly<Ref<RemediationRequest | undefined>>;
 }
 
 type RemediationOutcome = { readonly ok: true } | { readonly ok: false; readonly error: unknown };
@@ -97,7 +100,6 @@ export function useDataIssueRemediationActions(
 ): UseDataIssueRemediationActionsReturn {
   const { t } = useI18n({ useScope: 'global' });
   const router = useRouter();
-  const { notifyInfo } = useNotifications();
   const { resolveManually, retry } = useDataIssues();
   const { ignoreAsset, unignoreAsset } = useIgnoredAssetOperations();
   const { ignoreActions } = useHistoryIgnoringApi();
@@ -107,6 +109,7 @@ export function useDataIssueRemediationActions(
   const { issuesInvalidated } = storeToRefs(inboxStore);
 
   const activeRequest = shallowRef<RemediationRequest>();
+  const succeededRequest = shallowRef<RemediationRequest>();
   const busy = computed<boolean>(() => get(activeRequest) !== undefined);
   const modelPriceUpdate = ref<EventPriceUpdatePayload>();
   const modelEventForm = ref<GroupEventData | StandaloneEventData>();
@@ -121,10 +124,20 @@ export function useDataIssueRemediationActions(
       || get(modelSubModalOpen),
   );
 
+  function clearSucceeded(): void {
+    set(succeededRequest, undefined);
+  }
+
+  /**
+   * Runs one remediation, keeping its failure on the issue and its success beside its buttons.
+   *
+   * @remarks
+   * Some of these only clear the issue on the next cost basis run, so the issue stays put with the
+   * same buttons. Saying it worked where the user clicked is what tells them nothing is left to do.
+   */
   async function withBusy(
     request: RemediationRequest,
     errorTitle: string,
-    successMessage: string,
     work: () => Promise<RemediationOutcome>,
   ): Promise<void> {
     set(activeRequest, request);
@@ -135,7 +148,7 @@ export function useDataIssueRemediationActions(
         failureSlot.report(request.issue.id, errorTitle, outcome.error);
         return;
       }
-      notifyInfo(t('data_issues.panel.title'), successMessage);
+      set(succeededRequest, request);
       // Skip a second reload when the underlying operation already notified active auto-reload listeners.
       if (get(issuesInvalidated) === invalidatedBefore || !inboxStore.hasActiveReloadListeners)
         await reload();
@@ -152,9 +165,8 @@ export function useDataIssueRemediationActions(
     request: RemediationRequest,
     disposition: string,
     errorTitle: string,
-    successMessage: string,
   ): Promise<void> {
-    await withBusy(request, errorTitle, successMessage, async () => {
+    await withBusy(request, errorTitle, async () => {
       const result = await resolveManually(request.issue.id, undefined, disposition);
       if (result.ok)
         options.onIssueResolved?.(result.value);
@@ -172,7 +184,6 @@ export function useDataIssueRemediationActions(
       await withBusy(
         request,
         t('data_issues.action.retry.error'),
-        t('data_issues.inline_actions.success.auto_match'),
         async () => {
           const result = await retry(request.issue.id);
           if (result.ok)
@@ -186,7 +197,6 @@ export function useDataIssueRemediationActions(
         request,
         'confirm_zero_basis',
         t('data_issues.inline_actions.error.confirm_zero_basis'),
-        t('data_issues.inline_actions.success.confirm_zero_basis'),
       );
     },
     dismiss_as_standalone: async (request) => {
@@ -194,7 +204,6 @@ export function useDataIssueRemediationActions(
         request,
         'dismiss_as_standalone',
         t('data_issues.inline_actions.error.dismiss_as_standalone'),
-        t('data_issues.inline_actions.success.dismiss_as_standalone'),
       );
     },
     edit_event: async ({ issue }) => {
@@ -214,7 +223,6 @@ export function useDataIssueRemediationActions(
       await withBusy(
         request,
         t('data_issues.inline_actions.error.ignore_asset'),
-        t('data_issues.inline_actions.success.ignore_asset'),
         async () => {
           const outcome = fromActionStatus(await ignoreAsset(asset));
           if (outcome.ok)
@@ -230,7 +238,6 @@ export function useDataIssueRemediationActions(
       await withBusy(
         request,
         t('data_issues.inline_actions.error.ignore_group'),
-        t('data_issues.inline_actions.success.ignore_group'),
         async () => {
           await ignoreActions({ data: [groupId] });
           await options.onIssueChanged?.(request.issue.id);
@@ -252,7 +259,6 @@ export function useDataIssueRemediationActions(
       await withBusy(
         request,
         t('data_issues.inline_actions.error.resolve_as_external'),
-        t('data_issues.inline_actions.success.resolve_as_external'),
         async () => {
           await matchAssetMovements(eventId, undefined, true);
           await options.onIssueChanged?.(request.issue.id);
@@ -272,7 +278,6 @@ export function useDataIssueRemediationActions(
       await withBusy(
         request,
         t('data_issues.inline_actions.error.unignore_asset'),
-        t('data_issues.inline_actions.success.unignore_asset'),
         async () => {
           const outcome = fromActionStatus(await unignoreAsset(assets));
           if (outcome.ok)
@@ -285,6 +290,7 @@ export function useDataIssueRemediationActions(
 
   async function runRemediation(request: RemediationRequest): Promise<void> {
     failureSlot.clear();
+    clearSucceeded();
     await handlers[request.action](request);
   }
 
@@ -292,11 +298,13 @@ export function useDataIssueRemediationActions(
     actionFailure: failureSlot.failure,
     activeRequest: shallowReadonly(activeRequest),
     busy,
+    clearSucceeded,
     hasModalOpen,
     modelEventForm,
     modelMatchingOpen,
     modelPriceUpdate,
     modelSubModalOpen,
     runRemediation,
+    succeededRequest: shallowReadonly(succeededRequest),
   };
 }

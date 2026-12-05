@@ -39,14 +39,19 @@ export function useHistoryWatchers(): void {
 
   const processingDebounced = useRefWithDebounce(processing, 500);
 
-  // Debounced reprocessing after manual event modifications
+  const reprocessPendingModifications = (): void => {
+    if (hasLiveSession() && get(hasUnprocessedModifications)) {
+      historyStore.acknowledgeModifications();
+      startPromise(triggerHistoricalBalancesProcessing());
+    }
+  };
+
+  // Debounced reprocessing after manual edits; post-processing's end picks up what it holds off
   watchDebounced(
     () => historyStore.eventsVersion,
     () => {
-      if (hasLiveSession() && get(hasUnprocessedModifications)) {
-        historyStore.acknowledgeModifications();
-        startPromise(triggerHistoricalBalancesProcessing());
-      }
+      if (!historyStore.postProcessing)
+        reprocessPendingModifications();
     },
     { debounce: HISTORY_EVENTS_MODIFIED_DEBOUNCE_MS },
   );
@@ -74,13 +79,15 @@ export function useHistoryWatchers(): void {
   watch(processingDebounced, async (processing, wasProcessing) => {
     if (!processing && wasProcessing) {
       try {
-        historyStore.acknowledgeModifications();
-        await triggerHistoricalBalancesProcessing();
         await triggerAssetMovementAutoMatching();
         await triggerBridgeAutoMatching();
+        historyStore.acknowledgeModifications();
+        await triggerHistoricalBalancesProcessing();
       }
       finally {
         historyStore.setPostProcessing(false);
+        // An edit made after the acknowledge above, whose debounced reprocessing was held off.
+        reprocessPendingModifications();
       }
     }
   });

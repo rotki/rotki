@@ -16,7 +16,6 @@ const { matchingAllowed, spies } = await vi.hoisted(async () => {
       ignoreActions: vi.fn(),
       ignoreAsset: vi.fn(),
       matchAssetMovements: vi.fn(),
-      notifyInfo: vi.fn(),
       push: vi.fn(),
       resolveManually: vi.fn(),
       retry: vi.fn(),
@@ -24,10 +23,6 @@ const { matchingAllowed, spies } = await vi.hoisted(async () => {
     },
   };
 });
-
-vi.mock('@/modules/core/notifications/use-notifications', () => ({
-  useNotifications: (): Record<string, unknown> => ({ notifyInfo: spies.notifyInfo }),
-}));
 
 vi.mock('@/modules/premium/use-feature-access', () => ({
   PremiumFeature: { ASSET_MOVEMENT_MATCHING: 'asset_movement_matching' },
@@ -104,18 +99,18 @@ describe('useDataIssueRemediationActions', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
-  it('should confirm zero basis with disposition confirm_zero_basis, report the resolved issue, notify, and reload on success', async () => {
+  it('should confirm zero basis with disposition confirm_zero_basis, report the resolved issue, keep its success, and reload', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
     const onIssueResolved = vi.fn();
     const resolved = createIssue({ id: 15, kind: IssueKind.MISSING_COST_BASIS, state: IssueState.RESOLVED });
     spies.resolveManually.mockResolvedValue(ok(resolved));
-    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueResolved });
+    const { runRemediation, succeededRequest } = useDataIssueRemediationActions(reload, { onIssueResolved });
 
     await runRemediation({ action: 'confirm_zero_basis', issue: createIssue({ id: 15, kind: IssueKind.MISSING_COST_BASIS }) });
 
     expect(spies.resolveManually).toHaveBeenCalledWith(15, undefined, 'confirm_zero_basis');
     expect(onIssueResolved).toHaveBeenCalledExactlyOnceWith(resolved);
-    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.confirm_zero_basis');
+    expect(get(succeededRequest)?.action).toBe('confirm_zero_basis');
     expect(reload).toHaveBeenCalledOnce();
   });
 
@@ -124,13 +119,13 @@ describe('useDataIssueRemediationActions', () => {
     const onIssueResolved = vi.fn();
     const resolved = createIssue({ id: 22, kind: IssueKind.INCOMPLETE_SWAP, state: IssueState.RESOLVED });
     spies.resolveManually.mockResolvedValue(ok(resolved));
-    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueResolved });
+    const { runRemediation, succeededRequest } = useDataIssueRemediationActions(reload, { onIssueResolved });
 
     await runRemediation({ action: 'dismiss_as_standalone', issue: createIssue({ id: 22, kind: IssueKind.INCOMPLETE_SWAP }) });
 
     expect(spies.resolveManually).toHaveBeenCalledWith(22, undefined, 'dismiss_as_standalone');
     expect(onIssueResolved).toHaveBeenCalledExactlyOnceWith(resolved);
-    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.dismiss_as_standalone');
+    expect(get(succeededRequest)?.action).toBe('dismiss_as_standalone');
     expect(reload).toHaveBeenCalledOnce();
   });
 
@@ -138,7 +133,7 @@ describe('useDataIssueRemediationActions', () => {
     const reload = vi.fn().mockResolvedValue(undefined);
     const onIssueChanged = vi.fn();
     spies.unignoreAsset.mockResolvedValue({ success: true });
-    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueChanged });
+    const { runRemediation, succeededRequest } = useDataIssueRemediationActions(reload, { onIssueChanged });
 
     await runRemediation({
       action: 'unignore_asset',
@@ -158,7 +153,7 @@ describe('useDataIssueRemediationActions', () => {
 
     expect(spies.unignoreAsset).toHaveBeenCalledWith(['DUST']);
     expect(onIssueChanged).toHaveBeenCalledExactlyOnceWith(14);
-    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.unignore_asset');
+    expect(get(succeededRequest)?.action).toBe('unignore_asset');
     expect(reload).toHaveBeenCalledOnce();
   });
 
@@ -166,13 +161,13 @@ describe('useDataIssueRemediationActions', () => {
     const reload = vi.fn().mockResolvedValue(undefined);
     const onIssueChanged = vi.fn();
     spies.ignoreActions.mockResolvedValue(true);
-    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueChanged });
+    const { runRemediation, succeededRequest } = useDataIssueRemediationActions(reload, { onIssueChanged });
 
     await runRemediation({ action: 'ignore_group', issue: createIssue({ groupIdentifier: 'swap-grp-9', id: 18 }) });
 
     expect(spies.ignoreActions).toHaveBeenCalledWith({ data: ['swap-grp-9'] });
     expect(onIssueChanged).toHaveBeenCalledExactlyOnceWith(18);
-    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.ignore_group');
+    expect(get(succeededRequest)?.action).toBe('ignore_group');
     expect(reload).toHaveBeenCalledOnce();
   });
 
@@ -185,12 +180,12 @@ describe('useDataIssueRemediationActions', () => {
       inboxStore.notifyIssuesChanged([asset]);
       return { success: true };
     });
-    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueChanged });
+    const { runRemediation, succeededRequest } = useDataIssueRemediationActions(reload, { onIssueChanged });
 
     await runRemediation({ action: 'ignore_asset', issue: createIssue({ asset: 'SPAM', id: 25 }) });
 
     expect(onIssueChanged).toHaveBeenCalledExactlyOnceWith(25);
-    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.ignore_asset');
+    expect(get(succeededRequest)?.action).toBe('ignore_asset');
     expect(reload).not.toHaveBeenCalled();
   });
 
@@ -198,7 +193,7 @@ describe('useDataIssueRemediationActions', () => {
     const reload = vi.fn().mockResolvedValue(undefined);
     const onIssueChanged = vi.fn();
     spies.matchAssetMovements.mockResolvedValueOnce(true);
-    const { actionFailure, runRemediation } = useDataIssueRemediationActions(reload, { onIssueChanged });
+    const { actionFailure, runRemediation, succeededRequest } = useDataIssueRemediationActions(reload, { onIssueChanged });
     const issue = createIssue({
       eventIdentifier: 88,
       id: 21,
@@ -208,7 +203,7 @@ describe('useDataIssueRemediationActions', () => {
     await runRemediation({ action: 'resolve_as_external', issue });
     expect(spies.matchAssetMovements).toHaveBeenCalledWith(88, undefined, true);
     expect(onIssueChanged).toHaveBeenCalledExactlyOnceWith(21);
-    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.resolve_as_external');
+    expect(get(succeededRequest)?.action).toBe('resolve_as_external');
     expect(reload).toHaveBeenCalledOnce();
 
     reload.mockClear();
@@ -216,7 +211,20 @@ describe('useDataIssueRemediationActions', () => {
     await runRemediation({ action: 'resolve_as_external', issue });
 
     expect(get(actionFailure)?.title).toBe('data_issues.inline_actions.error.resolve_as_external');
+    expect(get(succeededRequest)).toBeUndefined();
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('should keep the last success until the next action starts or the host clears it', async () => {
+    spies.ignoreActions.mockResolvedValue(true);
+    const issue = createIssue({ groupIdentifier: 'grp-ok', id: 46 });
+    const { clearSucceeded, runRemediation, succeededRequest } = useDataIssueRemediationActions(vi.fn().mockResolvedValue(undefined));
+
+    await runRemediation({ action: 'ignore_group', issue });
+    expect(get(succeededRequest)).toStrictEqual({ action: 'ignore_group', issue });
+
+    clearSucceeded();
+    expect(get(succeededRequest)).toBeUndefined();
   });
 
   it('should expose activeRequest while a direct inline action is in flight', async () => {
@@ -310,12 +318,12 @@ describe('useDataIssueRemediationActions', () => {
     const onIssueUpdated = vi.fn();
     const updated = createIssue({ id: 5, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER, state: IssueState.AUTO_REMEDIATING });
     spies.retry.mockResolvedValue(ok(updated));
-    const { runRemediation } = useDataIssueRemediationActions(reload, { onIssueUpdated });
+    const { runRemediation, succeededRequest } = useDataIssueRemediationActions(reload, { onIssueUpdated });
 
     await runRemediation({ action: 'auto_match_exchange_transfer', issue: createIssue({ id: 5, kind: IssueKind.UNMATCHED_EXCHANGE_TRANSFER }) });
 
     expect(onIssueUpdated).toHaveBeenCalledExactlyOnceWith(updated);
-    expect(spies.notifyInfo).toHaveBeenCalledExactlyOnceWith('data_issues.panel.title', 'data_issues.inline_actions.success.auto_match');
+    expect(get(succeededRequest)?.action).toBe('auto_match_exchange_transfer');
     expect(reload).toHaveBeenCalledOnce();
   });
 

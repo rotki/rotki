@@ -1,7 +1,6 @@
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from rotkehlchen.accounting.mixins.event import AccountingEventType
-from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.location_details import get_formatted_location_name
 from rotkehlchen.errors.serialization import DeserializationError
@@ -27,6 +26,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.accounting.mixins.event import AccountingEventMixin
     from rotkehlchen.accounting.pot import AccountingPot
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.fval import FVal
     from rotkehlchen.types import Price
 
@@ -119,7 +119,11 @@ class SwapEvent(HistoryBaseEntry):
         return (self._serialize_base_tuple_for_db(),)
 
     @classmethod
-    def deserialize_from_db(cls: type[SwapEvent], entry: tuple) -> SwapEvent:
+    def deserialize_from_db(
+            cls: type[SwapEvent],
+            entry: tuple,
+            asset_cache: dict[str, Asset] | None = None,
+    ) -> SwapEvent:
         """Deserialize a SwapEvent DB tuple.
         May raise:
         - DeserializationError
@@ -136,7 +140,7 @@ class SwapEvent(HistoryBaseEntry):
             location=LocationIdentifier(entry[4]),
             location_label=entry[5],
             event_subtype=HistoryEventSubType.deserialize(entry[10]),  # type: ignore  # should always be correct from the DB
-            asset=Asset(entry[6]).check_existence(),
+            asset=cls.deserialize_asset(entry[6], asset_cache),
             amount=amount,
             extra_data=cls.deserialize_extra_data(entry=entry, extra_data=entry[11]),
             notes=entry[8] or None,

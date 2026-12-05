@@ -7,10 +7,24 @@ import requests
 
 from rotkehlchen.assets.utils import get_or_create_evm_token, get_or_create_solana_token
 from rotkehlchen.chain.evm.types import string_to_evm_address
-from rotkehlchen.constants.assets import A_ARB, A_DAI, A_ETH, A_EUR, A_LINK, A_USD, A_USDC, A_USDT
+from rotkehlchen.constants.assets import (
+    A_ARB,
+    A_DAI,
+    A_ETH,
+    A_ETH_POL,
+    A_EUR,
+    A_LINK,
+    A_USD,
+    A_USDC,
+    A_USDT,
+)
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
-from rotkehlchen.externalapis.defillama import Defillama
+from rotkehlchen.errors.price import NoPriceForGivenTimestamp
+from rotkehlchen.externalapis.defillama import (
+    DEFILLAMA_UNTRACKED_HISTORY_CACHE_SECS,
+    Defillama,
+)
 from rotkehlchen.fval import FVal
 from rotkehlchen.types import (
     ApiKey,
@@ -354,3 +368,106 @@ def test_nft_is_not_queried(defillama: Defillama, database: DBHandler) -> None:
         ) == {}
 
     assert query.call_count == 0
+
+
+@pytest.mark.vcr
+def test_historical_price_caches_earliest_timestamp_and_skips_earlier_queries(
+        defillama: Defillama,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """After a confirmed historical miss, Defillama queries /prices/first once and skips
+    subsequent queries before that earliest timestamp without hitting the API."""
+    pre_launch_ts_1 = Timestamp(1619678475)
+    pre_launch_ts_2 = Timestamp(1650000000)
+    post_launch_ts = Timestamp(1700823618)
+    coin_id = 'coingecko:polygon-ecosystem-token'
+    caplog.set_level(logging.DEBUG)
+
+    with patch.object(defillama, '_query', wraps=defillama._query) as query:
+        with pytest.raises(NoPriceForGivenTimestamp) as first_miss:
+            defillama.query_historical_price(A_ETH_POL, A_USD, pre_launch_ts_1)
+        assert first_miss.value.cacheable_miss is True
+        assert first_miss.value.rate_limited is False
+        assert first_miss.value.remote_error is False
+
+        # Second pre-launch timestamp is short-circuited without calling _query
+        with pytest.raises(NoPriceForGivenTimestamp) as second_miss:
+            defillama.query_historical_price(A_ETH_POL, A_USD, pre_launch_ts_2)
+        assert second_miss.value.cacheable_miss is True
+
+        # Post-launch timestamp still queries Defillama normally
+        post_price = defillama.query_historical_price(A_ETH_POL, A_USD, post_launch_ts)
+        assert post_price > 0
+
+    assert [call.kwargs['subpath'] for call in query.call_args_list] == [
+        f'historical/{pre_launch_ts_1}/{coin_id}',
+        f'first/{coin_id}',
+        f'historical/{post_launch_ts}/{coin_id}',
+    ]
+    assert 'Defillama has no historical price for asset' in caplog.text
+    assert 'Defillama has no current price for asset' not in caplog.text
+
+
+def test_historical_price_caches_untracked_coin_and_expires(defillama: Defillama) -> None:
+    """When /prices/first confirms Defillama does not track a coin at all, subsequent
+    historical queries are skipped until the untracked-history TTL expires."""
+    coin_id = 'coingecko:polygon-ecosystem-token'
+    ts1 = Timestamp(1619678475)
+    ts2 = Timestamp(1650000000)
+    ts3 = Timestamp(1700823618)
+
+    with (
+        patch('rotkehlchen.externalapis.defillama.ts_now', side_effect=[
+            Timestamp(1000),  # cached_at when recording untracked coin
+            Timestamp(1000 + DEFILLAMA_UNTRACKED_HISTORY_CACHE_SECS),  # still within TTL
+            Timestamp(1000 + DEFILLAMA_UNTRACKED_HISTORY_CACHE_SECS + 1),  # expired
+        ]),
+        patch.object(defillama, '_query', side_effect=[
+            {'coins': {}},
+            {'coins': {}},
+            {'coins': {coin_id: {'price': 0.9, 'confidence': 0.99}}},
+        ]) as query,
+    ):
+        with pytest.raises(NoPriceForGivenTimestamp) as first_miss:
+            defillama.query_historical_price(A_ETH_POL, A_USD, ts1)
+        assert first_miss.value.cacheable_miss is True
+
+        with pytest.raises(NoPriceForGivenTimestamp) as second_miss:
+            defillama.query_historical_price(A_ETH_POL, A_USD, ts2)
+        assert second_miss.value.cacheable_miss is True
+
+        assert defillama.query_historical_price(A_ETH_POL, A_USD, ts3) == Price(FVal('0.9'))
+
+    assert [call.kwargs['subpath'] for call in query.call_args_list] == [
+        f'historical/{ts1}/{coin_id}',
+        f'first/{coin_id}',
+        f'historical/{ts3}/{coin_id}',
+    ]
+
+
+def test_historical_price_first_timestamp_transient_error_is_not_cached(
+        defillama: Defillama,
+) -> None:
+    """A transient RemoteError on /prices/first must not cache a bound or mask the
+    already-answered historical miss."""
+    coin_id = 'coingecko:polygon-ecosystem-token'
+    ts1 = Timestamp(1619678475)
+    ts2 = Timestamp(1650000000)
+
+    with patch.object(defillama, '_query', side_effect=[
+        {'coins': {}},
+        RemoteError('Rate limited', cause=FailureCause.RATE_LIMITED),
+        {'coins': {coin_id: {'price': 0.5, 'confidence': 0.99}}},
+    ]) as query:
+        with pytest.raises(NoPriceForGivenTimestamp) as first_miss:
+            defillama.query_historical_price(A_ETH_POL, A_USD, ts1)
+        assert first_miss.value.cacheable_miss is True
+
+        # Because /prices/first failed, no bound was cached and ts2 is still queried
+        assert defillama.query_historical_price(A_ETH_POL, A_USD, ts2) == Price(FVal('0.5'))
+
+    assert [call.kwargs['subpath'] for call in query.call_args_list] == [
+        f'historical/{ts1}/{coin_id}',
+        f'first/{coin_id}',
+        f'historical/{ts2}/{coin_id}',
+    ]
