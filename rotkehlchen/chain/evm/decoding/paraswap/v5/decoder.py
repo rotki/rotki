@@ -18,6 +18,7 @@ from .constants import (
     SWAP_ON_UNISWAP_V2_FORK,
     SWAP_ON_UNISWAP_V2_FORK_WITH_PERMIT,
     SWAP_SIGNATURE as PARASWAP_SWAP_SIGNATURE,
+    SWAP_V1_SIGNATURE,
 )
 
 if TYPE_CHECKING:
@@ -37,14 +38,19 @@ class Paraswapv5CommonDecoder(ParaswapCommonDecoder, ABC):
         - Direct Swap on Uniswap V3
         - Direct Swap on Curve V1 and V2
         - Direct Swap on Balancer V2
+        - Swaps by the first Augustus V5 routers, which emit an older Swapped event
         """
-        if context.tx_log.topics[0] not in {PARASWAP_SWAP_SIGNATURE, BUY_SIGNATURE, DIRECT_SWAP_SIGNATURE}:  # noqa: E501
+        if context.tx_log.topics[0] == SWAP_V1_SIGNATURE:  # older event, without partner and feePercent  # noqa: E501
+            initiator = context.tx_log.data[32:64]
+        elif context.tx_log.topics[0] in {PARASWAP_SWAP_SIGNATURE, BUY_SIGNATURE, DIRECT_SWAP_SIGNATURE}:  # noqa: E501
+            initiator = context.tx_log.data[96:128]
+        else:
             return DEFAULT_EVM_DECODING_OUTPUT
 
         return self._decode_swap(
             context=context,
             receiver=bytes_to_address(context.tx_log.topics[1]),
-            sender=bytes_to_address(context.tx_log.data[96:128]),
+            sender=bytes_to_address(initiator),
         )
 
     def _decode_uniswap_v2_swap(self, context: DecoderContext) -> EvmDecodingOutput:

@@ -30,6 +30,8 @@ from rotkehlchen.constants.assets import (
     A_USDC,
     A_USDT,
     A_WBTC,
+    A_WETH_POLYGON,
+    A_WPOL,
 )
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.db.constants import TX_INTERNALS_QUERIED
@@ -63,6 +65,7 @@ A_cbETH = Asset('eip155:8453/erc20:0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22')
 A_sUSD = Asset('eip155:10/erc20:0x8c6f28f2F1A3C87F0f938b96d27520d9751ec8d9')
 A_POLYGON_POS_USDC = Asset('eip155:137/erc20:0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359')
 A_POLYGON_POS_DAI = Asset('eip155:137/erc20:0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063')
+A_POLYGON_POS_USDC_E = Asset('eip155:137/erc20:0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174')
 
 PARASWAP_TOKEN_TRANSFER_PROXY: Final = string_to_evm_address('0x216B4B4Ba9F3e719726886d34a177484278Bfcae')  # noqa: E501
 
@@ -1178,6 +1181,116 @@ def test_direct_uniswap_v3_swap_polygon(polygon_pos_inquirer, polygon_pos_accoun
         address=PARASWAP_AUGUSTUS_ROUTER,
     )]
     assert expected_events == events
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('polygon_pos_accounts', [['0x9B9F0dEa92929bB38b4172ccE146827EF86BFb75']])
+def test_simple_swap_old_swapped_event_polygon(polygon_pos_inquirer, polygon_pos_accounts):
+    """Swap from 2021, when Augustus V5 still emitted the original Swapped event"""
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=polygon_pos_inquirer,
+        tx_hash=(tx_hash := deserialize_evm_tx_hash('0xb8fbfd394423f51051fda0be1ca315b13cd3dcee84ab291d1c82bda2de33158c')),  # noqa: E501
+    )
+    user_address = polygon_pos_accounts[0]
+    swap_amount, received_amount, approval_amount, gas_fees = '6.632065', '4.914067117443914919', '115792089237316195423570985008687907853269984665640564039457584007913116.368624', '0.00112032'  # noqa: E501
+    assert events == [EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=0,
+        timestamp=(timestamp := TimestampMS(1631386761000)),
+        location=Location.POLYGON_POS,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_POL,
+        amount=FVal(gas_fees),
+        location_label=user_address,
+        notes=f'Burn {gas_fees} POL for gas',
+        counterparty=CPT_GAS,
+    ), EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=2,
+        timestamp=timestamp,
+        location=Location.POLYGON_POS,
+        event_type=HistoryEventType.INFORMATIONAL,
+        event_subtype=HistoryEventSubType.APPROVE,
+        asset=A_POLYGON_POS_USDC_E,
+        amount=FVal(approval_amount),
+        location_label=user_address,
+        notes=f'Set USDC spending approval of {user_address} by {PARASWAP_TOKEN_TRANSFER_PROXY} to {approval_amount}',  # noqa: E501
+        address=PARASWAP_TOKEN_TRANSFER_PROXY,
+    ), EvmSwapEvent(
+        tx_ref=tx_hash,
+        sequence_index=3,
+        timestamp=timestamp,
+        location=Location.POLYGON_POS,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_POLYGON_POS_USDC_E,
+        amount=FVal(swap_amount),
+        location_label=user_address,
+        notes=f'Swap {swap_amount} USDC in paraswap',
+        counterparty=CPT_PARASWAP,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+    ), EvmSwapEvent(
+        tx_ref=tx_hash,
+        sequence_index=4,
+        timestamp=timestamp,
+        location=Location.POLYGON_POS,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_POL,
+        amount=FVal(received_amount),
+        location_label=user_address,
+        notes=f'Receive {received_amount} POL as the result of a swap in paraswap',
+        counterparty=CPT_PARASWAP,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+    )]
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('polygon_pos_accounts', [['0xe249E411Fd5fe8f25e78359933c3443DD52a0942']])
+def test_multi_swap_old_swapped_event_polygon(polygon_pos_inquirer, polygon_pos_accounts):
+    """Swap from 2021, when Augustus V5 still emitted the original Swapped event"""
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=polygon_pos_inquirer,
+        tx_hash=(tx_hash := deserialize_evm_tx_hash('0x4882d83044a58a616d5e3bf9bef5632e0ad8b63e908fed753d8c09888a3b8bc3')),  # noqa: E501
+    )
+    user_address = polygon_pos_accounts[0]
+    swap_amount, received_amount, gas_fees = '10.203520260363206892', '0.00429335233171688', '0.006758885'  # noqa: E501
+    assert events == [EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=0,
+        timestamp=(timestamp := TimestampMS(1630789699000)),
+        location=Location.POLYGON_POS,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_POL,
+        amount=FVal(gas_fees),
+        location_label=user_address,
+        notes=f'Burn {gas_fees} POL for gas',
+        counterparty=CPT_GAS,
+    ), EvmSwapEvent(
+        tx_ref=tx_hash,
+        sequence_index=1,
+        timestamp=timestamp,
+        location=Location.POLYGON_POS,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_WPOL,
+        amount=FVal(swap_amount),
+        location_label=user_address,
+        notes=f'Swap {swap_amount} WMATIC in paraswap',
+        counterparty=CPT_PARASWAP,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+    ), EvmSwapEvent(
+        tx_ref=tx_hash,
+        sequence_index=2,
+        timestamp=timestamp,
+        location=Location.POLYGON_POS,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_WETH_POLYGON,
+        amount=FVal(received_amount),
+        location_label=user_address,
+        notes=f'Receive {received_amount} WETH as the result of a swap in paraswap',
+        counterparty=CPT_PARASWAP,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+    )]
 
 
 @pytest.mark.vcr
