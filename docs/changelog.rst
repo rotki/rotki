@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`-` rotki is now available in Japanese. Pick 日本語 in the language selector on the login screen or under Settings > Interface-only.
 * :bug:`13820` Using rotki from more than one browser or device at the same time no longer makes balance and history refreshes in one of them come back empty or fail with "Task with id X not found". Each browser now only receives the results of the queries it started.
 * :bug:`-` The Back and Forward buttons now return to where you had scrolled on the previous page, including pages that load their content after opening, such as the profit and loss report checklist. Before, every page opened at the top.
 * :bug:`-` The Back button now leaves the history events page when it was opened with "Go to event", for example from the Data Issues page. Before, Back kept returning to the same page.
