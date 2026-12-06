@@ -14,6 +14,7 @@ from rotkehlchen.utils.misc import bytes_to_address
 from .constants import (
     BUY_ON_UNISWAP_V2_FORK,
     BUY_SIGNATURE,
+    BUY_V1_SIGNATURE,
     SWAP_ON_UNISWAP_V2_FACTORY,
     SWAP_ON_UNISWAP_V2_FORK,
     SWAP_ON_UNISWAP_V2_FORK_WITH_PERMIT,
@@ -38,9 +39,9 @@ class Paraswapv5CommonDecoder(ParaswapCommonDecoder, ABC):
         - Direct Swap on Uniswap V3
         - Direct Swap on Curve V1 and V2
         - Direct Swap on Balancer V2
-        - Swaps by the first Augustus V5 routers, which emit an older Swapped event
+        - Swaps and buys by the first Augustus V5 routers, with the older Swapped/Bought events
         """
-        if context.tx_log.topics[0] == SWAP_V1_SIGNATURE:  # older event, without partner and feePercent  # noqa: E501
+        if context.tx_log.topics[0] in {SWAP_V1_SIGNATURE, BUY_V1_SIGNATURE}:  # older events, without partner and feePercent  # noqa: E501
             initiator = context.tx_log.data[32:64]
         elif context.tx_log.topics[0] in {PARASWAP_SWAP_SIGNATURE, BUY_SIGNATURE, DIRECT_SWAP_SIGNATURE}:  # noqa: E501
             initiator = context.tx_log.data[96:128]

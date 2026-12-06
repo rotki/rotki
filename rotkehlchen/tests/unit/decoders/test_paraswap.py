@@ -25,6 +25,7 @@ from rotkehlchen.constants.assets import (
     A_ETH,
     A_KP3R,
     A_LINK,
+    A_PAX,
     A_POL,
     A_SUSHI,
     A_USDC,
@@ -1288,6 +1289,106 @@ def test_multi_swap_old_swapped_event_polygon(polygon_pos_inquirer, polygon_pos_
         amount=FVal(received_amount),
         location_label=user_address,
         notes=f'Receive {received_amount} WETH as the result of a swap in paraswap',
+        counterparty=CPT_PARASWAP,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+    )]
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('polygon_pos_accounts', [['0x05182E579FDfCf69E4390c3411D8FeA1fb6467cf']])
+def test_simple_buy_old_bought_event_polygon(polygon_pos_inquirer, polygon_pos_accounts):
+    """Buy from 2021, when Augustus V5 still emitted the original Bought event.
+    The unused POL is refunded and taken off the spend."""
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=polygon_pos_inquirer,
+        tx_hash=(tx_hash := deserialize_evm_tx_hash('0xf29646f166c17eb6600bd764819a4d9048e1cdb8b78646aa0727127f5e05ad77')),  # noqa: E501
+    )
+    user_address = polygon_pos_accounts[0]
+    swap_amount, received_amount, gas_fees = '0.656892486638013094', '1', '0.000852095'
+    assert events == [EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=0,
+        timestamp=(timestamp := TimestampMS(1631016342000)),
+        location=Location.POLYGON_POS,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_POL,
+        amount=FVal(gas_fees),
+        location_label=user_address,
+        notes=f'Burn {gas_fees} POL for gas',
+        counterparty=CPT_GAS,
+    ), EvmSwapEvent(
+        tx_ref=tx_hash,
+        sequence_index=1,
+        timestamp=timestamp,
+        location=Location.POLYGON_POS,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_POL,
+        amount=FVal(swap_amount),
+        location_label=user_address,
+        notes=f'Swap {swap_amount} POL in paraswap',
+        counterparty=CPT_PARASWAP,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+    ), EvmSwapEvent(
+        tx_ref=tx_hash,
+        sequence_index=2,
+        timestamp=timestamp,
+        location=Location.POLYGON_POS,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_POLYGON_POS_USDC_E,
+        amount=FVal(received_amount),
+        location_label=user_address,
+        notes=f'Receive {received_amount} USDC as the result of a swap in paraswap',
+        counterparty=CPT_PARASWAP,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+    )]
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('ethereum_accounts', [[
+    '0x24322B6C7e22d6929E90Bbd3d36817Fe7cCd7055',
+    '0x41af67F7798e08D58eB103E75813EA636A537471',
+]])
+def test_mega_swap_old_swapped_event_other_beneficiary(ethereum_inquirer, ethereum_accounts):
+    """Swap with the old Swapped event that sends the bought token to another tracked address"""
+    tx_hash = deserialize_evm_tx_hash('0x58679fd12b47ba4c0d9248482874d8ce1e79d0df232ad95a211a00d89b45eaaf')  # noqa: E501
+    events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
+    (user_address, beneficiary), timestamp = ethereum_accounts, TimestampMS(1631259505000)
+    swap_amount, received_amount, gas_fees = '199929.08', '199614.177244254384944175', '0.046117032'  # noqa: E501
+    assert events == [EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=0,
+        timestamp=timestamp,
+        location=Location.ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_ETH,
+        amount=FVal(gas_fees),
+        location_label=user_address,
+        notes=f'Burn {gas_fees} ETH for gas',
+        counterparty=CPT_GAS,
+    ), EvmSwapEvent(
+        tx_ref=tx_hash,
+        sequence_index=1,
+        timestamp=timestamp,
+        location=Location.ETHEREUM,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_USDT,
+        amount=FVal(swap_amount),
+        location_label=user_address,
+        notes=f'Swap {swap_amount} USDT in paraswap',
+        counterparty=CPT_PARASWAP,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+    ), EvmSwapEvent(
+        tx_ref=tx_hash,
+        sequence_index=2,
+        timestamp=timestamp,
+        location=Location.ETHEREUM,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_PAX,
+        amount=FVal(received_amount),
+        location_label=beneficiary,
+        notes=f'Receive {received_amount} PAX as the result of a swap in paraswap',
         counterparty=CPT_PARASWAP,
         address=PARASWAP_AUGUSTUS_ROUTER,
     )]
