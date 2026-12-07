@@ -788,12 +788,14 @@ class DBConnection:
 
     @contextmanager
     def _read_transaction(self, cursor: DBCursor) -> Generator[DBCursor]:
-        cursor.execute('BEGIN DEFERRED')
         try:
+            cursor.execute('BEGIN DEFERRED')
             yield cursor
         finally:
-            # A cancelled statement must not leave the connection pinned to its old snapshot.
-            self.rollback()
+            # A cancelled statement (including BEGIN itself) must not leave the
+            # connection pinned to its old snapshot or leaked in_transaction.
+            if self._conn.in_transaction:
+                self.rollback()
 
     @contextmanager
     def read_snapshot_ctx(self) -> Generator[DBCursor]:

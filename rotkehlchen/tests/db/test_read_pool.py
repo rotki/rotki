@@ -4,7 +4,7 @@ from write commits on the same DB (WAL mode). See DBConnection.enable_read_pool.
 import threading
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import Mock
 
 import pytest
@@ -12,7 +12,7 @@ import rsqlite
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.concurrency import Task, TaskCancelledError, spawn, wait
-from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType
+from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
 from rotkehlchen.db.utils import unlock_database
 
 if TYPE_CHECKING:
@@ -399,3 +399,42 @@ def test_concurrent_readers_and_writers_soak(conn: DBConnection):
     assert [task.exception for task in tasks] == [None] * len(tasks)
     with conn.read_ctx() as cursor:
         assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (81,)
+
+
+@pytest.mark.parametrize('use_pool', [True, False])
+def test_read_snapshot_rolls_back_when_begin_raises_after_opening_transaction(
+        conn: DBConnection,
+        monkeypatch: pytest.MonkeyPatch,
+        use_pool: bool,
+):
+    """If BEGIN DEFERRED raises after opening a transaction (e.g. cancellation),
+    the connection must roll back instead of leaking an active transaction."""
+    if not use_pool:
+        conn.disable_read_pool()
+
+    original_execute = DBCursor.execute
+    interrupted = False
+
+    def interrupt_after_begin(self: DBCursor, sql: str, *args: Any, **kwargs: Any) -> DBCursor:
+        nonlocal interrupted
+        result = original_execute(self, sql, *args, **kwargs)
+        if sql == 'BEGIN DEFERRED' and not interrupted:
+            interrupted = True
+            assert self.connection._conn.in_transaction
+            raise RuntimeError('simulated cancellation during BEGIN')
+        return result
+
+    monkeypatch.setattr(DBCursor, 'execute', interrupt_after_begin)
+    with pytest.raises(RuntimeError, match='simulated cancellation during BEGIN'), conn.read_snapshot_ctx():  # noqa: E501
+        pass
+
+    assert interrupted is True
+    assert not conn._conn.in_transaction
+    if use_pool:
+        assert conn._read_pool is not None
+        with conn.read_ctx() as cursor:
+            assert cursor.connection._read_only
+            assert not cursor.connection._conn.in_transaction
+
+    with conn.read_snapshot_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
