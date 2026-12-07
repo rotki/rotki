@@ -312,7 +312,11 @@ def _spend_row(
         ).fetchone()
 
     return (
-        [(lot['lot_id'], FVal(lot['amount_consumed'])) for lot in json.loads(lots)],
+        [
+            (lot['lot_id'], FVal(lot['amount_consumed']))
+            for lot in json.loads(lots)
+            if 'lot_id' in lot
+        ],
         FVal(pnl),
         FVal(removed),
         FVal(remaining),

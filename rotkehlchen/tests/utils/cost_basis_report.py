@@ -164,6 +164,7 @@ def insert_data_issue(
         state: IssueState = IssueState.OPEN,
         severity: IssueSeverity = IssueSeverity.WARNING,
         ts_end: Timestamp | None = None,
+        payload_json: str = '{}',
 ) -> None:
     """Insert a `data_issues` row with `ts_end` defaulting to `ts_start`."""
     resolved_ts_end = ts_start if ts_end is None else ts_end
@@ -184,7 +185,7 @@ def insert_data_issue(
                 resolved_ts_end * 1000,
                 severity.value,
                 state.value,
-                '{}',
+                payload_json,
                 ts_start,
             ),
         )

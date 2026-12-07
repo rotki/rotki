@@ -1,3 +1,4 @@
+import json
 import threading
 from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import patch
@@ -27,6 +28,7 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAcc
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_EUR, A_KFEE, A_USD, A_USDC, A_WETH
 from rotkehlchen.constants.timing import YEAR_IN_SECONDS
+from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import (
     COST_BASIS_SETTINGS,
@@ -2112,7 +2114,8 @@ def test_summary_swap_fee_override_lot_disposals(
 
 
 def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHandler) -> None:
-    """`BASIS_TRANSFER` rules appear in `applied_rules` even though they write transfer rows,
+    """`BASIS_TRANSFER` rules appear in `applied_rules` only when the pass actually paired the
+    legs (covered or uncovered), not when `ASSET_MOVEMENT_MATCH` carried the lots independently,
     and a `BASIS_TRANSFER` pair does not suppress an unrelated unruled non-transfer receive
     sharing the same `group_identifier`."""
     basis_transfer_rule_id = add_accounting_rule(
@@ -2123,8 +2126,42 @@ def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHan
         count_cost_basis_pnl=False,
         accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
     )
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+            ],
+        )
+
+    events_db = DBHistoryEvents(database)
+    ts_matched = Timestamp(TS_2025_JAN + 60)
+    ts_uncovered = Timestamp(TS_2025_JAN + 120)
+    with database.user_write() as write_cursor:
+        matched_out_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(
+                ts_matched, _T.DEPOSIT, amount='1', event_subtype=_S.DEPOSIT_TO_PROTOCOL,
+                asset=A_ETH, location_label=TEST_ADDR1,
+            ),
+        )
+        matched_in_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(
+                Timestamp(ts_matched + 10), _T.RECEIVE, amount='1',
+                asset=A_ETH, location_label=TEST_ADDR2,
+            ),
+        )
+        assert matched_out_id is not None and matched_in_id is not None
+        write_cursor.execute(
+            'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (matched_out_id, matched_in_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),  # noqa: E501
+        )
 
     tx_ref = make_evm_tx_hash()
+    uncovered_tx = make_evm_tx_hash()
     run_cost_basis(
         database=database,
         events=[
@@ -2158,6 +2195,15 @@ def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHan
                 tx_ref=tx_ref,
                 sequence_index=2,
             ),
+            # Uncovered same-group basis transfer (moved=[] still persists pairing metadata)
+            make_evm_event(
+                ts_uncovered, _T.DEPOSIT, amount='1', event_subtype=_S.DEPOSIT_TO_PROTOCOL,
+                asset=A_BTC, tx_ref=uncovered_tx, sequence_index=0,
+            ),
+            make_evm_event(
+                ts_uncovered, _T.RECEIVE, amount='1', event_subtype=_S.RECEIVE_WRAPPED,
+                asset=A_WETH, tx_ref=uncovered_tx, sequence_index=1,
+            ),
         ],
         price_map=lambda _asset, _to, _ts: Price(FVal('100')),
     )
@@ -2166,9 +2212,10 @@ def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHan
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=TS_2025_JAN),
     )
+    assert_preloaded_parity(database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN), summary)
     assert summary['totals']['num_events'] == 0
     assert summary['unruled_events_count'] == 1
-    assert summary['export_counts']['acquisitions_and_transfers'] == 3
+    assert summary['export_counts']['acquisitions_and_transfers'] == 7
     assert summary['applied_rules'] == [{
         'identifier': basis_transfer_rule_id,
         'scope': PnlRuleScope.DEFAULT.value,
@@ -2180,9 +2227,17 @@ def test_summary_basis_transfer_rule_attribution_and_non_masking(database: DBHan
         'count_cost_basis_pnl': False,
         'count_entire_amount_spend': False,
         'accounting_treatment': 'basis transfer',
-        'matched_events': 1,
+        'matched_events': 2,
         'pnl_impact': '0',
     }]
+
+    matched_filter = HistoryEventFilterQuery.make(
+        from_ts=ts_matched, to_ts=Timestamp(ts_matched + 10),
+    )
+    matched_summary = query_pnl_report_summary(database, matched_filter)
+    assert_preloaded_parity(database, matched_filter, matched_summary)
+    assert matched_summary['applied_rules'] == []
+    assert matched_summary['unruled_events_count'] == 0
 
     dai_summary = query_pnl_report_summary(
         database=database,
@@ -3459,8 +3514,21 @@ def test_summary_lineage_follows_only_fees_that_contributed_to_basis(
     report_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_USDC,))
     summary = query_pnl_report_summary(database, report_filter)
     assert summary['totals']['basis_removed'] == ('2' if capitalize_fees else '1')
+    # Balance issues on the fee asset do not affect the capitalized fee price.
+    assert summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.INVALID_EVENT_AMOUNT,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_ETH.identifier,
+        ts_start=swap_ts,
+        event_identifier=fee_id,
+    )
+    summary = query_pnl_report_summary(database, report_filter)
     assert summary['health']['open_data_issues'] == (
-        {'total': 1, 'by_kind': {IssueKind.NEGATIVE_BALANCE.value: 1}} if capitalize_fees else
+        {'total': 1, 'by_kind': {IssueKind.INVALID_EVENT_AMOUNT.value: 1}} if capitalize_fees else
         {'total': 0, 'by_kind': {}}
     )
 
@@ -4028,12 +4096,81 @@ def test_summary_cutoff_keeps_issues_on_reverse_dated_movement_dependencies(
         event_identifier=unrelated_id,
     )
     report_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, to_ts=TS_2025_JAN)
-    summary = query_pnl_report_summary(database, report_filter)
+    fetched_issue_rows: list[tuple[str, list[tuple[Any, ...]]]] = []
+
+    class _TracingCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params: Any = ()) -> Any:
+            result = self._inner.execute(sql, params)
+            if 'FROM data_issues' in sql and 'SELECT 1' not in sql:
+                rows = result.fetchall()
+                fetched_issue_rows.append((sql, rows))
+                return iter(rows)
+            return result
+
+        def __iter__(self) -> Any:
+            return iter(self._inner)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    with database.conn.read_ctx() as read_cursor:
+        summary = query_pnl_report_summary(
+            database, report_filter, cursor=_TracingCursor(read_cursor),  # type: ignore[arg-type]
+        )
     assert_preloaded_parity(database, report_filter, summary)
     assert summary['totals']['taxable_pnl'] == '500'
     assert summary['health']['open_data_issues'] == {
         'total': 1,
         'by_kind': {IssueKind.MISSING_COST_BASIS.value: 1},
+    }
+    # Post-cutoff lookup restricts non-incomplete-swap rows to known lineage IDs in SQL.
+    assert not any(
+        'ts_start <= ' in sql and 'event_identifier IS NOT NULL' in sql
+        for sql, _ in fetched_issue_rows
+    )
+    post_cutoff_queries = [
+        rows for sql, rows in fetched_issue_rows
+        if 'ts_start > ' in sql and 'event_identifier IN (' in sql
+    ]
+    assert len(post_cutoff_queries) == 1
+    assert all(row[1] != unrelated_id for row in post_cutoff_queries[0])
+
+    # Post-cutoff INCOMPLETE_SWAP anchored on an unrelated event still matches via `present_legs`,
+    # while an unrelated incomplete swap does not.
+    assert out_id is not None
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.INCOMPLETE_SWAP,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_BTC.identifier,
+        ts_start=out_ts,
+        event_identifier=unrelated_id,
+        payload_json=json.dumps({
+            'present_legs': [{'event_identifier': unrelated_id}, {'event_identifier': out_id}],
+        }),
+    )
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.INCOMPLETE_SWAP,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_USDC.identifier,
+        ts_start=out_ts,
+        event_identifier=unrelated_id + 999,
+        payload_json=json.dumps({'present_legs': [{'event_identifier': unrelated_id + 999}]}),
+    )
+    summary_with_swap = query_pnl_report_summary(database, report_filter)
+    assert_preloaded_parity(database, report_filter, summary_with_swap)
+    assert summary_with_swap['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {
+            IssueKind.INCOMPLETE_SWAP.value: 1,
+            IssueKind.MISSING_COST_BASIS.value: 1,
+        },
     }
 
 
@@ -4574,10 +4711,20 @@ def test_summary_priced_swap_excludes_outgoing_missing_cost_basis_and_keeps_rule
         ],
         price_map=price_map,
     )
-    usd_out_id = event_ids[3]
+    eth_out_id = event_ids[0]
     insert_data_issue(
         database=database,
         kind=IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_ETH.identifier,
+        ts_start=TS_2025_JAN,
+        event_identifier=eth_out_id,
+    )
+    usd_out_id = event_ids[3]
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.MISSING_PRICE,
         location=LOCATION_ETHEREUM,
         location_label=TEST_ADDR1,
         asset=A_USD.identifier,
@@ -4586,20 +4733,23 @@ def test_summary_priced_swap_excludes_outgoing_missing_cost_basis_and_keeps_rule
     )
 
     # DAI-only report covering later disposal: €50 PnL and 0 open issues (ETH missing_cost_basis
-    # affects only ETH disposal PnL, not DAI's swap-priced basis).
+    # and negative_balance affect only ETH, not DAI's complete €100 swap-priced basis).
     dai_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB, assets=(A_DAI,))
     dai_summary = query_pnl_report_summary(database, dai_filter)
     assert_preloaded_parity(database, dai_filter, dai_summary)
     assert dai_summary['totals']['taxable_pnl'] == '50'
     assert dai_summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
 
-    # Unfiltered report covering the ETH->DAI swap itself still surfaces ETH's missing_cost_basis.
+    # Unfiltered report covering the ETH->DAI swap itself still surfaces both ETH issues.
     swap_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, to_ts=TS_2025_JAN)
     swap_summary = query_pnl_report_summary(database, swap_filter)
     assert_preloaded_parity(database, swap_filter, swap_summary)
     assert swap_summary['health']['open_data_issues'] == {
-        'total': 1,
-        'by_kind': {IssueKind.MISSING_COST_BASIS.value: 1},
+        'total': 2,
+        'by_kind': {
+            IssueKind.MISSING_COST_BASIS.value: 1,
+            IssueKind.NEGATIVE_BALANCE.value: 1,
+        },
     }
 
     # Unpriced ETH->BTC swap missing ETH lots: BTC-only report surfaces only missing_price, not
@@ -4907,3 +5057,140 @@ def test_summary_step3_excludes_ignored_actions_in_sql(database: DBHandler) -> N
         unprocessed_from_ts=summary['health']['unprocessed_from_ts'],
     )
     assert summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+
+@pytest.mark.parametrize(
+    ('initial_counts_cost_basis', 'funded', 'expected_pnl', 'expected_disposals'),
+    [
+        (True, True, '-100', 1),
+        (True, False, '100', 1),
+        (False, True, '-100', 0),
+    ],
+)
+def test_summary_ordinary_spend_persists_counts_cost_basis_across_stale_rule_edits(
+        database: DBHandler,
+        initial_counts_cost_basis: bool,
+        funded: bool,
+        expected_pnl: str,
+        expected_disposals: int,
+) -> None:
+    """Editing an ordinary spend rule without rerunning cost basis must not flip the stale
+    lot-disposal preview count away from the materialized PnL calculation."""
+    add_nontaxable_receive_rule(database)
+    rule_id = add_accounting_rule(
+        database,
+        HistoryEventType.SPEND,
+        taxable=True,
+        count_cost_basis_pnl=initial_counts_cost_basis,
+        count_entire_amount_spend=not initial_counts_cost_basis,
+    )
+    events: list[HistoryBaseEntry] = [
+        *([make_evm_event(TS_2025_JAN, _T.RECEIVE, amount='100', asset=A_DAI)] if funded else []),
+        make_evm_event(TS_2025_FEB, _T.SPEND, amount='100', asset=A_DAI),
+    ]
+    run_cost_basis(
+        database=database,
+        events=events,
+        price_map={(A_DAI, TS_2025_JAN): 2, (A_DAI, TS_2025_FEB): 1},
+    )
+    DBAccountingRules(database).update_accounting_rule(
+        identifier=rule_id,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        counterparty=None,
+        rule=BaseEventSettings(
+            taxable=True,
+            count_cost_basis_pnl=not initial_counts_cost_basis,
+            count_entire_amount_spend=initial_counts_cost_basis,
+        ),
+        links={},
+    )
+    report_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB)
+    summary = query_pnl_report_summary(database, report_filter)
+    assert_preloaded_parity(
+        database,
+        report_filter,
+        summary,
+        unprocessed_from_ts=summary['health']['unprocessed_from_ts'],
+    )
+    assert summary['health']['stale'] is True
+    assert summary['totals']['taxable_pnl'] == expected_pnl
+    assert summary['export_counts']['lot_disposals'] == expected_disposals
+
+
+def test_summary_post_cutoff_pricing_dependency_restricts_issue_kinds(database: DBHandler) -> None:
+    """Across a cutoff, pricing dependencies on a reverse-dated swap only surface pricing issues,
+    never outgoing-asset balance/cost-basis issues."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+            ],
+        )
+
+    events_db = DBHistoryEvents(database)
+    ts_spend = Timestamp(TS_2025_JAN + 60)
+    with database.user_write() as write_cursor:
+        in_id = events_db.add_history_event(
+            write_cursor,
+            make_evm_event(TS_2025_JAN, _T.RECEIVE, amount='100', asset=A_DAI, location_label=TEST_ADDR2),  # noqa: E501
+        )
+        out_id = events_db.add_history_event(
+            write_cursor,
+            make_evm_event(
+                Timestamp(TS_2025_FEB + 60), _T.SPEND, amount='100',
+                asset=A_DAI, location_label=TEST_ADDR1,
+            ),
+        )
+        assert in_id is not None and out_id is not None
+        write_cursor.execute(
+            'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (out_id, in_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+        )
+
+    _, eth_out_id, _ = run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(ts_spend, _T.SPEND, amount='100', asset=A_DAI, location_label=TEST_ADDR2),  # noqa: E501
+            *make_swap_events(
+                TS_2025_FEB, spend=(A_ETH, '1'), receive=(A_DAI, '100'), location_label=TEST_ADDR1,
+            ),
+        ],
+        price_map={(A_DAI, ts_spend): FVal('1.5'), (A_ETH, TS_2025_FEB): 100, (A_DAI, TS_2025_FEB): 1},  # noqa: E501
+    )
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_ETH.identifier,
+        ts_start=TS_2025_FEB,
+        event_identifier=eth_out_id,
+    )
+    jan_dai_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, to_ts=ts_spend, assets=(A_DAI,))  # noqa: E501
+    summary = query_pnl_report_summary(database, jan_dai_filter)
+    assert_preloaded_parity(database, jan_dai_filter, summary)
+    assert summary['totals']['taxable_pnl'] == '50'
+    assert summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_ETH.identifier,
+        ts_start=TS_2025_FEB,
+        event_identifier=eth_out_id,
+    )
+    summary = query_pnl_report_summary(database, jan_dai_filter)
+    assert_preloaded_parity(database, jan_dai_filter, summary)
+    assert summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }

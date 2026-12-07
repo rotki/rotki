@@ -12,6 +12,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ACB_POOL_DEPLETED,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
+    BASIS_TRANSFER_IN_EVENT_ID,
     COUNTS_COST_BASIS,
     SWAP_OUT_EVENT_ID,
     BasisSource,
@@ -128,6 +129,12 @@ _RULE_IGNORED_ENTRY_TYPES: Final = frozenset((
     HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
     HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
 ))
+# Issue kinds on a swap's pricing-dependency event (outgoing leg or capitalized fee) that can
+# affect the price/value used to compute basis or proceeds.
+_PRICING_DEPENDENCY_ISSUE_KINDS: Final = frozenset((
+    IssueKind.MISSING_PRICE.value,
+    IssueKind.INVALID_EVENT_AMOUNT.value,
+))
 
 _FULL_COST_BASIS_COLUMNS: Final = (
     'cost_basis.event_identifier, history_events.group_identifier, '
@@ -184,12 +191,13 @@ class CostBasisEventRow(NamedTuple):
     swap_out_event_id: int | None = None
     counts_cost_basis: bool | None = None
     acb_source_event_ids: tuple[int, ...] | None = None
+    basis_transfer_in_event_id: int | None = None
 
 
-def _extract_swap_out_event_id(entry: Mapping[str, Any]) -> int | None:
-    raw_swap_out_id = entry.get(SWAP_OUT_EVENT_ID)
-    if isinstance(raw_swap_out_id, int) and not isinstance(raw_swap_out_id, bool):
-        return raw_swap_out_id
+def _extract_int_field(entry: Mapping[str, Any], key: str) -> int | None:
+    raw = entry.get(key)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
     return None
 
 
@@ -203,27 +211,32 @@ class _SpendMetadata(NamedTuple):
     swap_out_event_id: int | None
     basis_dependency_event_ids: tuple[int, ...]
     counts_cost_basis: bool | None
+    basis_transfer_in_event_id: int | None
 
 
 def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
-    if not raw_json:
-        return _SpendMetadata([], None, (), None)
-
-    lots: list[dict[str, Any]] = json.loads(raw_json)
-    if not lots:
-        return _SpendMetadata([], None, (), None)
+    if not raw_json or not (lots := json.loads(raw_json)):
+        return _SpendMetadata([], None, (), None, None)
 
     first = lots[0]
-    swap_out_event_id = _extract_swap_out_event_id(first)
+    swap_out_event_id = _extract_int_field(first, SWAP_OUT_EVENT_ID)
     dependency_event_ids = tuple(first.get(BASIS_DEPENDENCY_EVENT_IDS, ()))
     counts_cost_basis = _extract_counts_cost_basis(first)
+    basis_transfer_in_event_id = _extract_int_field(first, BASIS_TRANSFER_IN_EVENT_ID)
     if 'lot_id' not in first and (
-        SWAP_OUT_EVENT_ID in first or
+        swap_out_event_id is not None or
         BASIS_DEPENDENCY_EVENT_IDS in first or
-        COUNTS_COST_BASIS in first
+        counts_cost_basis is not None or
+        basis_transfer_in_event_id is not None
     ):
-        return _SpendMetadata(lots[1:], swap_out_event_id, dependency_event_ids, counts_cost_basis)
-    return _SpendMetadata(lots, swap_out_event_id, dependency_event_ids, counts_cost_basis)
+        lots = lots[1:]
+    return _SpendMetadata(
+        lots,
+        swap_out_event_id,
+        dependency_event_ids,
+        counts_cost_basis,
+        basis_transfer_in_event_id,
+    )
 
 
 class _ReceiveMetadata(NamedTuple):
@@ -243,7 +256,7 @@ def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
     raw_acb_sources = metadata.get(ACB_SOURCE_EVENT_IDS)
     return _ReceiveMetadata(
         basis_dependency_event_ids=tuple(metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
-        swap_out_event_id=_extract_swap_out_event_id(metadata),
+        swap_out_event_id=_extract_int_field(metadata, SWAP_OUT_EVENT_ID),
         acb_source_event_ids=None if raw_acb_sources is None else tuple(raw_acb_sources),
     )
 
@@ -282,12 +295,16 @@ def iter_cost_basis_event_rows(
     )
     for raw in cursor.execute(query_sql, bindings):
         if raw[12] == CostBasisDirection.SPEND.value:
-            lots_consumed, swap_out_event_id, basis_dependency_event_ids, counts_cost_basis = (
-                _parse_spend_lots(raw[16])
-            )
+            (
+                lots_consumed,
+                swap_out_event_id,
+                basis_dependency_event_ids,
+                counts_cost_basis,
+                basis_transfer_in_event_id,
+            ) = _parse_spend_lots(raw[16])
             acb_source_event_ids = None
         else:
-            lots_consumed, counts_cost_basis = [], None
+            lots_consumed, counts_cost_basis, basis_transfer_in_event_id = [], None, None
             basis_dependency_event_ids, swap_out_event_id, acb_source_event_ids = (
                 _parse_receive_fields(raw[16])
             )
@@ -323,6 +340,7 @@ def iter_cost_basis_event_rows(
             swap_out_event_id=swap_out_event_id,
             counts_cost_basis=counts_cost_basis,
             acb_source_event_ids=acb_source_event_ids,
+            basis_transfer_in_event_id=basis_transfer_in_event_id,
         )
 
 
@@ -499,8 +517,9 @@ def includes_lot_disposals(
 ) -> bool:
     """Whether a priced taxable spend row belongs in `lot_disposals.csv`.
 
-    When `counts_cost_basis` was persisted on the spend row (effective swap treatment), use it
-    directly. Otherwise, expense-only spends whose rule has `taxable=True`,
+    When `counts_cost_basis` was persisted on the spend row (effective spend treatment), use it
+    directly so stale summaries stay consistent with materialized PnL while rule edits await
+    reprocessing. Otherwise, expense-only spends whose rule has `taxable=True`,
     `count_cost_basis_pnl=False`, and `count_entire_amount_spend=True` are excluded unless
     swap-fee pricing overrode them.
     """
@@ -614,6 +633,7 @@ class _SummaryRow(NamedTuple):
     swap_out_event_id: int | None = None
     counts_cost_basis: bool | None = None
     acb_source_event_ids: tuple[int, ...] | None = None
+    basis_transfer_in_event_id: int | None = None
 
 
 class _OpenIssueRow(NamedTuple):
@@ -623,7 +643,6 @@ class _OpenIssueRow(NamedTuple):
     protocol: str
     asset: str
     event_identifier: int | None
-    ts_start: TimestampMS
     related_event_ids: tuple[int, ...] = ()
 
 
@@ -705,7 +724,7 @@ def _iter_summary_rows(
                 r.lots_consumed, r.proceeds, r.realized_pnl, r.taxfree_pnl, r.basis_removed,
                 r.is_taxable, r.entry_type, r.event_type, r.event_subtype, r.amount,
                 r.counterparty, r.basis_dependency_event_ids, r.row_id, r.swap_out_event_id,
-                r.counts_cost_basis, r.acb_source_event_ids,
+                r.counts_cost_basis, r.acb_source_event_ids, r.basis_transfer_in_event_id,
             )
         return
 
@@ -926,38 +945,30 @@ def _count_open_data_issues(
     )
     cutoff = evaluated_through_ts_ms(filter_query) if filter_query.and_op else None
     if cutoff is not None:
-        issue_clauses.append(
-            '(ts_start <= ? OR event_identifier IS NOT NULL)' if has_lineage else 'ts_start <= ?',
-        )
+        issue_clauses.append('ts_start <= ?')
         issue_bindings.append(cutoff)
 
-    open_issues: list[_OpenIssueRow] = []
-    later_event_issues: list[_OpenIssueRow] = []
-    for (
-        kind, location, location_label, protocol, asset, event_identifier, ts_start, payload_json,
-    ) in read_cursor.execute(
-        'SELECT kind, location, location_label, protocol, asset, event_identifier, ts_start, '
-        'CASE WHEN kind = ? THEN payload_json END '
-        f'FROM data_issues WHERE {" AND ".join(issue_clauses)}',
-        [IssueKind.INCOMPLETE_SWAP.value, *issue_bindings],
-    ):
-        issue = _OpenIssueRow(
+    open_issues = [
+        _OpenIssueRow(
             kind=kind,
             location=location,
             location_label=location_label,
             protocol=protocol,
             asset=asset,
             event_identifier=event_identifier,
-            ts_start=ts_start,
             related_event_ids=_parse_incomplete_swap_leg_ids(payload_json),
         )
-        if cutoff is not None and issue.ts_start > cutoff:
-            later_event_issues.append(issue)
-        else:
-            open_issues.append(issue)
+        for (
+            kind, location, location_label, protocol, asset, event_identifier, payload_json,
+        ) in read_cursor.execute(
+            'SELECT kind, location, location_label, protocol, asset, event_identifier, '
+            'CASE WHEN kind = ? THEN payload_json END '
+            f'FROM data_issues WHERE {" AND ".join(issue_clauses)}',
+            [IssueKind.INCOMPLETE_SWAP.value, *issue_bindings],
+        )
+    ]
 
     issues_by_kind: defaultdict[str, int] = defaultdict(int)
-    open_issues_total = 0
 
     def record_bucket_matches(
             issues: Sequence[_OpenIssueRow],
@@ -966,14 +977,13 @@ def _count_open_data_issues(
             event_ids: set[int] | None = None,
             pricing_event_ids: set[int] | None = None,
     ) -> list[_OpenIssueRow]:
-        nonlocal open_issues_total
         remaining: list[_OpenIssueRow] = []
         for issue in issues:
             if (
                 (event_ids is not None and _issue_matches_event_ids(issue, event_ids)) or
                 (
                     pricing_event_ids is not None and
-                    issue.kind != IssueKind.MISSING_COST_BASIS.value and
+                    issue.kind in _PRICING_DEPENDENCY_ISSUE_KINDS and
                     _issue_matches_event_ids(issue, pricing_event_ids)
                 ) or
                 _matches_active_bucket(
@@ -986,13 +996,23 @@ def _count_open_data_issues(
                 )
             ):
                 issues_by_kind[issue.kind] += 1
-                open_issues_total += 1
             else:
                 remaining.append(issue)
         return remaining
 
     unmatched = record_bucket_matches(open_issues, active_buckets, active_bucket_prefixes)
-    if has_lineage and (unmatched or later_event_issues):
+    check_post_cutoff = (
+        cutoff is not None and
+        has_lineage and (
+            bool(unmatched) or
+            read_cursor.execute(
+                f'SELECT 1 FROM data_issues WHERE state IN ({open_state_placeholders}) '
+                'AND ts_start > ? AND (event_identifier IS NOT NULL OR kind = ?) LIMIT 1',
+                [*OPEN_ISSUE_STATES, cutoff, IssueKind.INCOMPLETE_SWAP.value],
+            ).fetchone() is not None
+        )
+    )
+    if has_lineage and (unmatched or check_post_cutoff):
         lineage_buckets, lineage_prefixes, lineage_event_ids, lineage_pricing_ids = (
             _load_lot_lineage(
                 read_cursor=read_cursor,
@@ -1003,27 +1023,52 @@ def _count_open_data_issues(
                 is_acb=is_acb,
             )
         )
-        unmatched = record_bucket_matches(
-            issues=unmatched,
-            buckets=lineage_buckets,
-            prefixes=lineage_prefixes,
-            event_ids=lineage_event_ids,
-            pricing_event_ids=lineage_pricing_ids,
-        )
-        # A reverse-dated matched movement can fund an in-period disposal from a
-        # later event. Only exact dependencies, not bucket matches, cross the cutoff.
-        for issue in later_event_issues:
-            if (
-                _issue_matches_event_ids(issue, lineage_event_ids) or (
-                    issue.kind != IssueKind.MISSING_COST_BASIS.value and
-                    _issue_matches_event_ids(issue, lineage_pricing_ids)
-                )
+        if unmatched:
+            unmatched = record_bucket_matches(
+                issues=unmatched,
+                buckets=lineage_buckets,
+                prefixes=lineage_prefixes,
+                event_ids=lineage_event_ids,
+                pricing_event_ids=lineage_pricing_ids,
+            )
+        # A reverse-dated matched movement can fund an in-period disposal from a later event.
+        # Only exact dependencies, not bucket matches, cross the cutoff; restrict the SQL lookup
+        # to those dependency IDs (plus incomplete swaps checked via `present_legs`).
+        if check_post_cutoff:
+            assert cutoff is not None
+            for chunk, placeholders in get_query_chunks(
+                data=sorted(lineage_event_ids | lineage_pricing_ids),
             ):
-                issues_by_kind[issue.kind] += 1
-                open_issues_total += 1
+                for kind, event_identifier in read_cursor.execute(
+                    'SELECT kind, event_identifier FROM data_issues '
+                    f'WHERE state IN ({open_state_placeholders}) AND ts_start > ? '
+                    f'AND kind != ? AND event_identifier IN ({placeholders})',
+                    [*OPEN_ISSUE_STATES, cutoff, IssueKind.INCOMPLETE_SWAP.value, *chunk],
+                ):
+                    if (
+                        event_identifier in lineage_event_ids or (
+                            kind in _PRICING_DEPENDENCY_ISSUE_KINDS and
+                            event_identifier in lineage_pricing_ids
+                        )
+                    ):
+                        issues_by_kind[kind] += 1
+            if lineage_event_ids:
+                for event_identifier, payload_json in read_cursor.execute(
+                    'SELECT event_identifier, payload_json FROM data_issues '
+                    f'WHERE kind = ? AND state IN ({open_state_placeholders}) AND ts_start > ?',
+                    [IssueKind.INCOMPLETE_SWAP.value, *OPEN_ISSUE_STATES, cutoff],
+                ):
+                    if (
+                        event_identifier in lineage_event_ids or
+                        any(
+                            leg_id in lineage_event_ids
+                            for leg_id in _parse_incomplete_swap_leg_ids(payload_json)
+                        )
+                    ):
+                        issues_by_kind[IssueKind.INCOMPLETE_SWAP.value] += 1
 
     if len(unmatched) == 0:
-        return open_issues_total, dict(issues_by_kind)
+        return sum(issues_by_kind.values()), dict(issues_by_kind)
 
     candidate_event_ids = list({
         event_id
@@ -1053,12 +1098,11 @@ def _count_open_data_issues(
     for issue in unmatched:
         if _issue_matches_event_ids(issue, matched_event_ids):
             issues_by_kind[issue.kind] += 1
-            open_issues_total += 1
         else:
             still_unmatched.append(issue)
 
     if len(still_unmatched) == 0:
-        return open_issues_total, dict(issues_by_kind)
+        return sum(issues_by_kind.values()), dict(issues_by_kind)
 
     # Collect buckets from unmaterialized filtered history_events using the same bucket effects
     # as the cost-basis pass so blocked buckets (including transfer destinations) surface issues.
@@ -1107,7 +1151,7 @@ def _count_open_data_issues(
         )
     ]
     if len(unmaterialized_event_ids) == 0:
-        return open_issues_total, dict(issues_by_kind)
+        return sum(issues_by_kind.values()), dict(issues_by_kind)
 
     history = DBHistoryEvents(database)
     fallback_buckets: set[tuple[str, str, str, str]] = set()
@@ -1152,7 +1196,7 @@ def _count_open_data_issues(
                 fallback_bucket_prefixes.add((event.location, label, CPT_ETH2))
 
     record_bucket_matches(still_unmatched, fallback_buckets, fallback_bucket_prefixes)
-    return open_issues_total, dict(issues_by_kind)
+    return sum(issues_by_kind.values()), dict(issues_by_kind)
 
 
 @dataclass
@@ -1210,20 +1254,26 @@ class _SummaryAggregator:
         basis_dependency_event_ids: tuple[int, ...] = ()
         swap_out_event_id = row.swap_out_event_id
         counts_cost_basis = row.counts_cost_basis
+        basis_transfer_in_event_id = row.basis_transfer_in_event_id
         if row.direction == CostBasisDirection.SPEND.value:
             if isinstance(row.lots_consumed_or_json, list):
                 consumed_lots = row.lots_consumed_or_json
                 basis_dependency_event_ids = row.basis_dependency_event_ids
                 if swap_out_event_id is None and consumed_lots:
-                    swap_out_event_id = _extract_swap_out_event_id(consumed_lots[0])
+                    swap_out_event_id = _extract_int_field(consumed_lots[0], SWAP_OUT_EVENT_ID)
                 if counts_cost_basis is None and consumed_lots:
                     counts_cost_basis = _extract_counts_cost_basis(consumed_lots[0])
+                if basis_transfer_in_event_id is None and consumed_lots:
+                    basis_transfer_in_event_id = _extract_int_field(
+                        consumed_lots[0], BASIS_TRANSFER_IN_EVENT_ID,
+                    )
             elif row.lots_consumed_or_json:
                 (
                     consumed_lots,
                     swap_out_event_id,
                     basis_dependency_event_ids,
                     counts_cost_basis,
+                    basis_transfer_in_event_id,
                 ) = _parse_spend_lots(row.lots_consumed_or_json)
             if basis_dependency_event_ids:
                 self.pricing_dependency_event_ids.update(basis_dependency_event_ids)
@@ -1269,6 +1319,10 @@ class _SummaryAggregator:
         is_paired_swap_receive = (
             row.direction == CostBasisDirection.RECEIVE.value and swap_out_event_id is not None
         )
+        is_paired_basis_transfer_spend = (
+            row.direction == CostBasisDirection.SPEND.value and
+            basis_transfer_in_event_id is not None
+        )
         rule_info = (
             None if _ignores_accounting_rule(row)
             else rules.resolve_info(
@@ -1285,6 +1339,7 @@ class _SummaryAggregator:
                 rule_info=rule_info,
                 is_paired_swap_receive=is_paired_swap_receive,
                 is_paired_swap_fee=is_paired_swap_fee,
+                is_paired_basis_transfer_spend=is_paired_basis_transfer_spend,
             )
             return
 
@@ -1306,6 +1361,7 @@ class _SummaryAggregator:
             *,
             is_paired_swap_receive: bool,
             is_paired_swap_fee: bool,
+            is_paired_basis_transfer_spend: bool,
     ) -> None:
         self.acquisitions_and_transfers_count += 1
         if not self._can_attribute_rule(row):
@@ -1319,6 +1375,7 @@ class _SummaryAggregator:
         )
         is_basis_transfer_spend = (
             transfer_spend and
+            is_paired_basis_transfer_spend and
             rule_info is not None and
             rule_info.rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
         )

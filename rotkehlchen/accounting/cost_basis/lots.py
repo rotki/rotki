@@ -42,9 +42,12 @@ ACB_SOURCE_EVENT_IDS: Final = 'acb_source_event_ids'
 # Stored on paired swap receive metadata and on the first spend-list entry for a swap fee,
 # even when the fee consumes no lots.
 SWAP_OUT_EVENT_ID: Final = 'swap_out_event_id'
-# Stored on the first spend-list entry for a swap spend whose effective treatment counts
-# cost basis, even when it consumes no lots.
+# Stored on the first spend-list entry for a taxable spend to record whether its effective
+# treatment counts cost-basis PnL, even when it consumes no lots.
 COUNTS_COST_BASIS: Final = 'counts_cost_basis'
+# Stored on the first spend-list entry when a BASIS_TRANSFER rule pairs the spend with its
+# receiving leg, even when it consumes no lots.
+BASIS_TRANSFER_IN_EVENT_ID: Final = 'basis_transfer_in_event_id'
 
 
 class BasisSource(StrEnum):
