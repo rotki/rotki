@@ -37,6 +37,7 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.history_events import (
     HISTORY_EVENT_BULK_BATCH_SIZES,
     HISTORY_EVENT_CUSTOMIZED_LOOKUP_SQL_BY_SIZE,
+    HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE,
     HISTORY_EVENT_INSERT_CHUNK_SIZE,
     HISTORY_EVENT_INSERT_SQL_BY_SIZE,
     HISTORY_EVENT_LOOKUP_SQL_BY_SIZE,
@@ -3564,12 +3565,140 @@ def test_add_history_events_cross_chunk_duplicates_and_bounded_memory(
     assert peak_bytes < 2 * 1024 * 1024, f'Peak allocation too high: {peak_bytes} bytes'
 
 
+def test_add_history_events_scopes_ignored_asset_lookup_to_chunk(database: DBHandler) -> None:
+    """add_history_events must query only the distinct assets present in each chunk via the
+    (name, value) index with fixed SQL batch shapes instead of scanning all ignored assets."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        write_cursor.executemany(
+            'INSERT OR IGNORE INTO multisettings(name, value) VALUES(?, ?)',
+            [('ignored_asset', f'SPAM_ASSET_{idx}') for idx in range(500)],
+        )
+        database.add_to_ignored_assets(write_cursor=write_cursor, asset=A_DAI)
+        database.add_to_ignored_assets(write_cursor=write_cursor, asset=A_USDC)
+
+        # Verify SQLite uses the (name, value) index for the scoped lookup.
+        for size in (1, 4):
+            plan = ' '.join(
+                str(row[-1])
+                for row in write_cursor.execute(
+                    f'EXPLAIN QUERY PLAN {HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE[size]}',
+                    [A_ETH.identifier] * size,
+                ).fetchall()
+            )
+            assert 'SEARCH multisettings USING COVERING INDEX' in plan
+            assert 'name=?' in plan
+            assert 'value' in plan
+
+    multisettings_queries: list[tuple[str, tuple[Any, ...]]] = []
+
+    class RecordingCursor:
+        def __init__(self, cursor: Any) -> None:
+            self._cursor = cursor
+
+        def execute(self, sql: str, params: Any = (), *args: Any, **kwargs: Any) -> Any:
+            if 'multisettings' in sql:
+                multisettings_queries.append((sql, tuple(params)))
+            return self._cursor.execute(sql, params, *args, **kwargs)
+
+        def __iter__(self) -> Any:
+            return iter(self._cursor)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._cursor, name)
+
+    base_ts = 1700000000000
+    single_event = HistoryEvent(
+        group_identifier='scoped-single',
+        sequence_index=0,
+        timestamp=TimestampMS(base_ts),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+    )
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(
+            write_cursor=RecordingCursor(write_cursor),  # type: ignore[arg-type]
+            history=[single_event],
+        ) == 1
+
+    assert multisettings_queries == [
+        (HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE[1], (A_ETH.identifier,)),
+    ]
+
+    # Multi-chunk write: chunk 1 has repeated A_ETH + A_DAI (2 distinct),
+    # chunk 2 has A_BTC + A_USDC + A_USDT (3 distinct -> fixed batches of 2 and 1).
+    multisettings_queries.clear()
+    chunk1_events = [
+        HistoryEvent(
+            group_identifier=f'scoped-c1-{idx}',
+            sequence_index=0,
+            timestamp=TimestampMS(base_ts + (idx + 1) * 1000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_DAI if idx % 2 == 0 else A_ETH,
+            amount=ONE,
+        )
+        for idx in range(HISTORY_EVENT_INSERT_CHUNK_SIZE)
+    ]
+    chunk2_assets = (A_BTC, A_USDC, A_USDT, A_BTC)
+    chunk2_events = [
+        HistoryEvent(
+            group_identifier=f'scoped-c2-{idx}',
+            sequence_index=0,
+            timestamp=TimestampMS(base_ts + (HISTORY_EVENT_INSERT_CHUNK_SIZE + idx + 1) * 1000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=asset,
+            amount=ONE,
+        )
+        for idx, asset in enumerate(chunk2_assets)
+    ]
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(
+            write_cursor=RecordingCursor(write_cursor),  # type: ignore[arg-type]
+            history=[*chunk1_events, *chunk2_events],
+        ) == len(chunk1_events) + len(chunk2_events)
+
+    # Chunk 1 issues 1 query of size 2; chunk 2 issues 2 queries of sizes 2 and 1.
+    assert [sql for sql, _ in multisettings_queries] == [
+        HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE[2],
+        HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE[2],
+        HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE[1],
+    ]
+    assert set(multisettings_queries[0][1]) == {A_ETH.identifier, A_DAI.identifier}
+    assert set(multisettings_queries[1][1]) | set(multisettings_queries[2][1]) == {
+        A_BTC.identifier,
+        A_USDC.identifier,
+        A_USDT.identifier,
+    }
+
+    with database.conn.read_ctx() as cursor:
+        rows = cursor.execute(
+            'SELECT asset, ignored FROM history_events '
+            "WHERE group_identifier IN ('scoped-c1-0', 'scoped-c1-1', 'scoped-c2-0', "
+            "'scoped-c2-1', 'scoped-c2-2') ORDER BY timestamp",
+        ).fetchall()
+    assert rows == [
+        (A_DAI.identifier, 1),
+        (A_ETH.identifier, 0),
+        (A_BTC.identifier, 0),
+        (A_USDC.identifier, 1),
+        (A_USDT.identifier, 0),
+    ]
+
+
 def test_add_history_events_bounds_sql_statement_shapes(database: DBHandler) -> None:
     """Varying batch sizes must reuse a small, fixed set of SQL statement shapes so SQLite's
     per-connection statement cache does not grow unboundedly across resyncs."""
     events_db = DBHistoryEvents(database)
     base_ts = 1700000000000
     max_batch = HISTORY_EVENT_INSERT_CHUNK_SIZE + 50
+    assets_cycle = (A_ETH, A_BTC, A_DAI, A_USDC, A_USDT, A_WBTC, A_BCH)
     all_events = [
         HistoryEvent(
             group_identifier=f'shape_event_{idx}',
@@ -3578,7 +3707,7 @@ def test_add_history_events_bounds_sql_statement_shapes(database: DBHandler) -> 
             location=LOCATION_KRAKEN,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.NONE,
-            asset=A_ETH,
+            asset=assets_cycle[idx % len(assets_cycle)],
             amount=ONE,
             notes=f'event {idx}',
         )
@@ -3630,7 +3759,7 @@ def test_add_history_events_bounds_sql_statement_shapes(database: DBHandler) -> 
                     location=LOCATION_KRAKEN,
                     event_type=HistoryEventType.RECEIVE,
                     event_subtype=HistoryEventSubType.NONE,
-                    asset=A_ETH,
+                    asset=assets_cycle[idx % len(assets_cycle)],
                     amount=ONE,
                     notes=f'updated {size} {idx}',
                 )
@@ -3651,13 +3780,20 @@ def test_add_history_events_bounds_sql_statement_shapes(database: DBHandler) -> 
         s for s in seen_sql
         if s.startswith('SELECT parent_identifier FROM history_events_mappings')
     }
+    ignored_assets_sqls = {
+        s for s in seen_sql
+        if 'multisettings' in s
+    }
 
     assert len(insert_sqls) > 0
     assert len(lookup_sqls) > 0
     assert len(customized_sqls) > 0
+    assert len(ignored_assets_sqls) > 0
     assert insert_sqls <= set(HISTORY_EVENT_INSERT_SQL_BY_SIZE.values())
     assert lookup_sqls <= set(HISTORY_EVENT_LOOKUP_SQL_BY_SIZE.values())
     assert customized_sqls <= set(HISTORY_EVENT_CUSTOMIZED_LOOKUP_SQL_BY_SIZE.values())
+    assert ignored_assets_sqls <= set(HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE.values())
     assert len(insert_sqls) <= len(HISTORY_EVENT_BULK_BATCH_SIZES)
     assert len(lookup_sqls) <= len(HISTORY_EVENT_BULK_BATCH_SIZES)
     assert len(customized_sqls) <= len(HISTORY_EVENT_BULK_BATCH_SIZES)
+    assert len(ignored_assets_sqls) <= len(HISTORY_EVENT_BULK_BATCH_SIZES)
