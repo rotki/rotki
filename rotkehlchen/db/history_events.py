@@ -1057,9 +1057,15 @@ class DBHistoryEvents:
         if not history:
             return 0
 
-        # Load the ignored-asset set once for the whole batch (the call is cached) so each event
-        # insert/update avoids a per-event correlated subquery to compute its `ignored` flag.
-        ignored_assets = self.db.get_ignored_asset_ids(cursor=write_cursor)
+        # Load the ignored-asset set directly through the write cursor once per batch so each
+        # event insert/update avoids a per-event correlated subquery while reading the current
+        # transactional `multisettings` state instead of the read cache.
+        ignored_assets = {
+            row[0]
+            for row in write_cursor.execute(
+                "SELECT value FROM multisettings WHERE name='ignored_asset'",
+            )
+        }
         accounting_enabled = is_accounting_update_enabled()
 
         inserted_count = 0

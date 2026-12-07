@@ -3151,6 +3151,71 @@ def test_add_history_events_ignored_assets_inline_and_update(database: DBHandler
         ).fetchall() == [(A_ETH.identifier, 0), (A_DAI.identifier, 1)]
 
 
+def test_add_history_events_ignores_stale_ignored_assets_cache(database: DBHandler) -> None:
+    """add_history_events reads ignored assets directly from write_cursor rather than the
+    DBHandler read cache, so a stale cache entry cannot flip persisted ignored flags on
+    resync or omit the flag on new inserts."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor=write_cursor, asset=A_DAI)
+
+    existing_dai_event = HistoryEvent(
+        group_identifier='stale-cache-group',
+        sequence_index=0,
+        timestamp=TimestampMS(1700000100000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_DAI,
+        amount=ONE,
+    )
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[existing_dai_event],
+        ) == 1
+
+    # Simulate a concurrent reader publishing a pre-commit snapshot into the read cache
+    # after add_to_ignored_assets() committed.
+    database._ignored_asset_ids_cache[False] = set()
+
+    # Resyncing the unchanged event must preserve ignored=1 and not treat it as modified.
+    with (
+        patch.object(events_db, '_mark_events_modified') as mock_mark_modified,
+        database.user_write() as write_cursor,
+    ):
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[existing_dai_event],
+            update_existing=True,
+        ) == 0
+    assert mock_mark_modified.call_count == 0
+
+    # A new event for the ignored asset must also be inserted with ignored=1.
+    new_dai_event = HistoryEvent(
+        group_identifier='stale-cache-group',
+        sequence_index=1,
+        timestamp=TimestampMS(1700000200000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_DAI,
+        amount=ONE,
+    )
+    with database.user_write() as write_cursor:
+        assert events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[new_dai_event],
+        ) == 1
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT sequence_index, ignored FROM history_events '
+            'WHERE group_identifier=? ORDER BY sequence_index',
+            ('stale-cache-group',),
+        ).fetchall() == [(0, 1), (1, 1)]
+
+
 def test_add_history_events_update_existing_customized_unchanged_and_secondary(
         database: DBHandler,
 ) -> None:
