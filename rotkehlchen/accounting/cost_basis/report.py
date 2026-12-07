@@ -12,6 +12,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ACB_POOL_DEPLETED,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
+    COUNTS_COST_BASIS,
     SWAP_OUT_EVENT_ID,
     BasisSource,
     CostBasisDirection,
@@ -181,6 +182,8 @@ class CostBasisEventRow(NamedTuple):
     basis_dependency_event_ids: tuple[int, ...] = ()
     row_id: int = 0
     swap_out_event_id: int | None = None
+    counts_cost_basis: bool | None = None
+    acb_source_event_ids: tuple[int, ...] | None = None
 
 
 def _extract_swap_out_event_id(entry: Mapping[str, Any]) -> int | None:
@@ -190,38 +193,59 @@ def _extract_swap_out_event_id(entry: Mapping[str, Any]) -> int | None:
     return None
 
 
+def _extract_counts_cost_basis(entry: Mapping[str, Any]) -> bool | None:
+    raw = entry.get(COUNTS_COST_BASIS)
+    return raw if isinstance(raw, bool) else None
+
+
 class _SpendMetadata(NamedTuple):
     lots: list[dict[str, Any]]
     swap_out_event_id: int | None
     basis_dependency_event_ids: tuple[int, ...]
+    counts_cost_basis: bool | None
 
 
 def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
     if not raw_json:
-        return _SpendMetadata([], None, ())
+        return _SpendMetadata([], None, (), None)
 
     lots: list[dict[str, Any]] = json.loads(raw_json)
     if not lots:
-        return _SpendMetadata([], None, ())
+        return _SpendMetadata([], None, (), None)
 
     first = lots[0]
     swap_out_event_id = _extract_swap_out_event_id(first)
     dependency_event_ids = tuple(first.get(BASIS_DEPENDENCY_EVENT_IDS, ()))
+    counts_cost_basis = _extract_counts_cost_basis(first)
     if 'lot_id' not in first and (
-        SWAP_OUT_EVENT_ID in first or BASIS_DEPENDENCY_EVENT_IDS in first
+        SWAP_OUT_EVENT_ID in first or
+        BASIS_DEPENDENCY_EVENT_IDS in first or
+        COUNTS_COST_BASIS in first
     ):
-        return _SpendMetadata(lots[1:], swap_out_event_id, dependency_event_ids)
-    return _SpendMetadata(lots, swap_out_event_id, dependency_event_ids)
+        return _SpendMetadata(lots[1:], swap_out_event_id, dependency_event_ids, counts_cost_basis)
+    return _SpendMetadata(lots, swap_out_event_id, dependency_event_ids, counts_cost_basis)
 
 
-def _parse_receive_metadata(raw_json: str | None) -> dict[str, list[int]]:
+class _ReceiveMetadata(NamedTuple):
+    basis_dependency_event_ids: tuple[int, ...]
+    swap_out_event_id: int | None
+    acb_source_event_ids: tuple[int, ...] | None
+
+
+def _parse_receive_metadata(raw_json: str | None) -> dict[str, Any]:
     if raw_json and isinstance(metadata := json.loads(raw_json), dict):
         return metadata
     return {}
 
 
-def _parse_basis_dependency_event_ids(raw_json: str | None) -> tuple[int, ...]:
-    return tuple(_parse_receive_metadata(raw_json).get(BASIS_DEPENDENCY_EVENT_IDS, ()))
+def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
+    metadata = _parse_receive_metadata(raw_json)
+    raw_acb_sources = metadata.get(ACB_SOURCE_EVENT_IDS)
+    return _ReceiveMetadata(
+        basis_dependency_event_ids=tuple(metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
+        swap_out_event_id=_extract_swap_out_event_id(metadata),
+        acb_source_event_ids=None if raw_acb_sources is None else tuple(raw_acb_sources),
+    )
 
 
 def _build_cost_basis_rows_query(
@@ -258,12 +282,15 @@ def iter_cost_basis_event_rows(
     )
     for raw in cursor.execute(query_sql, bindings):
         if raw[12] == CostBasisDirection.SPEND.value:
-            lots_consumed, swap_out_event_id, basis_dependency_event_ids = _parse_spend_lots(
-                raw[16],
+            lots_consumed, swap_out_event_id, basis_dependency_event_ids, counts_cost_basis = (
+                _parse_spend_lots(raw[16])
             )
+            acb_source_event_ids = None
         else:
-            lots_consumed, swap_out_event_id = [], None
-            basis_dependency_event_ids = _parse_basis_dependency_event_ids(raw[16])
+            lots_consumed, counts_cost_basis = [], None
+            basis_dependency_event_ids, swap_out_event_id, acb_source_event_ids = (
+                _parse_receive_fields(raw[16])
+            )
         yield CostBasisEventRow(
             event_identifier=raw[0],
             group_identifier=raw[1],
@@ -294,6 +321,8 @@ def iter_cost_basis_event_rows(
             basis_dependency_event_ids=basis_dependency_event_ids,
             row_id=raw[26],
             swap_out_event_id=swap_out_event_id,
+            counts_cost_basis=counts_cost_basis,
+            acb_source_event_ids=acb_source_event_ids,
         )
 
 
@@ -468,14 +497,18 @@ def includes_lot_disposals(
         basis_removed: FVal | str | None = None,  # pylint: disable=unused-argument
         *,
         is_swap_fee_override: bool = False,
+        counts_cost_basis: bool | None = None,
 ) -> bool:
     """Whether a priced taxable spend row belongs in `lot_disposals.csv`.
 
-    Expense-only spends whose rule has `count_cost_basis_pnl=False` realize exact
-    `realized_pnl = -proceeds` and `taxfree_pnl = 0` (just like fiat fees) and are excluded
+    When `counts_cost_basis` was persisted on the spend row (effective swap treatment), use it
+    directly. Otherwise, expense-only spends whose rule has `count_cost_basis_pnl=False` realize
+    exact `realized_pnl = -proceeds` and `taxfree_pnl = 0` (just like fiat fees) and are excluded
     unless swap-fee pricing overrode them. Checking the exact un-overridden invariant avoids
     false negatives from `Decimal` cancellation residuals on repeating-decimal basis/rates.
     """
+    if counts_cost_basis is not None:
+        return counts_cost_basis and proceeds is not None and realized_pnl is not None
     if rule is None or rule.count_cost_basis_pnl or is_swap_fee_override:
         return True
     if proceeds is None or realized_pnl is None:
@@ -588,6 +621,8 @@ class _SummaryRow(NamedTuple):
     basis_dependency_event_ids: tuple[int, ...] = ()
     row_id: int = 0
     swap_out_event_id: int | None = None
+    counts_cost_basis: bool | None = None
+    acb_source_event_ids: tuple[int, ...] | None = None
 
 
 class _OpenIssueRow(NamedTuple):
@@ -663,6 +698,7 @@ def _iter_summary_rows(
                 r.proceeds, r.realized_pnl, r.taxfree_pnl, r.basis_removed, r.is_taxable,
                 r.entry_type, r.event_type, r.event_subtype, r.amount, r.counterparty,
                 r.basis_dependency_event_ids, r.row_id, r.swap_out_event_id,
+                r.counts_cost_basis, r.acb_source_event_ids,
             )
         return
 
@@ -782,9 +818,10 @@ def _load_lot_lineage(
         consumed_lot_event_ids: set[int],
         acb_spends: Mapping[Bucket, set[int]],
         acb_source_event_ids: set[int],
+        pricing_dependency_event_ids: set[int],
         *,
         is_acb: bool,
-) -> tuple[set[tuple[str, str, str, str]], set[tuple[str, str, str]], set[int]]:
+) -> tuple[set[tuple[str, str, str, str]], set[tuple[str, str, str]], set[int], set[int]]:
     """Load the events and buckets that contributed to consumed lots and ACB pools."""
     pending_event_ids = set(consumed_lot_event_ids)
     visited_event_ids: set[int] = set()
@@ -792,6 +829,7 @@ def _load_lot_lineage(
     visited_acb_out_ids: set[int] = set()
     pending_acb_spends: defaultdict[Bucket, set[int]] = defaultdict(set, acb_spends)
     visited_acb_spends: set[int] = set()
+    pricing_event_ids = set(pricing_dependency_event_ids)
     buckets: set[tuple[str, str, str, str]] = set()
     prefixes: set[tuple[str, str, str]] = set()
 
@@ -802,7 +840,10 @@ def _load_lot_lineage(
     ) -> None:
         metadata = _parse_receive_metadata(lots_json)
         deps = metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())
-        pending_event_ids.update(deps)
+        if basis_source == BasisSource.TRANSFER_IN.value:
+            pending_event_ids.update(deps)
+        else:
+            pricing_event_ids.update(deps)
         if is_acb:
             if (sources := metadata.get(ACB_SOURCE_EVENT_IDS)) is not None:
                 pending_acb_out_ids.update(sources)
@@ -849,7 +890,7 @@ def _load_lot_lineage(
                 ):
                     pending_acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
 
-    return buckets, prefixes, visited_event_ids | visited_acb_out_ids
+    return buckets, prefixes, visited_event_ids | visited_acb_out_ids, pricing_event_ids
 
 
 def _count_open_data_issues(
@@ -862,6 +903,7 @@ def _count_open_data_issues(
         consumed_lot_event_ids: set[int],
         acb_spends: Mapping[Bucket, set[int]],
         acb_source_event_ids: set[int],
+        pricing_dependency_event_ids: set[int],
         *,
         is_acb: bool,
         treat_eth2_as_eth: bool,
@@ -871,7 +913,10 @@ def _count_open_data_issues(
     open_state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
     issue_clauses = [f'state IN ({open_state_placeholders})']
     issue_bindings: list[Any] = [*OPEN_ISSUE_STATES]
-    has_lineage = bool(consumed_lot_event_ids or acb_spends or acb_source_event_ids)
+    has_lineage = bool(
+        consumed_lot_event_ids or acb_spends or acb_source_event_ids or
+        pricing_dependency_event_ids,
+    )
     cutoff = evaluated_through_ts_ms(filter_query) if filter_query.and_op else None
     if cutoff is not None:
         issue_clauses.append(
@@ -912,12 +957,18 @@ def _count_open_data_issues(
             buckets: set[tuple[str, str, str, str]],
             prefixes: set[tuple[str, str, str]],
             event_ids: set[int] | None = None,
+            pricing_event_ids: set[int] | None = None,
     ) -> list[_OpenIssueRow]:
         nonlocal open_issues_total
         remaining: list[_OpenIssueRow] = []
         for issue in issues:
             if (
                 (event_ids is not None and _issue_matches_event_ids(issue, event_ids)) or
+                (
+                    pricing_event_ids is not None and
+                    issue.kind != IssueKind.MISSING_COST_BASIS.value and
+                    _issue_matches_event_ids(issue, pricing_event_ids)
+                ) or
                 _matches_active_bucket(
                     location=issue.location,
                     label=issue.location_label,
@@ -935,23 +986,32 @@ def _count_open_data_issues(
 
     unmatched = record_bucket_matches(open_issues, active_buckets, active_bucket_prefixes)
     if has_lineage and (unmatched or later_event_issues):
-        lineage_buckets, lineage_prefixes, lineage_event_ids = _load_lot_lineage(
-            read_cursor=read_cursor,
-            consumed_lot_event_ids=consumed_lot_event_ids,
-            acb_spends=acb_spends,
-            acb_source_event_ids=acb_source_event_ids,
-            is_acb=is_acb,
+        lineage_buckets, lineage_prefixes, lineage_event_ids, lineage_pricing_ids = (
+            _load_lot_lineage(
+                read_cursor=read_cursor,
+                consumed_lot_event_ids=consumed_lot_event_ids,
+                acb_spends=acb_spends,
+                acb_source_event_ids=acb_source_event_ids,
+                pricing_dependency_event_ids=pricing_dependency_event_ids,
+                is_acb=is_acb,
+            )
         )
         unmatched = record_bucket_matches(
             issues=unmatched,
             buckets=lineage_buckets,
             prefixes=lineage_prefixes,
             event_ids=lineage_event_ids,
+            pricing_event_ids=lineage_pricing_ids,
         )
         # A reverse-dated matched movement can fund an in-period disposal from a
         # later event. Only exact dependencies, not bucket matches, cross the cutoff.
         for issue in later_event_issues:
-            if _issue_matches_event_ids(issue, lineage_event_ids):
+            if (
+                _issue_matches_event_ids(issue, lineage_event_ids) or (
+                    issue.kind != IssueKind.MISSING_COST_BASIS.value and
+                    _issue_matches_event_ids(issue, lineage_pricing_ids)
+                )
+            ):
                 issues_by_kind[issue.kind] += 1
                 open_issues_total += 1
 
@@ -1112,6 +1172,7 @@ class _SummaryAggregator:
     consumed_lot_event_ids: set[int] = field(default_factory=set)
     acb_spends: defaultdict[Bucket, set[int]] = field(default_factory=lambda: defaultdict(set))
     acb_source_event_ids: set[int] = field(default_factory=set)
+    pricing_dependency_event_ids: set[int] = field(default_factory=set)
     fiat_cache: dict[str, bool] = field(default_factory=dict)
 
     def record_rule(
@@ -1135,16 +1196,24 @@ class _SummaryAggregator:
         consumed_lots: list[dict[str, Any]] = []
         basis_dependency_event_ids: tuple[int, ...] = ()
         swap_out_event_id = row.swap_out_event_id
+        counts_cost_basis = row.counts_cost_basis
         if row.direction == CostBasisDirection.SPEND.value:
             if isinstance(row.lots_consumed_or_json, list):
                 consumed_lots = row.lots_consumed_or_json
                 basis_dependency_event_ids = row.basis_dependency_event_ids
                 if swap_out_event_id is None and consumed_lots:
                     swap_out_event_id = _extract_swap_out_event_id(consumed_lots[0])
+                if counts_cost_basis is None and consumed_lots:
+                    counts_cost_basis = _extract_counts_cost_basis(consumed_lots[0])
             elif row.lots_consumed_or_json:
-                consumed_lots, swap_out_event_id, basis_dependency_event_ids = (
-                    _parse_spend_lots(row.lots_consumed_or_json)
-                )
+                (
+                    consumed_lots,
+                    swap_out_event_id,
+                    basis_dependency_event_ids,
+                    counts_cost_basis,
+                ) = _parse_spend_lots(row.lots_consumed_or_json)
+            if basis_dependency_event_ids:
+                self.pricing_dependency_event_ids.update(basis_dependency_event_ids)
             if self.is_acb and row.row_id > 0 and any('lot_id' in lot for lot in consumed_lots):
                 if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
                     self.acb_source_event_ids.update(
@@ -1153,22 +1222,36 @@ class _SummaryAggregator:
                 else:
                     bucket = Bucket(row.location, row.location_label, row.protocol, row.asset)
                     self.acb_spends[bucket].add(row.row_id)
-        elif row.basis_dependency_event_ids:
-            basis_dependency_event_ids = row.basis_dependency_event_ids
-        elif isinstance(row.lots_consumed_or_json, str):
-            basis_dependency_event_ids = _parse_basis_dependency_event_ids(
-                row.lots_consumed_or_json,
-            )
-
-        if basis_dependency_event_ids:
-            self.consumed_lot_event_ids.update(basis_dependency_event_ids)
+        else:
+            if isinstance(row.lots_consumed_or_json, str):
+                basis_dependency_event_ids, swap_out_event_id, acb_source_event_ids = (
+                    _parse_receive_fields(row.lots_consumed_or_json)
+                )
+            else:
+                basis_dependency_event_ids = row.basis_dependency_event_ids
+                acb_source_event_ids = row.acb_source_event_ids
+            if basis_dependency_event_ids:
+                if row.basis_source == BasisSource.TRANSFER_IN.value:
+                    self.consumed_lot_event_ids.update(basis_dependency_event_ids)
+                else:
+                    self.pricing_dependency_event_ids.update(basis_dependency_event_ids)
+            if self.is_acb:
+                if acb_source_event_ids is not None:
+                    self.acb_source_event_ids.update(acb_source_event_ids)
+                elif row.basis_source == BasisSource.TRANSFER_IN.value:
+                    self.acb_source_event_ids.update(basis_dependency_event_ids or (row.event_id,))
 
         for lot in consumed_lots:
             lot_id = lot.get('lot_id')
             if isinstance(lot_id, str) and lot_id.isascii() and lot_id.isdigit():
                 self.consumed_lot_event_ids.add(int(lot_id))
 
-        is_paired_swap_fee = swap_out_event_id is not None
+        is_paired_swap_fee = (
+            row.direction == CostBasisDirection.SPEND.value and swap_out_event_id is not None
+        )
+        is_paired_swap_receive = (
+            row.direction == CostBasisDirection.RECEIVE.value and swap_out_event_id is not None
+        )
         rule_info = (
             None if _ignores_accounting_rule(row)
             else rules.resolve_info(
@@ -1183,7 +1266,7 @@ class _SummaryAggregator:
             self._process_non_taxable_row(
                 row=row,
                 rule_info=rule_info,
-                basis_dependency_event_ids=basis_dependency_event_ids,
+                is_paired_swap_receive=is_paired_swap_receive,
                 is_paired_swap_fee=is_paired_swap_fee,
             )
             return
@@ -1193,6 +1276,7 @@ class _SummaryAggregator:
             rule_info=rule_info,
             consumed_lots=consumed_lots,
             is_paired_swap_fee=is_paired_swap_fee,
+            counts_cost_basis=counts_cost_basis,
         )
 
     def _can_attribute_rule(self, row: _SummaryRow) -> bool:
@@ -1202,8 +1286,8 @@ class _SummaryAggregator:
             self,
             row: _SummaryRow,
             rule_info: RuleInformation | None,
-            basis_dependency_event_ids: tuple[int, ...],
             *,
+            is_paired_swap_receive: bool,
             is_paired_swap_fee: bool,
     ) -> None:
         self.acquisitions_and_transfers_count += 1
@@ -1231,10 +1315,7 @@ class _SummaryAggregator:
         ):
             return
 
-        if (
-            (row.direction == CostBasisDirection.RECEIVE.value and basis_dependency_event_ids) or
-            is_paired_swap_fee
-        ):
+        if is_paired_swap_receive or is_paired_swap_fee:
             return
 
         if rule_info is not None:
@@ -1271,6 +1352,7 @@ class _SummaryAggregator:
             *,
             is_unpriced: bool,
             is_paired_swap_fee: bool,
+            counts_cost_basis: bool | None,
     ) -> FVal:
         event_amount = _to_fval(row.amount_or_raw)
         disposal_lots, disposal_amount = get_disposal_lots_and_amount(
@@ -1292,15 +1374,14 @@ class _SummaryAggregator:
         self.taxfree_lots_count += sum(
             1 for lot in disposal_lots if not lot.get('taxable', True)
         )
-        if not is_unpriced and row.proceeds_raw is not None and (
-            is_paired_swap_fee or
-            includes_lot_disposals(
-                rule=rule,
-                proceeds=row_proceeds,
-                realized_pnl=row_realized_pnl,
-                taxfree_pnl=row_taxfree_pnl,
-                basis_removed=row_basis_removed,
-            )
+        if not is_unpriced and row.proceeds_raw is not None and includes_lot_disposals(
+            rule=rule,
+            proceeds=row_proceeds,
+            realized_pnl=row_realized_pnl,
+            taxfree_pnl=row_taxfree_pnl,
+            basis_removed=row_basis_removed,
+            is_swap_fee_override=is_paired_swap_fee,
+            counts_cost_basis=counts_cost_basis,
         ):
             self.lot_disposals_count += self._count_event_disposal_rows(
                 row=row,
@@ -1318,6 +1399,7 @@ class _SummaryAggregator:
             consumed_lots: list[dict[str, Any]],
             *,
             is_paired_swap_fee: bool,
+            counts_cost_basis: bool | None,
     ) -> None:
         self.pnl_events_count += 1
         is_unpriced = row.realized_pnl_raw is None
@@ -1351,6 +1433,7 @@ class _SummaryAggregator:
                 row_basis_removed=row_basis_removed,
                 is_unpriced=is_unpriced,
                 is_paired_swap_fee=is_paired_swap_fee,
+                counts_cost_basis=counts_cost_basis,
             )
 
         category = classify_pnl_event_category(
@@ -1409,7 +1492,7 @@ class _SummaryAggregator:
                         'WHERE swap_leg.group_identifier = history_events.group_identifier '
                         'AND (? IS NULL OR cb.timestamp < ?) '
                         'AND CASE WHEN cb.direction = ? AND cb.basis_source != ? '
-                        f"THEN json_extract(cb.lots_consumed_json, '$.{BASIS_DEPENDENCY_EVENT_IDS}[0]') "  # noqa: E501
+                        f"THEN json_extract(cb.lots_consumed_json, '$.{SWAP_OUT_EVENT_ID}') "
                         'WHEN cb.direction = ? '
                         f"THEN json_extract(cb.lots_consumed_json, '$[0].{SWAP_OUT_EVENT_ID}') "
                         'END = history_events.identifier)'
@@ -1660,6 +1743,7 @@ def query_pnl_report_summary(
             consumed_lot_event_ids=agg.consumed_lot_event_ids,
             acb_spends=agg.acb_spends,
             acb_source_event_ids=agg.acb_source_event_ids,
+            pricing_dependency_event_ids=agg.pricing_dependency_event_ids,
             is_acb=is_acb,
             treat_eth2_as_eth=resolved_settings.treat_eth2_as_eth,
             fiat_cache=agg.fiat_cache,

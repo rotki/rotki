@@ -29,15 +29,22 @@ if TYPE_CHECKING:
 
 
 # RECEIVE rows have no consumed lots. The JSON column can instead hold acquisition metadata.
-# A swap spend into fiat stores it on its first spend-list entry for the capitalized fees
+# For transfer-in rows it holds source spend IDs; for swaps it holds the inputs that priced
+# the receipt (the outgoing leg when it priced the swap or was unpriced, plus capitalized
+# fees that contributed to or lacked a price for total fees).
+# A swap spend into fiat stores it on its first spend-list entry for capitalized fees
 # that changed its proceeds, even when it consumes no lots.
 BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
 # Stored on the first consumed-lot entry when an ACB spend empties the pool.
 ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'
 # Spend events that funded an internal ACB pool, which has no rows of its own.
 ACB_SOURCE_EVENT_IDS: Final = 'acb_source_event_ids'
-# Stored on the first spend-list entry for a swap fee, even when it consumes no lots.
+# Stored on paired swap receive metadata and on the first spend-list entry for a swap fee,
+# even when the fee consumes no lots.
 SWAP_OUT_EVENT_ID: Final = 'swap_out_event_id'
+# Stored on the first spend-list entry for a swap spend whose effective treatment counts
+# cost basis, even when it consumes no lots.
+COUNTS_COST_BASIS: Final = 'counts_cost_basis'
 
 
 class BasisSource(StrEnum):

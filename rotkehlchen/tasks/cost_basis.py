@@ -25,6 +25,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ACB_POOL_DEPLETED,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
+    COUNTS_COST_BASIS,
     SWAP_OUT_EVENT_ID,
     BasisSource,
     BucketLots,
@@ -166,7 +167,8 @@ BASIS_TRANSFER_TRANSIT_LOCATION: Final = 'basis_transfer'
 class _SwapBasis(NamedTuple):
     rate: FVal
     source: BasisSource
-    dependency_event_ids: list[int]
+    out_event_id: int
+    dependency_event_ids: tuple[int, ...] = ()
 
 
 class _SwapSpend(NamedTuple):
@@ -547,14 +549,15 @@ class _CostBasisPass:
         out_is_fiat = self._is_fiat(out_event.asset)
         in_is_fiat = self._is_fiat(in_event.asset)
         source = BasisSource.PRICE_ORACLE
+        out_priced_receipt = True
         if out_is_fiat and out_price is not None:
             base_total, source = out_event.amount * out_price, BasisSource.EVENT_AMOUNT
         elif in_is_fiat and in_price is not None:
-            base_total = in_event.amount * in_price
+            base_total, out_priced_receipt = in_event.amount * in_price, False
         elif out_price is not None:
             base_total = out_event.amount * out_price
         elif in_price is not None:
-            base_total = in_event.amount * in_price
+            base_total, out_priced_receipt = in_event.amount * in_price, False
         else:
             base_total, source = ZERO, BasisSource.ZERO_COST
         priced = source != BasisSource.ZERO_COST  # priced fees below may change `source`
@@ -577,7 +580,7 @@ class _CostBasisPass:
             )
 
         total_fees = ZERO
-        basis_dependencies = [out_event.identifier]
+        fee_dependencies: list[int] = []
         if self.settings.include_fees_in_cost_basis:
             for fee_event in fee_events:
                 assert fee_event.identifier is not None
@@ -586,11 +589,12 @@ class _CostBasisPass:
                 if (fee_price := self.get_price(asset=fee_event.asset, timestamp=timestamp)) is not None:  # noqa: E501
                     fee_value = fee_event.amount * fee_price
                     total_fees += fee_value
-                    if fee_value != ZERO:
-                        basis_dependencies.append(fee_event.identifier)
-                elif fee_event.asset != A_KFEE:
-                    basis_dependencies.append(fee_event.identifier)
-                    if (
+                    if fee_value != ZERO or fee_event.amount < ZERO:
+                        fee_dependencies.append(fee_event.identifier)
+                else:
+                    if fee_event.asset != A_KFEE or fee_event.amount < ZERO:
+                        fee_dependencies.append(fee_event.identifier)
+                    if fee_event.asset != A_KFEE and (
                         self.from_ts is None or
                         fee_event.timestamp >= self.from_ts or
                         in_event.timestamp >= self.from_ts
@@ -652,12 +656,21 @@ class _CostBasisPass:
                 fee_rate, fee_taxable, fee_taxable, out_event.identifier,
             )))
 
-        self._swap_basis[in_event.identifier] = _SwapBasis(in_rate, source, basis_dependencies)
+        in_dependencies = (
+            *((out_event.identifier,) if out_priced_receipt else ()),
+            *fee_dependencies,
+        )
+        self._swap_basis[in_event.identifier] = _SwapBasis(
+            rate=in_rate,
+            source=source,
+            out_event_id=out_event.identifier,
+            dependency_event_ids=in_dependencies,
+        )
         self._swap_proceeds[out_event.identifier] = _SwapSpend(
             rate=out_rate if priced else None,
             counts_cost_basis=is_taxable and (in_is_fiat or self.settings.include_crypto2crypto),
             count_entire_amount_spend=False,
-            dependency_event_ids=tuple(basis_dependencies[1:]) if in_is_fiat else (),
+            dependency_event_ids=tuple(fee_dependencies) if in_is_fiat else (),
         )
         for fee_id, entry in fee_proceeds:
             self._swap_proceeds[fee_id] = entry
@@ -680,15 +693,18 @@ class _CostBasisPass:
             *,
             basis_dependency_event_ids: Sequence[int] = (),
             acb_source_event_ids: Sequence[int] | None = None,
-            fee_paid_for_out_event_id: int | None = None,
+            swap_out_event_id: int | None = None,
+            counts_cost_basis: bool | None = None,
     ) -> None:
         assert event.identifier is not None
         lots_json: str | None
         if direction == CostBasisDirection.RECEIVE:
             assert lots_consumed is None
-            metadata: dict[str, Sequence[int]] = {}
+            metadata: dict[str, int | Sequence[int]] = {}
+            if swap_out_event_id is not None:
+                metadata[SWAP_OUT_EVENT_ID] = swap_out_event_id
             if basis_dependency_event_ids:
-                metadata[BASIS_DEPENDENCY_EVENT_IDS] = basis_dependency_event_ids
+                metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if acb_source_event_ids is not None and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
                 metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
             lots_json = json.dumps(metadata) if metadata else None
@@ -696,8 +712,10 @@ class _CostBasisPass:
             lots_json = None
         else:
             spend_metadata: dict[str, int | bool | Sequence[int]] = {}
-            if fee_paid_for_out_event_id is not None:
-                spend_metadata[SWAP_OUT_EVENT_ID] = fee_paid_for_out_event_id
+            if swap_out_event_id is not None:
+                spend_metadata[SWAP_OUT_EVENT_ID] = swap_out_event_id
+            if counts_cost_basis is not None:
+                spend_metadata[COUNTS_COST_BASIS] = counts_cost_basis
             if basis_dependency_event_ids:
                 spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
@@ -1027,6 +1045,7 @@ class _CostBasisPass:
                 taxfree_pnl=taxfree_pnl,
                 is_taxable=taxable,
                 basis_dependency_event_ids=() if swap_basis is None else swap_basis.dependency_event_ids,  # noqa: E501
+                swap_out_event_id=None if swap_basis is None else swap_basis.out_event_id,
             )
 
     def spend(
@@ -1100,8 +1119,11 @@ class _CostBasisPass:
             basis_dependency_event_ids=(
                 () if swap_proceeds is None else swap_proceeds.dependency_event_ids
             ),
-            fee_paid_for_out_event_id=(
+            swap_out_event_id=(
                 None if swap_proceeds is None else swap_proceeds.fee_paid_for_out_event_id
+            ),
+            counts_cost_basis=(
+                True if swap_proceeds is not None and counts_cost_basis else None
             ),
         )
 
@@ -1160,7 +1182,7 @@ class _CostBasisPass:
                 basis_removed=ZERO,
                 post_spend_basis_remaining=ZERO,
                 is_taxable=True,
-                fee_paid_for_out_event_id=(
+                swap_out_event_id=(
                     None if swap_proceeds is None else swap_proceeds.fee_paid_for_out_event_id
                 ),
             )
