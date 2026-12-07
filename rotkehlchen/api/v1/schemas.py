@@ -269,6 +269,7 @@ from .types import IncludeExcludeFilterData, ModuleWithBalances, ModuleWithStats
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from decimal import Decimal
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
@@ -1686,6 +1687,31 @@ def _validate_ipfs_gateway(gateway: str) -> None:
         raise ValidationError(str(e)) from e
 
 
+MAX_NEGATIVE_BALANCE_DUST_THRESHOLD: Final = 1
+MAX_NEGATIVE_BALANCE_DUST_THRESHOLD_DECIMAL_PLACES: Final = 78
+
+
+def _validate_negative_balance_dust_threshold_precision(value: Decimal) -> None:
+    """Reject dust thresholds exceeding FVal's 78-digit Decimal precision without normalizing."""
+    if value.is_zero():
+        return
+
+    _, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):
+        raise ValidationError('Must be a finite decimal number.')
+
+    trailing_zeros = 0
+    for digit in reversed(digits):
+        if digit != 0:
+            break
+        trailing_zeros += 1
+
+    if -(exponent + trailing_zeros) > MAX_NEGATIVE_BALANCE_DUST_THRESHOLD_DECIMAL_PLACES:
+        raise ValidationError(
+            f'Must have at most {MAX_NEGATIVE_BALANCE_DUST_THRESHOLD_DECIMAL_PLACES} decimal places.',  # noqa: E501
+        )
+
+
 class EvmIndexerOrderField(fields.Field):
     @staticmethod
     def _serialize(
@@ -1938,7 +1964,15 @@ class ModifiableSettingsSchema(Schema):
     negative_balance_dust_threshold = fields.Decimal(
         load_default=None,
         as_string=True,
-        validate=validate.Range(min=0, min_inclusive=True),
+        validate=validate.And(
+            validate.Range(
+                min=0,
+                max=MAX_NEGATIVE_BALANCE_DUST_THRESHOLD,
+                min_inclusive=True,
+                max_inclusive=True,
+            ),
+            _validate_negative_balance_dust_threshold_precision,
+        ),
     )
     suppress_missing_key_msg_services = fields.List(
         SerializableEnumField(enum_class=ExternalService, required=True),

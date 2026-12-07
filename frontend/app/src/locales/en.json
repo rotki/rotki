@@ -7087,6 +7087,8 @@
     "validation": {
       "decimal": {
         "invalid": "Please enter a valid decimal number",
+        "max": "The value must be at most {max}",
+        "max_decimal_places": "The value must have at most {max} decimal places",
         "min": "The value must be at least {min}",
         "non_empty": "The value cannot be empty"
       },

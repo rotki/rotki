@@ -6,11 +6,18 @@ import { Defaults } from '@/modules/core/common/defaults';
 import { decimalSettingSchema } from '@/modules/settings/controls/setting-field-schemas';
 import SettingText from '@/modules/settings/controls/SettingText.vue';
 
+const MAX_THRESHOLD = 1;
+const MAX_DECIMAL_PLACES = 78;
+
 const { t } = useI18n({ useScope: 'global' });
 
 const schema = computed<ZodType>(() => decimalSettingSchema({
+  max: MAX_THRESHOLD,
+  maxDecimalPlaces: MAX_DECIMAL_PLACES,
   messages: {
     invalid: t('settings.validation.decimal.invalid'),
+    max: t('settings.validation.decimal.max', { max: MAX_THRESHOLD }),
+    maxDecimalPlaces: t('settings.validation.decimal.max_decimal_places', { max: MAX_DECIMAL_PLACES }),
     min: t('settings.validation.decimal.min', { min: 0 }),
     required: t('settings.validation.decimal.non_empty'),
   },

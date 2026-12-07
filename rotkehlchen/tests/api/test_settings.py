@@ -1165,6 +1165,13 @@ def test_negative_balance_dust_threshold_setting(rotkehlchen_api_server: APIServ
     for invalid_value in (
         '-1',
         '-0.000000000000000001',
+        '1.000000000000000001',
+        '2',
+        '1e1000000',
+        '1e-79',
+        '2.5e-78',
+        '1e-999999',
+        f"0.{'1' * 79}",
         'NaN',
         'Infinity',
         '-Infinity',
@@ -1178,7 +1185,12 @@ def test_negative_balance_dust_threshold_setting(rotkehlchen_api_server: APIServ
 
     for raw_value, expected in (
         ('0', '0'),
+        ('0e-999999', '0'),
+        ('1', '1'),
         ('1e-8', '0.00000001'),
+        ('1e-18', '0.000000000000000001'),
+        ('2.5e-76', f"0.{'0' * 75}25"),
+        ('1e-78', f"0.{'0' * 77}1"),
         ('0.000000000000000001', '0.000000000000000001'),
     ):
         response = requests.put(
