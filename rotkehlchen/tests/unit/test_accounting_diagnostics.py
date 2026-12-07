@@ -10,12 +10,13 @@ from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_ETH, A_USDC
+from rotkehlchen.constants.assets import A_ETH, A_EUR, A_USDC
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.settings import CachedSettings, ModifiableDBSettings
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -128,56 +129,64 @@ def _issues(database: DBHandler, kind: IssueKind) -> list[int]:
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
 def test_trace_and_explain_decimal_residue_stop(database: DBHandler) -> None:
-    """A one-wei shortfall stops the bucket. The trace keeps it exact and the explanation
-    calls it decimal residue as a hypothesis, while the stop itself is a fact."""
-    receive_id, _, spend_id, later_id = _add(database, [
-        _event(1_000, HistoryEventType.RECEIVE, '1'),
-        _event(2_000, HistoryEventType.SPEND, '0.4'),
-        _event(3_000, HistoryEventType.SPEND, '0.600000000000000001'),
-        _event(4_000, HistoryEventType.RECEIVE, '5'),
-    ])
-    assert get_accounting_health(database)['status'] == 'unprocessed'
-    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    """With dust clamping disabled, a one-wei shortfall stops the bucket. The trace keeps it exact
+    and the explanation calls it decimal residue as a hypothesis, while the stop itself is a fact."""  # noqa: E501
+    try:
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(negative_balance_dust_threshold=ZERO),
+            )
+        receive_id, _, spend_id, later_id = _add(database, [
+            _event(1_000, HistoryEventType.RECEIVE, '1'),
+            _event(2_000, HistoryEventType.SPEND, '0.4'),
+            _event(3_000, HistoryEventType.SPEND, '0.600000000000000001'),
+            _event(4_000, HistoryEventType.RECEIVE, '5'),
+        ])
+        assert get_accounting_health(database)['status'] == 'unprocessed'
+        process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
 
-    trace = trace_bucket(database=database, bucket=WALLET, offset=0)
-    assert [
-        (row['status'], row['rule'], row['signed_amount'], row['balance_after'], row['stored_balance'])  # noqa: E501
-        for row in trace['rows']
-    ] == [
-        ('applied', 'wallet', '1', '1', '1'),
-        ('applied', 'wallet', '-0.4', '0.6', '0.6'),
-        ('stop', 'wallet', '-0.600000000000000001', '-0.000000000000000001', None),
-        ('skipped_after_stop', 'wallet', '5', '-0.000000000000000001', None),
-    ]
-    assert trace['summary']['stop_row_index'] == 2
-    assert trace['summary']['stored_balance_mismatches'] == 0
-    assert trace['stop']['event_identifier'] == spend_id
-    assert trace['stop']['issue_kind'] == IssueKind.NEGATIVE_BALANCE.value
-    assert trace['rows'][0]['event_identifier'] == receive_id
+        trace = trace_bucket(database=database, bucket=WALLET, offset=0)
+        assert [
+            (row['status'], row['rule'], row['signed_amount'], row['balance_after'], row['stored_balance'])  # noqa: E501
+            for row in trace['rows']
+        ] == [
+            ('applied', 'wallet', '1', '1', '1'),
+            ('applied', 'wallet', '-0.4', '0.6', '0.6'),
+            ('stop', 'wallet', '-0.600000000000000001', '-0.000000000000000001', None),
+            ('skipped_after_stop', 'wallet', '5', '-0.000000000000000001', None),
+        ]
+        assert trace['summary']['stop_row_index'] == 2
+        assert trace['summary']['stored_balance_mismatches'] == 0
+        assert trace['stop']['event_identifier'] == spend_id
+        assert trace['stop']['issue_kind'] == IssueKind.NEGATIVE_BALANCE.value
+        assert trace['rows'][0]['event_identifier'] == receive_id
 
-    health = get_accounting_health(database)
-    assert health['status'] == 'blocked'
-    assert health['stops']['count'] == 1
-    assert health['stops']['entries'][0]['negative_amount'] == '-0.000000000000000001'
-    assert health['stops']['entries'][0]['issue_kind'] == IssueKind.NEGATIVE_BALANCE.value
+        health = get_accounting_health(database)
+        assert health['status'] == 'blocked'
+        assert health['stops']['count'] == 1
+        assert health['stops']['entries'][0]['negative_amount'] == '-0.000000000000000001'
+        assert health['stops']['entries'][0]['issue_kind'] == IssueKind.NEGATIVE_BALANCE.value
 
-    issue_id, = _issues(database, IssueKind.NEGATIVE_BALANCE)
-    explanation = explain_data_issue(database=database, issue_id=issue_id)
-    assert explanation['facts']['shortfall'] == '0.000000000000000001'
-    assert explanation['facts']['derived_balance_before_event'] == '0.6'
-    assert explanation['facts']['bucket_stopped_at_this_event'] is True
-    assert explanation['trigger_event']['rule'] == BucketEffectRule.WALLET
-    assert explanation['affected_later_history']['events_not_applied'] == 1
-    assert [x['code'] for x in explanation['hypotheses']] == ['decimal_residue']
-    assert explanation['confirmed_conflicts'] == []
-    assert later_id not in {x['event_identifier'] for x in explanation['same_transaction_effects_on_bucket']}  # noqa: E501
+        issue_id, = _issues(database, IssueKind.NEGATIVE_BALANCE)
+        explanation = explain_data_issue(database=database, issue_id=issue_id)
+        assert explanation['facts']['shortfall'] == '0.000000000000000001'
+        assert explanation['facts']['derived_balance_before_event'] == '0.6'
+        assert explanation['facts']['bucket_stopped_at_this_event'] is True
+        assert explanation['trigger_event']['rule'] == BucketEffectRule.WALLET
+        assert explanation['affected_later_history']['events_not_applied'] == 1
+        assert [x['code'] for x in explanation['hypotheses']] == ['decimal_residue']
+        assert explanation['confirmed_conflicts'] == []
+        assert later_id not in {x['event_identifier'] for x in explanation['same_transaction_effects_on_bucket']}  # noqa: E501
 
-    DataIssuesManager(database).dismiss(issue_id)  # dismissing must not look like a repair
-    assert [x['code'] for x in explain_data_issue(
-        database=database,
-        issue_id=issue_id,
-    )['confirmed_conflicts']] == ['closed_issue_but_bucket_still_stopped']
-    assert get_accounting_health(database)['status'] == 'blocked'
+        DataIssuesManager(database).dismiss(issue_id)  # dismissing must not look like a repair
+        assert [x['code'] for x in explain_data_issue(
+            database=database,
+            issue_id=issue_id,
+        )['confirmed_conflicts']] == ['closed_issue_but_bucket_still_stopped']
+        assert get_accounting_health(database)['status'] == 'blocked'
+    finally:
+        CachedSettings().reset()
 
 
 def test_effects_report_the_deciding_rule() -> None:
@@ -1109,3 +1118,63 @@ def test_explanation_counts_pending_decoding_of_the_issue_chain(database: DBHand
     assert pending_details() == []
     add_undecoded_transaction(ChainID.ETHEREUM)
     assert pending_details() == ['1 transactions of the account are not decoded yet']
+
+
+def test_trace_bucket_clamps_dust_and_agrees_with_stored_metrics(database: DBHandler) -> None:
+    """trace_bucket applies the same dust clamp as historical balance processing so clamped
+    events report status='applied' and stored_balance_mismatches == 0."""
+    deposit_id, dust_spend_id, later_id = _add_history_events(database, [
+        HistoryEvent(
+            group_identifier='kraken_1',
+            sequence_index=0,
+            timestamp=TimestampMS(1_000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_EUR,
+            amount=FVal('1e-76'),
+        ),
+        HistoryEvent(
+            group_identifier='kraken_2',
+            sequence_index=0,
+            timestamp=TimestampMS(2_000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_EUR,
+            amount=FVal('3e-76'),  # shortfall = -2e-76
+        ),
+        HistoryEvent(
+            group_identifier='kraken_3',
+            sequence_index=0,
+            timestamp=TimestampMS(3_000),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_EUR,
+            amount=FVal('50'),
+        ),
+    ])
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+
+    bucket = Bucket(
+        location=LOCATION_KRAKEN,
+        location_label=None,
+        protocol=None,
+        asset=A_EUR.identifier,
+    )
+    trace = trace_bucket(database=database, bucket=bucket, offset=0)
+    assert [
+        (row['event_identifier'], row['status'], row['balance_after'], row['stored_balance'])
+        for row in trace['rows']
+    ] == [
+        (deposit_id, 'applied', str(FVal('1e-76')), str(FVal('1e-76'))),
+        (dust_spend_id, 'applied', '0', '0'),
+        (later_id, 'applied', '50', '50'),
+    ]
+    assert trace['summary']['stored_balance_mismatches'] == 0
+    assert trace['summary']['stop_row_index'] is None
+    assert trace['stop'] is None
+
+    health = get_accounting_health(database)
+    assert health['settings']['negative_balance_dust_threshold'] == '0.000000000000000001'

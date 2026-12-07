@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag
+from rotkehlchen.balances.dust import clamp_dust_negative_balance
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import TX_DECODED, HistoryMappingState
@@ -376,6 +377,7 @@ def get_accounting_health(database: DBHandler) -> dict[str, Any]:
             'bridge_match_time_range_s': settings.bridge_match_time_range,
             'bridge_match_amount_tolerance': str(settings.bridge_match_amount_tolerance),
             'reconciliation_tolerance': str(settings.asset_movement_amount_tolerance),
+            'negative_balance_dust_threshold': str(settings.negative_balance_dust_threshold),
         },
         'processing': processing_state | {
             'has_unprocessed_events': report.processing,
@@ -465,8 +467,9 @@ def _trace_rows(
     Rebasing tokens are reconciled against on-chain balances during processing, which a read
     can't redo. The stored rebase yield is added back instead and the trace says so.
     """
-    settings = CachedSettings()
-    treat_eth2_as_eth = settings.get_entry('treat_eth2_as_eth') is True
+    settings = CachedSettings().get_settings()
+    treat_eth2_as_eth = settings.treat_eth2_as_eth is True
+    negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     rebasing_assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
     rebasing = bucket.asset in rebasing_assets
     event_filter = HistoryEventFilterQuery.make(
@@ -521,6 +524,11 @@ def _trace_rows(
                 ):
                     after += rebase_yield
                     awaiting_rebase = False
+                if not awaiting_rebase:
+                    after, _ = clamp_dust_negative_balance(
+                        balance=after,
+                        threshold=negative_balance_dust_threshold,
+                    )
                 if after < ZERO and (  # only on-chain rebasing events await reconciliation
                     rebasing and
                     event.asset.identifier in rebasing_assets and

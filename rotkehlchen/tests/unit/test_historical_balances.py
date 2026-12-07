@@ -29,6 +29,7 @@ from rotkehlchen.constants.assets import (
     A_DAI,
     A_ETH,
     A_ETH2,
+    A_EUR,
     A_HYPE,
     A_STETH,
     A_USDC,
@@ -41,7 +42,11 @@ from rotkehlchen.db.constants import HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.db.settings import (
+    DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD,
+    CachedSettings,
+    ModifiableDBSettings,
+)
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
@@ -3202,3 +3207,422 @@ def test_negative_event_amount_stops_bucket_and_writes_data_issue(
             'SELECT COUNT(*) FROM event_metrics WHERE event_identifier = ?',
             (later_id,),
         ).fetchone()[0] == 0
+
+
+def test_kraken_dust_negative_balance_clamped_and_resolves_preexisting_issue(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Kraken-style -2e-76 dust clamps to 0, continues processing, and resolves prior issues."""
+    events_db = DBHistoryEvents(database)
+    try:
+        with database.user_write() as write_cursor:
+            deposit_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=HistoryEvent(
+                    group_identifier='kraken_1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_KRAKEN,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_EUR,
+                    amount=FVal('1e-76'),
+                    location_label='kraken',
+                ),
+            )
+            dust_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=HistoryEvent(
+                    group_identifier='kraken_2',
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_KRAKEN,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_EUR,
+                    amount=FVal('3e-76'),  # shortfall = -2e-76
+                    location_label='kraken',
+                ),
+            )
+            later_deposit_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=HistoryEvent(
+                    group_identifier='kraken_3',
+                    sequence_index=0,
+                    timestamp=TimestampMS(3_000),
+                    location=LOCATION_KRAKEN,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_EUR,
+                    amount=FVal('50'),
+                    location_label='kraken',
+                ),
+            )
+            # First disable clamping to create a pre-existing stop and open NEGATIVE_BALANCE issue
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(negative_balance_dust_threshold=ZERO),
+            )
+
+        assert process_historical_balances(database, messages_aggregator) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT event_identifier, metric_value FROM event_metrics ORDER BY timestamp',
+            ).fetchall() == [(deposit_id, str(FVal('1e-76')))]
+            assert len(get_bucket_stops(cursor)) == 1
+            assert cursor.execute(
+                'SELECT kind, state, event_identifier FROM data_issues',
+            ).fetchall() == [(IssueKind.NEGATIVE_BALANCE.value, IssueState.OPEN.value, dust_spend_id)]  # noqa: E501
+
+        # Re-enable default threshold and reprocess: dust clamps, later event applies, issue resolves  # noqa: E501
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(
+                    negative_balance_dust_threshold=DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD,
+                ),
+            )
+            assert database.get_static_cache(
+                cursor=write_cursor,
+                name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+            ) == '0'
+
+        assert process_historical_balances(database, messages_aggregator) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT event_identifier, metric_value FROM event_metrics ORDER BY timestamp',
+            ).fetchall() == [
+                (deposit_id, str(FVal('1e-76'))),
+                (dust_spend_id, '0'),
+                (later_deposit_id, '50'),
+            ]
+            assert len(get_bucket_stops(cursor)) == 0
+            assert cursor.execute(
+                'SELECT kind, state, event_identifier FROM data_issues',
+            ).fetchall() == [
+                (IssueKind.NEGATIVE_BALANCE.value, IssueState.RESOLVED.value, dust_spend_id),
+            ]
+    finally:
+        CachedSettings().reset()
+
+
+def test_negative_balance_dust_threshold_customization_and_bounds(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Shortfalls above the threshold still halt; raising the threshold clamps within bounds;
+    negative event amounts are never clamped."""
+    events_db = DBHistoryEvents(database)
+    try:
+        with database.user_write() as write_cursor:
+            deposit_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('1'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            small_over_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('1.000000001'),  # 1e-9 shortfall
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            deposit2_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(3_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('2'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            larger_over_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(4_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('2.000001'),  # 1e-6 shortfall
+                    location_label=TEST_ADDR1,
+                ),
+            )
+
+        # With default threshold (1e-18), 1e-9 shortfall halts at event 2
+        assert process_historical_balances(database, messages_aggregator) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT event_identifier, metric_value FROM event_metrics ORDER BY timestamp',
+            ).fetchall() == [(deposit_id, '1')]
+            stops = get_bucket_stops(cursor)
+            assert len(stops) == 1
+            assert next(iter(stops.values())).event_identifier == small_over_spend_id
+
+        # Raising threshold to 1e-8 clamps 1e-9 shortfall, continues, then halts on 1e-6 shortfall
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(negative_balance_dust_threshold=FVal('1e-8')),
+            )
+
+        assert process_historical_balances(database, messages_aggregator) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT event_identifier, metric_value FROM event_metrics ORDER BY timestamp',
+            ).fetchall() == [
+                (deposit_id, '1'),
+                (small_over_spend_id, '0'),
+                (deposit2_id, '2'),
+            ]
+            stops = get_bucket_stops(cursor)
+            assert len(stops) == 1
+            assert next(iter(stops.values())).event_identifier == larger_over_spend_id
+
+        # A negative event.amount (even dust-sized) must never be clamped
+        with database.user_write() as write_cursor:
+            invalid_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_DAI,
+                    amount=FVal('-2e-76'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+        assert process_historical_balances(database, messages_aggregator) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT kind, state, event_identifier FROM data_issues WHERE asset = ?',
+                (A_DAI.identifier,),
+            ).fetchall() == [
+                (IssueKind.INVALID_EVENT_AMOUNT.value, IssueState.OPEN.value, invalid_id),
+            ]
+    finally:
+        CachedSettings().reset()
+
+
+def test_dust_deficit_does_not_create_synthetic_profit_event(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Protocol withdrawal with a dust shortfall must not synthesize a RECEIVE/REWARD event."""
+    events_db = DBHistoryEvents(database)
+    try:
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(auto_create_profit_events=True),
+            )
+            events_db.add_history_events(
+                write_cursor,
+                [
+                    EvmEvent(
+                        tx_ref=make_evm_tx_hash(),
+                        sequence_index=0,
+                        timestamp=TimestampMS(1_000),
+                        location=LOCATION_ETHEREUM,
+                        event_type=HistoryEventType.RECEIVE,
+                        event_subtype=HistoryEventSubType.NONE,
+                        asset=A_ETH,
+                        amount=FVal('10'),
+                        location_label=TEST_ADDR1,
+                    ),
+                    EvmEvent(
+                        tx_ref=make_evm_tx_hash(),
+                        sequence_index=0,
+                        timestamp=TimestampMS(2_000),
+                        location=LOCATION_ETHEREUM,
+                        event_type=HistoryEventType.DEPOSIT,
+                        event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                        asset=A_ETH,
+                        amount=FVal('10'),
+                        location_label=TEST_ADDR1,
+                        counterparty=CPT_AAVE_V3,
+                    ),
+                    EvmEvent(
+                        tx_ref=make_evm_tx_hash(),
+                        sequence_index=0,
+                        timestamp=TimestampMS(3_000),
+                        location=LOCATION_ETHEREUM,
+                        event_type=HistoryEventType.WITHDRAWAL,
+                        event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+                        asset=A_ETH,
+                        amount=FVal('10.00000000000000000002'),  # 2e-20 dust shortfall
+                        location_label=TEST_ADDR1,
+                        counterparty=CPT_AAVE_V3,
+                    ),
+                ],
+            )
+
+        assert process_historical_balances(database, messages_aggregator) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT COUNT(*) FROM history_events WHERE type = ? AND subtype = ?',
+                (HistoryEventType.RECEIVE.serialize(), HistoryEventSubType.REWARD.serialize()),
+            ).fetchone()[0] == 0
+            assert len(get_bucket_stops(cursor)) == 0
+            assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
+            assert cursor.execute(
+                'SELECT metric_value FROM event_metrics '
+                'WHERE protocol = ? ORDER BY timestamp DESC LIMIT 1',
+                (CPT_AAVE_V3,),
+            ).fetchone() == ('0',)
+    finally:
+        CachedSettings().reset()
+
+
+def test_rebasing_dust_shortfall_clamped_without_archive_query_or_stop(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Dust shortfalls on rebasing tokens (on-chain and off-chain) clamp to 0 without
+    triggering archive RPC queries or halting off-chain buckets."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(
+            write_cursor,
+            [
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_STETH,
+                    amount=FVal('1'),
+                    location_label=TEST_ADDR1,
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_STETH,
+                    amount=FVal('1.00000000000000000002'),  # 2e-20 dust shortfall
+                    location_label=TEST_ADDR1,
+                ),
+                HistoryEvent(
+                    group_identifier='kraken_steth_in',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_KRAKEN,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_STETH,
+                    amount=FVal('1'),
+                    location_label='kraken',
+                ),
+                HistoryEvent(
+                    group_identifier='kraken_steth_out',
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_KRAKEN,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_STETH,
+                    amount=FVal('1.00000000000000000002'),  # 2e-20 dust shortfall
+                    location_label='kraken',
+                ),
+            ],
+        )
+
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=messages_aggregator,
+        chains_aggregator=None,
+    ) is True
+    with database.conn.read_ctx() as cursor:
+        assert len(get_bucket_stops(cursor)) == 0
+        assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
+        assert cursor.execute(
+            'SELECT location, metric_value FROM event_metrics '
+            'WHERE timestamp = 2000 ORDER BY location',
+        ).fetchall() == [
+            (LOCATION_ETHEREUM, '0'),
+            (LOCATION_KRAKEN, '0'),
+        ]
+
+
+def test_legacy_historical_balances_update_clamps_dust(database: DBHandler) -> None:
+    """Legacy HistoricalBalancesManager._update_balances respects the dust threshold."""
+    in_event = HistoryEvent(
+        identifier=1,
+        group_identifier='g1',
+        sequence_index=0,
+        timestamp=TimestampMS(1_000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_EUR,
+        amount=FVal('1e-76'),
+    )
+    dust_out_event = HistoryEvent(
+        identifier=2,
+        group_identifier='g2',
+        sequence_index=0,
+        timestamp=TimestampMS(2_000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_EUR,
+        amount=FVal('3e-76'),  # shortfall = -2e-76
+    )
+    real_out_event = HistoryEvent(
+        identifier=3,
+        group_identifier='g3',
+        sequence_index=0,
+        timestamp=TimestampMS(3_000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_EUR,
+        amount=FVal('0.000001'),
+    )
+
+    balances: dict[Asset, FVal] = {}
+    assert HistoricalBalancesManager._update_balances(in_event, balances, FVal('1e-18')) is None
+    assert HistoricalBalancesManager._update_balances(dust_out_event, balances, FVal('1e-18')) is None  # noqa: E501
+    assert A_EUR not in balances  # clamped to zero and cleaned up
+
+    # Disabled threshold (0) reports the negative balance event
+    balances = {}
+    assert HistoricalBalancesManager._update_balances(in_event, balances, ZERO) is None
+    assert HistoricalBalancesManager._update_balances(dust_out_event, balances, ZERO) == (2, 'g2')
+
+    # Real shortfall above threshold reports the negative balance event
+    balances = {}
+    assert HistoricalBalancesManager._update_balances(in_event, balances, FVal('1e-18')) is None
+    assert HistoricalBalancesManager._update_balances(real_out_event, balances, FVal('1e-18')) == (3, 'g3')  # noqa: E501

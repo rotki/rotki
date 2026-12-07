@@ -12,6 +12,7 @@ from rotkehlchen.api.websockets.typedefs import (
 )
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
+from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -622,7 +623,9 @@ def process_historical_balances(
             from_ts = None
 
     rebasing_assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
-    treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
+    settings = CachedSettings().get_settings()
+    treat_eth2_as_eth = settings.treat_eth2_as_eth is True
+    negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     bucket_balances: dict[Bucket, FVal] = {}
     if from_ts is not None:
         bucket_balances = _load_bucket_balances_before_ts(database, from_ts)
@@ -697,13 +700,12 @@ def process_historical_balances(
             )
         return True
 
-    auto_create_profit_events = (
-        CachedSettings().get_entry('auto_create_profit_events') is not False
-    )
+    auto_create_profit_events = settings.auto_create_profit_events is not False
     metrics_batch: list[MetricRow] = []
     modified_buckets: ModifiedBuckets = {}
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
     resolved_rebasing_events: list[EventIssueScope] = []
+    clamped_negative_balance_events: list[EventIssueScope] = []
     first_batch_written, send_ws_every = False, msg_aggregator.how_many_events_per_ws(total_events)
     for idx, event in enumerate(events):
         if len(bucket_directions := Bucket.from_event(
@@ -719,6 +721,7 @@ def process_historical_balances(
                 treat_eth2_as_eth=treat_eth2_as_eth,
                 bucket_directions=bucket_directions,
                 auto_create_profit_events=auto_create_profit_events,
+                negative_balance_dust_threshold=negative_balance_dust_threshold,
             ) if auto_create_profit_events else None
             if events_to_apply is None:
                 _apply_to_buckets(
@@ -730,10 +733,12 @@ def process_historical_balances(
                     modified_buckets=modified_buckets,
                     run_state=run_state,
                     resolved_rebasing_events=resolved_rebasing_events,
+                    clamped_negative_balance_events=clamped_negative_balance_events,
                     last_run_ts=last_run_ts,
                     rebasing_assets=rebasing_assets,
                     rebasing_reconciliation_points=rebasing_reconciliation_points,
                     treat_eth2_as_eth=treat_eth2_as_eth,
+                    negative_balance_dust_threshold=negative_balance_dust_threshold,
                     bucket_directions=bucket_directions,
                     swapped_asset_ids=swapped_asset_ids,
                 )
@@ -748,10 +753,12 @@ def process_historical_balances(
                         modified_buckets=modified_buckets,
                         run_state=run_state,
                         resolved_rebasing_events=resolved_rebasing_events,
+                        clamped_negative_balance_events=clamped_negative_balance_events,
                         last_run_ts=last_run_ts,
                         rebasing_assets=rebasing_assets,
                         rebasing_reconciliation_points=rebasing_reconciliation_points,
                         treat_eth2_as_eth=treat_eth2_as_eth,
+                        negative_balance_dust_threshold=negative_balance_dust_threshold,
                         swapped_asset_ids=swapped_asset_ids,
                     )
 
@@ -795,6 +802,10 @@ def process_historical_balances(
     issues_manager.resolve_event_issues(
         kind=IssueKind.REBASING_TOKEN,
         issues=resolved_rebasing_events,
+    )
+    issues_manager.resolve_event_issues(
+        kind=IssueKind.NEGATIVE_BALANCE,
+        issues=clamped_negative_balance_events,
     )
 
     msg_aggregator.add_message(
@@ -1055,6 +1066,8 @@ def _apply_to_buckets(
         rebasing_assets: frozenset[str],
         rebasing_reconciliation_points: RebasingReconciliationPoints,
         treat_eth2_as_eth: bool,
+        clamped_negative_balance_events: list[EventIssueScope] | None = None,
+        negative_balance_dust_threshold: FVal | None = None,
         bucket_directions: BucketEffects | None = None,
         swapped_asset_ids: Mapping[str, str] | None = None,
 ) -> None:
@@ -1067,6 +1080,12 @@ def _apply_to_buckets(
         )
     if len(bucket_directions) == 0:
         return
+
+    dust_threshold = (
+        CachedSettings().get_settings().negative_balance_dust_threshold
+        if negative_balance_dust_threshold is None
+        else negative_balance_dust_threshold
+    )
 
     for bucket_idx, (bucket, direction) in enumerate(bucket_directions):
         if (
@@ -1120,10 +1139,41 @@ def _apply_to_buckets(
             bucket_balances[bucket] = event.amount
             continue
 
-        new_balance = (
+        raw_new_balance = (
             current_balance + event.amount if direction == EventDirection.IN else
             current_balance - event.amount
         )
+        if run_state.is_awaiting_reconciliation(bucket):
+            new_balance, clamped = raw_new_balance, False
+        else:
+            new_balance, clamped = clamp_dust_negative_balance(
+                balance=raw_new_balance,
+                threshold=dust_threshold,
+            )
+        if clamped:
+            log.debug(
+                'Clamping dust negative balance %s to 0 for %s at event %s in %s (threshold=%s)',
+                raw_new_balance,
+                event.asset.identifier,
+                event.identifier,
+                bucket,
+                dust_threshold,
+            )
+            if event.identifier is not None:
+                event_scope: EventIssueScope = (
+                    bucket.location,
+                    bucket.location_label,
+                    bucket.protocol,
+                    bucket.asset,
+                    event.identifier,
+                )
+                if clamped_negative_balance_events is not None:
+                    clamped_negative_balance_events.append(event_scope)
+                if (
+                    bucket.asset in rebasing_assets and
+                    event.asset.identifier in rebasing_assets
+                ):
+                    resolved_rebasing_events.append(event_scope)
         if (
             bucket.asset in rebasing_assets and
             event.asset.identifier in rebasing_assets
@@ -1279,6 +1329,7 @@ def _maybe_add_profit_event(
         treat_eth2_as_eth: bool,
         bucket_directions: BucketEffects | None = None,
         auto_create_profit_events: bool | None = None,
+        negative_balance_dust_threshold: FVal | None = None,
 ) -> tuple[OnchainEvent, ...] | None:
     """Maybe add a receive/reward event for the profit earned while an asset was in a protocol.
     If the profit event is already present, take no action and return None. Otherwise, update the
@@ -1303,6 +1354,11 @@ def _maybe_add_profit_event(
     if len(bucket_directions) == 0:
         return None
 
+    dust_threshold = (
+        CachedSettings().get_settings().negative_balance_dust_threshold
+        if negative_balance_dust_threshold is None
+        else negative_balance_dust_threshold
+    )
     for bucket, direction in bucket_directions:
         if (current_balance := bucket_balances.get(bucket, ZERO)) < ZERO:
             continue
@@ -1310,6 +1366,7 @@ def _maybe_add_profit_event(
         if (
             direction == EventDirection.OUT and
             (new_balance := current_balance - event.amount) < ZERO and
+            not is_dust_shortfall(-new_balance, dust_threshold) and
             bucket.asset not in rebasing_assets and
             bucket.protocol is not None and
             (event.event_type, event.event_subtype) in PROTOCOL_WITHDRAWAL_EVENTS and

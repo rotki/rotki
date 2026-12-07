@@ -1935,6 +1935,11 @@ class ModifiableSettingsSchema(Schema):
         load_default=None,
         validate=validate.Range(min=0, min_inclusive=False),
     )
+    negative_balance_dust_threshold = fields.Decimal(
+        load_default=None,
+        as_string=True,
+        validate=validate.Range(min=0, min_inclusive=True),
+    )
     suppress_missing_key_msg_services = fields.List(
         SerializableEnumField(enum_class=ExternalService, required=True),
         required=False,
@@ -2025,6 +2030,7 @@ class ModifiableSettingsSchema(Schema):
             asset_movement_time_range=data['asset_movement_time_range'],
             bridge_match_amount_tolerance=FVal(data['bridge_match_amount_tolerance']) if data['bridge_match_amount_tolerance'] is not None else None,  # noqa: E501
             bridge_match_time_range=data['bridge_match_time_range'],
+            negative_balance_dust_threshold=FVal(data['negative_balance_dust_threshold']) if data['negative_balance_dust_threshold'] is not None else None,  # noqa: E501
             suppress_missing_key_msg_services=data['suppress_missing_key_msg_services'],
             auto_create_profit_events=data['auto_create_profit_events'],
             use_asset_collections_in_cost_basis=data['use_asset_collections_in_cost_basis'],

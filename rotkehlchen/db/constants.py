@@ -77,6 +77,7 @@ COST_BASIS_SETTINGS: Final = (
     'taxfree_after_period',
     'main_currency',
     'treat_eth2_as_eth',
+    'negative_balance_dust_threshold',
 )
 # Bumped whenever a change to the cost basis pass makes rows it materialized before wrong, so
 # that profiles holding such rows compute all of them again, see `invalidate_outdated_cost_basis`.
