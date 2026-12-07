@@ -358,40 +358,23 @@ def test_get_missing_lot_remainder(
 
 
 @pytest.mark.parametrize(
-    (
-        'rule', 'proceeds', 'realized_pnl', 'taxfree_pnl', 'basis_removed',
-        'override', 'counts_cost_basis', 'expected',
-    ),
+    ('rule', 'proceeds', 'realized_pnl', 'override', 'counts_cost_basis', 'expected'),
     [
-        (_EXPENSE_ONLY_RULE, '100', '-100', '0', '40', False, None, False),
-        (_EXPENSE_ONLY_RULE, '100', '-40', '0', '40', False, None, True),
-        (_NON_TAXABLE_RULE, '5', '-5', '0', '5', False, None, True),
-        (_EXPENSE_ONLY_RULE, '5', '-5', '0', '5', True, None, True),
-        (_EXPENSE_ONLY_RULE, '100', '-100', '0', '200', False, True, True),
-        (_EXPENSE_ONLY_RULE, '100', '-40', '0', '40', False, False, False),
-        # Repeating-decimal cancellation residual: amount=7, rate=10000/17, taxable_basis=1/7
-        (
-            _EXPENSE_ONLY_RULE,
-            FVal(7) * (FVal(10_000) / FVal(17)),
-            -(FVal(7) * (FVal(10_000) / FVal(17))) + (
-                FVal(7) * (FVal(10_000) / FVal(17)) - (FVal(1) / FVal(7))
-            ),
-            ZERO,
-            FVal(1) / FVal(7),
-            False,
-            None,
-            True,
-        ),
-        # taxfree_after_period split where realized_pnl == -proceeds but taxfree_pnl != 0
-        (_EXPENSE_ONLY_RULE, '100', '-100', '60', '40', False, None, True),
+        (_EXPENSE_ONLY_RULE, '100', '-100', False, None, False),
+        (_EXPENSE_ONLY_RULE, '100', '-40', False, None, False),
+        (_EXPENSE_ONLY_RULE, None, '-100', False, True, False),
+        (_EXPENSE_ONLY_RULE, '100', None, False, True, False),
+        (_NON_TAXABLE_RULE, '5', '-5', False, None, True),
+        (_EXPENSE_ONLY_RULE, '5', '-5', True, None, True),
+        (_EXPENSE_ONLY_RULE, '100', '-100', False, True, True),
+        (_EXPENSE_ONLY_RULE, '100', '-40', False, False, False),
+        (None, '100', '-100', False, None, True),
     ],
 )
 def test_includes_lot_disposals(
-        rule: BaseEventSettings,
-        proceeds: FVal | str,
-        realized_pnl: FVal | str,
-        taxfree_pnl: FVal | str,
-        basis_removed: FVal | str,
+        rule: BaseEventSettings | None,
+        proceeds: FVal | str | None,
+        realized_pnl: FVal | str | None,
         override: bool,
         counts_cost_basis: bool | None,
         expected: bool,
@@ -400,8 +383,6 @@ def test_includes_lot_disposals(
         rule=rule,
         proceeds=proceeds,
         realized_pnl=realized_pnl,
-        taxfree_pnl=taxfree_pnl,
-        basis_removed=basis_removed,
         is_swap_fee_override=override,
         counts_cost_basis=counts_cost_basis,
     ) is expected
@@ -4649,3 +4630,280 @@ def test_summary_priced_swap_excludes_outgoing_missing_cost_basis_and_keeps_rule
     assert_preloaded_parity(database, usdc_only_filter, usdc_only_summary)
     assert usdc_only_summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
     assert usdc_only_summary['unruled_events_count'] == 0
+
+
+@pytest.mark.parametrize(
+    'method',
+    [CostBasisMethod.FIFO, CostBasisMethod.LIFO, CostBasisMethod.HIFO],
+)
+def test_summary_non_acb_transfer_receipts_surface_origin_issues_without_disposal(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
+    """Under FIFO/LIFO/HIFO, destination-filtered reports with only `TRANSFER_IN` receipts (no
+    disposals) still surface upstream issues across CEX matched transfers, wallet transfers
+    (including single-event `rows=` receive-only), and multi-hop wallet -> basis transfers,
+    without leaking unrelated `missing_cost_basis` from a priced swap."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+    add_accounting_rule(
+        database,
+        HistoryEventType.DEPOSIT,
+        HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+        taxable=False,
+        count_cost_basis_pnl=False,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    wallet_c = make_evm_address()
+    wallet_d = make_evm_address()
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=wallet_c),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=wallet_d),
+            ],
+        )
+
+    events_db = DBHistoryEvents(database)
+    ts_cex_in = Timestamp(TS_2025_JAN + 60)
+    ts_dai_xfer = Timestamp(TS_2025_JAN + 120)
+    ts_eth_xfer = Timestamp(TS_2025_JAN + 180)
+    ts_weth_wrap = Timestamp(TS_2025_JAN + 240)
+    ts_priced_swap = Timestamp(TS_2025_JAN + 300)
+    ts_usdc_xfer = Timestamp(TS_2025_JAN + 360)
+
+    def link_pair(out_event: HistoryBaseEntry, in_event: HistoryBaseEntry) -> None:
+        with database.user_write() as write_cursor:
+            out_id = events_db.add_history_event(write_cursor=write_cursor, event=out_event)
+            in_id = events_db.add_history_event(write_cursor=write_cursor, event=in_event)
+            assert out_id is not None and in_id is not None
+            write_cursor.execute(
+                'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                'VALUES (?, ?, ?)',
+                (out_id, in_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+            )
+
+    # 1a: Kraken 0.5 unpriced ETH -> 1.0 ETH matched transfer to Ethereum wallet_d
+    #     (0.5 from unpriced lot + 0.5 shortfall -> both missing_price and missing_cost_basis)
+    link_pair(
+        _kraken_movement(ts_cex_in, _S.SPEND, A_ETH, '1', 'kraken-out-eth'),
+        make_evm_event(
+            Timestamp(ts_cex_in + 10), _T.RECEIVE, amount='1', asset=A_ETH,
+            location_label=wallet_d,
+        ),
+    )
+    # 1b: Wallet A unpriced DAI -> matched transfer to Wallet B
+    link_pair(
+        make_evm_event(ts_dai_xfer, _T.SPEND, amount='10', asset=A_DAI, location_label=TEST_ADDR1),
+        make_evm_event(
+            Timestamp(ts_dai_xfer + 10), _T.RECEIVE, amount='10', asset=A_DAI,
+            location_label=TEST_ADDR2,
+        ),
+    )
+    # 1c: Wallet A unpriced ETH -> matched transfer to Wallet C -> basis transfer ETH -> WETH
+    link_pair(
+        make_evm_event(ts_eth_xfer, _T.SPEND, amount='1', asset=A_ETH, location_label=TEST_ADDR1),
+        make_evm_event(
+            Timestamp(ts_eth_xfer + 10), _T.RECEIVE, amount='1', asset=A_ETH,
+            location_label=wallet_c,
+        ),
+    )
+    # Guard against #25 regression: priced BTC(no lots) -> USDC swap on Wallet A -> Wallet C
+    link_pair(
+        make_evm_event(
+            ts_usdc_xfer, _T.SPEND, amount='50', asset=A_USDC, location_label=TEST_ADDR1,
+        ),
+        make_evm_event(
+            Timestamp(ts_usdc_xfer + 10), _T.RECEIVE, amount='50', asset=A_USDC,
+            location_label=wallet_c,
+        ),
+    )
+
+    wrap_tx = make_evm_tx_hash()
+    events: list[HistoryBaseEntry] = [
+        HistoryEvent(
+            group_identifier='kraken-in-eth',
+            sequence_index=0,
+            timestamp=TimestampMS(TS_2025_JAN * 1000),
+            location=LOCATION_KRAKEN,
+            event_type=_T.RECEIVE,
+            event_subtype=_S.NONE,
+            asset=A_ETH,
+            amount=FVal('0.5'),
+            location_label='kraken',
+        ),
+        make_evm_event(
+            TS_2025_JAN, _T.RECEIVE, amount='10', asset=A_DAI, location_label=TEST_ADDR1,
+        ),
+        make_evm_event(
+            TS_2025_JAN, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR1,
+        ),
+        make_evm_event(
+            ts_weth_wrap,
+            _T.DEPOSIT,
+            event_subtype=_S.DEPOSIT_TO_PROTOCOL,
+            amount='1',
+            asset=A_ETH,
+            location_label=wallet_c,
+            tx_ref=wrap_tx,
+        ),
+        make_evm_event(
+            ts_weth_wrap,
+            _T.RECEIVE,
+            event_subtype=_S.RECEIVE_WRAPPED,
+            amount='1',
+            asset=A_WETH,
+            location_label=wallet_c,
+            tx_ref=wrap_tx,
+            sequence_index=1,
+        ),
+        *make_swap_events(
+            ts_priced_swap,
+            spend=(A_BTC, '1'),
+            receive=(A_USDC, '50'),
+            location_label=TEST_ADDR1,
+        ),
+    ]
+
+    def price_map(asset: Asset, to_asset: Asset, ts: Timestamp) -> Price:
+        if ts == ts_priced_swap:
+            if asset == A_BTC:
+                return Price(FVal('50'))
+            if asset == A_USDC:
+                return Price(FVal('1'))
+        raise NoPriceForGivenTimestamp(from_asset=asset, to_asset=to_asset, time=ts)
+
+    run_cost_basis(
+        database=database,
+        method=method,
+        events=events,
+        price_map=price_map,
+    )
+
+    # 1a: Kraken -> Ethereum matched transfer (filtered to wallet_d, no disposal)
+    cex_dest_filter = HistoryEventFilterQuery.make(
+        location=LOCATION_ETHEREUM,
+        location_labels=[wallet_d],
+    )
+    cex_summary = query_pnl_report_summary(database, cex_dest_filter)
+    assert_preloaded_parity(database, cex_dest_filter, cex_summary)
+    assert cex_summary['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {
+            IssueKind.MISSING_COST_BASIS.value: 1,
+            IssueKind.MISSING_PRICE.value: 1,
+        },
+    }
+
+    # 1b: Wallet A -> Wallet B matched transfer (filtered to Wallet B, no disposal)
+    wallet_b_filter = HistoryEventFilterQuery.make(location_labels=[TEST_ADDR2])
+    wallet_b_summary = query_pnl_report_summary(database, wallet_b_filter)
+    assert_preloaded_parity(database, wallet_b_filter, wallet_b_summary)
+    assert wallet_b_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+
+    # 1c: Wallet A unpriced ETH -> Wallet C -> basis transfer ETH->WETH (filtered to WETH only)
+    weth_filter = HistoryEventFilterQuery.make(assets=(A_WETH,))
+    weth_summary = query_pnl_report_summary(database, weth_filter)
+    assert_preloaded_parity(database, weth_filter, weth_summary)
+    assert weth_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+
+    # Priced swap BTC(no lots) -> USDC transferred to Wallet C must NOT leak BTC missing_cost_basis
+    usdc_dest_filter = HistoryEventFilterQuery.make(
+        location_labels=[wallet_c],
+        assets=(A_USDC,),
+    )
+    usdc_summary = query_pnl_report_summary(database, usdc_dest_filter)
+    assert_preloaded_parity(database, usdc_dest_filter, usdc_summary)
+    assert usdc_summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+
+def test_summary_fifo_single_event_transfer_receive_only_rows_parity(
+        database: DBHandler,
+) -> None:
+    """Under FIFO, passing only the destination RECEIVE row of a single-event wallet transfer
+    still follows `lot_created_id` back to the unpriced source acquisition."""
+    add_nontaxable_receive_rule(database)
+    transfer_ts = Timestamp(TS_2025_JAN + 120)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+            ],
+        )
+
+    def no_prices(asset: Asset, to_asset: Asset, ts: Timestamp) -> Price:
+        raise NoPriceForGivenTimestamp(from_asset=asset, to_asset=to_asset, time=ts)
+
+    run_cost_basis(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[
+            make_evm_event(
+                TS_2025_JAN, _T.RECEIVE, amount='10', asset=A_DAI, location_label=TEST_ADDR1,
+            ),
+            make_evm_event(
+                transfer_ts, _T.TRANSFER, amount='10', asset=A_DAI,
+                location_label=TEST_ADDR1, address=TEST_ADDR2,
+            ),
+        ],
+        price_map=no_prices,
+    )
+
+    transfer_filter = HistoryEventFilterQuery.make(from_ts=transfer_ts)
+    with database.conn.read_ctx() as cursor:
+        receive_only = [
+            row for row in load_cost_basis_event_rows(cursor, transfer_filter)
+            if row.location_label == TEST_ADDR2
+        ]
+    assert len(receive_only) == 1
+    summary = query_pnl_report_summary(database, transfer_filter, rows=receive_only)
+    assert summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+
+
+def test_summary_step3_excludes_ignored_actions_in_sql(database: DBHandler) -> None:
+    """Unmaterialized events belonging to an ignored action must not surface bucket issues in
+    the Step 3 fallback."""
+    add_nontaxable_receive_rule(database)
+    events_db = DBHistoryEvents(database)
+    ignored_event = make_evm_event(
+        TS_2025_JAN, _T.RECEIVE, amount='5', asset=A_DAI, location_label=TEST_ADDR1,
+    )
+    with database.user_write() as write_cursor:
+        event_id = events_db.add_history_event(write_cursor=write_cursor, event=ignored_event)
+        assert event_id is not None
+        write_cursor.execute(
+            'INSERT INTO ignored_actions(identifier) VALUES (?)',
+            (ignored_event.group_identifier,),
+        )
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_DAI.identifier,
+        ts_start=TS_2025_JAN,
+    )
+
+    report_filter = HistoryEventFilterQuery.make(assets=(A_DAI,))
+    summary = query_pnl_report_summary(database, report_filter)
+    assert_preloaded_parity(
+        database,
+        report_filter,
+        summary,
+        unprocessed_from_ts=summary['health']['unprocessed_from_ts'],
+    )
+    assert summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}

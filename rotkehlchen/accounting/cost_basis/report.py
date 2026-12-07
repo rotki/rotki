@@ -141,13 +141,13 @@ _FULL_COST_BASIS_COLUMNS: Final = (
     'chain_events_info.tx_ref, history_events.extra_data, history_events.notes, cost_basis.id'
 )
 _SUMMARY_COST_BASIS_COLUMNS: Final = (
-    'cost_basis.event_identifier, history_events.group_identifier, cost_basis.location, '
+    'cost_basis.event_identifier, cost_basis.location, '
     'cost_basis.location_label, cost_basis.protocol, cost_basis.asset, cost_basis.timestamp, '
-    'cost_basis.direction, cost_basis.basis_source, cost_basis.lots_consumed_json, '
-    'cost_basis.proceeds, cost_basis.realized_pnl, cost_basis.taxfree_pnl, '
-    'cost_basis.basis_removed, cost_basis.is_taxable, history_events.entry_type, '
-    'history_events.type, history_events.subtype, history_events.amount, '
-    'chain_events_info.counterparty, cost_basis.id'
+    'cost_basis.direction, cost_basis.lot_created_id, cost_basis.basis_source, '
+    'cost_basis.lots_consumed_json, cost_basis.proceeds, cost_basis.realized_pnl, '
+    'cost_basis.taxfree_pnl, cost_basis.basis_removed, cost_basis.is_taxable, '
+    'history_events.entry_type, history_events.type, history_events.subtype, '
+    'history_events.amount, chain_events_info.counterparty, cost_basis.id'
 )
 
 
@@ -493,8 +493,6 @@ def includes_lot_disposals(
         rule: BaseEventSettings | None,
         proceeds: FVal | str | None,
         realized_pnl: FVal | str | None,
-        taxfree_pnl: FVal | str | None,
-        basis_removed: FVal | str | None = None,  # pylint: disable=unused-argument
         *,
         is_swap_fee_override: bool = False,
         counts_cost_basis: bool | None = None,
@@ -502,24 +500,17 @@ def includes_lot_disposals(
     """Whether a priced taxable spend row belongs in `lot_disposals.csv`.
 
     When `counts_cost_basis` was persisted on the spend row (effective swap treatment), use it
-    directly. Otherwise, expense-only spends whose rule has `count_cost_basis_pnl=False` realize
-    exact `realized_pnl = -proceeds` and `taxfree_pnl = 0` (just like fiat fees) and are excluded
-    unless swap-fee pricing overrode them. Checking the exact un-overridden invariant avoids
-    false negatives from `Decimal` cancellation residuals on repeating-decimal basis/rates.
+    directly. Otherwise, expense-only spends whose rule has `taxable=True`,
+    `count_cost_basis_pnl=False`, and `count_entire_amount_spend=True` are excluded unless
+    swap-fee pricing overrode them.
     """
-    if counts_cost_basis is not None:
-        return counts_cost_basis and proceeds is not None and realized_pnl is not None
-    if rule is None or rule.count_cost_basis_pnl or is_swap_fee_override:
-        return True
     if proceeds is None or realized_pnl is None:
         return False
-    if not rule.taxable or not rule.count_entire_amount_spend:
+    if counts_cost_basis is not None:
+        return counts_cost_basis
+    if rule is None or rule.count_cost_basis_pnl or is_swap_fee_override:
         return True
-
-    event_proceeds = _to_fval(proceeds)
-    event_realized = _to_fval(realized_pnl)
-    event_taxfree = ZERO if taxfree_pnl is None else _to_fval(taxfree_pnl)
-    return event_realized != -event_proceeds or event_taxfree != ZERO
+    return not (rule.taxable and rule.count_entire_amount_spend)
 
 
 @dataclass
@@ -599,13 +590,13 @@ class _RuleAccumulator:
 
 class _SummaryRow(NamedTuple):
     event_id: int
-    group_identifier: str
     location: str
     location_label: str | None
     protocol: str | None
     asset: str
     timestamp_ms: TimestampMS
     direction: str
+    lot_created_id: str | None
     basis_source: str | None
     lots_consumed_or_json: list[dict[str, Any]] | str | None
     proceeds_raw: str | None
@@ -684,6 +675,22 @@ def _matches_active_bucket(
     )
 
 
+def _iter_origin_lot_event_ids(
+        lot_created_id: str | None,
+        exclude_event_id: int,
+) -> Iterator[int]:
+    """Yield numeric origin lot event IDs carried into a transfer receipt."""
+    if not lot_created_id:
+        return
+    for raw_lot_id in lot_created_id.split(','):
+        if (
+            raw_lot_id.isascii() and
+            raw_lot_id.isdigit() and
+            (lot_event_id := int(raw_lot_id)) != exclude_event_id
+        ):
+            yield lot_event_id
+
+
 def _iter_summary_rows(
         read_cursor: DBCursor,
         filters: str,
@@ -693,11 +700,11 @@ def _iter_summary_rows(
     if rows is not None:
         for r in rows:
             yield _SummaryRow(
-                r.event_identifier, r.group_identifier, r.location, r.location_label, r.protocol,
-                r.asset_id, r.timestamp_ms, r.direction, r.basis_source, r.lots_consumed,
-                r.proceeds, r.realized_pnl, r.taxfree_pnl, r.basis_removed, r.is_taxable,
-                r.entry_type, r.event_type, r.event_subtype, r.amount, r.counterparty,
-                r.basis_dependency_event_ids, r.row_id, r.swap_out_event_id,
+                r.event_identifier, r.location, r.location_label, r.protocol,
+                r.asset_id, r.timestamp_ms, r.direction, r.lot_created_id, r.basis_source,
+                r.lots_consumed, r.proceeds, r.realized_pnl, r.taxfree_pnl, r.basis_removed,
+                r.is_taxable, r.entry_type, r.event_type, r.event_subtype, r.amount,
+                r.counterparty, r.basis_dependency_event_ids, r.row_id, r.swap_out_event_id,
                 r.counts_cost_basis, r.acb_source_event_ids,
             )
         return
@@ -709,7 +716,7 @@ def _iter_summary_rows(
     )
     for raw in read_cursor.execute(query_sql, bindings):
         yield _SummaryRow(
-            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], TimestampMS(raw[6]), raw[7], raw[8],
+            raw[0], raw[1], raw[2], raw[3], raw[4], TimestampMS(raw[5]), raw[6], raw[7], raw[8],
             raw[9], raw[10], raw[11], raw[12], raw[13], raw[14],
             HistoryBaseEntryType.deserialize_from_db(raw[15]),
             HistoryEventType.deserialize(raw[16]),
@@ -1063,7 +1070,14 @@ def _count_open_data_issues(
             ),
             (),
         ),
-        ('history_events.ignored = 0', ()),
+        ('+history_events.ignored = 0', ()),
+        (
+            (
+                'NOT EXISTS (SELECT 1 FROM ignored_actions '
+                'WHERE ignored_actions.identifier = history_events.group_identifier)'
+            ),
+            (),
+        ),
         (
             (
                 'NOT EXISTS (SELECT 1 FROM multisettings '
@@ -1075,7 +1089,7 @@ def _count_open_data_issues(
     unmatched_locations = sorted({issue.location for issue in still_unmatched})
     if len(unmatched_locations) <= _MAX_INLINE_FILTER_VALUES:
         step3_extra.append((
-            f'history_events.location IN ({", ".join("?" * len(unmatched_locations))})',
+            f'+history_events.location IN ({", ".join("?" * len(unmatched_locations))})',
             unmatched_locations,
         ))
 
@@ -1144,7 +1158,6 @@ def _count_open_data_issues(
 @dataclass
 class _SummaryAggregator:
     """Streaming accumulator for `query_pnl_report_summary`."""
-    treat_eth2_as_eth: bool
     unprocessed_from_ts: TimestampMS | None
     is_acb: bool
     totals_acc: _BreakdownAccumulator = field(default_factory=_BreakdownAccumulator)
@@ -1240,6 +1253,10 @@ class _SummaryAggregator:
                     self.acb_source_event_ids.update(acb_source_event_ids)
                 elif row.basis_source == BasisSource.TRANSFER_IN.value:
                     self.acb_source_event_ids.update(basis_dependency_event_ids or (row.event_id,))
+            elif row.lot_created_id:
+                self.consumed_lot_event_ids.update(
+                    _iter_origin_lot_event_ids(row.lot_created_id, exclude_event_id=row.event_id),
+                )
 
         for lot in consumed_lots:
             lot_id = lot.get('lot_id')
@@ -1347,7 +1364,6 @@ class _SummaryAggregator:
             consumed_lots: list[dict[str, Any]],
             row_proceeds: FVal,
             row_realized_pnl: FVal,
-            row_taxfree_pnl: FVal,
             row_basis_removed: FVal,
             *,
             is_unpriced: bool,
@@ -1378,8 +1394,6 @@ class _SummaryAggregator:
             rule=rule,
             proceeds=row_proceeds,
             realized_pnl=row_realized_pnl,
-            taxfree_pnl=row_taxfree_pnl,
-            basis_removed=row_basis_removed,
             is_swap_fee_override=is_paired_swap_fee,
             counts_cost_basis=counts_cost_basis,
         ):
@@ -1429,7 +1443,6 @@ class _SummaryAggregator:
                 consumed_lots=consumed_lots,
                 row_proceeds=row_proceeds,
                 row_realized_pnl=row_realized_pnl,
-                row_taxfree_pnl=row_taxfree_pnl,
                 row_basis_removed=row_basis_removed,
                 is_unpriced=is_unpriced,
                 is_paired_swap_fee=is_paired_swap_fee,
@@ -1477,7 +1490,7 @@ class _SummaryAggregator:
             filter_query=filter_query,
             prepared_conditions=prepared_conditions,
             extra_conditions=[
-                ('history_events.ignored = 0', ()),
+                ('+history_events.ignored = 0', ()),
                 (
                     (
                         'NOT EXISTS (SELECT 1 FROM event_cost_basis '
@@ -1720,7 +1733,6 @@ def query_pnl_report_summary(
         )
         is_acb = resolved_settings.cost_basis_method == CostBasisMethod.ACB
         agg = _SummaryAggregator(
-            treat_eth2_as_eth=resolved_settings.treat_eth2_as_eth,
             unprocessed_from_ts=resolved_unprocessed_from_ts,
             is_acb=is_acb,
         )

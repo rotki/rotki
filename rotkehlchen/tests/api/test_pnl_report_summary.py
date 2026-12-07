@@ -297,35 +297,3 @@ def test_pnl_report_summary_validation_errors(
         contained_in_msg=expected_field,
         status_code=HTTPStatus.BAD_REQUEST,
     )
-
-
-def test_trigger_cost_basis_reprocessing_endpoint(rotkehlchen_api_server: APIServer) -> None:
-    task_manager = rotkehlchen_api_server.rest_api.rotkehlchen.task_manager
-    assert task_manager is not None
-    with patch.object(
-        task_manager,
-        'trigger_cost_basis_reprocessing',
-        side_effect=[True, False],
-    ) as trigger:
-        response = requests.post(
-            api_url_for(rotkehlchen_api_server, 'triggertaskresource'),
-            json={'task': 'cost_basis_reprocessing'},
-        )
-        already_running_response = requests.post(
-            api_url_for(rotkehlchen_api_server, 'triggertaskresource'),
-            json={'task': 'cost_basis_reprocessing'},
-        )
-    assert assert_proper_sync_response_with_result(response) is True
-    assert assert_proper_sync_response_with_result(already_running_response) is False
-    assert trigger.call_count == 2
-
-    with patch('rotkehlchen.api.rest.is_accounting_update_enabled', return_value=False):
-        disabled_response = requests.post(
-            api_url_for(rotkehlchen_api_server, 'triggertaskresource'),
-            json={'task': 'cost_basis_reprocessing'},
-        )
-    assert_error_response(
-        response=disabled_response,
-        contained_in_msg='Cost basis reprocessing is disabled',
-        status_code=HTTPStatus.NOT_FOUND,
-    )

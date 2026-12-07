@@ -5711,7 +5711,10 @@ def test_outdated_calculation_version_wipes_cost_basis(
     with database.conn.write_ctx() as write_cursor:
         write_cursor.execute(
             'UPDATE key_value_cache SET value = ? WHERE name = ?',
-            ('3', DBCacheStatic.COST_BASIS_CALCULATION_VERSION.value),
+            (
+                str(COST_BASIS_CALCULATION_VERSION - 1),
+                DBCacheStatic.COST_BASIS_CALCULATION_VERSION.value,
+            ),
         )
 
     if via_backup:

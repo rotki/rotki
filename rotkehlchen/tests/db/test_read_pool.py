@@ -11,8 +11,8 @@ import pytest
 import rsqlite
 from sqlcipher3 import dbapi2 as sqlcipher
 
-from rotkehlchen.concurrency import Task, TaskCancelledError, spawn, wait
-from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
+from rotkehlchen.concurrency import CancellationToken, Task, TaskCancelledError, spawn, wait
+from rotkehlchen.db.drivers.sqlite import ContextError, DBConnection, DBConnectionType, DBCursor
 from rotkehlchen.db.utils import unlock_database
 
 if TYPE_CHECKING:
@@ -438,3 +438,75 @@ def test_read_snapshot_rolls_back_when_begin_raises_after_opening_transaction(
 
     with conn.read_snapshot_ctx() as cursor:
         assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
+
+
+def test_read_snapshot_rolls_back_on_real_cancellation(tmp_path: Path) -> None:
+    """Real CancellationToken cancellation inside a pooled read snapshot must
+    let DBConnection.rollback() finish cleanly instead of aborting rollback."""
+    conn = DBConnection(
+        path=tmp_path / 'cancel.db',
+        connection_type=DBConnectionType.GLOBAL,
+        sql_vm_instructions_cb=1,
+    )
+    try:
+        with conn.write_ctx() as cursor:
+            cursor.executescript('PRAGMA journal_mode=WAL;')
+        with conn.write_ctx() as cursor:
+            cursor.execute('CREATE TABLE t(a INTEGER)')
+            cursor.execute('INSERT INTO t VALUES (1)')
+        conn.enable_read_pool(size=1)
+
+        token = CancellationToken()
+        reader: DBConnection | None = None
+
+        def run_cancelled_snapshot() -> None:
+            nonlocal reader
+            with conn.read_snapshot_ctx() as cursor:
+                reader = cursor.connection
+                assert reader._read_only
+                assert reader._conn.in_transaction
+                assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
+                token.cancel('cancelled inside snapshot')
+                cursor.execute(
+                    'WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c '
+                    'WHERE x < 1000) SELECT COUNT(*) FROM c',
+                ).fetchone()
+
+        task = Task(
+            name='cancelled-snapshot',
+            target=run_cancelled_snapshot,
+            token=token,
+        ).start()
+        with pytest.raises(TaskCancelledError, match='cancelled inside snapshot'):
+            task.get()
+
+        assert reader is not None
+        assert not reader._conn.in_transaction
+
+        with conn.read_snapshot_ctx() as cursor:
+            assert cursor.connection is reader
+            assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
+    finally:
+        conn.close()
+
+
+def test_write_or_savepoint_inside_shared_read_snapshot_raises(conn: DBConnection) -> None:
+    """Starting a write transaction or savepoint inside a shared read snapshot
+    raises ContextError instead of deadlocking on the transaction slot."""
+    conn.disable_read_pool()
+    expected_msg = 'Cannot start a write or savepoint inside a shared read snapshot'
+
+    with conn.read_snapshot_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
+        with pytest.raises(ContextError, match=expected_msg), conn.write_ctx():
+            pass
+        with pytest.raises(ContextError, match=expected_msg), conn.savepoint_ctx():
+            pass
+        assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (1,)
+
+    with conn.write_ctx() as write_cursor:
+        write_cursor.execute('INSERT INTO t(a) VALUES (2)')
+    with conn.savepoint_ctx() as savepoint_cursor:
+        savepoint_cursor.execute('INSERT INTO t(a) VALUES (3)')
+    with conn.read_snapshot_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM t').fetchone() == (3,)
