@@ -190,18 +190,28 @@ def _extract_swap_out_event_id(entry: Mapping[str, Any]) -> int | None:
     return None
 
 
-def _parse_spend_lots(raw_json: str | None) -> tuple[list[dict[str, Any]], int | None]:
+class _SpendMetadata(NamedTuple):
+    lots: list[dict[str, Any]]
+    swap_out_event_id: int | None
+    basis_dependency_event_ids: tuple[int, ...]
+
+
+def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
     if not raw_json:
-        return [], None
+        return _SpendMetadata([], None, ())
 
     lots: list[dict[str, Any]] = json.loads(raw_json)
     if not lots:
-        return [], None
+        return _SpendMetadata([], None, ())
 
-    swap_out_event_id = _extract_swap_out_event_id(lots[0])
-    if SWAP_OUT_EVENT_ID in lots[0] and 'lot_id' not in lots[0]:
-        return lots[1:], swap_out_event_id
-    return lots, swap_out_event_id
+    first = lots[0]
+    swap_out_event_id = _extract_swap_out_event_id(first)
+    dependency_event_ids = tuple(first.get(BASIS_DEPENDENCY_EVENT_IDS, ()))
+    if 'lot_id' not in first and (
+        SWAP_OUT_EVENT_ID in first or BASIS_DEPENDENCY_EVENT_IDS in first
+    ):
+        return _SpendMetadata(lots[1:], swap_out_event_id, dependency_event_ids)
+    return _SpendMetadata(lots, swap_out_event_id, dependency_event_ids)
 
 
 def _parse_receive_metadata(raw_json: str | None) -> dict[str, list[int]]:
@@ -247,10 +257,13 @@ def iter_cost_basis_event_rows(
         ordered=True,
     )
     for raw in cursor.execute(query_sql, bindings):
-        is_spend = raw[12] == CostBasisDirection.SPEND.value
-        lots_consumed, swap_out_event_id = (
-            _parse_spend_lots(raw[16]) if is_spend else ([], None)
-        )
+        if raw[12] == CostBasisDirection.SPEND.value:
+            lots_consumed, swap_out_event_id, basis_dependency_event_ids = _parse_spend_lots(
+                raw[16],
+            )
+        else:
+            lots_consumed, swap_out_event_id = [], None
+            basis_dependency_event_ids = _parse_basis_dependency_event_ids(raw[16])
         yield CostBasisEventRow(
             event_identifier=raw[0],
             group_identifier=raw[1],
@@ -278,7 +291,7 @@ def iter_cost_basis_event_rows(
             tx_ref=raw[23],
             extra_data=raw[24],
             notes=raw[25],
-            basis_dependency_event_ids=() if is_spend else _parse_basis_dependency_event_ids(raw[16]),  # noqa: E501
+            basis_dependency_event_ids=basis_dependency_event_ids,
             row_id=raw[26],
             swap_out_event_id=swap_out_event_id,
         )
@@ -1125,10 +1138,13 @@ class _SummaryAggregator:
         if row.direction == CostBasisDirection.SPEND.value:
             if isinstance(row.lots_consumed_or_json, list):
                 consumed_lots = row.lots_consumed_or_json
+                basis_dependency_event_ids = row.basis_dependency_event_ids
                 if swap_out_event_id is None and consumed_lots:
                     swap_out_event_id = _extract_swap_out_event_id(consumed_lots[0])
             elif row.lots_consumed_or_json:
-                consumed_lots, swap_out_event_id = _parse_spend_lots(row.lots_consumed_or_json)
+                consumed_lots, swap_out_event_id, basis_dependency_event_ids = (
+                    _parse_spend_lots(row.lots_consumed_or_json)
+                )
             if self.is_acb and row.row_id > 0 and any('lot_id' in lot for lot in consumed_lots):
                 if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
                     self.acb_source_event_ids.update(

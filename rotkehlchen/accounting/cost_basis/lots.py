@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
 
 # RECEIVE rows have no consumed lots. The JSON column can instead hold acquisition metadata.
+# A swap spend into fiat stores it on its first spend-list entry for the capitalized fees
+# that changed its proceeds, even when it consumes no lots.
 BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
 # Stored on the first consumed-lot entry when an ACB spend empties the pool.
 ACB_POOL_DEPLETED: Final = 'acb_pool_depleted'

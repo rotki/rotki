@@ -4154,6 +4154,89 @@ def test_summary_capitalized_unpriced_swap_fee_flags_missing_price_and_follows_l
     }
 
 
+@pytest.mark.parametrize(('funded', 'expected_pnl', 'expected_lots_consumed', 'expected_issues'), [
+    (
+        True,
+        '50',
+        1,
+        {'total': 1, 'by_kind': {IssueKind.MISSING_PRICE.value: 1}},
+    ),
+    (
+        False,
+        '150',
+        0,
+        {
+            'total': 2,
+            'by_kind': {
+                IssueKind.MISSING_COST_BASIS.value: 1,
+                IssueKind.MISSING_PRICE.value: 1,
+            },
+        },
+    ),
+])
+def test_summary_fiat_sale_with_unpriced_capitalized_fee_keeps_issue_under_asset_filter(
+        database: DBHandler,
+        funded: bool,
+        expected_pnl: str,
+        expected_lots_consumed: int,
+        expected_issues: dict[str, Any],
+) -> None:
+    """An unpriced fee capitalized into a crypto-to-fiat sale is a dependency of the sale's
+    proceeds, so its `missing_price` issue survives a filter on the sold asset even though
+    the fiat receipt has no cost-basis row, whether or not the sale consumes prior lots."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+
+    def query_historical_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        if from_asset == A_ETH and timestamp == TS_2025_FEB:
+            raise NoPriceForGivenTimestamp(
+                from_asset=from_asset,
+                to_asset=to_asset,
+                time=timestamp,
+            )
+        if from_asset == A_ETH:
+            return Price(FVal('2000'))
+        return Price(FVal('1'))
+
+    run_cost_basis(
+        database=database,
+        include_fees_in_cost_basis=True,
+        events=[
+            make_evm_event(
+                timestamp=Timestamp(TS_2025_JAN - 600),
+                event_type=_T.RECEIVE,
+                amount='1',
+                asset=A_ETH,
+            ),
+            *(
+                make_swap_events(
+                    timestamp=TS_2025_JAN,
+                    spend=(A_EUR, '100'),
+                    receive=(A_DAI, '100'),
+                ) if funded else []
+            ),
+            *make_swap_events(
+                timestamp=TS_2025_FEB,
+                spend=(A_DAI, '100'),
+                receive=(A_EUR, '150'),
+                fee=(A_ETH, '0.01'),
+            ),
+        ],
+        price_map=query_historical_price,
+    )
+
+    for filter_query in (
+        HistoryEventFilterQuery.make(from_ts=TS_2025_FEB, to_ts=TS_2025_FEB),
+        HistoryEventFilterQuery.make(from_ts=TS_2025_FEB, to_ts=TS_2025_FEB, assets=(A_DAI,)),
+    ):
+        summary = query_pnl_report_summary(database, filter_query)
+        assert_preloaded_parity(database, filter_query, summary)
+        assert summary['health']['open_data_issues'] == expected_issues
+        assert summary['totals']['taxable_pnl'] == expected_pnl
+        assert summary['totals']['lots_consumed_count'] == expected_lots_consumed
+        assert summary['export_counts']['lot_disposals'] == 1
+
+
 def test_summary_open_data_issues_follows_in_scope_acquisition_basis_dependencies(
         database: DBHandler,
 ) -> None:

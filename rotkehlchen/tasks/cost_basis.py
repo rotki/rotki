@@ -174,6 +174,8 @@ class _SwapSpend(NamedTuple):
     counts_cost_basis: bool
     count_entire_amount_spend: bool
     fee_paid_for_out_event_id: int | None = None
+    # Capitalized fees whose value (or missing price) changed the proceeds of this spend
+    dependency_event_ids: tuple[int, ...] = ()
 
 
 class _PendingBasisTransfer(NamedTuple):
@@ -652,9 +654,10 @@ class _CostBasisPass:
 
         self._swap_basis[in_event.identifier] = _SwapBasis(in_rate, source, basis_dependencies)
         self._swap_proceeds[out_event.identifier] = _SwapSpend(
-            out_rate if priced else None,
-            is_taxable and (in_is_fiat or self.settings.include_crypto2crypto),
-            False,
+            rate=out_rate if priced else None,
+            counts_cost_basis=is_taxable and (in_is_fiat or self.settings.include_crypto2crypto),
+            count_entire_amount_spend=False,
+            dependency_event_ids=tuple(basis_dependencies[1:]) if in_is_fiat else (),
         )
         for fee_id, entry in fee_proceeds:
             self._swap_proceeds[fee_id] = entry
@@ -695,6 +698,8 @@ class _CostBasisPass:
             spend_metadata: dict[str, int | bool | Sequence[int]] = {}
             if fee_paid_for_out_event_id is not None:
                 spend_metadata[SWAP_OUT_EVENT_ID] = fee_paid_for_out_event_id
+            if basis_dependency_event_ids:
+                spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
                 if acb_source_event_ids is not None and len(acb_source_event_ids) > 0:
                     spend_metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
@@ -1092,6 +1097,9 @@ class _CostBasisPass:
             basis_removed=result.basis_removed,
             post_spend_basis_remaining=self.lots.basis_remaining(bucket),
             is_taxable=counts_cost_basis or count_entire_amount_spend,
+            basis_dependency_event_ids=(
+                () if swap_proceeds is None else swap_proceeds.dependency_event_ids
+            ),
             fee_paid_for_out_event_id=(
                 None if swap_proceeds is None else swap_proceeds.fee_paid_for_out_event_id
             ),
