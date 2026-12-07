@@ -578,12 +578,32 @@ class _CostBasisPass:
         basis_dependencies = [out_event.identifier]
         if self.settings.include_fees_in_cost_basis:
             for fee_event in fee_events:
+                assert fee_event.identifier is not None
+                if fee_event.asset == A_KFEE or fee_event.amount == ZERO:
+                    continue
                 if (fee_price := self.get_price(asset=fee_event.asset, timestamp=timestamp)) is not None:  # noqa: E501
                     fee_value = fee_event.amount * fee_price
                     total_fees += fee_value
                     if fee_value != ZERO:
-                        assert fee_event.identifier is not None
                         basis_dependencies.append(fee_event.identifier)
+                else:
+                    basis_dependencies.append(fee_event.identifier)
+                    if (
+                        self.from_ts is None or
+                        fee_event.timestamp >= self.from_ts or
+                        in_event.timestamp >= self.from_ts
+                    ):
+                        self.record_missing_price(
+                            event=fee_event,
+                            bucket=_event_issue_bucket(
+                                fee_event,
+                                treat_eth2_as_eth=treat_eth2_as_eth,
+                                swapped_asset_ids=self._swapped_asset_ids,
+                                fiat_asset_ids=self._fiat_asset_ids,
+                                bucket_cache=self._bucket_cache,
+                            ),
+                            direction='fee',
+                        )
 
         if in_is_fiat:
             out_rate = (base_total - total_fees) / out_event.amount

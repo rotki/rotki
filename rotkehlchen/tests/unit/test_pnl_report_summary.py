@@ -4092,3 +4092,137 @@ def test_summary_attributes_fiat_swap_out_rule_from_its_fee(
     assert_preloaded_parity(database, fee_filter, fee_summary)
     assert fee_summary['totals']['taxable_pnl'] == fee_pnl
     assert fee_summary['applied_rules'] == []
+
+
+def test_summary_capitalized_unpriced_swap_fee_flags_missing_price_and_follows_lot(
+        database: DBHandler,
+) -> None:
+    """An unpriced fee on a swap with `include_fees_in_cost_basis=True` records a
+    `missing_price` issue and stays linked as a basis dependency of the acquired lot."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+    add_accounting_rule(database, _T.SPEND)
+
+    def query_historical_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        if from_asset == A_ETH and timestamp == TS_2025_JAN:
+            raise NoPriceForGivenTimestamp(
+                from_asset=from_asset,
+                to_asset=to_asset,
+                time=timestamp,
+            )
+        if from_asset == A_ETH:
+            return Price(FVal('2000'))
+        if from_asset == A_EUR:
+            return Price(FVal('1'))
+        if from_asset == A_DAI and timestamp == TS_2025_FEB:
+            return Price(FVal('1.5'))
+        return Price(FVal('1'))
+
+    run_cost_basis(
+        database=database,
+        include_fees_in_cost_basis=True,
+        events=[
+            make_evm_event(
+                timestamp=Timestamp(TS_2025_JAN - 600),
+                event_type=_T.RECEIVE,
+                amount='1',
+                asset=A_ETH,
+            ),
+            *make_swap_events(
+                timestamp=TS_2025_JAN,
+                spend=(A_EUR, '100'),
+                receive=(A_DAI, '100'),
+                fee=(A_ETH, '0.01'),
+            ),
+            make_evm_event(
+                timestamp=TS_2025_FEB,
+                event_type=_T.SPEND,
+                amount='100',
+                asset=A_DAI,
+            ),
+        ],
+        price_map=query_historical_price,
+    )
+
+    sale_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB, to_ts=TS_2025_FEB)
+    summary = query_pnl_report_summary(database, sale_filter)
+    assert_preloaded_parity(database, sale_filter, summary)
+    assert summary['totals']['taxable_pnl'] == '50'
+    assert summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+
+
+def test_summary_open_data_issues_follows_in_scope_acquisition_basis_dependencies(
+        database: DBHandler,
+) -> None:
+    """Filtering to an acquired asset with no later disposal still surfaces open issues
+    on the receipt's recorded basis dependencies (e.g. an unpriced USD->DAI swap)."""
+    _add_swap_rule(database)
+
+    def no_prices(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        raise NoPriceForGivenTimestamp(
+            from_asset=from_asset,
+            to_asset=to_asset,
+            time=timestamp,
+        )
+
+    run_cost_basis(
+        database=database,
+        events=make_swap_events(
+            timestamp=TS_2025_JAN,
+            spend=(A_USD, '100'),
+            receive=(A_DAI, '100'),
+        ),
+        price_map=no_prices,
+    )
+
+    dai_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_DAI,))
+    summary = query_pnl_report_summary(database, dai_filter)
+    assert_preloaded_parity(database, dai_filter, summary)
+    assert summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+
+
+def test_summary_open_data_issues_matches_incomplete_swap_against_all_present_legs(
+        database: DBHandler,
+) -> None:
+    """An `incomplete_swap` issue anchored to one leg matches filters targeting any active
+    leg recorded in `present_legs` and is counted once when multiple legs match."""
+    add_nontaxable_receive_rule(database)
+    _add_swap_rule(database)
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor, A_USDC)
+
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(TS_2025_JAN - 600), _T.RECEIVE, amount='1', asset=A_ETH),
+            *make_swap_events(
+                timestamp=TS_2025_JAN,
+                spend=(A_ETH, '1'),
+                receive=(A_DAI, '1000'),
+                fee=(A_USDC, '5'),
+            ),
+        ],
+        price_map=lambda asset, _to, _ts: Price(FVal('1') if asset == A_DAI else FVal('1000')),
+    )
+
+    full_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
+    full_summary = query_pnl_report_summary(database, full_filter)
+    assert_preloaded_parity(database, full_filter, full_summary)
+    assert full_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.INCOMPLETE_SWAP.value: 1},
+    }
+
+    dai_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, assets=(A_DAI,))
+    dai_summary = query_pnl_report_summary(database, dai_filter)
+    assert_preloaded_parity(database, dai_filter, dai_summary)
+    assert dai_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.INCOMPLETE_SWAP.value: 1},
+    }
