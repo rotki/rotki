@@ -676,6 +676,19 @@ def _issue_matches_event_ids(issue: _OpenIssueRow, event_ids: set[int]) -> bool:
     )
 
 
+def _uses_bucket_matching(issue: _OpenIssueRow) -> bool:
+    """Whether an open issue applies bucket-wide rather than only to its specific event.
+
+    Event-specific `missing_price` issues only affect the event itself and any lots or pools
+    that depend on it via exact lineage; bucket-level matching would falsely pull unrelated
+    unpriced deposits from the same bucket into narrow or transferred-lot reports.
+    """
+    return not (
+        issue.kind == IssueKind.MISSING_PRICE.value and
+        issue.event_identifier is not None
+    )
+
+
 def _month_key_utc(timestamp_ms: TimestampMS) -> str:
     return datetime.fromtimestamp(timestamp_ms // 1000, tz=UTC).strftime('%Y-%m')
 
@@ -926,6 +939,7 @@ def _count_open_data_issues(
         prepared_conditions: tuple[list[str], list[str], list[Any]],
         active_buckets: set[tuple[str, str, str, str]],
         active_bucket_prefixes: set[tuple[str, str, str]],
+        active_event_ids: set[int],
         consumed_lot_event_ids: set[int],
         acb_spends: Mapping[Bucket, set[int]],
         acb_source_event_ids: set[int],
@@ -986,13 +1000,16 @@ def _count_open_data_issues(
                     issue.kind in _PRICING_DEPENDENCY_ISSUE_KINDS and
                     _issue_matches_event_ids(issue, pricing_event_ids)
                 ) or
-                _matches_active_bucket(
-                    location=issue.location,
-                    label=issue.location_label,
-                    protocol=issue.protocol,
-                    asset=issue.asset,
-                    buckets=buckets,
-                    prefixes=prefixes,
+                (
+                    _uses_bucket_matching(issue) and
+                    _matches_active_bucket(
+                        location=issue.location,
+                        label=issue.location_label,
+                        protocol=issue.protocol,
+                        asset=issue.asset,
+                        buckets=buckets,
+                        prefixes=prefixes,
+                    )
                 )
             ):
                 issues_by_kind[issue.kind] += 1
@@ -1000,7 +1017,12 @@ def _count_open_data_issues(
                 remaining.append(issue)
         return remaining
 
-    unmatched = record_bucket_matches(open_issues, active_buckets, active_bucket_prefixes)
+    unmatched = record_bucket_matches(
+        issues=open_issues,
+        buckets=active_buckets,
+        prefixes=active_bucket_prefixes,
+        event_ids=active_event_ids,
+    )
     check_post_cutoff = (
         cutoff is not None and
         has_lineage and (
@@ -1032,18 +1054,22 @@ def _count_open_data_issues(
                 pricing_event_ids=lineage_pricing_ids,
             )
         # A reverse-dated matched movement can fund an in-period disposal from a later event.
-        # Only exact dependencies, not bucket matches, cross the cutoff; restrict the SQL lookup
-        # to those dependency IDs (plus incomplete swaps checked via `present_legs`).
+        # Only exact dependencies, not bucket matches, cross the cutoff; pass them via
+        # `json_each` so SQLite scans open issues once (plus incomplete swaps checked via
+        # `present_legs`).
         if check_post_cutoff:
             assert cutoff is not None
-            for chunk, placeholders in get_query_chunks(
-                data=sorted(lineage_event_ids | lineage_pricing_ids),
-            ):
+            if post_cutoff_event_ids := sorted(lineage_event_ids | lineage_pricing_ids):
                 for kind, event_identifier in read_cursor.execute(
                     'SELECT kind, event_identifier FROM data_issues '
                     f'WHERE state IN ({open_state_placeholders}) AND ts_start > ? '
-                    f'AND kind != ? AND event_identifier IN ({placeholders})',
-                    [*OPEN_ISSUE_STATES, cutoff, IssueKind.INCOMPLETE_SWAP.value, *chunk],
+                    'AND kind != ? AND event_identifier IN (SELECT value FROM json_each(?))',
+                    [
+                        *OPEN_ISSUE_STATES,
+                        cutoff,
+                        IssueKind.INCOMPLETE_SWAP.value,
+                        json.dumps(post_cutoff_event_ids),
+                    ],
                 ):
                     if (
                         event_identifier in lineage_event_ids or (
@@ -1101,7 +1127,8 @@ def _count_open_data_issues(
         else:
             still_unmatched.append(issue)
 
-    if len(still_unmatched) == 0:
+    bucket_matchable = [issue for issue in still_unmatched if _uses_bucket_matching(issue)]
+    if len(bucket_matchable) == 0:
         return sum(issues_by_kind.values()), dict(issues_by_kind)
 
     # Collect buckets from unmaterialized filtered history_events using the same bucket effects
@@ -1130,7 +1157,7 @@ def _count_open_data_issues(
             (),
         ),
     ]
-    unmatched_locations = sorted({issue.location for issue in still_unmatched})
+    unmatched_locations = sorted({issue.location for issue in bucket_matchable})
     if len(unmatched_locations) <= _MAX_INLINE_FILTER_VALUES:
         step3_extra.append((
             f'+history_events.location IN ({", ".join("?" * len(unmatched_locations))})',
@@ -1195,7 +1222,7 @@ def _count_open_data_issues(
                 fallback_buckets.add((event.location, label, CPT_ETH2, event.asset.identifier))
                 fallback_bucket_prefixes.add((event.location, label, CPT_ETH2))
 
-    record_bucket_matches(still_unmatched, fallback_buckets, fallback_bucket_prefixes)
+    record_bucket_matches(bucket_matchable, fallback_buckets, fallback_bucket_prefixes)
     return sum(issues_by_kind.values()), dict(issues_by_kind)
 
 
@@ -1226,6 +1253,7 @@ class _SummaryAggregator:
     unruled_event_ids: set[int] = field(default_factory=set)
     active_buckets: set[tuple[str, str, str, str]] = field(default_factory=set)
     active_bucket_prefixes: set[tuple[str, str, str]] = field(default_factory=set)
+    active_event_ids: set[int] = field(default_factory=set)
     consumed_lot_event_ids: set[int] = field(default_factory=set)
     acb_spends: defaultdict[Bucket, set[int]] = field(default_factory=lambda: defaultdict(set))
     acb_source_event_ids: set[int] = field(default_factory=set)
@@ -1249,6 +1277,7 @@ class _SummaryAggregator:
         normalized_protocol = row.protocol or ''
         self.active_buckets.add((row.location, normalized_label, normalized_protocol, row.asset))
         self.active_bucket_prefixes.add((row.location, normalized_label, normalized_protocol))
+        self.active_event_ids.add(row.event_id)
 
         consumed_lots: list[dict[str, Any]] = []
         basis_dependency_event_ids: tuple[int, ...] = ()
@@ -1809,6 +1838,7 @@ def query_pnl_report_summary(
             prepared_conditions=prepared_conditions,
             active_buckets=agg.active_buckets,
             active_bucket_prefixes=agg.active_bucket_prefixes,
+            active_event_ids=agg.active_event_ids,
             consumed_lot_event_ids=agg.consumed_lot_event_ids,
             acb_spends=agg.acb_spends,
             acb_source_event_ids=agg.acb_source_event_ids,

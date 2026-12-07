@@ -5194,3 +5194,184 @@ def test_summary_post_cutoff_pricing_dependency_restricts_issue_kinds(database: 
         'total': 1,
         'by_kind': {IssueKind.MISSING_PRICE.value: 1},
     }
+
+
+def test_summary_event_specific_missing_price_uses_exact_lineage(database: DBHandler) -> None:
+    """Event-specific `missing_price` issues only surface when their event is in scope or in the
+    exact acquisition lineage, while bucket-wide issues on upstream buckets still surface."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+            ],
+        )
+
+    ts_transfer = Timestamp(TS_2025_JAN + 60)
+    ts_unpriced_dai = Timestamp(TS_2025_JAN + 120)
+    ts_unpriced_eth = Timestamp(TS_2023_JUN + 60)
+
+    def price_map(asset: Asset, to_asset: Asset, ts: Timestamp) -> Price:
+        if (
+            (asset == A_DAI and ts == ts_unpriced_dai) or
+            (asset == A_ETH and ts == ts_unpriced_eth)
+        ):
+            raise NoPriceForGivenTimestamp(from_asset=asset, to_asset=to_asset, time=ts)
+        if ts == TS_2025_FEB:
+            return Price(FVal('150'))
+        return Price(FVal('100'))
+
+    run_cost_basis(
+        database=database,
+        events=[
+            # FIFO transfer case: buy 1 DAI for 100 in wallet A, transfer to wallet B,
+            # receive an unrelated unpriced DAI deposit in wallet A, sell transferred DAI in B.
+            make_evm_event(TS_2025_JAN, _T.RECEIVE, amount='1', asset=A_DAI, location_label=TEST_ADDR1),  # noqa: E501
+            make_evm_event(
+                ts_transfer, _T.TRANSFER, amount='1', asset=A_DAI,
+                location_label=TEST_ADDR1, address=TEST_ADDR2,
+            ),
+            make_evm_event(
+                ts_unpriced_dai, _T.RECEIVE, amount='1', asset=A_DAI, location_label=TEST_ADDR1,
+            ),
+            make_evm_event(TS_2025_FEB, _T.SPEND, amount='1', asset=A_DAI, location_label=TEST_ADDR2),  # noqa: E501
+            # Same-wallet time-filtered FIFO case: priced ETH lot consumed in 2025 while an
+            # unconsumed 2023 unpriced ETH deposit sits in the same bucket.
+            make_evm_event(TS_2023_JUN, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR1),  # noqa: E501
+            make_evm_event(
+                ts_unpriced_eth, _T.RECEIVE, amount='1', asset=A_ETH, location_label=TEST_ADDR1,
+            ),
+            make_evm_event(TS_2025_FEB, _T.SPEND, amount='1', asset=A_ETH, location_label=TEST_ADDR1),  # noqa: E501
+        ],
+        price_map=price_map,
+    )
+
+    wallet_b_filter = HistoryEventFilterQuery.make(location_labels=[TEST_ADDR2])
+    wallet_b_summary = query_pnl_report_summary(database, wallet_b_filter)
+    assert_preloaded_parity(database, wallet_b_filter, wallet_b_summary)
+    assert wallet_b_summary['totals']['taxable_pnl'] == '50'
+    assert wallet_b_summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+    # Same-wallet narrowed period excludes the unconsumed prior unpriced ETH deposit, while an
+    # unfiltered report that includes the deposit itself still surfaces its `missing_price`.
+    eth_2025_filter = HistoryEventFilterQuery.make(
+        from_ts=TS_2025_FEB,
+        location_labels=[TEST_ADDR1],
+        assets=(A_ETH,),
+    )
+    eth_2025_summary = query_pnl_report_summary(database, eth_2025_filter)
+    assert_preloaded_parity(database, eth_2025_filter, eth_2025_summary)
+    assert eth_2025_summary['totals']['total_pnl'] == '50'
+    assert eth_2025_summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+    eth_all_filter = HistoryEventFilterQuery.make(location_labels=[TEST_ADDR1], assets=(A_ETH,))
+    eth_all_summary = query_pnl_report_summary(database, eth_all_filter)
+    assert_preloaded_parity(database, eth_all_filter, eth_all_summary)
+    assert eth_all_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 1},
+    }
+
+    # Bucket-wide issues on the upstream wallet-A DAI bucket still surface in the wallet-B report.
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_DAI.identifier,
+        ts_start=TS_2025_JAN,
+    )
+    wallet_b_with_bucket_issue = query_pnl_report_summary(database, wallet_b_filter)
+    assert_preloaded_parity(database, wallet_b_filter, wallet_b_with_bucket_issue)
+    assert wallet_b_with_bucket_issue['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.NEGATIVE_BALANCE.value: 1},
+    }
+
+
+def test_summary_post_cutoff_dependency_lookup_uses_single_json_each_pass(
+        database: DBHandler,
+) -> None:
+    """Post-cutoff lineage dependency matching scans `data_issues` in one `json_each` query."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+            ],
+        )
+
+    events_db = DBHistoryEvents(database)
+    ts_spend = Timestamp(TS_2025_JAN + 60)
+    ts_acq_1 = Timestamp(TS_2025_FEB)
+    ts_acq_2 = Timestamp(TS_2025_FEB + 30)
+    ts_out = Timestamp(TS_2025_FEB + 60)
+    with database.user_write() as write_cursor:
+        in_id = events_db.add_history_event(
+            write_cursor,
+            make_evm_event(TS_2025_JAN, _T.RECEIVE, amount='2', asset=A_DAI, location_label=TEST_ADDR2),  # noqa: E501
+        )
+        out_id = events_db.add_history_event(
+            write_cursor,
+            make_evm_event(ts_out, _T.SPEND, amount='2', asset=A_DAI, location_label=TEST_ADDR1),
+        )
+        assert in_id is not None and out_id is not None
+        write_cursor.execute(
+            'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (out_id, in_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+        )
+
+    def price_map(asset: Asset, to_asset: Asset, ts: Timestamp) -> Price:
+        if ts in (ts_acq_1, ts_acq_2):
+            raise NoPriceForGivenTimestamp(from_asset=asset, to_asset=to_asset, time=ts)
+        return Price(FVal('100'))
+
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(ts_spend, _T.SPEND, amount='2', asset=A_DAI, location_label=TEST_ADDR2),
+            make_evm_event(ts_acq_1, _T.RECEIVE, amount='1', asset=A_DAI, location_label=TEST_ADDR1),  # noqa: E501
+            make_evm_event(ts_acq_2, _T.RECEIVE, amount='1', asset=A_DAI, location_label=TEST_ADDR1),  # noqa: E501
+        ],
+        price_map=price_map,
+    )
+
+    executed_post_cutoff_sql: list[str] = []
+
+    class _TracingCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params: Any = ()) -> Any:
+            if 'FROM data_issues' in sql and 'ts_start > ?' in sql and 'kind != ?' in sql:
+                executed_post_cutoff_sql.append(sql)
+            return self._inner.execute(sql, params)
+
+        def __iter__(self) -> Any:
+            return iter(self._inner)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    jan_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN, to_ts=ts_spend)
+    with database.conn.read_snapshot_ctx() as read_cursor:
+        summary = query_pnl_report_summary(
+            database=database,
+            filter_query=jan_filter,
+            cursor=_TracingCursor(read_cursor),  # type: ignore[arg-type]
+        )
+
+    assert_preloaded_parity(database, jan_filter, summary)
+    assert summary['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {IssueKind.MISSING_PRICE.value: 2},
+    }
+    assert len(executed_post_cutoff_sql) == 1
+    assert 'json_each(?)' in executed_post_cutoff_sql[0]
