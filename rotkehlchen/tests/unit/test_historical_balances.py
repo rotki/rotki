@@ -3626,3 +3626,288 @@ def test_legacy_historical_balances_update_clamps_dust(database: DBHandler) -> N
     balances = {}
     assert HistoricalBalancesManager._update_balances(in_event, balances, FVal('1e-18')) is None
     assert HistoricalBalancesManager._update_balances(real_out_event, balances, FVal('1e-18')) == (3, 'g3')  # noqa: E501
+
+
+def test_lowering_dust_threshold_deletes_stale_event_metrics_when_all_events_stop(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Lowering the dust threshold clears stale event_metrics even when every event stops or skips."""  # noqa: E501
+    events_db = DBHistoryEvents(database)
+    try:
+        with database.user_write() as write_cursor:
+            spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('1e-19'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            receive_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('10'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+
+        # Run 1 with default threshold (1e-18): spend clamps to 0, receive writes 10
+        assert process_historical_balances(database, messages_aggregator) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT event_identifier, metric_value FROM event_metrics ORDER BY timestamp',
+            ).fetchall() == [(spend_id, '0'), (receive_id, '10')]
+            assert len(get_bucket_stops(cursor)) == 0
+
+        # Lower threshold to 0 (marks STALE_BALANCES_FROM_TS = '0') and reprocess from_ts=0:
+        # event 1 stops and event 2 is skipped, leaving metrics_batch empty; stale rows must go.
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(negative_balance_dust_threshold=ZERO),
+            )
+            assert database.get_static_cache(
+                cursor=write_cursor,
+                name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+            ) == '0'
+
+        assert process_historical_balances(
+            database=database,
+            msg_aggregator=messages_aggregator,
+            from_ts=TimestampMS(0),
+        ) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT * FROM event_metrics').fetchall() == []
+            stops = get_bucket_stops(cursor)
+            assert len(stops) == 1
+            assert next(iter(stops.values())).event_identifier == spend_id
+            assert cursor.execute(
+                'SELECT kind, state, event_identifier FROM data_issues',
+            ).fetchall() == [(IssueKind.NEGATIVE_BALANCE.value, IssueState.OPEN.value, spend_id)]
+
+        # Also verify full-pass (from_ts=None) deletion when all events stop/skip
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(
+                    negative_balance_dust_threshold=DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD,
+                ),
+            )
+        assert process_historical_balances(database, messages_aggregator) is True
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(negative_balance_dust_threshold=ZERO),
+            )
+        assert process_historical_balances(
+            database=database,
+            msg_aggregator=messages_aggregator,
+            from_ts=None,
+        ) is True
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute('SELECT * FROM event_metrics').fetchall() == []
+            assert cursor.execute(
+                'SELECT kind, state, event_identifier FROM data_issues',
+            ).fetchall() == [(IssueKind.NEGATIVE_BALANCE.value, IssueState.OPEN.value, spend_id)]
+    finally:
+        CachedSettings().reset()
+
+
+def test_lowering_dust_threshold_resolves_superseded_negative_balance_issue(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Lowering the dust threshold resolves superseded later NEGATIVE_BALANCE issues while
+    preserving new stops, pre-from_ts issues, dismissed issues, and manual resolutions."""
+    events_db = DBHistoryEvents(database)
+    issues_manager = DataIssuesManager(database)
+    try:
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(negative_balance_dust_threshold=FVal('0.001')),
+            )
+            # Bucket 1 (TEST_ADDR1, ETH): event 2 clamped at 0.001, event 3 raises NEGATIVE_BALANCE
+            eth_in_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('1'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            eth_dust_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('1.0001'),  # 0.0001 shortfall <= 0.001
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            eth_large_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(3_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('5'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            # Bucket 2 (TEST_ADDR1, DAI): same pattern, but event 3's issue is DISMISSED
+            events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_DAI,
+                    amount=FVal('1'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            dai_dust_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_DAI,
+                    amount=FVal('1.0001'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            dai_large_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(3_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_DAI,
+                    amount=FVal('5'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            # Bucket 3 (TEST_ADDR2, ETH): manually resolved NEGATIVE_BALANCE issue
+            manual_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('3'),
+                    location_label=TEST_ADDR2,
+                ),
+            )
+            # Bucket 4 (TEST_ADDR2, DAI): pre-from_ts NEGATIVE_BALANCE issue (ts=500 < 1_000)
+            pre_from_ts_spend_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(500),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_DAI,
+                    amount=FVal('4'),
+                    location_label=TEST_ADDR2,
+                ),
+            )
+
+        assert process_historical_balances(database, messages_aggregator) is True
+        issues_by_event = {
+            issue.event_identifier: issue
+            for issue in issues_manager.list_issues()
+        }
+        assert set(issues_by_event) == {
+            eth_large_spend_id,
+            dai_large_spend_id,
+            manual_spend_id,
+            pre_from_ts_spend_id,
+        }
+        issues_manager.dismiss(issues_by_event[dai_large_spend_id].id)
+        issues_manager.resolve_manually(issues_by_event[manual_spend_id].id, note='accepted')
+
+        # Lower threshold to 0 and reprocess from_ts=1_000:
+        # - eth_dust_spend_id now stops Bucket 1 -> OPEN; superseded eth_large_spend_id -> RESOLVED
+        # - dai_dust_spend_id now stops Bucket 2 -> OPEN; dismissed dai_large_spend_id stays DISMISSED  # noqa: E501
+        # - manual_spend_id stays manually RESOLVED with its note
+        # - pre_from_ts_spend_id (ts=500 < from_ts) stays OPEN
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(negative_balance_dust_threshold=ZERO),
+            )
+
+        assert process_historical_balances(
+            database=database,
+            msg_aggregator=messages_aggregator,
+            from_ts=TimestampMS(1_000),
+        ) is True
+        issues_after = {
+            issue.event_identifier: issue
+            for issue in issues_manager.list_issues()
+        }
+        assert issues_after[eth_dust_spend_id].state == IssueState.OPEN
+        assert issues_after[eth_large_spend_id].state == IssueState.RESOLVED
+        assert issues_after[dai_dust_spend_id].state == IssueState.OPEN
+        assert issues_after[dai_large_spend_id].state == IssueState.DISMISSED
+        assert issues_after[manual_spend_id].state == IssueState.RESOLVED
+        assert issues_after[manual_spend_id].payload['resolution'] == {
+            'manual': True,
+            'note': 'accepted',
+        }
+        assert issues_after[pre_from_ts_spend_id].state == IssueState.OPEN
+
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT event_identifier, metric_value FROM event_metrics '
+                'WHERE location_label = ? AND asset = ? ORDER BY timestamp',
+                (TEST_ADDR1, A_ETH.identifier),
+            ).fetchall() == [(eth_in_id, '1')]
+    finally:
+        CachedSettings().reset()

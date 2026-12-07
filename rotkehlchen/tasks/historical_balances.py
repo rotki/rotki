@@ -705,7 +705,6 @@ def process_historical_balances(
     modified_buckets: ModifiedBuckets = {}
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
     resolved_rebasing_events: list[EventIssueScope] = []
-    clamped_negative_balance_events: list[EventIssueScope] = []
     first_batch_written, send_ws_every = False, msg_aggregator.how_many_events_per_ws(total_events)
     for idx, event in enumerate(events):
         if len(bucket_directions := Bucket.from_event(
@@ -733,7 +732,6 @@ def process_historical_balances(
                     modified_buckets=modified_buckets,
                     run_state=run_state,
                     resolved_rebasing_events=resolved_rebasing_events,
-                    clamped_negative_balance_events=clamped_negative_balance_events,
                     last_run_ts=last_run_ts,
                     rebasing_assets=rebasing_assets,
                     rebasing_reconciliation_points=rebasing_reconciliation_points,
@@ -753,7 +751,6 @@ def process_historical_balances(
                         modified_buckets=modified_buckets,
                         run_state=run_state,
                         resolved_rebasing_events=resolved_rebasing_events,
-                        clamped_negative_balance_events=clamped_negative_balance_events,
                         last_run_ts=last_run_ts,
                         rebasing_assets=rebasing_assets,
                         rebasing_reconciliation_points=rebasing_reconciliation_points,
@@ -788,7 +785,7 @@ def process_historical_balances(
             checkpoint()  # cancellation checkpoint of the balance processing loop
             time.sleep(0)
 
-    if len(metrics_batch) != 0:
+    if len(metrics_batch) != 0 or not first_batch_written:
         with database.user_write() as write_cursor:
             _write_metrics_batch(
                 write_cursor=write_cursor,
@@ -803,9 +800,15 @@ def process_historical_balances(
         kind=IssueKind.REBASING_TOKEN,
         issues=resolved_rebasing_events,
     )
-    issues_manager.resolve_event_issues(
+    active_nb_stop_keys = {
+        (location, location_label, protocol, asset, stop.event_identifier)
+        for (location, location_label, protocol, asset), stop in run_state.stops.items()
+        if stop.issue_kind == IssueKind.NEGATIVE_BALANCE
+    }
+    issues_manager.resolve_event_issues_except(
         kind=IssueKind.NEGATIVE_BALANCE,
-        issues=clamped_negative_balance_events,
+        still_active_keys=active_nb_stop_keys,
+        from_ts=from_ts,
     )
 
     msg_aggregator.add_message(
@@ -1036,12 +1039,13 @@ def _write_metrics_batch(
             )
         else:
             write_cursor.execute('DELETE FROM event_metrics')
-    write_cursor.executemany(
-        'INSERT OR REPLACE INTO event_metrics '
-        '(event_identifier, location, location_label, protocol, metric_key, metric_value, asset, timestamp, sequence_index, sort_key) '  # noqa: E501
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        metrics_batch,
-    )
+    if len(metrics_batch) != 0:
+        write_cursor.executemany(
+            'INSERT OR REPLACE INTO event_metrics '
+            '(event_identifier, location, location_label, protocol, metric_key, metric_value, asset, timestamp, sequence_index, sort_key) '  # noqa: E501
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            metrics_batch,
+        )
 
 
 def _bucket_key(bucket: Bucket) -> BucketKey:
@@ -1066,7 +1070,6 @@ def _apply_to_buckets(
         rebasing_assets: frozenset[str],
         rebasing_reconciliation_points: RebasingReconciliationPoints,
         treat_eth2_as_eth: bool,
-        clamped_negative_balance_events: list[EventIssueScope] | None = None,
         negative_balance_dust_threshold: FVal | None = None,
         bucket_directions: BucketEffects | None = None,
         swapped_asset_ids: Mapping[str, str] | None = None,
@@ -1159,21 +1162,18 @@ def _apply_to_buckets(
                 bucket,
                 dust_threshold,
             )
-            if event.identifier is not None:
-                event_scope: EventIssueScope = (
+            if (
+                event.identifier is not None and
+                bucket.asset in rebasing_assets and
+                event.asset.identifier in rebasing_assets
+            ):
+                resolved_rebasing_events.append((
                     bucket.location,
                     bucket.location_label,
                     bucket.protocol,
                     bucket.asset,
                     event.identifier,
-                )
-                if clamped_negative_balance_events is not None:
-                    clamped_negative_balance_events.append(event_scope)
-                if (
-                    bucket.asset in rebasing_assets and
-                    event.asset.identifier in rebasing_assets
-                ):
-                    resolved_rebasing_events.append(event_scope)
+                ))
         if (
             bucket.asset in rebasing_assets and
             event.asset.identifier in rebasing_assets

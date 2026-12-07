@@ -791,7 +791,6 @@ class CostBasisCalculator(CustomizableDateMixin):
                     shortfall=remaining,
                     threshold=self.settings.negative_balance_dust_threshold,
                 )
-                remaining = ZERO
             else:
                 self.missing_acquisitions.append(
                     MissingAcquisition(
