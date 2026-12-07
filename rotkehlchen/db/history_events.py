@@ -167,6 +167,13 @@ HISTORY_EVENT_CUSTOMIZED_LOOKUP_SQL_BY_SIZE: Final[dict[int, str]] = {
     )
     for size in HISTORY_EVENT_BULK_BATCH_SIZES
 }
+HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE: Final[dict[int, str]] = {
+    size: (
+        "SELECT value FROM multisettings WHERE name = 'ignored_asset' "
+        f'AND value IN ({",".join(["?"] * size)})'
+    )
+    for size in HISTORY_EVENT_BULK_BATCH_SIZES
+}
 HISTORY_EVENT_UPDATE_WITH_IGNORED_SQL: Final = (
     'UPDATE history_events SET entry_type=?, group_identifier=?, '
     'sequence_index=?, timestamp=?, location=?, location_label=?, asset=?, '
@@ -1046,7 +1053,7 @@ class DBHistoryEvents:
         in input order so serialization, duplicate-lookup, and secondary-write buffers stay
         bounded regardless of batch size:
         - Inserts new rows via multi-row ``INSERT OR IGNORE ... RETURNING`` with the ``ignored``
-          flag populated inline from the preloaded ignored-asset set.
+          flag populated inline from the chunk's ignored-asset lookup.
         - Writes secondary tables (``chain_events_info``, ``eth_staking_events_info``, and
           ``bitcoin_events_addresses``) via bulk ``executemany``.
         - Collects the minimum affected timestamp and calls ``_mark_events_modified()`` once
@@ -1057,15 +1064,6 @@ class DBHistoryEvents:
         if not history:
             return 0
 
-        # Load the ignored-asset set directly through the write cursor once per batch so each
-        # event insert/update avoids a per-event correlated subquery while reading the current
-        # transactional `multisettings` state instead of the read cache.
-        ignored_assets = {
-            row[0]
-            for row in write_cursor.execute(
-                "SELECT value FROM multisettings WHERE name='ignored_asset'",
-            )
-        }
         accounting_enabled = is_accounting_update_enabled()
 
         inserted_count = 0
@@ -1077,6 +1075,20 @@ class DBHistoryEvents:
 
         for offset in range(0, len(history), HISTORY_EVENT_INSERT_CHUNK_SIZE):
             chunk = history[offset:offset + HISTORY_EVENT_INSERT_CHUNK_SIZE]
+
+            # Look up ignored flags only for assets present in this chunk directly through
+            # write_cursor so small writes avoid scanning all ignored assets while still reading
+            # the current transactional `multisettings` state instead of the read cache.
+            ignored_assets: set[str] = set()
+            for asset_batch in iter_fixed_size_batches(
+                list({event.asset.identifier for event in chunk}),
+            ):
+                ignored_assets.update(
+                    row[0] for row in write_cursor.execute(
+                        HISTORY_EVENT_IGNORED_ASSETS_LOOKUP_SQL_BY_SIZE[len(asset_batch)],
+                        asset_batch,
+                    )
+                )
 
             # Deduplicate (group_identifier, sequence_index) within this chunk so only the first
             # occurrence is sent to INSERT OR IGNORE; later occurrences in the same chunk are
