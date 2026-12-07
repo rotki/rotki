@@ -3,7 +3,7 @@ import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
@@ -122,7 +122,7 @@ from rotkehlchen.user_messages import LocalDbProblem, UnknownAssetSeen
 from rotkehlchen.utils.misc import ts_ms_to_sec, ts_sec_to_ms
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Iterator, Mapping, Sequence
 
     from rotkehlchen.chain.solana.rpc import Signature
     from rotkehlchen.db.dbhandler import DBHandler
@@ -132,6 +132,61 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 NOTES_ADDRESS_MARKER_RE = re.compile(r'\b(?:to|from)\b\s+(.+)$')
+
+HISTORY_EVENT_INSERT_COLUMNS: Final = (
+    'entry_type, group_identifier, sequence_index, timestamp, location, '
+    'location_label, asset, amount, notes, type, subtype, extra_data, ignored'
+)
+HISTORY_EVENT_INSERT_ROW_PLACEHOLDER: Final = '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+HISTORY_EVENT_BULK_BATCH_SIZES: Final[tuple[int, ...]] = tuple(
+    size for size in (256, 128, 64, 32, 16, 8, 4, 2, 1)
+    if size <= SQL_VARIABLE_CHUNK_SIZE // 13
+)
+HISTORY_EVENT_INSERT_CHUNK_SIZE: Final = HISTORY_EVENT_BULK_BATCH_SIZES[0]
+HISTORY_EVENT_INSERT_SQL_BY_SIZE: Final[dict[int, str]] = {
+    size: (
+        f'INSERT OR IGNORE INTO history_events({HISTORY_EVENT_INSERT_COLUMNS}) '
+        f'VALUES {",".join([HISTORY_EVENT_INSERT_ROW_PLACEHOLDER] * size)} '
+        'RETURNING identifier, group_identifier, sequence_index'
+    )
+    for size in HISTORY_EVENT_BULK_BATCH_SIZES
+}
+HISTORY_EVENT_LOOKUP_SQL_BY_SIZE: Final[dict[int, str]] = {
+    size: (
+        'SELECT identifier, entry_type, group_identifier, sequence_index, timestamp, '
+        'location, location_label, asset, amount, notes, type, subtype, extra_data, '
+        'ignored FROM history_events '
+        f'WHERE (group_identifier, sequence_index) IN (VALUES {",".join(["(?, ?)"] * size)})'
+    )
+    for size in HISTORY_EVENT_BULK_BATCH_SIZES
+}
+HISTORY_EVENT_CUSTOMIZED_LOOKUP_SQL_BY_SIZE: Final[dict[int, str]] = {
+    size: (
+        'SELECT parent_identifier FROM history_events_mappings '
+        f'WHERE parent_identifier IN ({",".join(["?"] * size)}) AND name=? AND value=?'
+    )
+    for size in HISTORY_EVENT_BULK_BATCH_SIZES
+}
+HISTORY_EVENT_UPDATE_WITH_IGNORED_SQL: Final = (
+    'UPDATE history_events SET entry_type=?, group_identifier=?, '
+    'sequence_index=?, timestamp=?, location=?, location_label=?, asset=?, '
+    'amount=?, notes=?, type=?, subtype=?, extra_data=?, ignored=? '
+    'WHERE identifier=?'
+)
+
+
+def iter_fixed_size_batches[T](
+        items: Sequence[T],
+        batch_sizes: Sequence[int] = HISTORY_EVENT_BULK_BATCH_SIZES,
+) -> Iterator[Sequence[T]]:
+    """Yield slices of ``items`` whose lengths come only from ``batch_sizes`` (descending,
+    ending with 1) so SQLite's statement cache sees a small, bounded set of SQL shapes."""
+    offset = 0
+    total = len(items)
+    for batch_size in batch_sizes:
+        while total - offset >= batch_size:
+            yield items[offset:offset + batch_size]
+            offset += batch_size
 
 
 def get_bitcoin_counterparty_addresses(
@@ -754,6 +809,31 @@ class DBHistoryEvents:
         return len(rows)
 
     @staticmethod
+    def _get_bitcoin_counterparty_addresses_for_event(
+            location: LocationIdentifier,
+            event_type: HistoryEventType,
+            notes: str | None,
+            decoded_addresses: Sequence[str] | None,
+    ) -> Sequence[str]:
+        if (
+            location not in (LOCATION_BITCOIN, LOCATION_BITCOIN_CASH) or
+            event_type not in (
+                HistoryEventType.SPEND,
+                HistoryEventType.RECEIVE,
+                HistoryEventType.TRANSFER,
+            )
+        ):
+            return ()
+
+        if decoded_addresses is not None:
+            return decoded_addresses
+
+        return get_bitcoin_counterparty_addresses(
+            location=location,
+            notes=notes,
+        )
+
+    @staticmethod
     def _store_bitcoin_event_counterparty_addresses(
             write_cursor: DBCursor,
             identifier: int,
@@ -771,25 +851,13 @@ class DBHistoryEvents:
                 'DELETE FROM bitcoin_events_addresses WHERE event_identifier=?',
                 (identifier,),
             )
-        if (
-            location not in (LOCATION_BITCOIN, LOCATION_BITCOIN_CASH) or
-            event_type not in (
-                HistoryEventType.SPEND,
-                HistoryEventType.RECEIVE,
-                HistoryEventType.TRANSFER,
-            )
-        ):
-            return
 
-        if decoded_addresses is not None:
-            addresses = decoded_addresses
-        else:
-            addresses = get_bitcoin_counterparty_addresses(
-                location=location,
-                notes=notes,
-            )
-
-        if len(addresses) == 0:
+        if len(addresses := DBHistoryEvents._get_bitcoin_counterparty_addresses_for_event(
+            location=location,
+            event_type=event_type,
+            notes=notes,
+            decoded_addresses=decoded_addresses,
+        )) == 0:
             return
 
         write_cursor.executemany(
@@ -880,112 +948,270 @@ class DBHistoryEvents:
             )
         return identifier
 
+    @staticmethod
+    def _update_existing_history_events(
+            write_cursor: DBCursor,
+            duplicate_candidates: list[tuple[
+                HistoryBaseEntry,
+                tuple[tuple[str, str, tuple[Any, ...]], ...],
+                int,
+            ]],
+            updated_ids: set[int] | None,
+            affected_groups: set[str] | None,
+            min_timestamp: TimestampMS | None,
+    ) -> tuple[TimestampMS | None, bool]:
+        """Refresh non-customized duplicate history events in bulk.
+
+        Returns ``(min_timestamp, any_updated)``.
+        """
+        unique_keys = list({
+            (event.group_identifier, event.sequence_index)
+            for event, _, _ in duplicate_candidates
+        })
+        existing_by_key: dict[tuple[Any, int], tuple[Any, ...]] = {}
+        for key_batch in iter_fixed_size_batches(unique_keys):
+            params = [val for pair in key_batch for val in pair]
+            for row in write_cursor.execute(
+                HISTORY_EVENT_LOOKUP_SQL_BY_SIZE[len(key_batch)],
+                params,
+            ):
+                existing_by_key[row[2], row[3]] = row
+
+        # Only check customization state for rows where at least one duplicate candidate differs.
+        changed_ids: set[int] = set()
+        for event, serialized, ignored_flag in duplicate_candidates:
+            existing = existing_by_key[event.group_identifier, event.sequence_index]
+            if existing[1:] != (*serialized[0][2], ignored_flag):
+                changed_ids.add(existing[0])
+
+        if len(changed_ids) == 0:
+            return min_timestamp, False
+
+        customized_state_db = HistoryMappingState.CUSTOMIZED.serialize_for_db()
+        customized_ids: set[int] = set()
+        for id_batch in iter_fixed_size_batches(list(changed_ids)):
+            customized_ids.update(
+                row[0] for row in write_cursor.execute(
+                    HISTORY_EVENT_CUSTOMIZED_LOOKUP_SQL_BY_SIZE[len(id_batch)],
+                    (*id_batch, HISTORY_MAPPING_KEY_STATE, customized_state_db),
+                )
+            )
+
+        base_updates: list[tuple[Any, ...]] = []
+        secondary_updates: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
+        for event, serialized, ignored_flag in duplicate_candidates:
+            key = (event.group_identifier, event.sequence_index)
+            existing = existing_by_key[key]
+            new_base_with_ignored = (*serialized[0][2], ignored_flag)
+            if existing[1:] == new_base_with_ignored:
+                continue
+
+            identifier = existing[0]
+            if identifier in customized_ids:
+                continue
+
+            base_updates.append((*new_base_with_ignored, identifier))
+            for _, update_str, sec_bindings in serialized[1:]:
+                secondary_updates[update_str].append((*sec_bindings, identifier))
+
+            existing_by_key[key] = (identifier, *new_base_with_ignored)
+            if updated_ids is not None:
+                updated_ids.add(identifier)
+            if affected_groups is not None:
+                affected_groups.add(event.group_identifier)
+            earliest = min(TimestampMS(existing[4]), event.timestamp)
+            if min_timestamp is None or earliest < min_timestamp:
+                min_timestamp = earliest
+
+        if len(base_updates) != 0:
+            write_cursor.executemany(HISTORY_EVENT_UPDATE_WITH_IGNORED_SQL, base_updates)
+        for update_str, rows in secondary_updates.items():
+            write_cursor.executemany(f'{update_str} WHERE identifier=?', rows)
+
+        return min_timestamp, len(base_updates) != 0
+
     def add_history_events(
             self,
             write_cursor: DBCursor,
             history: Sequence[HistoryBaseEntry],
             update_existing: bool = False,
     ) -> int:
-        """Insert a list of history events in the database with batched modification tracking.
+        """Insert a list of history events in the database using bulk SQL operations and
+        batched modification tracking.
 
         Returns the number of newly inserted events, excluding duplicates. When
         ``update_existing`` is true, non-customized duplicate events are refreshed.
 
-        This method batches modification tracking for efficiency:
-        - Instead of calling _mark_events_modified() for each event,
-          it collects the minimum timestamp and calls it once at the end.
-        - Example: For 100 events, this reduces cache updates from 200 to 2.
+        This method processes ``history`` in bounded chunks of ``HISTORY_EVENT_INSERT_CHUNK_SIZE``
+        in input order so serialization, duplicate-lookup, and secondary-write buffers stay
+        bounded regardless of batch size:
+        - Inserts new rows via multi-row ``INSERT OR IGNORE ... RETURNING`` with the ``ignored``
+          flag populated inline from the preloaded ignored-asset set.
+        - Writes secondary tables (``chain_events_info``, ``eth_staking_events_info``, and
+          ``bitcoin_events_addresses``) via bulk ``executemany``.
+        - Collects the minimum affected timestamp and calls ``_mark_events_modified()`` once
+          at the end of the batch.
 
         Check add_history_event() to see possible Exceptions
         """
         if not history:
             return 0
 
-        inserted_count = 0
-        min_timestamp: TimestampMS | None = None
-        updated_ids: list[int] = []
-        affected_groups: set[str] = set()
         # Load the ignored-asset set once for the whole batch (the call is cached) so each event
-        # insert avoids a per-event correlated subquery to compute its `ignored` flag.
+        # insert/update avoids a per-event correlated subquery to compute its `ignored` flag.
         ignored_assets = self.db.get_ignored_asset_ids(cursor=write_cursor)
+        accounting_enabled = is_accounting_update_enabled()
 
-        # Add all events WITHOUT calling _mark_events_modified for each
-        for event in history:
-            if self.add_history_event(
-                write_cursor=write_cursor,
-                event=event,
-                skip_tracking=True,  # Skip tracking per-event
-                ignored_assets=ignored_assets,
-            ) is not None:  # Only track if event was actually added (not a duplicate)
-                inserted_count += 1
-                affected_groups.add(event.group_identifier)
-                if min_timestamp is None or event.timestamp < min_timestamp:
-                    # Track the minimum timestamp
-                    min_timestamp = event.timestamp
-            elif update_existing:
-                existing = write_cursor.execute(
-                    'SELECT identifier, entry_type, group_identifier, sequence_index, timestamp, '
-                    'location, location_label, asset, amount, notes, type, subtype, extra_data, '
-                    'ignored FROM history_events '
-                    'WHERE group_identifier=? AND sequence_index=?',
-                    (event.group_identifier, event.sequence_index),
-                ).fetchone()
-                assert existing is not None
-                serialized = event.serialize_for_db()
-                if existing[1:] == (
-                        *serialized[0][2],
+        inserted_count = 0
+        has_updates = False
+        min_timestamp: TimestampMS | None = None
+        cost_basis_from_ts: TimestampMS | None = None
+        affected_groups: set[str] | None = set() if accounting_enabled else None
+        updated_ids: set[int] | None = set() if accounting_enabled else None
+
+        for offset in range(0, len(history), HISTORY_EVENT_INSERT_CHUNK_SIZE):
+            chunk = history[offset:offset + HISTORY_EVENT_INSERT_CHUNK_SIZE]
+
+            # Deduplicate (group_identifier, sequence_index) within this chunk so only the first
+            # occurrence is sent to INSERT OR IGNORE; later occurrences in the same chunk are
+            # guaranteed duplicates and only matter when update_existing=True.
+            first_entries: list[tuple[
+                HistoryBaseEntry,
+                tuple[tuple[str, str, tuple[Any, ...]], ...],
+                int,
+            ]] = []
+            first_index_by_key: dict[tuple[Any, int], int] = {}
+            in_chunk_duplicates: list[tuple[
+                HistoryBaseEntry,
+                tuple[tuple[str, str, tuple[Any, ...]], ...],
+                int,
+            ]] = []
+            duplicate_order: list[tuple[bool, int]] = []
+
+            for event in chunk:
+                key = (event.group_identifier, event.sequence_index)
+                if key in first_index_by_key:
+                    if update_existing:
+                        duplicate_order.append((True, len(in_chunk_duplicates)))
+                        in_chunk_duplicates.append((
+                            event,
+                            event.serialize_for_db(),
+                            int(event.asset.identifier in ignored_assets),
+                        ))
+                else:
+                    entry_idx = len(first_entries)
+                    first_index_by_key[key] = entry_idx
+                    first_entries.append((
+                        event,
+                        event.serialize_for_db(),
                         int(event.asset.identifier in ignored_assets),
-                ):
-                    continue
-                if write_cursor.execute(
-                    'SELECT 1 FROM history_events_mappings WHERE parent_identifier=? '
-                    'AND name=? AND value=?',
-                    (
-                        existing[0],
-                        HISTORY_MAPPING_KEY_STATE,
-                        HistoryMappingState.CUSTOMIZED.serialize_for_db(),
-                    ),
-                ).fetchone() is None:
-                    for idx, (_, updatestr, bindings) in enumerate(serialized):
-                        if idx != 0:
-                            write_cursor.execute(
-                                f'{updatestr} WHERE identifier=?',
-                                (*bindings, existing[0]),
-                            )
-                            continue
-                        write_cursor.execute(
-                            f'{updatestr}, ignored=(CASE WHEN EXISTS '
-                            "(SELECT 1 FROM multisettings WHERE name = 'ignored_asset' "
-                            'AND value = ?) '
-                            'THEN 1 ELSE 0 END) WHERE identifier=?',
-                            (*bindings, event.asset.identifier, existing[0]),
-                        )
-                    updated_ids.append(existing[0])
+                    ))
+                    if update_existing:
+                        duplicate_order.append((False, entry_idx))
+
+            returned_rows: list[tuple[int, str, int]] = []
+            for entry_batch in iter_fixed_size_batches(first_entries):
+                params: list[Any] = []
+                for _, serialized, ignored_flag in entry_batch:
+                    params.extend(serialized[0][2])
+                    params.append(ignored_flag)
+                returned_rows.extend(write_cursor.execute(
+                    HISTORY_EVENT_INSERT_SQL_BY_SIZE[len(entry_batch)],
+                    params,
+                ).fetchall())
+
+            inserted_indices: set[int] = set()
+            secondary_inserts: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
+            bitcoin_address_rows: list[tuple[int, str]] = []
+            for identifier, group_identifier, sequence_index in returned_rows:
+                entry_idx = first_index_by_key[group_identifier, sequence_index]
+                if update_existing:
+                    inserted_indices.add(entry_idx)
+                event, serialized, _ = first_entries[entry_idx]
+                inserted_count += 1
+                if affected_groups is not None:
                     affected_groups.add(event.group_identifier)
-                    if min_timestamp is None:
-                        min_timestamp = min(existing[4], event.timestamp)
-                    elif (earliest := min(existing[4], event.timestamp)) < min_timestamp:
-                        min_timestamp = earliest
+                if min_timestamp is None or event.timestamp < min_timestamp:
+                    min_timestamp = event.timestamp
+                for insert_query, _, sec_bindings in serialized[1:]:
+                    secondary_inserts[insert_query].append((identifier, *sec_bindings))
+                if len(addresses := self._get_bitcoin_counterparty_addresses_for_event(
+                    location=event.location,
+                    event_type=event.event_type,
+                    notes=event.notes,
+                    decoded_addresses=(
+                        event.counterparty_addresses if isinstance(event, BitcoinEvent) else None
+                    ),
+                )) != 0:
+                    bitcoin_address_rows.extend((identifier, address) for address in addresses)
+
+            for insert_query, rows in secondary_inserts.items():
+                write_cursor.executemany(f'INSERT OR IGNORE INTO {insert_query}', rows)
+
+            if len(bitcoin_address_rows) != 0:
+                write_cursor.executemany(
+                    'INSERT OR IGNORE INTO bitcoin_events_addresses('
+                    'event_identifier, address'
+                    ') VALUES(?, ?)',
+                    bitcoin_address_rows,
+                )
+
+            if update_existing and len(duplicate_candidates := [
+                in_chunk_duplicates[idx] if is_in_chunk_dup else first_entries[idx]
+                for is_in_chunk_dup, idx in duplicate_order
+                if is_in_chunk_dup or idx not in inserted_indices
+            ]) != 0:
+                min_timestamp, chunk_updated = self._update_existing_history_events(
+                    write_cursor=write_cursor,
+                    duplicate_candidates=duplicate_candidates,
+                    updated_ids=updated_ids,
+                    affected_groups=affected_groups,
+                    min_timestamp=min_timestamp,
+                )
+                if chunk_updated:
+                    has_updates = True
+
+            if accounting_enabled:
+                if updated_ids is not None and len(updated_ids) >= SQL_VARIABLE_CHUNK_SIZE:
+                    cost_basis_from_ts = self._earliest_ts(
+                        cost_basis_from_ts,
+                        self.get_earliest_matched_component_ts(
+                            cursor=write_cursor,
+                            event_ids=list(updated_ids),
+                        ),
+                    )
+                    updated_ids.clear()
+                if affected_groups is not None and len(affected_groups) >= SQL_VARIABLE_CHUNK_SIZE:
+                    cost_basis_from_ts = self._earliest_ts(
+                        cost_basis_from_ts,
+                        self.get_earliest_group_ts(
+                            cursor=write_cursor,
+                            group_identifiers=affected_groups,
+                        ),
+                    )
+                    affected_groups.clear()
 
         # Call tracking ONCE for the entire batch with minimum timestamp
         if min_timestamp is not None:
-            if len(updated_ids) != 0:
+            if has_updates:
                 bump_cost_basis_match_cache_version(write_cursor)
-            cost_basis_from_ts: TimestampMS | None = None
-            if is_accounting_update_enabled():
-                matched_min_ts = (
-                    self.get_earliest_matched_component_ts(
-                        cursor=write_cursor,
-                        event_ids=updated_ids,
+            if accounting_enabled:
+                if updated_ids is not None and len(updated_ids) != 0:
+                    cost_basis_from_ts = self._earliest_ts(
+                        cost_basis_from_ts,
+                        self.get_earliest_matched_component_ts(
+                            cursor=write_cursor,
+                            event_ids=list(updated_ids),
+                        ),
                     )
-                    if len(updated_ids) != 0
-                    else None
-                )
-                group_min_ts = self.get_earliest_group_ts(
-                    cursor=write_cursor,
-                    group_identifiers=affected_groups,
-                )
-                cost_basis_from_ts = self._earliest_ts(matched_min_ts, group_min_ts)
+                if affected_groups is not None and len(affected_groups) != 0:
+                    cost_basis_from_ts = self._earliest_ts(
+                        cost_basis_from_ts,
+                        self.get_earliest_group_ts(
+                            cursor=write_cursor,
+                            group_identifiers=affected_groups,
+                        ),
+                    )
             self._mark_events_modified(
                 write_cursor=write_cursor,
                 timestamp=min_timestamp,
