@@ -16,6 +16,7 @@ from rotkehlchen.accounting.cost_basis.matched_transfers import (
 )
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_MKR, A_USD, A_WETH
+from rotkehlchen.db.settings import DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -102,6 +103,7 @@ def _make_bucket_lots() -> BucketLots[Bucket]:
     settings = MagicMock()
     settings.cost_basis_method = CostBasisMethod.FIFO
     settings.taxfree_after_period = -1
+    settings.negative_balance_dust_threshold = DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD
     return BucketLots[Bucket](settings)
 
 

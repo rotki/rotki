@@ -48,6 +48,7 @@ from rotkehlchen.api.websockets.typedefs import (
     ProgressUpdateSubType,
     WSMessageType,
 )
+from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
@@ -449,6 +450,20 @@ class _CostBasisPass:
         uncovered = requested_amount - covered_amount
         if uncovered <= ZERO:
             return
+        if is_dust_shortfall(
+            amount=uncovered,
+            threshold=self.settings.negative_balance_dust_threshold,
+        ):
+            log.debug(
+                'Ignoring dust missing cost-basis shortfall',
+                event_identifier=event.identifier,
+                bucket=bucket,
+                requested_amount=requested_amount,
+                covered_amount=covered_amount,
+                uncovered_amount=uncovered,
+                threshold=self.settings.negative_balance_dust_threshold,
+            )
+            return
         assert event.identifier is not None
         self.record_issue(
             kind=IssueKind.MISSING_COST_BASIS,
@@ -672,7 +687,20 @@ class _CostBasisPass:
         lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
         covered = sum((entry.amount for entry in moved), start=ZERO)
         if (unknown_amount := source_amount - covered) > ZERO:
-            if record_missing_for is not None:
+            if is_dust_shortfall(
+                amount=unknown_amount,
+                threshold=self.settings.negative_balance_dust_threshold,
+            ):
+                log.debug(
+                    'Ignoring dust cost-basis shortfall during lot move',
+                    event_identifier=received.identifier,
+                    destination=destination,
+                    source_amount=source_amount,
+                    covered_amount=covered,
+                    shortfall=unknown_amount,
+                    threshold=self.settings.negative_balance_dust_threshold,
+                )
+            elif record_missing_for is not None:
                 spend_event, issue_bucket = record_missing_for
                 self.record_missing_cost_basis(
                     event=spend_event,

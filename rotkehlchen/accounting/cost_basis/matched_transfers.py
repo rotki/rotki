@@ -7,6 +7,7 @@ Separated into two layers:
 """
 import hashlib
 import json
+import logging
 import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from weakref import WeakKeyDictionary
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_DAI, A_GLM, A_MKR, A_REP, A_SAI
@@ -30,6 +32,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import EventDirection
+from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.events import (
     OLD_GNT_ASSET,
     OLD_REP_ASSET,
@@ -131,6 +134,9 @@ if TYPE_CHECKING:
                 lot_order: int | None = None,
         ) -> None: ...
 
+
+logger = logging.getLogger(__name__)
+log = RotkehlchenLogsAdapter(logger)
 
 ASSET_MOVEMENT_TRANSIT_LOCATION: Final = 'asset_movement_match'
 # Sky's pre-penalty MKR -> SKY conversion rate (1 MKR = 24,000 SKY) and the UTC timestamp
@@ -934,12 +940,27 @@ class MatchedTransferState:
         )
         if is_stale:
             if (covered := sum((entry.amount for entry in moved), start=ZERO)) < event.amount:
-                self._host.record_missing_cost_basis(
-                    event=event,
-                    bucket=source,
-                    requested_amount=event.amount,
-                    covered_amount=covered,
-                )
+                shortfall = event.amount - covered
+                if is_dust_shortfall(
+                    amount=shortfall,
+                    threshold=self._host.lots.settings.negative_balance_dust_threshold,
+                ):
+                    log.debug(
+                        'Ignoring dust cost-basis shortfall during matched transfer out',
+                        event_identifier=event.identifier,
+                        bucket=source,
+                        requested_amount=event.amount,
+                        covered_amount=covered,
+                        shortfall=shortfall,
+                        threshold=self._host.lots.settings.negative_balance_dust_threshold,
+                    )
+                else:
+                    self._host.record_missing_cost_basis(
+                        event=event,
+                        bucket=source,
+                        requested_amount=event.amount,
+                        covered_amount=covered,
+                    )
             basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
             self._host.add_row(
                 event=event,

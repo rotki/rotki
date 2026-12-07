@@ -16,6 +16,7 @@ from rotkehlchen.accounting.cost_basis.base import (
     BaseCostBasisMethod,
     CostBasisEvents,
 )
+from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.fval import FVal
 from rotkehlchen.types import Price, Timestamp
@@ -257,12 +258,18 @@ class BucketLots[K: Hashable]:
                             - rem_after * last.lot.rate
                         )
                 self._total_basis[bucket] = self._total_basis.get(bucket, ZERO) - basis_removed
+        uncovered_amount = max(ZERO, amount - covered)
+        if is_dust_shortfall(
+            amount=uncovered_amount,
+            threshold=self.settings.negative_balance_dust_threshold,
+        ):
+            uncovered_amount = ZERO
         return SpendResult(
             consumed=consumed,
             taxable_amount=info.taxable_amount,
             taxable_basis=info.taxable_bought_cost,
             taxfree_basis=info.taxfree_bought_cost,
-            uncovered_amount=max(ZERO, amount - covered),
+            uncovered_amount=uncovered_amount,
         )
 
     def extract(
