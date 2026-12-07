@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n';
 import CalculatePastCostBasisSetting from '@/modules/settings/accounting/CalculatePastCostBasisSetting.vue';
 import CostBasisFeesSetting from '@/modules/settings/accounting/CostBasisFeesSetting.vue';
 import CostBasisMethodSetting from '@/modules/settings/accounting/CostBasisMethodSetting.vue';
+import NegativeBalanceDustThresholdSetting from '@/modules/settings/accounting/NegativeBalanceDustThresholdSetting.vue';
 import UseAssetCollectionsInCostBasisSetting from '@/modules/settings/accounting/UseAssetCollectionsInCostBasisSetting.vue';
 import SettingsItem from '@/modules/settings/controls/SettingsItem.vue';
 import SettingCategory from '@/modules/settings/SettingCategory.vue';
@@ -42,6 +43,12 @@ const { t } = useI18n({ useScope: 'global' });
         {{ t('accounting_settings.trade.descriptions.use_asset_collections_in_cost_basis') }}
       </template>
       <UseAssetCollectionsInCostBasisSetting />
+    </SettingsItem>
+    <SettingsItem setting-key="negativeBalanceDustThreshold">
+      <template #subtitle>
+        {{ t('accounting_settings.trade.descriptions.negative_balance_dust_threshold') }}
+      </template>
+      <NegativeBalanceDustThresholdSetting />
     </SettingsItem>
   </SettingCategory>
 </template>

@@ -55,6 +55,14 @@ export const accountingRegistry = {
       titleKey: msg.$t('accounting_settings.trade.titles.include_gas_costs'),
     },
   }),
+  negativeBalanceDustThreshold: accounting('negativeBalanceDustThreshold', {
+    anchor: SettingsHighlightIds.NEGATIVE_BALANCE_DUST_THRESHOLD,
+    search: {
+      category: SettingsCategoryIds.COST_BASIS,
+      keywords: [msg.$t('accounting_settings.trade.descriptions.negative_balance_dust_threshold')],
+      titleKey: msg.$t('accounting_settings.trade.titles.negative_balance_dust_threshold'),
+    },
+  }),
   pnlCsvHaveSummary: accounting('pnlCsvHaveSummary', {
     anchor: SettingsHighlightIds.PNL_CSV_SUMMARY,
     search: {

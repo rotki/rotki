@@ -1,4 +1,6 @@
+import { bigNumberify } from '@rotki/common';
 import { z, type ZodType } from 'zod';
+import { parseNumericInput } from '@/modules/core/common/data/bignumbers';
 
 /**
  * The setting controls hold exactly one field, and both the baked schemas here and any schema a
@@ -37,6 +39,19 @@ export interface NumberSettingRules {
     between?: string;
   };
 }
+
+export interface DecimalSettingRules {
+  required?: boolean;
+  min?: string | number;
+  /** See `TextSettingRules.messages`. */
+  messages: {
+    required?: string;
+    invalid?: string;
+    min?: string;
+  };
+}
+
+const SIGNED_DECIMAL_PATTERN = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 /** Vuelidate treats a whitespace-only string as empty; keep that so nothing changes under the user. */
 function isBlank(value: string): boolean {
@@ -112,5 +127,46 @@ export function numberSettingField(rules: NumberSettingRules): ZodType<string> {
 export function numberSettingSchema(rules: NumberSettingRules): ZodType {
   return z.object({
     value: numberSettingField(rules),
+  });
+}
+
+/**
+ * Validates a decimal setting without IEEE-754 float coercion, preserving arbitrary precision
+ * (e.g. `0.000000000000000001` or `1e-18`).
+ */
+function decimalSettingField(rules: DecimalSettingRules): ZodType<string> {
+  const { messages, min, required = true } = rules;
+
+  return z.string().superRefine((value, ctx) => {
+    if (isBlank(value)) {
+      if (required)
+        ctx.addIssue({ code: 'custom', message: messages.required });
+
+      return;
+    }
+
+    const trimmed = value.trim();
+    if (!SIGNED_DECIMAL_PATTERN.test(trimmed)) {
+      ctx.addIssue({ code: 'custom', message: messages.invalid });
+      return;
+    }
+
+    const parsed = parseNumericInput(trimmed);
+    if (parsed === undefined) {
+      ctx.addIssue({ code: 'custom', message: messages.invalid });
+      return;
+    }
+
+    if (min !== undefined) {
+      const minValue = bigNumberify(min);
+      if (parsed.isLessThan(minValue) || (minValue.isZero() && trimmed.startsWith('-')))
+        ctx.addIssue({ code: 'custom', message: messages.min });
+    }
+  });
+}
+
+export function decimalSettingSchema(rules: DecimalSettingRules): ZodType {
+  return z.object({
+    value: decimalSettingField(rules),
   });
 }

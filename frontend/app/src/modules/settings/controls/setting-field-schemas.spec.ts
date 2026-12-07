@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { numberSettingSchema, textSettingSchema } from '@/modules/settings/controls/setting-field-schemas';
+import {
+  decimalSettingSchema,
+  numberSettingSchema,
+  textSettingSchema,
+} from '@/modules/settings/controls/setting-field-schemas';
 
 function messagesOf(schema: ReturnType<typeof textSettingSchema>, value: string): string[] {
   const result = schema.safeParse({ value });
@@ -68,5 +72,65 @@ describe('numberSettingSchema', () => {
 
   it('should reject a value that is not a number', () => {
     expect(messagesOf(numberSettingSchema({ messages, min: 1 }), 'abc')).toStrictEqual(['needed']);
+  });
+});
+
+describe('decimalSettingSchema', () => {
+  const messages = { invalid: 'not a decimal', min: 'too small', required: 'needed' };
+
+  it('should reject a blank value by default', () => {
+    const schema = decimalSettingSchema({ messages, min: 0 });
+
+    expect(messagesOf(schema, '')).toStrictEqual(['needed']);
+    expect(messagesOf(schema, '   ')).toStrictEqual(['needed']);
+  });
+
+  it('should accept a blank value when not required', () => {
+    expect(messagesOf(decimalSettingSchema({ messages, min: 0, required: false }), '')).toStrictEqual([]);
+  });
+
+  it.each([
+    '0',
+    '0.0',
+    '0.000000000000000001',
+    '1e-18',
+    '1E-18',
+    '2.5e-76',
+    '0.000000000001',
+    '0.000001',
+    '.5',
+    '100',
+    ' 0.001 ',
+  ])('should accept non-negative decimal %s', (value) => {
+    const schema = decimalSettingSchema({ messages, min: 0 });
+
+    expect(messagesOf(schema, value)).toStrictEqual([]);
+  });
+
+  it.each([
+    '-0',
+    '-0.000000000000000001',
+    '-1e-18',
+    '-1',
+  ])('should reject negative decimal %s when min is 0', (value) => {
+    const schema = decimalSettingSchema({ messages, min: 0 });
+
+    expect(messagesOf(schema, value)).toStrictEqual(['too small']);
+  });
+
+  it.each([
+    'abc',
+    'NaN',
+    'Infinity',
+    '-Infinity',
+    '0x10',
+    '1.',
+    '1e-',
+    '1.2.3',
+    '1e99999999999',
+  ])('should reject malformed or non-finite input %s', (value) => {
+    const schema = decimalSettingSchema({ messages, min: 0 });
+
+    expect(messagesOf(schema, value)).toStrictEqual(['not a decimal']);
   });
 });

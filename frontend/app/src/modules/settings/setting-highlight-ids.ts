@@ -40,6 +40,7 @@ export const SettingsHighlightIds = {
   MCP_SERVER: 'setting-mcp-server',
   MIN_OUT_OF_SYNC_PERIOD: 'setting-min-out-of-sync-period',
   MODULES: 'setting-modules',
+  NEGATIVE_BALANCE_DUST_THRESHOLD: 'setting-negative-balance-dust-threshold',
   NEWLY_DETECTED_TOKENS_MAX_COUNT: 'setting-newly-detected-tokens-max-count',
   NEWLY_DETECTED_TOKENS_TTL: 'setting-newly-detected-tokens-ttl',
   NFT_IMAGE_RENDERING: 'setting-nft-image-rendering',
