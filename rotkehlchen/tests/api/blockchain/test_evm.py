@@ -1,4 +1,5 @@
 import operator
+import threading
 import time
 from contextlib import ExitStack
 from http import HTTPStatus
@@ -10,6 +11,7 @@ import requests
 from eth_utils import to_checksum_address
 
 from rotkehlchen.chain.accounts import BlockchainAccountData
+from rotkehlchen.chain.evm.node_inquirer import QueryEnd
 from rotkehlchen.chain.evm.structures import EvmTxReceipt
 from rotkehlchen.chain.evm.transactions import EvmTransaction
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -534,10 +536,15 @@ def test_evm_account_deletion_does_not_wait_for_pending_txn_queries(
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     task_manager = rotki.task_manager
     assert task_manager is not None
+    # Pause background scheduling while we clear login leftovers and configure
+    # the task manager so the main loop cannot race with setup or patches.
+    with task_manager.schedule_lock:
+        task_manager.should_schedule = False
     task_manager.task_supervisor.clear()  # cancel any login leftovers to free capacity
     # clear() latches cancel-at-registration for the logout/shutdown teardown; lift
     # it since this session continues and spawns the tasks under test
     task_manager.task_supervisor.allow_new_tasks()
+    task_manager.running_tasks.clear()
     task_manager.max_tasks_num = 2
     now = ts_now()
     task_manager.potential_tasks = [task_manager._maybe_query_evm_transactions]
@@ -545,20 +552,32 @@ def test_evm_account_deletion_does_not_wait_for_pending_txn_queries(
         task_manager.last_evm_tx_query_ts[address, SupportedBlockchain.ETHEREUM] = now
     task_manager_addy = ethereum_accounts[-1]
     api_addies = ethereum_accounts[:2].copy()
+    query_started = {address: threading.Event() for address in ethereum_accounts}
 
-    def patch_single_query(**kwargs: Any) -> None:  # pylint: disable=unused-argument
+    def patch_single_query(*, address: ChecksumEvmAddress, **kwargs: Any) -> None:  # pylint: disable=unused-argument
+        query_started[address].set()
         while True:
             cancellable_sleep(2)  # dies here with TaskCancelledError when cancelled
 
-    patch_obj = patch('rotkehlchen.chain.evm.transactions.EvmTransactions._get_transactions_for_range', side_effect=patch_single_query)  # noqa: E501
-    with patch_obj:
-
+    with (
+        patch(
+            'rotkehlchen.chain.evm.transactions.EvmTransactions._resolve_query_end',
+            return_value=QueryEnd(timestamp=now, block=1, failed=frozenset()),
+        ),
+        patch(
+            'rotkehlchen.chain.evm.transactions.EvmTransactions._get_transactions_for_range',
+            side_effect=patch_single_query,
+        ),
+    ):
         # schedule last address query through task manager
+        task_manager.should_schedule = True
         task_manager.schedule()
         assert len(task_manager.running_tasks) == 1
         greenlets = task_manager.running_tasks[task_manager._maybe_query_evm_transactions]
         assert len(greenlets) == 1
-        assert not greenlets[0].dead
+        task_manager_task = greenlets[0]
+        assert all(not g.dead for g in greenlets)
+        assert query_started[task_manager_addy].wait(timeout=5)
         # query first two addresses via the api
         for idx, address in enumerate(api_addies):
             response = requests.post(
@@ -574,30 +593,33 @@ def test_evm_account_deletion_does_not_wait_for_pending_txn_queries(
             api_tasks = rotkehlchen_api_server.rest_api.rotkehlchen.api_tasks
             assert len(api_tasks) == idx + 1  # the transactions fetching greenlets
             assert not api_tasks[idx].dead
+            assert query_started[address].wait(timeout=5)
 
-    # now delete one address from api task and 1 from periodic task manager and see it's immediate
-    start = time.monotonic()
-    for address in (api_addies[0], task_manager_addy):
-        response = requests.delete(
-            api_url_for(
-                rotkehlchen_api_server,
-                'blockchainsaccountsresource',
-                blockchain='eth',
-            ), json={
-                'accounts': [address],
-            },
-        )
-        assert_proper_response(response)
-    assert time.monotonic() - start < 5, 'account deletion waited for pending txn queries'
+        # now delete one address from api task and 1 from periodic task manager and see it's
+        # immediate
+        start = time.monotonic()
+        for address in (api_addies[0], task_manager_addy):
+            response = requests.delete(
+                api_url_for(
+                    rotkehlchen_api_server,
+                    'blockchainsaccountsresource',
+                    blockchain='eth',
+                ), json={
+                    'accounts': [address],
+                },
+            )
+            assert_proper_response(response)
+        assert time.monotonic() - start < 5, 'account deletion waited for pending txn queries'
 
-    # Check that the 1 api task and 1 task manager task got cancelled and died
-    assert len(api_tasks) == 2
-    api_tasks[0].join(timeout=5)
-    assert api_tasks[0].dead
-    assert len(task_manager.running_tasks) == 1
-    task_manager.running_tasks[task_manager._maybe_query_evm_transactions][0].join(timeout=5)
-    assert task_manager.running_tasks[task_manager._maybe_query_evm_transactions][0].dead
-    assert not api_tasks[1].dead, 'The other address api greenlet should still run'
+        # Check that the 1 api task and 1 task manager task got cancelled and died.
+        # Use the captured task handle rather than task_manager.running_tasks, because
+        # the background main loop may already have pruned finished task references.
+        assert len(api_tasks) == 2
+        api_tasks[0].join(timeout=5)
+        assert api_tasks[0].dead
+        task_manager_task.join(timeout=5)
+        assert task_manager_task.dead
+        assert not api_tasks[1].dead, 'The other address api greenlet should still run'
 
     # retrieve ethereum accounts from the DB and see they are deleted
     with rotki.data.db.conn.read_ctx() as cursor:
