@@ -39,6 +39,8 @@ from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.constants import (
     BINANCE_HISTORY_START_TS_KEY,
+    COST_BASIS_CALCULATION_VERSION,
+    HISTORICAL_BALANCES_CALCULATION_VERSION,
     HISTORY_MAPPING_KEY_STATE,
     KRAKEN_FUTURES_API_KEY_KEY,
     KRAKEN_FUTURES_API_SECRET_KEY,
@@ -2573,3 +2575,239 @@ def test_address_book_primary_key(database: DBHandler):
 ])
 def test_parse_frontend_settings(raw: str, expected: dict) -> None:
     assert parse_frontend_settings(raw) == expected
+
+
+@pytest.mark.parametrize(
+    'state_source',
+    ['event_metrics', 'bucket_processing_stops', 'last_processing_ts'],
+)
+@pytest.mark.parametrize('via_backup', [False, True])
+def test_invalidate_outdated_historical_balances(
+        database: DBHandler,
+        state_source: str,
+        via_backup: bool,
+) -> None:
+    """Upgrading a profile with pre-existing historical balance state marks balances stale from 0
+    on login or backup restore without bumping `last_write_ts`, and subsequent logins are no-ops.
+    """
+    with database.user_write() as write_cursor:
+        if state_source == 'event_metrics':
+            dbevents = DBHistoryEvents(database)
+            event_id = dbevents.add_history_event(
+                write_cursor=write_cursor,
+                event=HistoryEvent(
+                    group_identifier='g_upgrade_metric',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_KRAKEN,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=ONE,
+                ),
+            )
+            write_cursor.execute(
+                'INSERT INTO event_metrics('
+                'event_identifier, location, location_label, protocol, metric_key, '
+                'metric_value, asset, timestamp, sequence_index, sort_key'
+                ') VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)',
+                (event_id, LOCATION_KRAKEN, 'balance', '1', A_ETH.identifier, 1_000, 0, 1),
+            )
+        elif state_source == 'bucket_processing_stops':
+            write_cursor.execute(
+                'INSERT INTO bucket_processing_stops('
+                'location, location_label, protocol, asset, event_identifier, '
+                'event_timestamp, derived_balance_before_event, negative_amount, issue_kind'
+                ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    LOCATION_KRAKEN,
+                    '',
+                    '',
+                    A_ETH.identifier,
+                    2,
+                    2_000,
+                    '1',
+                    '-0.0000000000000000001',
+                    'negative_balance',
+                ),
+            )
+        else:
+            database.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+                value=Timestamp(1234),
+            )
+
+        # Clear stale markers from fixture/setup to simulate an already-processed pre-PR DB.
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?)',
+            (
+                DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
+                DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION.value,
+            ),
+        )
+
+    last_write_ts_before = Timestamp(1_000)
+    with database.conn.write_ctx() as write_cursor:
+        database.set_setting(write_cursor, name='last_write_ts', value=last_write_ts_before)
+
+    if via_backup:
+        with tempfile.NamedTemporaryFile(delete=False) as tempdbfile:
+            exported_path = database.export_unencrypted(tempdbfile)
+        try:
+            backup_bytes = exported_path.read_bytes()
+        finally:
+            exported_path.unlink(missing_ok=True)
+        database.import_unencrypted(backup_bytes)
+    else:
+        database.invalidate_outdated_historical_balances()
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) == '0'
+        mod_ts = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        )
+        assert mod_ts is not None
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) is None
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
+        ) == str(HISTORICAL_BALANCES_CALCULATION_VERSION)
+        if not via_backup:
+            assert database.get_setting(cursor, name='last_write_ts') == last_write_ts_before
+
+    # Simulate processing completing and clearing the stale marker; next login must not re-dirty.
+    with database.conn.write_ctx() as write_cursor:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name = ?',
+            (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
+        )
+
+    database.invalidate_outdated_historical_balances()
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) is None
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        ) == mod_ts
+
+
+def test_invalidate_outdated_historical_balances_skips_fresh_db(database: DBHandler) -> None:
+    """A fresh empty profile records the calculation version without marking balances stale."""
+    last_write_ts_before = Timestamp(1_000)
+    with database.conn.write_ctx() as write_cursor:
+        database.set_setting(write_cursor, name='last_write_ts', value=last_write_ts_before)
+
+    database.invalidate_outdated_historical_balances()
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) is None
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        ) is None
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
+        ) == str(HISTORICAL_BALANCES_CALCULATION_VERSION)
+        assert database.get_setting(cursor, name='last_write_ts') == last_write_ts_before
+
+
+@pytest.mark.accounting_update
+@pytest.mark.parametrize('via_backup', [False, True])
+def test_invalidate_outdated_cost_basis_rebuilds_version_1(
+        database: DBHandler,
+        via_backup: bool,
+) -> None:
+    """Profiles materialized under `COST_BASIS_CALCULATION_VERSION == 1` are wiped and marked
+    stale from 0 once bumped to version >= 2, and subsequent logins leave them intact."""
+    assert COST_BASIS_CALCULATION_VERSION >= 2
+    dbevents = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        event_id = dbevents.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='g_upgrade_cb',
+                sequence_index=0,
+                timestamp=TimestampMS(1_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        )
+        write_cursor.execute(
+            'INSERT INTO event_cost_basis('
+            'event_identifier, location, location_label, protocol, asset, '
+            'timestamp, sequence_index, direction, method'
+            ') VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?)',
+            (event_id, LOCATION_KRAKEN, A_ETH.identifier, 1_000, 0, 'receive', 'fifo'),
+        )
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name = ?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        )
+        database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+            value='1',
+        )
+
+    last_write_ts_before = Timestamp(1_000)
+    with database.conn.write_ctx() as write_cursor:
+        database.set_setting(write_cursor, name='last_write_ts', value=last_write_ts_before)
+
+    if via_backup:
+        with tempfile.NamedTemporaryFile(delete=False) as tempdbfile:
+            exported_path = database.export_unencrypted(tempdbfile)
+        try:
+            backup_bytes = exported_path.read_bytes()
+        finally:
+            exported_path.unlink(missing_ok=True)
+        database.import_unencrypted(backup_bytes)
+    else:
+        database.invalidate_outdated_cost_basis()
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM event_cost_basis').fetchone()[0] == 0
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) == '0'
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+        ) == str(COST_BASIS_CALCULATION_VERSION)
+        if not via_backup:
+            assert database.get_setting(cursor, name='last_write_ts') == last_write_ts_before
+
+    # Subsequent login with current version recorded must not re-mark cost basis stale.
+    with database.conn.write_ctx() as write_cursor:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name = ?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        )
+
+    database.invalidate_outdated_cost_basis()
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) is None

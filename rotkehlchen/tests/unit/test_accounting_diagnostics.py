@@ -1178,3 +1178,107 @@ def test_trace_bucket_clamps_dust_and_agrees_with_stored_metrics(database: DBHan
 
     health = get_accounting_health(database)
     assert health['settings']['negative_balance_dust_threshold'] == '0.000000000000000001'
+
+
+def test_upgrade_invalidation_clears_preexisting_dust_stop_and_split_brain(
+        database: DBHandler,
+) -> None:
+    """An upgrading profile with a pre-existing dust NEGATIVE_BALANCE stop (processed before dust
+    clamping existed) is marked stale on login so `trace_bucket` reports `derived_balances_stale`
+    until reprocessing clears the stop and brings stored metrics in sync with the trace."""
+    bucket = Bucket(
+        location=LOCATION_KRAKEN,
+        location_label=None,
+        protocol=None,
+        asset=A_ETH.identifier,
+    )
+    try:
+        # Simulate pre-PR processing with effective dust threshold 0.
+        with database.user_write() as write_cursor:
+            database.set_settings(
+                write_cursor,
+                ModifiableDBSettings(negative_balance_dust_threshold=ZERO),
+            )
+        deposit_id, dust_spend_id, later_id = _add_history_events(database, [
+            HistoryEvent(
+                group_identifier='upgrade_1',
+                sequence_index=0,
+                timestamp=TimestampMS(1_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+            HistoryEvent(
+                group_identifier='upgrade_2',
+                sequence_index=0,
+                timestamp=TimestampMS(2_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('1.0000000000000000001'),  # 1e-19 shortfall
+            ),
+            HistoryEvent(
+                group_identifier='upgrade_3',
+                sequence_index=0,
+                timestamp=TimestampMS(3_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('2'),
+            ),
+        ])
+        process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+        assert len(_issues(database, IssueKind.NEGATIVE_BALANCE)) == 1
+
+        # Simulate upgrading to this release: no negative_balance_dust_threshold row in settings
+        # (so default 1e-18 applies) and no historical_balances_calculation_version marker yet.
+        with database.conn.write_ctx() as write_cursor:
+            write_cursor.execute(
+                "DELETE FROM settings WHERE name = 'negative_balance_dust_threshold'",
+            )
+            write_cursor.execute(
+                'DELETE FROM key_value_cache WHERE name = ?',
+                (DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION.value,),
+            )
+        CachedSettings().reset()
+        with database.conn.read_ctx() as cursor:
+            CachedSettings().initialize(database.get_settings(cursor))
+
+        database.invalidate_outdated_historical_balances()
+
+        stale_trace = trace_bucket(database=database, bucket=bucket, offset=0)
+        assert stale_trace['summary']['derived_balances_stale'] is True
+        assert stale_trace['processing']['stale_from_ts_ms'] == 0
+        assert stale_trace['stop'] is not None
+
+        # Running historical balances clears the pre-existing dust stop and resolves the issue.
+        process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+
+        rebuilt_trace = trace_bucket(database=database, bucket=bucket, offset=0)
+        assert rebuilt_trace['summary']['derived_balances_stale'] is False
+        assert rebuilt_trace['summary']['stored_balance_mismatches'] == 0
+        assert rebuilt_trace['summary']['stop_row_index'] is None
+        assert rebuilt_trace['stop'] is None
+        assert [
+            (row['event_identifier'], row['status'], row['balance_after'], row['stored_balance'])
+            for row in rebuilt_trace['rows']
+        ] == [
+            (deposit_id, 'applied', '1', '1'),
+            (dust_spend_id, 'applied', '0', '0'),
+            (later_id, 'applied', '2', '2'),
+        ]
+        issues = DataIssuesManager(database).list_issues(
+            DataIssuesFilterQuery.make(kinds=[IssueKind.NEGATIVE_BALANCE]),
+        )
+        assert len(issues) == 1
+        assert issues[0].state == IssueState.RESOLVED
+
+        # Subsequent logins do not re-mark balances stale.
+        database.invalidate_outdated_historical_balances()
+        assert trace_bucket(database=database, bucket=bucket, offset=0)['summary']['derived_balances_stale'] is False  # noqa: E501
+    finally:
+        CachedSettings().reset()

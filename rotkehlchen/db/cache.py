@@ -54,6 +54,9 @@ class DBCacheStatic(Enum):
     # during historical balance processing.
     STALE_BALANCES_MODIFICATION_TS: Final = 'stale_balances_modification_ts'
     LAST_HISTORICAL_BALANCE_PROCESSING_TS: Final = 'last_historical_balance_processing_ts'
+    # The `HISTORICAL_BALANCES_CALCULATION_VERSION` that stored historical balances were
+    # computed with
+    HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 'historical_balances_calculation_version'
     # Cost basis counterparts of the three balance markers above. They are separate so that
     # a cost basis method change only invalidates cost basis and not balances.
     STALE_COST_BASIS_FROM_TS: Final = 'stale_cost_basis_from_ts'
