@@ -579,14 +579,14 @@ class _CostBasisPass:
         if self.settings.include_fees_in_cost_basis:
             for fee_event in fee_events:
                 assert fee_event.identifier is not None
-                if fee_event.asset == A_KFEE or fee_event.amount == ZERO:
+                if fee_event.amount == ZERO:
                     continue
                 if (fee_price := self.get_price(asset=fee_event.asset, timestamp=timestamp)) is not None:  # noqa: E501
                     fee_value = fee_event.amount * fee_price
                     total_fees += fee_value
                     if fee_value != ZERO:
                         basis_dependencies.append(fee_event.identifier)
-                else:
+                elif fee_event.asset != A_KFEE:
                     basis_dependencies.append(fee_event.identifier)
                     if (
                         self.from_ts is None or
