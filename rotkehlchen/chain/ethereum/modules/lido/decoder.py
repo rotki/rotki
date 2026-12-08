@@ -1,6 +1,7 @@
 import logging
 from typing import TYPE_CHECKING, Any
 
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import token_normalized_value_decimals
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
@@ -12,9 +13,12 @@ from rotkehlchen.chain.evm.decoding.structures import (
     DecoderContext,
     EvmDecodingOutput,
 )
+from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_STETH, A_WSTETH
+from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.types import ChainID, TokenKind
 from rotkehlchen.utils.misc import bytes_to_address, from_wei
 
 from .constants import (
@@ -187,41 +191,126 @@ class LidoDecoder(EvmDecoderInterface):
         else:
             return DEFAULT_EVM_DECODING_OUTPUT
 
-    def _decode_withdrawal_queue(self, context: DecoderContext) -> EvmDecodingOutput:
-        topic = context.tx_log.topics[0]
-        if topic == LIDO_WITHDRAWAL_REQUESTED:
-            user = bytes_to_address(context.tx_log.topics[2])
-            asset, event_type = A_STETH, HistoryEventType.SPEND
-        elif topic == LIDO_WITHDRAWAL_CLAIMED:
-            user = bytes_to_address(context.tx_log.topics[3])
-            asset, event_type = A_ETH, HistoryEventType.RECEIVE
-        else:
+    def _decode_withdrawal_request(
+            self,
+            context: DecoderContext,
+            request_id: str,
+            requestor: ChecksumEvmAddress,
+            owner: ChecksumEvmAddress,
+            nft: Asset,
+    ) -> EvmDecodingOutput:
+        deposit_event = None
+        if self.base.is_tracked(requestor):
+            steth_amount = from_wei(int.from_bytes(context.tx_log.data[:32]))
+            shares = from_wei(int.from_bytes(context.tx_log.data[32:64]))
+            tolerance = from_wei(STETH_MAX_ROUND_ERROR_WEI)
+            for event in reversed(context.decoded_events):
+                if (
+                    event.event_type == HistoryEventType.SPEND and
+                    event.event_subtype == HistoryEventSubType.NONE and
+                    event.address == WITHDRAWAL_QUEUE and
+                    event.location_label == requestor and (
+                        (event.asset == self.steth and abs(event.amount - steth_amount) < tolerance) or  # noqa: E501
+                        (event.asset == self.wsteth and abs(event.amount - shares) < tolerance)
+                    )
+                ):
+                    event.event_type = HistoryEventType.DEPOSIT
+                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+                    event.counterparty = CPT_LIDO
+                    event.notes = f'Queue {event.amount} {event.asset.symbol_or_name()} for withdrawal through Lido (request #{request_id})'  # noqa: E501
+                    deposit_event = event
+                    break
+
+        if not self.base.is_tracked(owner):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        if not self.base.is_tracked(user):
-            return DEFAULT_EVM_DECODING_OUTPUT
+        return EvmDecodingOutput(action_items=[ActionItem(
+            action='transform',
+            from_event_type=HistoryEventType.RECEIVE,
+            from_event_subtype=HistoryEventSubType.NONE,
+            asset=nft,
+            location_label=owner,
+            to_event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            to_counterparty=CPT_LIDO,
+            to_notes=f'Receive Lido withdrawal request NFT #{request_id}',
+            paired_events_data=((deposit_event,), True) if deposit_event is not None else None,
+        )])
 
-        amount = from_wei(int.from_bytes(context.tx_log.data[:32]))
-        for event in context.decoded_events:
-            if (
-                event.event_type == event_type and
-                event.event_subtype == HistoryEventSubType.NONE and
-                event.asset == asset and
-                event.amount == amount and
-                event.location_label == user and
-                event.address == WITHDRAWAL_QUEUE
-            ):
-                if topic == LIDO_WITHDRAWAL_REQUESTED:
-                    event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
-                    event.notes = f'Request withdrawal of {amount} stETH from Lido'
-                else:
+    def _decode_withdrawal_claim(
+            self,
+            context: DecoderContext,
+            request_id: str,
+            owner: ChecksumEvmAddress,
+            recipient: ChecksumEvmAddress,
+            nft: Asset,
+    ) -> EvmDecodingOutput:
+        payout_event, new_events = None, []
+        if self.base.is_tracked(recipient) and (amount := from_wei(int.from_bytes(context.tx_log.data))) != ZERO:  # noqa: E501
+            notes = f'Claim {amount} ETH from Lido withdrawal request #{request_id}'
+            for event in context.decoded_events:
+                if (
+                    event.event_type == HistoryEventType.RECEIVE and
+                    event.event_subtype == HistoryEventSubType.NONE and
+                    event.asset == A_ETH and
+                    event.address == WITHDRAWAL_QUEUE and
+                    event.location_label == recipient and
+                    event.amount == amount
+                ):
                     event.event_type = HistoryEventType.WITHDRAWAL
                     event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
-                    event.notes = f'Claim {amount} ETH from Lido withdrawal'
-                event.counterparty = CPT_LIDO
-                break
+                    event.counterparty = CPT_LIDO
+                    event.notes = notes
+                    payout_event = event
+                    break
+            else:  # The queue emits WithdrawalClaimed for the ETH sent even if traces are missing.
+                payout_event = self.base.make_event_from_transaction(
+                    transaction=context.transaction,
+                    tx_log=context.tx_log,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+                    asset=A_ETH,
+                    amount=amount,
+                    location_label=recipient,
+                    notes=notes,
+                    counterparty=CPT_LIDO,
+                    address=WITHDRAWAL_QUEUE,
+                )
+                new_events.append(payout_event)
 
-        return EvmDecodingOutput(matched_counterparty=CPT_LIDO)
+        action_items = []
+        if self.base.is_tracked(owner):
+            action_items.append(ActionItem(
+                action='transform',
+                from_event_type=HistoryEventType.SPEND,
+                from_event_subtype=HistoryEventSubType.NONE,
+                asset=nft,
+                location_label=owner,
+                to_event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                to_counterparty=CPT_LIDO,
+                to_notes=f'Burn Lido withdrawal request NFT #{request_id}',
+                paired_events_data=((payout_event,), False) if payout_event is not None else None,
+            ))
+
+        return EvmDecodingOutput(events=new_events, action_items=action_items)
+
+    def _decode_withdrawal_queue(self, context: DecoderContext) -> EvmDecodingOutput:
+        if len(topics := context.tx_log.topics) != 4 or topics[0] not in (
+            LIDO_WITHDRAWAL_REQUESTED,
+            LIDO_WITHDRAWAL_CLAIMED,
+        ):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        nft = Asset(evm_address_to_identifier(
+            address=WITHDRAWAL_QUEUE,
+            chain_id=ChainID.ETHEREUM,
+            token_type=TokenKind.ERC721,
+            collectible_id=(request_id := str(int.from_bytes(topics[1]))),
+        ))
+        sender, receiver = bytes_to_address(topics[2]), bytes_to_address(topics[3])
+        if topics[0] == LIDO_WITHDRAWAL_REQUESTED:
+            return self._decode_withdrawal_request(context, request_id, sender, receiver, nft)
+
+        return self._decode_withdrawal_claim(context, request_id, sender, receiver, nft)
 
     # -- DecoderInterface methods
 

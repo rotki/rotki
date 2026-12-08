@@ -143,6 +143,7 @@ class LidoCsmDecoder(EvmDecoderInterface):
             user: ChecksumEvmAddress,
             amount: FVal,
             address: ChecksumEvmAddress | None,
+            event_subtypes: tuple[HistoryEventSubType, ...] = (HistoryEventSubType.NONE,),
     ) -> EvmEvent | None:
         """Find the not yet decoded transfer of the given asset from or to the user.
 
@@ -154,7 +155,7 @@ class LidoCsmDecoder(EvmDecoderInterface):
         for event in context.decoded_events:
             if (
                     event.event_type == event_type and
-                    event.event_subtype == HistoryEventSubType.NONE and
+                    event.event_subtype in event_subtypes and
                     event.asset == asset and
                     event.location_label == user and
                     (address is None or event.address == address) and
@@ -523,6 +524,10 @@ class LidoCsmDecoder(EvmDecoderInterface):
             user=recipient,
             amount=transfer_amount,
             address=transfer_address,
+            event_subtypes=(
+                (HistoryEventSubType.NONE, HistoryEventSubType.RECEIVE_WRAPPED)
+                if is_withdrawal_request else (HistoryEventSubType.NONE,)
+            ),
         )) is None:
             log.error(
                 'Could not find the transfer of a Lido CSM bond claim',
@@ -568,26 +573,23 @@ class LidoCsmDecoder(EvmDecoderInterface):
             notes=f'Claim {steth_amount} stETH {source}',
         )
         if is_withdrawal_request:
-            event.notes = f'Receive Lido withdrawal request {request_id}'
-            conversion_event = self._make_bond_event(
-                context=context,
-                event_type=HistoryEventType.SPEND,
-                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
-                amount=steth_amount,
-                user=recipient,
-                notes=f'Request withdrawal of {steth_amount} stETH from Lido',
+            conversion_notes = (
+                f'Queue {steth_amount} stETH for withdrawal through Lido (request #{request_id})'
             )
+            event.notes = f'Receive Lido withdrawal request NFT #{request_id}'
         else:
-            conversion_event = self._make_bond_event(
-                context=context,
-                event_type=HistoryEventType.DEPOSIT,
-                event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
-                amount=steth_amount,
-                user=recipient,
-                notes=f'Wrap {steth_amount} stETH in wstETH',
-            )
-            event.event_subtype = HistoryEventSubType.RECEIVE_WRAPPED
+            conversion_notes = f'Wrap {steth_amount} stETH in wstETH'
             event.notes = f'Receive {event.amount} wstETH after wrapping'
+
+        conversion_event = self._make_bond_event(
+            context=context,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            amount=steth_amount,
+            user=recipient,
+            notes=conversion_notes,
+        )
+        event.event_subtype = HistoryEventSubType.RECEIVE_WRAPPED
 
         maybe_reshuffle_events(
             ordered_events=[withdraw_event, conversion_event, event],

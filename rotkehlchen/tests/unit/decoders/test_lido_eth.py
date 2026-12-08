@@ -1,13 +1,24 @@
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
-from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.ethereum.modules.lido.constants import CPT_LIDO, WITHDRAWAL_QUEUE
+from rotkehlchen.chain.ethereum.modules.lido.constants import (
+    CPT_LIDO,
+    LIDO_WITHDRAWAL_CLAIMED,
+    LIDO_WITHDRAWAL_REQUESTED,
+    WITHDRAWAL_QUEUE,
+)
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
+from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.constants.assets import A_ETH, A_STETH, A_WSTETH
-from rotkehlchen.constants.misc import ONE, ZERO
+from rotkehlchen.constants.misc import ZERO
+from rotkehlchen.constants.resolver import evm_address_to_identifier
+from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -15,10 +26,25 @@ from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_event,
+    make_ethereum_transaction,
+    make_evm_tx_hash,
+)
+from rotkehlchen.types import (
+    ChainID,
+    EvmInternalTransaction,
+    TimestampMS,
+    TokenKind,
+    deserialize_evm_tx_hash,
+)
+from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
+    from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
+    from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.types import ChecksumEvmAddress
 
 
@@ -129,6 +155,230 @@ def test_lido_wsteth_wrapping(
     )]
 
 
+@pytest.mark.vcr
+@pytest.mark.parametrize(('ethereum_accounts', 'tx_hash', 'token', 'amount', 'request_id'), [
+    pytest.param(
+        ['0x35fbE1f0cd9bcA9c395Fb09f726287e99B7BD6b0'],
+        '0x6a2ba9eb75a00b0e7e12964d42ceb2387555a9f15f8fe20a1501db1da8fce196',
+        A_WSTETH, '80.939898061351658262', '127360',
+        id='wsteth_permit',
+    ),
+    pytest.param(
+        ['0x3e94952843F83Ef45DD019Bc14ae4845D9eFDa6D'],
+        '0x7dca381f47a761c850580bbc5f989e3c065d1056f1c78a25df6cdfe299d732df',
+        A_STETH, '1.29', '127383',
+        id='steth',
+    ),
+])
+def test_lido_withdrawal_request(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        tx_hash: str,
+        token: Asset,
+        amount: str,
+        request_id: str,
+) -> None:
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=ethereum_inquirer,
+        tx_hash=deserialize_evm_tx_hash(tx_hash),
+    )
+    deposit, nft = [event for event in events if event.counterparty == CPT_LIDO]
+    assert (deposit.event_type, deposit.event_subtype, deposit.asset, deposit.amount) == (
+        HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, token, FVal(amount),
+    )
+    assert deposit.address == WITHDRAWAL_QUEUE
+    assert deposit.location_label == ethereum_accounts[0]
+    assert deposit.notes == f'Queue {amount} {token.symbol_or_name()} for withdrawal through Lido (request #{request_id})'  # noqa: E501
+    assert (nft.event_type, nft.event_subtype, nft.amount) == (
+        HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, FVal(1),
+    )
+    assert nft.asset.identifier == evm_address_to_identifier(
+        address=WITHDRAWAL_QUEUE,
+        chain_id=ChainID.ETHEREUM,
+        token_type=TokenKind.ERC721,
+        collectible_id=request_id,
+    )
+    assert nft.address == ZERO_ADDRESS
+    assert nft.location_label == ethereum_accounts[0]
+    assert nft.notes == f'Receive Lido withdrawal request NFT #{request_id}'
+    assert not any(event.asset == token and event.event_type == HistoryEventType.SPEND for event in events)  # noqa: E501
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('ethereum_accounts', [['0x9d9c2b609F89beF4B1E5825409F01cE8444f6f97']])
+def test_lido_withdrawal_claim(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=ethereum_inquirer,
+        tx_hash=deserialize_evm_tx_hash('0xfc1e096e3af9e35c488a79d7edc3cdef62dbf4a3d6676db7d63bbb267b70edc4'),
+        relevant_address=ethereum_accounts[0],
+    )
+    gas, nft, payout = events
+    assert gas.counterparty == CPT_GAS
+    assert (nft.event_type, nft.event_subtype, nft.amount) == (
+        HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, FVal(1),
+    )
+    assert nft.asset.identifier == evm_address_to_identifier(
+        address=WITHDRAWAL_QUEUE,
+        chain_id=ChainID.ETHEREUM,
+        token_type=TokenKind.ERC721,
+        collectible_id='125675',
+    )
+    assert nft.address == ZERO_ADDRESS
+    assert nft.location_label == ethereum_accounts[0]
+    assert nft.notes == 'Burn Lido withdrawal request NFT #125675'
+    assert (payout.event_type, payout.event_subtype, payout.asset, payout.amount) == (
+        HistoryEventType.WITHDRAWAL,
+        HistoryEventSubType.REDEEM_WRAPPED,
+        A_ETH,
+        FVal(amount := '1.504702299067203498'),
+    )
+    assert payout.address == WITHDRAWAL_QUEUE
+    assert payout.location_label == ethereum_accounts[0]
+    assert payout.notes == f'Claim {amount} ETH from Lido withdrawal request #125675'
+    assert nft.counterparty == payout.counterparty == CPT_LIDO
+
+
+def test_lido_batch_withdrawal_request(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Each queue log consumes the preceding token transfer, even for equal amounts."""
+    user_address = ethereum_accounts[0]
+    with database.conn.read_ctx() as cursor:
+        ethereum_transaction_decoder.base.refresh_tracked_accounts(cursor)
+
+    transaction = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    events: list[EvmEvent] = []
+    for request_id in (1, 2):
+        events.append(deposit := make_ethereum_event(
+            index=request_id * 2 - 1,
+            tx_ref=transaction.tx_hash,
+            event_type=HistoryEventType.SPEND,
+            asset=A_WSTETH,
+            location_label=user_address,
+            address=WITHDRAWAL_QUEUE,
+        ))
+        output = ethereum_transaction_decoder.decode_by_address_rules(DecoderContext(
+            tx_log=EvmTxReceiptLog(
+                log_index=request_id * 2,
+                address=WITHDRAWAL_QUEUE,
+                topics=[
+                    LIDO_WITHDRAWAL_REQUESTED,
+                    request_id.to_bytes(32, 'big'),
+                    (user_word := address_to_bytes32(user_address)),
+                    user_word,
+                ],
+                data=(12 * 10**17).to_bytes(32, 'big') + (10**18 - 1).to_bytes(32, 'big'),
+            ),
+            transaction=transaction,
+            decoded_events=events,
+            all_logs=[],
+            action_items=[],
+        ))
+        assert deposit.event_type == HistoryEventType.DEPOSIT
+        assert deposit.amount == FVal(1)
+        assert deposit.notes == (
+            f'Queue 1 wstETH for withdrawal through Lido (request #{request_id})'
+        )
+        assert output.action_items[0].paired_events_data == ((deposit,), True)
+
+    assert events[0].notes == 'Queue 1 wstETH for withdrawal through Lido (request #1)'
+
+
+@pytest.mark.parametrize('ethereum_accounts', [['0x0000000000000000000000000000000000000001', '0x0000000000000000000000000000000000000002']])  # noqa: E501
+@pytest.mark.parametrize('trace_count', [0, 1, 2])
+def test_lido_batch_claim_to(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        trace_count: int,
+) -> None:
+    """Two equal payouts must be matched once each, including when a trace is missing."""
+    owner, recipient = ethereum_accounts
+    transaction = replace(
+        make_ethereum_transaction(tx_hash=make_evm_tx_hash()),
+        from_address=owner,
+        to_address=WITHDRAWAL_QUEUE,
+        value=0,
+    )
+    logs: list[EvmTxReceiptLog] = []
+    nfts = []
+    raw_amount = 10**18
+    for request_id in (1, 2):
+        nfts.append(get_or_create_evm_token(
+            userdb=database,
+            evm_address=WITHDRAWAL_QUEUE,
+            chain_id=ChainID.ETHEREUM,
+            token_kind=TokenKind.ERC721,
+            collectible_id=str(request_id),
+            name='Lido: stETH Withdrawal NFT',
+            symbol='unstETH',
+        ))
+        logs.extend([EvmTxReceiptLog(
+            log_index=len(logs),
+            address=WITHDRAWAL_QUEUE,
+            topics=[
+                LIDO_WITHDRAWAL_CLAIMED,
+                (request_word := request_id.to_bytes(32, 'big')),
+                (owner_word := address_to_bytes32(owner)),
+                address_to_bytes32(recipient),
+            ],
+            data=raw_amount.to_bytes(32, 'big'),
+        ), EvmTxReceiptLog(
+            log_index=len(logs) + 1,
+            address=WITHDRAWAL_QUEUE,
+            topics=[ERC20_OR_ERC721_TRANSFER, owner_word, bytes(32), request_word],
+            data=b'',
+        )])
+
+    dbtx = DBEvmTx(database)
+    with database.user_write() as cursor:
+        dbtx.add_transactions(cursor, [transaction], relevant_address=owner)
+        dbtx.add_evm_internal_transactions(cursor, [
+            EvmInternalTransaction(
+                parent_tx_hash=transaction.tx_hash,
+                chain_id=ChainID.ETHEREUM,
+                trace_id=idx,
+                from_address=WITHDRAWAL_QUEUE,
+                to_address=recipient,
+                value=raw_amount,
+                gas=0,
+                gas_used=0,
+            ) for idx in range(trace_count)
+        ], relevant_address=recipient)
+
+    events, _, _ = ethereum_transaction_decoder._decode_transaction(
+        transaction=transaction,
+        tx_receipt=EvmTxReceipt(
+            tx_hash=transaction.tx_hash,
+            chain_id=ChainID.ETHEREUM,
+            contract_address=None,
+            status=True,
+            tx_type=2,
+            logs=logs,
+        ),
+    )
+    gas, first_nft, first_payout, second_nft, second_payout = events
+    assert gas.counterparty == CPT_GAS
+    for request_id, (burn, payout, nft) in enumerate(
+        zip((first_nft, second_nft), (first_payout, second_payout), nfts, strict=True),
+        start=1,
+    ):
+        assert (burn.asset, burn.event_type, burn.event_subtype, burn.location_label) == (
+            nft, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, owner,
+        )
+        assert (payout.asset, payout.event_type, payout.event_subtype, payout.location_label) == (
+            A_ETH, HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, recipient,
+        )
+        assert payout.amount == FVal(1)
+        assert burn.counterparty == payout.counterparty == CPT_LIDO
+        assert payout.notes == f'Claim 1 ETH from Lido withdrawal request #{request_id}'
+
+
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('ethereum_accounts', [['0x29eC7360170367F86F4e18dA8Cf232A9C108Dc60']])
 def test_lido_wsteth_unwrapping(
@@ -175,112 +425,3 @@ def test_lido_wsteth_unwrapping(
         counterparty=CPT_LIDO,
         address=A_WSTETH.resolve_to_evm_token().evm_address,
     )]
-
-
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
-@pytest.mark.parametrize('ethereum_accounts', [['0x1F4bd8875Fb95B53492eE2075623526B0234BD45']])
-def test_lido_withdrawal_request(
-        ethereum_inquirer: EthereumInquirer,
-        ethereum_accounts: list[ChecksumEvmAddress],
-) -> None:
-    tx_hash = deserialize_evm_tx_hash('0x58113538543f85dd41812643724a43cac2aec5b1584266dc4532329c513f7d82')  # noqa: E501
-    events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
-    assert events == [
-        EvmEvent(
-            tx_ref=tx_hash,
-            sequence_index=0,
-            timestamp=(timestamp := TimestampMS(1793102807000)),
-            location=LOCATION_ETHEREUM,
-            event_type=HistoryEventType.SPEND,
-            event_subtype=HistoryEventSubType.FEE,
-            asset=A_ETH,
-            amount=FVal('0.000036982566739171'),
-            location_label=(user_address := ethereum_accounts[0]),
-            counterparty=CPT_GAS,
-        ), EvmEvent(
-            tx_ref=tx_hash,
-            sequence_index=296,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_type=HistoryEventType.INFORMATIONAL,
-            event_subtype=HistoryEventSubType.APPROVE,
-            asset=A_STETH,
-            amount=ZERO,
-            location_label=user_address,
-            address=WITHDRAWAL_QUEUE,
-        ), EvmEvent(
-            tx_ref=tx_hash,
-            sequence_index=297,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_type=HistoryEventType.SPEND,
-            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
-            asset=A_STETH,
-            amount=FVal(amount := '0.004999999999999999'),
-            location_label=user_address,
-            notes=f'Request withdrawal of {amount} stETH from Lido',
-            counterparty=CPT_LIDO,
-            address=WITHDRAWAL_QUEUE,
-        ), EvmEvent(
-            tx_ref=tx_hash,
-            sequence_index=300,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_type=HistoryEventType.RECEIVE,
-            event_subtype=HistoryEventSubType.NONE,
-            asset=Asset('eip155:1/erc721:0x889edC2eDab5f40e902b864aD4d7AdE8E412F9B1/139838'),
-            amount=ONE,
-            location_label=user_address,
-            notes=f'Receive Lido: stETH Withdrawal NFT with id 139838 from {ZERO_ADDRESS} to {user_address}',  # noqa: E501
-            address=ZERO_ADDRESS,
-        ),
-    ]
-
-
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
-@pytest.mark.parametrize('ethereum_accounts', [['0x135f26768811A5100d7B0Fe1BC0bfadb2Cff6259']])
-def test_lido_withdrawal_claim(
-        ethereum_inquirer: EthereumInquirer,
-        ethereum_accounts: list[ChecksumEvmAddress],
-) -> None:
-    tx_hash = deserialize_evm_tx_hash('0x8468d972dba60d05295f1f2ae8cb2b5807f90cb78f4b7d65c912bb81ff928f52')  # noqa: E501
-    events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
-    assert events == [
-        EvmEvent(
-            tx_ref=tx_hash,
-            sequence_index=0,
-            timestamp=(timestamp := TimestampMS(1793103311000)),
-            location=LOCATION_ETHEREUM,
-            event_type=HistoryEventType.SPEND,
-            event_subtype=HistoryEventSubType.FEE,
-            asset=A_ETH,
-            amount=FVal('0.000003556506483978'),
-            location_label=(user_address := ethereum_accounts[0]),
-            counterparty=CPT_GAS,
-        ), EvmEvent(
-            tx_ref=tx_hash,
-            sequence_index=1,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_type=HistoryEventType.WITHDRAWAL,
-            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
-            asset=A_ETH,
-            amount=FVal(amount := '1.02237800489562768'),
-            location_label=user_address,
-            notes=f'Claim {amount} ETH from Lido withdrawal',
-            counterparty=CPT_LIDO,
-            address=WITHDRAWAL_QUEUE,
-        ), EvmEvent(
-            tx_ref=tx_hash,
-            sequence_index=732,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_type=HistoryEventType.SPEND,
-            event_subtype=HistoryEventSubType.NONE,
-            asset=Asset('eip155:1/erc721:0x889edC2eDab5f40e902b864aD4d7AdE8E412F9B1/139515'),
-            amount=ONE,
-            location_label=user_address,
-            notes=f'Send Lido: stETH Withdrawal NFT with id 139515 from {user_address} to {ZERO_ADDRESS}',  # noqa: E501
-            address=ZERO_ADDRESS,
-        ),
-    ]
