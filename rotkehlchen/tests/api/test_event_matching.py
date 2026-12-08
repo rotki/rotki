@@ -1080,6 +1080,121 @@ def test_get_history_events_with_matched_asset_movements(
     )['entries'] == [unrelated_event_entry, match1_sublist, match2_sublist]
 
 
+def test_get_history_events_with_two_movements_matched_in_one_tx(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Two exchange deposits sent in a single transaction are matched with different events
+    of that transaction. Check they are shown as one group with a separate subgroup per
+    matched pair, instead of one movement absorbing both onchain legs.
+    """
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    dbevents = DBHistoryEvents(rotki.data.db)
+    with rotki.data.db.conn.write_ctx() as write_cursor:
+        dbevents.add_history_events(
+            write_cursor=write_cursor,
+            history=[(gas_event := EvmEvent(
+                identifier=1,
+                tx_ref=(tx_ref := make_evm_tx_hash()),
+                sequence_index=0,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.FEE,
+                asset=A_ETH,
+                amount=FVal('0.001'),
+                location_label=(user_address := make_evm_address()),
+                counterparty=CPT_GAS,
+            )), (eth_send := EvmEvent(
+                identifier=2,
+                tx_ref=tx_ref,
+                sequence_index=1,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                location_label=user_address,
+            )), (bat_send := EvmEvent(
+                identifier=3,
+                tx_ref=tx_ref,
+                sequence_index=2,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_BAT,
+                amount=FVal('100'),
+                location_label=user_address,
+            )), (eth_deposit := AssetMovement(
+                identifier=4,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=TimestampMS(1500000060000),
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                unique_id='1',
+            )), (bat_deposit := AssetMovement(
+                identifier=5,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=TimestampMS(1500000120000),
+                asset=A_BAT,
+                amount=FVal('100'),
+                unique_id='2',
+            ))],
+        )
+
+    match_asset_movements(database=rotki.data.db)
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert set(cursor.execute(
+            'SELECT left_event_id, right_event_id FROM history_event_links WHERE link_type=?',
+            (HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),),
+        ).fetchall()) == {
+            (eth_deposit.identifier, eth_send.identifier),
+            (bat_deposit.identifier, bat_send.identifier),
+        }
+
+    # Both movements and the transaction are joined into a single group
+    result = assert_proper_response_with_result(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+            json={'aggregate_by_group_ids': True},
+        ),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    assert result['entries_found'] == result['entries_total'] == 1
+    assert len(result['entries']) == 1
+    assert result['entries'][0]['grouped_events_num'] == 5
+    assert result['entries'][0]['entry']['entry_type'] == HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize()  # noqa: E501
+    joined_group_id = result['entries'][0]['entry']['group_identifier']
+
+    # Expanding the group returns all its events, with one subgroup per matched pair
+    for group_identifiers in (
+        [joined_group_id],
+        [eth_deposit.group_identifier],
+        [bat_deposit.group_identifier],
+        [gas_event.group_identifier],
+    ):
+        entries = assert_proper_response_with_result(
+            response=requests.post(
+                api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+                json={'aggregate_by_group_ids': False, 'group_identifiers': group_identifiers},
+            ),
+            rotkehlchen_api_server=rotkehlchen_api_server,
+        )['entries']
+        assert len(entries) == 3
+        assert entries[0]['entry']['identifier'] == gas_event.identifier
+        assert [[x['entry']['identifier'] for x in sublist] for sublist in entries[1:]] == [
+            [eth_send.identifier, eth_deposit.identifier],
+            [bat_send.identifier, bat_deposit.identifier],
+        ]
+        assert all(
+            x['entry']['group_identifier'] == joined_group_id
+            for x in (entries[0], *entries[1], *entries[2])
+        )
+
+
 def test_coinbase_chain_two_groups(
         rotkehlchen_api_server: APIServer,
 ) -> None:
