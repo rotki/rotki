@@ -687,20 +687,7 @@ class _CostBasisPass:
         lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
         covered = sum((entry.amount for entry in moved), start=ZERO)
         if (unknown_amount := source_amount - covered) > ZERO:
-            if is_dust_shortfall(
-                amount=unknown_amount,
-                threshold=self.settings.negative_balance_dust_threshold,
-            ):
-                log.debug(
-                    'Ignoring dust cost-basis shortfall during lot move',
-                    event_identifier=received.identifier,
-                    destination=destination,
-                    source_amount=source_amount,
-                    covered_amount=covered,
-                    shortfall=unknown_amount,
-                    threshold=self.settings.negative_balance_dust_threshold,
-                )
-            elif record_missing_for is not None:
+            if record_missing_for is not None:
                 spend_event, issue_bucket = record_missing_for
                 self.record_missing_cost_basis(
                     event=spend_event,

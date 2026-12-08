@@ -3911,3 +3911,91 @@ def test_lowering_dust_threshold_resolves_superseded_negative_balance_issue(
             ).fetchall() == [(eth_in_id, '1')]
     finally:
         CachedSettings().reset()
+
+
+def test_reprocess_resolves_negative_balance_issue_when_no_events_remain_at_from_ts(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Deleting a stopping spend and reprocessing from its timestamp resolves the issue even when
+    no events remain at or after `from_ts`, while leaving earlier open issues intact."""
+    events_db = DBHistoryEvents(database)
+    issues_manager = DataIssuesManager(database)
+    with database.user_write() as write_cursor:
+        earlier_spend_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='early_bad_spend',
+                sequence_index=0,
+                timestamp=TimestampMS(500),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_DAI,
+                amount=FVal('5'),
+            ),
+        )
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='eur_in',
+                sequence_index=0,
+                timestamp=TimestampMS(1_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_EUR,
+                amount=FVal('1'),
+            ),
+        )
+        bad_spend_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='eur_bad_spend',
+                sequence_index=0,
+                timestamp=TimestampMS(2_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_EUR,
+                amount=FVal('2'),
+            ),
+        )
+
+    assert process_historical_balances(database, messages_aggregator) is True
+    issues_before = {
+        issue.event_identifier: issue
+        for issue in issues_manager.list_issues()
+    }
+    assert issues_before[earlier_spend_id].state == IssueState.OPEN
+    assert issues_before[bad_spend_id].state == IssueState.OPEN
+
+    # Delete the spend at ts=2_000 so reprocessing from ts=2_000 hits total_events == 0.
+    assert bad_spend_id is not None
+    events_db.delete_history_events_by_identifier([bad_spend_id])
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=messages_aggregator,
+        from_ts=TimestampMS(2_000),
+    ) is True
+
+    issues_after_partial = {
+        issue.event_identifier: issue
+        for issue in issues_manager.list_issues()
+    }
+    assert issues_after_partial[bad_spend_id].state == IssueState.RESOLVED
+    assert issues_after_partial[earlier_spend_id].state == IssueState.OPEN
+
+    # Deleting all remaining events and running a full pass (from_ts=None) resolves earlier too.
+    with database.user_write() as write_cursor:
+        write_cursor.execute('DELETE FROM history_events')
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=messages_aggregator,
+        from_ts=None,
+    ) is True
+    issues_after_full = {
+        issue.event_identifier: issue
+        for issue in issues_manager.list_issues()
+    }
+    assert issues_after_full[earlier_spend_id].state == IssueState.RESOLVED

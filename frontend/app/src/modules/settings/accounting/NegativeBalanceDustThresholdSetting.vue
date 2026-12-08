@@ -25,10 +25,6 @@ const schema = computed<ZodType>(() => decimalSettingSchema({
   required: true,
 }));
 
-function trimValue(value: string): string {
-  return value.trim();
-}
-
 function getSuccessMessage(threshold: string): string {
   return t('account_settings.messages.negative_balance_dust_threshold.success', { threshold });
 }
@@ -42,7 +38,6 @@ function getSuccessMessage(threshold: string): string {
     :label="t('accounting_settings.trade.labels.negative_balance_dust_threshold')"
     :hint="t('accounting_settings.trade.hints.negative_balance_dust_threshold')"
     :schema="schema"
-    :transform="trimValue"
     :error-message="t('account_settings.messages.negative_balance_dust_threshold.error')"
     :success-message="getSuccessMessage"
   />

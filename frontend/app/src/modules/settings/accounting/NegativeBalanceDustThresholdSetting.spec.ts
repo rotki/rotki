@@ -73,7 +73,7 @@ describe('negativeBalanceDustThresholdSetting', () => {
     ['1e-78', '1e-78'],
     ['0.000000000001', '0.000000000001'],
     ['0.000001', '0.000001'],
-    [' 0.0001 ', '0.0001'],
+    [' 0.0001 ', ' 0.0001 '],
   ])('should persist valid input %s as %s', async (input, expected) => {
     const wrapper = createWrapper();
 

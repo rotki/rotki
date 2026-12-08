@@ -470,7 +470,6 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
                     'Ignoring dust cost-basis shortfall during ACB spend calculation',
                     asset=spending_asset,
                     timestamp=timestamp,
-                    spending_amount=spending_amount,
                     shortfall=spending_amount,
                     threshold=settings.negative_balance_dust_threshold,
                 )
@@ -841,7 +840,6 @@ class CostBasisCalculator(CustomizableDateMixin):
                     'Ignoring dust cost-basis shortfall during asset reduction',
                     asset=asset,
                     timestamp=timestamp,
-                    amount=amount,
                     shortfall=amount,
                     threshold=self.settings.negative_balance_dust_threshold,
                 )

@@ -1,5 +1,6 @@
 """Unit tests for the `negative_balance_dust_threshold` guard across cost-basis paths."""
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Final
 from unittest.mock import MagicMock, patch
 
@@ -42,7 +43,7 @@ from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN
-from rotkehlchen.tasks.cost_basis import process_cost_basis
+from rotkehlchen.tasks.cost_basis import _CostBasisPass, process_cost_basis
 from rotkehlchen.tasks.events import SKY_ASSET, update_asset_movement_matched_event
 from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
@@ -356,22 +357,23 @@ def test_cost_basis_calculator_transfer_basis_and_reduce_asset_amount_dust(
 
 
 @pytest.mark.parametrize(
-    ('threshold', 'shortfall', 'expected_uncovered'),
+    ('threshold', 'shortfall', 'expect_recorded'),
     [
-        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, ZERO),
-        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, FVal('1e-17'), FVal('1e-17')),
-        (ZERO, DUST_AMOUNT, DUST_AMOUNT),
-        (FVal('1e-8'), FVal('1e-9'), ZERO),
-        (FVal('1e-8'), FVal('1e-6'), FVal('1e-6')),
+        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, False),
+        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, FVal('1e-17'), True),
+        (ZERO, DUST_AMOUNT, True),
+        (FVal('1e-8'), FVal('1e-9'), False),
+        (FVal('1e-8'), FVal('1e-6'), True),
     ],
 )
-def test_bucket_lots_spend_dust_uncovered_amount(
+def test_record_missing_cost_basis_dust_shortfall_guard(
         threshold: FVal,
         shortfall: FVal,
-        expected_uncovered: FVal,
+        expect_recorded: bool,
 ) -> None:
-    """`BucketLots.spend` clamps dust uncovered_amount to ZERO and keeps above-threshold ones."""
-    lots = BucketLots[str](_make_settings(threshold=threshold))
+    """`BucketLots.spend` reports exact uncovered amount and `record_missing_cost_basis` guards dust."""  # noqa: E501
+    settings = _make_settings(threshold=threshold)
+    lots = BucketLots[str](settings)
     lots.obtain(
         bucket='b1',
         lot_id='1',
@@ -385,7 +387,32 @@ def test_bucket_lots_spend_dust_uncovered_amount(
         amount=FVal('1') + shortfall,
         timestamp=_ts(2),
     )
-    assert result.uncovered_amount == expected_uncovered
+    assert result.uncovered_amount == shortfall
+
+    spend_ev = HistoryEvent(
+        group_identifier='g-spend',
+        sequence_index=0,
+        timestamp=_ts_ms(2),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('1') + shortfall,
+    )
+    spend_ev.identifier = 1
+    host = MagicMock()
+    host.settings = settings
+    _CostBasisPass.record_missing_cost_basis(
+        host,
+        event=spend_ev,
+        bucket=Bucket(location=LOCATION_KRAKEN, location_label=None, protocol=None, asset=A_ETH.identifier),  # noqa: E501
+        requested_amount=spend_ev.amount,
+        covered_amount=spend_ev.amount - result.uncovered_amount,
+    )
+    if expect_recorded:
+        host.record_issue.assert_called_once()
+    else:
+        host.record_issue.assert_not_called()
 
 
 @pytest.mark.accounting_update
@@ -435,9 +462,12 @@ def test_matched_transfer_out_dust_shortfall_guard(
     assert match is not None
     matches = AssetMovementMatches(by_event_id={10: match, 11: match}, unique=(match,))
 
+    settings = _make_settings(threshold=threshold)
     host = MagicMock()
-    host.lots = BucketLots[Bucket](_make_settings(threshold=threshold))
+    host.settings = settings
+    host.lots = BucketLots[Bucket](settings)
     host.blocked_buckets = set()
+    host.record_missing_cost_basis = partial(_CostBasisPass.record_missing_cost_basis, host)
     source_bucket = match.endpoint_buckets[10]
     host.lots.obtain(
         bucket=source_bucket,
@@ -460,9 +490,9 @@ def test_matched_transfer_out_dust_shortfall_guard(
     )
 
     if expect_recorded:
-        host.record_missing_cost_basis.assert_called_once()
+        host.record_issue.assert_called_once()
     else:
-        host.record_missing_cost_basis.assert_not_called()
+        host.record_issue.assert_not_called()
 
 
 @pytest.mark.accounting_update
@@ -504,6 +534,7 @@ def test_eth2_principal_withdrawal_slashed_exit_dust_shortfall_guard(
     host.settings = settings
     host.lots = lots
     host.blocked_buckets = set()
+    host.record_missing_cost_basis = partial(_CostBasisPass.record_missing_cost_basis, host)
     host.next_lot_order.return_value = None
     host.get_price.return_value = Price(FVal('2000'))
     host.compute_spend_pnl.return_value = (FVal('2000'), ZERO, ZERO)
@@ -555,9 +586,9 @@ def test_eth2_principal_withdrawal_slashed_exit_dust_shortfall_guard(
     )
 
     if expect_recorded:
-        host.record_missing_cost_basis.assert_called_once()
+        host.record_issue.assert_called_once()
     else:
-        host.record_missing_cost_basis.assert_not_called()
+        host.record_issue.assert_not_called()
 
 
 def _mock_price_historian(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:

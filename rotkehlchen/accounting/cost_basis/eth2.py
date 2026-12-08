@@ -1,9 +1,7 @@
 """ETH2 staking state and cost-basis mechanics for deposits, consolidations, and exits."""
-import logging
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
-from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
     MAX_EFFECTIVE_BALANCE,
@@ -18,7 +16,6 @@ from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithd
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
-from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.types import TimestampMS
 
@@ -138,10 +135,6 @@ if TYPE_CHECKING:
                 count_entire_amount_spend: bool,
                 result: SpendResult | None = None,
         ) -> tuple[FVal | None, FVal | None, FVal | None]: ...
-
-
-logger = logging.getLogger(__name__)
-log = RotkehlchenLogsAdapter(logger)
 
 
 def validator_eth2_bucket(validator_index: int) -> Bucket:
@@ -451,30 +444,16 @@ class Eth2StakingCostBasis:
             if loss_result is not None:
                 total_requested = loss_eth + move_amount
                 total_covered = (
-                    sum((entry.amount for entry in loss_result.consumed), start=ZERO) +
+                    (loss_eth - loss_result.uncovered_amount) +
                     sum((entry.amount for entry in moved), start=ZERO)
                 )
-                if (shortfall := total_requested - total_covered) > ZERO:
-                    if is_dust_shortfall(
-                        amount=shortfall,
-                        threshold=self._host.settings.negative_balance_dust_threshold,
-                    ):
-                        log.debug(
-                            'Ignoring dust cost-basis shortfall during ETH2 principal withdrawal',
-                            event_identifier=event.identifier,
-                            bucket=eth2_row_bucket,
-                            requested_amount=total_requested,
-                            covered_amount=total_covered,
-                            shortfall=shortfall,
-                            threshold=self._host.settings.negative_balance_dust_threshold,
-                        )
-                    else:
-                        self._host.record_missing_cost_basis(
-                            event=event,
-                            bucket=eth2_row_bucket,
-                            requested_amount=total_requested,
-                            covered_amount=total_covered,
-                        )
+                if total_requested > total_covered:
+                    self._host.record_missing_cost_basis(
+                        event=event,
+                        bucket=eth2_row_bucket,
+                        requested_amount=total_requested,
+                        covered_amount=total_covered,
+                    )
                 taxable_loss = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
                 rate = (
                     self._host.get_price(asset=event.asset, timestamp=timestamp)

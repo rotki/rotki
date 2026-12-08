@@ -1066,7 +1066,7 @@ class HistoricalBalancesManager:
     def _update_balances(
             event: HistoryEvent,
             current_balances: dict[Asset, FVal],
-            dust_threshold: FVal | None = None,
+            dust_threshold: FVal,
     ) -> tuple[str | int | None, str | None] | None:
         """Updates current balances for a history event, checking for negative balances.
         Zero balance assets are removed to avoid accumulating empty entries.
@@ -1083,15 +1083,10 @@ class HistoricalBalancesManager:
         if direction == EventDirection.IN:
             current_balances[event.asset] = current_balances.get(event.asset, ZERO) + event.amount
         else:
-            threshold = (
-                CachedSettings().get_settings().negative_balance_dust_threshold
-                if dust_threshold is None
-                else dust_threshold
-            )
             raw_new_balance = current_balances.get(event.asset, ZERO) - event.amount
             new_balance, clamped = clamp_dust_negative_balance(
                 balance=raw_new_balance,
-                threshold=threshold,
+                threshold=dust_threshold,
             )
             if clamped:
                 log.debug(
@@ -1099,7 +1094,7 @@ class HistoricalBalancesManager:
                     raw_new_balance,
                     event.asset.identifier,
                     event.identifier,
-                    threshold,
+                    dust_threshold,
                 )
             if new_balance < ZERO:
                 return event.identifier, event.group_identifier

@@ -59,7 +59,7 @@ export const accountingRegistry = {
     anchor: SettingsHighlightIds.NEGATIVE_BALANCE_DUST_THRESHOLD,
     search: {
       category: SettingsCategoryIds.COST_BASIS,
-      keywords: [msg.$t('accounting_settings.trade.descriptions.negative_balance_dust_threshold')],
+      keywords: [msg.$t('accounting_settings.trade.labels.negative_balance_dust_threshold')],
       titleKey: msg.$t('accounting_settings.trade.titles.negative_balance_dust_threshold'),
     },
   }),

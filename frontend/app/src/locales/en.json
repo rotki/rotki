@@ -442,12 +442,12 @@
         "include_crypto2crypto": "Count swaps between two crypto assets as taxable trades. Turn this off where only sales to fiat are taxed.",
         "include_fees_in_cost_basis": "Fees paid on a trade raise the asset's cost basis instead of counting as a separate expense.",
         "include_gas_costs": "Count Ethereum transaction fees as expenses in the PnL.",
-        "negative_balance_dust_threshold": "Maximum negative balance dust shortfall clamped to zero instead of halting balance processing. Set to 0 to disable clamping.",
+        "negative_balance_dust_threshold": "Tiny negative balances up to this amount, caused by rounding, are treated as zero instead of stopping balance processing.",
         "tax_free": "Sales of assets held longer than this are not taxed, as some jurisdictions allow.",
         "use_asset_collections_in_cost_basis": "Assets rotki groups into one collection, like a token and its bridged versions, share one cost basis."
       },
       "hints": {
-        "negative_balance_dust_threshold": "Set to 0 to disable dust clamping. Accepts decimals or scientific notation (e.g. 1e-18)."
+        "negative_balance_dust_threshold": "Set to 0 to disable. Accepts decimals or scientific notation (e.g. 1e-18)."
       },
       "labels": {
         "calculate_past_cost_basis": "Calculate the cost basis from events before the report period",
@@ -456,7 +456,7 @@
         "include_crypto2crypto": "Include crypto-to-crypto trades in the PnL",
         "include_fees_in_cost_basis": "Add fees to the cost basis",
         "include_gas_costs": "Include Ethereum gas costs in the PnL",
-        "negative_balance_dust_threshold": "Negative balance dust threshold",
+        "negative_balance_dust_threshold": "Maximum dust amount",
         "tax_free": "Apply a tax-free holding period",
         "taxfree_after_period": "Tax-free after (days)",
         "use_asset_collections_in_cost_basis": "Share cost basis across assets in the same collection"
