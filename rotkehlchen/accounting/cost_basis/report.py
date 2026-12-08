@@ -121,6 +121,7 @@ RULES_AND_SETTINGS_STATIC_ROWS: Final = (
     len(COST_BASIS_SETTINGS) +
     len(RULES_AND_SETTINGS_HEALTH_KEYS)
 )
+UNKNOWN_MONTH_KEY: Final = 'unknown'
 
 _UNSET: Final = 'unset'
 _MAX_INLINE_FILTER_VALUES: Final = 500
@@ -700,7 +701,12 @@ def _uses_bucket_matching(
 
 
 def _month_key_utc(timestamp_ms: TimestampMS) -> str:
-    return datetime.fromtimestamp(timestamp_ms // 1000, tz=UTC).strftime('%Y-%m')
+    """Return the UTC `YYYY-MM` breakdown key, or `UNKNOWN_MONTH_KEY` if out of calendar range."""
+    try:
+        dt = datetime.fromtimestamp(timestamp_ms // 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return UNKNOWN_MONTH_KEY
+    return f'{dt.year:04d}-{dt.month:02d}'
 
 
 def _matches_active_bucket(
@@ -1263,6 +1269,10 @@ class _SummaryAggregator:
     lot_disposals_count: int = 0
     acquisitions_and_transfers_count: int = 0
     rule_accumulators: dict[int, _RuleAccumulator] = field(default_factory=dict)
+    attributed_event_rule_ids: dict[int, int] = field(default_factory=dict)
+    paired_swap_fee_pnl_by_out_id: defaultdict[int, FVal] = field(
+        default_factory=lambda: defaultdict(lambda: ZERO),
+    )
     unruled_event_ids: set[int] = field(default_factory=set)
     active_buckets: set[tuple[str, str, str, str]] = field(default_factory=set)
     active_bucket_prefixes: set[tuple[str, str, str]] = field(default_factory=set)
@@ -1284,6 +1294,7 @@ class _SummaryAggregator:
             self.rule_accumulators[rule_info.identifier] = acc
         acc.matched_event_ids.add(event_id)
         acc.pnl_impact += pnl_impact
+        self.attributed_event_rule_ids[event_id] = rule_info.identifier
 
     def process_row(self, row: _SummaryRow, rules: CostBasisRules) -> None:
         normalized_label = row.location_label or ''
@@ -1389,7 +1400,7 @@ class _SummaryAggregator:
             row=row,
             rule_info=rule_info,
             consumed_lots=consumed_lots,
-            is_paired_swap_fee=is_paired_swap_fee,
+            paired_swap_out_event_id=swap_out_event_id if is_paired_swap_fee else None,
             counts_cost_basis=counts_cost_basis,
         )
 
@@ -1511,7 +1522,7 @@ class _SummaryAggregator:
             rule_info: RuleInformation | None,
             consumed_lots: list[dict[str, Any]],
             *,
-            is_paired_swap_fee: bool,
+            paired_swap_out_event_id: int | None,
             counts_cost_basis: bool | None,
     ) -> None:
         self.pnl_events_count += 1
@@ -1544,7 +1555,7 @@ class _SummaryAggregator:
                 row_realized_pnl=row_realized_pnl,
                 row_basis_removed=row_basis_removed,
                 is_unpriced=is_unpriced,
-                is_paired_swap_fee=is_paired_swap_fee,
+                is_paired_swap_fee=paired_swap_out_event_id is not None,
                 counts_cost_basis=counts_cost_basis,
             )
 
@@ -1571,8 +1582,21 @@ class _SummaryAggregator:
                 is_unpriced=is_unpriced,
             )
 
-        if rule_info is not None and self._can_attribute_rule(row) and not is_paired_swap_fee:
-            self.record_rule(rule_info, row.event_id, row_realized_pnl + row_taxfree_pnl)
+        if self._can_attribute_rule(row):
+            if paired_swap_out_event_id is not None:
+                self.paired_swap_fee_pnl_by_out_id[paired_swap_out_event_id] += (
+                    row_realized_pnl + row_taxfree_pnl
+                )
+            elif rule_info is not None:
+                self.record_rule(rule_info, row.event_id, row_realized_pnl + row_taxfree_pnl)
+
+    def apply_paired_swap_fee_pnl(self) -> None:
+        """Credit paired swap fees' PnL to their outgoing swap rule when both legs are in scope."""
+        for out_event_id, fee_pnl in self.paired_swap_fee_pnl_by_out_id.items():
+            if (rule_id := self.attributed_event_rule_ids.get(out_event_id)) is not None:
+                acc = self.rule_accumulators[rule_id]
+                if acc.rule_info.rule.accounting_treatment == TxAccountingTreatment.SWAP:
+                    acc.pnl_impact += fee_pnl
 
     def attribute_unmaterialized_swap_out_rules(
             self,
@@ -1844,6 +1868,7 @@ def query_pnl_report_summary(
             prepared_conditions=prepared_conditions,
             rules=rules,
         )
+        agg.apply_paired_swap_fee_pnl()
         open_issues_total, issues_by_kind = _count_open_data_issues(
             read_cursor=read_cursor,
             database=database,

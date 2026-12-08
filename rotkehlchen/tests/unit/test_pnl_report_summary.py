@@ -10,8 +10,10 @@ from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy, query_real
 from rotkehlchen.accounting.cost_basis.report import (
     DEFAULT_PNL_EXPORT_FILES,
     RULES_AND_SETTINGS_STATIC_ROWS,
+    UNKNOWN_MONTH_KEY,
     PnlEventCategory,
     PnlRuleScope,
+    _month_key_utc,
     classify_pnl_event_category,
     format_rule_label,
     get_missing_lot_remainder,
@@ -4210,9 +4212,10 @@ def test_summary_attributes_fiat_swap_out_rule_from_its_fee(
     assert summary['totals']['taxable_pnl'] == fee_pnl
     assert summary['export_counts']['lot_disposals'] == lot_disposals
     assert summary['rules_attribution_complete'] is True
-    assert [(rule['identifier'], rule['matched_events']) for rule in summary['applied_rules']] == [
-        (swap_rule_id, 1),
-    ]
+    assert [
+        (rule['identifier'], rule['matched_events'], rule['pnl_impact'])
+        for rule in summary['applied_rules']
+    ] == [(swap_rule_id, 1, fee_pnl)]
 
     fee_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB, event_subtypes=[_S.FEE])
     fee_summary = query_pnl_report_summary(database, fee_filter)
@@ -5576,3 +5579,188 @@ def test_summary_upstream_transfer_shortfall_matches_only_funding_event(
         'total': 2,
         'by_kind': {IssueKind.MISSING_COST_BASIS.value: 2},
     }
+
+
+def test_summary_credits_paired_swap_fee_pnl_to_outgoing_swap_rule(
+        database: DBHandler,
+) -> None:
+    """Paired uncapitalized swap fees credit their full PnL (taxable + taxfree) to the outgoing
+    swap rule without inflating `matched_events` or `event_ids` when both legs are in scope."""
+    add_nontaxable_receive_rule(database)
+    swap_rule_id = _add_swap_rule(database)
+    # Intentionally omit a standalone TRADE/FEE rule to verify crediting does not require one.
+    tx_crypto_swap = make_evm_tx_hash()
+    tx_multi_fee = make_evm_tx_hash()
+    tx_override = make_evm_tx_hash()
+
+    # Pre-insert the override swap's OUT event so we can attach an event-specific SWAP override.
+    override_out = make_evm_event(
+        TS_2025_FEB, _T.TRADE, amount='100', event_subtype=_S.SPEND, asset=A_EUR,
+        tx_ref=tx_override, sequence_index=0,
+    )
+    with database.user_write() as write_cursor:
+        override_out_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor, event=override_out,
+        )
+        assert override_out_id is not None
+    override_rule_id = add_accounting_rule(
+        database=database,
+        event_type=_T.TRADE,
+        event_subtype=_S.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+        event_ids=[override_out_id],
+    )
+
+    ts_old = Timestamp(TS_2025_JAN - YEAR_IN_SECONDS - 3600)
+    run_cost_basis(
+        database=database,
+        include_fees_in_cost_basis=False,
+        include_crypto2crypto=False,
+        taxfree_after_period=YEAR_IN_SECONDS,
+        events=[
+            # Lots: 2 ETH held >1y at 100 EUR (tax-free disposal), 10 DAI at 1 EUR
+            make_evm_event(ts_old, _T.RECEIVE, amount='2', asset=A_ETH),
+            make_evm_event(Timestamp(TS_2025_JAN - 600), _T.RECEIVE, amount='10', asset=A_DAI),
+            # 1) Crypto -> Fiat taxable swap (1 ETH @ 150 vs 100 taxfree -> +50 taxfree)
+            #    with an uncapitalized €3 EUR fee (-3 taxable) -> swap net total_pnl = +47
+            *make_swap_events(
+                TS_2025_JAN, spend=(A_ETH, '1'), receive=(A_EUR, '150'), fee=(A_EUR, '3'),
+                tx_ref=tx_crypto_swap,
+            ),
+            # 2) Crypto -> Crypto non-taxable swap (include_crypto2crypto=False, OUT pnl=0)
+            #    with TWO uncapitalized fees: €2 EUR (-2 taxable) + 0.1 ETH from >1y lot
+            #    (cost 10, val 20 -> +10 taxfree gain, -20 taxable expense -> net -10) -> total -12
+            *make_swap_events(
+                Timestamp(TS_2025_JAN + 60), spend=(A_DAI, '10'), receive=(A_USDC, '10'),
+                fee=(A_EUR, '2'), tx_ref=tx_multi_fee,
+            ),
+            make_evm_event(
+                Timestamp(TS_2025_JAN + 60), _T.TRADE, amount='0.1', event_subtype=_S.FEE,
+                asset=A_ETH, tx_ref=tx_multi_fee, sequence_index=3,
+            ),
+            # 3) Fiat -> Fiat swap using event-specific SWAP override on `override_out_id`
+            #    with an uncapitalized €4 fee (-4 taxable)
+            make_evm_event(
+                TS_2025_FEB, _T.TRADE, amount='120', event_subtype=_S.RECEIVE, asset=A_USD,
+                tx_ref=tx_override, sequence_index=1,
+            ),
+            make_evm_event(
+                TS_2025_FEB, _T.TRADE, amount='4', event_subtype=_S.FEE, asset=A_EUR,
+                tx_ref=tx_override, sequence_index=2,
+            ),
+        ],
+        price_map=lambda asset, _to, ts: Price(
+            FVal('1') if asset in (A_EUR, A_DAI, A_USDC)
+            else FVal('0.8') if asset == A_USD
+            else FVal('100') if ts < TS_2025_JAN
+            else FVal('150') if ts == TS_2025_JAN
+            else FVal('200'),
+        ),
+    )
+
+    # Full period: both swaps under default swap rule (matched_events=2, pnl=47 + (-12) = 35)
+    # and override swap under override rule (matched_events=1, event_ids=[override_out_id], pnl=-4)
+    full_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
+    full = query_pnl_report_summary(database, full_filter)
+    assert_preloaded_parity(database, full_filter, full)
+    assert full['rules_attribution_complete'] is True
+    assert full['totals']['taxable_pnl'] == '-29'
+    assert full['totals']['taxfree_pnl'] == '60'
+    assert full['totals']['total_pnl'] == '31'
+    rules_by_id = {rule['identifier']: rule for rule in full['applied_rules']}
+    assert set(rules_by_id) == {swap_rule_id, override_rule_id}
+    assert rules_by_id[swap_rule_id]['matched_events'] == 2
+    assert rules_by_id[swap_rule_id]['pnl_impact'] == '35'
+    assert rules_by_id[override_rule_id]['matched_events'] == 1
+    assert rules_by_id[override_rule_id]['event_ids'] == [override_out_id]
+    assert rules_by_id[override_rule_id]['pnl_impact'] == '-4'
+
+    # Only OUT legs in scope -> fees are out of scope and excluded from swap rule pnl_impact
+    out_only_filter = HistoryEventFilterQuery.make(
+        from_ts=TS_2025_JAN, event_subtypes=[_S.SPEND],
+    )
+    out_only = query_pnl_report_summary(database, out_only_filter)
+    assert_preloaded_parity(database, out_only_filter, out_only)
+    out_rules = {rule['identifier']: rule for rule in out_only['applied_rules']}
+    assert out_rules[swap_rule_id]['matched_events'] == 2
+    assert out_rules[swap_rule_id]['pnl_impact'] == '50'
+    assert out_rules[override_rule_id]['matched_events'] == 1
+    assert out_rules[override_rule_id]['pnl_impact'] == '0'
+
+    # Only FEE legs in scope -> outgoing swap rules are NOT emitted
+    fee_only_filter = HistoryEventFilterQuery.make(
+        from_ts=TS_2025_JAN, event_subtypes=[_S.FEE],
+    )
+    fee_only = query_pnl_report_summary(database, fee_only_filter)
+    assert_preloaded_parity(database, fee_only_filter, fee_only)
+    assert fee_only['applied_rules'] == []
+
+    # Stale boundary before TS_2025_FEB excludes the Feb override swap and its fee
+    stale_ts_ms = TimestampMS(TS_2025_FEB * 1000)
+    with database.user_write() as write_cursor:
+        database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            value=str(stale_ts_ms),
+        )
+    stale_full = query_pnl_report_summary(database, full_filter)
+    assert_preloaded_parity(database, full_filter, stale_full, unprocessed_from_ts=stale_ts_ms)
+    assert stale_full['rules_attribution_complete'] is False
+    assert [
+        (rule['identifier'], rule['matched_events'], rule['pnl_impact'])
+        for rule in stale_full['applied_rules']
+    ] == [(swap_rule_id, 2, '35')]
+
+
+def test_summary_out_of_range_timestamps_use_fallback_month_key(database: DBHandler) -> None:
+    """Timestamps outside Python's supported calendar range fall back to `UNKNOWN_MONTH_KEY`
+    instead of crashing `by_month` aggregation, while keeping totals and breakdowns consistent."""
+    assert _month_key_utc(TimestampMS(0)) == '1970-01'
+    assert _month_key_utc(TimestampMS(-1)) == '1969-12'
+    assert _month_key_utc(TimestampMS(-62135596800000)) == '0001-01'
+    assert _month_key_utc(TimestampMS(-62135596800001)) == UNKNOWN_MONTH_KEY
+    assert _month_key_utc(TimestampMS(253402300799999)) == '9999-12'
+    assert _month_key_utc(TimestampMS(253402300800000)) == UNKNOWN_MONTH_KEY
+    assert _month_key_utc(TimestampMS(10**18)) == UNKNOWN_MONTH_KEY
+    assert _month_key_utc(TimestampMS(2**63 - 1)) == UNKNOWN_MONTH_KEY
+    assert _month_key_utc(TimestampMS(-(2**63))) == UNKNOWN_MONTH_KEY
+
+    add_accounting_rule(database, _T.RECEIVE, taxable=True)
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(TS_2025_JAN, _T.RECEIVE, amount='10', asset=A_EUR),
+            make_evm_event(Timestamp(253402300800), _T.RECEIVE, amount='25', asset=A_EUR),
+            HistoryEvent(
+                group_identifier='huge-ts-group',
+                sequence_index=0,
+                timestamp=TimestampMS(10**18),
+                location=LOCATION_ETHEREUM,
+                event_type=_T.RECEIVE,
+                event_subtype=_S.NONE,
+                asset=A_EUR,
+                amount=FVal('5'),
+                location_label=TEST_ADDR1,
+            ),
+        ],
+        price_map=lambda *_: Price(FVal('1')),
+    )
+
+    unfiltered = HistoryEventFilterQuery.make()
+    summary = query_pnl_report_summary(database, unfiltered)
+    assert_preloaded_parity(database, unfiltered, summary)
+    assert summary['totals']['taxable_pnl'] == '40'
+    assert summary['totals']['num_events'] == 3
+    assert [
+        (row['key'], row['realized_pnl'], row['num_events'])
+        for row in summary['breakdowns']['by_month']
+    ] == [
+        ('2025-01', '10', 1),
+        (UNKNOWN_MONTH_KEY, '30', 2),
+    ]
+    assert summary['export_counts']['summary'] == (
+        sum(
+            len(summary['breakdowns'][k])
+            for k in ('by_category', 'by_asset', 'by_location', 'by_month')
+        ) + 1
+    )
