@@ -3,7 +3,7 @@ import { makePnlBreakdownRow, makePnlTotals } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
-import { describe, expect, it, vi } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
 import PnlBreakdownSection from '@/modules/history/pnl/components/PnlBreakdownSection.vue';
 import { type PnlBreakdowns, PnlEventCategory } from '@/modules/history/pnl/types';
@@ -14,6 +14,18 @@ vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
     getAssetInfo: (id: string): { name?: string; symbol?: string } | undefined => {
       if (id === 'eip155:1/erc20:0xA0b8')
         return { name: 'USD Coin', symbol: 'USDC' };
+      return undefined;
+    },
+  }),
+}));
+
+vi.mock('@/modules/core/common/use-locations', () => ({
+  useLocations: (): { getLocationData: (id: string) => { name: string } | undefined } => ({
+    getLocationData: (id: string): { name: string } | undefined => {
+      if (id === 'kraken')
+        return { name: 'Kraken' };
+      if (id === 'zzz_exchange')
+        return { name: 'Alpha Exchange' };
       return undefined;
     },
   }),
@@ -290,13 +302,82 @@ describe('pnlBreakdownSection', () => {
 
     await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
     expect(wrapper.findAll('[data-testid="asset-details"]')).toHaveLength(2);
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-label"]').text()).toBe('common.total');
+    expect(wrapper.find('[data-testid="pnl-breakdown-search-count"]').exists()).toBe(false);
 
     const searchInput = wrapper.get('[data-testid="pnl-breakdown-asset-search"] input');
     await searchInput.setValue('usdc');
 
     expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual(['eip155:1/erc20:0xA0b8']);
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-label"]').text()).toBe('history.pnl.breakdown.period_total');
+    expect(wrapper.get('[data-testid="pnl-breakdown-search-count"]').text()).toContain('history.pnl.breakdown.showing_count');
     expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toBe('6');
     expect(wrapper.get('[data-testid="pnl-breakdown-total-pnl"]').text()).toBe('1200');
+
+    await searchInput.setValue('');
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-label"]').text()).toBe('common.total');
+    expect(wrapper.find('[data-testid="pnl-breakdown-search-count"]').exists()).toBe(false);
+  });
+
+  it('should sort By Asset by resolved symbol and By Category / By Location by visible labels', async () => {
+    const wrapper = mountSection({
+      breakdowns: makeBreakdowns({
+        byAsset: [
+          makePnlBreakdownRow({ key: 'ETH', numEvents: 1 }),
+          makePnlBreakdownRow({ key: 'eip155:1/erc20:0xA0b8', numEvents: 1 }),
+          makePnlBreakdownRow({ key: 'BTC', numEvents: 1 }),
+        ],
+        byCategory: [
+          makePnlBreakdownRow({ key: PnlEventCategory.FEE, numEvents: 1 }),
+          makePnlBreakdownRow({ key: PnlEventCategory.DISPOSAL, numEvents: 1 }),
+          makePnlBreakdownRow({ key: 'ggg_custom', numEvents: 1 }),
+        ],
+        byLocation: [
+          makePnlBreakdownRow({ key: 'kraken', numEvents: 1 }),
+          makePnlBreakdownRow({ key: 'zzz_exchange', numEvents: 1 }),
+        ],
+      }),
+    });
+
+    // By Category: visible titles are "Ggg custom" < "history...disposal.title" < "history...fee.title"
+    const categorySortButton = wrapper.findAll('thead button')[0];
+    await categorySortButton.trigger('click');
+    expect(wrapper.findAll('tbody tr td:first-child span:first-child').map(el => el.text())).toEqual([
+      'Ggg custom',
+      'history.pnl.breakdown.categories.disposal.title',
+      'history.pnl.breakdown.categories.fee.title',
+    ]);
+    await categorySortButton.trigger('click');
+    expect(wrapper.findAll('tbody tr td:first-child span:first-child').map(el => el.text())).toEqual([
+      'history.pnl.breakdown.categories.fee.title',
+      'history.pnl.breakdown.categories.disposal.title',
+      'Ggg custom',
+    ]);
+
+    // By Asset: resolved symbols BTC < ETH < USDC (not raw identifier eip155:... between BTC and ETH)
+    await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
+    const assetSortButton = wrapper.findAll('thead button')[0];
+    await assetSortButton.trigger('click');
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual([
+      'BTC',
+      'ETH',
+      'eip155:1/erc20:0xA0b8',
+    ]);
+    await assetSortButton.trigger('click');
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual([
+      'eip155:1/erc20:0xA0b8',
+      'ETH',
+      'BTC',
+    ]);
+
+    // By Location: resolved name "Alpha Exchange" < "Kraken" (not raw key "kraken" < "zzz_exchange")
+    await wrapper.get('[data-testid="pnl-breakdown-tab-location"]').trigger('click');
+    const locationSortButton = wrapper.findAll('thead button')[0];
+    await locationSortButton.trigger('click');
+    expect(wrapper.findAll('[data-testid="location-icon"]').map(el => el.text())).toEqual([
+      'zzz_exchange',
+      'kraken',
+    ]);
   });
 
   it('should sort breakdown columns numerically when clicking sortable column headers', async () => {
@@ -331,7 +412,57 @@ describe('pnlBreakdownSection', () => {
     await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
 
     expect(wrapper.findAll('[data-testid="asset-details"]')).toHaveLength(25);
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-label"]').text()).toBe('history.pnl.breakdown.period_total');
     expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toBe('30');
+  });
+
+  it('should reset pagination to page 1 when breakdowns changes without clearing assetSearch', async () => {
+    const periodOneAssets = Array.from({ length: 30 }, (_, idx) =>
+      makePnlBreakdownRow({ key: `TOKEN_${String(idx + 1).padStart(2, '0')}`, numEvents: 1 }));
+    const periodTwoAssets = Array.from({ length: 30 }, (_, idx) =>
+      makePnlBreakdownRow({ key: `NEXT_${String(idx + 1).padStart(2, '0')}`, numEvents: 1 }));
+    const wrapper = mountSection({
+      breakdowns: makeBreakdowns({ byAsset: periodOneAssets }),
+      totals: makePnlTotals({ numEvents: 30 }),
+    });
+
+    await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="asset-details"]')).toHaveLength(25);
+    expect(wrapper.findAll('[data-testid="asset-details"]')[0].text()).toBe('TOKEN_01');
+
+    // Navigate to page 2
+    await wrapper.get('[data-id="table-pagination-next"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual([
+      'TOKEN_26',
+      'TOKEN_27',
+      'TOKEN_28',
+      'TOKEN_29',
+      'TOKEN_30',
+    ]);
+
+    // Switching reporting period updates breakdowns and must reset to page 1
+    await wrapper.setProps({
+      breakdowns: makeBreakdowns({ byAsset: periodTwoAssets }),
+    });
+    expect(wrapper.findAll('[data-testid="asset-details"]')).toHaveLength(25);
+    expect(wrapper.findAll('[data-testid="asset-details"]')[0].text()).toBe('NEXT_01');
+
+    // Active search is preserved across period switches
+    const searchInput = wrapper.get('[data-testid="pnl-breakdown-asset-search"] input');
+    await searchInput.setValue('NEXT_02');
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual(['NEXT_02']);
+
+    await wrapper.setProps({
+      breakdowns: makeBreakdowns({
+        byAsset: [
+          makePnlBreakdownRow({ key: 'NEXT_01', numEvents: 1 }),
+          makePnlBreakdownRow({ key: 'NEXT_02', numEvents: 2 }),
+        ],
+      }),
+    });
+    assert(searchInput.element instanceof HTMLInputElement);
+    expect(searchInput.element.value).toBe('NEXT_02');
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual(['NEXT_02']);
   });
 
   it('should omit the total footer row when the active breakdown has no rows', () => {

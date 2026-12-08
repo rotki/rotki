@@ -10,6 +10,7 @@ import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-f
 import { dataIssuesRoute as buildDataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
+import { UTC_MONTH_SHORT } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 const {
@@ -38,15 +39,55 @@ const { kindLabel } = useDataIssuesFormat();
 const isStale = computed<boolean>(() => Boolean(health?.stale));
 const openDataIssuesTotal = computed<number>(() => health?.openDataIssues.total ?? 0);
 
+const unprocessedFromDate = computed<string | null>(() => {
+  const ts = health?.unprocessedFromTs;
+  if (ts === null || ts === undefined || !Number.isFinite(ts) || ts <= 0)
+    return null;
+  const date = new Date(ts);
+  return `${UTC_MONTH_SHORT[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()} · UTC`;
+});
+
+const isStaleAfterPeriod = computed<boolean>(() => {
+  const ts = health?.unprocessedFromTs;
+  return get(isStale)
+    && ts !== null
+    && ts !== undefined
+    && Number.isFinite(ts)
+    && ts > 0
+    && toTimestamp !== undefined
+    && toTimestamp * 1000 < ts;
+});
+
+const staleAlertType = computed<'info' | 'warning'>(() => (get(isStaleAfterPeriod) ? 'info' : 'warning'));
+
+const staleTitle = computed<string>(() =>
+  (get(isStaleAfterPeriod)
+    ? t('history.pnl.health.stale_after_period_title')
+    : t('history.pnl.health.stale_title')));
+
+const staleDescription = computed<string>(() => {
+  const date = get(unprocessedFromDate);
+  if (get(isStaleAfterPeriod) && date)
+    return t('history.pnl.health.stale_after_period_description', { date });
+  if (date)
+    return t('history.pnl.health.stale_description_from', { date });
+  return t('history.pnl.health.stale_description');
+});
+
 const showIncompleteInputs = computed<boolean>(() =>
   Boolean(health && (numUnpricedEvents > 0 || health.openDataIssues.total > 0)));
+
+const showStandaloneProcessingRunning = computed<boolean>(() =>
+  !get(isStale) && processingState === ProcessingState.RUNNING);
 
 const showStandaloneProcessingFeedback = computed<boolean>(() =>
   !get(isStale) && (processingState === ProcessingState.NOT_STARTED || processingState === ProcessingState.FAILED));
 
+const openIssueEntries = computed<Array<[string, number]>>(() =>
+  Object.entries(health?.openDataIssues.byKind ?? {}).filter(([, count]) => count > 0));
+
 const issueBreakdownText = computed<string>(() =>
-  Object.entries(health?.openDataIssues.byKind ?? {})
-    .filter(([, count]) => count > 0)
+  get(openIssueEntries)
     .map(([kind, count]) => `${count} ${kindLabel(kind)}`)
     .join(', '));
 
@@ -64,20 +105,25 @@ const unpricedEventsRoute = computed<RouteLocationRaw>(() => {
   return buildCostBasisEventsRoute({ fromTimestamp, toTimestamp });
 });
 
-const dataIssuesRoute = computed<RouteLocationRaw>(() =>
-  buildDataIssuesRoute(toTimestamp !== undefined ? { [DataIssuesFilterKeys.END]: String(toTimestamp) } : undefined));
+const dataIssuesRoute = computed<RouteLocationRaw>(() => {
+  const kinds = get(openIssueEntries).map(([kind]) => kind);
+  return buildDataIssuesRoute({
+    ...(kinds.length > 0 ? { [DataIssuesFilterKeys.KIND]: kinds } : {}),
+    ...(toTimestamp !== undefined ? { [DataIssuesFilterKeys.END]: String(toTimestamp) } : {}),
+  });
+});
 </script>
 
 <template>
   <RuiAlert
     v-if="isStale"
-    type="warning"
+    :type="staleAlertType"
     data-testid="pnl-stale-alert"
   >
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-col gap-0.5">
-        <span class="font-medium">{{ t('history.pnl.health.stale_title') }}</span>
-        <span class="text-sm">{{ t('history.pnl.health.stale_description') }}</span>
+        <span class="font-medium">{{ staleTitle }}</span>
+        <span class="text-sm">{{ staleDescription }}</span>
       </div>
       <RuiButton
         size="sm"
@@ -102,6 +148,16 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() =>
       data-testid="pnl-process-failed"
     >
       {{ t('history.pnl.health.process_failed', { message: processingFailure }) }}
+    </div>
+  </RuiAlert>
+
+  <RuiAlert
+    v-if="showStandaloneProcessingRunning"
+    type="info"
+    data-testid="pnl-processing-running-alert"
+  >
+    <div class="text-sm">
+      {{ t('history.pnl.health.process_running') }}
     </div>
   </RuiAlert>
 
@@ -147,7 +203,7 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() =>
             class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
             data-testid="pnl-unpriced-link"
           >
-            {{ t('history.pnl.health.inspect_unpriced') }}
+            {{ hasOpenMissingPriceIssues ? t('history.pnl.health.review_missing_prices') : t('history.pnl.health.inspect_unpriced') }}
             <RuiIcon
               name="lu-arrow-up-right"
               size="14"

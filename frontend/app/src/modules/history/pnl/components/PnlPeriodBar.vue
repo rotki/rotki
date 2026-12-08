@@ -226,7 +226,7 @@ function selectOlderYear(selectedYear: string): void {
 
     <div
       v-if="isCustom"
-      class="pt-2 border-t border-rui-divider"
+      class="flex flex-col gap-1.5 pt-2 border-t border-rui-divider"
       data-testid="pnl-custom-range-picker"
     >
       <DateTimeRangePicker
@@ -238,6 +238,12 @@ function selectOlderYear(selectedYear: string): void {
         :start-error-messages="customStartErrorMessages"
         :disabled="disabled"
       />
+      <p
+        class="text-xs text-rui-text-secondary"
+        data-testid="pnl-custom-range-utc-hint"
+      >
+        {{ t('history.pnl.period.custom_utc_hint') }}
+      </p>
     </div>
   </div>
 </template>

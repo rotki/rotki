@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   type DataTableColumn,
+  type DataTableSortData,
   RuiChip,
   RuiDataTable,
   RuiIcon,
@@ -69,6 +70,7 @@ const { t } = useI18n({ useScope: 'global' });
 
 const userExpanded = ref<boolean | null>(null);
 const activeFilter = ref<RulesFilter>(RulesFilter.ALL);
+const sort = ref<DataTableSortData<PnlAppliedRule>>({ column: undefined, direction: 'asc' });
 
 const isRulesExpanded = computed<boolean>(() =>
   get(userExpanded) ?? appliedRules.length <= RULES_AUTO_EXPAND_LIMIT);
@@ -79,6 +81,7 @@ const displaySettings = computed<DisplayableAccountingSettings>(() => ({
   includeCrypto2crypto: settings.includeCrypto2crypto,
   includeFeesInCostBasis: settings.includeFeesInCostBasis,
   includeGasCosts: settings.includeGasCosts,
+  negativeBalanceDustThreshold: settings.negativeBalanceDustThreshold,
   profitCurrency: settings.mainCurrency,
   taxfreeAfterPeriod: settings.taxfreeAfterPeriod,
   treatEth2AsEth: settings.treatEth2AsEth,
@@ -110,8 +113,8 @@ const ruleCols = computed<DataTableColumn<PnlAppliedRule>[]>(() => [
   { class: 'whitespace-nowrap w-px', key: 'scope', label: t('history.pnl.rules.columns.scope') },
   { class: 'min-w-56', key: 'match', label: t('history.pnl.rules.columns.event_match') },
   { class: 'min-w-48', key: 'treatment', label: t('history.pnl.rules.columns.treatment') },
-  { align: 'end', class: 'whitespace-nowrap', key: 'matchedEvents', label: t('history.pnl.rules.columns.matched_events') },
-  { align: 'end', class: 'whitespace-nowrap', key: 'pnlImpact', label: t('history.pnl.rules.columns.pnl_impact') },
+  { align: 'end', class: 'whitespace-nowrap', key: 'matchedEvents', label: t('history.pnl.rules.columns.matched_events'), sortable: true },
+  { align: 'end', class: 'whitespace-nowrap', key: 'pnlImpact', label: t('history.pnl.rules.columns.pnl_impact'), sortable: true },
 ]);
 
 function toggleRules(): void {
@@ -131,6 +134,7 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
 watch(() => appliedRules, () => {
   set(userExpanded, null);
   set(activeFilter, RulesFilter.ALL);
+  set(sort, { column: undefined, direction: 'asc' });
 });
 </script>
 
@@ -223,6 +227,7 @@ watch(() => appliedRules, () => {
 
       <RuiDataTable
         v-if="isRulesExpanded"
+        v-model:sort="sort"
         :cols="ruleCols"
         :rows="filteredRules"
         :pagination="wholeTable"

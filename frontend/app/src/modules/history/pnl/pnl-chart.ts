@@ -115,10 +115,13 @@ export function buildPnlChartBars(byMonth: readonly PnlBreakdownRow[]): PnlChart
 }
 
 /**
- * Percentage split between `|taxablePnl|` and `|taxfreePnl|`, or `null` when tax-free PnL is zero.
+ * Percentage split between `|taxablePnl|` and `|taxfreePnl|`, or `null` when tax-free PnL is zero
+ * or the two figures have opposite signs.
  */
 export function computeTaxableSplit(taxablePnl: BigNumber, taxfreePnl: BigNumber): TaxableSplit | null {
   if (taxfreePnl.isZero())
+    return null;
+  if (!taxablePnl.isZero() && taxablePnl.isNegative() !== taxfreePnl.isNegative())
     return null;
 
   const absTaxable = taxablePnl.abs();

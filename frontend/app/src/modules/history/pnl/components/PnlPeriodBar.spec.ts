@@ -113,15 +113,18 @@ describe('pnl period bar', () => {
     const standard = mountBar({ year: '2025' });
     expect(standard.find('[data-testid="pnl-period-quarters"]').exists()).toBe(true);
     expect(standard.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(false);
+    expect(standard.find('[data-testid="pnl-custom-range-utc-hint"]').exists()).toBe(false);
 
     const allTime = mountBar({ utcRangeLabel: null, year: ALL_TIME_YEAR });
     expect(allTime.find('[data-testid="pnl-period-quarters"]').exists()).toBe(false);
     expect(allTime.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(false);
+    expect(allTime.find('[data-testid="pnl-custom-range-utc-hint"]').exists()).toBe(false);
     expect(allTime.get('[data-testid="pnl-period-utc-range"]').text()).toContain('history.pnl.period.all_time_utc');
 
     const custom = mountBar({ year: CUSTOM_YEAR });
     expect(custom.find('[data-testid="pnl-period-quarters"]').exists()).toBe(false);
     expect(custom.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(true);
+    expect(custom.get('[data-testid="pnl-custom-range-utc-hint"]').text()).toContain('history.pnl.period.custom_utc_hint');
     expect(custom.getComponent(DateTimeRangePickerStub).props('allowEmpty')).toBe(true);
   });
 

@@ -178,4 +178,26 @@ describe('pnl insights row', () => {
     expect(wrapper.get('[data-testid="pnl-insight-largest-loss"]').text()).toContain('-');
     expect(wrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(false);
   });
+
+  it('should hide taxable split when taxable and tax-free PnL have opposite signs but keep it when both are negative', () => {
+    const oppositeWrapper = mountRow({
+      totals: {
+        ...baseTotals,
+        taxablePnl: BigNumber('-9000'),
+        taxfreePnl: BigNumber('1000'),
+        totalPnl: BigNumber('-8000'),
+      },
+    });
+    expect(oppositeWrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(false);
+
+    const bothNegativeWrapper = mountRow({
+      totals: {
+        ...baseTotals,
+        taxablePnl: BigNumber('-300'),
+        taxfreePnl: BigNumber('-100'),
+        totalPnl: BigNumber('-400'),
+      },
+    });
+    expect(bothNegativeWrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(true);
+  });
 });

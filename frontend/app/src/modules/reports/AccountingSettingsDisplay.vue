@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { BaseAccountingSettings } from '@/modules/settings/types/user-settings';
+import { BigNumber } from '@rotki/common';
 import { RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
@@ -9,6 +10,7 @@ import { useCostBasisMethod } from '@/modules/reports/use-reports';
 
 export type DisplayableAccountingSettings = Omit<BaseAccountingSettings, 'calculatePastCostBasis'> & {
   calculatePastCostBasis?: boolean;
+  negativeBalanceDustThreshold?: BigNumber | string;
   treatEth2AsEth?: boolean;
 };
 
@@ -39,6 +41,16 @@ function formatTaxfreeValue(): boolean | string {
     return false;
 
   return t('account_settings_display.days', { days: period / SECONDS_PER_DAY });
+}
+
+function formatDustThreshold(value: BigNumber | string): string {
+  const parsed = BigNumber.isBigNumber(value) ? value : BigNumber(value);
+  if (!parsed.isFinite())
+    return String(value);
+  if (parsed.isZero())
+    return t('account_settings_display.disabled');
+
+  return parsed.toString();
 }
 
 const costBasisMethodLabel = computed<string | null>(() => {
@@ -114,6 +126,14 @@ const items = computed<SettingDisplayItem[]>(() => {
       data: settings.treatEth2AsEth,
       key: 'treat_eth2_as_eth',
       label: t('account_settings_display.treat_eth2_as_eth'),
+    });
+  }
+
+  if (settings.negativeBalanceDustThreshold !== undefined && settings.negativeBalanceDustThreshold !== '') {
+    entries.push({
+      data: formatDustThreshold(settings.negativeBalanceDustThreshold),
+      key: 'negative_balance_dust_threshold',
+      label: t('account_settings_display.negative_balance_dust_threshold'),
     });
   }
 

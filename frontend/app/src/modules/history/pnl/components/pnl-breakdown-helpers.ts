@@ -253,7 +253,7 @@ function resolveInspectTimestamps({
 
   const clampedStart = fromTimestamp !== undefined ? Math.max(monthRange.start, fromTimestamp) : monthRange.start;
   const clampedEnd = toTimestamp !== undefined ? Math.min(monthRange.end, toTimestamp) : monthRange.end;
-  return clampedStart <= clampedEnd
+  return clampedStart < clampedEnd
     ? { end: clampedEnd, start: clampedStart }
     : monthRange;
 }

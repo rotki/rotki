@@ -1,3 +1,4 @@
+import { BigNumber } from '@rotki/common';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
@@ -50,6 +51,7 @@ describe('accountingSettingsDisplay', () => {
     expect(wrapper.text()).toContain('account_settings_display.days::1.5');
     expect(wrapper.text()).toContain('account_settings_display.past_cost_basis');
     expect(wrapper.text()).not.toContain('account_settings_display.treat_eth2_as_eth');
+    expect(wrapper.find('[data-testid="setting-negative_balance_dust_threshold"]').exists()).toBe(false);
 
     const disabled = mountDisplay({
       accountingSettings: makeDisplaySettings({
@@ -80,5 +82,31 @@ describe('accountingSettingsDisplay', () => {
     expect(wrapper.find('[data-testid="pnl-setting-calculate_past_cost_basis"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-setting-treat_eth2_as_eth"]').text()).toContain('account_settings_display.yes');
     expect(wrapper.get('[data-testid="header-action-link"]').text()).toBe('Edit');
+  });
+
+  it('should render negativeBalanceDustThreshold for BigNumber, string, scientific notation, and disabled zero values', () => {
+    const decimalWrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        negativeBalanceDustThreshold: new BigNumber('0.0001'),
+      }),
+      testIdPrefix: 'pnl-setting',
+    });
+    expect(decimalWrapper.get('[data-testid="pnl-setting-negative_balance_dust_threshold"]').text()).toContain('0.0001');
+
+    const tinyWrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        negativeBalanceDustThreshold: '0.000000000000000001',
+      }),
+      testIdPrefix: 'pnl-setting',
+    });
+    expect(tinyWrapper.get('[data-testid="pnl-setting-negative_balance_dust_threshold"]').text()).toContain('1e-18');
+
+    const zeroWrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        negativeBalanceDustThreshold: new BigNumber('0'),
+      }),
+      testIdPrefix: 'pnl-setting',
+    });
+    expect(zeroWrapper.get('[data-testid="pnl-setting-negative_balance_dust_threshold"]').text()).toContain('account_settings_display.disabled');
   });
 });

@@ -18,6 +18,7 @@ import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
+import { useLocations } from '@/modules/core/common/use-locations';
 import { onePage } from '@/modules/core/table/pagination-filter-utils';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
 import TableSearchField from '@/modules/core/table/TableSearchField.vue';
@@ -37,6 +38,10 @@ import {
 } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
+interface DisplayBreakdownRow extends PnlBreakdownRow {
+  sortLabel: string;
+}
+
 const { breakdowns, fromTimestamp, profitCurrency, totals, toTimestamp } = defineProps<{
   breakdowns: PnlBreakdowns;
   profitCurrency: string;
@@ -47,10 +52,11 @@ const { breakdowns, fromTimestamp, profitCurrency, totals, toTimestamp } = defin
 
 const { t } = useI18n({ useScope: 'global' });
 const { getAssetInfo } = useAssetInfoRetrieval();
+const { getLocationData } = useLocations();
 
 const activeTab = ref<PnlBreakdownTab>(PnlBreakdownTab.CATEGORY);
 const assetSearch = ref<string>('');
-const sort = ref<DataTableSortData<PnlBreakdownRow>>({ column: undefined, direction: 'asc' });
+const sort = ref<DataTableSortData<DisplayBreakdownRow>>({ column: undefined, direction: 'asc' });
 const pagination = ref<TablePaginationData>({
   limit: BREAKDOWN_PAGINATION_THRESHOLD,
   page: 1,
@@ -62,20 +68,29 @@ const activeTabConfig = computed<BreakdownTabConfig>(() =>
 
 const activeRows = computed<readonly PnlBreakdownRow[]>(() => breakdowns[get(activeTabConfig).field]);
 
-const displayedRows = computed<readonly PnlBreakdownRow[]>(() => {
-  const rows = get(activeRows);
-  if (get(activeTab) !== PnlBreakdownTab.ASSET)
-    return rows;
+const isAssetSearchActive = computed<boolean>(() =>
+  get(activeTab) === PnlBreakdownTab.ASSET && get(assetSearch).trim().length > 0);
 
-  return filterAssetBreakdownRows(rows, get(assetSearch), (assetId) => {
-    const info = getAssetInfo(assetId);
-    return info ? { name: info.name, symbol: info.symbol } : null;
-  });
+const displayedRows = computed<readonly DisplayBreakdownRow[]>(() => {
+  const rows = get(activeRows);
+  const filtered = get(activeTab) === PnlBreakdownTab.ASSET
+    ? filterAssetBreakdownRows(rows, get(assetSearch), (assetId) => {
+        const info = getAssetInfo(assetId);
+        return info ? { name: info.name, symbol: info.symbol } : null;
+      })
+    : rows;
+
+  return filtered.map(row => ({
+    ...row,
+    sortLabel: resolveSortLabel(row.key),
+  }));
 });
 
 const showInspectColumn = computed<boolean>(() => hasRowInspectLink(get(activeTab)));
 
 const isPaginated = computed<boolean>(() => get(displayedRows).length > BREAKDOWN_PAGINATION_THRESHOLD);
+
+const isPartialView = computed<boolean>(() => get(isAssetSearchActive) || get(isPaginated));
 
 const tablePagination = computed<TablePaginationData>({
   get: () => (get(isPaginated) ? get(pagination) : onePage(get(displayedRows).length)),
@@ -88,11 +103,11 @@ const tablePagination = computed<TablePaginationData>({
 const periodEventsRoute = computed<RouteLocationRaw>(() =>
   buildCostBasisEventsRoute({ fromTimestamp, toTimestamp }));
 
-const cols = computed<DataTableColumn<PnlBreakdownRow>[]>(() => {
-  const base: DataTableColumn<PnlBreakdownRow>[] = [
-    { class: 'min-w-48', key: 'key', label: t(get(activeTabConfig).columnLabelKey), sortable: true },
+const cols = computed<DataTableColumn<DisplayBreakdownRow>[]>(() => {
+  const base: DataTableColumn<DisplayBreakdownRow>[] = [
+    { class: 'min-w-48', key: 'sortLabel', label: t(get(activeTabConfig).columnLabelKey), sortable: true },
     { align: 'end', class: 'whitespace-nowrap', key: 'numEvents', label: t('common.events'), sortable: true },
-    ...MONEY_COLUMNS.map<DataTableColumn<PnlBreakdownRow>>(column => ({
+    ...MONEY_COLUMNS.map<DataTableColumn<DisplayBreakdownRow>>(column => ({
       align: 'end',
       class: 'whitespace-nowrap',
       key: column.rowKey,
@@ -117,6 +132,19 @@ function categoryTitle(key: string): string {
   return isPnlEventCategory(key) ? t(CATEGORY_META[key].titleKey) : toHumanReadable(key, 'sentence');
 }
 
+function resolveSortLabel(rowKey: string): string {
+  switch (get(activeTab)) {
+    case PnlBreakdownTab.ASSET:
+      return getAssetInfo(rowKey)?.symbol || rowKey;
+    case PnlBreakdownTab.CATEGORY:
+      return categoryTitle(rowKey);
+    case PnlBreakdownTab.LOCATION:
+      return getLocationData(rowKey)?.name || rowKey;
+    case PnlBreakdownTab.MONTH:
+      return rowKey;
+  }
+}
+
 function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
   return buildBreakdownInspectRoute({
     fromTimestamp,
@@ -137,6 +165,7 @@ watch(activeTab, () => {
 });
 
 watch(assetSearch, resetPaginationPage);
+watch(() => breakdowns, resetPaginationPage);
 </script>
 
 <template>
@@ -165,6 +194,13 @@ watch(assetSearch, resetPaginationPage);
             </RouterLink>
           </div>
           <div class="flex flex-wrap items-center gap-3">
+            <span
+              v-if="isAssetSearchActive"
+              class="text-xs text-rui-text-secondary tabular-nums whitespace-nowrap"
+              data-testid="pnl-breakdown-search-count"
+            >
+              {{ t('history.pnl.breakdown.showing_count', { shown: displayedRows.length, total: activeRows.length }) }}
+            </span>
             <TableSearchField
               v-if="activeTab === PnlBreakdownTab.ASSET"
               v-model="assetSearch"
@@ -200,7 +236,7 @@ watch(assetSearch, resetPaginationPage);
         :hide-pagination="!isPaginated"
         data-testid="pnl-breakdown-table"
       >
-        <template #item.key="{ row }">
+        <template #item.sortLabel="{ row }">
           <div class="flex flex-wrap items-center gap-2 min-w-0 py-0.5">
             <div
               v-if="activeTab === PnlBreakdownTab.CATEGORY"
@@ -309,8 +345,11 @@ watch(assetSearch, resetPaginationPage);
             class="sticky bottom-0 border-t border-rui-divider bg-rui-grey-50 dark:bg-rui-grey-900 font-semibold"
             data-testid="pnl-breakdown-total-row"
           >
-            <td class="text-rui-text">
-              {{ t('common.total') }}
+            <td
+              class="text-rui-text"
+              data-testid="pnl-breakdown-total-label"
+            >
+              {{ isPartialView ? t('history.pnl.breakdown.period_total') : t('common.total') }}
             </td>
             <td
               class="text-right tabular-nums text-rui-text"

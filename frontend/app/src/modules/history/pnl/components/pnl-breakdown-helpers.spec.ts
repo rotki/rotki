@@ -86,24 +86,55 @@ describe('pnl-breakdown-helpers', () => {
     });
   });
 
-  it('should clamp month breakdown bounds including equal single-second bounds and fall back on disjoint or invalid keys', () => {
+  it('should clamp month breakdown bounds and fall back to full month on equal, disjoint, or invalid keys', () => {
     const febStart = Math.floor(Date.UTC(2025, 1, 1, 0, 0, 0) / 1000);
     const febEnd = Math.floor(Date.UTC(2025, 2, 1, 0, 0, 0) / 1000) - 1;
+    const midStart = Math.floor(Date.UTC(2025, 1, 10, 0, 0, 0) / 1000);
+    const midEnd = Math.floor(Date.UTC(2025, 1, 20, 23, 59, 59) / 1000);
     const singleSecond = Math.floor(Date.UTC(2025, 1, 15, 12, 0, 0) / 1000);
 
+    // Valid sub-range inside the month clamps to caller bounds
+    expect(buildBreakdownInspectRoute({
+      fromTimestamp: midStart,
+      row: makePnlBreakdownRow({ key: '2025-02' }),
+      tab: PnlBreakdownTab.MONTH,
+      toTimestamp: midEnd,
+    })).toEqual({
+      name: '/history/events/',
+      query: {
+        fromTimestamp: String(midStart),
+        overlay: 'cost_basis',
+        toTimestamp: String(midEnd),
+      },
+    });
+
+    // Equal clamped bounds (single second, start === monthEnd, or end === monthStart) fall back to full month
+    const fullFebRoute = {
+      name: '/history/events/',
+      query: {
+        fromTimestamp: String(febStart),
+        overlay: 'cost_basis',
+        toTimestamp: String(febEnd),
+      },
+    };
     expect(buildBreakdownInspectRoute({
       fromTimestamp: singleSecond,
       row: makePnlBreakdownRow({ key: '2025-02' }),
       tab: PnlBreakdownTab.MONTH,
       toTimestamp: singleSecond,
-    })).toEqual({
-      name: '/history/events/',
-      query: {
-        fromTimestamp: String(singleSecond),
-        overlay: 'cost_basis',
-        toTimestamp: String(singleSecond),
-      },
-    });
+    })).toEqual(fullFebRoute);
+    expect(buildBreakdownInspectRoute({
+      fromTimestamp: febEnd,
+      row: makePnlBreakdownRow({ key: '2025-02' }),
+      tab: PnlBreakdownTab.MONTH,
+      toTimestamp: febEnd + 86400,
+    })).toEqual(fullFebRoute);
+    expect(buildBreakdownInspectRoute({
+      fromTimestamp: febStart - 86400,
+      row: makePnlBreakdownRow({ key: '2025-02' }),
+      tab: PnlBreakdownTab.MONTH,
+      toTimestamp: febStart,
+    })).toEqual(fullFebRoute);
 
     // Disjoint period falls back to full month range
     const marchStart = Math.floor(Date.UTC(2025, 2, 1, 0, 0, 0) / 1000);
@@ -113,14 +144,7 @@ describe('pnl-breakdown-helpers', () => {
       row: makePnlBreakdownRow({ key: '2025-02' }),
       tab: PnlBreakdownTab.MONTH,
       toTimestamp: marchEnd,
-    })).toEqual({
-      name: '/history/events/',
-      query: {
-        fromTimestamp: String(febStart),
-        overlay: 'cost_basis',
-        toTimestamp: String(febEnd),
-      },
-    });
+    })).toEqual(fullFebRoute);
 
     // Invalid month key preserves caller bounds directly
     expect(buildBreakdownInspectRoute({

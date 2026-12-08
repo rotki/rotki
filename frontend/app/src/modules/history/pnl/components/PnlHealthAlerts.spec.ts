@@ -95,6 +95,63 @@ describe('pnl health alerts', () => {
       processingState: ProcessingState.RUNNING,
     });
     expect(running.get('[data-testid="pnl-process-now"]').attributes('data-loading')).toBe('true');
+    expect(running.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+  });
+
+  it('should format unprocessedFromTs and soften stale alert to info when changes occur after the selected period', async () => {
+    const unprocessedFromTs = Date.UTC(2026, 0, 15, 10, 0, 0);
+    const endOf2025 = Math.floor(Date.UTC(2025, 11, 31, 23, 59, 59) / 1000);
+    const endOf2026 = Math.floor(Date.UTC(2026, 11, 31, 23, 59, 59) / 1000);
+
+    const affectingPeriod = mountAlerts({
+      health: makeHealth({ stale: true, unprocessedFromTs }),
+      numUnpricedEvents: 0,
+      toTimestamp: endOf2026,
+    });
+    const warningAlert = affectingPeriod.get('[data-testid="pnl-stale-alert"]');
+    expect(warningAlert.attributes('data-type')).toBe('warning');
+    expect(warningAlert.text()).toContain('history.pnl.health.stale_title');
+    expect(warningAlert.text()).toContain('history.pnl.health.stale_description_from');
+    expect(warningAlert.text()).toContain('Jan 15, 2026 · UTC');
+
+    const afterPeriod = mountAlerts({
+      health: makeHealth({ stale: true, unprocessedFromTs }),
+      numUnpricedEvents: 0,
+      toTimestamp: endOf2025,
+    });
+    const infoAlert = afterPeriod.get('[data-testid="pnl-stale-alert"]');
+    expect(infoAlert.attributes('data-type')).toBe('info');
+    expect(infoAlert.text()).toContain('history.pnl.health.stale_after_period_title');
+    expect(infoAlert.text()).toContain('history.pnl.health.stale_after_period_description');
+    expect(infoAlert.text()).toContain('Jan 15, 2026 · UTC');
+    await afterPeriod.get('[data-testid="pnl-process-now"]').trigger('click');
+    expect(afterPeriod.emitted('process-now')).toHaveLength(1);
+
+    const unknownDate = mountAlerts({
+      health: makeHealth({ stale: true, unprocessedFromTs: null }),
+      numUnpricedEvents: 0,
+      toTimestamp: endOf2025,
+    });
+    const fallbackAlert = unknownDate.get('[data-testid="pnl-stale-alert"]');
+    expect(fallbackAlert.attributes('data-type')).toBe('warning');
+    expect(fallbackAlert.text()).toContain('history.pnl.health.stale_description');
+    expect(fallbackAlert.text()).not.toContain('history.pnl.health.stale_description_from');
+  });
+
+  it('should treat a zero unprocessedFromTs sentinel as an unknown date', () => {
+    const endOf2025 = Math.floor(Date.UTC(2025, 11, 31, 23, 59, 59) / 1000);
+    const zeroSentinel = mountAlerts({
+      health: makeHealth({ stale: true, unprocessedFromTs: 0 }),
+      numUnpricedEvents: 0,
+      toTimestamp: endOf2025,
+    });
+
+    const alert = zeroSentinel.get('[data-testid="pnl-stale-alert"]');
+    expect(alert.attributes('data-type')).toBe('warning');
+    expect(alert.text()).toContain('history.pnl.health.stale_title');
+    expect(alert.text()).toContain('history.pnl.health.stale_description');
+    expect(alert.text()).not.toContain('history.pnl.health.stale_description_from');
+    expect(alert.text()).not.toContain('Jan 1, 1970');
   });
 
   it('should route data issues without fromTimestamp and fall back to events when no missing_price issue is open', () => {
@@ -123,6 +180,8 @@ describe('pnl health alerts', () => {
     const links = wrapper.findAllComponents(RouterLinkStub);
     const unpricedLink = links.find(link => link.attributes('data-testid') === 'pnl-unpriced-link');
     assert(unpricedLink);
+    expect(unpricedLink.text()).toContain('history.pnl.health.inspect_unpriced');
+    expect(unpricedLink.text()).not.toContain('history.pnl.health.review_missing_prices');
     expect(unpricedLink.props('to')).toEqual({
       name: '/history/events/',
       query: {
@@ -138,12 +197,13 @@ describe('pnl health alerts', () => {
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
       query: {
+        kind: ['custom_issue_type', 'negative_balance', 'unmatched_bridge'],
         toTimestamp: '1767225599',
       },
     });
   });
 
-  it('should route unpriced events to missing_price data issues when open missing_price issues exist', () => {
+  it('should route unpriced events to missing_price data issues with a dedicated label when open missing_price issues exist', () => {
     const bounded = mountAlerts({
       fromTimestamp: 1735689600,
       health: makeHealth({
@@ -159,6 +219,8 @@ describe('pnl health alerts', () => {
     const links = bounded.findAllComponents(RouterLinkStub);
     const unpricedLink = links.find(link => link.attributes('data-testid') === 'pnl-unpriced-link');
     assert(unpricedLink);
+    expect(unpricedLink.text()).toContain('history.pnl.health.review_missing_prices');
+    expect(unpricedLink.text()).not.toContain('history.pnl.health.inspect_unpriced');
     expect(unpricedLink.props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
@@ -181,6 +243,7 @@ describe('pnl health alerts', () => {
     const unboundedUnpriced = unbounded.findAllComponents(RouterLinkStub)
       .find(link => link.attributes('data-testid') === 'pnl-unpriced-link');
     assert(unboundedUnpriced);
+    expect(unboundedUnpriced.text()).toContain('history.pnl.health.review_missing_prices');
     expect(unboundedUnpriced.props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
@@ -190,16 +253,19 @@ describe('pnl health alerts', () => {
     });
   });
 
-  it('should omit query params from the data issues route whenever toTimestamp is unset', () => {
+  it('should omit toTimestamp when unset and pass only non-zero issue kinds to the data issues route', () => {
     const allTime = mountAlerts({
       health: makeHealth({
-        openDataIssues: { byKind: { negative_balance: 1 }, total: 1 },
+        openDataIssues: { byKind: { negative_balance: 1, rebasing_token: 0 }, total: 1 },
       }),
       numUnpricedEvents: 0,
     });
     expect(allTime.getComponent(RouterLinkStub).props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
+      query: {
+        kind: ['negative_balance'],
+      },
     });
 
     const startOnly = mountAlerts({
@@ -212,16 +278,42 @@ describe('pnl health alerts', () => {
     expect(startOnly.getComponent(RouterLinkStub).props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
+      query: {
+        kind: ['negative_balance'],
+      },
+    });
+
+    const noKinds = mountAlerts({
+      health: makeHealth({
+        openDataIssues: { byKind: {}, total: 1 },
+      }),
+      numUnpricedEvents: 0,
+    });
+    expect(noKinds.getComponent(RouterLinkStub).props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
     });
   });
 
-  it('should surface standalone processing failure and not-started feedback when cost basis is not stale', () => {
+  it('should surface standalone processing running, failure, and not-started feedback when cost basis is not stale', () => {
+    const running = mountAlerts({
+      health: makeHealth({ stale: false }),
+      numUnpricedEvents: 0,
+      processingState: ProcessingState.RUNNING,
+    });
+    expect(running.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(running.find('[data-testid="pnl-processing-status-alert"]').exists()).toBe(false);
+    const runningAlert = running.get('[data-testid="pnl-processing-running-alert"]');
+    expect(runningAlert.attributes('data-type')).toBe('info');
+    expect(runningAlert.text()).toContain('history.pnl.health.process_running');
+
     const notStarted = mountAlerts({
       health: makeHealth({ stale: false }),
       numUnpricedEvents: 0,
       processingState: ProcessingState.NOT_STARTED,
     });
     expect(notStarted.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(notStarted.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
     expect(notStarted.get('[data-testid="pnl-processing-status-alert"]').text()).toContain('history.pnl.health.process_not_started');
 
     const failed = mountAlerts({

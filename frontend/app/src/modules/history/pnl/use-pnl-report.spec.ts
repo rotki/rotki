@@ -140,6 +140,53 @@ describe('usePnlReport', () => {
     expect(get(restored.modelCustomEnd)).toBe(1705000000);
   });
 
+  it('should reconcile external route.query changes after mount and refetch without looping', async () => {
+    const report = setup('2025');
+    await flushPromises();
+    fetchPnlSummary.mockClear();
+    routerReplace.mockClear();
+
+    mockRoute.query = { quarter: Quarter.Q1, year: '2024' };
+    await flushPromises();
+
+    expect(get(report.modelYear)).toBe('2024');
+    expect(get(report.modelQuarter)).toBe(Quarter.Q1);
+    expect(fetchPnlSummary).toHaveBeenCalledTimes(1);
+    expect(fetchPnlSummary).toHaveBeenLastCalledWith(
+      getQuarterUtcBounds(2024, Quarter.Q1),
+      expect.any(AbortSignal),
+    );
+    expect(routerReplace).not.toHaveBeenCalled();
+
+    mockRoute.query = { from: '1700000000', to: '1705000000', year: CUSTOM_YEAR };
+    await flushPromises();
+
+    expect(get(report.modelYear)).toBe(CUSTOM_YEAR);
+    expect(get(report.modelCustomStart)).toBe(1700000000);
+    expect(get(report.modelCustomEnd)).toBe(1705000000);
+    expect(fetchPnlSummary).toHaveBeenCalledTimes(2);
+    expect(fetchPnlSummary).toHaveBeenLastCalledWith(
+      { fromTimestamp: 1700000000, toTimestamp: 1705000000 },
+      expect.any(AbortSignal),
+    );
+    expect(routerReplace).not.toHaveBeenCalled();
+
+    mockRoute.query = {};
+    await flushPromises();
+
+    expect(get(report.modelYear)).toBe('2025');
+    expect(get(report.modelQuarter)).toBe(Quarter.ALL);
+    expect(get(report.modelCustomStart)).toBeUndefined();
+    expect(get(report.modelCustomEnd)).toBeUndefined();
+    expect(fetchPnlSummary).toHaveBeenCalledTimes(3);
+    expect(fetchPnlSummary).toHaveBeenLastCalledWith(
+      getQuarterUtcBounds(2025, Quarter.ALL),
+      expect.any(AbortSignal),
+    );
+    expect(routerReplace).toHaveBeenCalledTimes(1);
+    expect(routerReplace).toHaveBeenLastCalledWith({ query: { year: '2025' } });
+  });
+
   it('should seed custom bounds from the previous period without triggering a redundant refetch', async () => {
     const report = setup('2025');
     await flushPromises();

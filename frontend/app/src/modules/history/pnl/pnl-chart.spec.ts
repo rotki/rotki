@@ -85,15 +85,21 @@ describe('pnl chart helpers', () => {
     expect(yearly.bars.map(b => b.key)).toEqual(['2023', '2024', '2025', 'unknown']);
   });
 
-  it('should compute taxable vs tax-free percentage split and return null when tax-free is zero', () => {
+  it('should compute taxable vs tax-free percentage split and return null when tax-free is zero or signs oppose', () => {
     expect(computeTaxableSplit(BigNumber('500'), Zero)).toBeNull();
     expect(computeTaxableSplit(BigNumber('300'), BigNumber('100'))).toEqual({
       taxablePercent: 75,
       taxfreePercent: 25,
     });
-    expect(computeTaxableSplit(BigNumber('-200'), BigNumber('200'))).toEqual({
-      taxablePercent: 50,
-      taxfreePercent: 50,
+    expect(computeTaxableSplit(BigNumber('-300'), BigNumber('-100'))).toEqual({
+      taxablePercent: 75,
+      taxfreePercent: 25,
     });
+    expect(computeTaxableSplit(Zero, BigNumber('100'))).toEqual({
+      taxablePercent: 0,
+      taxfreePercent: 100,
+    });
+    expect(computeTaxableSplit(BigNumber('-9000'), BigNumber('1000'))).toBeNull();
+    expect(computeTaxableSplit(BigNumber('9000'), BigNumber('-1000'))).toBeNull();
   });
 });

@@ -107,6 +107,7 @@ describe('pnlRulesAndSettingsSection', () => {
     expect(wrapper.get('[data-testid="pnl-setting-include_fees_in_cost_basis"]').text()).toContain('account_settings_display.no');
     expect(wrapper.get('[data-testid="pnl-setting-eth_staking_taxable_after_withdrawal_enabled"]').text()).toContain('account_settings_display.yes');
     expect(wrapper.get('[data-testid="pnl-setting-treat_eth2_as_eth"]').text()).toContain('account_settings_display.no');
+    expect(wrapper.get('[data-testid="pnl-setting-negative_balance_dust_threshold"]').text()).toContain('0.0001');
 
     const link = wrapper.getComponent(RouterLinkStub);
     expect(link.props('to')).toEqual({ name: '/settings/accounting/' });
@@ -245,5 +246,61 @@ describe('pnlRulesAndSettingsSection', () => {
     });
 
     expect(wrapper.get('[data-testid="pnl-rule-override-events"]').text()).toBe('history.pnl.rules.event_ids_multiple::3');
+  });
+
+  it('should sort applied rules numerically by Matched Events and PnL Impact and reset sort when appliedRules changes', async () => {
+    const wrapper = mountSection({
+      appliedRules: [
+        makePnlAppliedRule({
+          eventType: 'trade',
+          identifier: 1,
+          matchedEvents: 10,
+          pnlImpact: new BigNumber('200'),
+          scope: PnlRuleScope.DEFAULT,
+        }),
+        makePnlAppliedRule({
+          eventType: 'spend',
+          identifier: 2,
+          matchedEvents: 2,
+          pnlImpact: new BigNumber('1200'),
+          scope: PnlRuleScope.PROTOCOL,
+        }),
+        makePnlAppliedRule({
+          eventType: 'transfer',
+          identifier: 3,
+          matchedEvents: 1,
+          pnlImpact: new BigNumber('-42.25'),
+          scope: PnlRuleScope.EVENT_OVERRIDE,
+        }),
+      ],
+    });
+
+    const sortButtons = wrapper.findAll('thead button');
+    expect(sortButtons).toHaveLength(2);
+
+    // Sort by Matched Events: ascending (1, 2, 10 numerically, not lexicographic 1, 10, 2)
+    await sortButtons[0].trigger('click');
+    expect(wrapper.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['-42.25', '1200', '200']);
+
+    // Sort by Matched Events: descending (10, 2, 1)
+    await sortButtons[0].trigger('click');
+    expect(wrapper.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['200', '1200', '-42.25']);
+
+    // Sort by PnL Impact: ascending (-42.25, 200, 1200 numerically, not lexicographic -42.25, 1200, 200)
+    await sortButtons[1].trigger('click');
+    expect(wrapper.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['-42.25', '200', '1200']);
+
+    // Sort by PnL Impact: descending (1200, 200, -42.25)
+    await sortButtons[1].trigger('click');
+    expect(wrapper.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['1200', '200', '-42.25']);
+
+    // Switching period replaces appliedRules and resets sort to the natural input order
+    await wrapper.setProps({
+      appliedRules: [
+        makePnlAppliedRule({ identifier: 10, matchedEvents: 5, pnlImpact: new BigNumber('10') }),
+        makePnlAppliedRule({ identifier: 11, matchedEvents: 2, pnlImpact: new BigNumber('500') }),
+      ],
+    });
+    expect(wrapper.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['10', '500']);
   });
 });

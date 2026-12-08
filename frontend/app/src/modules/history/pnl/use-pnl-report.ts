@@ -153,6 +153,31 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
     },
   );
 
+  watch(
+    () => route.query,
+    (query) => {
+      const { changed } = mergePeriodQuery(query, {
+        customEnd: get(modelCustomEnd),
+        customStart: get(modelCustomStart),
+        quarter: get(modelQuarter),
+        year: get(modelYear),
+      });
+      if (!changed)
+        return;
+
+      const next = parsePeriodQuery(query, initialYear);
+      if (next.customStart !== get(modelCustomStart))
+        set(modelCustomStart, next.customStart);
+      if (next.customEnd !== get(modelCustomEnd))
+        set(modelCustomEnd, next.customEnd);
+      if (next.quarter !== get(modelQuarter))
+        set(modelQuarter, next.quarter);
+      if (next.year !== get(modelYear))
+        set(modelYear, next.year);
+    },
+    { deep: true },
+  );
+
   async function load(activeFilter: PnlSummaryFilter): Promise<void> {
     activeController?.abort();
     const controller = new AbortController();

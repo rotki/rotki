@@ -284,8 +284,10 @@
     "cost_basis_method": "Cost basis method",
     "crypto2crypto": "Crypto to crypto trades",
     "days": "{days} days",
+    "disabled": "Disabled",
     "eth_staking_taxable_after_withdrawal_enabled": "ETH staking deferred to withdrawals",
     "gas_costs": "Gas costs",
+    "negative_balance_dust_threshold": "Negative balance dust threshold",
     "no": "No",
     "past_cost_basis": "Past cost basis calculated",
     "profit_currency": "Profit currency",
@@ -5016,6 +5018,8 @@
       "actions": {
         "accounting_settings": "Accounting settings",
         "recalculate": "Recalculate",
+        "recalculate_confirm_message": "This clears all materialized cost basis records and recalculates PnL from your history events. Depending on your history size, this may take a few minutes.",
+        "recalculate_confirm_title": "Recalculate cost basis?",
         "recalculate_tooltip": "Clear materialized cost basis data and recalculate PnL from history events."
       },
       "breakdown": {
@@ -5048,6 +5052,8 @@
         },
         "empty": "No breakdown entries for this period.",
         "inspect_all_events": "Inspect all events",
+        "period_total": "Period total",
+        "showing_count": "Showing {shown} of {total}",
         "tabs": {
           "by_asset": "By Asset",
           "by_category": "By Category",
@@ -5058,7 +5064,9 @@
       },
       "empty": {
         "description": "No taxable disposals, income, or deductible fees occurred in the selected period. Try choosing a different time range or reviewing your accounting rules.",
-        "title": "No realized PnL events in this period"
+        "inspect_events": "Inspect events",
+        "title": "No realized PnL events in this period",
+        "unruled_note": "1 event in this period had no matching accounting rule and realized 0. | {count} events in this period had no matching accounting rule and realized 0."
       },
       "error": "Could not load PnL report: {message}",
       "health": {
@@ -5069,7 +5077,12 @@
         "process_failed": "Could not start cost basis processing: {message}",
         "process_not_started": "Processing could not start right now because another history task is running.",
         "process_now": "Process now",
-        "stale_description": "History events or accounting rules changed since the last cost basis pass. Figures below may be outdated until reprocessed.",
+        "process_running": "Cost basis recalculation is in progress. This report will refresh automatically when processing finishes.",
+        "review_missing_prices": "Review missing prices",
+        "stale_after_period_description": "History events, accounting rules, or settings changed after this period (starting {date}). Figures below are unaffected, though processing is needed for newer periods.",
+        "stale_after_period_title": "Newer cost basis changes pending",
+        "stale_description": "History events, accounting rules, or settings changed since the last cost basis pass. Figures below may be outdated until reprocessed.",
+        "stale_description_from": "History events, accounting rules, or settings changed from {date}. Figures below may be outdated until reprocessed.",
         "stale_title": "Cost basis needs reprocessing",
         "unpriced_events": "{count} event in this period has no price and is excluded from PnL until priced. | {count} events in this period have no price and are excluded from PnL until priced."
       },
@@ -5111,6 +5124,7 @@
         "all_time": "All time",
         "all_time_utc": "All time · UTC",
         "custom": "Custom",
+        "custom_utc_hint": "Dates and times use your local timezone and are converted to the UTC range shown above.",
         "invalid_range": "Adjust the custom date range above to load the PnL report.",
         "older": "Older",
         "quarter_all": "All",
