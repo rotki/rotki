@@ -5375,3 +5375,204 @@ def test_summary_post_cutoff_dependency_lookup_uses_single_json_each_pass(
     }
     assert len(executed_post_cutoff_sql) == 1
     assert 'json_each(?)' in executed_post_cutoff_sql[0]
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+@pytest.mark.parametrize('transfer_kind', ['single_event', 'matched'])
+def test_summary_upstream_missing_cost_basis_requires_exact_lineage(
+        database: DBHandler,
+        method: CostBasisMethod,
+        transfer_kind: Literal['single_event', 'matched'],
+) -> None:
+    """An unrelated unfunded spend on an upstream bucket outside the report must not leak its
+    `missing_cost_basis` into a downstream report, while bucket-wide warnings on the upstream
+    bucket and in-report checks on the upstream wallet still surface."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+            ],
+        )
+
+    ts_transfer = Timestamp(TS_2025_JAN + 60)
+    ts_unfunded_spend = Timestamp(TS_2025_JAN + 120)
+    events: list[HistoryBaseEntry] = [
+        make_evm_event(
+            TS_2025_JAN, _T.RECEIVE, amount='1', asset=A_DAI, location_label=TEST_ADDR1,
+        ),
+        make_evm_event(
+            ts_unfunded_spend, _T.SPEND, amount='1', asset=A_DAI, location_label=TEST_ADDR1,
+        ),
+        make_evm_event(TS_2025_FEB, _T.SPEND, amount='1', asset=A_DAI, location_label=TEST_ADDR2),
+    ]
+    if transfer_kind == 'single_event':
+        events.append(
+            make_evm_event(
+                ts_transfer, _T.TRANSFER, amount='1', asset=A_DAI,
+                location_label=TEST_ADDR1, address=TEST_ADDR2,
+            ),
+        )
+    else:
+        events_db = DBHistoryEvents(database)
+        with database.user_write() as write_cursor:
+            out_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=make_evm_event(
+                    ts_transfer, _T.SPEND, amount='1', asset=A_DAI, location_label=TEST_ADDR1,
+                ),
+            )
+            in_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=make_evm_event(
+                    Timestamp(ts_transfer + 10), _T.RECEIVE, amount='1', asset=A_DAI,
+                    location_label=TEST_ADDR2,
+                ),
+            )
+            assert out_id is not None and in_id is not None
+            write_cursor.execute(
+                'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                'VALUES (?, ?, ?)',
+                (out_id, in_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+            )
+
+    run_cost_basis(
+        database=database,
+        method=method,
+        events=events,
+        price_map=lambda _asset, _to, ts: Price(FVal('150') if ts == TS_2025_FEB else FVal('100')),
+    )
+
+    wallet_b_filter = HistoryEventFilterQuery.make(location_labels=[TEST_ADDR2])
+    wallet_b_summary = query_pnl_report_summary(database, wallet_b_filter)
+    assert_preloaded_parity(database, wallet_b_filter, wallet_b_summary)
+    assert wallet_b_summary['totals']['taxable_pnl'] == '50'
+    assert wallet_b_summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+    feb_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB)
+    feb_summary = query_pnl_report_summary(database, feb_filter)
+    assert_preloaded_parity(database, feb_filter, feb_summary)
+    assert feb_summary['totals']['taxable_pnl'] == '50'
+    assert feb_summary['health']['open_data_issues'] == {'total': 0, 'by_kind': {}}
+
+    wallet_a_filter = HistoryEventFilterQuery.make(location_labels=[TEST_ADDR1])
+    wallet_a_summary = query_pnl_report_summary(database, wallet_a_filter)
+    assert_preloaded_parity(database, wallet_a_filter, wallet_a_summary)
+    assert wallet_a_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_COST_BASIS.value: 1},
+    }
+
+    # Bucket-wide warnings on the upstream wallet-A bucket still surface in the wallet-B report.
+    insert_data_issue(
+        database=database,
+        kind=IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_DAI.identifier,
+        ts_start=TS_2025_JAN,
+    )
+    wallet_b_with_bucket_issue = query_pnl_report_summary(database, wallet_b_filter)
+    assert_preloaded_parity(database, wallet_b_filter, wallet_b_with_bucket_issue)
+    assert wallet_b_with_bucket_issue['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.NEGATIVE_BALANCE.value: 1},
+    }
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+@pytest.mark.parametrize('transfer_kind', ['single_event', 'matched'])
+def test_summary_upstream_transfer_shortfall_matches_only_funding_event(
+        database: DBHandler,
+        method: CostBasisMethod,
+        transfer_kind: Literal['single_event', 'matched'],
+) -> None:
+    """A transfer shortfall on an upstream bucket still surfaces via the funding transfer event,
+    without also pulling in an unrelated unfunded spend on the same upstream bucket."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+            ],
+        )
+
+    ts_transfer = Timestamp(TS_2025_JAN + 60)
+    ts_unfunded_spend = Timestamp(TS_2025_JAN + 120)
+    events: list[HistoryBaseEntry] = [
+        make_evm_event(
+            TS_2025_JAN, _T.RECEIVE, amount='1', asset=A_DAI, location_label=TEST_ADDR1,
+        ),
+        make_evm_event(
+            ts_unfunded_spend, _T.SPEND, amount='1', asset=A_DAI, location_label=TEST_ADDR1,
+        ),
+        make_evm_event(TS_2025_FEB, _T.SPEND, amount='2', asset=A_DAI, location_label=TEST_ADDR2),
+    ]
+    if transfer_kind == 'single_event':
+        events.append(
+            make_evm_event(
+                ts_transfer, _T.TRANSFER, amount='2', asset=A_DAI,
+                location_label=TEST_ADDR1, address=TEST_ADDR2,
+            ),
+        )
+    else:
+        events_db = DBHistoryEvents(database)
+        with database.user_write() as write_cursor:
+            out_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=make_evm_event(
+                    ts_transfer, _T.SPEND, amount='2', asset=A_DAI, location_label=TEST_ADDR1,
+                ),
+            )
+            in_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=make_evm_event(
+                    Timestamp(ts_transfer + 10), _T.RECEIVE, amount='2', asset=A_DAI,
+                    location_label=TEST_ADDR2,
+                ),
+            )
+            assert out_id is not None and in_id is not None
+            write_cursor.execute(
+                'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                'VALUES (?, ?, ?)',
+                (out_id, in_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+            )
+
+    run_cost_basis(
+        database=database,
+        method=method,
+        events=events,
+        price_map=lambda _asset, _to, ts: Price(FVal('150') if ts == TS_2025_FEB else FVal('100')),
+    )
+
+    wallet_b_filter = HistoryEventFilterQuery.make(location_labels=[TEST_ADDR2])
+    wallet_b_summary = query_pnl_report_summary(database, wallet_b_filter)
+    assert_preloaded_parity(database, wallet_b_filter, wallet_b_summary)
+    assert wallet_b_summary['totals']['taxable_pnl'] == '200'
+    assert wallet_b_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_COST_BASIS.value: 1},
+    }
+
+    feb_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB)
+    feb_summary = query_pnl_report_summary(database, feb_filter)
+    assert_preloaded_parity(database, feb_filter, feb_summary)
+    assert feb_summary['totals']['taxable_pnl'] == '200'
+    assert feb_summary['health']['open_data_issues'] == {
+        'total': 1,
+        'by_kind': {IssueKind.MISSING_COST_BASIS.value: 1},
+    }
+
+    wallet_a_filter = HistoryEventFilterQuery.make(location_labels=[TEST_ADDR1])
+    wallet_a_summary = query_pnl_report_summary(database, wallet_a_filter)
+    assert_preloaded_parity(database, wallet_a_filter, wallet_a_summary)
+    assert wallet_a_summary['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {IssueKind.MISSING_COST_BASIS.value: 2},
+    }
