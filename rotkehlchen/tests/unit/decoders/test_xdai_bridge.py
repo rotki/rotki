@@ -24,9 +24,12 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.gnosis.node_inquirer import GnosisInquirer
     from rotkehlchen.types import ChecksumEvmAddress
 
-# the nonce the bridge logged for this transfer, carried by both of its legs
+# nonces the bridge logged, carried by both legs of each transfer
 BRIDGE_NONCE_TRANSFER_ID: Final = (
     '0x0000000000000000000000000000000000000000000000000000000000000369'
+)
+GNOSIS_BRIDGE_NONCE_TRANSFER_ID: Final = (
+    '0x00000000000000000000000000000000000000000000000000000000000016dd'
 )
 
 
@@ -398,5 +401,93 @@ def test_receive_dai_on_gnosis_with_nonce(
             'to_chain': 100,
             'to_address': user_address,
             'transfer_id': BRIDGE_NONCE_TRANSFER_ID,
+        }},
+    )]
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('gnosis_accounts', [['0xB05d3BAce325a7b6CA297c0367A34726021718ef']])
+def test_withdraw_dai_from_gnosis_with_nonce(
+        gnosis_inquirer: GnosisInquirer,
+        gnosis_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Test that bridging xDAI to ethereum with the newer bridge event is decoded,
+    with the logged nonce as its transfer id."""
+    tx_hash = deserialize_evm_tx_hash('0xf46484a50e3b4e7daa2b631b5bd6b9de3a9f49f3f340f6effe1d6b9731c83e57')  # noqa: E501
+    events, _ = get_decoded_events_of_transaction(evm_inquirer=gnosis_inquirer, tx_hash=tx_hash)
+    assert events == [EvmEvent(
+        sequence_index=0,
+        timestamp=(timestamp := TimestampMS(1796700170000)),
+        location=Location.GNOSIS,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_XDAI,
+        amount=FVal(gas_amount := '0.000000000026100228'),
+        location_label=(user_address := gnosis_accounts[0]),
+        notes=f'Burn {gas_amount} XDAI for gas',
+        tx_ref=tx_hash,
+        counterparty=CPT_GAS,
+    ), EvmEvent(
+        sequence_index=1,
+        timestamp=timestamp,
+        location=Location.GNOSIS,
+        event_type=HistoryEventType.DEPOSIT,
+        event_subtype=HistoryEventSubType.BRIDGE,
+        asset=A_XDAI,
+        amount=FVal(bridge_amount := '269.021744'),
+        location_label=user_address,
+        notes=f'Bridge {bridge_amount} XDAI from Gnosis to Ethereum via Gnosis Chain bridge',
+        tx_ref=tx_hash,
+        counterparty=CPT_GNOSIS_CHAIN,
+        address=GNOSIS_BRIDGE_ADDRESS,
+        extra_data={'bridge': {
+            'from_chain': 100,
+            'to_chain': 1,
+            'from_address': user_address,
+            'to_address': user_address,
+            'transfer_id': GNOSIS_BRIDGE_NONCE_TRANSFER_ID,
+        }},
+    )]
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('ethereum_accounts', [['0xB05d3BAce325a7b6CA297c0367A34726021718ef']])
+def test_receive_dai_on_ethereum_with_nonce(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """The ethereum leg of the transfer decoded in test_withdraw_dai_from_gnosis_with_nonce."""
+    tx_hash = deserialize_evm_tx_hash('0x9483cc115749e1f82979ee4fd4b2b0ae7a69e4da81c79c1b3a19c7ed8e2d2dd7')  # noqa: E501
+    events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
+    assert events == [EvmEvent(
+        sequence_index=0,
+        timestamp=(timestamp := TimestampMS(1796700779000)),
+        location=Location.ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_ETH,
+        amount=FVal(gas_amount := '0.000072251325466362'),
+        location_label=(user_address := ethereum_accounts[0]),
+        notes=f'Burn {gas_amount} ETH for gas',
+        tx_ref=tx_hash,
+        counterparty=CPT_GAS,
+    ), EvmEvent(
+        sequence_index=986,
+        timestamp=timestamp,
+        location=Location.ETHEREUM,
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.BRIDGE,
+        asset=A_DAI,
+        amount=FVal(bridge_amount := '269.021744'),
+        location_label=user_address,
+        notes=f'Bridge {bridge_amount} DAI from Gnosis to Ethereum via Gnosis Chain bridge',
+        tx_ref=tx_hash,
+        counterparty=CPT_GNOSIS_CHAIN,
+        address=BRIDGE_ADDRESS,
+        extra_data={'bridge': {
+            'from_chain': 100,
+            'to_chain': 1,
+            'to_address': user_address,
+            'transfer_id': GNOSIS_BRIDGE_NONCE_TRANSFER_ID,
         }},
     )]

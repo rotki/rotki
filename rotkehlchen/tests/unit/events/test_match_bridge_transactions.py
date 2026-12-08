@@ -1222,6 +1222,64 @@ def test_match_xdai_bridge_by_nonce(database: DBHandler) -> None:
 
 
 @pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])
+def test_match_xdai_bridge_to_ethereum_by_nonce(database: DBHandler) -> None:
+    """The two legs of an xDAI to DAI bridging match by the nonce the bridge logs.
+
+    They are the legs decoded in test_withdraw_dai_from_gnosis_with_nonce and
+    test_receive_dai_on_ethereum_with_nonce.
+    """
+    events_db = DBHistoryEvents(database)
+    with database.conn.write_ctx() as write_cursor:
+        events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[(deposit := EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=1,
+                timestamp=TimestampMS(1796700170000),
+                location=Location.GNOSIS,
+                event_type=HistoryEventType.DEPOSIT,
+                event_subtype=HistoryEventSubType.BRIDGE,
+                asset=A_XDAI,
+                amount=FVal(amount := '269.021744'),
+                location_label=(user_address := make_evm_address()),
+                counterparty=CPT_GNOSIS_CHAIN,
+                extra_data={'bridge': {
+                    'from_chain': 100,
+                    'to_chain': 1,
+                    'from_address': user_address,
+                    'to_address': user_address,
+                    'transfer_id': (transfer_id := (
+                        '0x000000000000000000000000'
+                        '00000000000000000000000000000000000016dd'
+                    )),
+                }},
+            )), (withdrawal := EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=986,
+                timestamp=TimestampMS(1796700779000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.BRIDGE,
+                asset=A_DAI,
+                amount=FVal(amount),
+                location_label=user_address,
+                counterparty=CPT_GNOSIS_CHAIN,
+                extra_data={'bridge': {
+                    'from_chain': 100,
+                    'to_chain': 1,
+                    'to_address': user_address,
+                    'transfer_id': transfer_id,
+                }},
+            ))],
+        )
+
+    match_bridge_transactions(database=database)
+    assert _get_bridge_links(database) == {
+        (_event_id(database, deposit), _event_id(database, withdrawal)),
+    }
+
+
+@pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])
 def test_match_zksync_lite_withdrawal_past_default_window(database: DBHandler) -> None:
     """A zksync lite exit matches the ethereum leg that settles hours later.
 
