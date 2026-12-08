@@ -23,7 +23,9 @@ from setuptools_scm import get_version
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-rotki_version = get_version()
+# dist_name makes setuptools-scm honor SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ROTKEHLCHEN, which CI
+# sets on its shallow clones from a version resolved once with the full history.
+rotki_version = get_version(dist_name='rotkehlchen')
 
 pyinstaller_version = os.environ.get('PYINSTALLER_VERSION', '6.21.0')
 BACKEND_PREFIX = 'rotki-core'
