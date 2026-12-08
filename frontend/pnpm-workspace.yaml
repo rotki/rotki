@@ -8,8 +8,6 @@ minimumReleaseAgeExclude:
   - '@rotki/eslint-config'
   - '@rotki/eslint-plugin'
   - plainfp
-  # GHSA-ghv9-86vm-4v8m fix, published 2026-11-28; pruned once it matures
-  - cross-spawn@7.1.0
 
 trustPolicy: no-downgrade
 trustPolicyExclude:
@@ -32,17 +30,19 @@ packages:
 
 overrides:
   chokidar: 5.0.0
-  # GHSA-ghv9-86vm-4v8m, pulled in by eslint, npm-run-all2 and electron-builder
-  cross-spawn@>=7.0.0 <7.1.0: 7.1.0
+  # GHSA-ghv9-86vm-4v8m and GHSA-w3gc-668g-rf8f, pulled in by eslint, npm-run-all2
+  # and electron-builder
+  cross-spawn@>=7.0.0 <7.1.1: 7.1.1
   # GHSA-3g3m-2fjr-6pw4 and GHSA-qxr8-q827-836c, pulled in by eslint-plugin-vue-i18n,
   # js-beautify and rimraf
   glob@>=9.0.0 <14.0.6: 14.0.6
   # GHSA-238p-pmpm-9mq7, pulled in by @eslint/markdown
   katex@<0.18.2: 0.18.11
-  # GHSA-g3hv-75wg-m249, pulled in by electron-builder and eslint tooling
-  minimatch@>=7.0.0 <11.0.1: 11.0.8
+  # GHSA-g3hv-75wg-m249 and GHSA-3924-r96c-gp9w, pulled in by electron-builder
+  # and the lint tooling
+  minimatch@>=7.0.0 <11.0.10: 11.0.10
   tinypool: 2.2.0
-  ws: 8.22.0
+  ws: 8.23.0
 
 patchedDependencies:
   app-builder-lib: patches/app-builder-lib.patch
@@ -105,7 +105,7 @@ catalog:
   dmg-license: 1.0.11
   dotenv: 18.0.9
   echarts: 6.1.0
-  electron: 45.4.1
+  electron: 45.5.0
   electron-builder: 26.18.0
   electron-updater: 6.8.11
   electron-window-state: 5.0.3
@@ -151,8 +151,8 @@ catalog:
   vue: 3.5.44
   vue-component-type-helpers: 3.3.13
   vue-echarts: 8.3.2
-  vue-i18n: 11.4.16
+  vue-i18n: 11.4.24
   vue-router: 5.4.0
   vue-tsc: 3.3.13
-  ws: 8.22.0
+  ws: 8.23.0
   zod: 4.6.7
