@@ -809,24 +809,42 @@ def _iter_summary_rows(
         )
 
 
-def _ignores_accounting_rule(row: _SummaryRow) -> bool:
-    """Whether `_CostBasisPass` ignores user accounting rules when processing `row`."""
+def ignores_accounting_rule(
+        entry_type: HistoryBaseEntryType,
+        direction: str,
+        location: str,
+        event_type: HistoryEventType,
+        event_subtype: HistoryEventSubType,
+        asset_id: str,
+) -> bool:
+    """Whether `_CostBasisPass` ignores user accounting rules when processing this row."""
     return (
-        row.entry_type in _RULE_IGNORED_ENTRY_TYPES or
+        entry_type in _RULE_IGNORED_ENTRY_TYPES or
         (
-            row.entry_type == HistoryBaseEntryType.ASSET_MOVEMENT_EVENT and
-            row.direction == CostBasisDirection.RECEIVE.value
+            entry_type == HistoryBaseEntryType.ASSET_MOVEMENT_EVENT and
+            direction == CostBasisDirection.RECEIVE.value
         ) or
         (
-            row.location == LOCATION_KRAKEN and
-            row.event_type == HistoryEventType.STAKING and
-            row.event_subtype == HistoryEventSubType.REWARD and
-            row.direction == CostBasisDirection.RECEIVE.value
+            location == LOCATION_KRAKEN and
+            event_type == HistoryEventType.STAKING and
+            event_subtype == HistoryEventSubType.REWARD and
+            direction == CostBasisDirection.RECEIVE.value
         ) or
         (
-            row.asset == A_KFEE.identifier and
-            row.direction == CostBasisDirection.SPEND.value
+            asset_id == A_KFEE.identifier and
+            direction == CostBasisDirection.SPEND.value
         )
+    )
+
+
+def _ignores_accounting_rule(row: _SummaryRow) -> bool:
+    return ignores_accounting_rule(
+        entry_type=row.entry_type,
+        direction=row.direction,
+        location=row.location,
+        event_type=row.event_type,
+        event_subtype=row.event_subtype,
+        asset_id=row.asset,
     )
 
 

@@ -15,6 +15,7 @@ from marshmallow.exceptions import ValidationError
 from werkzeug.datastructures import FileStorage
 
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy
+from rotkehlchen.accounting.cost_basis.report import DEFAULT_PNL_EXPORT_FILES, PnlExportFile
 from rotkehlchen.accounting.structures.balance import BalanceType
 from rotkehlchen.accounting.types import SchemaEventType
 from rotkehlchen.assets.asset import (
@@ -915,6 +916,40 @@ class RealizedPnlSchema(HistoryEventFilterSchema):
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
         return {'group_by': data['group_by']}
+
+
+class PnlReportExportSchema(HistoryEventFilterSchema):
+    """Schema for exporting normalized CSV/ZIP files for the history-based PnL report."""
+    from_timestamp = TimestampField(load_default=None)
+    to_timestamp = TimestampField(load_default=None)
+    files = fields.List(
+        StrEnumField(enum_class=PnlExportFile),
+        load_default=lambda: list(DEFAULT_PNL_EXPORT_FILES),
+        validate=validate.Length(min=1),
+    )
+    directory_path = DirectoryField(load_default=None)
+
+    @validates_schema
+    def validate_schema(
+            self,
+            data: dict[str, Any],
+            **_kwargs: Any,
+    ) -> None:
+        if (
+            data['from_timestamp'] is not None and
+            data['to_timestamp'] is not None and
+            data['from_timestamp'] > data['to_timestamp']
+        ):
+            raise ValidationError(
+                message='from_timestamp must be less than or equal to to_timestamp',
+                field_name='to_timestamp',
+            )
+
+    def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'files': set(data['files']),
+            'directory_path': data['directory_path'],
+        }
 
 
 class EventsCostBasisSchema(Schema):
