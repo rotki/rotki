@@ -119,18 +119,42 @@ def _split_matched_group(
 ) -> list[list[dict[str, Any]]]:
     """Split a joined matched events group into one sorted sublist per link pair.
 
-    A single transaction can contain several matched bridge transfers (e.g. one bridge
-    message carrying multiple tokens), whose legs all share the same joined group id.
-    Splitting by the link pair anchor shows each transfer as its own subgroup. Events
-    without a pair anchor (asset movement fee legs, exchange adjustments) can't be
-    attributed to one pair, so such groups keep the current merged display.
+    A single transaction can contain several matched bridge transfers or exchange
+    movements, whose legs all share the same joined group id. Splitting by the link
+    pair anchor shows each transfer as its own subgroup. Unlinked sibling events
+    (asset movement fee legs, exchange adjustments) share actual_group_identifier
+    with their parent movement and inherit its pair anchor when that group maps
+    unambiguously to one pair; otherwise the group keeps the merged display.
     """
+    group_pair_ids: dict[str, set[int]] = {}
+    for serialized in matched_events_group:
+        entry = serialized['entry']
+        if (
+            (identifier := entry.get('identifier')) is not None and
+            (pair_id := event_to_pair.get(identifier)) is not None and
+            (actual_group_id := entry.get('actual_group_identifier')) is not None
+        ):
+            group_pair_ids.setdefault(actual_group_id, set()).add(pair_id)
+
+    group_to_pair = {
+        group_id: next(iter(pair_ids))
+        for group_id, pair_ids in group_pair_ids.items()
+        if len(pair_ids) == 1
+    }
+
     pairs: dict[int, list[dict[str, Any]]] = {}
     for serialized in matched_events_group:
+        entry = serialized['entry']
+        pair_id = (
+            event_to_pair.get(identifier)
+            if (identifier := entry.get('identifier')) is not None else None
+        )
         if (
-            (identifier := serialized['entry'].get('identifier')) is None or
-            (pair_id := event_to_pair.get(identifier)) is None
+            pair_id is None and
+            (actual_group_id := entry.get('actual_group_identifier')) is not None
         ):
+            pair_id = group_to_pair.get(actual_group_id)
+        if pair_id is None:
             return [_sort_matched_group(matched_events_group)]
         pairs.setdefault(pair_id, []).append(serialized)
 

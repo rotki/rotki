@@ -128,24 +128,44 @@ def get_bitcoin_counterparty_addresses(
 def _build_matched_movement_exclusion(
         filter_query: HistoryBaseEntryFilterQuery,
 ) -> tuple[str, list[Any]]:
-    """Exclude the non-movement side of matched pairs from aggregated pagination.
+    """Exclude duplicate groups of matched pairs from aggregated pagination.
 
-    Matched pairs have two distinct group_identifiers that would each take a pagination
-    slot, causing duplicates across pages. This hides the non-movement side (or the
-    larger-ID side for movement-to-movement matches) only when the movement side exists
-    in the filtered results. If it doesn't, the matched side remains visible.
+    Matched pairs have distinct group_identifiers that would each take a pagination
+    slot, causing duplicates across pages. This hides:
+    - the non-movement side (or the larger-ID side for movement-to-movement matches)
+      only when the movement side exists in the filtered results, and
+    - secondary movements sharing a matched non-movement group when an earlier movement
+      (smaller left_event_id) matched to the same group exists in the filtered results.
+    If the primary movement isn't in the filtered results, the remaining side stays visible.
 
     Returns a tuple of the SQL fragment and its bindings.
     """
     link_type_value = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
-    exclusion_core = (
-        'group_identifier NOT IN ('
+    match_side_exclusion = (
         'SELECT he_match.group_identifier FROM history_event_links hel '
         'JOIN history_events he_match ON he_match.identifier = hel.right_event_id '
         'JOIN history_events he_move ON he_move.identifier = hel.left_event_id '
         'WHERE hel.link_type = ? '
         'AND (he_move.entry_type != he_match.entry_type '
         'OR hel.left_event_id < hel.right_event_id)'
+    )
+    secondary_movement_core = (
+        'SELECT he_move.group_identifier FROM history_event_links hel '
+        'JOIN history_events he_match ON he_match.identifier = hel.right_event_id '
+        'JOIN history_events he_move ON he_move.identifier = hel.left_event_id '
+        'WHERE hel.link_type = ? '
+        'AND he_move.entry_type != he_match.entry_type '
+        'AND EXISTS ('
+            'SELECT 1 FROM history_event_links hel_earlier '
+            'JOIN history_events he_match_earlier '
+            'ON he_match_earlier.identifier = hel_earlier.right_event_id '
+            'JOIN history_events he_move_earlier '
+            'ON he_move_earlier.identifier = hel_earlier.left_event_id '
+            'WHERE hel_earlier.link_type = ? '
+            'AND hel_earlier.left_event_id < hel.left_event_id '
+            'AND he_match_earlier.group_identifier = he_match.group_identifier '
+            'AND he_move_earlier.entry_type != he_match_earlier.entry_type '
+            'AND he_move_earlier.group_identifier != he_move.group_identifier'
     )
     base_filters, base_bindings = filter_query.prepare(
         with_pagination=False,
@@ -154,21 +174,34 @@ def _build_matched_movement_exclusion(
         without_ignored_asset_filter=True,
     )
     if not base_filters:
-        # Unfiltered: every movement is visible, so always exclude the non-movement side.
-        # No need for the expensive IN check against all group_identifiers.
-        return f'{exclusion_core})', [link_type_value]
+        # Unfiltered: every movement is visible, so always exclude the non-movement side
+        # and any secondary movements sharing a matched group. No need for the expensive
+        # IN check against all group_identifiers.
+        return (
+            f'group_identifier NOT IN ({match_side_exclusion} UNION {secondary_movement_core}))',
+            [link_type_value, link_type_value, link_type_value],
+        )
 
-    # Filtered: only exclude when the movement side exists in the filtered results.
+    # Filtered: only exclude when the primary movement side exists in the filtered results.
     # Wrap in a subquery so that column aliases (e.g. history_events_identifier)
     # defined in get_columns() are available for the filter predicates.
-    movement_check = (
+    filtered_groups_cte = (
+        f'WITH filtered_groups AS ('
         f'SELECT DISTINCT group_identifier '
         f'FROM (SELECT {filter_query.get_columns()} {filter_query.get_join_query()}) '
-        f'{base_filters}'
+        f'{base_filters}) '
     )
+    filtered_group_check = 'SELECT group_identifier FROM filtered_groups'
     return (
-        f'{exclusion_core} AND he_move.group_identifier IN ({movement_check}))',
-        [link_type_value] + base_bindings,
+        (
+            'group_identifier NOT IN ('
+            f'{filtered_groups_cte}'
+            f'{match_side_exclusion} AND he_move.group_identifier IN ({filtered_group_check}) '
+            'UNION '
+            f'{secondary_movement_core} '
+            f'AND he_move_earlier.group_identifier IN ({filtered_group_check})))'
+        ),
+        base_bindings + [link_type_value, link_type_value, link_type_value],
     )
 
 
