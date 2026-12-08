@@ -104,12 +104,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # cargo_jobs caps cargo's parallelism where it competes with PyInstaller for few cores:
-          # the Intel runners have 4, and PyInstaller is the longer of the two builds there.
-          - {id: linux, name: linux, runner: ubuntu-22.04, arch: '', target: '', environment: '', cargo_jobs: ''}
-          - {id: windows, name: windows, runner: windows-latest, arch: '', target: '', environment: windows_sign, cargo_jobs: ''}
-          - {id: macos-arm64, name: macOS arm64, runner: macos-15, arch: arm64, target: 11, environment: macos_sign, cargo_jobs: ''}
-          - {id: macos-x86_64, name: macOS x86_64, runner: macos-15-intel, arch: x86_64, target: 11, environment: macos_sign, cargo_jobs: 3}
+          - {id: linux, name: linux, runner: ubuntu-22.04, arch: '', target: '', environment: ''}
+          - {id: windows, name: windows, runner: windows-latest, arch: '', target: '', environment: windows_sign}
+          - {id: macos-arm64, name: macOS arm64, runner: macos-15, arch: arm64, target: 11, environment: macos_sign}
+          - {id: macos-x86_64, name: macOS x86_64, runner: macos-15-intel, arch: x86_64, target: 11, environment: macos_sign}
     environment: ${{ matrix.environment }}
     runs-on: ${{ matrix.runner }}
     # numpy compiles from source on macOS x86_64, releases build without a cache, and signing
@@ -185,16 +183,18 @@ jobs:
           mkdir -p build
           (cd frontend && pnpm install --frozen-lockfile) > build/pnpm.log 2>&1 &
           pnpm_pid=$!
-          if [[ -n "${CARGO_JOBS}" ]]; then
-            export CARGO_BUILD_JOBS="${CARGO_JOBS}"
-          fi
+          uv_platform=(${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"})
+          # package.py's rust mode needs only the packaging group, so cargo starts before the full
+          # sync, which on macOS x86_64 spends minutes compiling numpy. The full sync keeps that
+          # group's packages as they are.
+          uv sync --locked --only-group packaging "${uv_platform[@]}"
+          uv run --no-sync ./package.py --build rust > build/rust.log 2>&1 &
+          rust_pid=$!
           echo "::group::packaging dependencies"
           # --no-editable installs rotkehlchen as a built package, which package.py then uses
           # instead of building and installing it a second time.
-          uv sync --locked --no-dev --no-editable --group packaging ${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"}
+          uv sync --locked --no-dev --no-editable --group packaging "${uv_platform[@]}"
           echo "::endgroup::"
-          uv run --no-sync ./package.py --build rust > build/rust.log 2>&1 &
-          rust_pid=$!
           python_status=0
           uv run --no-sync ./package.py --build python || python_status=$?
           rust_status=0
@@ -212,7 +212,6 @@ jobs:
             exit 1
           fi
         env:
-          CARGO_JOBS: ${{ matrix.cargo_jobs }}
           CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
           CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
           IDENTITY: ${{ secrets.IDENTITY }}
