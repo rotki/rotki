@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from rotkehlchen.api.services.history import _split_matched_group
 from rotkehlchen.api.v1.types import IncludeExcludeFilterData, TaskName
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
@@ -1176,16 +1177,31 @@ def test_get_history_events_with_two_movements_matched_in_one_tx(
     for filters in (
         {'location': Location.ETHEREUM.serialize()},
         {'location': Location.KRAKEN.serialize(), 'asset': A_ETH.identifier},
+        {'location': Location.KRAKEN.serialize(), 'asset': A_BAT.identifier},
         {'asset': A_BAT.identifier},
         {'limit': 1, 'offset': 0},
     ):
-        assert [x['grouped_events_num'] for x in assert_proper_response_with_result(
+        filtered_result = assert_proper_response_with_result(
             response=requests.post(
                 api_url_for(rotkehlchen_api_server, 'historyeventresource'),
                 json={'aggregate_by_group_ids': True} | filters,
             ),
             rotkehlchen_api_server=rotkehlchen_api_server,
-        )['entries']] == [5]
+        )
+        assert filtered_result['entries_found'] == filtered_result['entries_total'] == 1
+        assert [x['grouped_events_num'] for x in filtered_result['entries']] == [5]
+
+    # Paginating past the single joined group must not emit a duplicate row for the second movement
+    page2 = assert_proper_response_with_result(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+            json={'aggregate_by_group_ids': True, 'limit': 1, 'offset': 1},
+        ),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    assert page2['entries_found'] == 1
+    assert page2['entries_total'] == 1
+    assert page2['entries'] == []
 
     with patch(
         'rotkehlchen.db.history_events.get_query_chunks',
@@ -1225,6 +1241,486 @@ def test_get_history_events_with_two_movements_matched_in_one_tx(
             x['entry']['group_identifier'] == joined_group_id
             for x in (entries[0], *entries[1], *entries[2])
         )
+
+
+@pytest.mark.parametrize('insert_later_deposit_first', [False, True])
+def test_get_history_events_with_two_movements_matched_in_one_tx_pagination(
+        rotkehlchen_api_server: APIServer,
+        insert_later_deposit_first: bool,
+) -> None:
+    """Pagination across two movements matched to one transaction with an intervening event
+    between their timestamps must not duplicate the joined group across pages, must keep
+    entries_total constant across pages and filters, and must place the joined group at the
+    latest movement's timestamp regardless of insertion order.
+    """
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    dbevents = DBHistoryEvents(rotki.data.db)
+    eth_deposit = AssetMovement(
+        location=Location.KRAKEN,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        timestamp=TimestampMS(1500000060000),
+        asset=A_ETH,
+        amount=FVal('0.5'),
+        unique_id='1',
+    )
+    middle_event = HistoryEvent(
+        group_identifier='middle_group',
+        sequence_index=0,
+        location=Location.EXTERNAL,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        timestamp=TimestampMS(1500000090000),
+        asset=A_BTC,
+        amount=FVal('0.01'),
+    )
+    bat_deposit = AssetMovement(
+        location=Location.KRAKEN,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        timestamp=TimestampMS(1500000120000),
+        asset=A_BAT,
+        amount=FVal('100'),
+        unique_id='2',
+    )
+    tail_events = (
+        [bat_deposit, middle_event, eth_deposit]
+        if insert_later_deposit_first else
+        [eth_deposit, middle_event, bat_deposit]
+    )
+    with rotki.data.db.conn.write_ctx() as write_cursor:
+        dbevents.add_history_events(
+            write_cursor=write_cursor,
+            history=[EvmEvent(
+                tx_ref=(tx_ref := make_evm_tx_hash()),
+                sequence_index=0,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.FEE,
+                asset=A_ETH,
+                amount=FVal('0.001'),
+                location_label=(user_address := make_evm_address()),
+                counterparty=CPT_GAS,
+            ), EvmEvent(
+                tx_ref=tx_ref,
+                sequence_index=1,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                location_label=user_address,
+            ), EvmEvent(
+                tx_ref=tx_ref,
+                sequence_index=2,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_BAT,
+                amount=FVal('100'),
+                location_label=user_address,
+            ), *tail_events],
+        )
+
+    match_asset_movements(database=rotki.data.db)
+
+    expected_joined_group_id = bat_deposit.group_identifier
+
+    # 2 logical groups: the joined group (placed at bat_deposit's latest timestamp)
+    # followed by middle_event. entries_found and entries_total must stay (2, 2) on every page.
+    all_group_ids: list[str] = []
+    for offset in range(3):
+        page = assert_proper_response_with_result(
+            response=requests.post(
+                api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+                json={'aggregate_by_group_ids': True, 'limit': 1, 'offset': offset},
+            ),
+            rotkehlchen_api_server=rotkehlchen_api_server,
+        )
+        assert page['entries_found'] == 2, f'wrong entries_found at offset={offset}'
+        assert page['entries_total'] == 2, f'wrong entries_total at offset={offset}'
+        if offset == 2:
+            assert page['entries'] == []
+            continue
+
+        assert len(page['entries']) == 1, f'wrong page size at offset={offset}'
+        if offset == 0:
+            assert page['entries'][0]['grouped_events_num'] == 5
+            assert page['entries'][0]['entry']['timestamp'] == bat_deposit.timestamp
+        all_group_ids.append(page['entries'][0]['entry']['group_identifier'])
+
+    assert all_group_ids == [expected_joined_group_id, middle_event.group_identifier]
+    assert dbevents.get_history_event_group_position(
+        group_identifier=expected_joined_group_id,
+        filter_query=HistoryEventFilterQuery.make(),
+    ) == 0
+
+    # Filtering by location=kraken matches both movements; only one logical group must exist
+    # and entries_total must still report all 2 logical groups in the DB.
+    kraken_page0 = assert_proper_response_with_result(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+            json={
+                'aggregate_by_group_ids': True,
+                'location': Location.KRAKEN.serialize(),
+                'limit': 1,
+                'offset': 0,
+            },
+        ),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    assert kraken_page0['entries_found'] == 1
+    assert kraken_page0['entries_total'] == 2
+    assert [x['grouped_events_num'] for x in kraken_page0['entries']] == [5]
+    kraken_page1 = assert_proper_response_with_result(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+            json={
+                'aggregate_by_group_ids': True,
+                'location': Location.KRAKEN.serialize(),
+                'limit': 1,
+                'offset': 1,
+            },
+        ),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    assert kraken_page1['entries_found'] == 1
+    assert kraken_page1['entries_total'] == 2
+    assert kraken_page1['entries'] == []
+
+    # Filtering to only the unrelated event must still report entries_total == 2.
+    external_only = assert_proper_response_with_result(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+            json={
+                'aggregate_by_group_ids': True,
+                'location': Location.EXTERNAL.serialize(),
+            },
+        ),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    assert external_only['entries_found'] == 1
+    assert external_only['entries_total'] == 2
+
+
+def test_get_history_events_equal_timestamp_same_tx_movements_and_single_pair_counts(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Two movements with identical timestamps matched to one transaction must still collapse
+    to a single pagination slot via tie-breaker, and entries_total must remain constant across
+    pages even when a page only contains an unrelated event.
+    """
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    dbevents = DBHistoryEvents(rotki.data.db)
+    with rotki.data.db.conn.write_ctx() as write_cursor:
+        dbevents.add_history_events(
+            write_cursor=write_cursor,
+            history=[EvmEvent(
+                identifier=1,
+                tx_ref=(tx_ref := make_evm_tx_hash()),
+                sequence_index=0,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                location_label=(user_address := make_evm_address()),
+            ), EvmEvent(
+                identifier=2,
+                tx_ref=tx_ref,
+                sequence_index=1,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_BAT,
+                amount=FVal('100'),
+                location_label=user_address,
+            ), AssetMovement(
+                identifier=3,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=(same_ts := TimestampMS(1500000060000)),
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                unique_id='eq1',
+            ), AssetMovement(
+                identifier=4,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=same_ts,
+                asset=A_BAT,
+                amount=FVal('100'),
+                unique_id='eq2',
+            ), HistoryEvent(
+                identifier=5,
+                group_identifier='newer_unrelated',
+                sequence_index=0,
+                location=Location.EXTERNAL,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                timestamp=TimestampMS(1500000120000),
+                asset=A_BTC,
+                amount=FVal('0.01'),
+            )],
+        )
+
+    match_asset_movements(database=rotki.data.db)
+
+    for offset, expected_len in ((0, 1), (1, 1), (2, 0)):
+        page = assert_proper_response_with_result(
+            response=requests.post(
+                api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+                json={'aggregate_by_group_ids': True, 'limit': 1, 'offset': offset},
+            ),
+            rotkehlchen_api_server=rotkehlchen_api_server,
+        )
+        assert page['entries_found'] == 2
+        assert page['entries_total'] == 2
+        assert len(page['entries']) == expected_len
+        if offset == 1:
+            assert page['entries'][0]['grouped_events_num'] == 4
+            assert dbevents.get_history_event_group_position(
+                group_identifier=page['entries'][0]['entry']['group_identifier'],
+                filter_query=HistoryEventFilterQuery.make(),
+            ) == 1
+
+
+def test_matched_movement_exclusion_query_plan_and_reduction_cache(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Aggregated history queries must not emit correlated subqueries for matched movement
+    exclusion, and get_matched_joined_group_reduction must invalidate its cache on DB writes.
+    """
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    dbevents = DBHistoryEvents(rotki.data.db)
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert dbevents.get_matched_joined_group_reduction(cursor=cursor) == 0
+        for filter_query in (
+            HistoryEventFilterQuery.make(),
+            HistoryEventFilterQuery.make(location=Location.KRAKEN),
+        ):
+            for sql, bindings in (
+                dbevents._create_history_events_query(
+                    filter_query=filter_query,
+                    entries_limit=None,
+                    aggregate_by_group_ids=True,
+                ),
+                dbevents._create_history_events_count_query(
+                    filter_query=filter_query,
+                    entries_limit=None,
+                    aggregate_by_group_ids=True,
+                ),
+            ):
+                plan_lines = [
+                    row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {sql}', bindings)
+                ]
+                assert not any('CORRELATED' in line for line in plan_lines), plan_lines
+
+    with rotki.data.db.conn.write_ctx() as write_cursor:
+        dbevents.add_history_events(
+            write_cursor=write_cursor,
+            history=[EvmEvent(
+                identifier=1,
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                location_label=make_evm_address(),
+            ), AssetMovement(
+                identifier=2,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=TimestampMS(1500000060000),
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                unique_id='cache_test',
+            )],
+        )
+    match_asset_movements(database=rotki.data.db)
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert dbevents.get_matched_joined_group_reduction(cursor=cursor) == 1
+        assert dbevents.get_matched_joined_group_reduction(cursor=cursor) == 1  # cached hit
+
+
+def test_get_history_events_with_two_withdrawals_with_fees_matched_in_one_tx(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Two exchange withdrawals with fee legs (and an exchange adjustment) matched to one
+    EVM receive transaction must split into one subgroup per withdrawal rather than collapsing
+    into a single merged sublist.
+    """
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    dbevents = DBHistoryEvents(rotki.data.db)
+    with rotki.data.db.conn.write_ctx() as write_cursor:
+        dbevents.add_history_events(
+            write_cursor=write_cursor,
+            history=[(eth_withdrawal := AssetMovement(
+                identifier=1,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.SPEND,
+                timestamp=TimestampMS(1500000000000),
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                unique_id='w1',
+            )), (eth_withdrawal_fee := AssetMovement(
+                identifier=2,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.FEE,
+                timestamp=eth_withdrawal.timestamp,
+                asset=A_ETH,
+                amount=FVal('0.001'),
+                unique_id='w1',
+            )), (bat_withdrawal := AssetMovement(
+                identifier=3,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.SPEND,
+                timestamp=TimestampMS(1500000001000),
+                asset=A_BAT,
+                amount=FVal('100'),
+                unique_id='w2',
+            )), (bat_withdrawal_fee := AssetMovement(
+                identifier=4,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.FEE,
+                timestamp=bat_withdrawal.timestamp,
+                asset=A_BAT,
+                amount=FVal('1'),
+                unique_id='w2',
+            )), (gas_event := EvmEvent(
+                identifier=5,
+                tx_ref=(tx_ref := make_evm_tx_hash()),
+                sequence_index=0,
+                timestamp=TimestampMS(1500000060000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.FEE,
+                asset=A_ETH,
+                amount=FVal('0.001'),
+                location_label=(user_address := make_evm_address()),
+                counterparty=CPT_GAS,
+            )), (eth_receive := EvmEvent(
+                identifier=6,
+                tx_ref=tx_ref,
+                sequence_index=1,
+                timestamp=TimestampMS(1500000060000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                location_label=user_address,
+            )), (bat_receive := EvmEvent(
+                identifier=7,
+                tx_ref=tx_ref,
+                sequence_index=2,
+                timestamp=TimestampMS(1500000060000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_BAT,
+                amount=FVal('99.99'),  # slight diff triggers an EXCHANGE_ADJUSTMENT on w2
+                location_label=user_address,
+            ))],
+        )
+
+    match_asset_movements(database=rotki.data.db)
+    with rotki.data.db.conn.read_ctx() as cursor:
+        adjustments = dbevents.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(
+                event_types=[HistoryEventType.EXCHANGE_ADJUSTMENT],
+            ),
+        )
+    assert len(adjustments) == 1
+    bat_adjustment = adjustments[0]
+
+    # Aggregated view returns 1 joined group covering all 8 events (7 initial + 1 adjustment)
+    agg = assert_proper_response_with_result(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+            json={'aggregate_by_group_ids': True},
+        ),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )
+    assert agg['entries_found'] == agg['entries_total'] == 1
+    assert len(agg['entries']) == 1
+    assert agg['entries'][0]['grouped_events_num'] == 8
+    joined_group_id = agg['entries'][0]['entry']['group_identifier']
+
+    # Expanding the group splits into gas_event + one subgroup per withdrawal (including fee & adj)
+    entries = assert_proper_response_with_result(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+            json={'aggregate_by_group_ids': False, 'group_identifiers': [joined_group_id]},
+        ),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )['entries']
+    assert len(entries) == 3
+    assert entries[0]['entry']['identifier'] == gas_event.identifier
+    assert [[x['entry']['identifier'] for x in sublist] for sublist in entries[1:]] == [
+        [eth_withdrawal.identifier, eth_withdrawal_fee.identifier, eth_receive.identifier],
+        [
+            bat_withdrawal.identifier,
+            bat_withdrawal_fee.identifier,
+            bat_adjustment.identifier,
+            bat_receive.identifier,
+        ],
+    ]
+    assert all(
+        x['entry']['group_identifier'] == joined_group_id
+        for x in (entries[0], *entries[1], *entries[2])
+    )
+
+
+def test_split_matched_group_ambiguous_group_falls_back_to_merged() -> None:
+    """An unlinked event sharing actual_group_identifier with linked events from multiple
+    pairs cannot be unambiguously attributed and must fall back to the merged sublist.
+    """
+    matched_events_group = [
+        {'entry': {
+            'identifier': 1,
+            'actual_group_identifier': 'mov_1',
+            'event_type': HistoryEventType.EXCHANGE_TRANSFER.serialize(),
+            'event_subtype': HistoryEventSubType.SPEND.serialize(),
+        }},
+        {'entry': {
+            'identifier': 2,
+            'actual_group_identifier': 'mov_2',
+            'event_type': HistoryEventType.EXCHANGE_TRANSFER.serialize(),
+            'event_subtype': HistoryEventSubType.SPEND.serialize(),
+        }},
+        {'entry': {
+            'identifier': 3,
+            'actual_group_identifier': 'shared_tx',
+            'event_type': HistoryEventType.EXCHANGE_TRANSFER.serialize(),
+            'event_subtype': HistoryEventSubType.RECEIVE.serialize(),
+        }},
+        {'entry': {
+            'identifier': 4,
+            'actual_group_identifier': 'shared_tx',
+            'event_type': HistoryEventType.EXCHANGE_TRANSFER.serialize(),
+            'event_subtype': HistoryEventSubType.RECEIVE.serialize(),
+        }},
+        {'entry': {
+            'identifier': 5,  # unlinked event inside the ambiguous shared_tx group
+            'actual_group_identifier': 'shared_tx',
+            'event_type': HistoryEventType.EXCHANGE_ADJUSTMENT.serialize(),
+            'event_subtype': HistoryEventSubType.RECEIVE.serialize(),
+        }},
+    ]
+    result = _split_matched_group(
+        matched_events_group=matched_events_group,
+        event_to_pair={1: 1, 3: 1, 2: 2, 4: 2},
+    )
+    assert len(result) == 1
+    assert [x['entry']['identifier'] for x in result[0]] == [1, 2, 3, 4, 5]
 
 
 def test_coinbase_chain_two_groups(
