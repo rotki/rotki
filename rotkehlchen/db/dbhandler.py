@@ -75,6 +75,7 @@ from rotkehlchen.db.constants import (
     EVM_ACCOUNTS_DETAILS_TOKENS,
     EXTRAINTERNALTXPREFIX,
     GATE_LOCATION_KEY,
+    HISTORICAL_BALANCES_CALCULATION_VERSION,
     HISTORY_MAPPING_KEY_STATE,
     KDF_ITER,
     KRAKEN_ACCOUNT_TYPE_KEY,
@@ -96,6 +97,7 @@ from rotkehlchen.db.schema_transient import DB_SCRIPT_CREATE_TRANSIENT_TABLES
 from rotkehlchen.db.settings import (
     DEFAULT_ASK_USER_UPON_SIZE_DISCREPANCY,
     DEFAULT_LAST_DATA_MIGRATION,
+    DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD,
     DEFAULT_PREMIUM_SHOULD_SYNC,
     DEFAULT_TREAT_ETH2_AS_ETH,
     ROTKEHLCHEN_DB_VERSION,
@@ -312,6 +314,7 @@ class DBHandler:
             'btc_mempool_api': (str, None),
             'ask_user_upon_size_discrepancy': (str_to_bool, DEFAULT_ASK_USER_UPON_SIZE_DISCREPANCY),  # noqa: E501
             'treat_eth2_as_eth': (str_to_bool, DEFAULT_TREAT_ETH2_AS_ETH),
+            'negative_balance_dust_threshold': (FVal, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD),
         }
         self.conn: DBConnection = None  # type: ignore
         self.conn_transient: DBConnection = None  # type: ignore
@@ -558,6 +561,10 @@ class DBHandler:
     def get_setting(self, cursor: DBCursor, name: Literal['treat_eth2_as_eth']) -> bool:
         ...
 
+    @overload
+    def get_setting(self, cursor: DBCursor, name: Literal['negative_balance_dust_threshold']) -> FVal:  # noqa: E501
+        ...
+
     def get_setting(
             self,
             cursor: DBCursor,
@@ -573,8 +580,9 @@ class DBHandler:
                 'btc_mempool_api',
                 'ask_user_upon_size_discrepancy',
                 'treat_eth2_as_eth',
+                'negative_balance_dust_threshold',
             ],
-    ) -> int | Timestamp | bool | Asset | frozenset[ConnectionIdentifier] | str | None:
+    ) -> int | Timestamp | bool | Asset | frozenset[ConnectionIdentifier] | str | FVal | None:
         deserializer, default_value = self.setting_to_default_type[name]
         if (result := cursor.execute('SELECT value FROM settings WHERE name=?;', (name,)).fetchone()) is not None:  # noqa: E501
             return deserializer(result[0])  # type: ignore
@@ -593,6 +601,7 @@ class DBHandler:
                 'non_syncing_exchanges',
                 'ask_user_upon_size_discrepancy',
                 'asset_movement_amount_tolerance',
+                'negative_balance_dust_threshold',
             ],
             value: int | (Timestamp | Asset) | str | bool | FVal,
     ) -> None:
@@ -802,6 +811,7 @@ class DBHandler:
                 f'Permission error when reopening the DB. {e!s}. Should never happen here',
             ) from e
         self._run_actions_after_first_connection()
+        self.invalidate_outdated_historical_balances()
         self.invalidate_outdated_cost_basis()
         # all went okay, remove the original temp backup
         (self.user_data_dir / 'rotkehlchen_temp_backup.db').unlink()
@@ -856,6 +866,39 @@ class DBHandler:
         bump_cost_basis_match_cache_version(write_cursor)
         mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_balances=False)
 
+    def invalidate_outdated_historical_balances(self) -> None:
+        """Mark historical balances computed by an older `HISTORICAL_BALANCES_CALCULATION_VERSION`
+        stale from the start.
+
+        Runs at login and after restoring a backup via `import_unencrypted`, since a pass only
+        runs once something is stale and would otherwise keep stored metrics and bucket stops an
+        older calculation got wrong. Uses `write_ctx` directly so restoring a backup does not
+        bump `last_write_ts`.
+        """
+        with self.conn.write_ctx() as write_cursor:
+            if self.get_static_cache(
+                cursor=write_cursor,
+                name=DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
+            ) == str(HISTORICAL_BALANCES_CALCULATION_VERSION):
+                return
+
+            if write_cursor.execute(
+                'SELECT EXISTS(SELECT 1 FROM event_metrics) OR '
+                'EXISTS(SELECT 1 FROM bucket_processing_stops) OR '
+                'EXISTS(SELECT 1 FROM key_value_cache WHERE name = ?)',
+                (DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS.value,),
+            ).fetchone()[0] == 1:
+                mark_stale_from_ts(
+                    write_cursor=write_cursor,
+                    from_ts=0,
+                    include_cost_basis=False,
+                )
+            self.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
+                value=str(HISTORICAL_BALANCES_CALCULATION_VERSION),
+            )
+
     def invalidate_outdated_cost_basis(self) -> None:
         """Drop cost basis materialized by an older `COST_BASIS_CALCULATION_VERSION`.
 
@@ -900,6 +943,13 @@ class DBHandler:
             settings.treat_eth2_as_eth is not None and
             settings.treat_eth2_as_eth != self.get_setting(write_cursor, 'treat_eth2_as_eth')
         )
+        dust_threshold_changed = (
+            settings.negative_balance_dust_threshold is not None and
+            settings.negative_balance_dust_threshold != self.get_setting(
+                write_cursor,
+                'negative_balance_dust_threshold',
+            )
+        )
         previous_settings = (
             self.get_settings(write_cursor) if is_accounting_update_enabled() else None
         )
@@ -928,6 +978,8 @@ class DBHandler:
         if eth2_mapping_changed:  # the saved ETH and ETH2 comparisons used the previous mapping
             delete_balance_checks(write_cursor=write_cursor, assets=(A_ETH.identifier, A_ETH2.identifier))  # noqa: E501
             delete_wallet_observations(write_cursor=write_cursor, assets=(A_ETH.identifier, A_ETH2.identifier))  # noqa: E501
+        if dust_threshold_changed:
+            mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_cost_basis=False)
         if previous_settings is not None:
             new_settings = self.get_settings(write_cursor)
             if any(
@@ -998,6 +1050,7 @@ class DBHandler:
             DBCacheStatic.EVM_ACCOUNTS_DETECT_RETRIES,
             DBCacheStatic.STALE_BALANCES_FROM_TS,
             DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+            DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
             DBCacheStatic.STALE_COST_BASIS_FROM_TS,
             DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
             DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
@@ -1027,6 +1080,7 @@ class DBHandler:
                 DBCacheStatic.MONERIUM_OAUTH_CREDENTIALS,
                 DBCacheStatic.STALE_BALANCES_FROM_TS,
                 DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+                DBCacheStatic.HISTORICAL_BALANCES_CALCULATION_VERSION,
                 DBCacheStatic.STALE_COST_BASIS_FROM_TS,
                 DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
                 DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,

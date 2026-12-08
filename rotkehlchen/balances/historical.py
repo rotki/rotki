@@ -6,12 +6,14 @@ import pandas as pd
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.balances.dust import clamp_dust_negative_balance
 from rotkehlchen.constants import DAY_IN_MILLISECONDS, ZERO
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.filtering import (
     HistoricalBalancesFilterQuery,
     HistoryEventFilterQuery,
 )
+from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import NotFoundError, RemoteError
@@ -694,9 +696,14 @@ class HistoricalBalancesManager:
         if len(events) == 0:
             raise NotFoundError(f'No historical data found for {assets} for user address {address}')  # noqa: E501
 
+        dust_threshold = CachedSettings().get_settings().negative_balance_dust_threshold
         current_balances: dict[Asset, FVal] = defaultdict(FVal)
         for event in events:
-            self._update_balances(event=event, current_balances=current_balances)
+            self._update_balances(
+                event=event,
+                current_balances=current_balances,
+                dust_threshold=dust_threshold,
+            )
 
         return {asset.resolve_to_evm_token(): balance for asset, balance in current_balances.items() if balance > ZERO}  # noqa: E501
 
@@ -722,6 +729,7 @@ class HistoricalBalancesManager:
         if len(events) == 0:
             raise NotFoundError(f'No historical data found for {assets} within {from_ts=} and {to_ts=}.')  # noqa: E501
 
+        dust_threshold = CachedSettings().get_settings().negative_balance_dust_threshold
         negative_balance_data = None
         current_balances: dict[Asset, FVal] = defaultdict(FVal)
         amounts: dict[Timestamp, FVal] = defaultdict(lambda: ZERO)
@@ -729,6 +737,7 @@ class HistoricalBalancesManager:
             if (negative_balance_data := self._update_balances(
                     event=event,
                     current_balances=current_balances,
+                    dust_threshold=dust_threshold,
             )) is not None:
                 break
 
@@ -1057,6 +1066,7 @@ class HistoricalBalancesManager:
     def _update_balances(
             event: HistoryEvent,
             current_balances: dict[Asset, FVal],
+            dust_threshold: FVal,
     ) -> tuple[str | int | None, str | None] | None:
         """Updates current balances for a history event, checking for negative balances.
         Zero balance assets are removed to avoid accumulating empty entries.
@@ -1071,13 +1081,27 @@ class HistoricalBalancesManager:
             return None
 
         if direction == EventDirection.IN:
-            current_balances[event.asset] += event.amount
+            current_balances[event.asset] = current_balances.get(event.asset, ZERO) + event.amount
         else:
-            if current_balances[event.asset] - event.amount < ZERO:
+            raw_new_balance = current_balances.get(event.asset, ZERO) - event.amount
+            new_balance, clamped = clamp_dust_negative_balance(
+                balance=raw_new_balance,
+                threshold=dust_threshold,
+            )
+            if clamped:
+                log.debug(
+                    'Clamping dust negative balance %s to 0 for %s at event %s (threshold=%s)',
+                    raw_new_balance,
+                    event.asset.identifier,
+                    event.identifier,
+                    dust_threshold,
+                )
+            if new_balance < ZERO:
                 return event.identifier, event.group_identifier
 
-            current_balances[event.asset] -= event.amount
-            if current_balances[event.asset] == ZERO:
-                del current_balances[event.asset]
+            if new_balance == ZERO:
+                current_balances.pop(event.asset, None)
+            else:
+                current_balances[event.asset] = new_balance
 
         return None

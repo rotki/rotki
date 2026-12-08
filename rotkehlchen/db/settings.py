@@ -86,6 +86,7 @@ DEFAULT_ASSET_MOVEMENT_AMOUNT_TOLERANCE: Final = FVal('0.005')
 DEFAULT_ASSET_MOVEMENT_TIME_RANGE: Final = HOUR_IN_SECONDS * 20
 DEFAULT_BRIDGE_MATCH_AMOUNT_TOLERANCE: Final = FVal('0.01')  # bridge relayer/bonder fees are larger than exchange withdrawal dust  # noqa: E501
 DEFAULT_BRIDGE_MATCH_TIME_RANGE: Final = HOUR_IN_SECONDS * 4
+DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD: Final = FVal('1e-18')
 DEFAULT_AUTO_CREATE_PROFIT_EVENTS: Final = False
 DEFAULT_USE_ASSET_COLLECTIONS_IN_COST_BASIS: Final = True
 DEFAULT_INTERNAL_TXS_TO_REPULL: Final = 100
@@ -175,6 +176,7 @@ STRING_KEYS_REMOVE_IF_EMPTY: Final = frozenset({
 FVAL_KEYS: Final = (
     'asset_movement_amount_tolerance',
     'bridge_match_amount_tolerance',
+    'negative_balance_dust_threshold',
 )
 
 UPDATE_TYPES_VERSIONS: Final = {x.serialize() for x in UpdateType}
@@ -228,6 +230,7 @@ CachedDBSettingsFieldNames = Literal[
     'asset_movement_time_range',
     'bridge_match_amount_tolerance',
     'bridge_match_time_range',
+    'negative_balance_dust_threshold',
     'suppress_missing_key_msg_services',
     'auto_create_profit_events',
     'use_asset_collections_in_cost_basis',
@@ -312,6 +315,7 @@ class DBSettings:
     asset_movement_time_range: int = DEFAULT_ASSET_MOVEMENT_TIME_RANGE
     bridge_match_amount_tolerance: FVal = DEFAULT_BRIDGE_MATCH_AMOUNT_TOLERANCE
     bridge_match_time_range: int = DEFAULT_BRIDGE_MATCH_TIME_RANGE
+    negative_balance_dust_threshold: FVal = DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD
     suppress_missing_key_msg_services: list[ExternalService] = field(default_factory=list)
     auto_create_profit_events: bool = DEFAULT_AUTO_CREATE_PROFIT_EVENTS
     use_asset_collections_in_cost_basis: bool = DEFAULT_USE_ASSET_COLLECTIONS_IN_COST_BASIS
@@ -399,6 +403,7 @@ class ModifiableDBSettings(NamedTuple):
     asset_movement_time_range: int | None = None
     bridge_match_amount_tolerance: FVal | None = None
     bridge_match_time_range: int | None = None
+    negative_balance_dust_threshold: FVal | None = None
     suppress_missing_key_msg_services: list[ExternalService] | None = None
     auto_create_profit_events: bool | None = None
     use_asset_collections_in_cost_basis: bool | None = None

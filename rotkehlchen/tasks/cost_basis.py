@@ -48,6 +48,7 @@ from rotkehlchen.api.websockets.typedefs import (
     ProgressUpdateSubType,
     WSMessageType,
 )
+from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
@@ -448,6 +449,20 @@ class _CostBasisPass:
         """Record a `MISSING_COST_BASIS` issue candidate for uncovered spend/transfer units."""
         uncovered = requested_amount - covered_amount
         if uncovered <= ZERO:
+            return
+        if is_dust_shortfall(
+            amount=uncovered,
+            threshold=self.settings.negative_balance_dust_threshold,
+        ):
+            log.debug(
+                'Ignoring dust missing cost-basis shortfall',
+                event_identifier=event.identifier,
+                bucket=bucket,
+                requested_amount=requested_amount,
+                covered_amount=covered_amount,
+                uncovered_amount=uncovered,
+                threshold=self.settings.negative_balance_dust_threshold,
+            )
             return
         assert event.identifier is not None
         self.record_issue(

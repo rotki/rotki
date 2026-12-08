@@ -1,4 +1,6 @@
+import { type BigNumber, bigNumberify } from '@rotki/common';
 import { z, type ZodType } from 'zod';
+import { parseNumericInput } from '@/modules/core/common/data/bignumbers';
 
 /**
  * The setting controls hold exactly one field, and both the baked schemas here and any schema a
@@ -37,6 +39,24 @@ export interface NumberSettingRules {
     between?: string;
   };
 }
+
+export interface DecimalSettingRules {
+  required?: boolean;
+  min?: string | number;
+  max?: string | number;
+  maxDecimalPlaces?: number;
+  /** See `TextSettingRules.messages`. `between` is used when both bounds are given and `messages.between` is provided. */
+  messages: {
+    required?: string;
+    invalid?: string;
+    min?: string;
+    max?: string;
+    between?: string;
+    maxDecimalPlaces?: string;
+  };
+}
+
+const SIGNED_DECIMAL_PATTERN = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 /** Vuelidate treats a whitespace-only string as empty; keep that so nothing changes under the user. */
 function isBlank(value: string): boolean {
@@ -112,5 +132,84 @@ export function numberSettingField(rules: NumberSettingRules): ZodType<string> {
 export function numberSettingSchema(rules: NumberSettingRules): ZodType {
   return z.object({
     value: numberSettingField(rules),
+  });
+}
+
+/** Detects BigNumber underflow to zero for inputs with extreme negative exponents (e.g. `1e-1000000000`). */
+function hasNonZeroMantissa(trimmed: string): boolean {
+  const mantissa = trimmed.split(/[eE]/, 1)[0] ?? '';
+  return /[1-9]/.test(mantissa);
+}
+
+function isBelowMin(parsed: BigNumber, trimmed: string, min: string | number): boolean {
+  const minValue = bigNumberify(min);
+  return parsed.isLessThan(minValue) || (minValue.isZero() && trimmed.startsWith('-'));
+}
+
+function decimalRangeMessage(
+  parsed: BigNumber,
+  trimmed: string,
+  rules: DecimalSettingRules,
+): string | undefined {
+  const { max, messages, min } = rules;
+  const belowMin = min !== undefined && isBelowMin(parsed, trimmed, min);
+  const aboveMax = max !== undefined && parsed.isGreaterThan(bigNumberify(max));
+  if (!belowMin && !aboveMax)
+    return undefined;
+
+  if (min !== undefined && max !== undefined && messages.between !== undefined)
+    return messages.between;
+
+  return belowMin ? messages.min : messages.max;
+}
+
+function decimalPrecisionMessage(
+  parsed: BigNumber,
+  trimmed: string,
+  rules: DecimalSettingRules,
+): string | undefined {
+  const underflowed = parsed.isZero() && hasNonZeroMantissa(trimmed);
+  const { maxDecimalPlaces, messages } = rules;
+  if (maxDecimalPlaces === undefined)
+    return underflowed ? messages.invalid : undefined;
+
+  const decimalPlaces = parsed.decimalPlaces();
+  return underflowed || decimalPlaces === null || decimalPlaces > maxDecimalPlaces
+    ? messages.maxDecimalPlaces
+    : undefined;
+}
+
+/**
+ * Validates a decimal setting without IEEE-754 float coercion, preserving arbitrary precision
+ * (e.g. `0.000000000000000001` or `1e-18`).
+ */
+function decimalSettingField(rules: DecimalSettingRules): ZodType<string> {
+  const { messages, required = true } = rules;
+
+  return z.string().superRefine((value, ctx) => {
+    if (isBlank(value)) {
+      if (required)
+        ctx.addIssue({ code: 'custom', message: messages.required });
+
+      return;
+    }
+
+    const trimmed = value.trim();
+    const parsed = SIGNED_DECIMAL_PATTERN.test(trimmed) ? parseNumericInput(trimmed) : undefined;
+    if (parsed === undefined) {
+      ctx.addIssue({ code: 'custom', message: messages.invalid });
+      return;
+    }
+
+    const message = decimalRangeMessage(parsed, trimmed, rules)
+      ?? decimalPrecisionMessage(parsed, trimmed, rules);
+    if (message !== undefined)
+      ctx.addIssue({ code: 'custom', message });
+  });
+}
+
+export function decimalSettingSchema(rules: DecimalSettingRules): ZodType {
+  return z.object({
+    value: decimalSettingField(rules),
   });
 }

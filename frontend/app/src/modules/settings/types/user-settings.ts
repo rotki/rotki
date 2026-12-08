@@ -124,6 +124,7 @@ export type BaseAccountingSettings = z.infer<typeof BaseAccountingSettings>;
 const AccountingSettings = z.object({
   ...BaseAccountingSettings.shape,
   costBasisMethod: CostBasisMethodEnum.default(CostBasisMethod.FIFO),
+  negativeBalanceDustThreshold: z.string().default(Defaults.NEGATIVE_BALANCE_DUST_THRESHOLD),
   pnlCsvHaveSummary: z.boolean(),
   pnlCsvWithFormulas: z.boolean(),
 });
@@ -162,6 +163,7 @@ function getAccountingSettings(settings: UserSettings): AccountingSettings {
     includeCrypto2crypto: settings.includeCrypto2crypto,
     includeFeesInCostBasis: settings.includeFeesInCostBasis,
     includeGasCosts: settings.includeGasCosts,
+    negativeBalanceDustThreshold: settings.negativeBalanceDustThreshold,
     pnlCsvHaveSummary: settings.pnlCsvHaveSummary,
     pnlCsvWithFormulas: settings.pnlCsvWithFormulas,
     taxfreeAfterPeriod: settings.taxfreeAfterPeriod,

@@ -84,6 +84,31 @@ MAX_REMEDIATION_ATTEMPTS: Final = 20
 """How many remediation attempts a data issue keeps. They are a diagnostic timeline, not an
 audit log, and unbounded growth would bloat every read of the issue."""
 
+CEX_ONCHAIN_MATCHING: Final = 'cex_onchain_matching'
+ATTRIBUTION_REPROCESSING_PENDING: Final = 'reprocessing_pending'
+ATTRIBUTIONS_KEEPING_VERIFICATION_PENDING: Final = frozenset({'timeout', 'strategy_failed'})
+"""Attributions of attempts that end without concluding a pending verification."""
+
+
+def get_pending_remediation_verification(attempts: Sequence[Any]) -> dict[str, Any] | None:
+    """Return the unsettled `reprocessing_pending` attempt if an issue still owes verification.
+
+    Matching records it in the transaction that creates the links, so it survives a run that
+    is cancelled or crashes before the verification. It stays owed through operational
+    failures and is settled by any other attempt of this strategy: a verification outcome,
+    or a later trial of the matcher.
+    """
+    pending: dict[str, Any] | None = None
+    for attempt in attempts:
+        if attempt.get('strategy') != CEX_ONCHAIN_MATCHING:
+            continue
+        if attempt.get('attribution') == ATTRIBUTION_REPROCESSING_PENDING:
+            pending = attempt
+        elif attempt.get('attribution') not in ATTRIBUTIONS_KEEPING_VERIFICATION_PENDING:
+            pending = None
+    return pending
+
+
 MANUAL_RESOLVE_DISPOSITIONS: Final[dict[str, IssueKind]] = {
     'confirm_zero_basis': IssueKind.MISSING_COST_BASIS,
     'dismiss_as_standalone': IssueKind.INCOMPLETE_SWAP,
@@ -491,7 +516,8 @@ class DataIssuesManager:
 
         sources_clause, sources = _source_states_clause(IssueState.RESOLVED)
         select_query = (
-            'SELECT id, location, location_label, protocol, asset, event_identifier '
+            'SELECT id, location, location_label, protocol, asset, event_identifier, '
+            'auto_remediation_attempts_json '
             f'FROM data_issues WHERE kind = ? AND {sources_clause}'
         )
         if kind == IssueKind.INVALID_EVENT_AMOUNT:
@@ -515,16 +541,24 @@ class DataIssuesManager:
         with self.db.user_write() as write_cursor:
             ids_to_resolve = [
                 issue_id
-                for issue_id, location, location_label, protocol, asset, event_id in (
-                    write_cursor.execute(select_query, select_bindings)
-                )
+                for (
+                    issue_id,
+                    location,
+                    location_label,
+                    protocol,
+                    asset,
+                    event_id,
+                    attempts_json,
+                ) in write_cursor.execute(select_query, select_bindings)
                 if (
-                    (still_active_keys is not None and (
-                        location, location_label, protocol, asset, event_id,
-                    ) not in still_active_keys) or
-                    (still_active_keys is None and still_active_ids is not None and (
-                        event_id not in still_active_ids
-                    ))
+                    get_pending_remediation_verification(json.loads(attempts_json)) is None and (
+                        (still_active_keys is not None and (
+                            location, location_label, protocol, asset, event_id,
+                        ) not in still_active_keys) or
+                        (still_active_keys is None and still_active_ids is not None and (
+                            event_id not in still_active_ids
+                        ))
+                    )
                 )
             ]
             for chunk, placeholders in get_query_chunks(data=ids_to_resolve):

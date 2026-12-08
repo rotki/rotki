@@ -206,6 +206,7 @@
     "asset_movement_time_range": 3600,
     "bridge_match_amount_tolerance": "0.01",
     "bridge_match_time_range": 14400,
+    "negative_balance_dust_threshold": "0.000000000000000001",
     "suppress_missing_key_msg_services": [],
     "use_asset_collections_in_cost_basis": true,
     "internal_txs_to_repull": 20,

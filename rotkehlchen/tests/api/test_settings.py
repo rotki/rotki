@@ -245,7 +245,11 @@ def test_set_settings(rotkehlchen_api_server: APIServer) -> None:
             value = ';'
         elif setting == 'events_processing_frequency':
             value = HOUR_IN_SECONDS
-        elif setting in ('asset_movement_amount_tolerance', 'bridge_match_amount_tolerance'):
+        elif setting in (
+            'asset_movement_amount_tolerance',
+            'bridge_match_amount_tolerance',
+            'negative_balance_dust_threshold',
+        ):
             value = '0.0001'
         elif setting in ('asset_movement_time_range', 'bridge_match_time_range'):
             value = HOUR_IN_SECONDS * 2
@@ -1147,3 +1151,57 @@ def test_disabling_eth2_queries_preserves_enabled_validators(
                 blockchain=chain.serialize(),
             ),),
         ).fetchone() == (('1',) if expected_pubkeys else None)
+
+
+def test_negative_balance_dust_threshold_setting(rotkehlchen_api_server: APIServer) -> None:
+    """Validate negative_balance_dust_threshold bounds, serialization, and stale marking."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    settings_url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+
+    response = requests.get(settings_url)
+    assert_proper_response(response)
+    assert response.json()['result']['negative_balance_dust_threshold'] == '0.000000000000000001'
+
+    for invalid_value in (
+        '-1',
+        '-0.000000000000000001',
+        '1.000000000000000001',
+        '2',
+        '1e1000000',
+        '1e-79',
+        '2.5e-78',
+        '1e-999999',
+        f"0.{'1' * 79}",
+        'NaN',
+        'Infinity',
+        '-Infinity',
+        'invalid',
+    ):
+        response = requests.put(
+            settings_url,
+            json={'settings': {'negative_balance_dust_threshold': invalid_value}},
+        )
+        assert_error_response(response=response, status_code=HTTPStatus.BAD_REQUEST)
+
+    for raw_value, expected in (
+        ('0', '0'),
+        ('0e-999999', '0'),
+        ('1', '1'),
+        ('1e-8', '0.00000001'),
+        ('1e-18', '0.000000000000000001'),
+        ('2.5e-76', f"0.{'0' * 75}25"),
+        ('1e-78', f"0.{'0' * 77}1"),
+        ('0.000000000000000001', '0.000000000000000001'),
+    ):
+        response = requests.put(
+            settings_url,
+            json={'settings': {'negative_balance_dust_threshold': raw_value}},
+        )
+        assert_proper_response(response)
+        assert response.json()['result']['negative_balance_dust_threshold'] == expected
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT value FROM key_value_cache WHERE name=?',
+            ('stale_balances_from_ts',),
+        ).fetchone() == ('0',)

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
 from rotkehlchen.accounting.types import MissingAcquisition, MissingPrice
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_WETH
 from rotkehlchen.errors.misc import AccountingError
@@ -294,20 +295,36 @@ class BaseCostBasisMethod(ABC):
 
         is_complete = True
         if remaining_sold_amount != ZERO:
-            # if we still have sold amount but no acquisitions to satisfy it then we only
-            # found acquisitions to partially satisfy the sell
-            adjusted_amount = spending_amount - taxfree_amount
-            missing_acquisitions.append(
-                MissingAcquisition(
-                    originating_event_id=originating_event_id,
+            if is_dust_shortfall(
+                amount=remaining_sold_amount,
+                threshold=settings.negative_balance_dust_threshold,
+            ):
+                log.debug(
+                    'Ignoring dust cost-basis shortfall during spend calculation',
                     asset=spending_asset,
-                    time=timestamp,
-                    found_amount=taxable_amount + taxfree_amount,
-                    missing_amount=remaining_sold_amount,
-                ),
-            )
-            taxable_amount = adjusted_amount
-            is_complete = False
+                    timestamp=timestamp,
+                    spending_amount=spending_amount,
+                    shortfall=remaining_sold_amount,
+                    threshold=settings.negative_balance_dust_threshold,
+                )
+                if not (taxable_amount == ZERO and taxfree_amount > ZERO):
+                    taxable_amount = spending_amount - taxfree_amount
+                remaining_sold_amount = ZERO
+            else:
+                # if we still have sold amount but no acquisitions to satisfy it then we only
+                # found acquisitions to partially satisfy the sell
+                adjusted_amount = spending_amount - taxfree_amount
+                missing_acquisitions.append(
+                    MissingAcquisition(
+                        originating_event_id=originating_event_id,
+                        asset=spending_asset,
+                        time=timestamp,
+                        found_amount=taxable_amount + taxfree_amount,
+                        missing_amount=remaining_sold_amount,
+                    ),
+                )
+                taxable_amount = adjusted_amount
+                is_complete = False
 
         return CostBasisInfo(
             taxable_amount=taxable_amount,
@@ -445,6 +462,24 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
     ) -> CostBasisInfo:
         """Calculates the cost basis of the spend using the average cost basis method."""
         if self.current_amount == ZERO:
+            if is_dust_shortfall(
+                amount=spending_amount,
+                threshold=settings.negative_balance_dust_threshold,
+            ):
+                log.debug(
+                    'Ignoring dust cost-basis shortfall during ACB spend calculation',
+                    asset=spending_asset,
+                    timestamp=timestamp,
+                    shortfall=spending_amount,
+                    threshold=settings.negative_balance_dust_threshold,
+                )
+                return CostBasisInfo(
+                    taxable_amount=spending_amount,
+                    taxable_bought_cost=ZERO,
+                    taxfree_bought_cost=ZERO,
+                    matched_acquisitions=[],
+                    is_complete=True,
+                )
             missing_acquisitions.append(
                 MissingAcquisition(
                     originating_event_id=originating_event_id,
@@ -742,15 +777,29 @@ class CostBasisCalculator(CustomizableDateMixin):
             acquisition.remaining_amount = ZERO
 
         if remaining != ZERO and not out_asset.is_fiat():
-            self.missing_acquisitions.append(
-                MissingAcquisition(
-                    originating_event_id=None,
-                    asset=out_asset,
-                    time=timestamp,
-                    found_amount=out_amount - remaining,
-                    missing_amount=remaining,
-                ),
-            )
+            if is_dust_shortfall(
+                amount=remaining,
+                threshold=self.settings.negative_balance_dust_threshold,
+            ):
+                log.debug(
+                    'Ignoring dust cost-basis shortfall during basis transfer',
+                    out_asset=out_asset,
+                    in_asset=in_asset,
+                    timestamp=timestamp,
+                    out_amount=out_amount,
+                    shortfall=remaining,
+                    threshold=self.settings.negative_balance_dust_threshold,
+                )
+            else:
+                self.missing_acquisitions.append(
+                    MissingAcquisition(
+                        originating_event_id=None,
+                        asset=out_asset,
+                        time=timestamp,
+                        found_amount=out_amount - remaining,
+                        missing_amount=remaining,
+                    ),
+                )
 
         transferred_in_amount = ZERO
         for lot_amount, lot_rate, lot_timestamp, lot_index in lots_to_transfer:
@@ -783,6 +832,18 @@ class CostBasisCalculator(CustomizableDateMixin):
         """
         asset_events = self.get_events(asset)
         if len(asset_events.acquisitions_manager) == 0:
+            if is_dust_shortfall(
+                amount=amount,
+                threshold=self.settings.negative_balance_dust_threshold,
+            ):
+                log.debug(
+                    'Ignoring dust cost-basis shortfall during asset reduction',
+                    asset=asset,
+                    timestamp=timestamp,
+                    shortfall=amount,
+                    threshold=self.settings.negative_balance_dust_threshold,
+                )
+                return True
             return False
 
         remaining_amount = amount
@@ -805,6 +866,19 @@ class CostBasisCalculator(CustomizableDateMixin):
             )
 
         if remaining_amount != ZERO:
+            if is_dust_shortfall(
+                amount=remaining_amount,
+                threshold=self.settings.negative_balance_dust_threshold,
+            ):
+                log.debug(
+                    'Ignoring dust cost-basis shortfall during asset reduction',
+                    asset=asset,
+                    timestamp=timestamp,
+                    amount=amount,
+                    shortfall=remaining_amount,
+                    threshold=self.settings.negative_balance_dust_threshold,
+                )
+                return True
             if not asset.is_fiat():
                 self.missing_acquisitions.append(
                     MissingAcquisition(

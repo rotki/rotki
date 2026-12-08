@@ -51,6 +51,8 @@ export const Defaults = {
   DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY: 3600,
   DEFAULT_INTERNAL_TXS_TO_REPULL: 20,
   KSM_RPC_ENDPOINT: 'http://localhost:9933',
+  /** Mirrors `DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD` in the backend; change both together. */
+  NEGATIVE_BALANCE_DUST_THRESHOLD: '0.000000000000000001',
 } as const;
 
 export const TRADE_LOCATION_EXTERNAL = 'external';

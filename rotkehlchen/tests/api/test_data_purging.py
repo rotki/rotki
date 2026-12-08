@@ -645,7 +645,10 @@ def test_purge_module_data(rotkehlchen_api_server: APIServer) -> None:
                 assert cursor.execute('SELECT COUNT(*) FROM cowswap_orders').fetchone()[0] == (1 if before else 0)  # noqa: E501
             if not name or name == 'gnosis_pay':
                 assert cursor.execute('SELECT COUNT(*) FROM gnosispay_data').fetchone()[0] == (1 if before else 0)  # noqa: E501
-                assert cursor.execute('SELECT COUNT(*) FROM key_value_cache').fetchone()[0] == (1 if before else 0)  # noqa: E501
+                assert cursor.execute(
+                    'SELECT COUNT(*) FROM key_value_cache WHERE name=?',
+                    (DBCacheStatic.LAST_GNOSISPAY_QUERY_TS.value,),
+                ).fetchone()[0] == (1 if before else 0)
 
     populate_data()
     check_data(name=None, before=True)

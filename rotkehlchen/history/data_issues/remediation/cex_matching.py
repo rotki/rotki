@@ -17,7 +17,12 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_checks import balances_match
 from rotkehlchen.history.data_issues.bucket_state import BucketKey, make_bucket_key
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind, IssueState
-from rotkehlchen.history.data_issues.manager import DataIssuesManager
+from rotkehlchen.history.data_issues.manager import (
+    ATTRIBUTION_REPROCESSING_PENDING,
+    CEX_ONCHAIN_MATCHING,
+    DataIssuesManager,
+    get_pending_remediation_verification,
+)
 from rotkehlchen.history.data_issues.remediation.base import (
     BaseRemediationStrategy,
     RemediationOutcome,
@@ -54,16 +59,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
-CEX_ONCHAIN_MATCHING: Final = 'cex_onchain_matching'
 CEX_ONCHAIN_MATCHING_TIMEOUT: Final = 300
 """Seconds one issue's matching may take. Each candidate movement runs the matcher's candidate
 search, and the matches and the attempt owing their verification commit together, so a cut-off
 attempt leaves nothing behind and would time out again on every later run."""
 ATTRIBUTION_MATCHED_DEPOSIT: Final = 'matched_to_cex_deposit'
 ATTRIBUTION_MATCHED_WITHDRAWAL: Final = 'matched_to_cex_withdrawal'
-ATTRIBUTION_REPROCESSING_PENDING: Final = 'reprocessing_pending'
-ATTRIBUTIONS_KEEPING_VERIFICATION_PENDING: Final = frozenset({'timeout', 'strategy_failed'})
-"""Attributions of attempts that end without concluding a pending verification."""
 TRIAL_SNAPSHOT_KEYS: Final = (
     'amount_tolerance',
     'time_range',
@@ -93,22 +94,8 @@ def _get_issue_window(issue: DataIssue, time_range: int) -> tuple[TimestampMS, T
 
 
 def get_pending_verification(issue: DataIssue) -> dict[str, Any] | None:
-    """The attempt recording this strategy's matches whose balance verification is still owed.
-
-    Matching records it in the transaction that creates the links, so it survives a run that
-    is cancelled or crashes before the verification. It stays owed through operational
-    failures and is settled by any other attempt of this strategy: a verification outcome,
-    or a later trial of the matcher.
-    """
-    pending: dict[str, Any] | None = None
-    for attempt in issue.auto_remediation_attempts:
-        if attempt.get('strategy') != CEX_ONCHAIN_MATCHING:
-            continue
-        if attempt.get('attribution') == ATTRIBUTION_REPROCESSING_PENDING:
-            pending = attempt
-        elif attempt.get('attribution') not in ATTRIBUTIONS_KEEPING_VERIFICATION_PENDING:
-            pending = None
-    return pending
+    """The attempt recording this strategy's matches whose balance verification is still owed."""
+    return get_pending_remediation_verification(issue.auto_remediation_attempts)
 
 
 def _movement_may_explain_issue(

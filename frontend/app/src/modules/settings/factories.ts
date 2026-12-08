@@ -59,6 +59,7 @@ export function defaultAccountingSettings(): AccountingSettings {
     includeCrypto2crypto: true,
     includeFeesInCostBasis: false,
     includeGasCosts: true,
+    negativeBalanceDustThreshold: Defaults.NEGATIVE_BALANCE_DUST_THRESHOLD,
     pnlCsvHaveSummary: false,
     pnlCsvWithFormulas: true,
     taxfreeAfterPeriod: null,

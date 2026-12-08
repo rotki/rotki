@@ -75,6 +75,7 @@ function createSettingsResponse(overrides: Record<string, unknown> = {}): Action
       asset_movement_time_range: 3600,
       suppress_missing_key_msg_services: [],
       auto_create_profit_events: false,
+      negative_balance_dust_threshold: '0.000000000000000001',
       ...overrides,
     },
     message: '',
@@ -124,6 +125,7 @@ describe('composables/api/settings/settings-api', () => {
       expect(result.general.mainCurrency).toBeDefined();
       expect(result.other.havePremium).toBe(false);
       expect(result.accounting.includeCrypto2crypto).toBe(true);
+      expect(result.accounting.negativeBalanceDustThreshold).toBe('0.000000000000000001');
     });
 
     it('should keep chain-keyed settings keyed by the chain id', async () => {
@@ -200,6 +202,30 @@ describe('composables/api/settings/settings-api', () => {
       const result = await setSettings({ mainCurrency: 'GBP' });
 
       expect(result.general.uiFloatingPrecision).toBe(4);
+    });
+
+    it('should round-trip negativeBalanceDustThreshold as a string without float precision loss', async () => {
+      let capturedBody: unknown = null;
+
+      server.use(
+        http.put(`${backendUrl}/api/1/settings`, async ({ request }) => {
+          capturedBody = JSON.parse(await request.text());
+          return HttpResponse.json(createSettingsResponse({
+            negative_balance_dust_threshold: '0.000000000000000001',
+          }));
+        }),
+      );
+
+      const result = await useSettingsApi().setSettings({
+        negativeBalanceDustThreshold: '0.000000000000000001',
+      });
+
+      expect(capturedBody).toStrictEqual({
+        settings: {
+          negative_balance_dust_threshold: '0.000000000000000001',
+        },
+      });
+      expect(result.accounting.negativeBalanceDustThreshold).toBe('0.000000000000000001');
     });
 
     it('should keep chain-keyed settings keyed by the chain id', async () => {
