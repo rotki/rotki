@@ -2,6 +2,7 @@ import type { RouteLocationRaw } from 'vue-router';
 import { type MessageKey, msg } from '@/message-key';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
+import { formatUtcMonth } from '@/modules/history/pnl/pnl-period';
 import { type PnlBreakdownRow, type PnlBreakdowns, PnlEventCategory } from '@/modules/history/pnl/types';
 
 export const PnlBreakdownTab = {
@@ -124,11 +125,6 @@ export const CATEGORY_META: Record<PnlEventCategory, CategoryMeta> = {
 };
 
 const MONTH_KEY_PATTERN = /^(\d{4})-(\d{2})$/;
-const UTC_MONTH_FORMATTER = new Intl.DateTimeFormat('en', {
-  month: 'long',
-  timeZone: 'UTC',
-  year: 'numeric',
-});
 
 export const BREAKDOWN_PAGINATION_THRESHOLD = 25;
 
@@ -184,12 +180,16 @@ function parseMonthUtcRange(monthKey: string): { end: number; start: number } | 
 /**
  * Formats a `YYYY-MM` UTC key as a readable month label (e.g. `January 2025`), falling back to the raw key.
  */
-export function formatMonthKey(monthKey: string): string {
+export function formatMonthKey(monthKey: string, locale?: string): string {
   const range = parseMonthUtcRange(monthKey);
   if (!range)
     return monthKey;
 
-  return UTC_MONTH_FORMATTER.format(new Date(range.start * 1000));
+  return formatUtcMonth(new Date(range.start * 1000), {
+    locale,
+    month: 'long',
+    year: 'numeric',
+  });
 }
 
 export interface CostBasisEventsRouteOptions {

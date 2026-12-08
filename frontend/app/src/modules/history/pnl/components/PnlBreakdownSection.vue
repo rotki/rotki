@@ -8,6 +8,7 @@ import {
   RuiChip,
   RuiDataTable,
   RuiIcon,
+  RuiMenuSelect,
   RuiTab,
   RuiTabs,
   type TablePaginationData,
@@ -41,6 +42,11 @@ interface DisplayBreakdownRow extends PnlBreakdownRow {
   sortLabel: string;
 }
 
+interface TabSelectOption {
+  label: string;
+  tab: PnlBreakdownTab;
+}
+
 const { breakdowns, fromTimestamp, profitCurrency, totals, toTimestamp } = defineProps<{
   breakdowns: PnlBreakdowns;
   profitCurrency: string;
@@ -49,7 +55,10 @@ const { breakdowns, fromTimestamp, profitCurrency, totals, toTimestamp } = defin
   toTimestamp?: number;
 }>();
 
-const { t } = useI18n({ useScope: 'global' });
+const LABEL_COL_PADDING = 'px-2.5 2xl:px-4';
+const DATA_COL_PADDING = 'px-2 2xl:px-3';
+
+const { locale, t } = useI18n({ useScope: 'global' });
 const { getAssetInfo } = useAssetInfoRetrieval();
 const { getLocationData } = useLocations();
 
@@ -102,13 +111,33 @@ const tablePagination = computed<TablePaginationData>({
 const periodEventsRoute = computed<RouteLocationRaw>(() =>
   buildCostBasisEventsRoute({ fromTimestamp, toTimestamp }));
 
+const tabSelectOptions = computed<TabSelectOption[]>(() =>
+  BREAKDOWN_TABS.map(entry => ({
+    label: t(entry.tabLabelKey),
+    tab: entry.tab,
+  })));
+
 const cols = computed<DataTableColumn<DisplayBreakdownRow>[]>(() => {
   const base: DataTableColumn<DisplayBreakdownRow>[] = [
-    { class: 'min-w-48', key: 'sortLabel', label: t(get(activeTabConfig).columnLabelKey), sortable: true },
-    { align: 'end', class: 'whitespace-nowrap', key: 'numEvents', label: t('common.events'), sortable: true },
+    {
+      cellClass: LABEL_COL_PADDING,
+      class: `${LABEL_COL_PADDING} min-w-36`,
+      key: 'sortLabel',
+      label: t(get(activeTabConfig).columnLabelKey),
+      sortable: true,
+    },
+    {
+      align: 'end',
+      cellClass: `${DATA_COL_PADDING} whitespace-nowrap`,
+      class: DATA_COL_PADDING,
+      key: 'numEvents',
+      label: t('common.events'),
+      sortable: true,
+    },
     ...MONEY_COLUMNS.map<DataTableColumn<DisplayBreakdownRow>>(column => ({
       align: 'end',
-      class: 'whitespace-nowrap',
+      cellClass: `${DATA_COL_PADDING} whitespace-nowrap`,
+      class: DATA_COL_PADDING,
       key: column.rowKey,
       label: t(column.labelKey),
       sortable: true,
@@ -118,7 +147,8 @@ const cols = computed<DataTableColumn<DisplayBreakdownRow>[]>(() => {
   if (get(showInspectColumn)) {
     base.push({
       align: 'end',
-      class: 'whitespace-nowrap w-px',
+      cellClass: `${DATA_COL_PADDING} whitespace-nowrap w-px`,
+      class: `${DATA_COL_PADDING} w-px`,
       key: 'inspect',
       label: t('history.pnl.breakdown.columns.inspect'),
     });
@@ -129,6 +159,10 @@ const cols = computed<DataTableColumn<DisplayBreakdownRow>[]>(() => {
 
 function categoryTitle(key: string): string {
   return isPnlEventCategory(key) ? t(CATEGORY_META[key].titleKey) : toHumanReadable(key, 'sentence');
+}
+
+function monthLabel(rowKey: string): string {
+  return formatMonthKey(rowKey, get(locale));
 }
 
 function resolveSortLabel(rowKey: string): string {
@@ -174,7 +208,7 @@ watch(() => breakdowns, resetPaginationPage);
   >
     <TableFrame>
       <template #toolbar>
-        <div class="flex flex-1 flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-1 min-w-0 flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-3">
             <h2 class="text-base font-semibold text-rui-text">
               {{ t('history.pnl.breakdown.title') }}
@@ -192,7 +226,7 @@ watch(() => breakdowns, resetPaginationPage);
               />
             </RouterLink>
           </div>
-          <div class="flex flex-wrap items-center gap-3">
+          <div class="flex w-full min-w-0 flex-wrap items-center gap-3 sm:w-auto sm:max-w-full">
             <span
               v-if="isAssetSearchActive"
               class="text-xs text-rui-text-secondary tabular-nums whitespace-nowrap"
@@ -205,21 +239,35 @@ watch(() => breakdowns, resetPaginationPage);
               v-model="assetSearch"
               data-testid="pnl-breakdown-asset-search"
             />
-            <RuiTabs
-              v-model="activeTab"
-              variant="segmented"
-              color="primary"
-              data-testid="pnl-breakdown-tabs"
-            >
-              <RuiTab
-                v-for="entry in BREAKDOWN_TABS"
-                :key="entry.tab"
-                :value="entry.tab"
-                :data-testid="entry.testId"
+            <div class="w-full sm:hidden">
+              <RuiMenuSelect
+                v-model="activeTab"
+                :options="tabSelectOptions"
+                key-attr="tab"
+                text-attr="label"
+                dense
+                details="hidden"
+                :aria-label="t('history.pnl.breakdown.title')"
+                data-testid="pnl-breakdown-tab-select"
+              />
+            </div>
+            <div class="hidden max-w-full sm:block">
+              <RuiTabs
+                v-model="activeTab"
+                variant="segmented"
+                color="primary"
+                data-testid="pnl-breakdown-tabs"
               >
-                {{ t(entry.tabLabelKey) }}
-              </RuiTab>
-            </RuiTabs>
+                <RuiTab
+                  v-for="entry in BREAKDOWN_TABS"
+                  :key="entry.tab"
+                  :value="entry.tab"
+                  :data-testid="entry.testId"
+                >
+                  {{ t(entry.tabLabelKey) }}
+                </RuiTab>
+              </RuiTabs>
+            </div>
           </div>
         </div>
       </template>
@@ -241,12 +289,12 @@ watch(() => breakdowns, resetPaginationPage);
               v-if="activeTab === PnlBreakdownTab.CATEGORY"
               class="flex flex-col min-w-0"
             >
-              <span class="text-sm font-medium text-rui-text truncate">
+              <span class="text-sm font-medium text-rui-text">
                 {{ categoryTitle(row.key) }}
               </span>
               <span
                 v-if="isPnlEventCategory(row.key)"
-                class="text-xs text-rui-text-secondary truncate"
+                class="text-xs text-rui-text-secondary"
               >
                 {{ t(CATEGORY_META[row.key].descriptionKey) }}
               </span>
@@ -268,11 +316,11 @@ watch(() => breakdowns, resetPaginationPage);
               v-else
               class="flex flex-col min-w-0"
             >
-              <span class="text-sm font-medium text-rui-text truncate">
-                {{ formatMonthKey(row.key) }}
+              <span class="text-sm font-medium text-rui-text">
+                {{ monthLabel(row.key) }}
               </span>
               <span
-                v-if="formatMonthKey(row.key) !== row.key"
+                v-if="monthLabel(row.key) !== row.key"
                 class="text-xs text-rui-text-secondary tabular-nums"
                 data-testid="pnl-breakdown-month-raw-key"
               >
@@ -346,12 +394,14 @@ watch(() => breakdowns, resetPaginationPage);
           >
             <td
               class="text-rui-text"
+              :class="LABEL_COL_PADDING"
               data-testid="pnl-breakdown-total-label"
             >
               {{ isPartialView ? t('history.pnl.breakdown.period_total') : t('common.total') }}
             </td>
             <td
-              class="text-right tabular-nums text-rui-text"
+              class="text-right tabular-nums whitespace-nowrap text-rui-text"
+              :class="DATA_COL_PADDING"
               data-testid="pnl-breakdown-total-events"
             >
               {{ totals.numEvents }}
@@ -359,7 +409,8 @@ watch(() => breakdowns, resetPaginationPage);
             <td
               v-for="column in MONEY_COLUMNS"
               :key="column.rowKey"
-              class="text-right"
+              class="text-right whitespace-nowrap"
+              :class="DATA_COL_PADDING"
               :data-testid="column.footerTestId"
             >
               <FiatDisplay
@@ -370,7 +421,10 @@ watch(() => breakdowns, resetPaginationPage);
                 :class="{ 'font-medium': column.bold }"
               />
             </td>
-            <td v-if="showInspectColumn" />
+            <td
+              v-if="showInspectColumn"
+              :class="DATA_COL_PADDING"
+            />
           </tr>
         </template>
       </RuiDataTable>

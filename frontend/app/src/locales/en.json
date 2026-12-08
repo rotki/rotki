@@ -5019,8 +5019,7 @@
         "accounting_settings": "Accounting settings",
         "recalculate": "Recalculate",
         "recalculate_confirm_message": "This clears all materialized cost basis records and recalculates PnL from your history events. Depending on your history size, this may take a few minutes.",
-        "recalculate_confirm_title": "Recalculate cost basis?",
-        "recalculate_tooltip": "Clear materialized cost basis data and recalculate PnL from history events."
+        "recalculate_confirm_title": "Recalculate cost basis?"
       },
       "breakdown": {
         "categories": {
@@ -5119,12 +5118,14 @@
         "fees_short": "Fees",
         "income_short": "Income",
         "lots_consumed": "{count} lot consumed | {count} lots consumed",
+        "missing_basis_count": "{count} missing cost basis",
         "open_issues_count": "{count} open issue | {count} open issues",
         "proceeds_short": "Proceeds",
         "taxable_pnl": "Taxable realized PnL",
         "taxfree_disabled": "Tax-free period disabled",
+        "taxfree_long_term_lots": "({count} long-term lot) | ({count} long-term lots)",
         "taxfree_pnl": "Tax-free realized PnL",
-        "taxfree_threshold": "Held > {days} days ({count} long-term lot) | Held > {days} days ({count} long-term lots)",
+        "taxfree_threshold": "Held > {days} days",
         "total_pnl": "Total realized PnL",
         "unpriced_count": "{count} unpriced"
       },
@@ -5161,10 +5162,11 @@
           "event_override": "Event override",
           "protocol": "Protocol"
         },
+        "settings_subtitle": "Accounting settings currently applied to this summary",
         "summary": "{rules} · {overrides}",
         "summary_overrides": "1 event override | {count} event overrides",
         "summary_rules": "1 rule | {count} rules",
-        "title": "Applied Accounting Rules",
+        "title": "Applied accounting rules",
         "treatment": {
           "cost_basis_pnl": "Cost basis PnL",
           "entire_spend": "Entire spend",
@@ -6107,7 +6109,7 @@
     "history_sub": {
       "data_issues": "Data Issues",
       "events": "Events",
-      "pnl": "PnL Report"
+      "pnl": "Realized PnL"
     },
     "import_data": "Import Data",
     "location_manager": "Location manager",

@@ -83,10 +83,10 @@ const assetHighlights = computed<AssetHighlightRow[]>(() => [
     />
 
     <section
-      class="flex flex-col gap-4 rounded-rui-card border border-rui-divider bg-rui-surface p-4"
+      class="flex flex-col gap-4 rounded-rui-card border border-rui-divider bg-rui-surface p-4 self-start"
       data-testid="pnl-key-insights"
     >
-      <h2 class="text-sm font-semibold text-rui-text">
+      <h2 class="text-base font-semibold text-rui-text">
         {{ t('history.pnl.insights.title') }}
       </h2>
 

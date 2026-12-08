@@ -2,8 +2,6 @@ import type { LocationQuery, LocationQueryRaw } from 'vue-router';
 import type { PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 
-export const UTC_MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
-
 export const ALL_TIME_YEAR = 'all-time';
 
 export const CUSTOM_YEAR = 'custom';
@@ -29,6 +27,13 @@ const QUARTER_MONTH_BOUNDS: Record<Quarter, { endMonth: number; startMonth: numb
   [Quarter.Q4]: { endMonth: 11, startMonth: 9 },
 };
 
+const APP_LOCALE_TO_BCP47: Readonly<Record<string, string>> = {
+  cn: 'zh',
+  gr: 'el',
+};
+
+const UTC_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
+
 export interface UtcPeriodBounds {
   fromTimestamp: number;
   toTimestamp: number;
@@ -41,9 +46,69 @@ export interface PnlPeriodState {
   year: string;
 }
 
-function formatUtcBound(unixSeconds: number, boundary: 'start' | 'end'): string {
+export interface UtcMonthFormatOptions {
+  locale?: string;
+  month?: 'long' | 'short';
+  year?: '2-digit' | 'numeric';
+}
+
+function normalizeIntlLocale(locale?: string): string {
+  const trimmed = locale?.trim();
+  if (!trimmed)
+    return 'en';
+  return APP_LOCALE_TO_BCP47[trimmed.toLowerCase()] ?? trimmed;
+}
+
+function getUtcFormatter(
+  locale: string | undefined,
+  cacheKey: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const tag = normalizeIntlLocale(locale);
+  const fullKey = `${tag}|${cacheKey}`;
+  const cached = UTC_FORMATTER_CACHE.get(fullKey);
+  if (cached)
+    return cached;
+
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat(tag, { ...options, timeZone: 'UTC' });
+  }
+  catch {
+    formatter = new Intl.DateTimeFormat('en', { ...options, timeZone: 'UTC' });
+  }
+  UTC_FORMATTER_CACHE.set(fullKey, formatter);
+  return formatter;
+}
+
+/**
+ * Formats a UTC calendar date with an abbreviated month (e.g. `Jan 1, 2025` in `en`),
+ * falling back to `'en'` when `locale` is omitted, empty, or unrecognized.
+ */
+export function formatUtcDate(date: Date, locale?: string): string {
+  return getUtcFormatter(locale, 'date', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  }).format(date);
+}
+
+/**
+ * Formats a UTC month label (optionally including year) using the active locale,
+ * falling back to `'en'` when `locale` is omitted, empty, or unrecognized.
+ */
+export function formatUtcMonth(date: Date, options: UtcMonthFormatOptions = {}): string {
+  const month = options.month ?? 'short';
+  const year = options.year;
+  return getUtcFormatter(options.locale, `month:${month}:${year ?? ''}`, {
+    month,
+    ...(year ? { year } : {}),
+  }).format(date);
+}
+
+function formatUtcBound(unixSeconds: number, boundary: 'start' | 'end', locale?: string): string {
   const date = new Date(unixSeconds * 1000);
-  const datePart = `${UTC_MONTH_SHORT[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()}`;
+  const datePart = formatUtcDate(date, locale);
   const hh = date.getUTCHours();
   const mm = date.getUTCMinutes();
   const ss = date.getUTCSeconds();
@@ -179,12 +244,16 @@ export function resolvePeriodFilter(
  * Non-day-boundary custom timestamps include UTC time (`HH:MM` or `HH:MM:SS`) so local-time
  * custom picker selections remain unambiguous against the UTC label.
  */
-export function formatUtcRangeLabel(fromTimestamp?: number, toTimestamp?: number): string | null {
+export function formatUtcRangeLabel(
+  fromTimestamp?: number,
+  toTimestamp?: number,
+  locale?: string,
+): string | null {
   if (fromTimestamp === undefined && toTimestamp === undefined)
     return null;
 
-  const startLabel = fromTimestamp !== undefined ? formatUtcBound(fromTimestamp, 'start') : '…';
-  const endLabel = toTimestamp !== undefined ? formatUtcBound(toTimestamp, 'end') : '…';
+  const startLabel = fromTimestamp !== undefined ? formatUtcBound(fromTimestamp, 'start', locale) : '…';
+  const endLabel = toTimestamp !== undefined ? formatUtcBound(toTimestamp, 'end', locale) : '…';
   return `${startLabel} – ${endLabel} · UTC`;
 }
 

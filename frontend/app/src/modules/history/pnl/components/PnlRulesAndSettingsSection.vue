@@ -24,6 +24,7 @@ import CounterpartyDisplay from '@/modules/shell/components/display/Counterparty
 
 const {
   appliedRules,
+  hasRealizedEvents = true,
   periodKey,
   profitCurrency,
   rulesAttributionComplete,
@@ -32,6 +33,7 @@ const {
 } = defineProps<{
   settings: PnlCostBasisSettings;
   appliedRules: PnlAppliedRule[];
+  hasRealizedEvents?: boolean;
   periodKey: string;
   rulesAttributionComplete: boolean;
   unruledEventsCount: number;
@@ -156,6 +158,7 @@ watch(
   >
     <AccountingSettingsDisplay
       :accounting-settings="displaySettings"
+      :subtitle="t('history.pnl.rules.settings_subtitle')"
       test-id-prefix="pnl-setting"
       data-testid="pnl-calculation-settings"
     >
@@ -174,48 +177,51 @@ watch(
       </template>
     </AccountingSettingsDisplay>
 
-    <TableFrame data-testid="pnl-applied-rules-card">
+    <TableFrame
+      v-if="appliedRules.length > 0"
+      data-testid="pnl-applied-rules-card"
+    >
       <template #toolbar>
         <div class="flex flex-1 flex-wrap items-center justify-between gap-3">
-          <button
-            type="button"
-            class="flex items-center gap-2 text-left cursor-pointer min-w-0"
-            :aria-expanded="isRulesExpanded"
-            data-testid="pnl-rules-toggle"
-            @click="toggleRules()"
-          >
-            <RuiIcon
-              name="lu-chevron-down"
-              size="18"
-              class="shrink-0 text-rui-text-secondary transition-transform"
-              :class="{ '-rotate-90': !isRulesExpanded }"
-            />
-            <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
-              <h2 class="text-base font-semibold text-rui-text">
-                {{ t('history.pnl.rules.title') }}
-              </h2>
-              <span
-                class="text-xs text-rui-text-secondary tabular-nums"
-                data-testid="pnl-rules-summary"
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+            <h2 class="text-base font-semibold text-rui-text">
+              <button
+                type="button"
+                class="inline-flex items-center gap-2 text-left cursor-pointer"
+                :aria-expanded="isRulesExpanded"
+                data-testid="pnl-rules-toggle"
+                @click="toggleRules()"
               >
-                {{ rulesSummary }}
-              </span>
-              <span
-                v-if="unruledEventsCount > 0"
-                class="text-xs text-rui-warning"
-                data-testid="pnl-rules-unruled-note"
-              >
-                {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}
-              </span>
-              <span
-                v-if="!rulesAttributionComplete"
-                class="text-xs text-rui-warning"
-                data-testid="pnl-rules-incomplete-note"
-              >
-                {{ t('history.pnl.rules.attribution_incomplete_note') }}
-              </span>
-            </div>
-          </button>
+                <RuiIcon
+                  name="lu-chevron-down"
+                  size="18"
+                  class="shrink-0 text-rui-text-secondary transition-transform"
+                  :class="{ '-rotate-90': !isRulesExpanded }"
+                />
+                <span>{{ t('history.pnl.rules.title') }}</span>
+              </button>
+            </h2>
+            <span
+              class="text-xs text-rui-text-secondary tabular-nums"
+              data-testid="pnl-rules-summary"
+            >
+              {{ rulesSummary }}
+            </span>
+            <span
+              v-if="unruledEventsCount > 0"
+              class="text-xs text-rui-warning"
+              data-testid="pnl-rules-unruled-note"
+            >
+              {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}
+            </span>
+            <span
+              v-if="!rulesAttributionComplete"
+              class="text-xs text-rui-warning"
+              data-testid="pnl-rules-incomplete-note"
+            >
+              {{ t('history.pnl.rules.attribution_incomplete_note') }}
+            </span>
+          </div>
 
           <RuiTabs
             v-if="isRulesExpanded"
@@ -345,5 +351,35 @@ watch(
         </template>
       </RuiDataTable>
     </TableFrame>
+
+    <div
+      v-else-if="hasRealizedEvents"
+      class="flex flex-wrap items-baseline gap-x-2 gap-y-1 rounded-rui-card border border-rui-divider bg-rui-surface px-4 py-3"
+      data-testid="pnl-applied-rules-empty"
+    >
+      <h2 class="text-base font-semibold text-rui-text">
+        {{ t('history.pnl.rules.title') }}
+      </h2>
+      <span
+        class="text-sm text-rui-text-secondary"
+        data-testid="pnl-rules-empty"
+      >
+        {{ t('history.pnl.rules.empty') }}
+      </span>
+      <span
+        v-if="unruledEventsCount > 0"
+        class="text-xs text-rui-warning"
+        data-testid="pnl-rules-unruled-note"
+      >
+        {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}
+      </span>
+      <span
+        v-if="!rulesAttributionComplete"
+        class="text-xs text-rui-warning"
+        data-testid="pnl-rules-incomplete-note"
+      >
+        {{ t('history.pnl.rules.attribution_incomplete_note') }}
+      </span>
+    </div>
   </div>
 </template>

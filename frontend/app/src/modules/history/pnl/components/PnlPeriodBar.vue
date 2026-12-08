@@ -107,6 +107,7 @@ function selectOlderYear(selectedYear: string): void {
             v-for="item in recentYears"
             :key="item"
             :model-value="item"
+            :aria-pressed="year === item"
             :data-testid="`pnl-year-${item}`"
           >
             {{ item }}
@@ -140,6 +141,7 @@ function selectOlderYear(selectedYear: string): void {
               :key="olderYear"
               variant="list"
               size="sm"
+              :aria-pressed="year === olderYear"
               :data-testid="`pnl-older-year-${olderYear}`"
               @click="selectOlderYear(olderYear)"
             >
@@ -157,12 +159,14 @@ function selectOlderYear(selectedYear: string): void {
         >
           <RuiButton
             :model-value="ALL_TIME_YEAR"
+            :aria-pressed="isAllTime"
             data-testid="pnl-period-all-time"
           >
             {{ t('history.pnl.period.all_time') }}
           </RuiButton>
           <RuiButton
             :model-value="CUSTOM_YEAR"
+            :aria-pressed="isCustom"
             data-testid="pnl-period-custom"
           >
             {{ t('history.pnl.period.custom') }}
@@ -183,6 +187,7 @@ function selectOlderYear(selectedYear: string): void {
             :key="sub.id"
             :model-value="sub.id"
             :disabled="sub.disabled"
+            :aria-pressed="quarter === sub.id"
             :data-testid="`pnl-quarter-${sub.id.toLowerCase()}`"
           >
             {{ sub.label }}

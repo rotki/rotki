@@ -13,13 +13,19 @@ import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssueRemediationStore } from '@/modules/history/data-issues/use-data-issue-remediation-store';
 import { useDataIssuesInboxStore } from '@/modules/history/data-issues/use-data-issues-inbox-store';
-import { ALL_TIME_YEAR, CUSTOM_YEAR, CustomRangeError, getQuarterUtcBounds } from '@/modules/history/pnl/pnl-period';
+import { ALL_TIME_YEAR, CUSTOM_YEAR, CustomRangeError, formatUtcRangeLabel, getQuarterUtcBounds } from '@/modules/history/pnl/pnl-period';
 import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
+const { mockLocale } = await vi.hoisted(async () => {
+  const { ref } = await import('vue');
+  return { mockLocale: ref<string>('') };
+});
+
 const fetchPnlSummary = vi.fn<(filter?: PnlSummaryFilter, signal?: AbortSignal) => Promise<PnlReportSummary>>();
+const refreshSummary = vi.fn<() => Promise<void>>();
 const triggerProcessing = vi.fn<() => Promise<boolean>>();
 const triggerCostBasisReprocessing = vi.fn<() => Promise<boolean>>();
 const mockRoute = reactive<{ query: LocationQuery }>({ query: {} });
@@ -34,9 +40,20 @@ const routerReplace = vi.fn<(location: { query?: LocationQueryRaw }) => Promise<
   mockRoute.query = next;
 });
 
+vi.mock('vue-i18n', async () => {
+  const { mockT } = await import('@test/i18n');
+  return {
+    useI18n: (): { locale: typeof mockLocale; t: typeof mockT; te: typeof mockT } => ({ locale: mockLocale, t: mockT, te: mockT }),
+  };
+});
+
 vi.mock('vue-router', () => ({
   useRoute: (): typeof mockRoute => mockRoute,
   useRouter: (): { replace: typeof routerReplace } => ({ replace: routerReplace }),
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
+  useDataIssuesSummary: (): { refreshSummary: typeof refreshSummary } => ({ refreshSummary }),
 }));
 
 vi.mock('@/modules/history/pnl/use-pnl-report-api', () => ({
@@ -66,10 +83,12 @@ describe('usePnlReport', () => {
 
   beforeEach(() => {
     setActivePinia(createPinia());
+    set(mockLocale, '');
     unmount = undefined;
     mockRoute.query = {};
     routerReplace.mockClear();
     fetchPnlSummary.mockReset().mockResolvedValue(makePnlSummary());
+    refreshSummary.mockReset().mockResolvedValue(undefined);
     triggerProcessing.mockReset().mockResolvedValue(true);
     triggerCostBasisReprocessing.mockReset().mockResolvedValue(true);
   });
@@ -318,6 +337,7 @@ describe('usePnlReport', () => {
     const report = setup('2025');
     await flushPromises();
     expect(get(report.summary)?.health.stale).toBe(true);
+    expect(refreshSummary).not.toHaveBeenCalled();
 
     await report.reprocessCostBasis();
     expect(triggerCostBasisReprocessing).toHaveBeenCalledTimes(1);
@@ -326,23 +346,27 @@ describe('usePnlReport', () => {
     await nextTick();
     await flushPromises();
     expect(fetchPnlSummary).toHaveBeenCalledTimes(2);
+    expect(refreshSummary).toHaveBeenCalledTimes(1);
     expect(get(report.summary)?.health.stale).toBe(false);
 
     useDataIssueRemediationStore().notifyRemediationCompleted();
     await nextTick();
     await flushPromises();
     expect(fetchPnlSummary).toHaveBeenCalledTimes(3);
+    expect(refreshSummary).toHaveBeenCalledTimes(2);
 
     useDataIssuesInboxStore().notifyIssuesChanged();
     await nextTick();
     await flushPromises();
     expect(fetchPnlSummary).toHaveBeenCalledTimes(4);
+    expect(refreshSummary).toHaveBeenCalledTimes(3);
 
     const settingsRepo = useSettingsRepo();
     settingsRepo.general = { ...settingsRepo.general, mainCurrency: new Currency('Euro', 'EUR', '€') };
     await nextTick();
     await flushPromises();
     expect(fetchPnlSummary).toHaveBeenCalledTimes(5);
+    expect(refreshSummary).toHaveBeenCalledTimes(3);
     expect(get(report.summary)?.profitCurrency).toBe('EUR');
   });
 
@@ -394,5 +418,17 @@ describe('usePnlReport', () => {
 
     expect(get(report.summary)?.profitCurrency).toBe('EUR');
     expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2023, Quarter.ALL));
+  });
+
+  it('should format utcRangeLabel using the active i18n locale', async () => {
+    const report = setup('2025');
+    await flushPromises();
+    const bounds = getQuarterUtcBounds(2025, Quarter.ALL);
+
+    expect(get(report.utcRangeLabel)).toBe(formatUtcRangeLabel(bounds.fromTimestamp, bounds.toTimestamp, 'en'));
+
+    set(mockLocale, 'de');
+    expect(get(report.utcRangeLabel)).toBe(formatUtcRangeLabel(bounds.fromTimestamp, bounds.toTimestamp, 'de'));
+    expect(get(report.utcRangeLabel)).not.toBe('Jan 1, 2025 – Dec 31, 2025 · UTC');
   });
 });

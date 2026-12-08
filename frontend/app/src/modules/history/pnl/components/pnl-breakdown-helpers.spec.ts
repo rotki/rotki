@@ -39,9 +39,11 @@ describe('pnl-breakdown-helpers', () => {
     expect(filterAssetBreakdownRows(rows, 'unknown', resolveAsset)).toEqual([]);
   });
 
-  it('should format valid YYYY-MM UTC keys and fall back to raw key for invalid values', () => {
+  it('should format valid YYYY-MM UTC keys in the active locale and fall back to raw key for invalid values', () => {
     expect(formatMonthKey('2025-02')).toBe('February 2025');
     expect(formatMonthKey('2024-12')).toBe('December 2024');
+    expect(formatMonthKey('2025-02', 'de')).toBe('Februar 2025'); // spellchecker:disable-line
+    expect(formatMonthKey('2025-02', 'fr')).toBe('février 2025');
     expect(formatMonthKey('2025-00')).toBe('2025-00');
     expect(formatMonthKey('2025-13')).toBe('2025-13');
     expect(formatMonthKey('invalid')).toBe('invalid');

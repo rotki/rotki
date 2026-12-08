@@ -123,4 +123,27 @@ describe('pnl period bar', () => {
       'history.pnl.period.start_in_future',
     ]);
   });
+
+  it('should expose aria-pressed on the active year, quarter, and range mode buttons', () => {
+    const yearView = mountBar({ quarter: Quarter.Q2, year: '2025' });
+    expect(yearView.get('[data-testid="pnl-year-2025"]').attributes('aria-pressed')).toBe('true');
+    expect(yearView.get('[data-testid="pnl-year-2024"]').attributes('aria-pressed')).toBe('false');
+    expect(yearView.get('[data-testid="pnl-period-all-time"]').attributes('aria-pressed')).toBe('false');
+    expect(yearView.get('[data-testid="pnl-period-custom"]').attributes('aria-pressed')).toBe('false');
+    expect(yearView.get('[data-testid="pnl-quarter-q2"]').attributes('aria-pressed')).toBe('true');
+    expect(yearView.get('[data-testid="pnl-quarter-all"]').attributes('aria-pressed')).toBe('false');
+
+    const olderView = mountBar({ year: '2019' });
+    expect(olderView.get('[data-testid="pnl-year-2025"]').attributes('aria-pressed')).toBe('false');
+    expect(olderView.get('[data-testid="pnl-older-year-2019"]').attributes('aria-pressed')).toBe('true');
+    expect(olderView.get('[data-testid="pnl-older-year-2018"]').attributes('aria-pressed')).toBe('false');
+
+    const allTimeView = mountBar({ utcRangeLabel: null, year: ALL_TIME_YEAR });
+    expect(allTimeView.get('[data-testid="pnl-period-all-time"]').attributes('aria-pressed')).toBe('true');
+    expect(allTimeView.get('[data-testid="pnl-period-custom"]').attributes('aria-pressed')).toBe('false');
+
+    const customView = mountBar({ year: CUSTOM_YEAR });
+    expect(customView.get('[data-testid="pnl-period-custom"]').attributes('aria-pressed')).toBe('true');
+    expect(customView.get('[data-testid="pnl-period-all-time"]').attributes('aria-pressed')).toBe('false');
+  });
 });

@@ -97,9 +97,12 @@ describe('pnl insights row', () => {
     expect(wrapper.emitted('select-year')).toEqual([['2024']]);
   });
 
-  it('should render top gainer, largest loss, net fee PnL, and taxable split when tax-free PnL is non-zero', () => {
+  it('should render top gainer, largest loss, net fee PnL, and taxable split with aligned compact card layout', () => {
     const wrapper = mountRow();
 
+    const keyInsights = wrapper.get('[data-testid="pnl-key-insights"]');
+    expect(keyInsights.classes()).toContain('self-start');
+    expect(keyInsights.get('h2').classes()).toContain('text-base');
     expect(wrapper.get('[data-testid="pnl-insight-top-gainer"]').text()).toContain('USDC');
     expect(wrapper.get('[data-testid="pnl-insight-top-gainer"]').text()).toContain('400');
     expect(wrapper.get('[data-testid="pnl-insight-largest-loss"]').text()).toContain('SOL');
@@ -133,7 +136,7 @@ describe('pnl insights row', () => {
     expect(wrapper.get('[data-testid="pnl-insight-largest-loss"] [data-testid="pnl-insight-asset-chip"]').classes()).toContain('blur');
   });
 
-  it('should render dashes for missing highlights and show taxable split only for same-sign non-zero tax-free PnL', () => {
+  it('should render dashes for missing highlights and show taxable split only for positive tax-free gains', () => {
     const emptyWrapper = mountRow({
       insights: { largestLoss: null, netFeePnl: Zero, topGainer: null },
       totals: { ...baseTotals, taxfreePnl: Zero },
@@ -147,9 +150,19 @@ describe('pnl insights row', () => {
     });
     expect(oppositeWrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(false);
 
+    const taxfreeOnlyLossWrapper = mountRow({
+      totals: { ...baseTotals, taxablePnl: Zero, taxfreePnl: BigNumber('-60'), totalPnl: BigNumber('-60') },
+    });
+    expect(taxfreeOnlyLossWrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(false);
+
     const bothNegativeWrapper = mountRow({
       totals: { ...baseTotals, taxablePnl: BigNumber('-300'), taxfreePnl: BigNumber('-100'), totalPnl: BigNumber('-400') },
     });
-    expect(bothNegativeWrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(true);
+    expect(bothNegativeWrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(false);
+
+    const taxfreeOnlyGainWrapper = mountRow({
+      totals: { ...baseTotals, taxablePnl: Zero, taxfreePnl: BigNumber('100'), totalPnl: BigNumber('100') },
+    });
+    expect(taxfreeOnlyGainWrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(true);
   });
 });

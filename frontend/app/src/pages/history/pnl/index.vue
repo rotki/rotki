@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { RuiAlert, RuiButton, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
+import { RuiAlert, RuiButton, RuiIcon, RuiProgress } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
@@ -16,7 +16,7 @@ import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRule
 import { isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
-import ConfirmDialog from '@/modules/shell/components/dialogs/ConfirmDialog.vue';
+import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
@@ -35,8 +35,6 @@ definePage({
 });
 
 const { t } = useI18n({ useScope: 'global' });
-
-const showRecalculateConfirm = ref<boolean>(false);
 
 const {
   customRangeError,
@@ -92,23 +90,21 @@ const emptyEventsRoute = computed<ReturnType<typeof buildCostBasisEventsRoute>>(
     toTimestamp: get(loadedFilter)?.toTimestamp,
   }));
 
+const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props']['question']>(() => ({
+  confirmLabel: t('history.pnl.actions.recalculate'),
+  message: t('history.pnl.actions.recalculate_confirm_message'),
+  title: t('history.pnl.actions.recalculate_confirm_title'),
+  tone: 'warning',
+}));
+
 function selectYear(selectedYear: string): void {
   set(modelQuarter, Quarter.ALL);
   set(modelYear, selectedYear);
 }
 
-function openRecalculateConfirm(): void {
-  set(showRecalculateConfirm, true);
-}
-
-function closeRecalculateConfirm(): void {
-  set(showRecalculateConfirm, false);
-}
-
 async function confirmRecalculate(): Promise<void> {
   if (get(isProcessing))
     return;
-  set(showRecalculateConfirm, false);
   await reprocessCostBasis();
 }
 </script>
@@ -136,18 +132,17 @@ async function confirmRecalculate(): Promise<void> {
         </RuiButton>
       </RouterLink>
 
-      <RuiTooltip
-        :open-delay="200"
-        :class-names="{ tooltip: 'max-w-64' }"
-        data-testid="pnl-recalculate-tooltip"
+      <ConfirmPopover
+        :question="recalculateQuestion"
+        @confirm="confirmRecalculate()"
       >
-        <template #activator>
+        <template #activator="{ attrs }">
           <RuiButton
             variant="outlined"
             :loading="isProcessing"
             :disabled="isProcessing"
             data-testid="pnl-recalculate-button"
-            @click="openRecalculateConfirm()"
+            v-bind="attrs"
           >
             <template #prepend>
               <RuiIcon
@@ -158,8 +153,7 @@ async function confirmRecalculate(): Promise<void> {
             {{ t('history.pnl.actions.recalculate') }}
           </RuiButton>
         </template>
-        {{ t('history.pnl.actions.recalculate_tooltip') }}
-      </RuiTooltip>
+      </ConfirmPopover>
     </template>
 
     <div class="flex flex-col gap-4">
@@ -214,135 +208,129 @@ async function confirmRecalculate(): Promise<void> {
         />
       </div>
 
-      <RuiProgress
-        v-if="loading && summary && !isInvalidCustomRange"
-        variant="indeterminate"
-        color="primary"
-        data-testid="pnl-report-reloading"
-      />
-
-      <PnlHealthAlerts
-        :health="hideReportContent ? undefined : summary?.health"
-        :has-realized-events="!hideReportContent && showReportSections"
-        :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
-        :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"
-        :processing-state="processingState"
-        :processing-failure="processingFailure"
-        :from-timestamp="loadedFilter?.fromTimestamp"
-        :to-timestamp="loadedFilter?.toTimestamp"
-        @process-now="processNow()"
-      />
-
-      <div
-        v-if="summary && !hideReportContent"
-        class="flex flex-col gap-4 transition-opacity"
-        :class="{ 'opacity-60 pointer-events-none': loading }"
-        :aria-busy="loading"
-        data-testid="pnl-report-content"
-      >
+      <div class="relative flex flex-col gap-4">
         <div
-          v-if="isEmptyPeriod"
-          class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
-          data-testid="pnl-empty-state"
+          v-if="loading && summary && !isInvalidCustomRange"
+          class="pointer-events-none absolute inset-x-0 -top-2.5 z-10"
+          data-testid="pnl-report-reloading"
         >
-          <RuiIcon
-            name="lu-file-spreadsheet"
-            size="32"
-            class="text-rui-text-secondary"
+          <RuiProgress
+            variant="indeterminate"
+            color="primary"
           />
-          <h2 class="text-base font-semibold text-rui-text">
-            {{ t('history.pnl.empty.title') }}
-          </h2>
-          <p class="max-w-md text-sm text-rui-text-secondary">
-            {{ t('history.pnl.empty.description') }}
-          </p>
-          <p
-            v-if="summary.unruledEventsCount > 0"
-            class="max-w-md text-sm text-rui-warning"
-            data-testid="pnl-empty-unruled-note"
-          >
-            {{ t('history.pnl.empty.unruled_note', { count: summary.unruledEventsCount }, summary.unruledEventsCount) }}
-          </p>
-          <RouterLink
-            :to="emptyEventsRoute"
-            class="mt-1 inline-flex items-center gap-1 text-sm font-medium text-rui-primary hover:underline"
-            data-testid="pnl-empty-inspect-events"
-          >
-            {{ t('history.pnl.empty.inspect_events') }}
-            <RuiIcon
-              name="lu-arrow-up-right"
-              size="16"
-            />
-          </RouterLink>
         </div>
 
-        <div
-          v-else-if="isStaleEmptyPeriod"
-          class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
-          data-testid="pnl-stale-empty-state"
-        >
-          <RuiIcon
-            name="lu-refresh-cw"
-            size="32"
-            class="text-rui-text-secondary"
-          />
-          <h2 class="text-base font-semibold text-rui-text">
-            {{ t('history.pnl.empty.stale_title') }}
-          </h2>
-          <p class="max-w-md text-sm text-rui-text-secondary">
-            {{ t('history.pnl.empty.stale_description') }}
-          </p>
-        </div>
-
-        <template v-else-if="showReportSections">
-          <PnlKpiCards
-            :totals="summary.totals"
-            :profit-currency="summary.profitCurrency"
-            :taxfree-after-period="summary.settings.taxfreeAfterPeriod"
-            :open-data-issues-total="summary.health.openDataIssues.total"
-          />
-
-          <PnlInsightsRow
-            :by-month="summary.breakdowns.byMonth"
-            :insights="summary.insights"
-            :totals="summary.totals"
-            :profit-currency="summary.profitCurrency"
-            :from-timestamp="loadedFilter?.fromTimestamp"
-            :to-timestamp="loadedFilter?.toTimestamp"
-            @select-year="selectYear($event)"
-          />
-
-          <PnlBreakdownSection
-            :breakdowns="summary.breakdowns"
-            :totals="summary.totals"
-            :profit-currency="summary.profitCurrency"
-            :from-timestamp="loadedFilter?.fromTimestamp"
-            :to-timestamp="loadedFilter?.toTimestamp"
-          />
-        </template>
-
-        <PnlRulesAndSettingsSection
-          :settings="summary.settings"
-          :applied-rules="summary.appliedRules"
-          :rules-attribution-complete="summary.rulesAttributionComplete"
-          :unruled-events-count="summary.unruledEventsCount"
-          :profit-currency="summary.profitCurrency"
-          :period-key="loadedPeriodKey"
+        <PnlHealthAlerts
+          :health="hideReportContent ? undefined : summary?.health"
+          :has-realized-events="!hideReportContent && showReportSections"
+          :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
+          :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"
+          :processing-state="processingState"
+          :processing-failure="processingFailure"
+          :from-timestamp="loadedFilter?.fromTimestamp"
+          :to-timestamp="loadedFilter?.toTimestamp"
+          @process-now="processNow()"
         />
+
+        <div
+          v-if="summary && !hideReportContent"
+          class="flex flex-col gap-4 transition-opacity"
+          :class="{ 'opacity-60 pointer-events-none': loading }"
+          :aria-busy="loading"
+          data-testid="pnl-report-content"
+        >
+          <div
+            v-if="isEmptyPeriod"
+            class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
+            data-testid="pnl-empty-state"
+          >
+            <RuiIcon
+              name="lu-file-spreadsheet"
+              size="32"
+              class="text-rui-text-secondary"
+            />
+            <h2 class="text-base font-semibold text-rui-text">
+              {{ t('history.pnl.empty.title') }}
+            </h2>
+            <p class="max-w-md text-sm text-rui-text-secondary">
+              {{ t('history.pnl.empty.description') }}
+            </p>
+            <p
+              v-if="summary.unruledEventsCount > 0"
+              class="max-w-md text-sm text-rui-warning"
+              data-testid="pnl-empty-unruled-note"
+            >
+              {{ t('history.pnl.empty.unruled_note', { count: summary.unruledEventsCount }, summary.unruledEventsCount) }}
+            </p>
+            <RouterLink
+              :to="emptyEventsRoute"
+              class="mt-1 inline-flex items-center gap-1 text-sm font-medium text-rui-primary hover:underline"
+              data-testid="pnl-empty-inspect-events"
+            >
+              {{ t('history.pnl.empty.inspect_events') }}
+              <RuiIcon
+                name="lu-arrow-up-right"
+                size="16"
+              />
+            </RouterLink>
+          </div>
+
+          <div
+            v-else-if="isStaleEmptyPeriod"
+            class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
+            data-testid="pnl-stale-empty-state"
+          >
+            <RuiIcon
+              name="lu-refresh-cw"
+              size="32"
+              class="text-rui-text-secondary"
+            />
+            <h2 class="text-base font-semibold text-rui-text">
+              {{ t('history.pnl.empty.stale_title') }}
+            </h2>
+            <p class="max-w-md text-sm text-rui-text-secondary">
+              {{ t('history.pnl.empty.stale_description') }}
+            </p>
+          </div>
+
+          <template v-else-if="showReportSections">
+            <PnlKpiCards
+              :totals="summary.totals"
+              :profit-currency="summary.profitCurrency"
+              :taxfree-after-period="summary.settings.taxfreeAfterPeriod"
+              :open-data-issues="summary.health.openDataIssues"
+            />
+
+            <PnlInsightsRow
+              :by-month="summary.breakdowns.byMonth"
+              :insights="summary.insights"
+              :totals="summary.totals"
+              :profit-currency="summary.profitCurrency"
+              :from-timestamp="loadedFilter?.fromTimestamp"
+              :to-timestamp="loadedFilter?.toTimestamp"
+              @select-year="selectYear($event)"
+            />
+
+            <PnlBreakdownSection
+              :breakdowns="summary.breakdowns"
+              :totals="summary.totals"
+              :profit-currency="summary.profitCurrency"
+              :from-timestamp="loadedFilter?.fromTimestamp"
+              :to-timestamp="loadedFilter?.toTimestamp"
+            />
+          </template>
+
+          <PnlRulesAndSettingsSection
+            :settings="summary.settings"
+            :applied-rules="summary.appliedRules"
+            :has-realized-events="showReportSections"
+            :rules-attribution-complete="summary.rulesAttributionComplete"
+            :unruled-events-count="summary.unruledEventsCount"
+            :profit-currency="summary.profitCurrency"
+            :period-key="loadedPeriodKey"
+          />
+        </div>
       </div>
     </div>
-
-    <ConfirmDialog
-      :display="showRecalculateConfirm"
-      :title="t('history.pnl.actions.recalculate_confirm_title')"
-      :message="t('history.pnl.actions.recalculate_confirm_message')"
-      :primary-action="t('history.pnl.actions.recalculate')"
-      confirm-type="warning"
-      :disabled="isProcessing"
-      :loading="isProcessing"
-      data-testid="pnl-recalculate-confirm-dialog"
-      @confirm="confirmRecalculate()"
-      @cancel="closeRecalculateConfirm()"
-    />
   </TablePageLayout>
 </template>

@@ -10,7 +10,7 @@ import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-f
 import { dataIssuesRoute as buildDataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
-import { isStaleAfterPeriod, UTC_MONTH_SHORT } from '@/modules/history/pnl/pnl-period';
+import { formatUtcDate, isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 const {
@@ -37,7 +37,7 @@ const emit = defineEmits<{
   'process-now': [];
 }>();
 
-const { t } = useI18n({ useScope: 'global' });
+const { locale, t } = useI18n({ useScope: 'global' });
 const { kindLabel } = useDataIssuesFormat();
 
 const isStale = computed<boolean>(() => Boolean(health?.stale));
@@ -47,8 +47,7 @@ const unprocessedFromDate = computed<string | null>(() => {
   const ts = health?.unprocessedFromTs;
   if (ts === null || ts === undefined || !Number.isFinite(ts) || ts <= 0)
     return null;
-  const date = new Date(ts);
-  return `${UTC_MONTH_SHORT[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()} · UTC`;
+  return `${formatUtcDate(new Date(ts), get(locale))} · UTC`;
 });
 
 const staleAfterPeriod = computed<boolean>(() =>

@@ -1,13 +1,34 @@
 import { BigNumber } from '@rotki/common';
+import { RuiMenuSelect } from '@rotki/ui-library';
 import { makePnlBreakdownRow, makePnlTotals } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
-import { assert, describe, expect, it, vi } from 'vitest';
+import { set } from '@vueuse/shared';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
+import { PnlBreakdownTab } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import PnlBreakdownSection from '@/modules/history/pnl/components/PnlBreakdownSection.vue';
 import { type PnlBreakdowns, PnlEventCategory } from '@/modules/history/pnl/types';
 import { createRuiPlugin } from '@/plugins/rui';
+
+const { localeRef, mockT } = await vi.hoisted(async () => {
+  const { ref } = await import('vue');
+  const { mockT: echoT } = await import('@test/i18n');
+  return {
+    localeRef: ref<string>(''),
+    mockT: echoT,
+  };
+});
+
+vi.mock('vue-i18n', () => ({
+  createI18n: (): object => ({}),
+  useI18n: (): { locale: typeof localeRef; t: typeof mockT; te: typeof mockT } => ({
+    locale: localeRef,
+    t: mockT,
+    te: mockT,
+  }),
+}));
 
 vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
   useAssetInfoRetrieval: (): { getAssetInfo: (id: string) => { name?: string; symbol?: string } | undefined } => ({
@@ -142,6 +163,10 @@ function mountSection(props: Partial<InstanceType<typeof PnlBreakdownSection>['$
 }
 
 describe('pnlBreakdownSection', () => {
+  beforeEach(() => {
+    set(localeRef, '');
+  });
+
   it('should render By Category by default with category metadata, unpriced chip, backend totals footer, and inspect-all link', () => {
     const wrapper = mountSection();
 
@@ -373,5 +398,24 @@ describe('pnlBreakdownSection', () => {
 
     expect(wrapper.find('[data-testid="pnl-breakdown-total-row"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-breakdown-empty"]').text()).toBe('history.pnl.breakdown.empty');
+  });
+
+  it('should switch tabs via the mobile menu select, format months in the active locale, and keep table headers wrappable', async () => {
+    set(localeRef, 'de');
+    const wrapper = mountSection();
+
+    const headerCells = wrapper.findAll('thead th');
+    expect(headerCells.length).toBeGreaterThan(0);
+    for (const cell of headerCells)
+      expect(cell.classes()).not.toContain('whitespace-nowrap');
+
+    const mobileSelect = wrapper.getComponent(RuiMenuSelect);
+    expect(mobileSelect.attributes('data-testid')).toBe('pnl-breakdown-tab-select');
+
+    mobileSelect.vm.$emit('update:modelValue', PnlBreakdownTab.MONTH);
+    await wrapper.vm.$nextTick();
+
+    expect(wrapper.text()).toContain('Februar 2025'); // spellchecker:disable-line
+    expect(wrapper.get('[data-testid="pnl-breakdown-month-raw-key"]').text()).toBe('2025-02');
   });
 });

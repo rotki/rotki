@@ -1,9 +1,10 @@
-import type { PnlTotals } from '@/modules/history/pnl/types';
+import type { PnlHealth, PnlTotals } from '@/modules/history/pnl/types';
 import { BigNumber, Zero } from '@rotki/common';
 import { makePnlTotals } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
+import { IssueKind } from '@/modules/history/data-issues/constants';
 import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
 
 function makeCardTotals(overrides: Partial<PnlTotals> = {}): PnlTotals {
@@ -27,7 +28,7 @@ describe('pnl kpi cards', () => {
   function mountCards(
     totals: PnlTotals,
     taxfreeAfterPeriod: number | null = 31536000,
-    openDataIssuesTotal?: number,
+    openDataIssues?: PnlHealth['openDataIssues'],
   ): VueWrapper {
     return mount(PnlKpiCards, {
       global: {
@@ -36,7 +37,7 @@ describe('pnl kpi cards', () => {
         },
       },
       props: {
-        openDataIssuesTotal,
+        openDataIssues,
         profitCurrency: 'EUR',
         taxfreeAfterPeriod,
         totals,
@@ -44,18 +45,34 @@ describe('pnl kpi cards', () => {
     });
   }
 
-  it('should render all four KPI headlines in the report currency', () => {
+  it('should render all four KPI headlines in a 2-across mobile grid with non-orphaning subtext', () => {
     const wrapper = mountCards(makeCardTotals());
 
+    expect(wrapper.get('[data-testid="pnl-kpi-cards"]').classes()).toContain('grid-cols-2');
     expect(wrapper.get('[data-testid="pnl-kpi-taxable-value"]').text()).toBe('450');
     expect(wrapper.get('[data-testid="pnl-kpi-taxable-value"]').attributes('data-currency')).toBe('EUR');
     expect(wrapper.get('[data-testid="pnl-kpi-taxfree-value"]').text()).toBe('120');
     expect(wrapper.get('[data-testid="pnl-kpi-total-value"]').text()).toBe('570');
     expect(wrapper.get('[data-testid="pnl-kpi-events-value"]').text()).toBe('7');
     expect(wrapper.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-kpi-missing-basis-count"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-kpi-open-issues"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-kpi-fees-subtext"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="pnl-kpi-taxfree-subtext"]').text()).toBe('history.pnl.kpi.taxfree_threshold::2, 365');
+
+    const taxfreeSpans = wrapper.findAll('[data-testid="pnl-kpi-taxfree-subtext"] > span');
+    expect(taxfreeSpans.map(span => span.text())).toEqual([
+      'history.pnl.kpi.taxfree_threshold::365',
+      'history.pnl.kpi.taxfree_long_term_lots::2',
+    ]);
+    for (const span of taxfreeSpans)
+      expect(span.classes()).toContain('whitespace-nowrap');
+
+    // Every separator lives inside a whitespace-nowrap wrapper alongside its following item
+    const separators = wrapper.findAll('span[aria-hidden="true"]');
+    expect(separators.length).toBeGreaterThan(0);
+    for (const separator of separators) {
+      expect(separator.element.parentElement?.classList.contains('whitespace-nowrap')).toBe(true);
+    }
   });
 
   it('should show fees subtext, disabled tax-free state, unpriced warning, and open data issues warning when present', () => {
@@ -65,17 +82,54 @@ describe('pnl kpi cards', () => {
         numUnpricedEvents: 3,
       }),
       null,
-      2,
+      { byKind: { [IssueKind.MISSING_PRICE]: 2 }, total: 2 },
     );
 
     expect(wrapper.find('[data-testid="pnl-kpi-fees-subtext"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="pnl-kpi-taxfree-subtext"]').text()).toBe('history.pnl.kpi.taxfree_disabled');
     expect(wrapper.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-kpi-unpriced-count"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-kpi-missing-basis-count"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-kpi-open-issues"]').text()).toBe('history.pnl.kpi.open_issues_count::2');
 
-    const pricedWithIssues = mountCards(makeCardTotals(), 31536000, 1);
-    expect(pricedWithIssues.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(true);
-    expect(pricedWithIssues.get('[data-testid="pnl-kpi-open-issues"]').text()).toBe('history.pnl.kpi.open_issues_count::1');
+    const pricedWithOtherIssue = mountCards(
+      makeCardTotals(),
+      31536000,
+      { byKind: { [IssueKind.NEGATIVE_BALANCE]: 1 }, total: 1 },
+    );
+    expect(pricedWithOtherIssue.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(true);
+    expect(pricedWithOtherIssue.find('[data-testid="pnl-kpi-missing-basis-count"]').exists()).toBe(false);
+    expect(pricedWithOtherIssue.get('[data-testid="pnl-kpi-open-issues"]').text()).toBe('history.pnl.kpi.open_issues_count::1');
+  });
+
+  it('should replace the green 100% priced badge with a missing cost basis warning when missing-basis issues are open', () => {
+    const missingBasisOnly = mountCards(
+      makeCardTotals(),
+      31536000,
+      { byKind: { [IssueKind.MISSING_COST_BASIS]: 1 }, total: 1 },
+    );
+
+    expect(missingBasisOnly.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(false);
+    expect(missingBasisOnly.get('[data-testid="pnl-kpi-missing-basis-count"]').text()).toBe(
+      'history.pnl.kpi.missing_basis_count::1',
+    );
+    expect(missingBasisOnly.find('[data-testid="pnl-kpi-open-issues"]').exists()).toBe(false);
+
+    const missingBasisWithOtherIssues = mountCards(
+      makeCardTotals({ numUnpricedEvents: 2 }),
+      31536000,
+      { byKind: { [IssueKind.MISSING_COST_BASIS]: 1, [IssueKind.NEGATIVE_BALANCE]: 2 }, total: 3 },
+    );
+
+    expect(missingBasisWithOtherIssues.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(false);
+    expect(missingBasisWithOtherIssues.get('[data-testid="pnl-kpi-unpriced-count"]').text()).toBe(
+      'history.pnl.kpi.unpriced_count::2',
+    );
+    expect(missingBasisWithOtherIssues.get('[data-testid="pnl-kpi-missing-basis-count"]').text()).toBe(
+      'history.pnl.kpi.missing_basis_count::1',
+    );
+    expect(missingBasisWithOtherIssues.get('[data-testid="pnl-kpi-open-issues"]').text()).toBe(
+      'history.pnl.kpi.open_issues_count::3',
+    );
   });
 });

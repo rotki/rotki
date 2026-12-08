@@ -14,6 +14,7 @@ const AccountingSettingsDisplayStub = defineComponent({
   name: 'AccountingSettingsDisplay',
   props: {
     accountingSettings: { required: true, type: Object },
+    subtitle: { default: undefined, type: String },
     testIdPrefix: { default: undefined, type: String },
   },
   template: '<div><slot name="header-action" /></div>',
@@ -122,6 +123,7 @@ describe('pnlRulesAndSettingsSection', () => {
       taxfreeAfterPeriod: 365 * 86400,
       treatEth2AsEth: false,
     });
+    expect(settingsDisplay.props('subtitle')).toBe('history.pnl.rules.settings_subtitle');
 
     const link = wrapper.getComponent(RouterLinkStub);
     expect(link.props('to')).toEqual({ name: '/settings/accounting/' });
@@ -131,7 +133,10 @@ describe('pnlRulesAndSettingsSection', () => {
     const wrapper = mountSection({ unruledEventsCount: 2 });
 
     expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(true);
-    expect(wrapper.get('[data-testid="pnl-rules-toggle"]').attributes('aria-expanded')).toBe('true');
+    const toggle = wrapper.get('h2 > button[data-testid="pnl-rules-toggle"]');
+    expect(toggle.attributes('aria-expanded')).toBe('true');
+    expect(wrapper.find('button h2').exists()).toBe(false);
+    expect(wrapper.get('h2').classes()).toContain('text-base');
     expect(wrapper.get('[data-testid="pnl-rules-summary"]').text()).toBe(
       'history.pnl.rules.summary::history.pnl.rules.summary_overrides::1, history.pnl.rules.summary_rules::3',
     );
@@ -276,5 +281,28 @@ describe('pnlRulesAndSettingsSection', () => {
     await wrapper.get('[data-testid="pnl-rules-toggle"]').trigger('click');
     expect(wrapper.findAll('[data-testid="pnl-rule-scope-chip"]')).toHaveLength(16);
     expect(wrapper.findAll('[data-testid="fiat-display"]').slice(0, 2).map(el => el.text())).toEqual(['50', '500']);
+  });
+
+  it('should hide applied rules on empty periods and show a compact bar without tabs or table when realized events have no applied rules', () => {
+    const emptyPeriod = mountSection({ appliedRules: [], hasRealizedEvents: false });
+    expect(emptyPeriod.find('[data-testid="pnl-applied-rules-card"]').exists()).toBe(false);
+    expect(emptyPeriod.find('[data-testid="pnl-applied-rules-empty"]').exists()).toBe(false);
+    expect(emptyPeriod.find('[data-testid="pnl-rules-filters"]').exists()).toBe(false);
+    expect(emptyPeriod.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
+
+    const nonEmptyNoRules = mountSection({
+      appliedRules: [],
+      hasRealizedEvents: true,
+      rulesAttributionComplete: false,
+      unruledEventsCount: 3,
+    });
+    expect(nonEmptyNoRules.find('[data-testid="pnl-applied-rules-card"]').exists()).toBe(false);
+    expect(nonEmptyNoRules.find('[data-testid="pnl-rules-filters"]').exists()).toBe(false);
+    expect(nonEmptyNoRules.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
+    const compactEmpty = nonEmptyNoRules.get('[data-testid="pnl-applied-rules-empty"]');
+    expect(compactEmpty.get('h2').classes()).toContain('text-base');
+    expect(compactEmpty.get('[data-testid="pnl-rules-empty"]').text()).toBe('history.pnl.rules.empty');
+    expect(compactEmpty.get('[data-testid="pnl-rules-unruled-note"]').text()).toBe('history.pnl.rules.unruled_note::3');
+    expect(compactEmpty.get('[data-testid="pnl-rules-incomplete-note"]').text()).toBe('history.pnl.rules.attribution_incomplete_note');
   });
 });

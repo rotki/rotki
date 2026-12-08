@@ -12,12 +12,14 @@ import {
   shallowRef,
   watch,
 } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { isSessionExpired } from '@/modules/core/api/response-handlers';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
+import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 import {
   ALL_TIME_YEAR,
   CUSTOM_YEAR,
@@ -67,6 +69,7 @@ interface UsePnlReportReturn {
  * sync, data-issue remediation, or the user's main currency changes.
  */
 export function usePnlReport(initialYear: string = String(new Date().getUTCFullYear())): UsePnlReportReturn {
+  const { locale } = useI18n({ useScope: 'global' });
   const route = useRoute();
   const router = useRouter();
   const initialPeriod = parsePeriodQuery(route.query, initialYear);
@@ -82,6 +85,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   const error = shallowRef<string | undefined>();
 
   const { fetchPnlSummary } = usePnlReportApi();
+  const { refreshSummary } = useDataIssuesSummary();
   const currencySymbol = useSetting('currencySymbol');
   const { processingPhase } = storeToRefs(useHistoricalBalanceProcessingStore());
   const {
@@ -107,7 +111,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
 
   const utcRangeLabel = computed<string | null>(() => {
     const active = get(filter);
-    return formatUtcRangeLabel(active.fromTimestamp, active.toTimestamp);
+    return formatUtcRangeLabel(active.fromTimestamp, active.toTimestamp, get(locale));
   });
 
   function currentPeriodState(): PnlPeriodState {
@@ -218,6 +222,10 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
     await load(get(filter));
   }
 
+  async function refreshWithSummary(): Promise<void> {
+    await Promise.all([refresh(), refreshSummary()]);
+  }
+
   watch(
     [(): number | undefined => get(filter).fromTimestamp, (): number | undefined => get(filter).toTimestamp],
     () => {
@@ -235,7 +243,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
     startPromise(refresh());
   });
 
-  useDataIssuesAutoReload(refresh);
+  useDataIssuesAutoReload(refreshWithSummary);
 
   return {
     customRangeError,

@@ -3,6 +3,8 @@ import {
   ALL_TIME_YEAR,
   CUSTOM_YEAR,
   CustomRangeError,
+  formatUtcDate,
+  formatUtcMonth,
   formatUtcRangeLabel,
   getCustomRangeError,
   getOlderYears,
@@ -93,6 +95,55 @@ describe('pnl period helpers', () => {
     const midDayStart = Date.UTC(2025, 4, 15, 14, 30, 0) / 1000;
     const midDayEndWithSeconds = Date.UTC(2025, 4, 20, 18, 5, 45) / 1000;
     expect(formatUtcRangeLabel(midDayStart, midDayEndWithSeconds)).toBe('May 15, 2025 14:30 – May 20, 2025 18:05:45 · UTC');
+  });
+
+  it('should format UTC dates, months, and ranges using the active locale with deterministic English fallback', () => {
+    const janFirst = new Date(Date.UTC(2025, 0, 1));
+    const febFirst = new Date(Date.UTC(2025, 1, 1));
+    const bounds = getQuarterUtcBounds(2025, Quarter.ALL);
+
+    const expectedDeDate = new Intl.DateTimeFormat('de', {
+      day: 'numeric',
+      month: 'short',
+      timeZone: 'UTC',
+      year: 'numeric',
+    }).format(janFirst);
+    const expectedFrMonth = new Intl.DateTimeFormat('fr', {
+      month: 'long',
+      timeZone: 'UTC',
+      year: 'numeric',
+    }).format(febFirst);
+    const expectedElDate = new Intl.DateTimeFormat('el', {
+      day: 'numeric',
+      month: 'short',
+      timeZone: 'UTC',
+      year: 'numeric',
+    }).format(janFirst);
+    const expectedZhMonth = new Intl.DateTimeFormat('zh', {
+      month: 'short',
+      timeZone: 'UTC',
+      year: 'numeric',
+    }).format(janFirst);
+    const expectedDeRangeEnd = new Intl.DateTimeFormat('de', {
+      day: 'numeric',
+      month: 'short',
+      timeZone: 'UTC',
+      year: 'numeric',
+    }).format(new Date(bounds.toTimestamp * 1000));
+
+    expect(formatUtcDate(janFirst)).toBe('Jan 1, 2025');
+    expect(formatUtcDate(janFirst, '')).toBe('Jan 1, 2025');
+    expect(formatUtcDate(janFirst, 'not_a_real_locale_tag!!!')).toBe('Jan 1, 2025');
+    expect(formatUtcDate(janFirst, 'de')).toBe(expectedDeDate);
+    expect(formatUtcDate(janFirst, 'gr')).toBe(expectedElDate);
+
+    expect(formatUtcMonth(febFirst, { locale: 'en', month: 'long', year: 'numeric' })).toBe('February 2025');
+    expect(formatUtcMonth(febFirst, { locale: 'fr', month: 'long', year: 'numeric' })).toBe(expectedFrMonth);
+    expect(formatUtcMonth(janFirst, { locale: 'cn', month: 'short', year: 'numeric' })).toBe(expectedZhMonth);
+    expect(formatUtcMonth(janFirst, { locale: 'en', month: 'short' })).toBe('Jan');
+
+    expect(formatUtcRangeLabel(bounds.fromTimestamp, bounds.toTimestamp, 'de'))
+      .toBe(`${expectedDeDate} – ${expectedDeRangeEnd} · UTC`);
   });
 
   it('should parse, serialize, and merge route query parameters while preserving unrelated keys', () => {

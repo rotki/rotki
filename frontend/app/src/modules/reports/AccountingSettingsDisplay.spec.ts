@@ -117,4 +117,28 @@ describe('accountingSettingsDisplay', () => {
     });
     expect(zeroWrapper.get('[data-testid="pnl-setting-negative_balance_dust_threshold"]').text()).toContain('account_settings_display.disabled');
   });
+
+  it('should use 3 desktop columns for 9 items to avoid an orphan row and keep 4 columns for 8 items', () => {
+    const eightItems = mountDisplay();
+    expect(eightItems.findAll('dl > div')).toHaveLength(8);
+    expect(eightItems.get('dl').classes()).toContain('@3xl:grid-cols-4');
+
+    const nineItems = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        calculatePastCostBasis: undefined,
+        negativeBalanceDustThreshold: new BigNumber('0.0001'),
+        treatEth2AsEth: false,
+      }),
+    });
+    expect(nineItems.findAll('dl > div')).toHaveLength(9);
+    expect(nineItems.get('dl').classes()).toContain('@3xl:grid-cols-3');
+  });
+
+  it('should render the default subtitle unless a custom subtitle prop is provided', () => {
+    const defaultWrapper = mountDisplay();
+    expect(defaultWrapper.get('p').text()).toBe('account_settings_display.subtitle');
+
+    const customWrapper = mountDisplay({ subtitle: 'Custom live summary subtitle' });
+    expect(customWrapper.get('p').text()).toBe('Custom live summary subtitle');
+  });
 });

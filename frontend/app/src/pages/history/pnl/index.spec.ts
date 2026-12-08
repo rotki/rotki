@@ -2,7 +2,6 @@ import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/t
 import type { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
 import { makePnlSummary, makePnlTotals } from '@test/fixtures/pnl-report';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
-import { RuiTooltipStub } from '@test/stubs/RuiTooltip';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -142,7 +141,7 @@ const PnlInsightsRowStub = defineComponent({
 const PnlKpiCardsStub = defineComponent({
   inheritAttrs: false,
   props: {
-    openDataIssuesTotal: { default: 0, type: Number },
+    openDataIssues: { default: undefined, type: Object },
   },
   template: '<div data-testid="pnl-kpi-stub" />',
 });
@@ -150,10 +149,29 @@ const PnlKpiCardsStub = defineComponent({
 const PnlRulesAndSettingsSectionStub = defineComponent({
   inheritAttrs: false,
   props: {
+    hasRealizedEvents: { default: true, type: Boolean },
     periodKey: { required: true, type: String },
     rulesAttributionComplete: { required: true, type: Boolean },
   },
   template: '<div data-testid="pnl-rules-stub" :data-attribution-complete="String(rulesAttributionComplete)" />',
+});
+
+const RuiMenuStub = defineComponent({
+  emits: ['update:modelValue'],
+  inheritAttrs: false,
+  props: {
+    modelValue: { default: false, type: Boolean },
+  },
+  setup(props, { emit, slots }): () => VNodeChild {
+    return () => h('div', [
+      slots.activator?.({
+        attrs: {
+          onClick: () => emit('update:modelValue', !props.modelValue),
+        },
+      }),
+      props.modelValue ? h('div', { 'data-testid': 'pnl-recalculate-confirm-popover' }, slots.default?.()) : null,
+    ]);
+  },
 });
 
 const PAGE_STUBS = {
@@ -166,17 +184,8 @@ const PAGE_STUBS = {
   RouterLink: RouterLinkStub,
   RuiAlert: RuiAlertStub,
   RuiButton: RuiButtonStub,
-  RuiCard: defineComponent({
-    inheritAttrs: false,
-    template: '<div v-bind="$attrs"><slot name="header" /><slot /><slot name="footer" /></div>',
-  }),
-  RuiDialog: defineComponent({
-    inheritAttrs: false,
-    props: { modelValue: { default: false, type: Boolean } },
-    template: '<div v-if="modelValue" v-bind="$attrs"><slot /></div>',
-  }),
+  RuiMenu: RuiMenuStub,
   RuiProgress: defineComponent({ inheritAttrs: false, template: '<div v-bind="$attrs" />' }),
-  RuiTooltip: RuiTooltipStub,
   TablePageLayout: defineComponent({
     inheritAttrs: false,
     props: { title: { default: () => [], type: Array } },
@@ -214,7 +223,10 @@ describe('history pnl report page', () => {
     set(summaryRef, summary);
     const wrapper = mountPage();
 
-    expect(wrapper.getComponent(PnlKpiCardsStub).props('openDataIssuesTotal')).toBe(2);
+    expect(wrapper.getComponent(PnlKpiCardsStub).props('openDataIssues')).toEqual({
+      byKind: { negative_balance: 2 },
+      total: 2,
+    });
     expect(wrapper.getComponent(PnlInsightsRowStub).props()).toMatchObject({
       fromTimestamp: 1735689600,
       toTimestamp: 1767225599,
@@ -231,7 +243,10 @@ describe('history pnl report page', () => {
       unruledEventsCount: 3,
     });
     expect(wrapper.get('[data-testid="pnl-rules-stub"]').attributes('data-attribution-complete')).toBe('false');
-    expect(wrapper.getComponent(PnlRulesAndSettingsSectionStub).props('periodKey')).toBe('1735689600:1767225599');
+    expect(wrapper.getComponent(PnlRulesAndSettingsSectionStub).props()).toMatchObject({
+      hasRealizedEvents: true,
+      periodKey: '1735689600:1767225599',
+    });
     expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
     expect(wrapper.getComponent(RouterLinkStub).props('to')).toEqual({ name: '/settings/accounting/' });
@@ -245,25 +260,27 @@ describe('history pnl report page', () => {
     expect(processNow).toHaveBeenCalledTimes(1);
   });
 
-  it('should confirm before recalculating and disable recalculate while processing', async () => {
+  it('should confirm in a popover before recalculating and disable recalculate while processing', async () => {
     const wrapper = mountPage();
     const recalculateBtn = wrapper.get('[data-testid="pnl-recalculate-button"]');
     expect(recalculateBtn.attributes('disabled')).toBeUndefined();
     expect(recalculateBtn.attributes('data-loading')).toBe('false');
-    expect(wrapper.find('[data-testid="pnl-recalculate-confirm-dialog"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="inline-confirm"]').exists()).toBe(false);
 
     await recalculateBtn.trigger('click');
     expect(reprocessCostBasis).not.toHaveBeenCalled();
-    expect(wrapper.find('[data-testid="pnl-recalculate-confirm-dialog"]').exists()).toBe(true);
+    const confirmPanel = wrapper.get('[data-testid="inline-confirm"]');
+    expect(confirmPanel.text()).toContain('history.pnl.actions.recalculate_confirm_title');
+    expect(confirmPanel.text()).toContain('history.pnl.actions.recalculate_confirm_message');
 
-    await wrapper.get('[data-testid="button-cancel"]').trigger('click');
+    await wrapper.get('[data-testid="inline-confirm-cancel"]').trigger('click');
     expect(reprocessCostBasis).not.toHaveBeenCalled();
-    expect(wrapper.find('[data-testid="pnl-recalculate-confirm-dialog"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="inline-confirm"]').exists()).toBe(false);
 
     await recalculateBtn.trigger('click');
-    await wrapper.get('[data-testid="button-confirm"]').trigger('click');
+    await wrapper.get('[data-testid="inline-confirm-accept"]').trigger('click');
     expect(reprocessCostBasis).toHaveBeenCalledTimes(1);
-    expect(wrapper.find('[data-testid="pnl-recalculate-confirm-dialog"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="inline-confirm"]').exists()).toBe(false);
 
     set(processingStateRef, ProcessingState.RUNNING);
     const runningWrapper = mountPage();
@@ -284,6 +301,7 @@ describe('history pnl report page', () => {
     expect(emptyWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
     expect(emptyWrapper.get('[data-testid="pnl-empty-unruled-note"]').text()).toContain('history.pnl.empty.unruled_note');
     expect(emptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+    expect(emptyWrapper.getComponent(PnlRulesAndSettingsSectionStub).props('hasRealizedEvents')).toBe(false);
     expect(emptyWrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(false);
 
     const inspectLink = emptyWrapper.findAllComponents(RouterLinkStub)
@@ -323,6 +341,7 @@ describe('history pnl report page', () => {
     expect(staleCard.text()).toContain('history.pnl.empty.stale_title');
     expect(staleCard.text()).toContain('history.pnl.empty.stale_description');
     expect(staleEmptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+    expect(staleEmptyWrapper.getComponent(PnlRulesAndSettingsSectionStub).props('hasRealizedEvents')).toBe(false);
     expect(staleEmptyWrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(false);
   });
 
@@ -352,7 +371,8 @@ describe('history pnl report page', () => {
 
     set(summaryRef, makePnlSummary());
     const reloading = mountPage();
-    expect(reloading.find('[data-testid="pnl-report-reloading"]').exists()).toBe(true);
+    const reloadingBar = reloading.get('[data-testid="pnl-report-reloading"]');
+    expect(reloadingBar.classes()).toContain('absolute');
     expect(reloading.find('[data-testid="pnl-report-loading"]').exists()).toBe(false);
     expect(reloading.get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('true');
 

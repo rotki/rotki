@@ -1,11 +1,25 @@
 import type { PnlHealth } from '@/modules/history/pnl/types';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
-import { assert, describe, expect, it } from 'vitest';
+import { set } from '@vueuse/shared';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vue';
+import { formatUtcDate } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
+
+const { mockLocale } = await vi.hoisted(async () => {
+  const { ref } = await import('vue');
+  return { mockLocale: ref<string>('') };
+});
+
+vi.mock('vue-i18n', async () => {
+  const { mockT } = await import('@test/i18n');
+  return {
+    useI18n: (): { locale: typeof mockLocale; t: typeof mockT; te: typeof mockT } => ({ locale: mockLocale, t: mockT, te: mockT }),
+  };
+});
 
 const RuiButtonStub = defineComponent({
   inheritAttrs: false,
@@ -61,6 +75,10 @@ function getLink(wrapper: VueWrapper, testId: string): VueWrapper<InstanceType<t
 }
 
 describe('pnl health alerts', () => {
+  beforeEach(() => {
+    set(mockLocale, '');
+  });
+
   it('should render nothing when cost basis is fresh and inputs are complete', () => {
     const wrapper = mountAlerts();
 
@@ -124,6 +142,20 @@ describe('pnl health alerts', () => {
 
     await wrapper.get('[data-testid="pnl-process-now"]').trigger('click');
     expect(wrapper.emitted('process-now')).toHaveLength(1);
+  });
+
+  it('should format unprocessedFromTs using the active i18n locale in UTC', () => {
+    const mar15Ms = Date.UTC(2026, 2, 15, 10, 0, 0);
+    set(mockLocale, 'de');
+
+    const wrapper = mountAlerts({
+      health: makeHealth({ stale: true, unprocessedFromTs: mar15Ms }),
+      toTimestamp: END_OF_2026,
+    });
+
+    const alertText = wrapper.get('[data-testid="pnl-stale-alert"]').text();
+    expect(alertText).toContain(`${formatUtcDate(new Date(mar15Ms), 'de')} · UTC`);
+    expect(alertText).not.toContain('Mar 15, 2026');
   });
 
   it.each([
