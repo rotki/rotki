@@ -7,10 +7,12 @@ import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
 
 const {
+  openDataIssuesTotal = 0,
   profitCurrency,
   taxfreeAfterPeriod,
   totals,
 } = defineProps<{
+  openDataIssuesTotal?: number;
   profitCurrency: string;
   taxfreeAfterPeriod: number | null;
   totals: PnlTotals;
@@ -29,6 +31,8 @@ const taxfreeDays = computed<number | null>(() => {
 });
 
 const allPriced = computed<boolean>(() => totals.numUnpricedEvents === 0);
+
+const hasOpenIssues = computed<boolean>(() => openDataIssuesTotal > 0);
 </script>
 
 <template>
@@ -182,6 +186,15 @@ const allPriced = computed<boolean>(() => totals.numUnpricedEvents === 0);
         >
           {{ t('history.pnl.kpi.unpriced_count', { count: totals.numUnpricedEvents }, totals.numUnpricedEvents) }}
         </span>
+        <template v-if="hasOpenIssues">
+          <span aria-hidden="true">{{ SEPARATOR }}</span>
+          <span
+            class="text-rui-warning font-medium"
+            data-testid="pnl-kpi-open-issues"
+          >
+            {{ t('history.pnl.kpi.open_issues_count', { count: openDataIssuesTotal }, openDataIssuesTotal) }}
+          </span>
+        </template>
       </div>
     </div>
   </div>

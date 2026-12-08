@@ -48,10 +48,18 @@ describe('accountingSettingsDisplay', () => {
 
     expect(wrapper.get('[data-testid="setting-profit_currency"]').text()).toContain('EUR');
     expect(wrapper.text()).toContain('FIFO (account_settings.cost_basis_method_settings.labels.fifo)');
-    expect(wrapper.text()).toContain('account_settings_display.days::1.5');
+    expect(wrapper.get('[data-testid="setting-taxfree_after_period"]').text()).toContain('account_settings_display.days::2');
     expect(wrapper.text()).toContain('account_settings_display.past_cost_basis');
     expect(wrapper.text()).not.toContain('account_settings_display.treat_eth2_as_eth');
     expect(wrapper.find('[data-testid="setting-negative_balance_dust_threshold"]').exists()).toBe(false);
+
+    const roundedDown = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        taxfreeAfterPeriod: 86400 * 365.4,
+      }),
+      testIdPrefix: 'setting',
+    });
+    expect(roundedDown.get('[data-testid="setting-taxfree_after_period"]').text()).toContain('account_settings_display.days::365');
 
     const disabled = mountDisplay({
       accountingSettings: makeDisplaySettings({

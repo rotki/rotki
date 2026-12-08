@@ -187,6 +187,49 @@ describe('usePnlReport', () => {
     expect(routerReplace).toHaveBeenLastCalledWith({ query: { year: '2025' } });
   });
 
+  it('should not seed custom bounds or mutate the URL on external navigation to open-ended custom', async () => {
+    mockRoute.query = { year: '2024' };
+    const report = setup('2025');
+    await flushPromises();
+    fetchPnlSummary.mockClear();
+    routerReplace.mockClear();
+
+    mockRoute.query = { year: CUSTOM_YEAR };
+    await flushPromises();
+
+    expect(get(report.modelYear)).toBe(CUSTOM_YEAR);
+    expect(get(report.modelCustomStart)).toBeUndefined();
+    expect(get(report.modelCustomEnd)).toBeUndefined();
+    expect(routerReplace).not.toHaveBeenCalled();
+    expect(fetchPnlSummary).toHaveBeenCalledTimes(1);
+    expect(fetchPnlSummary).toHaveBeenLastCalledWith({}, expect.any(AbortSignal));
+  });
+
+  it('should clear custom bounds when leaving Custom so re-entering from another year seeds the new year', async () => {
+    vi.useFakeTimers();
+    const midMay2025 = new Date('2025-05-15T12:00:00Z');
+    const nowSeconds = Math.floor(midMay2025.getTime() / 1000);
+    vi.setSystemTime(midMay2025);
+
+    const report = setup('2025');
+    await flushPromises();
+
+    set(report.modelYear, CUSTOM_YEAR);
+    await flushPromises();
+    expect(get(report.modelCustomStart)).toBe(getQuarterUtcBounds(2025, Quarter.ALL).fromTimestamp);
+    expect(get(report.modelCustomEnd)).toBe(nowSeconds);
+
+    set(report.modelYear, '2024');
+    await flushPromises();
+    expect(get(report.modelCustomStart)).toBeUndefined();
+    expect(get(report.modelCustomEnd)).toBeUndefined();
+
+    set(report.modelYear, CUSTOM_YEAR);
+    await flushPromises();
+    expect(get(report.modelCustomStart)).toBe(getQuarterUtcBounds(2024, Quarter.ALL).fromTimestamp);
+    expect(get(report.modelCustomEnd)).toBe(getQuarterUtcBounds(2024, Quarter.ALL).toTimestamp);
+  });
+
   it('should seed custom bounds from the previous period without triggering a redundant refetch', async () => {
     const report = setup('2025');
     await flushPromises();

@@ -10,23 +10,27 @@ import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-f
 import { dataIssuesRoute as buildDataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
-import { UTC_MONTH_SHORT } from '@/modules/history/pnl/pnl-period';
+import { isStaleAfterPeriod, UTC_MONTH_SHORT } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 const {
   fromTimestamp,
+  hasRealizedEvents = true,
   health,
   numUnpricedEvents = 0,
   processingFailure,
   processingState,
   toTimestamp,
+  unruledEventsCount = 0,
 } = defineProps<{
   fromTimestamp?: number;
+  hasRealizedEvents?: boolean;
   health?: PnlHealth;
   numUnpricedEvents?: number;
   processingFailure?: string;
   processingState: ProcessingState;
   toTimestamp?: number;
+  unruledEventsCount?: number;
 }>();
 
 const emit = defineEmits<{
@@ -47,35 +51,37 @@ const unprocessedFromDate = computed<string | null>(() => {
   return `${UTC_MONTH_SHORT[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()} · UTC`;
 });
 
-const isStaleAfterPeriod = computed<boolean>(() => {
-  const ts = health?.unprocessedFromTs;
-  return get(isStale)
-    && ts !== null
-    && ts !== undefined
-    && Number.isFinite(ts)
-    && ts > 0
-    && toTimestamp !== undefined
-    && toTimestamp * 1000 < ts;
-});
+const staleAfterPeriod = computed<boolean>(() =>
+  get(isStale) && isStaleAfterPeriod(health?.unprocessedFromTs, toTimestamp));
 
-const staleAlertType = computed<'info' | 'warning'>(() => (get(isStaleAfterPeriod) ? 'info' : 'warning'));
+const staleAlertType = computed<'info' | 'warning'>(() => (get(staleAfterPeriod) ? 'info' : 'warning'));
 
 const staleTitle = computed<string>(() =>
-  (get(isStaleAfterPeriod)
+  (get(staleAfterPeriod)
     ? t('history.pnl.health.stale_after_period_title')
     : t('history.pnl.health.stale_title')));
 
 const staleDescription = computed<string>(() => {
   const date = get(unprocessedFromDate);
-  if (get(isStaleAfterPeriod) && date)
-    return t('history.pnl.health.stale_after_period_description', { date });
+  if (get(staleAfterPeriod) && date) {
+    return hasRealizedEvents
+      ? t('history.pnl.health.stale_after_period_description', { date })
+      : t('history.pnl.health.stale_after_period_description_empty', { date });
+  }
+  if (!hasRealizedEvents) {
+    return date
+      ? t('history.pnl.health.stale_description_empty_from', { date })
+      : t('history.pnl.health.stale_description_empty');
+  }
   if (date)
     return t('history.pnl.health.stale_description_from', { date });
   return t('history.pnl.health.stale_description');
 });
 
+const showUnruledEvents = computed<boolean>(() => hasRealizedEvents && unruledEventsCount > 0);
+
 const showIncompleteInputs = computed<boolean>(() =>
-  Boolean(health && (numUnpricedEvents > 0 || health.openDataIssues.total > 0)));
+  Boolean(health && (numUnpricedEvents > 0 || health.openDataIssues.total > 0 || get(showUnruledEvents))));
 
 const showStandaloneProcessingRunning = computed<boolean>(() =>
   !get(isStale) && processingState === ProcessingState.RUNNING);
@@ -136,7 +142,14 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
       </RuiButton>
     </div>
     <div
-      v-if="processingState === ProcessingState.NOT_STARTED"
+      v-if="processingState === ProcessingState.RUNNING"
+      class="mt-2 text-sm"
+      data-testid="pnl-process-running"
+    >
+      {{ t('history.pnl.health.process_running') }}
+    </div>
+    <div
+      v-else-if="processingState === ProcessingState.NOT_STARTED"
       class="mt-2 text-sm"
       data-testid="pnl-process-not-started"
     >
@@ -225,6 +238,27 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
             data-testid="pnl-data-issues-link"
           >
             {{ t('history.pnl.health.inspect_data_issues') }}
+            <RuiIcon
+              name="lu-arrow-up-right"
+              size="14"
+            />
+          </RouterLink>
+        </div>
+
+        <div
+          v-if="showUnruledEvents"
+          class="flex flex-wrap items-center justify-between gap-2"
+          data-testid="pnl-unruled-row"
+        >
+          <span>
+            {{ t('history.pnl.health.unruled_events', { count: unruledEventsCount }, unruledEventsCount) }}
+          </span>
+          <RouterLink
+            :to="{ name: '/settings/accounting/' }"
+            class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+            data-testid="pnl-unruled-rules-link"
+          >
+            {{ t('history.pnl.health.review_accounting_rules') }}
             <RuiIcon
               name="lu-arrow-up-right"
               size="14"

@@ -471,4 +471,15 @@ describe('pnlBreakdownSection', () => {
     expect(wrapper.find('[data-testid="pnl-breakdown-total-row"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-breakdown-empty"]').text()).toBe('history.pnl.breakdown.empty');
   });
+
+  it('should show asset-specific empty message when By Asset search matches no rows', async () => {
+    const wrapper = mountSection();
+
+    await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
+    const searchInput = wrapper.get('[data-testid="pnl-breakdown-asset-search"] input');
+    await searchInput.setValue('NONEXISTENT');
+
+    expect(wrapper.find('[data-testid="pnl-breakdown-total-row"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-breakdown-empty"]').text()).toBe('history.pnl.breakdown.empty_search');
+  });
 });

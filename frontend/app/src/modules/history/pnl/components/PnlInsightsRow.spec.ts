@@ -5,9 +5,11 @@ import { makePnlBreakdownRow, makePnlTotals } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { RuiTooltipStub } from '@test/stubs/RuiTooltip';
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
+import { HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
 import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue';
 
 const { mockShouldShowAmount } = await vi.hoisted(async () => {
@@ -69,13 +71,16 @@ describe('pnl insights row', () => {
 
   function mountRow(props: {
     byMonth?: PnlBreakdownRow[];
+    fromTimestamp?: number;
     insights?: PnlInsights;
+    toTimestamp?: number;
     totals?: PnlTotals;
   } = {}): VueWrapper {
     return mount(PnlInsightsRow, {
       global: {
         stubs: {
           FiatDisplay: FiatDisplayStub,
+          RouterLink: RouterLinkStub,
           RuiIcon: RuiIconStub,
           RuiTooltip: RuiTooltipStub,
         },
@@ -199,5 +204,34 @@ describe('pnl insights row', () => {
       },
     });
     expect(bothNegativeWrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(true);
+  });
+
+  it('should forward fromTimestamp and toTimestamp to monthly chart links', () => {
+    const fromTimestamp = Math.floor(Date.UTC(2025, 0, 12) / 1000);
+    const toTimestamp = Math.floor(Date.UTC(2025, 0, 25) / 1000);
+    const wrapper = mountRow({ fromTimestamp, toTimestamp });
+
+    const janLink = wrapper.get('[data-testid="pnl-chart-bar-2025-01"]').getComponent(RouterLinkStub);
+    expect(janLink.props('to')).toEqual({
+      name: '/history/events/',
+      query: {
+        [HistoryEventFilterKeys.END]: String(toTimestamp),
+        [HistoryEventFilterKeys.START]: String(fromTimestamp),
+        overlay: OverlayMode.COST_BASIS,
+      },
+    });
+  });
+
+  it('should re-emit select-year when a yearly chart bar is clicked', async () => {
+    const months: PnlBreakdownRow[] = Array.from({ length: 25 }, (_, idx) => {
+      const year = 2023 + Math.floor(idx / 12);
+      const month = String((idx % 12) + 1).padStart(2, '0');
+      return makePnlBreakdownRow({ key: `${year}-${month}`, realizedPnl: BigNumber('25') });
+    });
+
+    const wrapper = mountRow({ byMonth: months });
+
+    await wrapper.get('[data-testid="pnl-chart-bar-2024"] button[data-testid="pnl-chart-bar-track"]').trigger('click');
+    expect(wrapper.emitted('select-year')).toEqual([['2024']]);
   });
 });

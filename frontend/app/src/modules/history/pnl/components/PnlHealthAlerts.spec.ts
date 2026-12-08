@@ -28,11 +28,13 @@ function makeHealth(overrides: Partial<PnlHealth> = {}): PnlHealth {
 describe('pnl health alerts', () => {
   function mountAlerts(props: {
     fromTimestamp?: number;
+    hasRealizedEvents?: boolean;
     health: PnlHealth;
     numUnpricedEvents: number;
     processingFailure?: string;
     processingState?: ProcessingState;
     toTimestamp?: number;
+    unruledEventsCount?: number;
   }): VueWrapper {
     return mount(PnlHealthAlerts, {
       global: {
@@ -95,6 +97,7 @@ describe('pnl health alerts', () => {
       processingState: ProcessingState.RUNNING,
     });
     expect(running.get('[data-testid="pnl-process-now"]').attributes('data-loading')).toBe('true');
+    expect(running.get('[data-testid="pnl-process-running"]').text()).toContain('history.pnl.health.process_running');
     expect(running.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
   });
 
@@ -324,5 +327,83 @@ describe('pnl health alerts', () => {
     });
     expect(failed.get('[data-testid="pnl-processing-status-alert"]').text()).toContain('history.pnl.health.process_failed');
     expect(failed.get('[data-testid="pnl-processing-status-alert"]').text()).toContain('Database locked');
+  });
+
+  it('should use empty-period stale copy when there are no realized events and staleness affects the period', () => {
+    const unprocessedFromTs = Date.UTC(2026, 0, 15, 10, 0, 0);
+    const endOf2025 = Math.floor(Date.UTC(2025, 11, 31, 23, 59, 59) / 1000);
+    const endOf2026 = Math.floor(Date.UTC(2026, 11, 31, 23, 59, 59) / 1000);
+
+    const emptyStaleWithDate = mountAlerts({
+      hasRealizedEvents: false,
+      health: makeHealth({ stale: true, unprocessedFromTs }),
+      numUnpricedEvents: 0,
+      toTimestamp: endOf2026,
+    });
+    const withDateAlert = emptyStaleWithDate.get('[data-testid="pnl-stale-alert"]');
+    expect(withDateAlert.attributes('data-type')).toBe('warning');
+    expect(withDateAlert.text()).toContain('history.pnl.health.stale_description_empty_from');
+    expect(withDateAlert.text()).toContain('Jan 15, 2026 · UTC');
+    expect(withDateAlert.text()).not.toContain('history.pnl.health.stale_description_from');
+
+    const emptyStaleUnknownDate = mountAlerts({
+      hasRealizedEvents: false,
+      health: makeHealth({ stale: true, unprocessedFromTs: null }),
+      numUnpricedEvents: 0,
+      toTimestamp: endOf2026,
+    });
+    const unknownAlert = emptyStaleUnknownDate.get('[data-testid="pnl-stale-alert"]');
+    expect(unknownAlert.attributes('data-type')).toBe('warning');
+    expect(unknownAlert.text()).toContain('history.pnl.health.stale_description_empty');
+    expect(unknownAlert.text()).not.toContain('history.pnl.health.stale_description_from');
+
+    const emptyStaleAfterPeriod = mountAlerts({
+      hasRealizedEvents: false,
+      health: makeHealth({ stale: true, unprocessedFromTs }),
+      numUnpricedEvents: 0,
+      toTimestamp: endOf2025,
+    });
+    const afterAlert = emptyStaleAfterPeriod.get('[data-testid="pnl-stale-alert"]');
+    expect(afterAlert.attributes('data-type')).toBe('info');
+    expect(afterAlert.text()).toContain('history.pnl.health.stale_after_period_title');
+    expect(afterAlert.text()).toContain('history.pnl.health.stale_after_period_description_empty');
+    expect(afterAlert.text()).toContain('Jan 15, 2026 · UTC');
+  });
+
+  it('should surface unruled events inside incomplete inputs alert only on non-empty periods', () => {
+    const nonEmpty = mountAlerts({
+      hasRealizedEvents: true,
+      health: makeHealth(),
+      numUnpricedEvents: 0,
+      unruledEventsCount: 4,
+    });
+    expect(nonEmpty.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(true);
+    const unruledRow = nonEmpty.get('[data-testid="pnl-unruled-row"]');
+    expect(unruledRow.text()).toContain('history.pnl.health.unruled_events::4');
+
+    const rulesLink = nonEmpty.findAllComponents(RouterLinkStub)
+      .find(link => link.attributes('data-testid') === 'pnl-unruled-rules-link');
+    assert(rulesLink);
+    expect(rulesLink.text()).toContain('history.pnl.health.review_accounting_rules');
+    expect(rulesLink.props('to')).toEqual({ name: '/settings/accounting/' });
+
+    const emptyOnlyUnruled = mountAlerts({
+      hasRealizedEvents: false,
+      health: makeHealth(),
+      numUnpricedEvents: 0,
+      unruledEventsCount: 4,
+    });
+    expect(emptyOnlyUnruled.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(false);
+    expect(emptyOnlyUnruled.find('[data-testid="pnl-unruled-row"]').exists()).toBe(false);
+
+    const emptyWithUnpriced = mountAlerts({
+      hasRealizedEvents: false,
+      health: makeHealth(),
+      numUnpricedEvents: 1,
+      unruledEventsCount: 4,
+    });
+    expect(emptyWithUnpriced.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(true);
+    expect(emptyWithUnpriced.find('[data-testid="pnl-unpriced-row"]').exists()).toBe(true);
+    expect(emptyWithUnpriced.find('[data-testid="pnl-unruled-row"]').exists()).toBe(false);
   });
 });

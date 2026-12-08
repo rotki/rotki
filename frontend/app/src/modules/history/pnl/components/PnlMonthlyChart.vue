@@ -1,24 +1,69 @@
 <script setup lang="ts">
+import type { RouteLocationRaw } from 'vue-router';
 import type { PnlBreakdownRow } from '@/modules/history/pnl/types';
+import { Zero } from '@rotki/common';
 import { RuiIcon, RuiTooltip } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { buildBreakdownInspectRoute, PnlBreakdownTab } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import { buildPnlChartBars, type PnlChartData } from '@/modules/history/pnl/pnl-chart';
 
 const {
   byMonth,
+  fromTimestamp,
   profitCurrency,
   shouldShowAmount,
+  toTimestamp,
 } = defineProps<{
   byMonth: PnlBreakdownRow[];
+  fromTimestamp?: number;
   profitCurrency: string;
   shouldShowAmount: boolean;
+  toTimestamp?: number;
 }>();
+
+const emit = defineEmits<{
+  'select-year': [year: string];
+}>();
+
+const MONTH_KEY_PATTERN = /^\d{4}-\d{2}$/;
+const YEAR_KEY_PATTERN = /^\d{4}$/;
 
 const { t } = useI18n({ useScope: 'global' });
 
 const chartData = computed<PnlChartData>(() => buildPnlChartBars(byMonth));
+const rowsByMonthKey = computed<Map<string, PnlBreakdownRow>>(
+  () => new Map(byMonth.map(row => [row.key, row])),
+);
+
+function isMonthlyLinkBar(bar: PnlChartData['bars'][number]): boolean {
+  return !get(chartData).groupedByYear && MONTH_KEY_PATTERN.test(bar.key);
+}
+
+function isYearlyButtonBar(bar: PnlChartData['bars'][number]): boolean {
+  return get(chartData).groupedByYear && YEAR_KEY_PATTERN.test(bar.key);
+}
+
+function resolveMonthInspectRoute(bar: PnlChartData['bars'][number]): RouteLocationRaw {
+  const row: PnlBreakdownRow = get(rowsByMonthKey).get(bar.key) ?? {
+    basisRemoved: Zero,
+    key: bar.key,
+    numEvents: bar.numEvents,
+    numUnpricedEvents: 0,
+    proceeds: Zero,
+    realizedPnl: bar.realizedPnl,
+    taxfreePnl: bar.taxfreePnl,
+    totalPnl: bar.totalPnl,
+  };
+  return buildBreakdownInspectRoute({
+    fromTimestamp,
+    row,
+    tab: PnlBreakdownTab.MONTH,
+    toTimestamp,
+  });
+}
 
 function barAriaLabel(bar: PnlChartData['bars'][number]): string {
   if (!shouldShowAmount)
@@ -88,7 +133,49 @@ function barAriaLabel(bar: PnlChartData['bars'][number]): string {
             :data-testid="`pnl-chart-bar-${bar.key}`"
           >
             <template #activator>
+              <RouterLink
+                v-if="isMonthlyLinkBar(bar)"
+                :to="resolveMonthInspectRoute(bar)"
+                :aria-label="barAriaLabel(bar)"
+                class="h-36 w-6 sm:w-7 grid grid-rows-2 justify-items-center cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-rui-primary"
+                data-testid="pnl-chart-bar-track"
+              >
+                <div
+                  v-if="bar.isPositive && bar.heightPercent > 0"
+                  class="row-start-1 self-end w-full rounded-t bg-rui-success/80 transition-all"
+                  :style="{ height: `${bar.heightPercent}%` }"
+                  data-testid="pnl-bar-positive"
+                />
+                <div
+                  v-if="!bar.isPositive && bar.heightPercent > 0"
+                  class="row-start-2 self-start w-full rounded-b bg-rui-error/80 transition-all"
+                  :style="{ height: `${bar.heightPercent}%` }"
+                  data-testid="pnl-bar-negative"
+                />
+              </RouterLink>
+              <button
+                v-else-if="isYearlyButtonBar(bar)"
+                type="button"
+                :aria-label="barAriaLabel(bar)"
+                class="h-36 w-6 sm:w-7 grid grid-rows-2 justify-items-center cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-rui-primary"
+                data-testid="pnl-chart-bar-track"
+                @click="emit('select-year', bar.key)"
+              >
+                <div
+                  v-if="bar.isPositive && bar.heightPercent > 0"
+                  class="row-start-1 self-end w-full rounded-t bg-rui-success/80 transition-all"
+                  :style="{ height: `${bar.heightPercent}%` }"
+                  data-testid="pnl-bar-positive"
+                />
+                <div
+                  v-if="!bar.isPositive && bar.heightPercent > 0"
+                  class="row-start-2 self-start w-full rounded-b bg-rui-error/80 transition-all"
+                  :style="{ height: `${bar.heightPercent}%` }"
+                  data-testid="pnl-bar-negative"
+                />
+              </button>
               <div
+                v-else
                 tabindex="0"
                 role="img"
                 :aria-label="barAriaLabel(bar)"

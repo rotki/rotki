@@ -92,6 +92,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   } = useHistoricalBalancesProcessing();
 
   let activeController: AbortController | undefined;
+  let isSyncingFromRoute = false;
 
   const processingState = computed<ProcessingState>(() =>
     (get(processingPhase) !== undefined ? ProcessingState.RUNNING : get(rawProcessingState)));
@@ -109,34 +110,49 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
     return formatUtcRangeLabel(active.fromTimestamp, active.toTimestamp);
   });
 
+  function seedCustomBoundsFromYear(prevYear: string | undefined): void {
+    if (get(modelCustomStart) !== undefined || get(modelCustomEnd) !== undefined)
+      return;
+    if (!prevYear || prevYear === ALL_TIME_YEAR || prevYear === CUSTOM_YEAR)
+      return;
+
+    const previousBounds = resolvePeriodFilter(prevYear, get(modelQuarter));
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    set(modelCustomStart, previousBounds.fromTimestamp);
+    set(
+      modelCustomEnd,
+      previousBounds.toTimestamp !== undefined
+        ? Math.min(previousBounds.toTimestamp, nowSeconds)
+        : undefined,
+    );
+  }
+
   /**
    * Switching from an older year to the current year resets an unreachable future quarter to All;
-   * switching into Custom seeds its pickers from the previously active bounds when unset.
+   * switching into Custom seeds its pickers from the previously active bounds when unset, and
+   * leaving Custom clears stale custom bounds so re-entering Custom seeds from the new year.
    */
-  watch(modelYear, (nextYear, prevYear) => {
-    if (nextYear === CUSTOM_YEAR) {
-      if (get(modelCustomStart) === undefined && get(modelCustomEnd) === undefined && prevYear && prevYear !== ALL_TIME_YEAR && prevYear !== CUSTOM_YEAR) {
-        const previousBounds = resolvePeriodFilter(prevYear, get(modelQuarter));
-        const nowSeconds = Math.floor(Date.now() / 1000);
-        set(modelCustomStart, previousBounds.fromTimestamp);
-        set(
-          modelCustomEnd,
-          previousBounds.toTimestamp !== undefined
-            ? Math.min(previousBounds.toTimestamp, nowSeconds)
-            : undefined,
-        );
+  watch(
+    modelYear,
+    (nextYear, prevYear) => {
+      if (isSyncingFromRoute)
+        return;
+
+      if (nextYear === CUSTOM_YEAR) {
+        seedCustomBoundsFromYear(prevYear);
+        return;
       }
-      return;
-    }
 
-    if (nextYear === ALL_TIME_YEAR) {
-      set(modelQuarter, Quarter.ALL);
-      return;
-    }
+      if (prevYear === CUSTOM_YEAR) {
+        set(modelCustomStart, undefined);
+        set(modelCustomEnd, undefined);
+      }
 
-    if (isQuarterInFuture(nextYear, get(modelQuarter)))
-      set(modelQuarter, Quarter.ALL);
-  });
+      if (nextYear === ALL_TIME_YEAR || isQuarterInFuture(nextYear, get(modelQuarter)))
+        set(modelQuarter, Quarter.ALL);
+    },
+    { flush: 'sync' },
+  );
 
   watch(
     [modelYear, modelQuarter, modelCustomStart, modelCustomEnd],
@@ -166,14 +182,20 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
         return;
 
       const next = parsePeriodQuery(query, initialYear);
-      if (next.customStart !== get(modelCustomStart))
-        set(modelCustomStart, next.customStart);
-      if (next.customEnd !== get(modelCustomEnd))
-        set(modelCustomEnd, next.customEnd);
-      if (next.quarter !== get(modelQuarter))
-        set(modelQuarter, next.quarter);
-      if (next.year !== get(modelYear))
-        set(modelYear, next.year);
+      isSyncingFromRoute = true;
+      try {
+        if (next.customStart !== get(modelCustomStart))
+          set(modelCustomStart, next.customStart);
+        if (next.customEnd !== get(modelCustomEnd))
+          set(modelCustomEnd, next.customEnd);
+        if (next.quarter !== get(modelQuarter))
+          set(modelQuarter, next.quarter);
+        if (next.year !== get(modelYear))
+          set(modelYear, next.year);
+      }
+      finally {
+        isSyncingFromRoute = false;
+      }
     },
     { deep: true },
   );

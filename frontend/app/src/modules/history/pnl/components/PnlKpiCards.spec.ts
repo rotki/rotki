@@ -24,7 +24,11 @@ function makeCardTotals(overrides: Partial<PnlTotals> = {}): PnlTotals {
 }
 
 describe('pnl kpi cards', () => {
-  function mountCards(totals: PnlTotals, taxfreeAfterPeriod: number | null = 31536000): VueWrapper {
+  function mountCards(
+    totals: PnlTotals,
+    taxfreeAfterPeriod: number | null = 31536000,
+    openDataIssuesTotal?: number,
+  ): VueWrapper {
     return mount(PnlKpiCards, {
       global: {
         stubs: {
@@ -32,6 +36,7 @@ describe('pnl kpi cards', () => {
         },
       },
       props: {
+        openDataIssuesTotal,
         profitCurrency: 'EUR',
         taxfreeAfterPeriod,
         totals,
@@ -48,22 +53,29 @@ describe('pnl kpi cards', () => {
     expect(wrapper.get('[data-testid="pnl-kpi-total-value"]').text()).toBe('570');
     expect(wrapper.get('[data-testid="pnl-kpi-events-value"]').text()).toBe('7');
     expect(wrapper.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-kpi-open-issues"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-kpi-fees-subtext"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-kpi-taxfree-subtext"]').text()).toBe('history.pnl.kpi.taxfree_threshold::2, 365');
   });
 
-  it('should show fees subtext, disabled tax-free state, and unpriced warning when present', () => {
+  it('should show fees subtext, disabled tax-free state, unpriced warning, and open data issues warning when present', () => {
     const wrapper = mountCards(
       makeCardTotals({
         feesTaxablePnl: BigNumber('-15.5'),
         numUnpricedEvents: 3,
       }),
       null,
+      2,
     );
 
     expect(wrapper.find('[data-testid="pnl-kpi-fees-subtext"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="pnl-kpi-taxfree-subtext"]').text()).toBe('history.pnl.kpi.taxfree_disabled');
     expect(wrapper.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-kpi-unpriced-count"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="pnl-kpi-open-issues"]').text()).toBe('history.pnl.kpi.open_issues_count::2');
+
+    const pricedWithIssues = mountCards(makeCardTotals(), 31536000, 1);
+    expect(pricedWithIssues.find('[data-testid="pnl-kpi-priced-ok"]').exists()).toBe(true);
+    expect(pricedWithIssues.get('[data-testid="pnl-kpi-open-issues"]').text()).toBe('history.pnl.kpi.open_issues_count::1');
   });
 });

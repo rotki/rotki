@@ -5051,6 +5051,7 @@
           "total_pnl": "Total PnL"
         },
         "empty": "No breakdown entries for this period.",
+        "empty_search": "No matching assets found.",
         "inspect_all_events": "Inspect all events",
         "period_total": "Period total",
         "showing_count": "Showing {shown} of {total}",
@@ -5065,6 +5066,8 @@
       "empty": {
         "description": "No taxable disposals, income, or deductible fees occurred in the selected period. Try choosing a different time range or reviewing your accounting rules.",
         "inspect_events": "Inspect events",
+        "stale_description": "Process cost basis above to calculate realized PnL for this period. Your current calculation settings are shown below.",
+        "stale_title": "Cost basis processing required for this period",
         "title": "No realized PnL events in this period",
         "unruled_note": "1 event in this period had no matching accounting rule and realized 0. | {count} events in this period had no matching accounting rule and realized 0."
       },
@@ -5078,13 +5081,18 @@
         "process_not_started": "Processing could not start right now because another history task is running.",
         "process_now": "Process now",
         "process_running": "Cost basis recalculation is in progress. This report will refresh automatically when processing finishes.",
+        "review_accounting_rules": "Review accounting rules",
         "review_missing_prices": "Review missing prices",
         "stale_after_period_description": "History events, accounting rules, or settings changed after this period (starting {date}). Figures below are unaffected, though processing is needed for newer periods.",
+        "stale_after_period_description_empty": "History events, accounting rules, or settings changed after this period (starting {date}). This period is unaffected, though processing is needed for newer periods.",
         "stale_after_period_title": "Newer cost basis changes pending",
         "stale_description": "History events, accounting rules, or settings changed since the last cost basis pass. Figures below may be outdated until reprocessed.",
+        "stale_description_empty": "History events, accounting rules, or settings changed since the last cost basis pass. Process cost basis to calculate realized PnL for this period.",
+        "stale_description_empty_from": "History events, accounting rules, or settings changed from {date}. Process cost basis to calculate realized PnL for this period.",
         "stale_description_from": "History events, accounting rules, or settings changed from {date}. Figures below may be outdated until reprocessed.",
         "stale_title": "Cost basis needs reprocessing",
-        "unpriced_events": "{count} event in this period has no price and is excluded from PnL until priced. | {count} events in this period have no price and are excluded from PnL until priced."
+        "unpriced_events": "{count} event in this period has no price and is excluded from PnL until priced. | {count} events in this period have no price and are excluded from PnL until priced.",
+        "unruled_events": "{count} event in this period had no matching accounting rule and realized 0. | {count} events in this period had no matching accounting rule and realized 0."
       },
       "insights": {
         "bar_aria_label": "{label}: {amount}",
@@ -5112,6 +5120,7 @@
         "fees_short": "Fees",
         "income_short": "Income",
         "lots_consumed": "{count} lot consumed | {count} lots consumed",
+        "open_issues_count": "{count} open issue | {count} open issues",
         "proceeds_short": "Proceeds",
         "taxable_pnl": "Taxable realized PnL",
         "taxfree_disabled": "Tax-free period disabled",

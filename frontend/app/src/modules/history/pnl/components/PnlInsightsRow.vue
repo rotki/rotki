@@ -20,14 +20,22 @@ interface AssetHighlightRow {
 
 const {
   byMonth,
+  fromTimestamp,
   insights,
   profitCurrency,
+  toTimestamp,
   totals,
 } = defineProps<{
   byMonth: PnlBreakdownRow[];
+  fromTimestamp?: number;
   insights: PnlInsights;
   profitCurrency: string;
+  toTimestamp?: number;
   totals: PnlTotals;
+}>();
+
+const emit = defineEmits<{
+  'select-year': [year: string];
 }>();
 
 const EMPTY_PLACEHOLDER = '-';
@@ -67,8 +75,11 @@ const assetHighlights = computed<AssetHighlightRow[]>(() => [
   >
     <PnlMonthlyChart
       :by-month="byMonth"
+      :from-timestamp="fromTimestamp"
       :profit-currency="profitCurrency"
       :should-show-amount="shouldShowAmount"
+      :to-timestamp="toTimestamp"
+      @select-year="emit('select-year', $event)"
     />
 
     <section

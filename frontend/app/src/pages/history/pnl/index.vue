@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { RouteLocationRaw } from 'vue-router';
 import { RuiAlert, RuiButton, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, ref } from 'vue';
@@ -14,7 +13,9 @@ import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue'
 import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
 import PnlPeriodBar from '@/modules/history/pnl/components/PnlPeriodBar.vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
+import { isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
+import { Quarter } from '@/modules/settings/types/frontend-settings';
 import ConfirmDialog from '@/modules/shell/components/dialogs/ConfirmDialog.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
@@ -60,9 +61,19 @@ const isProcessing = computed<boolean>(() => get(processingState) === Processing
 
 const hideReportContent = computed<boolean>(() => Boolean(get(error)) || get(isInvalidCustomRange));
 
+const isStaleInPeriod = computed<boolean>(() => {
+  const current = get(summary);
+  return Boolean(current?.health.stale) && !isStaleAfterPeriod(current?.health.unprocessedFromTs, get(loadedFilter)?.toTimestamp);
+});
+
 const isEmptyPeriod = computed<boolean>(() => {
   const current = get(summary);
-  return !!current && !current.health.stale && current.totals.numEvents === 0;
+  return !!current && !get(isStaleInPeriod) && current.totals.numEvents === 0;
+});
+
+const isStaleEmptyPeriod = computed<boolean>(() => {
+  const current = get(summary);
+  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0;
 });
 
 const showReportSections = computed<boolean>(() => {
@@ -70,13 +81,29 @@ const showReportSections = computed<boolean>(() => {
   return !!current && current.totals.numEvents > 0;
 });
 
-const showRulesAndSettings = computed<boolean>(() => get(isEmptyPeriod) || get(showReportSections));
+const showRulesAndSettings = computed<boolean>(() =>
+  get(isEmptyPeriod) || get(isStaleEmptyPeriod) || get(showReportSections));
 
-const emptyEventsRoute = computed<RouteLocationRaw>(() =>
+const hasRealizedEvents = computed<boolean>(() => {
+  const current = get(summary);
+  return Boolean(current && current.totals.numEvents > 0);
+});
+
+const loadedPeriodKey = computed<string>(() => {
+  const filter = get(loadedFilter);
+  return `${filter?.fromTimestamp ?? ''}:${filter?.toTimestamp ?? ''}`;
+});
+
+const emptyEventsRoute = computed<ReturnType<typeof buildCostBasisEventsRoute>>(() =>
   buildCostBasisEventsRoute({
     fromTimestamp: get(loadedFilter)?.fromTimestamp,
     toTimestamp: get(loadedFilter)?.toTimestamp,
   }));
+
+function selectYear(selectedYear: string): void {
+  set(modelQuarter, Quarter.ALL);
+  set(modelYear, selectedYear);
+}
 
 function openRecalculateConfirm(): void {
   set(showRecalculateConfirm, true);
@@ -150,7 +177,6 @@ async function confirmRecalculate(): Promise<void> {
         v-model:custom-start="modelCustomStart"
         v-model:custom-end="modelCustomEnd"
         :custom-range-error="customRangeError"
-        :disabled="isProcessing"
         :utc-range-label="utcRangeLabel"
         :method="hideReportContent ? undefined : summary?.method"
         :profit-currency="hideReportContent ? undefined : summary?.profitCurrency"
@@ -205,7 +231,9 @@ async function confirmRecalculate(): Promise<void> {
 
       <PnlHealthAlerts
         :health="hideReportContent ? undefined : summary?.health"
+        :has-realized-events="!hideReportContent && hasRealizedEvents"
         :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
+        :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"
         :processing-state="processingState"
         :processing-failure="processingFailure"
         :from-timestamp="loadedFilter?.fromTimestamp"
@@ -256,11 +284,30 @@ async function confirmRecalculate(): Promise<void> {
           </RouterLink>
         </div>
 
+        <div
+          v-else-if="isStaleEmptyPeriod"
+          class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
+          data-testid="pnl-stale-empty-state"
+        >
+          <RuiIcon
+            name="lu-refresh-cw"
+            size="32"
+            class="text-rui-text-secondary"
+          />
+          <h2 class="text-base font-semibold text-rui-text">
+            {{ t('history.pnl.empty.stale_title') }}
+          </h2>
+          <p class="max-w-md text-sm text-rui-text-secondary">
+            {{ t('history.pnl.empty.stale_description') }}
+          </p>
+        </div>
+
         <template v-else-if="showReportSections">
           <PnlKpiCards
             :totals="summary.totals"
             :profit-currency="summary.profitCurrency"
             :taxfree-after-period="summary.settings.taxfreeAfterPeriod"
+            :open-data-issues-total="summary.health.openDataIssues.total"
           />
 
           <PnlInsightsRow
@@ -268,6 +315,9 @@ async function confirmRecalculate(): Promise<void> {
             :insights="summary.insights"
             :totals="summary.totals"
             :profit-currency="summary.profitCurrency"
+            :from-timestamp="loadedFilter?.fromTimestamp"
+            :to-timestamp="loadedFilter?.toTimestamp"
+            @select-year="selectYear($event)"
           />
 
           <PnlBreakdownSection
@@ -286,6 +336,7 @@ async function confirmRecalculate(): Promise<void> {
           :rules-attribution-complete="summary.rulesAttributionComplete"
           :unruled-events-count="summary.unruledEventsCount"
           :profit-currency="summary.profitCurrency"
+          :period-key="loadedPeriodKey"
         />
       </div>
     </div>

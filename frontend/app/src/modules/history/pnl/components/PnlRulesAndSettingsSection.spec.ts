@@ -127,7 +127,9 @@ describe('pnlRulesAndSettingsSection', () => {
     expect(wrapper.get('[data-testid="pnl-rules-summary"]').text()).toBe(
       'history.pnl.rules.summary::history.pnl.rules.summary_overrides::1, history.pnl.rules.summary_rules::3',
     );
-    expect(wrapper.get('[data-testid="pnl-rules-unruled-note"]').text()).toBe('history.pnl.rules.unruled_note::2');
+    const unruledNote = wrapper.get('[data-testid="pnl-rules-unruled-note"]');
+    expect(unruledNote.text()).toBe('history.pnl.rules.unruled_note::2');
+    expect(unruledNote.classes()).toContain('text-rui-warning');
 
     const scopeChips = wrapper.findAll('[data-testid="pnl-rule-scope-chip"]').map(chip => chip.text());
     expect(scopeChips).toEqual([
@@ -302,5 +304,69 @@ describe('pnlRulesAndSettingsSection', () => {
       ],
     });
     expect(wrapper.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['10', '500']);
+  });
+
+  it('should preserve expansion, activeFilter, and sort when appliedRules updates on the same periodKey and reset them when periodKey changes', async () => {
+    const makeSixteenRules = (firstMatched: number, firstPnl: string, secondMatched: number, secondPnl: string): PnlAppliedRule[] => [
+      makePnlAppliedRule({
+        identifier: 1,
+        matchedEvents: firstMatched,
+        pnlImpact: new BigNumber(firstPnl),
+        scope: PnlRuleScope.DEFAULT,
+        taxable: true,
+      }),
+      makePnlAppliedRule({
+        identifier: 2,
+        matchedEvents: secondMatched,
+        pnlImpact: new BigNumber(secondPnl),
+        scope: PnlRuleScope.PROTOCOL,
+        taxable: true,
+      }),
+      ...Array.from({ length: 14 }, (_, idx) => makePnlAppliedRule({
+        identifier: idx + 3,
+        matchedEvents: 1,
+        pnlImpact: new BigNumber('0'),
+        scope: PnlRuleScope.DEFAULT,
+        taxable: false,
+      })),
+    ];
+
+    const wrapper = mountSection({
+      appliedRules: makeSixteenRules(10, '200', 2, '1200'),
+      periodKey: '2025',
+    });
+
+    // > 15 rules starts collapsed; expand, filter to Taxable, and sort by Matched Events ascending
+    expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="pnl-rules-toggle"]').trigger('click');
+    await wrapper.get('[data-testid="pnl-rules-filter-taxable"]').trigger('click');
+
+    const sortButtons = wrapper.findAll('thead button');
+    await sortButtons[0].trigger('click');
+    expect(wrapper.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['1200', '200']);
+
+    // Background reload on the same periodKey preserves userExpanded, activeFilter, and sort
+    await wrapper.setProps({
+      appliedRules: makeSixteenRules(12, '250', 3, '1300'),
+      periodKey: '2025',
+    });
+
+    expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="pnl-rules-toggle"]').attributes('aria-expanded')).toBe('true');
+    expect(wrapper.findAll('[data-testid="pnl-rule-scope-chip"]')).toHaveLength(2);
+    expect(wrapper.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['1300', '250']);
+
+    // Switching periodKey resets userExpanded, activeFilter, and sort
+    await wrapper.setProps({
+      appliedRules: makeSixteenRules(10, '50', 2, '500'),
+      periodKey: '2024',
+    });
+
+    expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-rules-toggle"]').attributes('aria-expanded')).toBe('false');
+
+    await wrapper.get('[data-testid="pnl-rules-toggle"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="pnl-rule-scope-chip"]')).toHaveLength(16);
+    expect(wrapper.findAll('[data-testid="fiat-display"]').slice(0, 2).map(el => el.text())).toEqual(['50', '500']);
   });
 });

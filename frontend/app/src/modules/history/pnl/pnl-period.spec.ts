@@ -9,6 +9,7 @@ import {
   getQuarterUtcBounds,
   getRecentYears,
   isQuarterInFuture,
+  isStaleAfterPeriod,
   mergePeriodQuery,
   parsePeriodQuery,
   resolvePeriodFilter,
@@ -60,6 +61,24 @@ describe('pnl period helpers', () => {
     expect(isQuarterInFuture('2025', Quarter.Q4, midMay2025)).toBe(true);
     expect(isQuarterInFuture(ALL_TIME_YEAR, Quarter.Q4, midMay2025)).toBe(false);
     expect(isQuarterInFuture(CUSTOM_YEAR, Quarter.Q4, midMay2025)).toBe(false);
+  });
+
+  it('should detect when unprocessed history starts strictly after the selected period end', () => {
+    const periodEndSeconds = 1735689599;
+    const periodEndMs = periodEndSeconds * 1000;
+
+    expect(isStaleAfterPeriod(null, periodEndSeconds)).toBe(false);
+    expect(isStaleAfterPeriod(undefined, periodEndSeconds)).toBe(false);
+    expect(isStaleAfterPeriod(0, periodEndSeconds)).toBe(false);
+    expect(isStaleAfterPeriod(-1000, periodEndSeconds)).toBe(false);
+    expect(isStaleAfterPeriod(Number.NaN, periodEndSeconds)).toBe(false);
+    expect(isStaleAfterPeriod(Number.POSITIVE_INFINITY, periodEndSeconds)).toBe(false);
+    expect(isStaleAfterPeriod(periodEndMs + 1, undefined)).toBe(false);
+
+    expect(isStaleAfterPeriod(periodEndMs, periodEndSeconds)).toBe(false);
+    expect(isStaleAfterPeriod(periodEndMs - 1, periodEndSeconds)).toBe(false);
+    expect(isStaleAfterPeriod(periodEndMs + 1, periodEndSeconds)).toBe(true);
+    expect(isStaleAfterPeriod(periodEndMs + 60_000, periodEndSeconds)).toBe(true);
   });
 
   it('should validate custom ranges for inverted, equal, and open-ended future start bounds', () => {

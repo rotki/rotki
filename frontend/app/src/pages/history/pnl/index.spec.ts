@@ -147,16 +147,40 @@ const PnlHealthAlertsStub = defineComponent({
   name: 'PnlHealthAlerts',
   props: {
     fromTimestamp: { default: undefined, type: Number },
+    hasRealizedEvents: { default: true, type: Boolean },
     health: { default: undefined, type: Object },
+    numUnpricedEvents: { default: 0, type: Number },
     toTimestamp: { default: undefined, type: Number },
+    unruledEventsCount: { default: 0, type: Number },
   },
   template: '<button data-testid="pnl-health-stub" @click="$emit(\'process-now\')" />',
+});
+
+const PnlInsightsRowStub = defineComponent({
+  emits: ['select-year'],
+  inheritAttrs: false,
+  name: 'PnlInsightsRow',
+  props: {
+    fromTimestamp: { default: undefined, type: Number },
+    toTimestamp: { default: undefined, type: Number },
+  },
+  template: '<button data-testid="pnl-insights-stub" @click="$emit(\'select-year\', \'2024\')" />',
+});
+
+const PnlKpiCardsStub = defineComponent({
+  inheritAttrs: false,
+  name: 'PnlKpiCards',
+  props: {
+    openDataIssuesTotal: { default: 0, type: Number },
+  },
+  template: '<div data-testid="pnl-kpi-stub" />',
 });
 
 const PnlRulesAndSettingsSectionStub = defineComponent({
   inheritAttrs: false,
   name: 'PnlRulesAndSettingsSection',
   props: {
+    periodKey: { default: undefined, type: String },
     rulesAttributionComplete: { required: true, type: Boolean },
   },
   template: '<div data-testid="pnl-rules-stub" :data-attribution-complete="String(rulesAttributionComplete)" />',
@@ -186,8 +210,8 @@ describe('history pnl report page', () => {
         stubs: {
           PnlBreakdownSection: PnlBreakdownSectionStub,
           PnlHealthAlerts: PnlHealthAlertsStub,
-          PnlInsightsRow: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-insights-stub" />' }),
-          PnlKpiCards: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-kpi-stub" />' }),
+          PnlInsightsRow: PnlInsightsRowStub,
+          PnlKpiCards: PnlKpiCardsStub,
           PnlPeriodBar: PnlPeriodBarStub,
           PnlRulesAndSettingsSection: PnlRulesAndSettingsSectionStub,
           RouterLink: RouterLinkStub,
@@ -207,23 +231,39 @@ describe('history pnl report page', () => {
     });
   }
 
-  it('should render all report sections, forward loadedFilter timestamps, attribution flag, and processNow, and confirm before triggering recalculate', async () => {
-    const summary = makePnlSummary({ rulesAttributionComplete: false });
+  it('should render all report sections, forward loadedFilter timestamps, attribution flag, health counts, period key, and processNow, handle year drill-down, and confirm before triggering recalculate', async () => {
+    const summary = makePnlSummary({
+      health: { openDataIssues: { byKind: { negative_balance: 2 }, total: 2 }, stale: false, unprocessedFromTs: null },
+      rulesAttributionComplete: false,
+      unruledEventsCount: 3,
+    });
     set(summaryRef, summary);
     set(filterRef, { fromTimestamp: 1704067200, toTimestamp: 1735689599 });
     set(loadedFilterRef, { fromTimestamp: 1735689600, toTimestamp: 1767225599 });
     const wrapper = mountPage();
 
     expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(true);
+    expect(wrapper.getComponent(PnlKpiCardsStub).props('openDataIssuesTotal')).toBe(2);
     expect(wrapper.find('[data-testid="pnl-insights-stub"]').exists()).toBe(true);
+    expect(wrapper.getComponent(PnlInsightsRowStub).props('fromTimestamp')).toBe(1735689600);
+    expect(wrapper.getComponent(PnlInsightsRowStub).props('toTimestamp')).toBe(1767225599);
     expect(wrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(true);
     expect(wrapper.getComponent(PnlBreakdownSectionStub).props('totals')).toEqual(summary.totals);
     expect(wrapper.getComponent(PnlBreakdownSectionStub).props('fromTimestamp')).toBe(1735689600);
     expect(wrapper.getComponent(PnlBreakdownSectionStub).props('toTimestamp')).toBe(1767225599);
     expect(wrapper.getComponent(PnlHealthAlertsStub).props('fromTimestamp')).toBe(1735689600);
     expect(wrapper.getComponent(PnlHealthAlertsStub).props('toTimestamp')).toBe(1767225599);
+    expect(wrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(true);
+    expect(wrapper.getComponent(PnlHealthAlertsStub).props('unruledEventsCount')).toBe(3);
     expect(wrapper.get('[data-testid="pnl-rules-stub"]').attributes('data-attribution-complete')).toBe('false');
+    expect(wrapper.getComponent(PnlRulesAndSettingsSectionStub).props('periodKey')).toBe('1735689600:1767225599');
     expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+
+    set(modelQuarter, Quarter.Q2);
+    await wrapper.get('[data-testid="pnl-insights-stub"]').trigger('click');
+    expect(get(modelQuarter)).toBe(Quarter.ALL);
+    expect(get(modelYear)).toBe('2024');
 
     const settingsLink = wrapper.getComponent(RouterLinkStub);
     expect(settingsLink.props('to')).toEqual({ name: '/settings/accounting/' });
@@ -250,17 +290,17 @@ describe('history pnl report page', () => {
     expect(wrapper.find('[data-testid="pnl-recalculate-confirm-dialog"]').exists()).toBe(false);
   });
 
-  it('should disable recalculate and period bar while cost basis processing is running', () => {
+  it('should disable recalculate while keeping period bar enabled during cost basis processing', () => {
     set(processingStateRef, ProcessingState.RUNNING);
     const wrapper = mountPage();
 
     const recalculateBtn = wrapper.get('[data-testid="pnl-recalculate-button"]');
     expect(recalculateBtn.attributes('disabled')).toBeDefined();
     expect(recalculateBtn.attributes('data-loading')).toBe('true');
-    expect(wrapper.getComponent(PnlPeriodBarStub).props('disabled')).toBe(true);
+    expect(wrapper.getComponent(PnlPeriodBarStub).props('disabled')).toBe(false);
   });
 
-  it('should show empty state with inspect events link, unruled note, and rules section when realized events are zero and cost basis is not stale', () => {
+  it('should show empty state when realized events are zero unless staleness affects the period, and show stale empty state with settings when stale in period', () => {
     set(summaryRef, makePnlSummary({
       totals: makePnlTotals({ numEvents: 0 }),
       unruledEventsCount: 3,
@@ -268,9 +308,11 @@ describe('history pnl report page', () => {
     const emptyWrapper = mountPage();
 
     expect(emptyWrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(true);
+    expect(emptyWrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
     expect(emptyWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
     expect(emptyWrapper.get('[data-testid="pnl-empty-unruled-note"]').text()).toContain('history.pnl.empty.unruled_note');
     expect(emptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+    expect(emptyWrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(false);
 
     const inspectLink = emptyWrapper.findAllComponents(RouterLinkStub)
       .find(link => link.attributes('data-testid') === 'pnl-empty-inspect-events');
@@ -292,6 +334,20 @@ describe('history pnl report page', () => {
     expect(zeroUnruledWrapper.find('[data-testid="pnl-empty-unruled-note"]').exists()).toBe(false);
     expect(zeroUnruledWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
 
+    // Staleness strictly AFTER the selected period (2025) still shows empty state & settings
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: Date.UTC(2026, 0, 15, 10, 0, 0) },
+      totals: makePnlTotals({ numEvents: 0 }),
+      unruledEventsCount: 2,
+    }));
+    const staleAfterEmptyWrapper = mountPage();
+    expect(staleAfterEmptyWrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(true);
+    expect(staleAfterEmptyWrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(staleAfterEmptyWrapper.get('[data-testid="pnl-empty-unruled-note"]').text()).toContain('history.pnl.empty.unruled_note');
+    expect(staleAfterEmptyWrapper.find('[data-testid="pnl-empty-inspect-events"]').exists()).toBe(true);
+    expect(staleAfterEmptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+
+    // Staleness affecting the selected period renders stale-empty explanation card while keeping rules/settings visible
     set(summaryRef, makePnlSummary({
       health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: 1700000000000 },
       totals: makePnlTotals({ numEvents: 0 }),
@@ -301,7 +357,11 @@ describe('history pnl report page', () => {
 
     expect(staleEmptyWrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
     expect(staleEmptyWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
-    expect(staleEmptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(false);
+    const staleCard = staleEmptyWrapper.get('[data-testid="pnl-stale-empty-state"]');
+    expect(staleCard.text()).toContain('history.pnl.empty.stale_title');
+    expect(staleCard.text()).toContain('history.pnl.empty.stale_description');
+    expect(staleEmptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+    expect(staleEmptyWrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(false);
   });
 
   it('should hide stale sections, health, and calculation badge on invalid custom range', () => {

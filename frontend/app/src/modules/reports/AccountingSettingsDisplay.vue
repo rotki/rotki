@@ -40,7 +40,7 @@ function formatTaxfreeValue(): boolean | string {
   if (!period || period <= 0)
     return false;
 
-  return t('account_settings_display.days', { days: period / SECONDS_PER_DAY });
+  return t('account_settings_display.days', { days: Math.round(period / SECONDS_PER_DAY) });
 }
 
 function formatDustThreshold(value: BigNumber | string): string {

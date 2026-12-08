@@ -333,7 +333,7 @@ watch(() => breakdowns, resetPaginationPage);
             class="py-4 text-sm text-rui-text-secondary"
             data-testid="pnl-breakdown-empty"
           >
-            {{ t('history.pnl.breakdown.empty') }}
+            {{ isAssetSearchActive ? t('history.pnl.breakdown.empty_search') : t('history.pnl.breakdown.empty') }}
           </div>
         </template>
 

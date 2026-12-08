@@ -22,9 +22,17 @@ import AccountingRuleEventCell from '@/modules/settings/accounting/rule/Accounti
 import AccountingTreatmentChip from '@/modules/settings/accounting/rule/AccountingTreatmentChip.vue';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
 
-const { appliedRules, profitCurrency, rulesAttributionComplete, settings, unruledEventsCount } = defineProps<{
+const {
+  appliedRules,
+  periodKey,
+  profitCurrency,
+  rulesAttributionComplete,
+  settings,
+  unruledEventsCount,
+} = defineProps<{
   settings: PnlCostBasisSettings;
   appliedRules: PnlAppliedRule[];
+  periodKey?: string;
   rulesAttributionComplete: boolean;
   unruledEventsCount: number;
   profitCurrency: string;
@@ -131,11 +139,14 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
   return t('history.pnl.rules.event_ids_multiple', { count: rule.eventIds.length });
 }
 
-watch(() => appliedRules, () => {
-  set(userExpanded, null);
-  set(activeFilter, RulesFilter.ALL);
-  set(sort, { column: undefined, direction: 'asc' });
-});
+watch(
+  () => (periodKey !== undefined ? periodKey : appliedRules),
+  () => {
+    set(userExpanded, null);
+    set(activeFilter, RulesFilter.ALL);
+    set(sort, { column: undefined, direction: 'asc' });
+  },
+);
 </script>
 
 <template>
@@ -191,7 +202,7 @@ watch(() => appliedRules, () => {
               </span>
               <span
                 v-if="unruledEventsCount > 0"
-                class="text-xs text-rui-text-secondary"
+                class="text-xs text-rui-warning"
                 data-testid="pnl-rules-unruled-note"
               >
                 {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}

@@ -131,6 +131,25 @@ export function isQuarterInFuture(
 }
 
 /**
+ * True when all unprocessed history lies strictly after the selected period's end bound,
+ * meaning the period itself is unaffected by pending processing.
+ *
+ * @param unprocessedFromTs - Earliest unprocessed event timestamp in milliseconds (`0`, `null`, or `undefined` when unavailable).
+ * @param toTimestamp - Inclusive period end bound in Unix seconds (`undefined` for open-ended ranges).
+ */
+export function isStaleAfterPeriod(
+  unprocessedFromTs: number | null | undefined,
+  toTimestamp?: number,
+): boolean {
+  return unprocessedFromTs !== null
+    && unprocessedFromTs !== undefined
+    && Number.isFinite(unprocessedFromTs)
+    && unprocessedFromTs > 0
+    && toTimestamp !== undefined
+    && toTimestamp * 1000 < unprocessedFromTs;
+}
+
+/**
  * Validates custom period bounds against both the `/history/events/` period pill (`start < end`)
  * and the backend `TimestampRangeSchema` default (`to_timestamp = ts_now` when omitted).
  */
