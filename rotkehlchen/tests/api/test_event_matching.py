@@ -1,3 +1,4 @@
+from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -17,6 +18,7 @@ from rotkehlchen.db.constants import (
 )
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import (
     AssetMovement,
@@ -1168,6 +1170,36 @@ def test_get_history_events_with_two_movements_matched_in_one_tx(
     assert result['entries'][0]['grouped_events_num'] == 5
     assert result['entries'][0]['entry']['entry_type'] == HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize()  # noqa: E501
     joined_group_id = result['entries'][0]['entry']['group_identifier']
+
+    # The count covers all the joined groups also when filtering, paginating, or when the
+    # joined groups are split across query chunks (duplicating their link rows).
+    for filters in (
+        {'location': Location.ETHEREUM.serialize()},
+        {'location': Location.KRAKEN.serialize(), 'asset': A_ETH.identifier},
+        {'asset': A_BAT.identifier},
+        {'limit': 1, 'offset': 0},
+    ):
+        assert [x['grouped_events_num'] for x in assert_proper_response_with_result(
+            response=requests.post(
+                api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+                json={'aggregate_by_group_ids': True} | filters,
+            ),
+            rotkehlchen_api_server=rotkehlchen_api_server,
+        )['entries']] == [5]
+
+    with patch(
+        'rotkehlchen.db.history_events.get_query_chunks',
+        new=partial(get_query_chunks, chunk_size=1),
+    ):
+        result = assert_proper_response_with_result(
+            response=requests.post(
+                api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+                json={'aggregate_by_group_ids': True},
+            ),
+            rotkehlchen_api_server=rotkehlchen_api_server,
+        )
+    assert result['entries_total'] == 1
+    assert [x['grouped_events_num'] for x in result['entries']] == [5]
 
     # Expanding the group returns all its events, with one subgroup per matched pair
     for group_identifiers in (

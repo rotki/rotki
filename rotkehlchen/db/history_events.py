@@ -2465,8 +2465,6 @@ class DBHistoryEvents:
         of each linked event id to its link pair anchor (the left event id) so that display
         grouping can tell apart several matched pairs joined into the same group.
         """
-        movement_group_to_match_info: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
-        match_group_to_movement_info: dict[str, tuple[str, int]] = {}
         joined_group_ids: dict[str, str] = {}
         event_to_pair: dict[int, int] = {}
         if len(events_result) == 0:
@@ -2487,7 +2485,8 @@ class DBHistoryEvents:
 
         result_group_ids = {event.group_identifier for event in events_list}
         group_ids_to_count: set[str] = set()
-        matched_rows: list[tuple[int, int, str, str, int, int]] = []
+        # a set since the same link can be found from several chunks
+        matched_rows: set[tuple[int, int, str, str, int, int]] = set()
         for chunk, placeholders in get_query_chunks(list(result_group_ids)):
             # First, find the ids of all movements associated with the provided events in a cte,
             # then load the info for these movements and all events that may be matched with them.
@@ -2533,7 +2532,7 @@ class DBHistoryEvents:
                     link_type.serialize_for_db(),
                 ),
             ):
-                matched_rows.append((
+                matched_rows.add((
                     (movement_id := int(row[0])),
                     (match_id := int(row[1])),
                     (movement_group_identifier := row[2]),
@@ -2567,6 +2566,7 @@ class DBHistoryEvents:
                 group_counts[row[0]] = row[1]
 
         asset_movement_entry_type = HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db()
+        joined_members: dict[str, list[str]] = {}  # joined group id -> its group ids
         for (
             movement_id,
             match_id,
@@ -2574,9 +2574,7 @@ class DBHistoryEvents:
             match_group_identifier,
             movement_entry_type,
             match_entry_type,
-        ) in sorted(matched_rows):
-            movement_group_count = group_counts.get(movement_group_identifier, 0)
-            match_group_count = group_counts.get(match_group_identifier, 0)
+        ) in sorted(matched_rows):  # sorted so the joined group id doesn't depend on row order
             if (
                 movement_entry_type == asset_movement_entry_type and
                 match_entry_type == asset_movement_entry_type
@@ -2591,46 +2589,28 @@ class DBHistoryEvents:
 
             # Several movements can be matched with events of the same group (e.g. two
             # exchange deposits sent in one transaction). Keep all of them in one joined group.
-            # Rows are sorted so the joined group id doesn't depend on the query's row order.
             canonical_group_identifier = joined_group_ids.get(
                 match_group_identifier,
                 joined_group_ids.get(movement_group_identifier, canonical_group_identifier),
             )
-            previous_ids = (
-                joined_group_ids.get(match_group_identifier),
-                joined_group_ids.get(movement_group_identifier),
-            )
-            for group_identifier, joined_id in joined_group_ids.items():
-                if joined_id in previous_ids:
+            for group_identifier in (movement_group_identifier, match_group_identifier):
+                if (joined_id := joined_group_ids.get(group_identifier)) is None:
                     joined_group_ids[group_identifier] = canonical_group_identifier
-            joined_group_ids[movement_group_identifier] = canonical_group_identifier
-            joined_group_ids[match_group_identifier] = canonical_group_identifier
+                    joined_members.setdefault(canonical_group_identifier, []).append(group_identifier)  # noqa: E501
+                elif joined_id != canonical_group_identifier:  # merge the two joined groups
+                    for member in joined_members.pop(joined_id):
+                        joined_group_ids[member] = canonical_group_identifier
+                        joined_members[canonical_group_identifier].append(member)
 
-            movement_group_to_match_info[movement_group_identifier].append((
-                match_id,
-                match_group_identifier,
-                match_group_count,
-            ))
-            match_group_to_movement_info[match_group_identifier] = (
-                movement_group_identifier,
-                movement_group_count,
-            )
-            if match_group_identifier not in movement_group_to_match_info:
-                # Skip decrementing the total only in the case where a movement is matched with
-                # another movement, and this logic will run twice for one joined group.
-                entries_total -= 1
+        entries_total -= sum(len(members) - 1 for members in joined_members.values())
 
         processed_events_result: list[tuple[int, HistoryBaseEntry]] | list[HistoryBaseEntry] = []
         if aggregate_by_group_ids:
-            # Aggregating by group. Need to ensure that for each movement/match group there is
-            # only one event present. Process the events and for each event that is part of a
-            # movement/match group do one of the following:
-            # - adjust grouped_events_num to include the events from the other side of the movement
-            # - skip the event if we have already processed an event from that movement/match group
-            already_processed_matches: set[str] = set()
+            # Aggregating by group. Only the first event of each joined group is kept, with
+            # grouped_events_num covering the events of all its groups.
+            emitted_joined_ids: set[str] = set()
             events_to_replace, processed_result_idx = {}, 0
             movement_events_in_result = {}
-            joined_entry_idx: dict[str, int] = {}
             for grouped_events_num, event in cast('list[tuple[int, HistoryBaseEntry]]', events_result):  # noqa: E501
                 if (
                     event.entry_type == HistoryBaseEntryType.ASSET_MOVEMENT_EVENT and
@@ -2638,60 +2618,23 @@ class DBHistoryEvents:
                 ):
                     movement_events_in_result[event.group_identifier] = event
 
-                should_skip, matched_joined_group_count = False, 0
-                if (
-                    (match_info_list := movement_group_to_match_info.get(event.group_identifier)) is not None and  # noqa: E501
-                    event.group_identifier in match_group_to_movement_info
-                ):  # This is a movement matched with a movement.
-
-                    for _, matched_group_identifier, joined_count in match_info_list:
-                        matched_joined_group_count += joined_count
-                        if len({matched_group_identifier, event.group_identifier} & already_processed_matches) != 0:  # noqa: E501
-                            should_skip = True
-                        already_processed_matches.add(matched_group_identifier)
-                    already_processed_matches.add(event.group_identifier)
-                elif match_info_list is not None:
-                    for _, matched_group_identifier, joined_count in match_info_list:
-                        if matched_group_identifier in already_processed_matches:
-                            should_skip = True
-                        else:
-                            matched_joined_group_count += joined_count
-                            already_processed_matches.add(matched_group_identifier)
-                elif (movement_info := match_group_to_movement_info.get(event.group_identifier)) is not None:  # noqa: E501
-                    movement_group_identifier, matched_joined_group_count = movement_info
-                    should_skip = event.group_identifier in already_processed_matches
-                    already_processed_matches.add(event.group_identifier)
-                    # also load any other matched events associated with this movement.
-                    if (
-                        not should_skip and
-                        (match_info_list := movement_group_to_match_info.get(movement_group_identifier)) is not None  # noqa: E501
-                    ):
-                        for _, matched_group_id, joined_count in match_info_list:
-                            if matched_group_id == event.group_identifier:
-                                continue
-
-                            matched_joined_group_count += joined_count
-                            already_processed_matches.add(matched_group_id)
-
-                if should_skip:  # already processed the other side of this pair, so skip.
-                    if (
-                        event.group_identifier not in already_processed_matches and
-                        (idx := joined_entry_idx.get(joined_group_ids[event.group_identifier])) is not None  # noqa: E501
-                    ):  # a movement sharing its matched group with another movement
-                        count, joined_entry = processed_events_result[idx]  # type: ignore[misc]  # will be a tuple[int, HistoryBaseEntry]
-                        processed_events_result[idx] = (count + grouped_events_num + matched_joined_group_count, joined_entry)  # type: ignore[call-overload]  # noqa: E501
-                        already_processed_matches.add(event.group_identifier)
-                    entries_found -= 1
-                    entries_with_limit -= 1
-                    continue
-
+                events_num = grouped_events_num
                 if (movement_group_id := joined_group_ids.get(event.group_identifier)) is not None:
-                    joined_entry_idx[movement_group_id] = processed_result_idx
+                    if movement_group_id in emitted_joined_ids:  # already processed, so skip.
+                        entries_found -= 1
+                        entries_with_limit -= 1
+                        continue
+
+                    emitted_joined_ids.add(movement_group_id)
+                    events_num = sum(
+                        group_counts.get(group_identifier, 0)
+                        for group_identifier in joined_members[movement_group_id]
+                    )
                     if event.entry_type != HistoryBaseEntryType.ASSET_MOVEMENT_EVENT:
                         events_to_replace[movement_group_id] = processed_result_idx
 
                 processed_events_result.append(
-                    (grouped_events_num + matched_joined_group_count, event),   # type: ignore[arg-type]  # will be a list of tuple[int, HistoryBaseEntry]
+                    (events_num, event),   # type: ignore[arg-type]  # will be a list of tuple[int, HistoryBaseEntry]
                 )
                 processed_result_idx += 1
 

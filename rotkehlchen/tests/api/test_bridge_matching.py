@@ -726,6 +726,15 @@ def test_matched_bridge_pairs_display_as_separate_groups(
         for sublist in result
     ] == [[1, 3], [2, 4]]
 
+    # Both legs are on the page with the destination leg first. Counted once.
+    assert [x['grouped_events_num'] for x in assert_proper_response_with_result(
+        response=requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+            json={'aggregate_by_group_ids': True},
+        ),
+        rotkehlchen_api_server=rotkehlchen_api_server,
+    )['entries']] == [4]
+
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 def test_match_bridge_transactions_errors(rotkehlchen_api_server: APIServer) -> None:
