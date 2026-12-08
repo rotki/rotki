@@ -185,11 +185,13 @@ jobs:
           pnpm_pid=$!
           uv_platform=(${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"})
           # package.py's rust mode needs only the packaging group, so cargo starts before the full
-          # sync, which on macOS x86_64 spends minutes compiling numpy. The full sync keeps that
-          # group's packages as they are.
+          # sync, which on macOS x86_64 spends minutes compiling numpy. It runs from a venv of its
+          # own: on macOS uv recreates .venv on every sync, which would delete it from under cargo.
+          export UV_PROJECT_ENVIRONMENT=build/rust-venv
           uv sync --locked --only-group packaging "${uv_platform[@]}"
           uv run --no-sync ./package.py --build rust > build/rust.log 2>&1 &
           rust_pid=$!
+          unset UV_PROJECT_ENVIRONMENT
           echo "::group::packaging dependencies"
           # --no-editable installs rotkehlchen as a built package, which package.py then uses
           # instead of building and installing it a second time.
