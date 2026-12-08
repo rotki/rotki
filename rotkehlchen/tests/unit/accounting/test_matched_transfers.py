@@ -159,8 +159,13 @@ class _StubHost:
             basis_removed: FVal | None = None,
             post_spend_basis_remaining: FVal | None = None,
             is_taxable: bool = False,
+            *,
+            basis_dependency_event_ids: Sequence[int] = (),
+            acb_source_event_ids: Sequence[int] | None = None,
     ) -> None:
         del (
+            acb_source_event_ids,
+            basis_dependency_event_ids,
             bucket,
             lot_created_id,
             basis_per_unit,

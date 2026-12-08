@@ -20,6 +20,7 @@ from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import Protocol
 
     from rotkehlchen.accounting.cost_basis.lots import BucketLots, ConsumedLot, SpendResult
@@ -72,6 +73,8 @@ if TYPE_CHECKING:
                 basis_removed: FVal | None = None,
                 post_spend_basis_remaining: FVal | None = None,
                 is_taxable: bool = False,
+                *,
+                acb_source_event_ids: Sequence[int] | None = None,
         ) -> None: ...
 
         def move_lots(
@@ -309,6 +312,7 @@ class Eth2StakingCostBasis:
             target_bucket not in self._host.blocked_buckets and
             (lot_amount := self._host.lots.amount_remaining(source_bucket)) > ZERO
         ):
+            acb_sources = self._host.lots.acb_sources(source_bucket)
             self._host.lots.transfer(
                 source=source_bucket,
                 destination=target_bucket,
@@ -316,6 +320,7 @@ class Eth2StakingCostBasis:
                 amount=lot_amount,
                 event=event,
             )
+            self._host.lots.add_acb_sources(target_bucket, acb_sources)
 
     def apply_deposit(
             self,
@@ -342,6 +347,8 @@ class Eth2StakingCostBasis:
             is_stale=is_stale,
             row_destination=destination,
         )
+        assert event.identifier is not None
+        self._host.lots.add_acb_sources(validator_bucket, (event.identifier,))
 
     def _apply_principal_withdrawal(
             self,
@@ -363,6 +370,7 @@ class Eth2StakingCostBasis:
             protocol=CPT_ETH2,
             asset=A_ETH.identifier,
         )
+        acb_sources = self._host.lots.acb_sources(validator_bucket)
         loss_result = (
             self._host.lots.spend(
                 bucket=validator_bucket,
@@ -431,11 +439,6 @@ class Eth2StakingCostBasis:
             return
 
         if loss_result is not None or move_amount > ZERO or drained is not None:
-            all_consumed = [
-                *(loss_result.consumed if loss_result is not None else ()),
-                *moved,
-                *(drained.consumed if drained is not None else ()),
-            ]
             basis_removed = (
                 (loss_result.basis_removed if loss_result is not None else ZERO) +
                 transferred_basis +
@@ -477,17 +480,31 @@ class Eth2StakingCostBasis:
                 taxable_loss = False
                 proceeds, spend_realized_pnl, spend_taxfree_pnl = None, ZERO, None
 
+            moved_and_drained = (*moved, *(drained.consumed if drained is not None else ()))
+            if loss_result is not None:
+                serialized_lots = [
+                    *({**entry.serialize(), 'moved': False} for entry in loss_result.consumed),
+                    *(
+                        ({'uncovered_amount': str(loss_result.uncovered_amount), 'moved': False},)
+                        if loss_result.uncovered_amount > ZERO else ()
+                    ),
+                    *({**entry.serialize(), 'moved': True} for entry in moved_and_drained),
+                ]
+            else:
+                serialized_lots = [entry.serialize() for entry in moved_and_drained]
+
             self._host.add_row(
                 event=event,
                 bucket=eth2_row_bucket,
                 direction=CostBasisDirection.SPEND,
-                lots_consumed=[entry.serialize() for entry in all_consumed],
+                lots_consumed=serialized_lots,
                 proceeds=proceeds,
                 realized_pnl=spend_realized_pnl,
                 taxfree_pnl=spend_taxfree_pnl,
                 basis_removed=basis_removed,
                 post_spend_basis_remaining=self._host.lots.basis_remaining(validator_bucket),
                 is_taxable=taxable_loss,
+                acb_source_event_ids=acb_sources,
             )
 
         if event.amount > ZERO:
@@ -527,6 +544,7 @@ class Eth2StakingCostBasis:
                 realized_pnl=recv_realized_pnl,
                 taxfree_pnl=recv_taxfree_pnl,
                 is_taxable=is_taxable,
+                acb_source_event_ids=acb_sources if moved else (),
             )
 
     def apply_withdrawal(

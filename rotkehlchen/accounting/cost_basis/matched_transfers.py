@@ -81,6 +81,9 @@ if TYPE_CHECKING:
                 basis_removed: FVal | None = None,
                 post_spend_basis_remaining: FVal | None = None,
                 is_taxable: bool = False,
+                *,
+                basis_dependency_event_ids: Sequence[int] = (),
+                acb_source_event_ids: Sequence[int] | None = None,
         ) -> None: ...
 
         def record_missing_cost_basis(
@@ -932,6 +935,8 @@ class MatchedTransferState:
             destination_amount=transit_amount if transit_amount != event.amount else None,
             event=event,
         )
+        if moved:
+            self._host.lots.add_acb_sources(transit, (event.identifier,))
         if is_stale:
             if (covered := sum((entry.amount for entry in moved), start=ZERO)) < event.amount:
                 self._host.record_missing_cost_basis(
@@ -1244,7 +1249,8 @@ class MatchedTransferState:
             event.amount if match.is_cross_asset or event.amount <= move_amount
             else move_amount
         )
-        _moved, lot_ids, basis = self._host.move_lots(
+        acb_sources = self._host.lots.acb_sources(transit)
+        moved, lot_ids, basis = self._host.move_lots(
             event=event,
             source=transit,
             destination=destination,
@@ -1262,4 +1268,6 @@ class MatchedTransferState:
                 lot_created_id=','.join(lot_ids),
                 basis_per_unit=basis / event.amount,
                 basis_source=BasisSource.TRANSFER_IN,
+                basis_dependency_event_ids=match.out_ids if str(event.identifier) in lot_ids else (),  # noqa: E501
+                acb_source_event_ids=acb_sources if moved else (),
             )

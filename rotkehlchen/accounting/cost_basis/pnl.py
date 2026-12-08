@@ -18,7 +18,7 @@ from rotkehlchen.db.filtering import (
 )
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.fval import FVal
-from rotkehlchen.history.data_issues.constants import IssueState
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
@@ -27,24 +27,28 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import DBFilter, HistoryBaseEntryFilterQuery
 
-OPEN_ISSUE_STATES: Final = (
-    IssueState.OPEN.value,
-    IssueState.AUTO_REMEDIATING.value,
-    IssueState.UNRESOLVED.value,
+BUILTIN_RULE_FREE_ENTRY_TYPES: Final = frozenset((
+    HistoryBaseEntryType.ASSET_MOVEMENT_EVENT,
+    HistoryBaseEntryType.ETH_BLOCK_EVENT,
+    HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
+    HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+))
+BUILTIN_RULE_FREE_EVENT_TYPES: Final = frozenset((
+    HistoryEventType.TRANSFER,
+    HistoryEventType.EXCHANGE_TRANSFER,
+))
+SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset(
+    entry_type.serialize_for_db() for entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES
 )
-SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset({
-    HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db(),
-    HistoryBaseEntryType.ETH_BLOCK_EVENT.serialize_for_db(),
-    HistoryBaseEntryType.ETH_DEPOSIT_EVENT.serialize_for_db(),
-    HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
-})
 
 
-def _evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:
+def evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:
     """Return the upper timestamp bound of `filter_query` in milliseconds, or None if unbounded."""
     ts_filter = filter_query.timestamp_filter
     if ts_filter.to_ts is None:
@@ -100,7 +104,8 @@ def _query_open_issues_by_kind(
 ) -> dict[str, int]:
     """Count open/unresolved/auto-remediating issues matching `filter_query`'s asset/location
     scope with `ts_start <= evaluated_through_ts`."""
-    clauses = ['state IN (?, ?, ?)']
+    open_state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
+    clauses = [f'state IN ({open_state_placeholders})']
     bindings: list[Any] = [*OPEN_ISSUE_STATES]
     if evaluated_through_ts is not None:
         clauses.append('ts_start <= ?')
@@ -190,7 +195,7 @@ def _count_unruled_events(
         if (
             rule is not None or
             entry_type_raw in SPECIAL_ENTRY_TYPES_WITHOUT_RULES or
-            event_type in {HistoryEventType.TRANSFER, HistoryEventType.EXCHANGE_TRANSFER} or
+            event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
             len(dirs) > 1 or
             BasisSource.TRANSFER_IN.value in sources
         ):
@@ -275,7 +280,7 @@ def query_realized_pnl(
     The amounts are summed here and not in SQLite, where they would be summed as floats.
     """
     filters, bindings = filter_query.prepare(with_pagination=False, with_order=False)
-    evaluated_through_ts = _evaluated_through_ts_ms(filter_query)
+    evaluated_through_ts = evaluated_through_ts_ms(filter_query)
     groups: dict[str | None, tuple[FVal, FVal, FVal, set[int], set[int]]] = {}
     all_unpriced_events: set[int] = set()
     with database.conn.read_ctx() as cursor:
@@ -409,6 +414,31 @@ def get_unprocessed_from_ts(
     return None if unprocessed_from_ts is None else TimestampMS(unprocessed_from_ts)
 
 
+def load_lot_acquisitions(
+        cursor: DBCursor,
+        lot_ids: Iterable[str],
+) -> dict[str, dict[str, Any]]:
+    """Batch-load acquisition metadata from `history_events` for numeric `lot_id`s."""
+    numeric_ids = list({
+        int(lot_id) for lot_id in lot_ids if lot_id.isascii() and lot_id.isdigit()
+    })
+    acquisitions: dict[str, dict[str, Any]] = {}
+    for chunk, placeholders in get_query_chunks(data=numeric_ids):
+        for identifier, group_identifier, location, location_label, timestamp in cursor.execute(
+            'SELECT identifier, group_identifier, location, location_label, timestamp '
+            f'FROM history_events WHERE identifier IN ({placeholders})',
+            chunk,
+        ):
+            acquisitions[str(identifier)] = {
+                'identifier': identifier,
+                'group_identifier': group_identifier,
+                'location': location,
+                'location_label': location_label,
+                'timestamp': timestamp,
+            }
+    return acquisitions
+
+
 def query_events_cost_basis(
         database: DBHandler,
         event_identifiers: list[int],
@@ -477,7 +507,7 @@ def query_events_cost_basis(
                             'basis_per_unit': lot['basis_per_unit'],
                             'taxable': lot['taxable'],
                             'acquisition': None,
-                        } for lot in json.loads(row[10])]),
+                        } for lot in json.loads(row[10]) if 'lot_id' in lot]),
                         'proceeds': row[11],
                         'realized_pnl': row[12],
                         'taxfree_pnl': row[13],
@@ -488,21 +518,10 @@ def query_events_cost_basis(
 
                 entries.setdefault(str(row[0]), []).append(entry)
 
-        acquisitions: dict[str, dict[str, Any]] = {}
-        for chunk, placeholders in get_query_chunks(
-            data=list({int(lot['lot_id']) for lot in lots}),
-        ):
-            acquisitions.update({str(identifier): {
-                'identifier': identifier,
-                'group_identifier': group_identifier,
-                'location': location,
-                'location_label': location_label,
-                'timestamp': timestamp,
-            } for identifier, group_identifier, location, location_label, timestamp in cursor.execute(  # noqa: E501
-                'SELECT identifier, group_identifier, location, location_label, timestamp '
-                f'FROM history_events WHERE identifier IN ({placeholders})',
-                chunk,
-            )})
+        acquisitions = load_lot_acquisitions(
+            cursor=cursor,
+            lot_ids=(lot['lot_id'] for lot in lots if isinstance(lot.get('lot_id'), str)),
+        )
 
     for lot in lots:
         lot['acquisition'] = acquisitions.get(lot['lot_id'])

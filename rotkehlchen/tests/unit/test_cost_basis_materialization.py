@@ -312,7 +312,11 @@ def _spend_row(
         ).fetchone()
 
     return (
-        [(lot['lot_id'], FVal(lot['amount_consumed'])) for lot in json.loads(lots)],
+        [
+            (lot['lot_id'], FVal(lot['amount_consumed']))
+            for lot in json.loads(lots)
+            if 'lot_id' in lot
+        ],
         FVal(pnl),
         FVal(removed),
         FVal(remaining),
@@ -5710,8 +5714,11 @@ def test_outdated_calculation_version_wipes_cost_basis(
 
     with database.conn.write_ctx() as write_cursor:
         write_cursor.execute(
-            'DELETE FROM key_value_cache WHERE name = ?',
-            (DBCacheStatic.COST_BASIS_CALCULATION_VERSION.value,),
+            'UPDATE key_value_cache SET value = ? WHERE name = ?',
+            (
+                str(COST_BASIS_CALCULATION_VERSION - 1),
+                DBCacheStatic.COST_BASIS_CALCULATION_VERSION.value,
+            ),
         )
 
     if via_backup:
