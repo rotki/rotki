@@ -1325,11 +1325,7 @@ def test_get_history_events_with_two_movements_matched_in_one_tx_pagination(
 
     match_asset_movements(database=rotki.data.db)
 
-    expected_joined_group_id = (
-        bat_deposit.group_identifier
-        if insert_later_deposit_first else
-        eth_deposit.group_identifier
-    )
+    expected_joined_group_id = bat_deposit.group_identifier
 
     # 2 logical groups: the joined group (placed at bat_deposit's latest timestamp)
     # followed by middle_event. entries_found and entries_total must stay (2, 2) on every page.
@@ -1355,6 +1351,10 @@ def test_get_history_events_with_two_movements_matched_in_one_tx_pagination(
         all_group_ids.append(page['entries'][0]['entry']['group_identifier'])
 
     assert all_group_ids == [expected_joined_group_id, middle_event.group_identifier]
+    assert dbevents.get_history_event_group_position(
+        group_identifier=expected_joined_group_id,
+        filter_query=HistoryEventFilterQuery.make(),
+    ) == 0
 
     # Filtering by location=kraken matches both movements; only one logical group must exist
     # and entries_total must still report all 2 logical groups in the DB.
@@ -1482,6 +1482,71 @@ def test_get_history_events_equal_timestamp_same_tx_movements_and_single_pair_co
         assert len(page['entries']) == expected_len
         if offset == 1:
             assert page['entries'][0]['grouped_events_num'] == 4
+            assert dbevents.get_history_event_group_position(
+                group_identifier=page['entries'][0]['entry']['group_identifier'],
+                filter_query=HistoryEventFilterQuery.make(),
+            ) == 1
+
+
+def test_matched_movement_exclusion_query_plan_and_reduction_cache(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Aggregated history queries must not emit correlated subqueries for matched movement
+    exclusion, and get_matched_joined_group_reduction must invalidate its cache on DB writes.
+    """
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    dbevents = DBHistoryEvents(rotki.data.db)
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert dbevents.get_matched_joined_group_reduction(cursor=cursor) == 0
+        for filter_query in (
+            HistoryEventFilterQuery.make(),
+            HistoryEventFilterQuery.make(location=Location.KRAKEN),
+        ):
+            for sql, bindings in (
+                dbevents._create_history_events_query(
+                    filter_query=filter_query,
+                    entries_limit=None,
+                    aggregate_by_group_ids=True,
+                ),
+                dbevents._create_history_events_count_query(
+                    filter_query=filter_query,
+                    entries_limit=None,
+                    aggregate_by_group_ids=True,
+                ),
+            ):
+                plan_lines = [
+                    row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {sql}', bindings)
+                ]
+                assert not any('CORRELATED' in line for line in plan_lines), plan_lines
+
+    with rotki.data.db.conn.write_ctx() as write_cursor:
+        dbevents.add_history_events(
+            write_cursor=write_cursor,
+            history=[EvmEvent(
+                identifier=1,
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1500000000000),
+                location=Location.ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                location_label=make_evm_address(),
+            ), AssetMovement(
+                identifier=2,
+                location=Location.KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=TimestampMS(1500000060000),
+                asset=A_ETH,
+                amount=FVal('0.5'),
+                unique_id='cache_test',
+            )],
+        )
+    match_asset_movements(database=rotki.data.db)
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert dbevents.get_matched_joined_group_reduction(cursor=cursor) == 1
+        assert dbevents.get_matched_joined_group_reduction(cursor=cursor) == 1  # cached hit
 
 
 def test_get_history_events_with_two_withdrawals_with_fees_matched_in_one_tx(

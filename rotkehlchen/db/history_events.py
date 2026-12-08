@@ -142,47 +142,38 @@ def _build_matched_movement_exclusion(
     Returns a tuple of the SQL fragment and its bindings.
     """
     link_type_value = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
-
-    def build_match_side_exclusion(extra_condition: str = '') -> str:
-        return (
-            'SELECT he_match.group_identifier FROM history_event_links hel '
-            'JOIN history_events he_match ON he_match.identifier = hel.right_event_id '
-            'JOIN history_events he_move ON he_move.identifier = hel.left_event_id '
-            'WHERE hel.link_type = ? '
-            'AND (he_move.entry_type != he_match.entry_type '
-            'OR hel.left_event_id < hel.right_event_id)'
-            f'{extra_condition}'
-        )
-
-    def build_secondary_movement_exclusion(extra_condition: str = '') -> str:
-        return (
-            'SELECT he_move.group_identifier FROM history_event_links hel '
-            'JOIN history_events he_match ON he_match.identifier = hel.right_event_id '
-            'JOIN history_events he_move ON he_move.identifier = hel.left_event_id '
-            'WHERE hel.link_type = ? '
-            'AND he_move.entry_type != he_match.entry_type '
-            'AND EXISTS ('
-                'SELECT 1 FROM history_event_links hel_primary '
-                'JOIN history_events he_match_primary '
-                'ON he_match_primary.identifier = hel_primary.right_event_id '
-                'JOIN history_events he_move_primary '
-                'ON he_move_primary.identifier = hel_primary.left_event_id '
-                'WHERE hel_primary.link_type = ? '
-                'AND (he_move_primary.timestamp > he_move.timestamp '
-                'OR (he_move_primary.timestamp = he_move.timestamp '
-                'AND hel_primary.left_event_id < hel.left_event_id)) '
-                'AND he_match_primary.group_identifier = he_match.group_identifier '
-                'AND he_move_primary.entry_type != he_match_primary.entry_type '
-                'AND he_move_primary.group_identifier != he_move.group_identifier'
-                f'{extra_condition}'
-            ')'
-        )
-
     base_filters, base_bindings = filter_query.prepare(
         with_pagination=False,
         with_order=False,
         with_group_by=False,
         without_ignored_asset_filter=True,
+    )
+    matched_links_select = (
+        'SELECT hel.left_event_id, hel.right_event_id, '
+        'he_move.entry_type AS move_entry_type, '
+        'he_match.entry_type AS match_entry_type, '
+        'he_move.group_identifier AS move_group, '
+        'he_match.group_identifier AS match_group, '
+        'he_move.timestamp AS move_ts '
+        'FROM history_event_links hel '
+        'JOIN history_events he_match ON he_match.identifier = hel.right_event_id '
+        'JOIN history_events he_move ON he_move.identifier = hel.left_event_id '
+        'WHERE hel.link_type = ?'
+    )
+    exclusion_union = (
+        'SELECT match_group FROM matched_links '
+        'WHERE move_entry_type != match_entry_type OR left_event_id < right_event_id '
+        'UNION ALL '
+        'SELECT move_group FROM ('
+            'SELECT move_group, '
+            'FIRST_VALUE(move_group) OVER ('
+                'PARTITION BY match_group '
+                'ORDER BY move_ts DESC, left_event_id ASC'
+            ') AS primary_move_group '
+            'FROM matched_links '
+            'WHERE move_entry_type != match_entry_type'
+        ') '
+        'WHERE move_group != primary_move_group'
     )
     if not base_filters:
         # Unfiltered: every movement is visible, so always exclude the non-movement side
@@ -191,34 +182,35 @@ def _build_matched_movement_exclusion(
         return (
             (
                 'group_identifier NOT IN ('
-                f'{build_match_side_exclusion()} '
-                f'UNION {build_secondary_movement_exclusion()}'
+                f'WITH matched_links AS ({matched_links_select}) '
+                f'{exclusion_union}'
                 ')'
             ),
-            [link_type_value, link_type_value, link_type_value],
+            [link_type_value],
         )
 
     # Filtered: only exclude when the primary movement side exists in the filtered results.
     # Wrap in a subquery so that column aliases (e.g. history_events_identifier)
     # defined in get_columns() are available for the filter predicates.
     filtered_groups_cte = (
-        f'WITH filtered_groups AS ('
-        f'SELECT DISTINCT group_identifier '
+        'filtered_groups AS ('
+        'SELECT DISTINCT group_identifier '
         f'FROM (SELECT {filter_query.get_columns()} {filter_query.get_join_query()}) '
-        f'{base_filters}) '
+        f'{base_filters})'
     )
-    filtered_group_check = 'SELECT group_identifier FROM filtered_groups'
-    match_side_filter = f' AND he_move.group_identifier IN ({filtered_group_check})'
-    secondary_filter = f' AND he_move_primary.group_identifier IN ({filtered_group_check})'
+    filtered_matched_links = (
+        f'{matched_links_select} '
+        'AND he_move.group_identifier IN (SELECT group_identifier FROM filtered_groups)'
+    )
     return (
         (
             'group_identifier NOT IN ('
-            f'{filtered_groups_cte}'
-            f'{build_match_side_exclusion(match_side_filter)} '
-            f'UNION {build_secondary_movement_exclusion(secondary_filter)}'
+            f'WITH {filtered_groups_cte}, '
+            f'matched_links AS ({filtered_matched_links}) '
+            f'{exclusion_union}'
             ')'
         ),
-        base_bindings + [link_type_value, link_type_value, link_type_value],
+        base_bindings + [link_type_value],
     )
 
 
@@ -2481,13 +2473,25 @@ class DBHistoryEvents:
             'transactions_per_protocol': transactions_per_protocol,
         }
 
-    @staticmethod
-    def get_matched_joined_group_reduction(cursor: DBCursor) -> int:
+    def get_matched_joined_group_reduction(self, cursor: DBCursor) -> int:
         """Return how many group_identifiers are merged into joined matched groups across the DB.
 
         Subtracting this from the raw distinct group count gives the page- and filter-independent
-        number of logical aggregated groups in history_events.
+        number of logical aggregated groups in history_events. Memoized on the write connection's
+        total_changes counter (same invalidation protocol as DBHandler.get_entries_count).
         """
+        total_changes = self.db.conn.total_changes
+        write_in_progress = (
+            self.db.conn.write_task_ident is not None or
+            self.db.conn.savepoint_task_ident is not None
+        )
+        if (
+            write_in_progress is False and
+            (cache_entry := self.db._matched_group_reduction_cache) is not None and
+            cache_entry[1] == total_changes
+        ):
+            return cache_entry[0]
+
         parent: dict[str, str] = {}
 
         def find(group_id: str) -> str:
@@ -2501,7 +2505,7 @@ class DBHistoryEvents:
 
         merged_groups = 0
         for left_group, right_group in cursor.execute(
-            'SELECT DISTINCT he_left.group_identifier, he_right.group_identifier '
+            'SELECT he_left.group_identifier, he_right.group_identifier '
             'FROM history_event_links hel '
             'JOIN history_events he_left ON he_left.identifier = hel.left_event_id '
             'JOIN history_events he_right ON he_right.identifier = hel.right_event_id '
@@ -2516,6 +2520,14 @@ class DBHistoryEvents:
             if left_root != right_root:
                 parent[right_root] = left_root
                 merged_groups += 1
+
+        if (
+            write_in_progress is False and
+            self.db.conn.total_changes == total_changes and
+            self.db.conn.write_task_ident is None and
+            self.db.conn.savepoint_task_ident is None
+        ):
+            self.db._matched_group_reduction_cache = (merged_groups, total_changes)
 
         return merged_groups
 
@@ -2571,7 +2583,7 @@ class DBHistoryEvents:
         result_group_ids = {event.group_identifier for event in events_list}
         group_ids_to_count: set[str] = set()
         # a set since the same link can be found from several chunks
-        matched_rows: set[tuple[int, int, str, str, int, int]] = set()
+        matched_rows: set[tuple[int, int, str, str, int, int, int]] = set()
         for chunk, placeholders in get_query_chunks(list(result_group_ids)):
             # First, find the ids of all movements associated with the provided events in a cte,
             # then load the info for these movements and all events that may be matched with them.
@@ -2601,7 +2613,8 @@ class DBHistoryEvents:
                     ')'
                 ') SELECT history_event_links.left_event_id, history_event_links.right_event_id, '
                 'movement_events_join.group_identifier, match_events_join.group_identifier, '
-                'movement_events_join.entry_type, match_events_join.entry_type '
+                'movement_events_join.entry_type, match_events_join.entry_type, '
+                'movement_events_join.timestamp '
                 'FROM history_event_links '
                 'JOIN history_events movement_events_join ON '
                 'movement_events_join.identifier = history_event_links.left_event_id '
@@ -2624,6 +2637,7 @@ class DBHistoryEvents:
                     (match_group_identifier := row[3]),
                     int(row[4]),  # movement entry type
                     int(row[5]),  # match entry type
+                    int(row[6]),  # movement timestamp
                 ))
                 event_to_pair[movement_id] = movement_id
                 event_to_pair[match_id] = movement_id
@@ -2658,7 +2672,13 @@ class DBHistoryEvents:
             match_group_identifier,
             movement_entry_type,
             match_entry_type,
-        ) in sorted(matched_rows):  # sorted so the joined group id doesn't depend on row order
+            _,
+        ) in sorted(
+            matched_rows,
+            # Sort by latest movement timestamp (breaking ties by smaller movement_id) so the
+            # canonical joined group_identifier matches _build_matched_movement_exclusion.
+            key=lambda row: (-row[6], row[0], row[1]),
+        ):
             if (
                 movement_entry_type == asset_movement_entry_type and
                 match_entry_type == asset_movement_entry_type

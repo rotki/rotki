@@ -285,6 +285,7 @@ class DBHandler:
         # total_changes counter at query time: any DB write since then makes the entry
         # stale, so no write path needs to know about this cache to invalidate it.
         self._history_events_count_cache: dict[str | None, tuple[int, int]] = {}
+        self._matched_group_reduction_cache: tuple[int, int] | None = None
         # tracks, in memory, which chains may have transactions pending receipt fetching or
         # decoding so the periodic scheduler can skip its full-table "is there work?" scans
         self.pending_txs_tracker = PendingTransactionsTracker()
