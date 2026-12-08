@@ -1,0 +1,132 @@
+import { mount, type VueWrapper } from '@vue/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent, type VNodeChild } from 'vue';
+import PnlPeriodBar from '@/modules/history/pnl/components/PnlPeriodBar.vue';
+import { ALL_TIME_YEAR, CUSTOM_YEAR } from '@/modules/history/pnl/pnl-period';
+import { Quarter } from '@/modules/settings/types/frontend-settings';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
+
+const DateTimeRangePickerStub = defineComponent({
+  name: 'DateTimeRangePicker',
+  props: {
+    allowEmpty: { default: false, type: Boolean },
+    disabled: { default: false, type: Boolean },
+    end: { default: undefined, type: Number },
+    start: { default: undefined, type: Number },
+  },
+  template: '<div data-testid="date-range-picker-stub" :data-disabled="String(disabled)" />',
+});
+
+const RuiMenuStub = defineComponent({
+  inheritAttrs: false,
+  name: 'RuiMenu',
+  props: {
+    closeOnContentClick: { default: false, type: Boolean },
+  },
+  setup(_, { slots }): () => VNodeChild {
+    return () => [slots.activator?.({ attrs: {} }), slots.default?.()];
+  },
+});
+
+describe('pnl period bar', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2025-05-15T12:00:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function mountBar(props: Partial<InstanceType<typeof PnlPeriodBar>['$props']> = {}): VueWrapper {
+    return mount(PnlPeriodBar, {
+      global: {
+        stubs: {
+          DateTimeRangePicker: DateTimeRangePickerStub,
+          RuiMenu: RuiMenuStub,
+        },
+      },
+      props: {
+        method: CostBasisMethod.FIFO,
+        profitCurrency: 'USD',
+        quarter: Quarter.ALL,
+        utcRangeLabel: 'Jan 1, 2025 – Dec 31, 2025 · UTC',
+        year: '2025',
+        ...props,
+      },
+    });
+  }
+
+  it('should render the five recent years, UTC range pill, and calculation badge', () => {
+    const wrapper = mountBar();
+
+    for (const y of ['2025', '2024', '2023', '2022', '2021'])
+      expect(wrapper.find(`[data-testid="pnl-year-${y}"]`).exists()).toBe(true);
+
+    expect(wrapper.find('[data-testid="pnl-older-year-2016"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="pnl-period-utc-range"]').text()).toContain('Jan 1, 2025 – Dec 31, 2025 · UTC');
+    expect(wrapper.get('[data-testid="pnl-calculation-badge"]').text()).toBe('FIFO · USD');
+  });
+
+  it('should hide the calculation badge when method or profitCurrency is omitted and propagate disabled state', () => {
+    const wrapper = mountBar({
+      disabled: true,
+      method: undefined,
+      profitCurrency: undefined,
+      year: CUSTOM_YEAR,
+    });
+
+    expect(wrapper.find('[data-testid="pnl-calculation-badge"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-period-older"]').attributes('disabled')).toBeDefined();
+    expect(wrapper.get('[data-testid="date-range-picker-stub"]').attributes('data-disabled')).toBe('true');
+  });
+
+  it('should disable future quarters for the current year and enable all quarters for past years', () => {
+    const current = mountBar({ year: '2025' });
+    expect(current.get('[data-testid="pnl-quarter-q1"]').attributes('disabled')).toBeUndefined();
+    expect(current.get('[data-testid="pnl-quarter-q2"]').attributes('disabled')).toBeUndefined();
+    expect(current.get('[data-testid="pnl-quarter-q3"]').attributes('disabled')).toBeDefined();
+    expect(current.get('[data-testid="pnl-quarter-q4"]').attributes('disabled')).toBeDefined();
+
+    const past = mountBar({ year: '2024' });
+    expect(past.get('[data-testid="pnl-quarter-q4"]').attributes('disabled')).toBeUndefined();
+  });
+
+  it('should emit year and quarter updates when selecting recent years, older years, All time, or quarters', async () => {
+    const wrapper = mountBar();
+
+    await wrapper.get('[data-testid="pnl-year-2024"]').trigger('click');
+    expect(wrapper.emitted('update:year')?.[0]).toEqual(['2024']);
+
+    await wrapper.get('[data-testid="pnl-quarter-q1"]').trigger('click');
+    expect(wrapper.emitted('update:quarter')?.[0]).toEqual([Quarter.Q1]);
+
+    await wrapper.get('[data-testid="pnl-older-year-2019"]').trigger('click');
+    expect(wrapper.emitted('update:year')?.[1]).toEqual(['2019']);
+
+    await wrapper.get('[data-testid="pnl-period-all-time"]').trigger('click');
+    expect(wrapper.emitted('update:year')?.[2]).toEqual([ALL_TIME_YEAR]);
+  });
+
+  it('should show custom range picker only in Custom mode and hide quarters in All time / Custom', () => {
+    const standard = mountBar({ year: '2025' });
+    expect(standard.find('[data-testid="pnl-period-quarters"]').exists()).toBe(true);
+    expect(standard.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(false);
+
+    const allTime = mountBar({ utcRangeLabel: null, year: ALL_TIME_YEAR });
+    expect(allTime.find('[data-testid="pnl-period-quarters"]').exists()).toBe(false);
+    expect(allTime.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(false);
+    expect(allTime.get('[data-testid="pnl-period-utc-range"]').text()).toContain('history.pnl.period.all_time_utc');
+
+    const custom = mountBar({ year: CUSTOM_YEAR });
+    expect(custom.find('[data-testid="pnl-period-quarters"]').exists()).toBe(false);
+    expect(custom.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(true);
+    expect(custom.getComponent(DateTimeRangePickerStub).props('allowEmpty')).toBe(true);
+  });
+
+  it('should configure the older-years dropdown menu to close on content click', () => {
+    const wrapper = mountBar();
+
+    expect(wrapper.getComponent(RuiMenuStub).props('closeOnContentClick')).toBe(true);
+  });
+});
