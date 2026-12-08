@@ -109,6 +109,18 @@ describe('useNetValueChartConfig', () => {
     expect(get(option.chartOption).grid).toMatchObject({ bottom: 48 });
   });
 
+  it('should hide the slider handles when there is no range to span', () => {
+    state.showGraphRangeSelector = true;
+    const [empty] = dataZoom(useNetValueChartConfig(() => chartData({ data: [], times: [] })));
+    expect(empty).toMatchObject({ show: false, type: 'slider' });
+
+    const [single] = dataZoom(useNetValueChartConfig(() => chartData({ data: [bigNumberify(1)], times: [1] })));
+    expect(single).toMatchObject({ show: false, type: 'slider' });
+
+    const [filled] = dataZoom(useNetValueChartConfig(() => chartData()));
+    expect(filled).toMatchObject({ show: true, type: 'slider' });
+  });
+
   it('should tint the slider range with the graph color and keep its handles neutral', () => {
     state.showGraphRangeSelector = true;
     const [slider] = dataZoom(useNetValueChartConfig(() => chartData()));

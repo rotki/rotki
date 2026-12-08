@@ -131,7 +131,8 @@ export function useNetValueChartConfig(
         areaStyle: { color: base, opacity: 0.2 },
         lineStyle: { color: base, opacity: 0.7 },
       },
-      show: true,
+      // With fewer than two points ECharts has no range to span and draws both handles on one spot.
+      show: get(data).length > 1,
       showDetail: false,
       type: 'slider',
       zoomOnMouseWheel: true,
