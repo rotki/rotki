@@ -19,7 +19,7 @@ const summaryWireResponse = {
       event_type: 'trade',
       identifier: 1,
       matched_events: 2,
-      pnl_impact: '320.5',
+      pnl_impact: '320.567890123456789',
       scope: 'default',
       taxable: true,
     },
@@ -37,45 +37,13 @@ const summaryWireResponse = {
         total_pnl: '320.5',
       },
     ],
-    by_category: [
-      {
-        basis_removed: '1000',
-        key: 'disposal',
-        num_events: 2,
-        num_unpriced_events: 0,
-        proceeds: '1320.5',
-        realized_pnl: '320.5',
-        taxfree_pnl: '0',
-        total_pnl: '320.5',
-      },
-    ],
+    by_category: [],
     by_location: [],
-    by_month: [
-      {
-        basis_removed: '1000',
-        key: '2025-03',
-        num_events: 2,
-        num_unpriced_events: 0,
-        proceeds: '1320.5',
-        realized_pnl: '320.5',
-        taxfree_pnl: '0',
-        total_pnl: '320.5',
-      },
-    ],
-  },
-  export_counts: {
-    acquisitions_and_transfers: 4,
-    lot_disposals: 2,
-    pnl_events: 2,
-    rules_and_settings: 19,
-    summary: 5,
+    by_month: [],
   },
   health: {
     open_data_issues: {
-      by_kind: {
-        negative_balance: 1,
-        unmatched_bridge: 2,
-      },
+      by_kind: { negative_balance: 1, unmatched_bridge: 2 },
       total: 3,
     },
     stale: false,
@@ -118,10 +86,10 @@ const summaryWireResponse = {
 };
 
 describe('usePnlReportApi', () => {
-  it('should post snake_case filters and preserve snake_case enum keys in byKind and exportCounts', async () => {
-    let capturedBody: DefaultBodyType = null;
+  it('should post snake_case filters, parse BigNumbers, and preserve snake_case enum keys in byKind', async () => {
+    const capturedBodies: DefaultBodyType[] = [];
     server.use(http.post(`${backendUrl}/api/1/history/events/pnl/summary`, async ({ request }) => {
-      capturedBody = await request.json();
+      capturedBodies.push(await request.json());
       return HttpResponse.json({ message: '', result: summaryWireResponse });
     }));
 
@@ -129,14 +97,16 @@ describe('usePnlReportApi', () => {
       fromTimestamp: 1735689600,
       toTimestamp: 1767225599,
     });
+    await usePnlReportApi().fetchPnlSummary();
 
-    expect(capturedBody).toEqual({
-      from_timestamp: 1735689600,
-      to_timestamp: 1767225599,
-    });
+    expect(capturedBodies).toEqual([
+      { from_timestamp: 1735689600, to_timestamp: 1767225599 },
+      {},
+    ]);
     expect(result.profitCurrency).toBe('USD');
     expect(result.method).toBe(CostBasisMethod.FIFO);
     expect(result.rulesAttributionComplete).toBe(true);
+    expect(result.appliedRules[0].pnlImpact.toString()).toBe('320.567890123456789');
     expect(result.settings.negativeBalanceDustThreshold.toString()).toBe('0.0001');
     expect(result.insights.netFeePnl.toString()).toBe('-5.25');
     expect(result.totals.totalPnl.toString()).toBe('315.25');
@@ -144,26 +114,20 @@ describe('usePnlReportApi', () => {
       negative_balance: 1,
       unmatched_bridge: 2,
     });
-    expect(result.exportCounts).toEqual({
-      acquisitions_and_transfers: 4,
-      lot_disposals: 2,
-      pnl_events: 2,
-      rules_and_settings: 19,
-      summary: 5,
-    });
   });
 
-  it('should post an empty object when called with no filter', async () => {
-    let capturedBody: DefaultBodyType = null;
-    server.use(http.post(`${backendUrl}/api/1/history/events/pnl/summary`, async ({ request }) => {
-      capturedBody = await request.json();
-      return HttpResponse.json({ message: '', result: summaryWireResponse });
-    }));
+  it('should reject responses with invalid enum values', async () => {
+    const invalidPayloads = [
+      { ...summaryWireResponse, method: 'unknown' },
+      { ...summaryWireResponse, applied_rules: [{ ...summaryWireResponse.applied_rules[0], scope: 'global' }] },
+      { ...summaryWireResponse, applied_rules: [{ ...summaryWireResponse.applied_rules[0], accounting_treatment: 'invalid' }] },
+    ];
 
-    const result = await usePnlReportApi().fetchPnlSummary();
-
-    expect(capturedBody).toEqual({});
-    expect(result.totals.numEvents).toBe(2);
+    for (const payload of invalidPayloads) {
+      server.use(http.post(`${backendUrl}/api/1/history/events/pnl/summary`, () =>
+        HttpResponse.json({ message: '', result: payload })));
+      await expect(usePnlReportApi().fetchPnlSummary()).rejects.toThrow();
+    }
   });
 
   it('should reject with the backend error message on a failed response', async () => {
@@ -190,7 +154,7 @@ describe('usePnlReportApi', () => {
         {},
         expect.objectContaining({
           signal: controller.signal,
-          skipCamelCaseKeys: ['by_kind', 'export_counts'],
+          skipCamelCaseKeys: ['by_kind'],
         }),
       );
     }

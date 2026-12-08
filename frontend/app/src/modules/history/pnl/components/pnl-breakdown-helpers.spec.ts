@@ -5,7 +5,6 @@ import {
   buildCostBasisEventsRoute,
   filterAssetBreakdownRows,
   formatMonthKey,
-  hasRowInspectLink,
   isPnlEventCategory,
   PnlBreakdownTab,
 } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
@@ -16,13 +15,6 @@ describe('pnl-breakdown-helpers', () => {
     expect(isPnlEventCategory(PnlEventCategory.DISPOSAL)).toBe(true);
     expect(isPnlEventCategory(PnlEventCategory.STAKING_REWARD)).toBe(true);
     expect(isPnlEventCategory('unknown_category')).toBe(false);
-  });
-
-  it('should expose per-row inspect links only on Asset, Location, and Month tabs', () => {
-    expect(hasRowInspectLink(PnlBreakdownTab.CATEGORY)).toBe(false);
-    expect(hasRowInspectLink(PnlBreakdownTab.ASSET)).toBe(true);
-    expect(hasRowInspectLink(PnlBreakdownTab.LOCATION)).toBe(true);
-    expect(hasRowInspectLink(PnlBreakdownTab.MONTH)).toBe(true);
   });
 
   it('should filter asset breakdown rows by raw identifier, resolved symbol, or resolved name', () => {
@@ -96,7 +88,7 @@ describe('pnl-breakdown-helpers', () => {
     // Valid sub-range inside the month clamps to caller bounds
     expect(buildBreakdownInspectRoute({
       fromTimestamp: midStart,
-      row: makePnlBreakdownRow({ key: '2025-02' }),
+      rowKey: '2025-02',
       tab: PnlBreakdownTab.MONTH,
       toTimestamp: midEnd,
     })).toEqual({
@@ -119,19 +111,19 @@ describe('pnl-breakdown-helpers', () => {
     };
     expect(buildBreakdownInspectRoute({
       fromTimestamp: singleSecond,
-      row: makePnlBreakdownRow({ key: '2025-02' }),
+      rowKey: '2025-02',
       tab: PnlBreakdownTab.MONTH,
       toTimestamp: singleSecond,
     })).toEqual(fullFebRoute);
     expect(buildBreakdownInspectRoute({
       fromTimestamp: febEnd,
-      row: makePnlBreakdownRow({ key: '2025-02' }),
+      rowKey: '2025-02',
       tab: PnlBreakdownTab.MONTH,
       toTimestamp: febEnd + 86400,
     })).toEqual(fullFebRoute);
     expect(buildBreakdownInspectRoute({
       fromTimestamp: febStart - 86400,
-      row: makePnlBreakdownRow({ key: '2025-02' }),
+      rowKey: '2025-02',
       tab: PnlBreakdownTab.MONTH,
       toTimestamp: febStart,
     })).toEqual(fullFebRoute);
@@ -141,7 +133,7 @@ describe('pnl-breakdown-helpers', () => {
     const marchEnd = Math.floor(Date.UTC(2025, 3, 1, 0, 0, 0) / 1000) - 1;
     expect(buildBreakdownInspectRoute({
       fromTimestamp: marchStart,
-      row: makePnlBreakdownRow({ key: '2025-02' }),
+      rowKey: '2025-02',
       tab: PnlBreakdownTab.MONTH,
       toTimestamp: marchEnd,
     })).toEqual(fullFebRoute);
@@ -149,7 +141,7 @@ describe('pnl-breakdown-helpers', () => {
     // Invalid month key preserves caller bounds directly
     expect(buildBreakdownInspectRoute({
       fromTimestamp: 100,
-      row: makePnlBreakdownRow({ key: 'not-a-month' }),
+      rowKey: 'not-a-month',
       tab: PnlBreakdownTab.MONTH,
       toTimestamp: 200,
     })).toEqual({
@@ -165,7 +157,7 @@ describe('pnl-breakdown-helpers', () => {
   it('should add asset or location filters for Asset and Location tabs', () => {
     expect(buildBreakdownInspectRoute({
       fromTimestamp: 10,
-      row: makePnlBreakdownRow({ key: 'ETH' }),
+      rowKey: 'ETH',
       tab: PnlBreakdownTab.ASSET,
       toTimestamp: 20,
     })).toEqual({
@@ -179,7 +171,7 @@ describe('pnl-breakdown-helpers', () => {
     });
 
     expect(buildBreakdownInspectRoute({
-      row: makePnlBreakdownRow({ key: 'kraken' }),
+      rowKey: 'kraken',
       tab: PnlBreakdownTab.LOCATION,
     })).toEqual({
       name: '/history/events/',

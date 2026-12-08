@@ -27,6 +27,7 @@ import {
   isQuarterInFuture,
   mergePeriodQuery,
   parsePeriodQuery,
+  type PnlPeriodState,
   resolvePeriodFilter,
 } from '@/modules/history/pnl/pnl-period';
 import { usePnlReportApi } from '@/modules/history/pnl/use-pnl-report-api';
@@ -40,7 +41,6 @@ import {
 interface UsePnlReportReturn {
   customRangeError: ComputedRef<CustomRangeError | null>;
   error: DeepReadonly<Ref<string | undefined>>;
-  filter: ComputedRef<PnlSummaryFilter>;
   isInvalidCustomRange: ComputedRef<boolean>;
   loadedFilter: ComputedRef<PnlSummaryFilter | undefined>;
   loading: DeepReadonly<Ref<boolean>>;
@@ -110,21 +110,24 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
     return formatUtcRangeLabel(active.fromTimestamp, active.toTimestamp);
   });
 
+  function currentPeriodState(): PnlPeriodState {
+    return {
+      customEnd: get(modelCustomEnd),
+      customStart: get(modelCustomStart),
+      quarter: get(modelQuarter),
+      year: get(modelYear),
+    };
+  }
+
   function seedCustomBoundsFromYear(prevYear: string | undefined): void {
     if (get(modelCustomStart) !== undefined || get(modelCustomEnd) !== undefined)
       return;
     if (!prevYear || prevYear === ALL_TIME_YEAR || prevYear === CUSTOM_YEAR)
       return;
 
-    const previousBounds = resolvePeriodFilter(prevYear, get(modelQuarter));
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    set(modelCustomStart, previousBounds.fromTimestamp);
-    set(
-      modelCustomEnd,
-      previousBounds.toTimestamp !== undefined
-        ? Math.min(previousBounds.toTimestamp, nowSeconds)
-        : undefined,
-    );
+    const { fromTimestamp, toTimestamp } = resolvePeriodFilter(prevYear, get(modelQuarter));
+    set(modelCustomStart, fromTimestamp);
+    set(modelCustomEnd, toTimestamp !== undefined ? Math.min(toTimestamp, Math.floor(Date.now() / 1000)) : undefined);
   }
 
   /**
@@ -156,42 +159,26 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
 
   watch(
     [modelYear, modelQuarter, modelCustomStart, modelCustomEnd],
-    ([year, quarter, customStart, customEnd]) => {
-      const { changed, query } = mergePeriodQuery(route.query, {
-        customEnd,
-        customStart,
-        quarter,
-        year,
-      });
-      if (!changed)
-        return;
-      startPromise(router.replace({ query }));
+    () => {
+      const { changed, query } = mergePeriodQuery(route.query, currentPeriodState());
+      if (changed)
+        startPromise(router.replace({ query }));
     },
   );
 
   watch(
     () => route.query,
     (query) => {
-      const { changed } = mergePeriodQuery(query, {
-        customEnd: get(modelCustomEnd),
-        customStart: get(modelCustomStart),
-        quarter: get(modelQuarter),
-        year: get(modelYear),
-      });
-      if (!changed)
+      if (!mergePeriodQuery(query, currentPeriodState()).changed)
         return;
 
       const next = parsePeriodQuery(query, initialYear);
       isSyncingFromRoute = true;
       try {
-        if (next.customStart !== get(modelCustomStart))
-          set(modelCustomStart, next.customStart);
-        if (next.customEnd !== get(modelCustomEnd))
-          set(modelCustomEnd, next.customEnd);
-        if (next.quarter !== get(modelQuarter))
-          set(modelQuarter, next.quarter);
-        if (next.year !== get(modelYear))
-          set(modelYear, next.year);
+        set(modelCustomStart, next.customStart);
+        set(modelCustomEnd, next.customEnd);
+        set(modelQuarter, next.quarter);
+        set(modelYear, next.year);
       }
       finally {
         isSyncingFromRoute = false;
@@ -233,13 +220,10 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
 
   watch(
     [(): number | undefined => get(filter).fromTimestamp, (): number | undefined => get(filter).toTimestamp],
-    ([fromTimestamp, toTimestamp]) => {
+    () => {
       if (get(isInvalidCustomRange))
         return;
-      startPromise(load({
-        ...(fromTimestamp !== undefined ? { fromTimestamp } : {}),
-        ...(toTimestamp !== undefined ? { toTimestamp } : {}),
-      }));
+      startPromise(load(get(filter)));
       onWatcherCleanup(() => {
         activeController?.abort();
       });
@@ -256,7 +240,6 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   return {
     customRangeError,
     error: readonly(error),
-    filter,
     isInvalidCustomRange,
     loadedFilter: computed<PnlSummaryFilter | undefined>(() => get(loadedFilter)),
     loading: readonly(loading),

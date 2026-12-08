@@ -137,10 +137,6 @@ export interface BreakdownAssetInfo {
   symbol?: string | null;
 }
 
-export function hasRowInspectLink(tab: PnlBreakdownTab): boolean {
-  return tab !== PnlBreakdownTab.CATEGORY;
-}
-
 /**
  * Filters `By Asset` breakdown rows against the asset identifier and resolved symbol/name.
  */
@@ -233,21 +229,21 @@ export function buildCostBasisEventsRoute({
 
 export interface BreakdownInspectRouteOptions {
   fromTimestamp?: number;
-  row: PnlBreakdownRow;
+  rowKey: string;
   tab: PnlBreakdownTab;
   toTimestamp?: number;
 }
 
 function resolveInspectTimestamps({
   fromTimestamp,
-  row,
+  rowKey,
   tab,
   toTimestamp,
 }: BreakdownInspectRouteOptions): { end?: number; start?: number } {
   if (tab !== PnlBreakdownTab.MONTH)
     return { end: toTimestamp, start: fromTimestamp };
 
-  const monthRange = parseMonthUtcRange(row.key);
+  const monthRange = parseMonthUtcRange(rowKey);
   if (!monthRange)
     return { end: toTimestamp, start: fromTimestamp };
 
@@ -262,13 +258,13 @@ function resolveInspectTimestamps({
  * Builds the `/history/events/` route location for a breakdown row with matching period and slice filters.
  */
 export function buildBreakdownInspectRoute(options: BreakdownInspectRouteOptions): RouteLocationRaw {
-  const { row, tab } = options;
+  const { rowKey, tab } = options;
   const { end, start } = resolveInspectTimestamps(options);
 
   return buildCostBasisEventsRoute({
-    asset: tab === PnlBreakdownTab.ASSET ? row.key : undefined,
+    asset: tab === PnlBreakdownTab.ASSET ? rowKey : undefined,
     fromTimestamp: start,
-    location: tab === PnlBreakdownTab.LOCATION ? row.key : undefined,
+    location: tab === PnlBreakdownTab.LOCATION ? rowKey : undefined,
     toTimestamp: end,
   });
 }

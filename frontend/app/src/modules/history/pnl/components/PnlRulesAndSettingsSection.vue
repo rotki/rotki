@@ -32,7 +32,7 @@ const {
 } = defineProps<{
   settings: PnlCostBasisSettings;
   appliedRules: PnlAppliedRule[];
-  periodKey?: string;
+  periodKey: string;
   rulesAttributionComplete: boolean;
   unruledEventsCount: number;
   profitCurrency: string;
@@ -140,7 +140,7 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
 }
 
 watch(
-  () => (periodKey !== undefined ? periodKey : appliedRules),
+  () => periodKey,
   () => {
     set(userExpanded, null);
     set(activeFilter, RulesFilter.ALL);

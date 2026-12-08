@@ -22,13 +22,11 @@ const customEnd = defineModel<number | undefined>('customEnd');
 
 const {
   customRangeError = null,
-  disabled = false,
   method,
   profitCurrency,
   utcRangeLabel,
 } = defineProps<{
   customRangeError?: CustomRangeError | null;
-  disabled?: boolean;
   method?: CostBasisMethod;
   profitCurrency?: string;
   utcRangeLabel: string | null;
@@ -103,7 +101,6 @@ function selectOlderYear(selectedYear: string): void {
           variant="outlined"
           active-color="primary"
           size="sm"
-          :disabled="disabled"
           data-testid="pnl-period-years"
         >
           <RuiButton
@@ -126,7 +123,6 @@ function selectOlderYear(selectedYear: string): void {
               variant="outlined"
               size="sm"
               :color="isOlderYearSelected ? 'primary' : undefined"
-              :disabled="disabled"
               data-testid="pnl-period-older"
             >
               <span class="flex items-center gap-1.5">
@@ -157,7 +153,6 @@ function selectOlderYear(selectedYear: string): void {
           variant="outlined"
           active-color="primary"
           size="sm"
-          :disabled="disabled"
           data-testid="pnl-period-modes"
         >
           <RuiButton
@@ -181,14 +176,13 @@ function selectOlderYear(selectedYear: string): void {
           variant="outlined"
           active-color="primary"
           size="sm"
-          :disabled="disabled"
           data-testid="pnl-period-quarters"
         >
           <RuiButton
             v-for="sub in subPeriods"
             :key="sub.id"
             :model-value="sub.id"
-            :disabled="disabled || sub.disabled"
+            :disabled="sub.disabled"
             :data-testid="`pnl-quarter-${sub.id.toLowerCase()}`"
           >
             {{ sub.label }}
@@ -236,7 +230,6 @@ function selectOlderYear(selectedYear: string): void {
         dense
         max-end-date="now"
         :start-error-messages="customStartErrorMessages"
-        :disabled="disabled"
       />
       <p
         class="text-xs text-rui-text-secondary"

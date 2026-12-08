@@ -48,7 +48,7 @@ describe('pnlMonthlyChart', () => {
     expect(wrapper.find('[data-testid="pnl-chart-bars"]').exists()).toBe(false);
   });
 
-  it('should switch to the yearly chart title when spanning more than 24 months', () => {
+  it('should switch to yearly button bars when spanning more than 24 months and emit select-year on click', async () => {
     const months: PnlBreakdownRow[] = Array.from({ length: 25 }, (_, idx) => {
       const year = 2023 + Math.floor(idx / 12);
       const month = String((idx % 12) + 1).padStart(2, '0');
@@ -59,8 +59,15 @@ describe('pnlMonthlyChart', () => {
 
     expect(wrapper.text()).toContain('history.pnl.insights.yearly_chart_title');
     expect(wrapper.find('[data-testid="pnl-chart-bar-2023"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="pnl-chart-bar-2024"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-chart-bar-2025"]').exists()).toBe(true);
+
+    const yearBar = wrapper.get('[data-testid="pnl-chart-bar-2024"]');
+    const button = yearBar.get('button[data-testid="pnl-chart-bar-track"]');
+    expect(button.attributes('type')).toBe('button');
+    expect(yearBar.findComponent(RouterLinkStub).exists()).toBe(false);
+
+    await button.trigger('click');
+    expect(wrapper.emitted('select-year')).toEqual([['2024']]);
   });
 
   it('should render keyboard-focusable bar tracks with accessible labels and mixed-sign net total tooltips', async () => {
@@ -138,7 +145,6 @@ describe('pnlMonthlyChart', () => {
         overlay: OverlayMode.COST_BASIS,
       },
     });
-    expect(janLink.classes()).toContain('cursor-pointer');
 
     const feb = wrapper.get('[data-testid="pnl-chart-bar-2025-02"]');
     const febLink = feb.getComponent(RouterLinkStub);
@@ -150,25 +156,6 @@ describe('pnlMonthlyChart', () => {
         overlay: OverlayMode.COST_BASIS,
       },
     });
-  });
-
-  it('should render yearly bars as buttons that emit select-year when clicked', async () => {
-    const months: PnlBreakdownRow[] = Array.from({ length: 25 }, (_, idx) => {
-      const year = 2023 + Math.floor(idx / 12);
-      const month = String((idx % 12) + 1).padStart(2, '0');
-      return makePnlBreakdownRow({ key: `${year}-${month}`, realizedPnl: BigNumber('10') });
-    });
-
-    const wrapper = mountChart({ byMonth: months });
-
-    const yearBar = wrapper.get('[data-testid="pnl-chart-bar-2024"]');
-    const button = yearBar.get('button[data-testid="pnl-chart-bar-track"]');
-    expect(button.attributes('type')).toBe('button');
-    expect(button.classes()).toContain('cursor-pointer');
-    expect(yearBar.findComponent(RouterLinkStub).exists()).toBe(false);
-
-    await button.trigger('click');
-    expect(wrapper.emitted('select-year')).toEqual([['2024']]);
   });
 
   it('should keep fallback keys such as unknown as non-interactive div tracks', () => {

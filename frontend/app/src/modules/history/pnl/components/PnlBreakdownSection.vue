@@ -31,7 +31,6 @@ import {
   CATEGORY_META,
   filterAssetBreakdownRows,
   formatMonthKey,
-  hasRowInspectLink,
   isPnlEventCategory,
   MONEY_COLUMNS,
   PnlBreakdownTab,
@@ -86,7 +85,7 @@ const displayedRows = computed<readonly DisplayBreakdownRow[]>(() => {
   }));
 });
 
-const showInspectColumn = computed<boolean>(() => hasRowInspectLink(get(activeTab)));
+const showInspectColumn = computed<boolean>(() => get(activeTab) !== PnlBreakdownTab.CATEGORY);
 
 const isPaginated = computed<boolean>(() => get(displayedRows).length > BREAKDOWN_PAGINATION_THRESHOLD);
 
@@ -145,10 +144,10 @@ function resolveSortLabel(rowKey: string): string {
   }
 }
 
-function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
+function inspectRoute(rowKey: string): RouteLocationRaw {
   return buildBreakdownInspectRoute({
     fromTimestamp,
-    row,
+    rowKey,
     tab: get(activeTab),
     toTimestamp,
   });
@@ -316,7 +315,7 @@ watch(() => breakdowns, resetPaginationPage);
 
         <template #item.inspect="{ row }">
           <RouterLink
-            :to="inspectRoute(row)"
+            :to="inspectRoute(row.key)"
             class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
             data-testid="pnl-breakdown-inspect-link"
           >

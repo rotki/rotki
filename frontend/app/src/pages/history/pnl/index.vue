@@ -81,14 +81,6 @@ const showReportSections = computed<boolean>(() => {
   return !!current && current.totals.numEvents > 0;
 });
 
-const showRulesAndSettings = computed<boolean>(() =>
-  get(isEmptyPeriod) || get(isStaleEmptyPeriod) || get(showReportSections));
-
-const hasRealizedEvents = computed<boolean>(() => {
-  const current = get(summary);
-  return Boolean(current && current.totals.numEvents > 0);
-});
-
 const loadedPeriodKey = computed<string>(() => {
   const filter = get(loadedFilter);
   return `${filter?.fromTimestamp ?? ''}:${filter?.toTimestamp ?? ''}`;
@@ -231,7 +223,7 @@ async function confirmRecalculate(): Promise<void> {
 
       <PnlHealthAlerts
         :health="hideReportContent ? undefined : summary?.health"
-        :has-realized-events="!hideReportContent && hasRealizedEvents"
+        :has-realized-events="!hideReportContent && showReportSections"
         :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
         :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"
         :processing-state="processingState"
@@ -330,7 +322,6 @@ async function confirmRecalculate(): Promise<void> {
         </template>
 
         <PnlRulesAndSettingsSection
-          v-if="showRulesAndSettings"
           :settings="summary.settings"
           :applied-rules="summary.appliedRules"
           :rules-attribution-complete="summary.rulesAttributionComplete"

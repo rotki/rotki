@@ -20,14 +20,6 @@ export const PnlRuleScope = {
 
 export type PnlRuleScope = typeof PnlRuleScope[keyof typeof PnlRuleScope];
 
-const PnlExportFile = {
-  ACQUISITIONS_AND_TRANSFERS: 'acquisitions_and_transfers',
-  LOT_DISPOSALS: 'lot_disposals',
-  PNL_EVENTS: 'pnl_events',
-  RULES_AND_SETTINGS: 'rules_and_settings',
-  SUMMARY: 'summary',
-} as const;
-
 const CostBasisMethodSchema = z.enum(CostBasisMethod);
 const PnlRuleScopeSchema = z.enum(PnlRuleScope);
 const AccountingTreatmentSchema = z.enum(AccountingTreatment);
@@ -131,18 +123,9 @@ const PnlHealthSchema = z.object({
 
 export type PnlHealth = z.infer<typeof PnlHealthSchema>;
 
-const PnlExportCountsSchema = z.object({
-  [PnlExportFile.PNL_EVENTS]: z.number(),
-  [PnlExportFile.LOT_DISPOSALS]: z.number(),
-  [PnlExportFile.SUMMARY]: z.number(),
-  [PnlExportFile.RULES_AND_SETTINGS]: z.number(),
-  [PnlExportFile.ACQUISITIONS_AND_TRANSFERS]: z.number(),
-});
-
 export const PnlReportSummarySchema = z.object({
   appliedRules: z.array(PnlAppliedRuleSchema),
   breakdowns: PnlBreakdownsSchema,
-  exportCounts: PnlExportCountsSchema,
   health: PnlHealthSchema,
   insights: PnlInsightsSchema,
   method: CostBasisMethodSchema,

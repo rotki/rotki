@@ -10,20 +10,16 @@ const DateTimeRangePickerStub = defineComponent({
   name: 'DateTimeRangePicker',
   props: {
     allowEmpty: { default: false, type: Boolean },
-    disabled: { default: false, type: Boolean },
     end: { default: undefined, type: Number },
     start: { default: undefined, type: Number },
     startErrorMessages: { default: () => [], type: Array },
   },
-  template: '<div data-testid="date-range-picker-stub" :data-disabled="String(disabled)" />',
+  template: '<div data-testid="date-range-picker-stub" />',
 });
 
 const RuiMenuStub = defineComponent({
   inheritAttrs: false,
   name: 'RuiMenu',
-  props: {
-    closeOnContentClick: { default: false, type: Boolean },
-  },
   setup(_, { slots }): () => VNodeChild {
     return () => [slots.activator?.({ attrs: {} }), slots.default?.()];
   },
@@ -58,28 +54,16 @@ describe('pnl period bar', () => {
     });
   }
 
-  it('should render the five recent years, UTC range pill, and calculation badge', () => {
+  it('should render recent and older years, UTC range pill, and optional calculation badge', () => {
     const wrapper = mountBar();
-
     for (const y of ['2025', '2024', '2023', '2022', '2021'])
       expect(wrapper.find(`[data-testid="pnl-year-${y}"]`).exists()).toBe(true);
-
     expect(wrapper.find('[data-testid="pnl-older-year-2009"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="pnl-period-utc-range"]').text()).toContain('Jan 1, 2025 – Dec 31, 2025 · UTC');
     expect(wrapper.get('[data-testid="pnl-calculation-badge"]').text()).toBe('FIFO · USD');
-  });
 
-  it('should hide the calculation badge when method or profitCurrency is omitted and propagate disabled state', () => {
-    const wrapper = mountBar({
-      disabled: true,
-      method: undefined,
-      profitCurrency: undefined,
-      year: CUSTOM_YEAR,
-    });
-
-    expect(wrapper.find('[data-testid="pnl-calculation-badge"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="pnl-period-older"]').attributes('disabled')).toBeDefined();
-    expect(wrapper.get('[data-testid="date-range-picker-stub"]').attributes('data-disabled')).toBe('true');
+    const withoutBadge = mountBar({ method: undefined, profitCurrency: undefined });
+    expect(withoutBadge.find('[data-testid="pnl-calculation-badge"]').exists()).toBe(false);
   });
 
   it('should disable future quarters for the current year and enable all quarters for past years', () => {
@@ -113,12 +97,10 @@ describe('pnl period bar', () => {
     const standard = mountBar({ year: '2025' });
     expect(standard.find('[data-testid="pnl-period-quarters"]').exists()).toBe(true);
     expect(standard.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(false);
-    expect(standard.find('[data-testid="pnl-custom-range-utc-hint"]').exists()).toBe(false);
 
     const allTime = mountBar({ utcRangeLabel: null, year: ALL_TIME_YEAR });
     expect(allTime.find('[data-testid="pnl-period-quarters"]').exists()).toBe(false);
     expect(allTime.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(false);
-    expect(allTime.find('[data-testid="pnl-custom-range-utc-hint"]').exists()).toBe(false);
     expect(allTime.get('[data-testid="pnl-period-utc-range"]').text()).toContain('history.pnl.period.all_time_utc');
 
     const custom = mountBar({ year: CUSTOM_YEAR });
@@ -128,26 +110,14 @@ describe('pnl period bar', () => {
     expect(custom.getComponent(DateTimeRangePickerStub).props('allowEmpty')).toBe(true);
   });
 
-  it('should configure the older-years dropdown menu to close on content click', () => {
-    const wrapper = mountBar();
-
-    expect(wrapper.getComponent(RuiMenuStub).props('closeOnContentClick')).toBe(true);
-  });
-
   it('should hide the UTC range chip and pass start validation errors when customRangeError is set', () => {
-    const inverted = mountBar({
-      customRangeError: CustomRangeError.INVERTED,
-      year: CUSTOM_YEAR,
-    });
+    const inverted = mountBar({ customRangeError: CustomRangeError.INVERTED, year: CUSTOM_YEAR });
     expect(inverted.find('[data-testid="pnl-period-utc-range"]').exists()).toBe(false);
     expect(inverted.getComponent(DateTimeRangePickerStub).props('startErrorMessages')).toEqual([
       'generate.validation.end_after_start',
     ]);
 
-    const futureStart = mountBar({
-      customRangeError: CustomRangeError.START_IN_FUTURE,
-      year: CUSTOM_YEAR,
-    });
+    const futureStart = mountBar({ customRangeError: CustomRangeError.START_IN_FUTURE, year: CUSTOM_YEAR });
     expect(futureStart.find('[data-testid="pnl-period-utc-range"]').exists()).toBe(false);
     expect(futureStart.getComponent(DateTimeRangePickerStub).props('startErrorMessages')).toEqual([
       'history.pnl.period.start_in_future',

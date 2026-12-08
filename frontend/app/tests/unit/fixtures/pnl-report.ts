@@ -78,13 +78,6 @@ export function makePnlSummary(overrides: Partial<PnlReportSummary> = {}): PnlRe
   return {
     appliedRules: [],
     breakdowns: { byAsset: [], byCategory: [], byLocation: [], byMonth: [] },
-    exportCounts: {
-      acquisitions_and_transfers: 2,
-      lot_disposals: 2,
-      pnl_events: 2,
-      rules_and_settings: 18,
-      summary: 5,
-    },
     health: {
       openDataIssues: { byKind: {}, total: 0 },
       stale: false,

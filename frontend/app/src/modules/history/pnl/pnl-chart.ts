@@ -8,7 +8,7 @@ const MONTH_KEY_YEAR_PATTERN = /^(\d{4})-/;
 
 type ChartBucket = Pick<PnlBreakdownRow, 'key' | 'numEvents' | 'realizedPnl' | 'taxfreePnl' | 'totalPnl'>;
 
-interface PnlChartBar {
+export interface PnlChartBar {
   heightPercent: number;
   isPositive: boolean;
   key: string;

@@ -78,16 +78,45 @@ const staleDescription = computed<string>(() => {
   return t('history.pnl.health.stale_description');
 });
 
+interface ProcessingFeedback {
+  alertTestId: string;
+  alertType: 'error' | 'info' | 'warning';
+  message: string;
+  statusTestId: string;
+}
+
 const showUnruledEvents = computed<boolean>(() => hasRealizedEvents && unruledEventsCount > 0);
 
 const showIncompleteInputs = computed<boolean>(() =>
-  Boolean(health && (numUnpricedEvents > 0 || health.openDataIssues.total > 0 || get(showUnruledEvents))));
+  Boolean(health) && (numUnpricedEvents > 0 || get(openDataIssuesTotal) > 0 || get(showUnruledEvents)));
 
-const showStandaloneProcessingRunning = computed<boolean>(() =>
-  !get(isStale) && processingState === ProcessingState.RUNNING);
-
-const showStandaloneProcessingFeedback = computed<boolean>(() =>
-  !get(isStale) && (processingState === ProcessingState.NOT_STARTED || processingState === ProcessingState.FAILED));
+const processingFeedback = computed<ProcessingFeedback | null>(() => {
+  switch (processingState) {
+    case ProcessingState.RUNNING:
+      return {
+        alertTestId: 'pnl-processing-running-alert',
+        alertType: 'info',
+        message: t('history.pnl.health.process_running'),
+        statusTestId: 'pnl-process-running',
+      };
+    case ProcessingState.NOT_STARTED:
+      return {
+        alertTestId: 'pnl-processing-status-alert',
+        alertType: 'warning',
+        message: t('history.pnl.health.process_not_started'),
+        statusTestId: 'pnl-process-not-started',
+      };
+    case ProcessingState.FAILED:
+      return {
+        alertTestId: 'pnl-processing-status-alert',
+        alertType: 'error',
+        message: t('history.pnl.health.process_failed', { message: processingFailure }),
+        statusTestId: 'pnl-process-failed',
+      };
+    default:
+      return null;
+  }
+});
 
 const openIssueEntries = computed<Array<[string, number]>>(() =>
   Object.entries(health?.openDataIssues.byKind ?? {}).filter(([, count]) => count > 0));
@@ -142,56 +171,24 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
       </RuiButton>
     </div>
     <div
-      v-if="processingState === ProcessingState.RUNNING"
+      v-if="processingFeedback"
       class="mt-2 text-sm"
-      data-testid="pnl-process-running"
+      :data-testid="processingFeedback.statusTestId"
     >
-      {{ t('history.pnl.health.process_running') }}
-    </div>
-    <div
-      v-else-if="processingState === ProcessingState.NOT_STARTED"
-      class="mt-2 text-sm"
-      data-testid="pnl-process-not-started"
-    >
-      {{ t('history.pnl.health.process_not_started') }}
-    </div>
-    <div
-      v-else-if="processingState === ProcessingState.FAILED"
-      class="mt-2 text-sm"
-      data-testid="pnl-process-failed"
-    >
-      {{ t('history.pnl.health.process_failed', { message: processingFailure }) }}
+      {{ processingFeedback.message }}
     </div>
   </RuiAlert>
 
   <RuiAlert
-    v-if="showStandaloneProcessingRunning"
-    type="info"
-    data-testid="pnl-processing-running-alert"
-  >
-    <div class="text-sm">
-      {{ t('history.pnl.health.process_running') }}
-    </div>
-  </RuiAlert>
-
-  <RuiAlert
-    v-if="showStandaloneProcessingFeedback"
-    :type="processingState === ProcessingState.FAILED ? 'error' : 'warning'"
-    data-testid="pnl-processing-status-alert"
+    v-else-if="processingFeedback"
+    :type="processingFeedback.alertType"
+    :data-testid="processingFeedback.alertTestId"
   >
     <div
-      v-if="processingState === ProcessingState.NOT_STARTED"
       class="text-sm"
-      data-testid="pnl-process-not-started"
+      :data-testid="processingFeedback.statusTestId"
     >
-      {{ t('history.pnl.health.process_not_started') }}
-    </div>
-    <div
-      v-else
-      class="text-sm"
-      data-testid="pnl-process-failed"
-    >
-      {{ t('history.pnl.health.process_failed', { message: processingFailure }) }}
+      {{ processingFeedback.message }}
     </div>
   </RuiAlert>
 

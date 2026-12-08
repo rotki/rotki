@@ -16,11 +16,9 @@ export const CustomRangeError = {
 export type CustomRangeError = typeof CustomRangeError[keyof typeof CustomRangeError];
 
 const MIN_PNL_YEAR = 2009;
-
 const RECENT_YEAR_COUNT = 5;
-
 const PNL_PERIOD_QUERY_KEYS = ['year', 'quarter', 'from', 'to'] as const;
-
+const MANAGED_QUERY_KEYS: ReadonlySet<string> = new Set(PNL_PERIOD_QUERY_KEYS);
 const VALID_QUARTERS: ReadonlySet<string> = new Set<string>(Object.values(Quarter));
 
 const QUARTER_MONTH_BOUNDS: Record<Quarter, { endMonth: number; startMonth: number }> = {
@@ -43,27 +41,20 @@ export interface PnlPeriodState {
   year: string;
 }
 
-function pad2(value: number): string {
-  return String(value).padStart(2, '0');
-}
-
-function isUtcDayBoundary(date: Date, boundary: 'start' | 'end'): boolean {
-  if (boundary === 'start')
-    return date.getUTCHours() === 0 && date.getUTCMinutes() === 0 && date.getUTCSeconds() === 0;
-  return date.getUTCHours() === 23 && date.getUTCMinutes() === 59 && date.getUTCSeconds() === 59;
-}
-
 function formatUtcBound(unixSeconds: number, boundary: 'start' | 'end'): string {
   const date = new Date(unixSeconds * 1000);
   const datePart = `${UTC_MONTH_SHORT[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()}`;
-  if (isUtcDayBoundary(date, boundary))
+  const hh = date.getUTCHours();
+  const mm = date.getUTCMinutes();
+  const ss = date.getUTCSeconds();
+  const isDayBoundary = boundary === 'start'
+    ? hh === 0 && mm === 0 && ss === 0
+    : hh === 23 && mm === 59 && ss === 59;
+  if (isDayBoundary)
     return datePart;
 
-  const hh = pad2(date.getUTCHours());
-  const mm = pad2(date.getUTCMinutes());
-  const ss = date.getUTCSeconds();
-  const timePart = ss === 0 ? `${hh}:${mm}` : `${hh}:${mm}:${pad2(ss)}`;
-  return `${datePart} ${timePart}`;
+  const hhmm = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  return ss === 0 ? `${datePart} ${hhmm}` : `${datePart} ${hhmm}:${String(ss).padStart(2, '0')}`;
 }
 
 function firstQueryString(raw: unknown): string | undefined {
@@ -86,35 +77,31 @@ function isQuarterValue(value: string): value is Quarter {
   return VALID_QUARTERS.has(value);
 }
 
+function defaultPeriodState(year: string): PnlPeriodState {
+  return { customEnd: undefined, customStart: undefined, quarter: Quarter.ALL, year };
+}
+
 export function getRecentYears(now: Date = new Date()): string[] {
   const currentYear = now.getUTCFullYear();
-  const years: string[] = [];
-  for (let y = currentYear; y > currentYear - RECENT_YEAR_COUNT; y--)
-    years.push(String(y));
-  return years;
+  return Array.from({ length: RECENT_YEAR_COUNT }, (_, i) => String(currentYear - i));
 }
 
 export function getOlderYears(now: Date = new Date()): string[] {
-  const currentYear = now.getUTCFullYear();
-  const years: string[] = [];
-  for (let y = currentYear - RECENT_YEAR_COUNT; y >= MIN_PNL_YEAR; y--)
-    years.push(String(y));
-  return years;
+  const start = now.getUTCFullYear() - RECENT_YEAR_COUNT;
+  const length = Math.max(0, start - MIN_PNL_YEAR + 1);
+  return Array.from({ length }, (_, i) => String(start - i));
 }
 
-/**
- * Exact inclusive UTC bounds in Unix seconds for the given calendar year and quarter.
- */
+/** Exact inclusive UTC bounds in Unix seconds for the given calendar year and quarter. */
 export function getQuarterUtcBounds(year: number, quarter: Quarter): UtcPeriodBounds {
   const { endMonth, startMonth } = QUARTER_MONTH_BOUNDS[quarter];
-  const fromTimestamp = Math.floor(Date.UTC(year, startMonth, 1, 0, 0, 0) / 1000);
-  const toTimestamp = Math.floor(Date.UTC(year, endMonth + 1, 0, 23, 59, 59) / 1000);
-  return { fromTimestamp, toTimestamp };
+  return {
+    fromTimestamp: Math.floor(Date.UTC(year, startMonth, 1, 0, 0, 0) / 1000),
+    toTimestamp: Math.floor(Date.UTC(year, endMonth + 1, 0, 23, 59, 59) / 1000),
+  };
 }
 
-/**
- * True when the start of the given year+quarter lies strictly after `nowSeconds`.
- */
+/** True when the start of the given year+quarter lies strictly after `nowSeconds`. */
 export function isQuarterInFuture(
   year: string,
   quarter: Quarter,
@@ -124,10 +111,7 @@ export function isQuarterInFuture(
     return false;
 
   const numericYear = Number.parseInt(year, 10);
-  if (!Number.isFinite(numericYear))
-    return false;
-
-  return getQuarterUtcBounds(numericYear, quarter).fromTimestamp > nowSeconds;
+  return Number.isFinite(numericYear) && getQuarterUtcBounds(numericYear, quarter).fromTimestamp > nowSeconds;
 }
 
 /**
@@ -141,8 +125,7 @@ export function isStaleAfterPeriod(
   unprocessedFromTs: number | null | undefined,
   toTimestamp?: number,
 ): boolean {
-  return unprocessedFromTs !== null
-    && unprocessedFromTs !== undefined
+  return typeof unprocessedFromTs === 'number'
     && Number.isFinite(unprocessedFromTs)
     && unprocessedFromTs > 0
     && toTimestamp !== undefined
@@ -185,10 +168,7 @@ export function resolvePeriodFilter(
   }
 
   const numericYear = Number.parseInt(year, 10);
-  if (!Number.isFinite(numericYear))
-    return {};
-
-  return getQuarterUtcBounds(numericYear, quarter);
+  return Number.isFinite(numericYear) ? getQuarterUtcBounds(numericYear, quarter) : {};
 }
 
 /**
@@ -208,42 +188,13 @@ export function formatUtcRangeLabel(fromTimestamp?: number, toTimestamp?: number
   return `${startLabel} – ${endLabel} · UTC`;
 }
 
-function defaultPeriodState(year: string): PnlPeriodState {
-  return {
-    customEnd: undefined,
-    customStart: undefined,
-    quarter: Quarter.ALL,
-    year,
-  };
+function resolveQueryQuarter(rawYear: string, rawQuarter: string | undefined, nowSeconds: number): Quarter {
+  if (!rawQuarter || !isQuarterValue(rawQuarter) || isQuarterInFuture(rawYear, rawQuarter, nowSeconds))
+    return Quarter.ALL;
+  return rawQuarter;
 }
 
-function parseCalendarYearQuery(
-  rawYear: string,
-  rawQuarter: string | undefined,
-  nowSeconds: number,
-): PnlPeriodState | null {
-  if (!/^\d{4}$/.test(rawYear))
-    return null;
-
-  const numericYear = Number.parseInt(rawYear, 10);
-  const maxYear = new Date(nowSeconds * 1000).getUTCFullYear();
-  if (numericYear < MIN_PNL_YEAR || numericYear > maxYear)
-    return null;
-
-  const quarter = rawQuarter && isQuarterValue(rawQuarter) && !isQuarterInFuture(rawYear, rawQuarter, nowSeconds)
-    ? rawQuarter
-    : Quarter.ALL;
-  return {
-    customEnd: undefined,
-    customStart: undefined,
-    quarter,
-    year: rawYear,
-  };
-}
-
-/**
- * Restores a persisted PnL period from URL query parameters, falling back to `defaultYear`.
- */
+/** Restores a persisted PnL period from URL query parameters, falling back to `defaultYear`. */
 export function parsePeriodQuery(
   query: Record<string, unknown>,
   defaultYear: string,
@@ -252,7 +203,6 @@ export function parsePeriodQuery(
   const rawYear = firstQueryString(query.year);
   if (!rawYear)
     return defaultPeriodState(defaultYear);
-
   if (rawYear === ALL_TIME_YEAR)
     return defaultPeriodState(ALL_TIME_YEAR);
 
@@ -265,17 +215,22 @@ export function parsePeriodQuery(
     };
   }
 
-  return parseCalendarYearQuery(rawYear, firstQueryString(query.quarter), nowSeconds)
-    ?? defaultPeriodState(defaultYear);
+  const numericYear = /^\d{4}$/.test(rawYear) ? Number.parseInt(rawYear, 10) : Number.NaN;
+  const maxYear = new Date(nowSeconds * 1000).getUTCFullYear();
+  if (!(numericYear >= MIN_PNL_YEAR && numericYear <= maxYear))
+    return defaultPeriodState(defaultYear);
+
+  return {
+    customEnd: undefined,
+    customStart: undefined,
+    quarter: resolveQueryQuarter(rawYear, firstQueryString(query.quarter), nowSeconds),
+    year: rawYear,
+  };
 }
 
-/**
- * Serializes the active PnL period into URL query fields (`year`, plus `quarter` or `from`/`to`).
- */
+/** Serializes the active PnL period into URL query fields (`year`, plus `quarter` or `from`/`to`). */
 export function serializePeriodQuery(state: PnlPeriodState): Record<string, string> {
-  const params: Record<string, string> = {
-    year: state.year,
-  };
+  const params: Record<string, string> = { year: state.year };
 
   if (state.year === CUSTOM_YEAR) {
     if (state.customStart !== undefined)
@@ -290,31 +245,19 @@ export function serializePeriodQuery(state: PnlPeriodState): Record<string, stri
   return params;
 }
 
-/**
- * Merges serialized PnL period fields into an existing query object while preserving unrelated keys.
- */
+/** Merges serialized PnL period fields into an existing query object while preserving unrelated keys. */
 export function mergePeriodQuery(
   currentQuery: LocationQuery,
   state: PnlPeriodState,
 ): { changed: boolean; query: LocationQueryRaw } {
   const nextPeriod = serializePeriodQuery(state);
-  let changed = false;
-  for (const key of PNL_PERIOD_QUERY_KEYS) {
-    if (firstQueryString(currentQuery[key]) !== nextPeriod[key]) {
-      changed = true;
-      break;
-    }
-  }
+  const changed = PNL_PERIOD_QUERY_KEYS.some(key => firstQueryString(currentQuery[key]) !== nextPeriod[key]);
 
-  const merged: LocationQueryRaw = {};
-  const managedKeys: ReadonlySet<string> = new Set(PNL_PERIOD_QUERY_KEYS);
+  const preserved: LocationQueryRaw = {};
   for (const [key, value] of Object.entries(currentQuery)) {
-    if (!managedKeys.has(key))
-      merged[key] = value;
+    if (!MANAGED_QUERY_KEYS.has(key))
+      preserved[key] = value;
   }
 
-  return {
-    changed,
-    query: { ...merged, ...nextPeriod },
-  };
+  return { changed, query: { ...preserved, ...nextPeriod } };
 }

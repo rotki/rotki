@@ -5096,7 +5096,6 @@
       },
       "insights": {
         "bar_aria_label": "{label}: {amount}",
-        "bar_aria_label_private": "{label}: hidden in privacy mode",
         "chart_empty": "No realized PnL buckets in this period.",
         "chart_subtitle": "Net realized PnL (taxable + tax-free)",
         "largest_loss": "Largest loss",
