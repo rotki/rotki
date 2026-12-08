@@ -10,9 +10,14 @@ from rotkehlchen.chain.base.modules.paraswap.v5.constants import (
     PARASWAP_AUGUSTUS_ROUTER as PARASWAP_AUGUSTUS_ROUTER_BASE,
 )
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.ethereum.modules.paraswap.v5.constants import PARASWAP_AUGUSTUS_ROUTER
+from rotkehlchen.chain.ethereum.modules.paraswap.v5.constants import (
+    PARASWAP_AUGUSTUS_ROUTER,
+    PARASWAP_FEE_CLAIMER,
+)
 from rotkehlchen.chain.ethereum.modules.paraswap.v5.decoder import Paraswapv5Decoder
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.paraswap.constants import CPT_PARASWAP
+from rotkehlchen.chain.evm.decoding.paraswap.v5.constants import SWAP_V1_SIGNATURE
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
     DecoderContext,
@@ -49,7 +54,7 @@ from rotkehlchen.types import Location, TimestampMS, deserialize_evm_tx_hash
 if TYPE_CHECKING:
     from rotkehlchen.chain.binance_sc.node_inquirer import BinanceSCInquirer
     from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
-    from rotkehlchen.types import ChecksumEvmAddress
+    from rotkehlchen.types import ChecksumEvmAddress, EvmTransaction
 
 A_PSP = Asset('eip155:1/erc20:0xcAfE001067cDEF266AfB7Eb5A286dCFD277f3dE5')
 A_ROUTE = Asset('eip155:1/erc20:0x16ECCfDbb4eE1A85A33f3A9B21175Cd7Ae753dB4')
@@ -1692,3 +1697,139 @@ def test_swap_only_spent_asset_receive_untouched(
     assert output == DEFAULT_EVM_DECODING_OUTPUT
     assert decoded_events == original_events
     assert len(caplog.records) == 1
+
+
+def _address_word(address: ChecksumEvmAddress) -> bytes:
+    return bytes.fromhex(address[2:]).rjust(32, b'\x00')
+
+
+def _make_old_swapped_log(
+        initiator: ChecksumEvmAddress,
+        beneficiary: ChecksumEvmAddress,
+        src_token: Asset,
+        dest_token: Asset,
+) -> EvmTxReceiptLog:
+    """An old V5 Swapped log. The decoder only reads the initiator and the indexed addresses"""
+    return EvmTxReceiptLog(
+        log_index=5,
+        address=PARASWAP_AUGUSTUS_ROUTER,
+        topics=[
+            SWAP_V1_SIGNATURE,
+            _address_word(beneficiary),
+            _address_word(src_token.resolve_to_evm_token().evm_address),
+            _address_word(dest_token.resolve_to_evm_token().evm_address),
+        ],
+        data=bytes(32) + _address_word(initiator) + bytes(96),
+    )
+
+
+def _make_transfer_events(
+        transaction: EvmTransaction,
+        transfers: list[tuple[HistoryEventType, Asset, str, ChecksumEvmAddress]],
+) -> list[EvmEvent]:
+    return [EvmEvent(
+        tx_ref=transaction.tx_hash,
+        sequence_index=index,
+        timestamp=TimestampMS(0),
+        location=Location.ETHEREUM,
+        event_type=event_type,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=asset,
+        amount=FVal(amount),
+        location_label=owner,
+        notes=f'Original {asset.resolve_to_asset_with_symbol().symbol} {event_type.name.lower()}',
+    ) for index, (event_type, asset, amount, owner) in enumerate(transfers)]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[make_evm_address(), make_evm_address()]])
+def test_v5_payout_matched_by_destination_token(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The swap log names the bought token and the beneficiary. An unrelated receive by the
+    beneficiary before the payout must stay untouched instead of being taken as the payout."""
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Paraswapv5'], Paraswapv5Decoder)  # noqa: E501
+    transaction = make_ethereum_transaction()
+    initiator, beneficiary = ethereum_accounts
+    decoded_events = _make_transfer_events(transaction=transaction, transfers=[
+        (HistoryEventType.SPEND, A_USDT, '100', initiator),
+        (HistoryEventType.RECEIVE, A_LINK, '3', beneficiary),
+        (HistoryEventType.RECEIVE, A_PAX, '99', beneficiary),
+    ])
+    swap_log = _make_old_swapped_log(
+        initiator=initiator,
+        beneficiary=beneficiary,
+        src_token=A_USDT,
+        dest_token=A_PAX,
+    )
+    with (
+        caplog.at_level(logging.ERROR),
+        patch.object(
+            decoder.evm_txns,
+            'get_and_ensure_internal_txns_of_parent_in_db',
+            return_value=[],
+        ),
+    ):
+        output = decoder._decode_paraswap_swap(context=DecoderContext(
+            tx_log=swap_log,
+            transaction=transaction,
+            action_items=[],
+            all_logs=[swap_log],
+            decoded_events=decoded_events,
+        ))
+
+    assert output.process_swaps is True
+    assert caplog.records == []
+    events = {event.asset: event for event in decoded_events}
+    assert (events[A_USDT].event_type, events[A_USDT].event_subtype, events[A_USDT].location_label) == (HistoryEventType.TRADE, HistoryEventSubType.SPEND, initiator)  # noqa: E501
+    assert (events[A_PAX].event_type, events[A_PAX].event_subtype, events[A_PAX].location_label) == (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, beneficiary)  # noqa: E501
+    assert (events[A_LINK].event_type, events[A_LINK].event_subtype, events[A_LINK].notes) == (HistoryEventType.RECEIVE, HistoryEventSubType.NONE, 'Original LINK receive')  # noqa: E501
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[make_evm_address(), make_evm_address()]])
+def test_v5_output_fee_paid_by_beneficiary(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A fee taken from the bought token is added back to the beneficiary's receive,
+    so the beneficiary, not the initiator, is the one that pays it."""
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Paraswapv5'], Paraswapv5Decoder)  # noqa: E501
+    transaction = make_ethereum_transaction()
+    initiator, beneficiary = ethereum_accounts
+    decoded_events = _make_transfer_events(transaction=transaction, transfers=[
+        (HistoryEventType.SPEND, A_USDT, '100', initiator),
+        (HistoryEventType.RECEIVE, A_PAX, '98', beneficiary),
+    ])
+    swap_log = _make_old_swapped_log(
+        initiator=initiator,
+        beneficiary=beneficiary,
+        src_token=A_USDT,
+        dest_token=A_PAX,
+    )
+    fee_log = EvmTxReceiptLog(  # 1 PAX from the router to the fee claimer
+        log_index=4,
+        address=A_PAX.resolve_to_evm_token().evm_address,
+        topics=[
+            ERC20_OR_ERC721_TRANSFER,
+            _address_word(PARASWAP_AUGUSTUS_ROUTER),
+            _address_word(PARASWAP_FEE_CLAIMER),
+        ],
+        data=(10**18).to_bytes(32, 'big'),
+    )
+    with caplog.at_level(logging.ERROR):
+        output = decoder._decode_paraswap_swap(context=DecoderContext(
+            tx_log=swap_log,
+            transaction=transaction,
+            action_items=[],
+            all_logs=[fee_log, swap_log],
+            decoded_events=decoded_events,
+        ))
+
+    assert output.process_swaps is True
+    assert caplog.records == []
+    receive = next(x for x in decoded_events if x.event_subtype == HistoryEventSubType.RECEIVE)
+    fee = next(x for x in decoded_events if x.event_subtype == HistoryEventSubType.FEE)
+    assert (receive.asset, receive.amount, receive.location_label) == (A_PAX, FVal('99'), beneficiary)  # noqa: E501
+    assert (fee.asset, fee.amount, fee.location_label) == (A_PAX, FVal('1'), beneficiary)

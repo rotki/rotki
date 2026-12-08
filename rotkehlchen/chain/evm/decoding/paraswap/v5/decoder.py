@@ -52,6 +52,7 @@ class Paraswapv5CommonDecoder(ParaswapCommonDecoder, ABC):
             context=context,
             receiver=bytes_to_address(context.tx_log.topics[1]),
             sender=bytes_to_address(initiator),
+            receive_asset=self.base.get_token_or_native(bytes_to_address(context.tx_log.topics[3])),  # destToken  # noqa: E501
         )
 
     def _decode_uniswap_v2_swap(self, context: DecoderContext) -> EvmDecodingOutput:

@@ -53,6 +53,7 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
             sender: ChecksumEvmAddress,
             receiver: ChecksumEvmAddress | None = None,
             candidate_events: tuple[EvmEvent, EvmEvent] | None = None,
+            receive_asset: CryptoAsset | None = None,
     ) -> EvmDecodingOutput:
         """This function is used to decode the swap done by paraswap.
         The spend is taken from the sender and the receive from the sender or the receiver,
@@ -60,6 +61,8 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
         In v6 swaps, receiver is unavailable and is ignored,
         since sender should always be a tracked address.
         If the caller already matched the swap legs, only inspect those events.
+        If the swap log names the bought asset, the receive is the one of that asset
+        that went to the receiver.
         """
         if not self.base.any_tracked((sender,) if receiver is None else (sender, receiver)):
             return DEFAULT_EVM_DECODING_OUTPUT
@@ -89,8 +92,12 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
             )
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        # the bought asset is the first received asset that differs from the spent one
-        if (in_event := next((x for x in receive_events if x.asset != out_event.asset), None)) is None:  # noqa: E501
+        if receive_asset is not None:  # the swap log names the bought asset and who got it
+            payout_owner = sender if receiver is None else receiver
+            in_event = next((x for x in receive_events if x.asset == receive_asset and x.location_label == payout_owner), None)  # noqa: E501
+        else:  # the bought asset is the first received asset that differs from the spent one
+            in_event = next((x for x in receive_events if x.asset != out_event.asset), None)
+        if in_event is None:
             log.error(
                 'Could not find a receive event of an asset other than the spent %s when decoding %s paraswap swap %s',  # noqa: E501
                 out_event.asset,
@@ -149,11 +156,13 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
 
         if fee_raw is not None and fee_asset is not None:
             fee_amount = asset_normalized_value(amount=fee_raw, asset=fee_asset)
+            fee_owner = out_event.location_label
             if fee_asset == in_asset:
                 # update the in_event to adjust its balance since the amount used in fees
-                # was also received as part of the swap
+                # was also received as part of the swap, so the receiver paid the fee
                 in_event.amount += fee_amount
                 in_event.notes = f'Receive {in_event.amount} {fee_asset.symbol} as the result of a swap in paraswap'  # noqa: E501
+                fee_owner = in_event.location_label
 
             # And now create a new event for the fee
             fee_event = self.base.make_event_from_transaction(
@@ -163,6 +172,7 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
                 event_subtype=HistoryEventSubType.FEE,
                 asset=fee_asset,
                 amount=fee_amount,
+                location_label=fee_owner,
                 notes=f'Spend {fee_amount} {fee_asset.symbol} as a paraswap fee',
             )
             context.decoded_events.append(fee_event)
