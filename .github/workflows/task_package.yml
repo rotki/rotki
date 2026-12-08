@@ -49,6 +49,8 @@ jobs:
     name: Build frontend
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
       CI: true
     steps:
@@ -102,10 +104,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, name: linux, runner: ubuntu-22.04, arch: '', target: '', environment: ''}
-          - {id: windows, name: windows, runner: windows-latest, arch: '', target: '', environment: windows_sign}
-          - {id: macos-arm64, name: macOS arm64, runner: macos-15, arch: arm64, target: 11, environment: macos_sign}
-          - {id: macos-x86_64, name: macOS x86_64, runner: macos-15-intel, arch: x86_64, target: 11, environment: macos_sign}
+          # cargo_jobs caps cargo's parallelism where it competes with PyInstaller for few cores:
+          # the Intel runners have 4, and PyInstaller is the longer of the two builds there.
+          - {id: linux, name: linux, runner: ubuntu-22.04, arch: '', target: '', environment: '', cargo_jobs: ''}
+          - {id: windows, name: windows, runner: windows-latest, arch: '', target: '', environment: windows_sign, cargo_jobs: ''}
+          - {id: macos-arm64, name: macOS arm64, runner: macos-15, arch: arm64, target: 11, environment: macos_sign, cargo_jobs: ''}
+          - {id: macos-x86_64, name: macOS x86_64, runner: macos-15-intel, arch: x86_64, target: 11, environment: macos_sign, cargo_jobs: 3}
     environment: ${{ matrix.environment }}
     runs-on: ${{ matrix.runner }}
     # numpy compiles from source on macOS x86_64, releases build without a cache, and signing
@@ -114,11 +118,14 @@ jobs:
     env:
       CI: true
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # The checkout below is shallow, so setuptools-scm cannot derive the version from it; both
+      # package.py and the rotkehlchen wheel take the one the frontend job resolved instead. The
+      # generic SETUPTOOLS_SCM_PRETEND_VERSION would also pin the git dependencies built with it.
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ROTKEHLCHEN: ${{ needs.frontend.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Set the macOS build environment
@@ -167,31 +174,45 @@ jobs:
           name: package-frontend
           path: frontend/app/dist
 
-      # cargo in the background, PyInstaller in the foreground. The rust log goes to a file and is
-      # printed once both are done, so the two builds' log groups do not interleave. Both always
-      # finish before the step fails, so a failure in one does not hide the other's result.
+      # pnpm install and cargo in the background, PyInstaller in the foreground. Their logs go to
+      # files and are printed once all are done, so the log groups do not interleave. All of them
+      # finish before the step fails, so a failure in one does not hide the others' results.
+      # package.py runs pnpm install again before electron-builder, which over a complete
+      # node_modules takes seconds.
       - name: Build the backend and the rust binaries
         shell: bash
         run: |
+          mkdir -p build
+          (cd frontend && pnpm install --frozen-lockfile) > build/pnpm.log 2>&1 &
+          pnpm_pid=$!
+          if [[ -n "${CARGO_JOBS}" ]]; then
+            export CARGO_BUILD_JOBS="${CARGO_JOBS}"
+          fi
           echo "::group::packaging dependencies"
           # --no-editable installs rotkehlchen as a built package, which package.py then uses
           # instead of building and installing it a second time.
           uv sync --locked --no-dev --no-editable --group packaging ${UV_TARGET_PLATFORM:+--python-platform "${UV_TARGET_PLATFORM}"}
           echo "::endgroup::"
-          mkdir -p build
           uv run --no-sync ./package.py --build rust > build/rust.log 2>&1 &
           rust_pid=$!
           python_status=0
           uv run --no-sync ./package.py --build python || python_status=$?
           rust_status=0
           wait "$rust_pid" || rust_status=$?
-          echo "rust build log (exit ${rust_status}):"
+          pnpm_status=0
+          wait "$pnpm_pid" || pnpm_status=$?
+          echo "::group::rust build log (exit ${rust_status})"
           cat build/rust.log
-          if (( python_status != 0 || rust_status != 0 )); then
-            echo "::error::python build exited ${python_status}, rust build exited ${rust_status}"
+          echo "::endgroup::"
+          echo "::group::pnpm install log (exit ${pnpm_status})"
+          cat build/pnpm.log
+          echo "::endgroup::"
+          if (( python_status != 0 || rust_status != 0 || pnpm_status != 0 )); then
+            echo "::error::python build exited ${python_status}, rust build exited ${rust_status}, pnpm install exited ${pnpm_status}"
             exit 1
           fi
         env:
+          CARGO_JOBS: ${{ matrix.cargo_jobs }}
           CERTIFICATE_OSX_APPLICATION: ${{ secrets.CERTIFICATE_OSX_APPLICATION }}
           CSC_KEY_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
           IDENTITY: ${{ secrets.IDENTITY }}
