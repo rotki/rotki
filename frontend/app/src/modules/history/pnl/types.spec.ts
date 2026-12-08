@@ -56,7 +56,7 @@ const baseRawSummary = {
     acquisitions_and_transfers: 8,
     lot_disposals: 3,
     pnl_events: 2,
-    rules_and_settings: 14,
+    rules_and_settings: 19,
     summary: 6,
   },
   health: {
@@ -82,6 +82,7 @@ const baseRawSummary = {
     includeFeesInCostBasis: true,
     includeGasCosts: true,
     mainCurrency: 'USD',
+    negativeBalanceDustThreshold: '0.00001',
     taxfreeAfterPeriod: 31536000,
     treatEth2AsEth: true,
   },
@@ -112,6 +113,7 @@ describe('pnl report summary schema', () => {
     expect(parsed.insights.largestLoss).toBeNull();
     expect(parsed.insights.netFeePnl.toString()).toBe('-12.34');
     expect(parsed.rulesAttributionComplete).toBe(true);
+    expect(parsed.settings.negativeBalanceDustThreshold.toString()).toBe('0.00001');
     expect(parsed.health.openDataIssues.byKind).toEqual({ negative_balance: 1, unmatched_bridge: 2 });
     expect(parsed.exportCounts.acquisitions_and_transfers).toBe(8);
   });

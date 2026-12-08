@@ -33,8 +33,10 @@ definePage({
 const { t } = useI18n({ useScope: 'global' });
 
 const {
+  customRangeError,
   error,
-  filter,
+  isInvalidCustomRange,
+  loadedFilter,
   loading,
   modelCustomEnd,
   modelCustomStart,
@@ -43,12 +45,15 @@ const {
   processingFailure,
   processingState,
   processNow,
+  refresh,
   reprocessCostBasis,
   summary,
   utcRangeLabel,
 } = usePnlReport();
 
 const isProcessing = computed<boolean>(() => get(processingState) === ProcessingState.RUNNING);
+
+const hideReportContent = computed<boolean>(() => Boolean(get(error)) || get(isInvalidCustomRange));
 
 const isEmptyPeriod = computed<boolean>(() => {
   const current = get(summary);
@@ -116,21 +121,43 @@ const showReportSections = computed<boolean>(() => {
         v-model:quarter="modelQuarter"
         v-model:custom-start="modelCustomStart"
         v-model:custom-end="modelCustomEnd"
+        :custom-range-error="customRangeError"
+        :disabled="isProcessing"
         :utc-range-label="utcRangeLabel"
-        :method="summary?.method"
-        :profit-currency="summary?.profitCurrency"
+        :method="hideReportContent ? undefined : summary?.method"
+        :profit-currency="hideReportContent ? undefined : summary?.profitCurrency"
       />
 
       <RuiAlert
-        v-if="error"
+        v-if="isInvalidCustomRange"
+        type="warning"
+        data-testid="pnl-invalid-range-alert"
+      >
+        {{ t('history.pnl.period.invalid_range') }}
+      </RuiAlert>
+
+      <RuiAlert
+        v-if="error && !isInvalidCustomRange"
         type="error"
         data-testid="pnl-report-error"
       >
-        {{ t('history.pnl.error', { message: error }) }}
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <span>{{ t('history.pnl.error', { message: error }) }}</span>
+          <RuiButton
+            size="sm"
+            variant="outlined"
+            :loading="loading"
+            :disabled="loading"
+            data-testid="pnl-report-retry"
+            @click="refresh()"
+          >
+            {{ t('common.actions.retry') }}
+          </RuiButton>
+        </div>
       </RuiAlert>
 
       <div
-        v-if="loading && !summary"
+        v-if="loading && !summary && !isInvalidCustomRange"
         class="flex items-center justify-center py-12"
         data-testid="pnl-report-loading"
       >
@@ -142,23 +169,23 @@ const showReportSections = computed<boolean>(() => {
       </div>
 
       <RuiProgress
-        v-if="loading && summary"
+        v-if="loading && summary && !isInvalidCustomRange"
         variant="indeterminate"
         color="primary"
         data-testid="pnl-report-reloading"
       />
 
       <PnlHealthAlerts
-        :health="error ? undefined : summary?.health"
-        :num-unpriced-events="error ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
+        :health="hideReportContent ? undefined : summary?.health"
+        :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
         :processing-state="processingState"
         :processing-failure="processingFailure"
-        :from-timestamp="filter.fromTimestamp"
-        :to-timestamp="filter.toTimestamp"
+        :from-timestamp="loadedFilter?.fromTimestamp"
+        :to-timestamp="loadedFilter?.toTimestamp"
         @process-now="processNow()"
       />
 
-      <template v-if="summary && !error">
+      <template v-if="summary && !hideReportContent">
         <div
           v-if="isEmptyPeriod"
           class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
@@ -195,8 +222,8 @@ const showReportSections = computed<boolean>(() => {
             :breakdowns="summary.breakdowns"
             :totals="summary.totals"
             :profit-currency="summary.profitCurrency"
-            :from-timestamp="filter.fromTimestamp"
-            :to-timestamp="filter.toTimestamp"
+            :from-timestamp="loadedFilter?.fromTimestamp"
+            :to-timestamp="loadedFilter?.toTimestamp"
           />
 
           <PnlRulesAndSettingsSection

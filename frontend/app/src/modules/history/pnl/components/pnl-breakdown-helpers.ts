@@ -130,6 +130,39 @@ const UTC_MONTH_FORMATTER = new Intl.DateTimeFormat('en', {
   year: 'numeric',
 });
 
+export const BREAKDOWN_PAGINATION_THRESHOLD = 25;
+
+export interface BreakdownAssetInfo {
+  name?: string | null;
+  symbol?: string | null;
+}
+
+export function hasRowInspectLink(tab: PnlBreakdownTab): boolean {
+  return tab !== PnlBreakdownTab.CATEGORY;
+}
+
+/**
+ * Filters `By Asset` breakdown rows against the asset identifier and resolved symbol/name.
+ */
+export function filterAssetBreakdownRows(
+  rows: readonly PnlBreakdownRow[],
+  query: string,
+  resolveAsset: (assetId: string) => BreakdownAssetInfo | null | undefined,
+): readonly PnlBreakdownRow[] {
+  const normalized = query.trim().toLocaleLowerCase();
+  if (normalized.length === 0)
+    return rows;
+
+  return rows.filter((row) => {
+    if (row.key.toLocaleLowerCase().includes(normalized))
+      return true;
+    const info = resolveAsset(row.key);
+    const symbolMatch = info?.symbol?.toLocaleLowerCase().includes(normalized) ?? false;
+    const nameMatch = info?.name?.toLocaleLowerCase().includes(normalized) ?? false;
+    return symbolMatch || nameMatch;
+  });
+}
+
 export function isPnlEventCategory(value: string): value is PnlEventCategory {
   return Object.hasOwn(CATEGORY_META, value);
 }

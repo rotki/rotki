@@ -50,6 +50,7 @@ export function makePnlSettings(overrides: Partial<PnlCostBasisSettings> = {}): 
     includeFeesInCostBasis: true,
     includeGasCosts: true,
     mainCurrency: 'USD',
+    negativeBalanceDustThreshold: BigNumber('0.0001'),
     taxfreeAfterPeriod: null,
     treatEth2AsEth: false,
     ...overrides,
@@ -81,7 +82,7 @@ export function makePnlSummary(overrides: Partial<PnlReportSummary> = {}): PnlRe
       acquisitions_and_transfers: 2,
       lot_disposals: 2,
       pnl_events: 2,
-      rules_and_settings: 10,
+      rules_and_settings: 18,
       summary: 5,
     },
     health: {

@@ -7,14 +7,17 @@ import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, readonly, type VNodeChild } from 'vue';
+import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 import PnlReportPage from '@/pages/history/pnl/index.vue';
 
 const {
+  customRangeErrorRef,
   errorRef,
   filterRef,
   isInvalidCustomRangeRef,
+  loadedFilterRef,
   loadingRef,
   modelCustomEnd,
   modelCustomStart,
@@ -32,9 +35,11 @@ const {
   const { Quarter: QuarterEnum } = await import('@/modules/settings/types/frontend-settings');
   const { ProcessingState: ProcessingStateConst } = await import('@/modules/statistics/historical-balances/use-historical-balances-processing');
   return {
+    customRangeErrorRef: vueRef<CustomRangeError | null>(null),
     errorRef: vueRef<string | undefined>(),
     filterRef: vueRef<PnlSummaryFilter>({ fromTimestamp: 1735689600, toTimestamp: 1767225599 }),
     isInvalidCustomRangeRef: vueRef<boolean>(false),
+    loadedFilterRef: vueRef<PnlSummaryFilter | undefined>({ fromTimestamp: 1735689600, toTimestamp: 1767225599 }),
     loadingRef: vueRef<boolean>(false),
     modelCustomEnd: vueRef<number | undefined>(),
     modelCustomStart: vueRef<number | undefined>(),
@@ -52,16 +57,18 @@ const {
 
 vi.mock('@/modules/history/pnl/use-pnl-report', () => ({
   usePnlReport: (): ReturnType<typeof usePnlReport> => ({
+    customRangeError: computed<CustomRangeError | null>(() => get(customRangeErrorRef)),
     error: readonly(errorRef),
     filter: computed<PnlSummaryFilter>(() => get(filterRef)),
     isInvalidCustomRange: computed<boolean>(() => get(isInvalidCustomRangeRef)),
+    loadedFilter: computed<PnlSummaryFilter | undefined>(() => get(loadedFilterRef)),
     loading: readonly(loadingRef),
     modelCustomEnd,
     modelCustomStart,
     modelQuarter,
     modelYear,
     processingFailure: readonly(processingFailureRef),
-    processingState: readonly(processingStateRef),
+    processingState: computed<ProcessingState>(() => get(processingStateRef)),
     processNow,
     refresh,
     reprocessCostBasis,
@@ -93,11 +100,26 @@ const RouterLinkStub = defineComponent({
   },
 });
 
+const PnlPeriodBarStub = defineComponent({
+  inheritAttrs: false,
+  name: 'PnlPeriodBar',
+  props: {
+    customRangeError: { default: null, type: String },
+    disabled: { default: false, type: Boolean },
+    method: { default: undefined, type: String },
+    profitCurrency: { default: undefined, type: String },
+    utcRangeLabel: { default: null, type: String },
+  },
+  template: '<div data-testid="pnl-period-stub" />',
+});
+
 const PnlBreakdownSectionStub = defineComponent({
   inheritAttrs: false,
   name: 'PnlBreakdownSection',
   props: {
+    fromTimestamp: { default: undefined, type: Number },
     totals: { required: true, type: Object },
+    toTimestamp: { default: undefined, type: Number },
   },
   template: '<div data-testid="pnl-breakdown-stub" />',
 });
@@ -106,6 +128,11 @@ const PnlHealthAlertsStub = defineComponent({
   emits: ['process-now'],
   inheritAttrs: false,
   name: 'PnlHealthAlerts',
+  props: {
+    fromTimestamp: { default: undefined, type: Number },
+    health: { default: undefined, type: Object },
+    toTimestamp: { default: undefined, type: Number },
+  },
   template: '<button data-testid="pnl-health-stub" @click="$emit(\'process-now\')" />',
 });
 
@@ -120,8 +147,11 @@ const PnlRulesAndSettingsSectionStub = defineComponent({
 
 describe('history pnl report page', () => {
   beforeEach(() => {
+    set(customRangeErrorRef, null);
     set(errorRef, undefined);
+    set(filterRef, { fromTimestamp: 1735689600, toTimestamp: 1767225599 });
     set(isInvalidCustomRangeRef, false);
+    set(loadedFilterRef, { fromTimestamp: 1735689600, toTimestamp: 1767225599 });
     set(loadingRef, false);
     set(modelYear, '2025');
     set(modelQuarter, Quarter.ALL);
@@ -141,7 +171,7 @@ describe('history pnl report page', () => {
           PnlHealthAlerts: PnlHealthAlertsStub,
           PnlInsightsRow: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-insights-stub" />' }),
           PnlKpiCards: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-kpi-stub" />' }),
-          PnlPeriodBar: defineComponent({ inheritAttrs: false, template: '<div data-testid="pnl-period-stub" />' }),
+          PnlPeriodBar: PnlPeriodBarStub,
           PnlRulesAndSettingsSection: PnlRulesAndSettingsSectionStub,
           RouterLink: RouterLinkStub,
           RuiAlert: RuiAlertStub,
@@ -158,15 +188,21 @@ describe('history pnl report page', () => {
     });
   }
 
-  it('should render all report sections, forward totals, attribution flag, and processNow, and trigger recalculate', async () => {
+  it('should render all report sections, forward loadedFilter timestamps, attribution flag, and processNow, and trigger recalculate', async () => {
     const summary = makePnlSummary({ rulesAttributionComplete: false });
     set(summaryRef, summary);
+    set(filterRef, { fromTimestamp: 1704067200, toTimestamp: 1735689599 });
+    set(loadedFilterRef, { fromTimestamp: 1735689600, toTimestamp: 1767225599 });
     const wrapper = mountPage();
 
     expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-insights-stub"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(true);
     expect(wrapper.getComponent(PnlBreakdownSectionStub).props('totals')).toEqual(summary.totals);
+    expect(wrapper.getComponent(PnlBreakdownSectionStub).props('fromTimestamp')).toBe(1735689600);
+    expect(wrapper.getComponent(PnlBreakdownSectionStub).props('toTimestamp')).toBe(1767225599);
+    expect(wrapper.getComponent(PnlHealthAlertsStub).props('fromTimestamp')).toBe(1735689600);
+    expect(wrapper.getComponent(PnlHealthAlertsStub).props('toTimestamp')).toBe(1767225599);
     expect(wrapper.get('[data-testid="pnl-rules-stub"]').attributes('data-attribution-complete')).toBe('false');
     expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
 
@@ -183,13 +219,14 @@ describe('history pnl report page', () => {
     expect(reprocessCostBasis).toHaveBeenCalledTimes(1);
   });
 
-  it('should disable recalculate while cost basis processing is running', () => {
+  it('should disable recalculate and period bar while cost basis processing is running', () => {
     set(processingStateRef, ProcessingState.RUNNING);
     const wrapper = mountPage();
 
     const recalculateBtn = wrapper.get('[data-testid="pnl-recalculate-button"]');
     expect(recalculateBtn.attributes('disabled')).toBeDefined();
     expect(recalculateBtn.attributes('data-loading')).toBe('true');
+    expect(wrapper.getComponent(PnlPeriodBarStub).props('disabled')).toBe(true);
   });
 
   it('should show empty state when realized events are zero and cost basis is not stale', () => {
@@ -211,7 +248,21 @@ describe('history pnl report page', () => {
     expect(staleEmptyWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
   });
 
-  it('should show reloading indicator while refreshing and hide report sections on reload error', () => {
+  it('should hide stale sections, health, and calculation badge on invalid custom range', () => {
+    set(customRangeErrorRef, CustomRangeError.INVERTED);
+    set(isInvalidCustomRangeRef, true);
+    const wrapper = mountPage();
+
+    expect(wrapper.find('[data-testid="pnl-invalid-range-alert"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(false);
+    expect(wrapper.getComponent(PnlHealthAlertsStub).props('health')).toBeUndefined();
+    expect(wrapper.getComponent(PnlPeriodBarStub).props('method')).toBeUndefined();
+    expect(wrapper.getComponent(PnlPeriodBarStub).props('profitCurrency')).toBeUndefined();
+    expect(wrapper.getComponent(PnlPeriodBarStub).props('customRangeError')).toBe(CustomRangeError.INVERTED);
+  });
+
+  it('should show reloading indicator while refreshing, hide stale badge and sections on reload error, and support retry', async () => {
     set(loadingRef, true);
     const reloadingWrapper = mountPage();
     expect(reloadingWrapper.find('[data-testid="pnl-report-reloading"]').exists()).toBe(true);
@@ -223,7 +274,12 @@ describe('history pnl report page', () => {
     expect(errorWithSummaryWrapper.get('[data-testid="pnl-report-error"]').text()).toContain('Period query failed');
     expect(errorWithSummaryWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
     expect(errorWithSummaryWrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(false);
+    expect(errorWithSummaryWrapper.getComponent(PnlPeriodBarStub).props('method')).toBeUndefined();
+    expect(errorWithSummaryWrapper.getComponent(PnlPeriodBarStub).props('profitCurrency')).toBeUndefined();
     expect(errorWithSummaryWrapper.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
+
+    await errorWithSummaryWrapper.get('[data-testid="pnl-report-retry"]').trigger('click');
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
   it('should show error alert with message content when summary fails to load and loading indicator before first summary arrives', () => {

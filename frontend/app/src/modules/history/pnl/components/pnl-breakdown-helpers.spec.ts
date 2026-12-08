@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 import {
   buildBreakdownInspectRoute,
   buildCostBasisEventsRoute,
+  filterAssetBreakdownRows,
   formatMonthKey,
+  hasRowInspectLink,
   isPnlEventCategory,
   PnlBreakdownTab,
 } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
@@ -14,6 +16,35 @@ describe('pnl-breakdown-helpers', () => {
     expect(isPnlEventCategory(PnlEventCategory.DISPOSAL)).toBe(true);
     expect(isPnlEventCategory(PnlEventCategory.STAKING_REWARD)).toBe(true);
     expect(isPnlEventCategory('unknown_category')).toBe(false);
+  });
+
+  it('should expose per-row inspect links only on Asset, Location, and Month tabs', () => {
+    expect(hasRowInspectLink(PnlBreakdownTab.CATEGORY)).toBe(false);
+    expect(hasRowInspectLink(PnlBreakdownTab.ASSET)).toBe(true);
+    expect(hasRowInspectLink(PnlBreakdownTab.LOCATION)).toBe(true);
+    expect(hasRowInspectLink(PnlBreakdownTab.MONTH)).toBe(true);
+  });
+
+  it('should filter asset breakdown rows by raw identifier, resolved symbol, or resolved name', () => {
+    const rows = [
+      makePnlBreakdownRow({ key: 'ETH' }),
+      makePnlBreakdownRow({ key: 'eip155:1/erc20:0xA0b8' }),
+      makePnlBreakdownRow({ key: 'BTC' }),
+    ];
+    const resolveAsset = (id: string): { name?: string; symbol?: string } | null => {
+      if (id === 'eip155:1/erc20:0xA0b8')
+        return { name: 'USD Coin', symbol: 'USDC' };
+      if (id === 'BTC')
+        return { name: 'Bitcoin', symbol: 'BTC' };
+      return null;
+    };
+
+    expect(filterAssetBreakdownRows(rows, '  ', resolveAsset)).toBe(rows);
+    expect(filterAssetBreakdownRows(rows, 'usdc', resolveAsset).map(r => r.key)).toEqual(['eip155:1/erc20:0xA0b8']);
+    expect(filterAssetBreakdownRows(rows, 'usd coin', resolveAsset).map(r => r.key)).toEqual(['eip155:1/erc20:0xA0b8']);
+    expect(filterAssetBreakdownRows(rows, '0xa0b8', resolveAsset).map(r => r.key)).toEqual(['eip155:1/erc20:0xA0b8']);
+    expect(filterAssetBreakdownRows(rows, 'eth', resolveAsset).map(r => r.key)).toEqual(['ETH']);
+    expect(filterAssetBreakdownRows(rows, 'unknown', resolveAsset)).toEqual([]);
   });
 
   it('should format valid YYYY-MM UTC keys and fall back to raw key for invalid values', () => {

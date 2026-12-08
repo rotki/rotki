@@ -96,7 +96,7 @@ function mountSection(props: Partial<InstanceType<typeof PnlRulesAndSettingsSect
 }
 
 describe('pnlRulesAndSettingsSection', () => {
-  it('should render all 8 COST_BASIS_SETTINGS via AccountingSettingsDisplay and the accounting settings link', () => {
+  it('should render accounting settings via AccountingSettingsDisplay and the accounting settings link', () => {
     const wrapper = mountSection();
 
     expect(wrapper.get('[data-testid="pnl-setting-profit_currency"]').text()).toContain('EUR');
@@ -198,6 +198,22 @@ describe('pnlRulesAndSettingsSection', () => {
     const twentyRules = Array.from({ length: 20 }, (_, idx) => makePnlAppliedRule({ identifier: idx + 100 }));
     await wrapper.setProps({ appliedRules: twentyRules });
     expect(wrapper.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
+  });
+
+  it('should reset activeFilter to All when appliedRules changes across period switches', async () => {
+    const wrapper = mountSection();
+
+    await wrapper.get('[data-testid="pnl-rules-filter-overrides"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="pnl-rule-scope-chip"]')).toHaveLength(1);
+
+    await wrapper.setProps({
+      appliedRules: [
+        makePnlAppliedRule({ identifier: 10, scope: PnlRuleScope.DEFAULT }),
+        makePnlAppliedRule({ identifier: 11, scope: PnlRuleScope.PROTOCOL }),
+      ],
+    });
+
+    expect(wrapper.findAll('[data-testid="pnl-rule-scope-chip"]')).toHaveLength(2);
   });
 
   it('should filter rules by All, Taxable, and Event Overrides', async () => {

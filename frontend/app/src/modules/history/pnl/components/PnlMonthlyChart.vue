@@ -19,6 +19,17 @@ const {
 const { t } = useI18n({ useScope: 'global' });
 
 const chartData = computed<PnlChartData>(() => buildPnlChartBars(byMonth));
+
+function barAriaLabel(bar: PnlChartData['bars'][number]): string {
+  if (!shouldShowAmount)
+    return t('history.pnl.insights.bar_aria_label_private', { label: bar.label });
+
+  const prefix = bar.totalPnl.isGreaterThan(0) ? '+' : '';
+  return t('history.pnl.insights.bar_aria_label', {
+    amount: `${prefix}${bar.totalPnl.toFixed(2)} ${profitCurrency}`,
+    label: bar.label,
+  });
+}
 </script>
 
 <template>
@@ -78,7 +89,10 @@ const chartData = computed<PnlChartData>(() => buildPnlChartBars(byMonth));
           >
             <template #activator>
               <div
-                class="h-36 w-6 sm:w-7 grid grid-rows-2 justify-items-center cursor-default"
+                tabindex="0"
+                role="img"
+                :aria-label="barAriaLabel(bar)"
+                class="h-36 w-6 sm:w-7 grid grid-rows-2 justify-items-center cursor-default rounded focus-visible:outline-2 focus-visible:outline-rui-primary"
                 data-testid="pnl-chart-bar-track"
               >
                 <div
@@ -110,10 +124,23 @@ const chartData = computed<PnlChartData>(() => buildPnlChartBars(byMonth));
               <div
                 v-if="!bar.taxfreePnl.isZero()"
                 class="flex items-center justify-between gap-3"
+                data-testid="pnl-chart-tooltip-taxfree"
               >
                 <span>{{ t('history.pnl.insights.tooltip_taxfree') }}</span>
                 <FiatDisplay
                   :value="bar.taxfreePnl"
+                  :currency="profitCurrency"
+                  pnl
+                />
+              </div>
+              <div
+                v-if="!bar.taxfreePnl.isZero()"
+                class="flex items-center justify-between gap-3 border-t border-rui-divider pt-1 font-medium"
+                data-testid="pnl-chart-tooltip-total"
+              >
+                <span>{{ t('history.pnl.insights.tooltip_total') }}</span>
+                <FiatDisplay
+                  :value="bar.totalPnl"
                   :currency="profitCurrency"
                   pnl
                 />

@@ -130,6 +130,7 @@ function overrideEventsLabel(rule: PnlAppliedRule): string | undefined {
 
 watch(() => appliedRules, () => {
   set(userExpanded, null);
+  set(activeFilter, RulesFilter.ALL);
 });
 </script>
 

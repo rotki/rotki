@@ -145,6 +145,22 @@ describe('pnl insights row', () => {
     expect(wrapper.get('[data-testid="pnl-insight-largest-loss"] .blur').text()).toContain('SOL');
   });
 
+  it('should truncate long unresolved asset identifiers inside insight chips with full title tooltip', () => {
+    const unresolvedId = 'eip155:1/erc20:0x1234567890abcdef1234567890abcdef12345678';
+    const wrapper = mountRow({
+      insights: {
+        largestLoss: null,
+        netFeePnl: Zero,
+        topGainer: { asset: unresolvedId, totalPnl: BigNumber('250') },
+      },
+    });
+
+    const chip = wrapper.get('[data-testid="pnl-insight-top-gainer"] [data-testid="pnl-insight-asset-chip"]');
+    expect(chip.classes()).toContain('max-w-32');
+    expect(chip.attributes('title')).toBe(unresolvedId);
+    expect(chip.get('span').classes()).toContain('truncate');
+  });
+
   it('should hide taxable split when tax-free PnL is zero and render dashes when no gainer or loss', () => {
     const wrapper = mountRow({
       byMonth: [],

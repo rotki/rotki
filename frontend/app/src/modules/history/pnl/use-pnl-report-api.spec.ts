@@ -1,6 +1,7 @@
 import { server } from '@test/setup-files/server';
 import { type DefaultBodyType, http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { api } from '@/modules/core/api/rotki-api';
 import { usePnlReportApi } from '@/modules/history/pnl/use-pnl-report-api';
 import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 
@@ -66,7 +67,7 @@ const summaryWireResponse = {
     acquisitions_and_transfers: 4,
     lot_disposals: 2,
     pnl_events: 2,
-    rules_and_settings: 11,
+    rules_and_settings: 19,
     summary: 5,
   },
   health: {
@@ -95,6 +96,7 @@ const summaryWireResponse = {
     include_fees_in_cost_basis: true,
     include_gas_costs: true,
     main_currency: 'USD',
+    negative_balance_dust_threshold: '0.0001',
     taxfree_after_period: 31536000,
     treat_eth2_as_eth: true,
   },
@@ -135,6 +137,7 @@ describe('usePnlReportApi', () => {
     expect(result.profitCurrency).toBe('USD');
     expect(result.method).toBe(CostBasisMethod.FIFO);
     expect(result.rulesAttributionComplete).toBe(true);
+    expect(result.settings.negativeBalanceDustThreshold.toString()).toBe('0.0001');
     expect(result.insights.netFeePnl.toString()).toBe('-5.25');
     expect(result.totals.totalPnl.toString()).toBe('315.25');
     expect(result.health.openDataIssues.byKind).toEqual({
@@ -145,8 +148,54 @@ describe('usePnlReportApi', () => {
       acquisitions_and_transfers: 4,
       lot_disposals: 2,
       pnl_events: 2,
-      rules_and_settings: 11,
+      rules_and_settings: 19,
       summary: 5,
     });
+  });
+
+  it('should post an empty object when called with no filter', async () => {
+    let capturedBody: DefaultBodyType = null;
+    server.use(http.post(`${backendUrl}/api/1/history/events/pnl/summary`, async ({ request }) => {
+      capturedBody = await request.json();
+      return HttpResponse.json({ message: '', result: summaryWireResponse });
+    }));
+
+    const result = await usePnlReportApi().fetchPnlSummary();
+
+    expect(capturedBody).toEqual({});
+    expect(result.totals.numEvents).toBe(2);
+  });
+
+  it('should reject with the backend error message on a failed response', async () => {
+    server.use(http.post(`${backendUrl}/api/1/history/events/pnl/summary`, () =>
+      HttpResponse.json({ message: 'from_timestamp must be less than or equal to to_timestamp', result: null }, { status: 400 })));
+
+    await expect(usePnlReportApi().fetchPnlSummary({
+      fromTimestamp: 1767225599,
+      toTimestamp: 1735689600,
+    })).rejects.toThrow('from_timestamp must be less than or equal to to_timestamp');
+  });
+
+  it('should forward the AbortSignal to api.post', async () => {
+    const controller = new AbortController();
+    const postSpy = vi.spyOn(api, 'post');
+
+    server.use(http.post(`${backendUrl}/api/1/history/events/pnl/summary`, () =>
+      HttpResponse.json({ message: '', result: summaryWireResponse })));
+
+    try {
+      await usePnlReportApi().fetchPnlSummary({}, controller.signal);
+      expect(postSpy).toHaveBeenCalledWith(
+        '/history/events/pnl/summary',
+        {},
+        expect.objectContaining({
+          signal: controller.signal,
+          skipCamelCaseKeys: ['by_kind', 'export_counts'],
+        }),
+      );
+    }
+    finally {
+      postSpy.mockRestore();
+    }
   });
 });

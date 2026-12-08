@@ -4,6 +4,7 @@ import type { PnlBreakdownRow, PnlBreakdowns, PnlTotals } from '@/modules/histor
 import { toHumanReadable } from '@rotki/common';
 import {
   type DataTableColumn,
+  type DataTableSortData,
   RuiChip,
   RuiDataTable,
   RuiIcon,
@@ -11,19 +12,25 @@ import {
   RuiTabs,
   type TablePaginationData,
 } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
-import { computed, ref } from 'vue';
+import { get, set } from '@vueuse/shared';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
+import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { onePage } from '@/modules/core/table/pagination-filter-utils';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
+import TableSearchField from '@/modules/core/table/TableSearchField.vue';
 import {
+  BREAKDOWN_PAGINATION_THRESHOLD,
   BREAKDOWN_TABS,
   type BreakdownTabConfig,
   buildBreakdownInspectRoute,
+  buildCostBasisEventsRoute,
   CATEGORY_META,
+  filterAssetBreakdownRows,
   formatMonthKey,
+  hasRowInspectLink,
   isPnlEventCategory,
   MONEY_COLUMNS,
   PnlBreakdownTab,
@@ -39,27 +46,72 @@ const { breakdowns, fromTimestamp, profitCurrency, totals, toTimestamp } = defin
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { getAssetInfo } = useAssetInfoRetrieval();
 
 const activeTab = ref<PnlBreakdownTab>(PnlBreakdownTab.CATEGORY);
+const assetSearch = ref<string>('');
+const sort = ref<DataTableSortData<PnlBreakdownRow>>({ column: undefined, direction: 'asc' });
+const pagination = ref<TablePaginationData>({
+  limit: BREAKDOWN_PAGINATION_THRESHOLD,
+  page: 1,
+  total: 0,
+});
 
 const activeTabConfig = computed<BreakdownTabConfig>(() =>
   BREAKDOWN_TABS.find(entry => entry.tab === get(activeTab)) ?? BREAKDOWN_TABS[0]);
 
 const activeRows = computed<readonly PnlBreakdownRow[]>(() => breakdowns[get(activeTabConfig).field]);
 
-const wholeTable = computed<TablePaginationData>(() => onePage(get(activeRows).length));
+const displayedRows = computed<readonly PnlBreakdownRow[]>(() => {
+  const rows = get(activeRows);
+  if (get(activeTab) !== PnlBreakdownTab.ASSET)
+    return rows;
 
-const cols = computed<DataTableColumn<PnlBreakdownRow>[]>(() => [
-  { class: 'min-w-48', key: 'key', label: t(get(activeTabConfig).columnLabelKey) },
-  { align: 'end', class: 'whitespace-nowrap', key: 'numEvents', label: t('common.events') },
-  ...MONEY_COLUMNS.map<DataTableColumn<PnlBreakdownRow>>(column => ({
-    align: 'end',
-    class: 'whitespace-nowrap',
-    key: column.rowKey,
-    label: t(column.labelKey),
-  })),
-  { align: 'end', class: 'whitespace-nowrap w-px', key: 'inspect', label: t('history.pnl.breakdown.columns.inspect') },
-]);
+  return filterAssetBreakdownRows(rows, get(assetSearch), (assetId) => {
+    const info = getAssetInfo(assetId);
+    return info ? { name: info.name, symbol: info.symbol } : null;
+  });
+});
+
+const showInspectColumn = computed<boolean>(() => hasRowInspectLink(get(activeTab)));
+
+const isPaginated = computed<boolean>(() => get(displayedRows).length > BREAKDOWN_PAGINATION_THRESHOLD);
+
+const tablePagination = computed<TablePaginationData>({
+  get: () => (get(isPaginated) ? get(pagination) : onePage(get(displayedRows).length)),
+  set: (value) => {
+    if (get(isPaginated))
+      set(pagination, value);
+  },
+});
+
+const periodEventsRoute = computed<RouteLocationRaw>(() =>
+  buildCostBasisEventsRoute({ fromTimestamp, toTimestamp }));
+
+const cols = computed<DataTableColumn<PnlBreakdownRow>[]>(() => {
+  const base: DataTableColumn<PnlBreakdownRow>[] = [
+    { class: 'min-w-48', key: 'key', label: t(get(activeTabConfig).columnLabelKey), sortable: true },
+    { align: 'end', class: 'whitespace-nowrap', key: 'numEvents', label: t('common.events'), sortable: true },
+    ...MONEY_COLUMNS.map<DataTableColumn<PnlBreakdownRow>>(column => ({
+      align: 'end',
+      class: 'whitespace-nowrap',
+      key: column.rowKey,
+      label: t(column.labelKey),
+      sortable: true,
+    })),
+  ];
+
+  if (get(showInspectColumn)) {
+    base.push({
+      align: 'end',
+      class: 'whitespace-nowrap w-px',
+      key: 'inspect',
+      label: t('history.pnl.breakdown.columns.inspect'),
+    });
+  }
+
+  return base;
+});
 
 function categoryTitle(key: string): string {
   return isPnlEventCategory(key) ? t(CATEGORY_META[key].titleKey) : toHumanReadable(key, 'sentence');
@@ -73,6 +125,18 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
     toTimestamp,
   });
 }
+
+function resetPaginationPage(): void {
+  set(pagination, { ...get(pagination), page: 1 });
+}
+
+watch(activeTab, () => {
+  set(sort, { column: undefined, direction: 'asc' });
+  set(assetSearch, '');
+  resetPaginationPage();
+});
+
+watch(assetSearch, resetPaginationPage);
 </script>
 
 <template>
@@ -83,35 +147,57 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
     <TableFrame>
       <template #toolbar>
         <div class="flex flex-1 flex-wrap items-center justify-between gap-3">
-          <h2 class="text-base font-semibold text-rui-text">
-            {{ t('history.pnl.breakdown.title') }}
-          </h2>
-          <RuiTabs
-            v-model="activeTab"
-            variant="segmented"
-            color="primary"
-            data-testid="pnl-breakdown-tabs"
-          >
-            <RuiTab
-              v-for="entry in BREAKDOWN_TABS"
-              :key="entry.tab"
-              :value="entry.tab"
-              :data-testid="entry.testId"
+          <div class="flex flex-wrap items-center gap-3">
+            <h2 class="text-base font-semibold text-rui-text">
+              {{ t('history.pnl.breakdown.title') }}
+            </h2>
+            <RouterLink
+              v-if="activeTab === PnlBreakdownTab.CATEGORY"
+              :to="periodEventsRoute"
+              class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+              data-testid="pnl-breakdown-inspect-all-link"
             >
-              {{ t(entry.tabLabelKey) }}
-            </RuiTab>
-          </RuiTabs>
+              {{ t('history.pnl.breakdown.inspect_all_events') }}
+              <RuiIcon
+                name="lu-arrow-up-right"
+                size="14"
+              />
+            </RouterLink>
+          </div>
+          <div class="flex flex-wrap items-center gap-3">
+            <TableSearchField
+              v-if="activeTab === PnlBreakdownTab.ASSET"
+              v-model="assetSearch"
+              data-testid="pnl-breakdown-asset-search"
+            />
+            <RuiTabs
+              v-model="activeTab"
+              variant="segmented"
+              color="primary"
+              data-testid="pnl-breakdown-tabs"
+            >
+              <RuiTab
+                v-for="entry in BREAKDOWN_TABS"
+                :key="entry.tab"
+                :value="entry.tab"
+                :data-testid="entry.testId"
+              >
+                {{ t(entry.tabLabelKey) }}
+              </RuiTab>
+            </RuiTabs>
+          </div>
         </div>
       </template>
 
       <RuiDataTable
+        v-model:pagination="tablePagination"
+        v-model:sort="sort"
         :cols="cols"
-        :rows="activeRows"
-        :pagination="wholeTable"
+        :rows="displayedRows"
         :global-items-per-page="false"
         row-attr="key"
         dense
-        hide-pagination
+        :hide-pagination="!isPaginated"
         data-testid="pnl-breakdown-table"
       >
         <template #item.key="{ row }">
@@ -150,7 +236,11 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
               <span class="text-sm font-medium text-rui-text truncate">
                 {{ formatMonthKey(row.key) }}
               </span>
-              <span class="text-xs text-rui-text-secondary tabular-nums">
+              <span
+                v-if="formatMonthKey(row.key) !== row.key"
+                class="text-xs text-rui-text-secondary tabular-nums"
+                data-testid="pnl-breakdown-month-raw-key"
+              >
                 {{ row.key }}
               </span>
             </div>
@@ -212,7 +302,7 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
         </template>
 
         <template
-          v-if="activeRows.length > 0"
+          v-if="displayedRows.length > 0"
           #tfoot
         >
           <tr
@@ -242,7 +332,7 @@ function inspectRoute(row: PnlBreakdownRow): RouteLocationRaw {
                 :class="{ 'font-medium': column.bold }"
               />
             </td>
-            <td />
+            <td v-if="showInspectColumn" />
           </tr>
         </template>
       </RuiDataTable>

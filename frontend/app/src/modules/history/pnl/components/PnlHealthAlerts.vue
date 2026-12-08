@@ -5,7 +5,9 @@ import { RuiAlert, RuiButton, RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { IssueKind } from '@/modules/history/data-issues/constants';
 import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { dataIssuesRoute as buildDataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
@@ -37,7 +39,7 @@ const isStale = computed<boolean>(() => Boolean(health?.stale));
 const openDataIssuesTotal = computed<number>(() => health?.openDataIssues.total ?? 0);
 
 const showIncompleteInputs = computed<boolean>(() =>
-  Boolean(health && !health.stale && (numUnpricedEvents > 0 || health.openDataIssues.total > 0)));
+  Boolean(health && (numUnpricedEvents > 0 || health.openDataIssues.total > 0)));
 
 const showStandaloneProcessingFeedback = computed<boolean>(() =>
   !get(isStale) && (processingState === ProcessingState.NOT_STARTED || processingState === ProcessingState.FAILED));
@@ -48,22 +50,22 @@ const issueBreakdownText = computed<string>(() =>
     .map(([kind, count]) => `${count} ${kindLabel(kind)}`)
     .join(', '));
 
-const unpricedEventsRoute = computed<RouteLocationRaw>(() =>
-  buildCostBasisEventsRoute({ fromTimestamp, toTimestamp }));
+const hasOpenMissingPriceIssues = computed<boolean>(() =>
+  (health?.openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0) > 0);
 
-const dataIssuesRoute = computed<RouteLocationRaw>(() => {
-  const query: Record<string, string> = {};
-  if (fromTimestamp !== undefined)
-    query[DataIssuesFilterKeys.START] = String(fromTimestamp);
-  if (toTimestamp !== undefined)
-    query[DataIssuesFilterKeys.END] = String(toTimestamp);
+const unpricedEventsRoute = computed<RouteLocationRaw>(() => {
+  if (get(hasOpenMissingPriceIssues)) {
+    return buildDataIssuesRoute({
+      [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE,
+      ...(toTimestamp !== undefined ? { [DataIssuesFilterKeys.END]: String(toTimestamp) } : {}),
+    });
+  }
 
-  return {
-    name: '/history/data-issues/[[tab]]',
-    params: { tab: 'issues' },
-    ...(Object.keys(query).length > 0 ? { query } : {}),
-  };
+  return buildCostBasisEventsRoute({ fromTimestamp, toTimestamp });
 });
+
+const dataIssuesRoute = computed<RouteLocationRaw>(() =>
+  buildDataIssuesRoute(toTimestamp !== undefined ? { [DataIssuesFilterKeys.END]: String(toTimestamp) } : undefined));
 </script>
 
 <template>

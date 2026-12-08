@@ -5047,6 +5047,7 @@
           "total_pnl": "Total PnL"
         },
         "empty": "No breakdown entries for this period.",
+        "inspect_all_events": "Inspect all events",
         "tabs": {
           "by_asset": "By Asset",
           "by_category": "By Category",
@@ -5073,6 +5074,8 @@
         "unpriced_events": "{count} event in this period has no price and is excluded from PnL until priced. | {count} events in this period have no price and are excluded from PnL until priced."
       },
       "insights": {
+        "bar_aria_label": "{label}: {amount}",
+        "bar_aria_label_private": "{label}: hidden in privacy mode",
         "chart_empty": "No realized PnL buckets in this period.",
         "chart_subtitle": "Net realized PnL (taxable + tax-free)",
         "largest_loss": "Largest loss",
@@ -5084,6 +5087,7 @@
         "tooltip_events": "{count} event | {count} events",
         "tooltip_taxable": "Taxable",
         "tooltip_taxfree": "Tax-free",
+        "tooltip_total": "Net total",
         "top_gainer": "Top gainer",
         "yearly_chart_title": "Yearly realized PnL"
       },
@@ -5107,8 +5111,10 @@
         "all_time": "All time",
         "all_time_utc": "All time · UTC",
         "custom": "Custom",
+        "invalid_range": "Adjust the custom date range above to load the PnL report.",
         "older": "Older",
-        "quarter_all": "All"
+        "quarter_all": "All",
+        "start_in_future": "Start date cannot be in the future."
       },
       "rules": {
         "attribution_incomplete_note": "(incomplete while cost basis awaits reprocessing)",

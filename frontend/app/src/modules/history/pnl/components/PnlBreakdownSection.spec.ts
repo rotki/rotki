@@ -3,11 +3,21 @@ import { makePnlBreakdownRow, makePnlTotals } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
 import PnlBreakdownSection from '@/modules/history/pnl/components/PnlBreakdownSection.vue';
 import { type PnlBreakdowns, PnlEventCategory } from '@/modules/history/pnl/types';
 import { createRuiPlugin } from '@/plugins/rui';
+
+vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
+  useAssetInfoRetrieval: (): { getAssetInfo: (id: string) => { name?: string; symbol?: string } | undefined } => ({
+    getAssetInfo: (id: string): { name?: string; symbol?: string } | undefined => {
+      if (id === 'eip155:1/erc20:0xA0b8')
+        return { name: 'USD Coin', symbol: 'USDC' };
+      return undefined;
+    },
+  }),
+}));
 
 const AssetDetailsStub = defineComponent({
   name: 'AssetDetails',
@@ -147,7 +157,11 @@ describe('pnlBreakdownSection', () => {
     expect(totalPnlDisplay.attributes('data-pnl')).toBe('true');
 
     const links = wrapper.findAllComponents(RouterLinkStub);
-    expect(links).toHaveLength(2);
+    expect(links).toHaveLength(1);
+    expect(wrapper.findAll('[data-testid="pnl-breakdown-inspect-link"]')).toHaveLength(0);
+    expect(wrapper.get('[data-testid="pnl-breakdown-inspect-all-link"]').text()).toContain(
+      'history.pnl.breakdown.inspect_all_events',
+    );
     expect(links[0].props('to')).toEqual({
       name: '/history/events/',
       query: {
@@ -243,6 +257,81 @@ describe('pnlBreakdownSection', () => {
 
     expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(12);
     expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toBe('12');
+  });
+
+  it('should render unknown fallback month key once without a duplicate raw caption', async () => {
+    const wrapper = mountSection({
+      breakdowns: makeBreakdowns({
+        byMonth: [
+          makePnlBreakdownRow({ key: '2025-02', numEvents: 1 }),
+          makePnlBreakdownRow({ key: 'unknown', numEvents: 1 }),
+        ],
+      }),
+    });
+
+    await wrapper.get('[data-testid="pnl-breakdown-tab-month"]').trigger('click');
+
+    const rawKeys = wrapper.findAll('[data-testid="pnl-breakdown-month-raw-key"]');
+    expect(rawKeys).toHaveLength(1);
+    expect(rawKeys[0].text()).toBe('2025-02');
+    expect(wrapper.text()).toContain('unknown');
+  });
+
+  it('should filter By Asset rows via the toolbar search while keeping footer anchored to backend totals', async () => {
+    const wrapper = mountSection({
+      breakdowns: makeBreakdowns({
+        byAsset: [
+          makePnlBreakdownRow({ key: 'ETH', realizedPnl: new BigNumber('1000'), totalPnl: new BigNumber('1000') }),
+          makePnlBreakdownRow({ key: 'eip155:1/erc20:0xA0b8', realizedPnl: new BigNumber('200'), totalPnl: new BigNumber('200') }),
+        ],
+      }),
+      totals: makePnlTotals({ numEvents: 6, totalPnl: new BigNumber('1200') }),
+    });
+
+    await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
+    expect(wrapper.findAll('[data-testid="asset-details"]')).toHaveLength(2);
+
+    const searchInput = wrapper.get('[data-testid="pnl-breakdown-asset-search"] input');
+    await searchInput.setValue('usdc');
+
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual(['eip155:1/erc20:0xA0b8']);
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toBe('6');
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-pnl"]').text()).toBe('1200');
+  });
+
+  it('should sort breakdown columns numerically when clicking sortable column headers', async () => {
+    const wrapper = mountSection({
+      breakdowns: makeBreakdowns({
+        byAsset: [
+          makePnlBreakdownRow({ key: 'AAA', numEvents: 10, realizedPnl: new BigNumber('-50'), totalPnl: new BigNumber('-50') }),
+          makePnlBreakdownRow({ key: 'BBB', numEvents: 2, realizedPnl: new BigNumber('1000'), totalPnl: new BigNumber('1000') }),
+          makePnlBreakdownRow({ key: 'CCC', numEvents: 5, realizedPnl: new BigNumber('200'), totalPnl: new BigNumber('200') }),
+        ],
+      }),
+    });
+
+    await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
+    const sortButtons = wrapper.findAll('thead button');
+    // Column 6 is Total PnL (key, numEvents, proceeds, basisRemoved, taxfreePnl, realizedPnl, totalPnl)
+    await sortButtons[6].trigger('click');
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual(['AAA', 'CCC', 'BBB']);
+
+    await sortButtons[6].trigger('click');
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual(['BBB', 'CCC', 'AAA']);
+  });
+
+  it('should paginate large By Asset breakdowns exceeding 25 rows', async () => {
+    const thirtyAssets = Array.from({ length: 30 }, (_, idx) =>
+      makePnlBreakdownRow({ key: `TOKEN_${String(idx + 1).padStart(2, '0')}`, numEvents: 1 }));
+    const wrapper = mountSection({
+      breakdowns: makeBreakdowns({ byAsset: thirtyAssets }),
+      totals: makePnlTotals({ numEvents: 30 }),
+    });
+
+    await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
+
+    expect(wrapper.findAll('[data-testid="asset-details"]')).toHaveLength(25);
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toBe('30');
   });
 
   it('should omit the total footer row when the active breakdown has no rows', () => {

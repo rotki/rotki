@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n';
 import {
   ALL_TIME_YEAR,
   CUSTOM_YEAR,
+  CustomRangeError,
   getOlderYears,
   getRecentYears,
   isQuarterInFuture,
@@ -20,11 +21,13 @@ const customStart = defineModel<number | undefined>('customStart');
 const customEnd = defineModel<number | undefined>('customEnd');
 
 const {
+  customRangeError = null,
   disabled = false,
   method,
   profitCurrency,
   utcRangeLabel,
 } = defineProps<{
+  customRangeError?: CustomRangeError | null;
   disabled?: boolean;
   method?: CostBasisMethod;
   profitCurrency?: string;
@@ -46,6 +49,14 @@ const calculationBadge = computed<string | null>(() => {
   if (!method || !profitCurrency)
     return null;
   return `${method.toUpperCase()} · ${profitCurrency}`;
+});
+
+const customStartErrorMessages = computed<string[]>(() => {
+  if (customRangeError === CustomRangeError.START_IN_FUTURE)
+    return [t('history.pnl.period.start_in_future')];
+  if (customRangeError === CustomRangeError.INVERTED)
+    return [t('generate.validation.end_after_start')];
+  return [];
 });
 
 const subPeriods = computed<Array<{ disabled: boolean; id: Quarter; label: string }>>(() => {
@@ -187,6 +198,7 @@ function selectOlderYear(selectedYear: string): void {
 
       <div class="flex flex-wrap items-center gap-2 ml-auto">
         <RuiChip
+          v-if="!customRangeError"
           size="sm"
           color="grey"
           variant="tonal"
@@ -223,6 +235,7 @@ function selectOlderYear(selectedYear: string): void {
         allow-empty
         dense
         max-end-date="now"
+        :start-error-messages="customStartErrorMessages"
         :disabled="disabled"
       />
     </div>

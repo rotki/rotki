@@ -86,23 +86,27 @@ const assetHighlights = computed<AssetHighlightRow[]>(() => [
           class="flex items-center justify-between gap-2"
           :data-testid="row.testId"
         >
-          <dt class="text-rui-text-secondary">
+          <dt class="shrink-0 text-rui-text-secondary">
             {{ row.label }}
           </dt>
-          <dd class="flex items-center gap-2 font-medium tabular-nums">
+          <dd class="flex min-w-0 items-center gap-2 font-medium tabular-nums">
             <template v-if="row.symbol && row.totalPnl">
               <RuiChip
                 size="xs"
                 :color="row.chipColor"
                 variant="tonal"
+                class="max-w-32 min-w-0"
                 :class="{ blur: !shouldShowAmount }"
+                :title="row.symbol"
+                data-testid="pnl-insight-asset-chip"
               >
-                {{ row.symbol }}
+                <span class="truncate">{{ row.symbol }}</span>
               </RuiChip>
               <FiatDisplay
                 :value="row.totalPnl"
                 :currency="profitCurrency"
                 pnl
+                class="shrink-0"
               />
             </template>
             <span

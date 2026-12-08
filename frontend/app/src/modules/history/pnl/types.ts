@@ -84,7 +84,7 @@ const PnlBreakdownsSchema = z.object({
 
 export type PnlBreakdowns = z.infer<typeof PnlBreakdownsSchema>;
 
-/** Snapshot of all 8 `COST_BASIS_SETTINGS` used to materialize cost basis. */
+/** Snapshot of all 9 `COST_BASIS_SETTINGS` used to materialize cost basis. */
 const PnlCostBasisSettingsSchema = z.object({
   costBasisMethod: CostBasisMethodSchema,
   ethStakingTaxableAfterWithdrawalEnabled: z.boolean(),
@@ -92,6 +92,7 @@ const PnlCostBasisSettingsSchema = z.object({
   includeFeesInCostBasis: z.boolean(),
   includeGasCosts: z.boolean(),
   mainCurrency: z.string(),
+  negativeBalanceDustThreshold: NumericString,
   /** Holding threshold in seconds, or null when tax-free holding period is disabled. */
   taxfreeAfterPeriod: z.number().nullable(),
   treatEth2AsEth: z.boolean(),
