@@ -126,12 +126,16 @@ def _split_matched_group(
     with their parent movement and inherit its pair anchor when that group maps
     unambiguously to one pair; otherwise the group keeps the merged display.
     """
+    resolved_pair_ids: list[int | None] = []
     group_pair_ids: dict[str, set[int]] = {}
     for serialized in matched_events_group:
         entry = serialized['entry']
+        pair_id = None
+        if (identifier := entry.get('identifier')) is not None:
+            pair_id = event_to_pair.get(identifier)
+        resolved_pair_ids.append(pair_id)
         if (
-            (identifier := entry.get('identifier')) is not None and
-            (pair_id := event_to_pair.get(identifier)) is not None and
+            pair_id is not None and
             (actual_group_id := entry.get('actual_group_identifier')) is not None
         ):
             group_pair_ids.setdefault(actual_group_id, set()).add(pair_id)
@@ -143,15 +147,11 @@ def _split_matched_group(
     }
 
     pairs: dict[int, list[dict[str, Any]]] = {}
-    for serialized in matched_events_group:
-        entry = serialized['entry']
-        pair_id = (
-            event_to_pair.get(identifier)
-            if (identifier := entry.get('identifier')) is not None else None
-        )
+    for serialized, direct_pair_id in zip(matched_events_group, resolved_pair_ids, strict=True):
+        pair_id = direct_pair_id
         if (
             pair_id is None and
-            (actual_group_id := entry.get('actual_group_identifier')) is not None
+            (actual_group_id := serialized['entry'].get('actual_group_identifier')) is not None
         ):
             pair_id = group_to_pair.get(actual_group_id)
         if pair_id is None:
@@ -447,25 +447,28 @@ class HistoryService:
         )
 
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
-            entries_total = self.rotkehlchen.data.db.get_entries_count(
+            raw_entries_total = self.rotkehlchen.data.db.get_entries_count(
                 cursor=cursor,
                 entries_table='history_events',
                 group_by='group_identifier' if aggregate_by_group_ids else None,
             )
-            # entries_total is the unfiltered row/group count for the whole table. If it is
+            # raw_entries_total is the unfiltered row/group count for the whole table. If it is
             # already at or below the tier limit then the filtered count must also be, so the
             # DISTINCT … LIMIT N window subquery can never truncate results and can be skipped.
             # This does NOT fire when only the filtered subset would fit — we would need an
             # extra query to know that, which is not worth it here.
-            effective_entries_limit = None if entries_total <= entries_limit else entries_limit
-            _, processed_events_result, joined_group_ids, entries_found, entries_with_limit, entries_total, ignored_group_identifiers, event_to_pair = self._query_history_events_with_matched_processing(  # noqa: E501
+            effective_entries_limit = None if raw_entries_total <= entries_limit else entries_limit
+            entries_total = (
+                raw_entries_total - dbevents.get_matched_joined_group_reduction(cursor=cursor)
+                if aggregate_by_group_ids else raw_entries_total
+            )
+            _, processed_events_result, joined_group_ids, entries_found, entries_with_limit, ignored_group_identifiers, event_to_pair = self._query_history_events_with_matched_processing(  # noqa: E501
                 cursor=cursor,
                 dbevents=dbevents,
                 filter_query=filter_query,
                 entries_limit=effective_entries_limit,
                 aggregate_by_group_ids=aggregate_by_group_ids,
                 match_exact_events=True,
-                entries_total=entries_total,
                 need_entries_found=has_premium is False,
             )
             group_has_ignored_assets = {
@@ -596,7 +599,6 @@ class HistoryService:
                 entries_limit=entries_limit,
                 aggregate_by_group_ids=False,
                 match_exact_events=match_exact_events,
-                entries_total=0,
                 need_entries_found=False,
             )
             processed_events_result = history_query_result[1]  # type: ignore[assignment]
@@ -784,13 +786,11 @@ class HistoryService:
             entries_limit: int | None,
             aggregate_by_group_ids: bool,
             match_exact_events: bool,
-            entries_total: int,
             need_entries_found: bool,
     ) -> tuple[
         HistoryEventsWithCountResult,
         list[tuple[int, HistoryBaseEntry]] | list[HistoryBaseEntry],
         dict[str, str],
-        int,
         int,
         int,
         set[str],
@@ -810,7 +810,6 @@ class HistoryService:
             joined_group_ids,
             entries_found,
             entries_with_limit,
-            entries_total,
             ignored_group_identifiers,
             event_to_pair,
         ) = dbevents.process_matched_asset_movements(
@@ -819,7 +818,6 @@ class HistoryService:
             events_result=events_result_info.events,
             entries_found=events_result_info.entries_found,
             entries_with_limit=events_result_info.entries_with_limit,
-            entries_total=entries_total,
             ignored_group_identifiers=set(events_result_info.ignored_group_identifiers),
         )
         (  # also join the two legs of matched bridge transfers into one display group
@@ -827,7 +825,6 @@ class HistoryService:
             bridge_joined_group_ids,
             entries_found,
             entries_with_limit,
-            entries_total,
             ignored_group_identifiers,
             bridge_event_to_pair,
         ) = dbevents.process_matched_asset_movements(
@@ -836,7 +833,6 @@ class HistoryService:
             events_result=processed_events_result,
             entries_found=entries_found,
             entries_with_limit=entries_with_limit,
-            entries_total=entries_total,
             ignored_group_identifiers=ignored_group_identifiers,
             link_type=HistoryEventLinkType.BRIDGE_MATCH,
         )
@@ -847,7 +843,6 @@ class HistoryService:
             joined_group_ids,
             entries_found,
             entries_with_limit,
-            entries_total,
             ignored_group_identifiers,
             event_to_pair | bridge_event_to_pair,
         )
