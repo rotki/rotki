@@ -1061,14 +1061,12 @@ def _count_open_data_issues(
     )
     check_post_cutoff = (
         cutoff is not None and
-        has_lineage and (
-            bool(unmatched) or
-            read_cursor.execute(
-                f'SELECT 1 FROM data_issues WHERE state IN ({open_state_placeholders}) '
-                'AND ts_start > ? AND (event_identifier IS NOT NULL OR kind = ?) LIMIT 1',
-                [*OPEN_ISSUE_STATES, cutoff, IssueKind.INCOMPLETE_SWAP.value],
-            ).fetchone() is not None
-        )
+        has_lineage and
+        read_cursor.execute(
+            f'SELECT 1 FROM data_issues WHERE state IN ({open_state_placeholders}) '
+            'AND ts_start > ? AND (event_identifier IS NOT NULL OR kind = ?) LIMIT 1',
+            [*OPEN_ISSUE_STATES, cutoff, IssueKind.INCOMPLETE_SWAP.value],
+        ).fetchone() is not None
     )
     if has_lineage and (unmatched or check_post_cutoff):
         lineage_buckets, lineage_event_ids, lineage_pricing_ids = _load_lot_lineage(
