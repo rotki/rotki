@@ -40,7 +40,7 @@ overrides:
   # GHSA-238p-pmpm-9mq7, pulled in by @eslint/markdown
   katex@<0.18.2: 0.18.11
   # GHSA-g3hv-75wg-m249, pulled in by electron-builder and eslint tooling
-  minimatch@>=7.0.0 <11.0.1: 11.0.8
+  minimatch@>=7.0.0 <11.0.1: 11.0.10
   tinypool: 2.2.0
   ws: 8.22.0
 
