@@ -327,3 +327,20 @@ export function computeTaxableSplit(taxablePnl: BigNumber, taxfreePnl: BigNumber
     taxfreePercent: 100 - taxablePercent,
   };
 }
+
+/** The narrowest bar (`min-w-4`) plus the `gap-1.5` after it: below this the chart scrolls. */
+export const MIN_BAR_SLOT_PX = 22;
+
+/** Room a short month label such as `Nov 24` needs before neighboring labels collide. */
+const MIN_LABEL_SLOT_PX = 48;
+
+/**
+ * How often to show a bar label (every n-th bar) so each shown label has room, instead of
+ * truncating all of them when a long continuous range leaves each bar a narrow slot.
+ */
+export function chartLabelStep(barCount: number, plotWidth: number): number {
+  if (barCount === 0 || plotWidth <= 0)
+    return 1;
+  const slotWidth = Math.max(plotWidth, barCount * MIN_BAR_SLOT_PX) / barCount;
+  return Math.max(1, Math.ceil(MIN_LABEL_SLOT_PX / slotWidth));
+}

@@ -3,9 +3,9 @@ import type { RouteLocationRaw } from 'vue-router';
 import type { PnlBreakdownRow } from '@/modules/history/pnl/types';
 import { type BigNumber, Zero } from '@rotki/common';
 import { RuiIcon, RuiTooltip } from '@rotki/ui-library';
-import { createReusableTemplate } from '@vueuse/core';
+import { createReusableTemplate, useElementSize } from '@vueuse/core';
 import { get } from '@vueuse/shared';
-import { computed } from 'vue';
+import { computed, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAmountDisplaySettings } from '@/modules/assets/amount-display';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
@@ -13,7 +13,9 @@ import { useCurrencies } from '@/modules/assets/amount-display/currencies';
 import { buildBreakdownInspectRoute, PnlBreakdownTab } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import {
   buildPnlChartBars,
+  chartLabelStep,
   formatFiatText,
+  MIN_BAR_SLOT_PX,
   type PnlChartBar,
   type PnlChartData,
 } from '@/modules/history/pnl/pnl-chart';
@@ -60,6 +62,7 @@ const emit = defineEmits<{
 const MONTH_KEY_PATTERN = /^\d{4}-\d{2}$/;
 const YEAR_KEY_PATTERN = /^\d{4}$/;
 const MIN_ZERO_LABEL_MARGIN_PERCENT = 20;
+const AXIS_ABBREVIATION_THRESHOLD = 1000;
 
 const [DefineBarTooltip, ReuseBarTooltip] = createReusableTemplate<{ bar: PnlChartBar }>();
 const [DefineBarTrack, ReuseBarTrack] = createReusableTemplate<{ entry: ChartBarEntry }>();
@@ -82,6 +85,25 @@ const currencySymbol = computed<string>(
 );
 
 const chartData = computed<PnlChartData>(() => buildPnlChartBars(byMonth, get(locale)));
+
+const plot = useTemplateRef<HTMLElement>('plot');
+const { width: plotWidth } = useElementSize(plot);
+
+const plotMinWidth = computed<string>(() => `${get(chartData).bars.length * MIN_BAR_SLOT_PX}px`);
+
+const labelStep = computed<number>(() => chartLabelStep(get(chartData).bars.length, get(plotWidth)));
+
+function barLabel(index: number, bar: PnlChartBar): string {
+  return index % get(labelStep) === 0 ? bar.shortLabel : '';
+}
+
+function labelAlignClass(index: number): string {
+  if (index === 0)
+    return 'justify-start';
+  if (index === get(chartData).bars.length - 1)
+    return 'justify-end';
+  return 'justify-center';
+}
 
 const barTrackStyle = computed<{ gridTemplateRows: string }>(() => {
   const { positiveSharePercent } = get(chartData);
@@ -122,17 +144,19 @@ function formatAriaAmount(value: BigNumber): string {
   });
 }
 
-function formatAxisTick(value: BigNumber): string {
-  const isZero = value.isZero();
-  const compact = !isZero && value.abs().gte(1000);
-  let precision = get(floatingPrecision);
-  if (isZero)
-    precision = 0;
-  else if (compact)
-    precision = Math.min(1, precision);
+/**
+ * All ticks share one precision so zero and the extremes read alike: one decimal once the
+ * largest tick is abbreviated, the user's floating precision otherwise.
+ */
+function axisPrecision(maxPositive: BigNumber, minNegative: BigNumber): number {
+  const abbreviated = maxPositive.gte(AXIS_ABBREVIATION_THRESHOLD)
+    || minNegative.abs().gte(AXIS_ABBREVIATION_THRESHOLD);
+  return abbreviated ? Math.min(1, get(floatingPrecision)) : get(floatingPrecision);
+}
 
+function formatTick(value: BigNumber, precision: number): string {
   return formatFiatText(value, {
-    abbreviate: compact,
+    abbreviate: value.abs().gte(AXIS_ABBREVIATION_THRESHOLD),
     currencyLocation: get(currencyLocation),
     currencySymbol: get(currencySymbol),
     decimalSeparator: get(decimalSeparator),
@@ -144,6 +168,8 @@ function formatAxisTick(value: BigNumber): string {
 
 const yAxisScale = computed<YAxisScale>(() => {
   const { maxPositive, minNegative, positiveSharePercent } = get(chartData);
+  const precision = axisPrecision(maxPositive, minNegative);
+  const formatAxisTick = (value: BigNumber): string => formatTick(value, precision);
   const zeroLabel = formatAxisTick(Zero);
   const hasPositive = maxPositive.isGreaterThan(0);
   const hasNegative = minNegative.isLessThan(0);
@@ -300,7 +326,7 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
         :is="entry.trackComponent"
         v-bind="entry.trackProps"
         :aria-label="entry.ariaLabel"
-        class="h-36 w-6 sm:w-7 grid justify-items-center rounded focus-visible:outline-2 focus-visible:outline-rui-primary"
+        class="h-36 w-full max-w-7 grid justify-items-center rounded focus-visible:outline-2 focus-visible:outline-rui-primary"
         :class="entry.interactive ? 'cursor-pointer' : 'cursor-default'"
         :style="barTrackStyle"
         data-testid="pnl-chart-bar-track"
@@ -388,9 +414,13 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
         </template>
       </div>
 
-      <div class="min-w-0 flex-1 overflow-x-auto">
+      <div
+        ref="plot"
+        class="min-w-0 flex-1 overflow-x-auto"
+      >
         <div
-          class="flex flex-col gap-1.5 min-w-full w-max"
+          class="flex flex-col gap-1.5 w-full"
+          :style="{ minWidth: plotMinWidth }"
           data-testid="pnl-chart-scroll-content"
         >
           <div class="relative flex items-center gap-1.5">
@@ -405,7 +435,7 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
               v-for="entry in barEntries"
               :key="entry.bar.key"
               :open-delay="100"
-              class="relative z-10 flex-1 min-w-7 flex justify-center"
+              class="relative z-10 flex-1 min-w-4 flex justify-center"
               :data-testid="`pnl-chart-bar-${entry.bar.key}`"
             >
               <template #activator>
@@ -416,11 +446,13 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
           </div>
           <div class="flex items-start gap-1.5">
             <span
-              v-for="bar in chartData.bars"
+              v-for="(bar, index) in chartData.bars"
               :key="bar.key"
-              class="flex-1 min-w-7 text-center text-xs text-rui-text-secondary truncate"
+              class="flex flex-1 min-w-4 whitespace-nowrap text-xs text-rui-text-secondary"
+              :class="labelAlignClass(index)"
+              data-testid="pnl-chart-bar-label"
             >
-              {{ bar.shortLabel }}
+              {{ barLabel(index, bar) }}
             </span>
           </div>
         </div>

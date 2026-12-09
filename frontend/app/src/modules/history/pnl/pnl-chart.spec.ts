@@ -2,7 +2,7 @@ import type { PnlBreakdownRow } from '@/modules/history/pnl/types';
 import { BigNumber, Zero } from '@rotki/common';
 import { makePnlBreakdownRow } from '@test/fixtures/pnl-report';
 import { describe, expect, it } from 'vitest';
-import { buildPnlChartBars, computeTaxableSplit, formatFiatText } from '@/modules/history/pnl/pnl-chart';
+import { buildPnlChartBars, chartLabelStep, computeTaxableSplit, formatFiatText } from '@/modules/history/pnl/pnl-chart';
 import { formatUtcMonth } from '@/modules/history/pnl/pnl-period';
 
 function row(key: string, realized: string, taxfree = '0', numEvents = 1): PnlBreakdownRow {
@@ -211,5 +211,14 @@ describe('pnl chart helpers', () => {
     expect(computeTaxableSplit(BigNumber('-300'), BigNumber('-100'))).toBeNull();
     expect(computeTaxableSplit(BigNumber('-9000'), BigNumber('1000'))).toBeNull();
     expect(computeTaxableSplit(BigNumber('9000'), BigNumber('-1000'))).toBeNull();
+  });
+
+  it('should thin bar labels only when slots get narrower than a label', () => {
+    expect(chartLabelStep(17, 0)).toBe(1);
+    expect(chartLabelStep(0, 600)).toBe(1);
+    expect(chartLabelStep(12, 701)).toBe(1);
+    expect(chartLabelStep(17, 701)).toBe(2);
+    expect(chartLabelStep(17, 300)).toBe(3);
+    expect(chartLabelStep(24, 500)).toBe(3);
   });
 });

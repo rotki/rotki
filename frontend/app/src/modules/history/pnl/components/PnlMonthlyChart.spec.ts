@@ -143,7 +143,7 @@ describe('pnlMonthlyChart', () => {
     expect(allPositive.get('[data-testid="pnl-chart-bar-track"]').attributes('style')).toContain('100% 0%');
     expect(allPositive.get('[data-testid="pnl-chart-zero-baseline"]').classes()).toContain('bottom-0');
     expect(allPositive.get('[data-testid="pnl-chart-y-top"]').text()).toBe('200.00 $');
-    expect(allPositive.get('[data-testid="pnl-chart-y-bottom"]').text()).toBe('0 $');
+    expect(allPositive.get('[data-testid="pnl-chart-y-bottom"]').text()).toBe('0.00 $');
     expect(allPositive.find('[data-testid="pnl-chart-y-zero"]').exists()).toBe(false);
 
     const allNegative = mountChart({
@@ -154,7 +154,7 @@ describe('pnlMonthlyChart', () => {
     });
     expect(allNegative.get('[data-testid="pnl-chart-bar-track"]').attributes('style')).toContain('0% 100%');
     expect(allNegative.get('[data-testid="pnl-chart-zero-baseline"]').classes()).toContain('top-0');
-    expect(allNegative.get('[data-testid="pnl-chart-y-top"]').text()).toBe('0 €');
+    expect(allNegative.get('[data-testid="pnl-chart-y-top"]').text()).toBe('0.00 €');
     expect(allNegative.get('[data-testid="pnl-chart-y-bottom"]').text()).toBe('-350.00 €');
     expect(allNegative.find('[data-testid="pnl-chart-y-zero"]').exists()).toBe(false);
 
@@ -167,8 +167,8 @@ describe('pnlMonthlyChart', () => {
     expect(mixed.get('[data-testid="pnl-chart-bar-track"]').attributes('style')).toContain('66.67% 33.33%');
     expect(mixed.get('[data-testid="pnl-chart-zero-baseline"]').attributes('style')).toContain('top: 66.67%');
     expect(mixed.get('[data-testid="pnl-chart-y-top"]').text()).toBe('1.0 k $');
-    expect(mixed.get('[data-testid="pnl-chart-y-zero"]').text()).toBe('0 $');
-    expect(mixed.get('[data-testid="pnl-chart-y-bottom"]').text()).toBe('-500.00 $');
+    expect(mixed.get('[data-testid="pnl-chart-y-zero"]').text()).toBe('0.0 $');
+    expect(mixed.get('[data-testid="pnl-chart-y-bottom"]').text()).toBe('-500.0 $');
   });
 
   it('should render centered zero baseline and single zero axis label for an all-zero series', () => {
@@ -184,7 +184,7 @@ describe('pnlMonthlyChart', () => {
     expect(wrapper.findAll('[data-testid="pnl-chart-bar-track"]')).toHaveLength(2);
     expect(wrapper.find('[data-testid="pnl-bar-positive"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-bar-negative"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="pnl-chart-y-zero"]').text()).toBe('0 $');
+    expect(wrapper.get('[data-testid="pnl-chart-y-zero"]').text()).toBe('0.00 $');
     expect(wrapper.find('[data-testid="pnl-chart-y-top"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-chart-y-bottom"]').exists()).toBe(false);
   });
