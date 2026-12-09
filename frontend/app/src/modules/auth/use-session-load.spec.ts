@@ -324,4 +324,43 @@ describe('composables::session::load', () => {
       expect(mockRefreshFromChain).not.toHaveBeenCalled();
     });
   });
+
+  describe('cached load latch', () => {
+    it('should settle only once every source has been read from the database', async () => {
+      let finishCached: () => void = (): void => {};
+      mockFetchCached.mockReturnValue(new Promise<void>((resolve) => {
+        finishCached = resolve;
+      }));
+      const { cachedLoadSettled } = storeToRefs(useBalanceRefreshState());
+
+      useDataLoader().load();
+      await flushPromises();
+
+      expect(get(cachedLoadSettled)).toBe(false);
+
+      finishCached();
+      await flushPromises();
+
+      expect(get(cachedLoadSettled)).toBe(true);
+    });
+
+    it('should settle when the cached read fails', async () => {
+      mockFetchCached.mockRejectedValue(new Error('Fetch failed'));
+      const { cachedLoadSettled } = storeToRefs(useBalanceRefreshState());
+
+      useDataLoader().load();
+      await flushPromises();
+
+      expect(get(cachedLoadSettled)).toBe(true);
+    });
+
+    it('should settle at once for a restored session that fetches nothing', () => {
+      set(mockShouldFetchData, false);
+      const { cachedLoadSettled } = storeToRefs(useBalanceRefreshState());
+
+      useDataLoader().load();
+
+      expect(get(cachedLoadSettled)).toBe(true);
+    });
+  });
 });

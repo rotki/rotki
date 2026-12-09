@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, nextTick, ref } from 'vue';
 import { useBalancesLoading } from '@/modules/balances/use-balance-loading';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { useBalanceStatus } from '@/modules/balances/use-balance-status';
 import { useNetWorthLoading } from '@/modules/dashboard/use-net-worth-loading';
 
@@ -18,6 +19,7 @@ describe('useNetWorthLoading', () => {
     setActivePinia(createPinia());
     set(loading, false);
     set(cached, false);
+    useBalanceRefreshState().settleCachedLoad();
 
     vi.mocked(useBalancesLoading).mockReturnValue({
       loadingBalances: computed<boolean>(() => get(loading)),
@@ -54,6 +56,20 @@ describe('useNetWorthLoading', () => {
     expect(get(netWorthLoading)).toBe(true);
 
     set(loading, false);
+    await nextTick();
+
+    expect(get(netWorthLoading)).toBe(false);
+  });
+
+  it('should stay closed until manual, exchange and bank balances have been read', async () => {
+    useBalanceRefreshState().reset();
+    set(cached, true);
+    const netWorthLoading = useNetWorthLoading();
+
+    // the chains are done, but a total without the manual balances would read as 0
+    expect(get(netWorthLoading)).toBe(true);
+
+    useBalanceRefreshState().settleCachedLoad();
     await nextTick();
 
     expect(get(netWorthLoading)).toBe(false);

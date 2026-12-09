@@ -5,7 +5,6 @@ import { get, set } from '@vueuse/shared';
 import { computed, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import HistoryDeltaCell from '@/modules/balances/components/HistoryDeltaCell.vue';
-import { useBalanceStatus } from '@/modules/balances/use-balance-status';
 import { provideHistoryView } from '@/modules/balances/view/balance-view';
 import { useBalanceView } from '@/modules/balances/view/use-balance-view';
 import { useBalanceViewData } from '@/modules/balances/view/use-balance-view-data';
@@ -15,6 +14,7 @@ import DynamicMessageDisplay from '@/modules/dashboard/DynamicMessageDisplay.vue
 import DashboardLocations from '@/modules/dashboard/holdings/components/DashboardLocations.vue';
 import NftBalanceTable from '@/modules/dashboard/NftBalanceTable.vue';
 import OverallBalances from '@/modules/dashboard/OverallBalances.vue';
+import { useNetWorthLoading } from '@/modules/dashboard/use-net-worth-loading';
 import { Module, useModuleEnabled } from '@/modules/session/use-module-enabled';
 import { DashboardTableType } from '@/modules/settings/types/frontend-settings';
 import PoolTable from './liquidity-pools/PoolTable.vue';
@@ -39,7 +39,8 @@ const { enabled: nftEnabled } = useModuleEnabled(Module.NFTS);
 const { width } = useElementSize(dashboardRef);
 const { height: floatingHeight } = useElementBounding(floatingRef);
 
-const { isInitialLoading: isAnyLoading } = useBalanceStatus();
+/** The tables break down the same total as the header, so they wait for the same first load. */
+const isAnyLoading = useNetWorthLoading();
 const dismissedMessage = useSessionStorage('rotki.messages.dash.dismissed', false);
 
 const paddingTop = computed<number>(() => get(floatingHeight) || 0);

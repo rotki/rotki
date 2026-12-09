@@ -35,7 +35,7 @@ export function useDataLoader(): UseDataLoaderReturn {
   const { seedFromHistoric } = usePriceSeed();
   const { markCompleted } = useTaskOrchestrator();
   const { arm: armAccountLoad, release: releaseAccountLoad } = useAccountLoadState();
-  const { settleFirstLoad } = useBalanceRefreshState();
+  const { settleCachedLoad, settleFirstLoad } = useBalanceRefreshState();
 
   /**
    * Nothing is fetched on this path: the balances are already in the DB and were restored with the
@@ -45,6 +45,7 @@ export function useDataLoader(): UseDataLoaderReturn {
   const markRestored = (): void => {
     markCompleted(chainBalancesActivity.kind, ...chainBalancesActivity.partsOf({ chain: Blockchain.ETH }));
     markCompleted(chainBalancesActivity.kind, ...chainBalancesActivity.partsOf({ chain: Blockchain.BTC }));
+    settleCachedLoad();
     settleFirstLoad();
   };
 
@@ -71,6 +72,7 @@ export function useDataLoader(): UseDataLoaderReturn {
     }
     finally {
       releaseAccountLoad();
+      settleCachedLoad();
     }
     await seedFromHistoric();
     startPromise(refreshFromNetwork());

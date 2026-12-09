@@ -11,6 +11,7 @@ import { ref } from 'vue';
 import { useBlockchainAccountsStore } from '@/modules/accounts/use-blockchain-accounts-store';
 import { useTrackedEntities } from '@/modules/accounts/use-tracked-entities';
 import { useConnectedExchangesStore } from '@/modules/balances/exchanges/use-connected-exchanges-store';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
 import { useBankConnectionsStore } from '@/modules/banks/use-bank-connections-store';
 
@@ -26,6 +27,7 @@ describe('modules/accounts/useTrackedEntities', () => {
   beforeEach(() => {
     setActivePinia(createCustomPinia());
     set(state.ready, true);
+    useBalanceRefreshState().settleCachedLoad();
   });
 
   it('should report nothing tracked on an empty session', () => {
@@ -93,6 +95,20 @@ describe('modules/accounts/useTrackedEntities', () => {
     expect(get(loading)).toBe(true);
 
     set(state.ready, true);
+
+    expect(get(loading)).toBe(false);
+  });
+
+  it('should report loading while manual, exchange and bank balances are still being read', () => {
+    useBalanceRefreshState().reset();
+
+    const { loading, tracksNothing } = useTrackedEntities();
+
+    // accounts are in, but an empty manual balance store may only mean "not read yet"
+    expect(get(tracksNothing)).toBe(true);
+    expect(get(loading)).toBe(true);
+
+    useBalanceRefreshState().settleCachedLoad();
 
     expect(get(loading)).toBe(false);
   });
