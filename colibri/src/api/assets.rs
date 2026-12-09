@@ -796,10 +796,6 @@ const ALLOWED_ORDER_BY_ATTRIBUTES: &[&str] = &[
     "custom_asset_type",
 ];
 
-fn is_valid_order_by_attribute(attribute: &str) -> bool {
-    ALLOWED_ORDER_BY_ATTRIBUTES.contains(&attribute)
-}
-
 fn parse_decimal_scaled(raw: &str) -> Result<(i128, u32), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -855,24 +851,24 @@ fn format_scaled_percentage(scaled_weight: i128, scale: u32) -> Result<String, S
     Ok(format!("{sign}{int_part}.{trimmed_frac}"))
 }
 
-fn read_all_asset_row(row: &rusqlite::Row<'_>) -> Result<RawAllAssetRow, String> {
+fn read_all_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAllAssetRow> {
     Ok(RawAllAssetRow {
-        identifier: row.get(0).map_err(|e| e.to_string())?,
-        asset_type_db: row.get(1).map_err(|e| e.to_string())?,
-        address: row.get(2).map_err(|e| e.to_string())?,
-        decimals: row.get(3).map_err(|e| e.to_string())?,
-        name: row.get(4).map_err(|e| e.to_string())?,
-        symbol: row.get(5).map_err(|e| e.to_string())?,
-        started: row.get(6).map_err(|e| e.to_string())?,
-        forked: row.get(7).map_err(|e| e.to_string())?,
-        swapped_for: row.get(8).map_err(|e| e.to_string())?,
-        coingecko: row.get(9).map_err(|e| e.to_string())?,
-        cryptocompare: row.get(10).map_err(|e| e.to_string())?,
-        protocol: row.get(11).map_err(|e| e.to_string())?,
-        chain: row.get(12).map_err(|e| e.to_string())?,
-        token_kind: row.get(13).map_err(|e| e.to_string())?,
-        notes: row.get(14).map_err(|e| e.to_string())?,
-        custom_asset_type: row.get(15).map_err(|e| e.to_string())?,
+        identifier: row.get(0)?,
+        asset_type_db: row.get(1)?,
+        address: row.get(2)?,
+        decimals: row.get(3)?,
+        name: row.get(4)?,
+        symbol: row.get(5)?,
+        started: row.get(6)?,
+        forked: row.get(7)?,
+        swapped_for: row.get(8)?,
+        coingecko: row.get(9)?,
+        cryptocompare: row.get(10)?,
+        protocol: row.get(11)?,
+        chain: row.get(12)?,
+        token_kind: row.get(13)?,
+        notes: row.get(14)?,
+        custom_asset_type: row.get(15)?,
     })
 }
 
@@ -926,7 +922,7 @@ pub async fn query_all_assets(
                 return bad_assets_all_request("Multiple fields ordering is not allowed.");
             }
             for attr in attrs {
-                if !is_valid_order_by_attribute(attr) {
+                if !ALLOWED_ORDER_BY_ATTRIBUTES.contains(&attr.as_str()) {
                     return bad_assets_all_request(format!(
                         "Unsupported value {attr} for order_by_attributes"
                     ));
@@ -959,9 +955,7 @@ pub async fn query_all_assets(
     };
 
     if chain_id.is_some() && !matches!(asset_type, None | Some(AssetType::EvmToken)) {
-        return bad_assets_all_request(
-            "Filtering by evm_chain is only supported for evm tokens",
-        );
+        return bad_assets_all_request("Filtering by evm_chain is only supported for evm tokens");
     }
 
     let normalized_address = match payload.address.as_deref() {
@@ -990,9 +984,14 @@ pub async fn query_all_assets(
                 Ok(set) => set,
                 Err(err) => {
                     log::error!("Failed to query ignored assets: {}", err);
-                    return bad_assets_all_request(format!(
-                        "Failed to query ignored assets due to {err}"
-                    ));
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ApiResponse::<AssetsAllResponse> {
+                            result: None,
+                            message: format!("Failed to query ignored assets due to {err}"),
+                        }),
+                    )
+                        .into_response();
                 }
             }
         };
@@ -1101,358 +1100,19 @@ pub async fn query_all_assets(
     let offset = payload.offset.unwrap_or(0);
     let limit = payload.limit;
 
-    let db_result: Result<(Vec<JsonValue>, usize, usize), String> = (|| async {
-        let (rebasing_ids, entries_total, page_rows, entries_found) =
-            if let Some(term) = levenshtein_term {
-                let (rebasing_ids, entries_total, mut raw_rows) = {
-                    let conn = state.globaldb.conn.lock().await;
-
-                    let mut rebasing_ids: HashSet<String> = HashSet::new();
-                    {
-                        let mut stmt = conn
-                            .prepare("SELECT identifier FROM asset_flags WHERE flag='rebasing'")
-                            .map_err(|e| e.to_string())?;
-                        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-                        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                            rebasing_ids
-                                .insert(row.get::<_, String>(0).map_err(|e| e.to_string())?);
-                        }
-                    }
-
-                    let entries_total: usize = conn
-                        .query_row("SELECT COUNT(*) FROM assets", [], |row| {
-                            row.get::<_, i64>(0)
-                        })
-                        .map_err(|e| e.to_string())?
-                        .max(0) as usize;
-
-                    let mut raw_rows: Vec<RawAllAssetRow> = Vec::new();
-                    {
-                        let mut stmt = conn.prepare(&full_query).map_err(|e| e.to_string())?;
-                        let mut rows = stmt
-                            .query(rusqlite::params_from_iter(bindings.iter()))
-                            .map_err(|e| e.to_string())?;
-                        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                            raw_rows.push(read_all_asset_row(row)?);
-                        }
-                    }
-
-                    (rebasing_ids, entries_total, raw_rows)
-                };
-
-                // Perform Levenshtein ranking and ignored-asset filtering after releasing the
-                // globaldb lock so concurrent readers are not blocked.
-                raw_rows.sort_by_key(|r| {
-                    let name_l = r.name.as_deref().unwrap_or("").to_lowercase();
-                    let symbol_l = r.symbol.as_deref().unwrap_or("").to_lowercase();
-                    levenshtein(&term, &name_l).min(levenshtein(&term, &symbol_l))
-                });
-
-                let filtered_rows: Vec<RawAllAssetRow> = raw_rows
-                    .into_iter()
-                    .filter(|r| match payload.ignored_assets_handling {
-                        IgnoredAssetsHandling::None => true,
-                        IgnoredAssetsHandling::Exclude => !ignored_assets.contains(&r.identifier),
-                        IgnoredAssetsHandling::ShowOnly => ignored_assets.contains(&r.identifier),
-                    })
-                    .collect();
-
-                let entries_found = filtered_rows.len();
-                let page_rows: Vec<RawAllAssetRow> = filtered_rows
-                    .into_iter()
-                    .skip(offset)
-                    .take(limit.unwrap_or(usize::MAX))
-                    .collect();
-                (rebasing_ids, entries_total, page_rows, entries_found)
-            } else {
-                let conn = state.globaldb.conn.lock().await;
-
-                let mut rebasing_ids: HashSet<String> = HashSet::new();
-                {
-                    let mut stmt = conn
-                        .prepare("SELECT identifier FROM asset_flags WHERE flag='rebasing'")
-                        .map_err(|e| e.to_string())?;
-                    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-                    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                        rebasing_ids.insert(row.get::<_, String>(0).map_err(|e| e.to_string())?);
-                    }
-                }
-
-                let entries_total: usize = conn
-                    .query_row("SELECT COUNT(*) FROM assets", [], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .map_err(|e| e.to_string())?
-                    .max(0) as usize;
-
-                if payload.ignored_assets_handling == IgnoredAssetsHandling::None {
-                    let count_query =
-                        format!("SELECT COUNT(*) FROM ({parent_query}) {join_clause}{where_clause}");
-                    let entries_found: usize = conn
-                        .query_row(
-                            &count_query,
-                            rusqlite::params_from_iter(bindings.iter()),
-                            |row| row.get::<_, i64>(0),
-                        )
-                        .map_err(|e| e.to_string())?
-                        .max(0) as usize;
-
-                    let mut paged_query = full_query.clone();
-                    let mut paged_bindings = bindings.clone();
-                    if let Some(lim) = limit {
-                        paged_query.push_str(" LIMIT ? OFFSET ?");
-                        paged_bindings.push(Value::Integer(
-                            i64::try_from(lim).unwrap_or(i64::MAX),
-                        ));
-                        paged_bindings.push(Value::Integer(
-                            i64::try_from(offset).unwrap_or(i64::MAX),
-                        ));
-                    } else if offset > 0 {
-                        paged_query.push_str(" LIMIT -1 OFFSET ?");
-                        paged_bindings.push(Value::Integer(
-                            i64::try_from(offset).unwrap_or(i64::MAX),
-                        ));
-                    }
-
-                    let mut page_rows: Vec<RawAllAssetRow> = Vec::new();
-                    {
-                        let mut stmt = conn.prepare(&paged_query).map_err(|e| e.to_string())?;
-                        let mut rows = stmt
-                            .query(rusqlite::params_from_iter(paged_bindings.iter()))
-                            .map_err(|e| e.to_string())?;
-                        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                            page_rows.push(read_all_asset_row(row)?);
-                        }
-                    }
-
-                    (rebasing_ids, entries_total, page_rows, entries_found)
-                } else {
-                    // Stop reading full rows once the requested page is filled, and count
-                    // matching identifiers separately without ORDER BY.
-                    let mut page_rows: Vec<RawAllAssetRow> = Vec::new();
-                    let mut remaining_offset = offset;
-                    if limit != Some(0) {
-                        let mut stmt = conn.prepare(&full_query).map_err(|e| e.to_string())?;
-                        let mut rows = stmt
-                            .query(rusqlite::params_from_iter(bindings.iter()))
-                            .map_err(|e| e.to_string())?;
-                        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                            let id: String = row.get(0).map_err(|e| e.to_string())?;
-                            let keep = match payload.ignored_assets_handling {
-                                IgnoredAssetsHandling::None => true,
-                                IgnoredAssetsHandling::Exclude => !ignored_assets.contains(&id),
-                                IgnoredAssetsHandling::ShowOnly => ignored_assets.contains(&id),
-                            };
-                            if !keep {
-                                continue;
-                            }
-                            if remaining_offset > 0 {
-                                remaining_offset -= 1;
-                                continue;
-                            }
-                            page_rows.push(read_all_asset_row(row)?);
-                            if let Some(lim) = limit {
-                                if page_rows.len() >= lim {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    let id_query = format!(
-                        "SELECT identifier FROM ({parent_query}) {join_clause}{where_clause}"
-                    );
-                    let mut entries_found: usize = 0;
-                    {
-                        let mut stmt = conn.prepare(&id_query).map_err(|e| e.to_string())?;
-                        let mut rows = stmt
-                            .query(rusqlite::params_from_iter(bindings.iter()))
-                            .map_err(|e| e.to_string())?;
-                        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                            let id: String = row.get(0).map_err(|e| e.to_string())?;
-                            let keep = match payload.ignored_assets_handling {
-                                IgnoredAssetsHandling::None => true,
-                                IgnoredAssetsHandling::Exclude => !ignored_assets.contains(&id),
-                                IgnoredAssetsHandling::ShowOnly => ignored_assets.contains(&id),
-                            };
-                            if keep {
-                                entries_found += 1;
-                            }
-                        }
-                    }
-
-                    (rebasing_ids, entries_total, page_rows, entries_found)
-                }
-            };
-
-        let mut entries: Vec<JsonValue> = Vec::new();
-        let mut evm_identifiers: Vec<String> = Vec::new();
-        let mut evm_indices: HashMap<String, usize> = HashMap::new();
-
-        for row in page_rows {
-            let asset_type = AssetType::deserialize_from_db(&row.asset_type_db)?;
-            let mut map = JsonMap::new();
-            map.insert("identifier".to_string(), json!(row.identifier));
-            map.insert(
-                "is_rebasing".to_string(),
-                json!(rebasing_ids.contains(&row.identifier)),
-            );
-            map.insert("asset_type".to_string(), json!(asset_type.serialize()));
-            map.insert("name".to_string(), json!(row.name));
-
-            let insert_common = |m: &mut JsonMap<String, JsonValue>| {
-                m.insert("symbol".to_string(), json!(row.symbol));
-                m.insert("started".to_string(), json!(row.started));
-                m.insert("swapped_for".to_string(), json!(row.swapped_for));
-                m.insert("forked".to_string(), json!(row.forked));
-                m.insert("cryptocompare".to_string(), json!(row.cryptocompare));
-                m.insert("coingecko".to_string(), json!(row.coingecko));
-            };
-
-            match asset_type {
-                AssetType::Fiat => {
-                    map.insert("symbol".to_string(), json!(row.symbol));
-                    map.insert("started".to_string(), json!(row.started));
-                }
-                AssetType::EvmToken => {
-                    let chain_val = row
-                        .chain
-                        .ok_or_else(|| format!("Missing chain for EVM token {}", row.identifier))?;
-                    let evm_chain = ChainID::deserialize_from_db(chain_val)?.to_name();
-                    let kind_raw = row.token_kind.as_deref().ok_or_else(|| {
-                        format!("Missing token_kind for EVM token {}", row.identifier)
-                    })?;
-                    let token_kind = TokenKind::deserialize_evm_from_db(kind_raw)?;
-                    map.insert("address".to_string(), json!(row.address));
-                    map.insert("evm_chain".to_string(), json!(evm_chain));
-                    map.insert("token_kind".to_string(), json!(token_kind.serialize()));
-                    map.insert("decimals".to_string(), json!(row.decimals));
-                    map.insert("underlying_tokens".to_string(), JsonValue::Null);
-                    map.insert("protocol".to_string(), json!(row.protocol));
-                    insert_common(&mut map);
-                    if token_kind == TokenKind::Erc721 {
-                        map.insert(
-                            "collectible_id".to_string(),
-                            json!(tokenid_to_collectible_id(&row.identifier)),
-                        );
-                    }
-                    evm_indices.insert(row.identifier.clone(), entries.len());
-                    evm_identifiers.push(row.identifier);
-                }
-                AssetType::SolanaToken => {
-                    let kind_raw = row.token_kind.as_deref().ok_or_else(|| {
-                        format!("Missing token_kind for Solana token {}", row.identifier)
-                    })?;
-                    let token_kind = TokenKind::deserialize_solana_from_db(kind_raw)?;
-                    map.insert("protocol".to_string(), json!(row.protocol));
-                    map.insert("token_kind".to_string(), json!(token_kind.serialize()));
-                    map.insert("address".to_string(), json!(row.address));
-                    map.insert("decimals".to_string(), json!(row.decimals));
-                    insert_common(&mut map);
-                }
-                AssetType::HyperliquidToken => {
-                    map.insert("address".to_string(), json!(row.address));
-                    map.insert("decimals".to_string(), json!(row.decimals));
-                    insert_common(&mut map);
-                }
-                AssetType::CustomAsset => {
-                    map.insert("notes".to_string(), json!(row.notes));
-                    map.insert(
-                        "custom_asset_type".to_string(),
-                        json!(row.custom_asset_type),
-                    );
-                }
-                _ if asset_type.is_crypto_asset() => {
-                    insert_common(&mut map);
-                }
-                _ => {
-                    return Err(format!(
-                        "Unsupported AssetType {:?} found in the DB",
-                        asset_type
-                    ));
-                }
-            }
-
-            entries.push(JsonValue::Object(map));
-        }
-
-        if !evm_identifiers.is_empty() {
-            type ScaledDecimal = (i128, u32);
-            type UnderlyingTokenEntry = (String, TokenKind, ScaledDecimal);
-            let conn = state.globaldb.conn.lock().await;
-            let mut underlying_map: HashMap<String, Vec<UnderlyingTokenEntry>> = HashMap::new();
-            for chunk in evm_identifiers.chunks(SQLITE_SAFE_VARIABLE_LIMIT) {
-                let placeholders = std::iter::repeat_n("?", chunk.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let ut_query = format!(
-                    "SELECT parent_token_entry, address, token_kind, weight FROM \
-                     underlying_tokens_list LEFT JOIN evm_tokens ON \
-                     underlying_tokens_list.identifier=evm_tokens.identifier \
-                     WHERE parent_token_entry IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&ut_query).map_err(|e| e.to_string())?;
-                let mut rows = stmt
-                    .query(rusqlite::params_from_iter(chunk.iter()))
-                    .map_err(|e| e.to_string())?;
-                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                    let parent: String = row.get(0).map_err(|e| e.to_string())?;
-                    let addr: String = row.get(1).map_err(|e| e.to_string())?;
-                    let kind_raw: String = row.get(2).map_err(|e| e.to_string())?;
-                    let weight_str: String = row.get(3).map_err(|e| e.to_string())?;
-                    let token_kind = TokenKind::deserialize_evm_from_db(&kind_raw)?;
-                    let weight = parse_decimal_scaled(&weight_str)?;
-                    underlying_map
-                        .entry(parent)
-                        .or_default()
-                        .push((addr, token_kind, weight));
-                }
-            }
-            drop(conn);
-
-            for (parent, tokens) in underlying_map {
-                let max_scale = tokens.iter().map(|(_, _, (_, s))| *s).max().unwrap_or(0);
-                let one_scaled = 10_i128
-                    .checked_pow(max_scale)
-                    .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
-                let last_idx = tokens.len().saturating_sub(1);
-                let mut weight_sum: i128 = 0;
-                let mut serialized_tokens = Vec::with_capacity(tokens.len());
-                for (idx, (addr, token_kind, (val, scale))) in tokens.into_iter().enumerate() {
-                    let factor = 10_i128
-                        .checked_pow(max_scale - scale)
-                        .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
-                    let scaled = val
-                        .checked_mul(factor)
-                        .ok_or_else(|| "Underlying token weight overflow".to_string())?;
-                    let normalized = if idx == last_idx {
-                        one_scaled - weight_sum
-                    } else {
-                        scaled
-                    };
-                    weight_sum = weight_sum
-                        .checked_add(scaled)
-                        .ok_or_else(|| "Underlying token weight sum overflow".to_string())?;
-                    let weight_pct = format_scaled_percentage(normalized, max_scale)?;
-                    serialized_tokens.push(json!({
-                        "address": addr,
-                        "token_kind": token_kind.serialize(),
-                        "weight": weight_pct,
-                    }));
-                }
-                if let Some(&entry_idx) = evm_indices.get(&parent) {
-                    if let Some(obj) = entries[entry_idx].as_object_mut() {
-                        obj.insert(
-                            "underlying_tokens".to_string(),
-                            JsonValue::Array(serialized_tokens),
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok((entries, entries_found, entries_total))
-    })()
+    let db_result = query_all_assets_from_db(
+        &state.globaldb,
+        parent_query,
+        &full_query,
+        &join_clause,
+        &where_clause,
+        &bindings,
+        levenshtein_term.as_deref(),
+        payload.ignored_assets_handling,
+        &ignored_assets,
+        offset,
+        limit,
+    )
     .await;
 
     match db_result {
@@ -1481,6 +1141,303 @@ pub async fn query_all_assets(
                 .into_response()
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_all_assets_from_db(
+    globaldb: &crate::globaldb::GlobalDB,
+    parent_query: &str,
+    full_query: &str,
+    join_clause: &str,
+    where_clause: &str,
+    bindings: &[Value],
+    levenshtein_term: Option<&str>,
+    ignored_assets_handling: IgnoredAssetsHandling,
+    ignored_assets: &HashSet<String>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<(Vec<JsonValue>, usize, usize), String> {
+    let (rebasing_ids, entries_total, page_rows, entries_found) = {
+        let conn = globaldb.conn.lock().await;
+
+        let rebasing_ids: HashSet<String> = {
+            let mut stmt = conn
+                .prepare("SELECT identifier FROM asset_flags WHERE flag='rebasing'")
+                .map_err(|e| e.to_string())?;
+            let ids = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<HashSet<_>>>()
+                .map_err(|e| e.to_string())?;
+            ids
+        };
+
+        let entries_total: usize = conn
+            .query_row("SELECT COUNT(*) FROM assets", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .max(0) as usize;
+
+        if let Some(term) = levenshtein_term {
+            let mut raw_rows: Vec<RawAllAssetRow> = {
+                let mut stmt = conn.prepare(full_query).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(bindings.iter()),
+                        read_all_asset_row,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?;
+                rows
+            };
+            // Release the globaldb lock before Levenshtein ranking and ignored-asset filtering
+            // so concurrent readers are not blocked.
+            drop(conn);
+
+            raw_rows.sort_by_cached_key(|r| {
+                let name_l = r.name.as_deref().unwrap_or("").to_lowercase();
+                let symbol_l = r.symbol.as_deref().unwrap_or("").to_lowercase();
+                levenshtein(term, &name_l).min(levenshtein(term, &symbol_l))
+            });
+
+            let filtered_rows: Vec<RawAllAssetRow> = raw_rows
+                .into_iter()
+                .filter(|r| ignored_assets_handling.keeps(&r.identifier, ignored_assets))
+                .collect();
+
+            let entries_found = filtered_rows.len();
+            let page_rows: Vec<RawAllAssetRow> = filtered_rows
+                .into_iter()
+                .skip(offset)
+                .take(limit.unwrap_or(usize::MAX))
+                .collect();
+            (rebasing_ids, entries_total, page_rows, entries_found)
+        } else if ignored_assets_handling == IgnoredAssetsHandling::None {
+            let count_query =
+                format!("SELECT COUNT(*) FROM ({parent_query}) {join_clause}{where_clause}");
+            let entries_found: usize = conn
+                .query_row(
+                    &count_query,
+                    rusqlite::params_from_iter(bindings.iter()),
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())?
+                .max(0) as usize;
+
+            let paged_query = format!("{full_query} LIMIT ? OFFSET ?");
+            let mut paged_bindings = bindings.to_vec();
+            paged_bindings.push(Value::Integer(
+                limit.map_or(-1, |lim| i64::try_from(lim).unwrap_or(i64::MAX)),
+            ));
+            paged_bindings.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+
+            let page_rows: Vec<RawAllAssetRow> = {
+                let mut stmt = conn.prepare(&paged_query).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(paged_bindings.iter()),
+                        read_all_asset_row,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?;
+                rows
+            };
+
+            (rebasing_ids, entries_total, page_rows, entries_found)
+        } else {
+            let mut page_rows: Vec<RawAllAssetRow> = Vec::new();
+            let mut entries_found: usize = 0;
+            {
+                let mut stmt = conn.prepare(full_query).map_err(|e| e.to_string())?;
+                let mut rows = stmt
+                    .query(rusqlite::params_from_iter(bindings.iter()))
+                    .map_err(|e| e.to_string())?;
+                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    let id: String = row.get(0).map_err(|e| e.to_string())?;
+                    if !ignored_assets_handling.keeps(&id, ignored_assets) {
+                        continue;
+                    }
+                    if entries_found >= offset && limit.is_none_or(|lim| page_rows.len() < lim) {
+                        page_rows.push(read_all_asset_row(row).map_err(|e| e.to_string())?);
+                    }
+                    entries_found += 1;
+                }
+            }
+
+            (rebasing_ids, entries_total, page_rows, entries_found)
+        }
+    };
+
+    let mut entries: Vec<JsonValue> = Vec::new();
+    let mut evm_identifiers: Vec<String> = Vec::new();
+    let mut evm_indices: HashMap<String, usize> = HashMap::new();
+
+    for row in page_rows {
+        let asset_type = AssetType::deserialize_from_db(&row.asset_type_db)?;
+        let mut map = JsonMap::new();
+        map.insert("identifier".to_string(), json!(row.identifier));
+        map.insert(
+            "is_rebasing".to_string(),
+            json!(rebasing_ids.contains(&row.identifier)),
+        );
+        map.insert("asset_type".to_string(), json!(asset_type.serialize()));
+        map.insert("name".to_string(), json!(row.name));
+
+        let insert_common = |m: &mut JsonMap<String, JsonValue>| {
+            m.insert("symbol".to_string(), json!(row.symbol));
+            m.insert("started".to_string(), json!(row.started));
+            m.insert("swapped_for".to_string(), json!(row.swapped_for));
+            m.insert("forked".to_string(), json!(row.forked));
+            m.insert("cryptocompare".to_string(), json!(row.cryptocompare));
+            m.insert("coingecko".to_string(), json!(row.coingecko));
+        };
+
+        match asset_type {
+            AssetType::Fiat => {
+                map.insert("symbol".to_string(), json!(row.symbol));
+                map.insert("started".to_string(), json!(row.started));
+            }
+            AssetType::EvmToken => {
+                let chain_val = row
+                    .chain
+                    .ok_or_else(|| format!("Missing chain for EVM token {}", row.identifier))?;
+                let evm_chain = ChainID::deserialize_from_db(chain_val)?.to_name();
+                let kind_raw = row.token_kind.as_deref().ok_or_else(|| {
+                    format!("Missing token_kind for EVM token {}", row.identifier)
+                })?;
+                let token_kind = TokenKind::deserialize_evm_from_db(kind_raw)?;
+                map.insert("address".to_string(), json!(row.address));
+                map.insert("evm_chain".to_string(), json!(evm_chain));
+                map.insert("token_kind".to_string(), json!(token_kind.serialize()));
+                map.insert("decimals".to_string(), json!(row.decimals));
+                map.insert("underlying_tokens".to_string(), JsonValue::Null);
+                map.insert("protocol".to_string(), json!(row.protocol));
+                insert_common(&mut map);
+                if token_kind == TokenKind::Erc721 {
+                    map.insert(
+                        "collectible_id".to_string(),
+                        json!(tokenid_to_collectible_id(&row.identifier)),
+                    );
+                }
+                evm_indices.insert(row.identifier.clone(), entries.len());
+                evm_identifiers.push(row.identifier);
+            }
+            AssetType::SolanaToken => {
+                let kind_raw = row.token_kind.as_deref().ok_or_else(|| {
+                    format!("Missing token_kind for Solana token {}", row.identifier)
+                })?;
+                let token_kind = TokenKind::deserialize_solana_from_db(kind_raw)?;
+                map.insert("protocol".to_string(), json!(row.protocol));
+                map.insert("token_kind".to_string(), json!(token_kind.serialize()));
+                map.insert("address".to_string(), json!(row.address));
+                map.insert("decimals".to_string(), json!(row.decimals));
+                insert_common(&mut map);
+            }
+            AssetType::HyperliquidToken => {
+                map.insert("address".to_string(), json!(row.address));
+                map.insert("decimals".to_string(), json!(row.decimals));
+                insert_common(&mut map);
+            }
+            AssetType::CustomAsset => {
+                map.insert("notes".to_string(), json!(row.notes));
+                map.insert(
+                    "custom_asset_type".to_string(),
+                    json!(row.custom_asset_type),
+                );
+            }
+            _ if asset_type.is_crypto_asset() => {
+                insert_common(&mut map);
+            }
+            _ => {
+                return Err(format!(
+                    "Unsupported AssetType {:?} found in the DB",
+                    asset_type
+                ));
+            }
+        }
+
+        entries.push(JsonValue::Object(map));
+    }
+
+    if !evm_identifiers.is_empty() {
+        type ScaledDecimal = (i128, u32);
+        type UnderlyingTokenEntry = (String, TokenKind, ScaledDecimal);
+        let conn = globaldb.conn.lock().await;
+        let mut underlying_map: HashMap<String, Vec<UnderlyingTokenEntry>> = HashMap::new();
+        for chunk in evm_identifiers.chunks(SQLITE_SAFE_VARIABLE_LIMIT) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let ut_query = format!(
+                "SELECT parent_token_entry, address, token_kind, weight FROM \
+                 underlying_tokens_list LEFT JOIN evm_tokens ON \
+                 underlying_tokens_list.identifier=evm_tokens.identifier \
+                 WHERE parent_token_entry IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&ut_query).map_err(|e| e.to_string())?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(chunk.iter()))
+                .map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let parent: String = row.get(0).map_err(|e| e.to_string())?;
+                let addr: String = row.get(1).map_err(|e| e.to_string())?;
+                let kind_raw: String = row.get(2).map_err(|e| e.to_string())?;
+                let weight_str: String = row.get(3).map_err(|e| e.to_string())?;
+                let token_kind = TokenKind::deserialize_evm_from_db(&kind_raw)?;
+                let weight = parse_decimal_scaled(&weight_str)?;
+                underlying_map
+                    .entry(parent)
+                    .or_default()
+                    .push((addr, token_kind, weight));
+            }
+        }
+        drop(conn);
+
+        for (parent, tokens) in underlying_map {
+            let max_scale = tokens.iter().map(|(_, _, (_, s))| *s).max().unwrap_or(0);
+            let one_scaled = 10_i128
+                .checked_pow(max_scale)
+                .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
+            let last_idx = tokens.len().saturating_sub(1);
+            let mut weight_sum: i128 = 0;
+            let mut serialized_tokens = Vec::with_capacity(tokens.len());
+            for (idx, (addr, token_kind, (val, scale))) in tokens.into_iter().enumerate() {
+                let factor = 10_i128
+                    .checked_pow(max_scale - scale)
+                    .ok_or_else(|| "Underlying token weight scale overflow".to_string())?;
+                let scaled = val
+                    .checked_mul(factor)
+                    .ok_or_else(|| "Underlying token weight overflow".to_string())?;
+                let normalized = if idx == last_idx {
+                    one_scaled - weight_sum
+                } else {
+                    scaled
+                };
+                weight_sum = weight_sum
+                    .checked_add(scaled)
+                    .ok_or_else(|| "Underlying token weight sum overflow".to_string())?;
+                let weight_pct = format_scaled_percentage(normalized, max_scale)?;
+                serialized_tokens.push(json!({
+                    "address": addr,
+                    "token_kind": token_kind.serialize(),
+                    "weight": weight_pct,
+                }));
+            }
+            if let Some(&entry_idx) = evm_indices.get(&parent) {
+                if let Some(obj) = entries[entry_idx].as_object_mut() {
+                    obj.insert(
+                        "underlying_tokens".to_string(),
+                        JsonValue::Array(serialized_tokens),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok((entries, entries_found, entries_total))
 }
 
 #[cfg(test)]
@@ -2611,7 +2568,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 
         // IgnoredAssetsHandling::None still works without userdb
         let (status, _) = call_query_all(

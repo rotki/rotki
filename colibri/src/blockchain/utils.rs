@@ -4,47 +4,10 @@ use std::fmt::{Display, Formatter};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EvmAddress([u8; 20]);
 
-impl EvmAddress {
-    pub fn parse_checksummed(value: &str) -> Option<Self> {
-        let address = value.strip_prefix("0x")?;
-        if address.len() != 40 {
-            return None;
-        }
-
-        let bytes: [u8; 20] = hex::decode(address).ok()?.try_into().ok()?;
-        let lowercase = address.to_ascii_lowercase();
-        let hash = Keccak256::digest(lowercase.as_bytes());
-        for (index, character) in address.bytes().enumerate() {
-            if character.is_ascii_alphabetic() {
-                let hash_nibble = if index % 2 == 0 {
-                    hash[index / 2] >> 4
-                } else {
-                    hash[index / 2] & 0x0f
-                };
-                if character.is_ascii_uppercase() != (hash_nibble >= 8) {
-                    return None;
-                }
-            }
-        }
-
-        Some(Self(bytes))
-    }
-}
-
-/// Converts any valid 40-hex-character `0x`/`0X` EVM address to its EIP-55 checksummed form.
-pub fn to_checksum_address(value: &str) -> Option<String> {
-    let hex_part = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))?;
-    if hex_part.len() != 40 || hex::decode(hex_part).is_err() {
-        return None;
-    }
-
-    let lowercase = hex_part.to_ascii_lowercase();
-    let hash = Keccak256::digest(lowercase.as_bytes());
-    let mut out = String::with_capacity(42);
-    out.push_str("0x");
-    for (index, ch) in lowercase.bytes().enumerate() {
+fn eip55_checksum_hex(lowercase_hex: &str) -> String {
+    let hash = Keccak256::digest(lowercase_hex.as_bytes());
+    let mut out = String::with_capacity(lowercase_hex.len());
+    for (index, ch) in lowercase_hex.bytes().enumerate() {
         if ch.is_ascii_alphabetic() {
             let hash_nibble = if index % 2 == 0 {
                 hash[index / 2] >> 4
@@ -60,7 +23,40 @@ pub fn to_checksum_address(value: &str) -> Option<String> {
             out.push(ch as char);
         }
     }
-    Some(out)
+    out
+}
+
+impl EvmAddress {
+    pub fn parse_checksummed(value: &str) -> Option<Self> {
+        let address = value.strip_prefix("0x")?;
+        if address.len() != 40 {
+            return None;
+        }
+
+        let bytes: [u8; 20] = hex::decode(address).ok()?.try_into().ok()?;
+        if address != eip55_checksum_hex(&address.to_ascii_lowercase()) {
+            return None;
+        }
+
+        Some(Self(bytes))
+    }
+}
+
+/// Converts any valid 40-hex-character EVM address (with or without `0x`/`0X` prefix)
+/// to its EIP-55 checksummed `0x`-prefixed form.
+pub fn to_checksum_address(value: &str) -> Option<String> {
+    let hex_part = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if hex_part.len() != 40 || hex::decode(hex_part).is_err() {
+        return None;
+    }
+
+    Some(format!(
+        "0x{}",
+        eip55_checksum_hex(&hex_part.to_ascii_lowercase())
+    ))
 }
 
 /// Checks whether `address` is a valid base58-encoded 32-byte Solana address.
@@ -347,7 +343,10 @@ mod tests {
             Some("0x6B175474E89094C44Da98b954EedeAC495271d0F")
         );
         assert_eq!(to_checksum_address("0xInvalid"), None);
-        assert_eq!(to_checksum_address("6b175474e89094c44da98b954eedeac495271d0f"), None);
+        assert_eq!(
+            to_checksum_address("6b175474e89094c44da98b954eedeac495271d0f").as_deref(),
+            Some("0x6B175474E89094C44Da98b954EedeAC495271d0F")
+        );
     }
 
     #[test]
@@ -355,9 +354,7 @@ mod tests {
         assert!(is_valid_solana_address(
             "So11111111111111111111111111111111111111112"
         ));
-        assert!(is_valid_solana_address(
-            "11111111111111111111111111111111"
-        ));
+        assert!(is_valid_solana_address("11111111111111111111111111111111"));
         assert!(!is_valid_solana_address("short"));
         assert!(!is_valid_solana_address("0OIl"));
         assert!(!is_valid_solana_address(""));

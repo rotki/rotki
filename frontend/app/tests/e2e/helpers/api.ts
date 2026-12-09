@@ -352,19 +352,21 @@ export async function apiSearchAssetsBySymbol(
   request: APIRequestContext,
   symbol: string,
   limit: number = 5,
+  ignoredAssetsHandling: 'none' | 'exclude' | 'show_only' = 'none',
 ): Promise<string[]> {
-  const response = await request.post(`${colibriUrl}/assets/search/levenshtein`, {
+  const response = await request.post(`${colibriUrl}/assets/all`, {
     failOnStatusCode: false,
     data: {
-      value: symbol,
+      symbol,
       limit,
+      ignored_assets_handling: ignoredAssetsHandling,
     },
   });
 
   if (response.ok()) {
     const body = await response.json();
-    if (Array.isArray(body.result)) {
-      return body.result.map((asset: { identifier: string }) => asset.identifier);
+    if (Array.isArray(body.result?.entries)) {
+      return body.result.entries.map((asset: { identifier: string }) => asset.identifier);
     }
   }
   return [];
@@ -372,7 +374,7 @@ export async function apiSearchAssetsBySymbol(
 
 /**
  * Ensures assets matching the given symbols are NOT ignored.
- * Searches by symbol, finds the identifiers, and removes them from ignored list if present.
+ * Searches ignored assets by symbol and removes matching identifiers from the ignored list.
  */
 export async function apiEnsureSymbolsNotIgnored(
   request: APIRequestContext,
@@ -384,16 +386,15 @@ export async function apiEnsureSymbolsNotIgnored(
     return; // Nothing is ignored, nothing to do
   }
 
-  // Find identifiers for each symbol (search with higher limit to catch all variants)
-  const identifiersToCheck: string[] = [];
+  const identifiersToRemove = new Set<string>();
   for (const symbol of symbols) {
-    const identifiers = await apiSearchAssetsBySymbol(request, symbol, 10);
-    identifiersToCheck.push(...identifiers);
+    const identifiers = await apiSearchAssetsBySymbol(request, symbol, 10, 'show_only');
+    for (const id of identifiers) {
+      identifiersToRemove.add(id);
+    }
   }
 
-  const toRemove = identifiersToCheck.filter(id => ignoredAssets.includes(id));
-
-  if (toRemove.length > 0) {
-    await apiRemoveIgnoredAssets(request, toRemove);
+  if (identifiersToRemove.size > 0) {
+    await apiRemoveIgnoredAssets(request, [...identifiersToRemove]);
   }
 }

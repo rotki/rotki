@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer};
+use std::collections::HashSet;
 
 fn deserialize_empty_as_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
@@ -15,6 +16,16 @@ pub enum IgnoredAssetsHandling {
     None,
     Exclude,
     ShowOnly,
+}
+
+impl IgnoredAssetsHandling {
+    pub fn keeps(self, id: &str, ignored: &HashSet<String>) -> bool {
+        match self {
+            IgnoredAssetsHandling::None => true,
+            IgnoredAssetsHandling::Exclude => !ignored.contains(id),
+            IgnoredAssetsHandling::ShowOnly => ignored.contains(id),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
