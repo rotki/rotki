@@ -19,6 +19,8 @@ export interface SnapshotRateStatus {
   readonly unavailable: number;
   /** The last rate request hit a rate limit, so fetching waits longer before trying again. */
   readonly rateLimited: boolean;
+  /** The window is in the background, so the pending rates wait for it to have focus again. */
+  readonly paused: boolean;
 }
 
 interface UseSnapshotRateStatusReturn {
@@ -37,7 +39,7 @@ interface UseSnapshotRateStatusReturn {
 export function useSnapshotRateStatus(): UseSnapshotRateStatusReturn {
   const { netValue, snapshotRates } = storeToRefs(useStatisticsStore());
   const { failedDailyPrices, resolvedFailedDailyPrices } = useHistoricPriceCache();
-  const { givenUpDays, rateLimited } = usePriceBackfill();
+  const { givenUpDays, inBackground, rateLimited } = usePriceBackfill();
   const currencySymbol = useSetting('currencySymbol');
 
   /**
@@ -72,7 +74,7 @@ export function useSnapshotRateStatus(): UseSnapshotRateStatusReturn {
           pending += 1;
       }
     }
-    return { pending, rateLimited: get(rateLimited), unavailable };
+    return { paused: get(inBackground), pending, rateLimited: get(rateLimited), unavailable };
   });
 
   return { status };

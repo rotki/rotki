@@ -32,6 +32,12 @@ const canAddRates = computed<boolean>(() => get(failedDailyPrices)[CURRENCY_USD]
       {{ t('net_value_rate_status.rate_limited') }}
     </p>
     <p
+      v-else-if="status.pending > 0 && status.paused"
+      data-testid="net-value-rate-status-paused"
+    >
+      {{ t('net_value_rate_status.paused', { count: status.pending }, status.pending) }}
+    </p>
+    <p
       v-else-if="status.pending > 0"
       data-testid="net-value-rate-status-pending"
     >

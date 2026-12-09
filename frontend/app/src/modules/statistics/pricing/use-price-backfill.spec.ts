@@ -424,12 +424,18 @@ describe('modules/statistics/pricing/use-price-backfill', () => {
 
   it('should pause while the window is unfocused and resume when it comes back', async () => {
     set(focused, false);
-    withSetup(() => usePriceBackfill().register('rates', demand()));
+    const { result } = withSetup(() => {
+      const backfill = usePriceBackfill();
+      backfill.register('rates', demand());
+      return backfill;
+    });
     await vi.advanceTimersByTimeAsync(REQUEST_DELAY_MS);
     expect(queryHistoricalAssetPrices).not.toHaveBeenCalled();
+    expect(get(result.inBackground)).toBe(true);
 
     set(focused, true);
     await vi.advanceTimersByTimeAsync(0);
     expect(queryHistoricalAssetPrices).toHaveBeenCalledOnce();
+    expect(get(result.inBackground)).toBe(false);
   });
 });

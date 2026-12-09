@@ -35,6 +35,8 @@ interface UsePriceBackfillReturn {
   readonly register: (id: string, demand: MaybeRefOrGetter<BackfillDemand | undefined>) => void;
   /** An oracle rate limited the last request, so the next one waits longer. */
   readonly rateLimited: Readonly<Ref<boolean>>;
+  /** The window is in the background, so no request goes out until it has focus again. */
+  readonly inBackground: Readonly<Ref<boolean>>;
   /** The days of an asset the backfill stopped asking for because they stayed unreachable. Reactive. */
   readonly givenUpDays: (asset: string) => ReadonlySet<number>;
 }
@@ -232,8 +234,11 @@ export const usePriceBackfill = createSharedComposable((): UsePriceBackfillRetur
   onSessionCleared('price-backfill', reset);
   watch([canRun, demandValues], wake);
 
+  const inBackground = computed<boolean>(() => !get(focused));
+
   return {
     givenUpDays,
+    inBackground,
     rateLimited: readonly(rateLimited),
     register,
   };
