@@ -1,5 +1,7 @@
+import json
 import os
 import warnings as test_warnings
+from base64 import b64decode
 from collections import defaultdict
 from http import HTTPStatus
 from unittest.mock import call, patch
@@ -10,7 +12,7 @@ import requests
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_GUSD, A_LINK, A_USD
+from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH, A_GUSD, A_LINK, A_USD, A_USDC
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, UnprocessableTradePair
@@ -411,6 +413,170 @@ def test_gemini_query_deposits_withdrawals(sandbox_gemini):
     )]
     # The deposits should be returned with the oldest first (so given list is reversed)
     assert movements == expected_movements[::-1]
+
+
+@pytest.mark.parametrize('db_settings', [{'query_retry_limit': 3}])
+def test_gemini_v2_transfers(sandbox_gemini):
+    """Test that transfers are queried from the v2 endpoint with the v2 parameters
+    and that v2-only transfer types and withdrawal fees are handled.
+
+    Regression test for https://github.com/rotki/rotki/issues/13697
+    """
+    # v2 returns the most recent entry first
+    transfers = [{
+        'type': 'Withdrawal',
+        'status': 'Complete',
+        'timestampms': 1772818620354,
+        'eid': 368598436530,
+        'currency': 'USDC',
+        'amount': '0.01',
+        'network': 'ethereum',
+        'feeAmount': '0.118856',
+        'feeCurrency': 'USDC',
+        'txHash': '714a15c4fd2d37629d27e56a63aaec5f91e0053dde3eb357be71663c1197b391',
+        'destination': '0x83cFb8C13f06716b449E5D24F5b4cc6Cc64a189A',
+        'withdrawalId': '69ab0b0f-3c76-433d-84a5-c8bcc6718411',
+    }, {
+        'type': 'AdminCredit',
+        'status': 'Complete',
+        'timestampms': 1772034480500,
+        'eid': 368474658615,
+        'currency': 'ETH',
+        'amount': '0.5',
+        'purpose': 'reimbursement',
+    }, {
+        'type': 'AdminDebit',
+        'status': 'Complete',
+        'timestampms': 1772034480391,
+        'eid': 368474658614,
+        'currency': 'ETH',
+        'amount': '1',
+        'purpose': 'compliance hold',
+    }, {
+        'type': 'Deposit',
+        'status': 'Advanced',
+        'timestampms': 1771990797452,
+        'eid': 309356152,
+        'currency': 'USD',
+        'amount': '100',
+        'method': 'ACH',
+    }]
+    requests_seen = []
+
+    def mock_request(method, url, *args, **kwargs):
+        requests_seen.append((method, url, kwargs))
+        return MockResponse(200, json.dumps(transfers))
+
+    with patch.object(sandbox_gemini.session, 'request', side_effect=mock_request):
+        movements = sandbox_gemini._query_asset_movements(
+            start_ts=Timestamp(0),
+            end_ts=Timestamp(2000000000),
+        )
+
+    assert len(requests_seen) == 1
+    method, url, kwargs = requests_seen[0]
+    assert method == 'post'
+    assert url == f'{sandbox_gemini.base_uri}/v2/transfers'
+    payload = json.loads(b64decode(kwargs['headers']['X-GEMINI-PAYLOAD']))
+    assert payload['request'] == '/v2/transfers'
+    assert payload['limit_transfers'] == 50
+
+    assert len(movements) == 5
+    deposit, admin_debit, admin_credit, withdrawal, fee = movements
+    assert deposit.event_subtype == HistoryEventSubType.RECEIVE
+    assert deposit.asset == A_USD
+    assert deposit.amount == FVal('100')
+    assert deposit.group_identifier == create_group_identifier_from_unique_id(
+        location=LOCATION_GEMINI,
+        unique_id='309356152',
+    )
+
+    assert admin_debit.event_subtype == HistoryEventSubType.SPEND
+    assert admin_debit.asset == A_ETH
+    assert admin_debit.amount == FVal('1')
+    assert admin_debit.group_identifier == create_group_identifier_from_unique_id(
+        location=LOCATION_GEMINI,
+        unique_id='368474658614',
+    )
+
+    assert admin_credit.event_subtype == HistoryEventSubType.RECEIVE
+    assert admin_credit.asset == A_ETH
+    assert admin_credit.amount == FVal('0.5')
+    assert admin_credit.group_identifier == create_group_identifier_from_unique_id(
+        location=LOCATION_GEMINI,
+        unique_id='368474658615',
+    )
+
+    assert withdrawal.event_subtype == HistoryEventSubType.SPEND
+    assert withdrawal.asset == A_USDC
+    assert withdrawal.amount == FVal('0.01')
+    assert withdrawal.group_identifier == create_group_identifier_from_unique_id(
+        location=LOCATION_GEMINI,
+        unique_id='368598436530',
+    )
+
+    assert fee.event_subtype == HistoryEventSubType.FEE
+    assert fee.asset == withdrawal.asset
+    assert fee.amount == FVal('0.118856')
+    assert fee.group_identifier == withdrawal.group_identifier
+
+
+def test_gemini_v2_transfers_pagination(sandbox_gemini):
+    """Test that a multi-page transfers query stays strictly oldest-first and that
+    the end_ts cutoff only drops entries past it instead of whole pages.
+
+    Regression test for the pagination bug reported in
+    https://github.com/rotki/rotki/pull/13805
+    """
+    limit = 50  # the transfers pagination limit set in _get_paginated_query
+
+    def make_page(first_ts_ms: int, count: int) -> list[dict]:
+        # Gemini returns the most recent entry of a page first
+        return [{
+            'type': 'Deposit',
+            'status': 'Complete',
+            'timestampms': first_ts_ms - i * 100,
+            'eid': first_ts_ms - i * 100,
+            'currency': 'USD',
+            'amount': '1',
+        } for i in range(count)]
+
+    pages = {
+        0: make_page(5900, limit),
+        5901: make_page(10900, limit),
+        10901: make_page(11900, 10),
+    }
+    api_calls = []
+
+    def mock_private_api_query(*, endpoint: str, options: dict | None = None) -> list[dict]:
+        assert options is not None
+        api_calls.append((endpoint, dict(options)))
+        return pages[options['timestamp']]
+
+    with patch.object(sandbox_gemini, '_private_api_query', side_effect=mock_private_api_query):
+        result = sandbox_gemini._get_paginated_query(
+            endpoint='transfers',
+            start_ts=Timestamp(0),
+            end_ts=Timestamp(7),  # falls inside the second page
+        )
+
+    assert [call[0] for call in api_calls] == ['transfers'] * 2
+    assert api_calls[0][1]['timestamp'] == Timestamp(0)
+    assert api_calls[1][1]['timestamp'] == 5901
+    # page 1 (1000-5900ms) plus the entries of page 2 up to end_ts (6000-7000ms);
+    # the loop stops after page 2 since its newest entry is past end_ts
+    assert [entry['timestampms'] for entry in result] == list(range(1000, 7001, 100))
+
+    api_calls.clear()
+    with patch.object(sandbox_gemini, '_private_api_query', side_effect=mock_private_api_query):
+        result = sandbox_gemini._get_paginated_query(
+            endpoint='transfers',
+            start_ts=Timestamp(0),
+            end_ts=Timestamp(20),
+        )
+
+    assert len(api_calls) == 3
+    assert [entry['timestampms'] for entry in result] == list(range(1000, 11901, 100))
 
 
 def test_gemini_credit_card_reward(sandbox_gemini):
