@@ -29,6 +29,7 @@ from rotkehlchen.api.websockets.typedefs import (
     UserMessageRecord,
     WSMessageType,
 )
+from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants import ROTKEHLCHEN_SERVER_TIMEOUT
 from rotkehlchen.constants.limits import FREE_HISTORY_EVENTS_LIMIT
 from rotkehlchen.constants.timing import ROTKEHLCHEN_SERVER_BACKUP_TIMEOUT
@@ -173,8 +174,27 @@ KNOWN_STATUS_CODES: Final = (
     HTTPStatus.CREATED,
 )
 NEST_API_ENDPOINTS: Final = ('backup', 'backup/range', 'devices', 'limits')
-UPLOAD_CHUNK_SIZE: Final = 10_000_000  # 10 MB
+UPLOAD_CHUNK_SIZE: Final = 10_000_000  # 10 MB, the size an upload starts with
+# The proxy buffers a whole chunk before nest sees it, so a chunk cut off by a timeout leaves
+# nothing to resume from. A cut off chunk is sent again at half the size, down to this one.
+MIN_UPLOAD_CHUNK_SIZE: Final = 1_000_000  # 1 MB
+# Statuses of a chunk cut off before it arrived: 408 and the 499 the proxy answers with when
+# its read timeout ends a slow upload. They are retried like a dropped connection.
+CUT_OFF_STATUS_CODES: Final = (HTTPStatus.REQUEST_TIMEOUT, 499)
+# Requests one upload may make beyond twice the chunks it needs at MIN_UPLOAD_CHUNK_SIZE, so
+# that a server whose answers move the offset back and forth can't keep it going forever
+UPLOAD_EXTRA_REQUESTS: Final = 10
+# Immediate retries of a chunk the server refused for a reason other than the ones below
 MAX_UPLOAD_CHUNK_RETRIES: Final = 1
+# Seconds to wait before each retry of a chunk that failed in a way waiting can fix: a dropped
+# connection, a timeout, a 408, a 499, a 5xx or a 429. Its length is how many such retries a
+# chunk gets. Retries that shrink a cut off chunk don't count towards it.
+UPLOAD_CHUNK_RETRY_DELAYS: Final = (2, 5, 10)
+# The longest Retry-After of a 429 that is honoured, so a bad header can't stall the upload
+MAX_UPLOAD_RETRY_AFTER: Final = 60
+# The error_code of the 416 nest sends when a chunk does not start where the upload it holds
+# ends. Its body says in expected_start how many bytes the server has.
+RANGE_MISMATCH_ERROR_CODE: Final = 'range_mismatch'
 # Sent with every backup upload and download. The server stores the compression value as is
 # and only serves a backup in a format newer than zlib to clients that send the header.
 BACKUP_COMPRESSION: Final = 'rkpbak1'
@@ -285,6 +305,58 @@ def _is_backup_size_limit_rejection(response: requests.Response) -> bool:
     """Whether the server refused an upload because the backup exceeds the tier's size. Nest
     answers that with the same 400 as other bad requests, so only the error_code tells."""
     return _extract_error_code(response) == BACKUP_SIZE_LIMIT_ERROR_CODE
+
+
+def _range_mismatch_resume(
+        response: requests.Response,
+        total_size: int,
+) -> tuple[int, str | int | None] | None:
+    """The offset to continue a chunked upload from, and the upload_id it belongs to, when
+    nest answers a chunk with a 416 that says how many bytes of the upload it holds.
+
+    None when the response is not such a 416, which includes every 416 of nest versions
+    that do not report expected_start, or when the offset is outside the backup."""
+    if response.status_code != HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE:
+        return None
+
+    try:
+        body = jsonloads_dict(response.text)
+    except JSONDecodeError:
+        return None
+
+    expected_start = body.get('expected_start')
+    if (
+        body.get('error_code') != RANGE_MISMATCH_ERROR_CODE or
+        type(expected_start) is not int or  # bool is an int subclass, so no isinstance
+        not 0 <= expected_start < total_size
+    ):
+        return None
+
+    upload_id = body.get('upload_id')
+    return expected_start, upload_id if isinstance(upload_id, (str, int)) else None
+
+
+def _is_backup_stored(response: requests.Response) -> bool:
+    """Whether a 200 to a backup chunk is nest saying it holds the whole backup. Nest answers
+    with a json object, so a page such as a captive portal's is not, and neither is a body
+    that reports a failure."""
+    try:
+        body = jsonloads_dict(response.text)
+    except JSONDecodeError:
+        return False
+
+    return body.get('success') is not False and 'error' not in body
+
+
+def _retry_after_seconds(response: requests.Response) -> float | None:
+    """The seconds a 429 asks to wait in its Retry-After header, capped at
+    MAX_UPLOAD_RETRY_AFTER. None when the header is missing or not a number of seconds."""
+    try:
+        seconds = float(response.headers.get('Retry-After', ''))
+    except ValueError:
+        return None
+
+    return min(seconds, MAX_UPLOAD_RETRY_AFTER) if seconds >= 0 else None  # False for nan
 
 
 def _get_rotki_base_url() -> str:
@@ -955,24 +1027,44 @@ class Premium:
     ) -> None:
         """Uploads data to the server. We upload the encrypted database in chunks via an http form.
 
+        A chunk that fails in a way waiting can fix (a dropped connection, a timeout, a 408,
+        a 499, a 5xx or a 429) is sent again with the same upload_id, after the delays of
+        UPLOAD_CHUNK_RETRY_DELAYS. A chunk cut off before it arrived is sent again at half the
+        size, down to MIN_UPLOAD_CHUNK_SIZE, and the rest of the upload keeps the smaller size.
+        A 416 range mismatch that says how many bytes the server holds continues the upload
+        from there. Every attempt is signed again, as nest refuses a reused nonce.
+
         May raise:
         - RemoteError if there are problems reaching the server or if
         there is an error returned by the server
         - PremiumAuthenticationError if the given key is rejected by the Rotkehlchen server
         - BackupTooLargeError if the server refuses the backup for exceeding the tier's size
         """
-        total_size, upload_id = len(data_blob), None
-        chunk_count = (total_size + UPLOAD_CHUNK_SIZE - 1) // UPLOAD_CHUNK_SIZE
-        for chunk_idx, offset in enumerate(range(0, total_size, UPLOAD_CHUNK_SIZE)):
-            chunk_end = min(offset + UPLOAD_CHUNK_SIZE, total_size)
-            self.msg_aggregator.add_message(
-                message_type=WSMessageType.DATABASE_UPLOAD_PROGRESS,
-                data={
-                    'type': str(DBUploadStatusStep.UPLOADING),
-                    'current_chunk': chunk_idx + 1,
-                    'total_chunks': chunk_count,
-                },
-            )
+        total_size, upload_id, chunk_size = len(data_blob), None, UPLOAD_CHUNK_SIZE
+        max_requests = 2 * -(-total_size // MIN_UPLOAD_CHUNK_SIZE) + UPLOAD_EXTRA_REQUESTS
+        offset = failed_attempts = refused_attempts = sent_requests = done_chunks = 0
+        reported_range: tuple[int, int] | None = None
+        while offset < total_size:
+            if sent_requests == max_requests:
+                log.error('Gave up on the backup upload after too many requests', offset=offset)
+                raise RemoteError(
+                    'Could not upload database backup: the rotki server did not accept it '
+                    f'after {sent_requests} requests',
+                    cause=FailureCause.REMOTE_REJECTED,
+                )
+
+            chunk_end = min(offset + chunk_size, total_size)
+            if (offset, chunk_end) != reported_range:  # once per range, not per attempt
+                reported_range = (offset, chunk_end)
+                self.msg_aggregator.add_message(
+                    message_type=WSMessageType.DATABASE_UPLOAD_PROGRESS,
+                    data={
+                        'type': str(DBUploadStatusStep.UPLOADING),
+                        'current_chunk': done_chunks + 1,
+                        # a smaller chunk size or a resume changes how many are left
+                        'total_chunks': done_chunks + -(-(total_size - offset) // chunk_size),
+                    },
+                )
 
             form_kwargs: Any = {
                 'file_hash': our_hash,
@@ -983,57 +1075,189 @@ class Premium:
             if upload_id is not None:  # add upload_id if present
                 form_kwargs['upload_id'] = upload_id
 
-            retry_count, is_last_chunk = 0, (chunk_end == total_size)
+            is_last_chunk = chunk_end == total_size
             # requests only takes bytes, and a memoryview slice copies the chunk just once
             chunk = memoryview(data_blob)[offset:chunk_end].tobytes()
-            while True:
-                try:
-                    response = self.session.post(
-                        self.rotki_nest + 'backup/range',
-                        files={'chunk_data': ('chunk', chunk)},
-                        data=self.sign(method='backup/range', **form_kwargs),
-                        headers={
-                            'Content-Range': f'bytes {offset}-{chunk_end - 1}/{total_size}',
-                            **BACKUP_FORMAT_HEADERS,
-                        },
-                        timeout=ROTKEHLCHEN_SERVER_BACKUP_TIMEOUT,
-                    )
-                except requests.exceptions.RequestException as e:
-                    log.error(msg := f'Could not connect to rotki server due to {e!s}')
-                    raise RemoteError(msg, cause=FailureCause.NETWORK) from e
+            sent_requests += 1
+            response: requests.Response | None = None
+            request_error: requests.exceptions.RequestException | None = None
+            try:
+                response = self.session.post(
+                    self.rotki_nest + 'backup/range',
+                    files={'chunk_data': ('chunk', chunk)},
+                    data=self.sign(method='backup/range', **form_kwargs),
+                    headers={
+                        'Content-Range': f'bytes {offset}-{chunk_end - 1}/{total_size}',
+                        **BACKUP_FORMAT_HEADERS,
+                    },
+                    timeout=ROTKEHLCHEN_SERVER_BACKUP_TIMEOUT,
+                )
+            except requests.exceptions.RequestException as e:
+                request_error = e
 
-                expected_status = HTTPStatus.OK if is_last_chunk else HTTPStatus.PARTIAL_CONTENT
-                if response.status_code != expected_status:
-                    if _is_backup_size_limit_rejection(response):  # retrying can't make it fit
-                        log.error(
-                            'rotki server refused the backup for exceeding the tier size limit',
-                            status_code=response.status_code,
-                            response=response.text,
-                        )
-                        raise BackupTooLargeError(
-                            'The rotki server refused the backup because it is bigger than '
-                            'your plan allows.',
-                        )
-
-                    if response.status_code != HTTPStatus.REQUEST_ENTITY_TOO_LARGE and retry_count < MAX_UPLOAD_CHUNK_RETRIES:  # noqa: E501
-                        retry_count += 1
-                        continue  # retry chunk upload
-
-                    _process_dict_response(
-                        response=response,
-                        status_codes=(expected_status,),
-                        user_msg='Size limit reached' if response.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE else f'Could not upload database backup due to: {_extract_error_msg(response)}',  # noqa: E501
-                    )
+            if response is not None and response.status_code == HTTPStatus.OK:
+                # Nest answers 200 only once it holds the whole backup. A chunk that is not
+                # the last gets it when the last one was stored but its answer was lost, and
+                # the retry of that chunk was made smaller after the cut off. The body tells
+                # it apart from a 200 of something else, such as a captive portal.
+                if _is_backup_stored(response):
                     return
 
-                break  # chunk upload was successful, leave retry loop.
+                log.error(
+                    'Got a 200 that is not from the rotki server during the backup upload',
+                    offset=offset,
+                    response=response.text,
+                )
+                raise RemoteError(
+                    'Could not upload database backup: got an unexpected answer instead of '
+                    "the rotki server's. Check that nothing on the network intercepts it",
+                    cause=FailureCause.BAD_DATA,
+                )
 
-            if not is_last_chunk and upload_id is None:
-                try:  # Get upload_id from response for subsequent chunks
-                    upload_id = response.json()['upload_id']
-                except (json.JSONDecodeError, KeyError) as e:
-                    log.error(msg := f'Invalid response from server during chunked upload: {e!s}')
-                    raise RemoteError(msg, cause=FailureCause.BAD_DATA) from e
+            expected_status = HTTPStatus.OK if is_last_chunk else HTTPStatus.PARTIAL_CONTENT
+            if response is not None and response.status_code == expected_status:
+                if not is_last_chunk and upload_id is None:
+                    try:  # Get upload_id from response for subsequent chunks
+                        upload_id = response.json()['upload_id']
+                    except (json.JSONDecodeError, KeyError) as e:
+                        log.error(msg := f'Invalid response from server during chunked upload: {e!s}')  # noqa: E501
+                        raise RemoteError(msg, cause=FailureCause.BAD_DATA) from e
+
+                offset, done_chunks = chunk_end, done_chunks + 1
+                failed_attempts = refused_attempts = 0
+                continue
+
+            if response is not None and _is_backup_size_limit_rejection(response):
+                log.error(  # retrying can't make it fit
+                    'rotki server refused the backup for exceeding the tier size limit',
+                    status_code=response.status_code,
+                    response=response.text,
+                )
+                raise BackupTooLargeError(
+                    'The rotki server refused the backup because it is bigger than '
+                    'your plan allows.',
+                )
+
+            if (
+                response is not None and
+                (resume := _range_mismatch_resume(response, total_size)) is not None
+            ):
+                expected_start, server_upload_id = resume
+                # str() as one body may send the id as a number and the other as a string
+                if (
+                    server_upload_id is not None and upload_id is not None and
+                    str(upload_id) != str(server_upload_id)
+                ):
+                    log.warning(  # not the upload we sent to, so start a new one
+                        'rotki server named another upload in a range mismatch. Restarting',
+                        upload_id=upload_id,
+                        server_upload_id=server_upload_id,
+                    )
+                    offset, upload_id, done_chunks = 0, None, 0
+                    failed_attempts = refused_attempts = 0
+                    continue
+
+                if 0 < expected_start < offset:
+                    log.error(
+                        'rotki server lost part of the backup upload it had accepted',
+                        offset=offset,
+                        expected_start=expected_start,
+                    )
+                    raise RemoteError(
+                        'Could not upload database backup: the rotki server reported less '
+                        'of the upload than it had already accepted',
+                        cause=FailureCause.BAD_DATA,
+                    )
+
+                if upload_id is None:
+                    upload_id = server_upload_id
+                progressed = expected_start > offset  # the server got more than we knew
+                # A server that keeps asking for what we sent uses up the attempts, so it
+                # can't loop forever. Without an upload_id only a new upload can start.
+                if (upload_id is not None or expected_start == 0) and (
+                    progressed or failed_attempts < len(UPLOAD_CHUNK_RETRY_DELAYS)
+                ):
+                    log.info(
+                        'Resuming backup upload from where the server says it stopped',
+                        offset=offset,
+                        expected_start=expected_start,
+                    )
+                    if progressed:
+                        failed_attempts = refused_attempts = 0
+                    else:
+                        cancellable_sleep(UPLOAD_CHUNK_RETRY_DELAYS[failed_attempts])
+                        failed_attempts += 1
+
+                    if expected_start == 0:
+                        done_chunks = 0
+                    offset = expected_start
+                    continue
+
+                refused_attempts = MAX_UPLOAD_CHUNK_RETRIES  # its retries are used up, fail
+
+            status_code = None if response is None else response.status_code
+            # Only a request that ran out of time while it was being sent shrinks the chunk.
+            # A refused connection, a DNS failure or a lost answer is not about its size.
+            cut_off = status_code in CUT_OFF_STATUS_CODES or (
+                isinstance(request_error, requests.exceptions.Timeout) and
+                not isinstance(request_error, requests.exceptions.ConnectTimeout)
+            )
+            if response is None or cut_off or status_code == HTTPStatus.TOO_MANY_REQUESTS or (
+                status_code is not None and status_code >= HTTPStatus.INTERNAL_SERVER_ERROR
+            ):
+                if failed_attempts < len(UPLOAD_CHUNK_RETRY_DELAYS):
+                    delay: float = UPLOAD_CHUNK_RETRY_DELAYS[failed_attempts]
+                    if (
+                        response is not None and
+                        status_code == HTTPStatus.TOO_MANY_REQUESTS and
+                        (retry_after := _retry_after_seconds(response)) is not None
+                    ):
+                        delay = retry_after
+                    if cut_off and chunk_end - offset > MIN_UPLOAD_CHUNK_SIZE:
+                        # a smaller chunk is a new try, so it keeps the attempts
+                        chunk_size = max((chunk_end - offset) // 2, MIN_UPLOAD_CHUNK_SIZE)
+                    else:
+                        failed_attempts += 1
+                    log.warning(
+                        'Backup chunk upload failed. Retrying',
+                        status_code=status_code,
+                        error=str(request_error) if response is None else response.text,
+                        offset=offset,
+                        delay=delay,
+                        chunk_size=chunk_size,
+                    )
+                    cancellable_sleep(delay)
+                    continue
+
+            elif (
+                status_code != HTTPStatus.REQUEST_ENTITY_TOO_LARGE and
+                refused_attempts < MAX_UPLOAD_CHUNK_RETRIES
+            ):
+                refused_attempts += 1
+                continue
+
+            if response is None:
+                log.error(msg := f'Could not connect to rotki server due to {request_error!s}')
+                raise RemoteError(msg, cause=FailureCause.NETWORK) from request_error
+
+            if cut_off:
+                log.error(
+                    'The rotki server kept cutting off the backup upload',
+                    status_code=response.status_code,
+                    chunk_size=chunk_end - offset,
+                )
+                raise RemoteError(
+                    'Could not upload database backup: the connection to the rotki server is '
+                    'too slow to send it in time',
+                    cause=FailureCause.NETWORK,
+                )
+
+            _process_dict_response(
+                response=response,
+                status_codes=(expected_status,),
+                user_msg='Size limit reached' if response.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE else f'Could not upload database backup due to: {_extract_error_msg(response)}',  # noqa: E501
+            )
+            return
 
     def pull_data(self) -> bytes | None:
         """Pulls data from the server and returns the binary file with the database encrypted
