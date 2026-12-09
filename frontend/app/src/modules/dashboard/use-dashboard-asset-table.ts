@@ -9,8 +9,11 @@ import { useBalancePricesStore } from '@/modules/balances/use-balance-prices-sto
 import { useValuePending } from '@/modules/balances/value-pending';
 import { useDashboardAssetData } from '@/modules/dashboard/use-dashboard-asset-data';
 import { useDashboardAssetOperations } from '@/modules/dashboard/use-dashboard-asset-operations';
+import { useDashboardRefresh } from '@/modules/dashboard/use-dashboard-refresh';
 import { useDashboardStores } from '@/modules/dashboard/use-dashboard-stores';
 import { useDashboardTableConfig } from '@/modules/dashboard/use-dashboard-table-config';
+import { useHeldRowOrder } from '@/modules/dashboard/use-held-row-order';
+import { useNetWorthLoading } from '@/modules/dashboard/use-net-worth-loading';
 import { fitsEveryLimit } from '@/modules/session/use-items-per-page';
 import { DashboardTableType } from '@/modules/settings/types/frontend-settings';
 
@@ -78,9 +81,23 @@ export function useDashboardAssetTable(options: UseDashboardAssetTableOptions): 
     percentageOfCurrentGroup,
     percentageOfTotalNetValue,
     modelSearch,
-    sorted,
+    sorted: liveSorted,
     total,
   } = useDashboardAssetData(balances, modelSort);
+
+  const netWorthLoading = useNetWorthLoading();
+  const { busy: refreshing } = useDashboardRefresh();
+
+  /**
+   * Rows keep their place while values are still landing, and take the sorted order once when the
+   * load ends. A sort or search from the user applies at once.
+   */
+  const sorted = useHeldRowOrder({
+    holding: () => get(netWorthLoading) || get(refreshing) || isTotalPending(get(liveSorted)),
+    key: row => row.asset,
+    resortOn: [modelSort, modelSearch],
+    rows: liveSorted,
+  });
 
   const { isRowExpandable, modelExpanded, redirectToManualBalance } = useDashboardAssetOperations(tableType);
 
@@ -111,7 +128,7 @@ export function useDashboardAssetTable(options: UseDashboardAssetTableOptions): 
     return get(prices)[asset]?.priceMissing === true;
   }
 
-  const totalPending = computed<boolean>(() => isTotalPending(get(sorted)));
+  const totalPending = computed<boolean>(() => isTotalPending(get(liveSorted)));
 
   const searchable = computed<boolean>(() => toValue(balances).length >= SEARCH_MIN_ROWS);
 

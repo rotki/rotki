@@ -5,6 +5,7 @@ import { createPinia, type Pinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type Component, computed, type ComputedRef, defineComponent, h, nextTick, ref, type VNode } from 'vue';
 import { useBalancePricesStore } from '@/modules/balances/use-balance-prices-store';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import DashboardAssetTable from '@/modules/dashboard/DashboardAssetTable.vue';
 import { DashboardTableType } from '@/modules/settings/types/frontend-settings';
 
@@ -132,6 +133,8 @@ describe('dashboardAssetTable', () => {
     setActivePinia(pinia);
     set(pendingAssets, new Set());
     set(tracksNothing, false);
+    // past the login load, so rows follow the live order unless a test holds them
+    useBalanceRefreshState().settleFirstLoad();
   });
 
   describe('the empty assets table', () => {
@@ -230,6 +233,27 @@ describe('dashboardAssetTable', () => {
   });
 
   describe('when the balances prop changes after mounting', () => {
+    const rowOrder = (): string[] => wrapper.findAll('[data-testid=row-value]').map(el => el.attributes('data-asset') ?? '');
+
+    it('should hold the row order while a price is pending, and re-sort once it lands', async () => {
+      set(pendingAssets, new Set(['DAI']));
+      wrapper = createWrapper([
+        createBalance('ETH', { value: bigNumberify(6) }),
+        createBalance('DAI', { value: bigNumberify(3) }),
+      ]);
+      expect(rowOrder()).toEqual(['ETH', 'DAI']);
+
+      await wrapper.setProps({ balances: [
+        createBalance('ETH', { value: bigNumberify(6) }),
+        createBalance('DAI', { value: bigNumberify(10) }),
+      ] });
+      expect(rowOrder()).toEqual(['ETH', 'DAI']);
+
+      set(pendingAssets, new Set());
+      await nextTick();
+      expect(rowOrder()).toEqual(['DAI', 'ETH']);
+    });
+
     it('should follow the new rows, offering search and a total once they grow past the threshold', async () => {
       wrapper = createWrapper([createBalance('ETH')]);
       expect(wrapper.find('[data-testid=search]').exists()).toBe(false);
