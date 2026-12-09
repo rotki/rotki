@@ -5,6 +5,7 @@ import { AssetFlag } from '@/modules/assets/types';
 import { useAssetManagementApi } from './use-asset-management-api';
 
 const backendUrl = process.env.VITE_BACKEND_URL;
+const colibriUrl = `${backendUrl}/colibri`;
 
 describe('composables/api/assets/management', () => {
   beforeEach(() => {
@@ -16,7 +17,7 @@ describe('composables/api/assets/management', () => {
       let capturedBody: DefaultBodyType = null;
 
       server.use(
-        http.post(`${backendUrl}/api/1/assets/all`, async ({ request }) => {
+        http.post(`${colibriUrl}/assets/all`, async ({ request }) => {
           capturedBody = await request.json();
           return HttpResponse.json({
             result: {
@@ -72,7 +73,7 @@ describe('composables/api/assets/management', () => {
       let capturedBody: DefaultBodyType = null;
 
       server.use(
-        http.post(`${backendUrl}/api/1/assets/all`, async ({ request }) => {
+        http.post(`${colibriUrl}/assets/all`, async ({ request }) => {
           capturedBody = await request.json();
           return HttpResponse.json({
             result: {
@@ -101,7 +102,7 @@ describe('composables/api/assets/management', () => {
       let capturedBody: DefaultBodyType = null;
 
       server.use(
-        http.post(`${backendUrl}/api/1/assets/all`, async ({ request }) => {
+        http.post(`${colibriUrl}/assets/all`, async ({ request }) => {
           capturedBody = await request.json();
           return HttpResponse.json({
             result: {
@@ -128,7 +129,7 @@ describe('composables/api/assets/management', () => {
 
     it('should throw error on failure', async () => {
       server.use(
-        http.post(`${backendUrl}/api/1/assets/all`, () =>
+        http.post(`${colibriUrl}/assets/all`, () =>
           HttpResponse.json({
             result: null,
             message: 'Failed to query assets',

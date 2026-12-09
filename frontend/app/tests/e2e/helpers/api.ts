@@ -353,7 +353,7 @@ export async function apiSearchAssetsBySymbol(
   symbol: string,
   limit: number = 5,
 ): Promise<string[]> {
-  const response = await request.post(`${backendUrl}/api/1/assets/search/levenshtein`, {
+  const response = await request.post(`${colibriUrl}/assets/search/levenshtein`, {
     failOnStatusCode: false,
     data: {
       value: symbol,
