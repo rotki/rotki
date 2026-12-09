@@ -21,8 +21,11 @@ import PercentageDisplay from '@/modules/shell/components/display/PercentageDisp
  * During a refresh the delta stays on screen and follows the total it describes, muted to the
  * secondary text colour until the load settles: a refresh that dips red halfway would otherwise
  * read as a real loss. Only the first load, with no total yet, shows a skeleton.
+ *
+ * A first load that starts from a complete cached total shows that total at once, muted as
+ * `provisional` until the load settles, so the last known value does not read as the current one.
  */
-const { approximate = false, balanceDelta, busy, loadingNetWorth, percentage } = defineProps<{
+const { approximate = false, balanceDelta, busy, loadingNetWorth, percentage, provisional = false } = defineProps<{
   balanceDelta: BigNumber;
   /** Part of the chart behind the delta rests on a stand-in rate, so the delta may still move. */
   approximate?: boolean;
@@ -32,6 +35,8 @@ const { approximate = false, balanceDelta, busy, loadingNetWorth, percentage } =
   loadingNetWorth: boolean;
   /** Any load is running, so the delta may still move: it is shown muted until the load settles. */
   busy: boolean;
+  /** The total is the cached one from the last session, shown while the first load runs. */
+  provisional?: boolean;
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
@@ -85,7 +90,9 @@ const balanceClass = computed<string>(() => {
       />
       <FiatDisplay
         v-else
-        class="text-[2rem] leading-12 sm:text-[3rem] sm:leading-16"
+        class="text-[2rem] leading-12 sm:text-[3rem] sm:leading-16 transition-colors"
+        :class="{ 'text-rui-text-secondary': provisional }"
+        :aria-busy="provisional"
         no-truncate
         :value="netWorth"
       />

@@ -2,6 +2,9 @@ import { runSpecWith } from '@test/utils/mocks/native-task';
 import { createPinia, setActivePinia } from 'pinia';
 import { hasTag } from 'plainfp/tagged';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createAccount } from '@/modules/accounts/create-account';
+import { useBlockchainAccountsStore } from '@/modules/accounts/use-blockchain-accounts-store';
+import { useBlockchainRefreshTimestampsStore } from '@/modules/balances/use-blockchain-refresh-timestamps-store';
 import { type ActivityId, ActivityKind, makeActivityId } from '@/modules/task-center/core/types';
 import { type NativeActivitySpec, useNativeTask } from '@/modules/task-center/use-native-task';
 import { useBalanceFetching } from './use-balance-fetching';
@@ -307,6 +310,37 @@ describe('useBalanceFetching', () => {
       await expect(refreshFromChain()).rejects.toThrow('chains failed');
 
       expect(queryBalancesAsync).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('fetchCached', () => {
+    /** Accounts land for each chain, with a refresh timestamp only where the chain had cached balances. */
+    function cacheChains(chains: Record<string, number | undefined>): void {
+      fetchAccounts.mockImplementationOnce(async () => {
+        for (const [chain, timestamp] of Object.entries(chains)) {
+          useBlockchainAccountsStore().updateAccounts(chain, [
+            createAccount({ address: '0x49ff149D649769033d43783E7456F626862CD160', label: null, tags: null }, chain),
+          ]);
+          if (timestamp !== undefined)
+            useBlockchainRefreshTimestampsStore().updateTimestamps({ [chain]: timestamp });
+        }
+      });
+    }
+
+    it('should report a complete cache when every chain with accounts had cached balances', async () => {
+      cacheChains({ eth: 1_700_000_000, optimism: 1_700_000_000 });
+
+      expect(await useBalanceFetching().fetchCached()).toBe(true);
+    });
+
+    it('should report an incomplete cache when a chain with accounts has no cached balances', async () => {
+      cacheChains({ eth: 1_700_000_000, optimism: undefined });
+
+      expect(await useBalanceFetching().fetchCached()).toBe(false);
+    });
+
+    it('should report an incomplete cache with no accounts at all', async () => {
+      expect(await useBalanceFetching().fetchCached()).toBe(false);
     });
   });
 });

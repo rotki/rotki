@@ -5,6 +5,7 @@ import { set } from '@vueuse/shared';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import OverallBalances from '@/modules/dashboard/OverallBalances.vue';
 import { useStatisticsStore } from '@/modules/statistics/use-statistics-store';
 
@@ -74,6 +75,7 @@ describe('overallBalances', () => {
 
   beforeEach(() => {
     setActivePinia(createPinia());
+    useBalanceRefreshState().settleFirstLoad();
     state.chart = undefined;
     state.loading = false;
     state.netWorthLoading = false;
@@ -119,6 +121,19 @@ describe('overallBalances', () => {
     expect(delta.classes()).not.toContain('text-rui-success!');
   });
 
+  it('should show a complete cached total muted while the first load runs', () => {
+    setActivePinia(createPinia());
+    state.netWorthLoading = false;
+    state.chart = { data: [bigNumberify('1000'), bigNumberify('1500.5')], snapshotCount: 1, times: [1, 2] };
+    wrapper = createWrapper();
+
+    const total = wrapper.get(netWorthSelector);
+    expect(total.text()).toBe('1500.5');
+    expect(total.attributes('aria-busy')).toBe('true');
+    expect(total.classes()).toContain('text-rui-text-secondary');
+    expect(wrapper.get(deltaSelector).attributes('aria-busy')).toBe('true');
+  });
+
   it('should show the net worth and the delta once everything settles', () => {
     state.chart = { data: [bigNumberify('1000'), bigNumberify('1500.5')], snapshotCount: 1, times: [1, 2] };
     wrapper = createWrapper();
@@ -130,6 +145,7 @@ describe('overallBalances', () => {
     const delta = wrapper.get(deltaSelector);
     expect(delta.attributes('aria-busy')).toBe('false');
     expect(delta.classes()).toContain('text-rui-success!');
+    expect(wrapper.get(netWorthSelector).attributes('aria-busy')).toBe('false');
   });
 
   it('should show no delta amount when there is no snapshot to compare with', async () => {

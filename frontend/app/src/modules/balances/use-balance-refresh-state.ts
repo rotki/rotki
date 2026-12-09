@@ -36,12 +36,17 @@ function removeChain(chains: Ref<Set<string>>, chain: string): void {
  * read from the database (manual balances, accounts, exchanges, banks), before any network query.
  * Until then an empty store says nothing about the portfolio, so "nothing tracked" and a zero total
  * wait on it. Accounts alone are not enough: they usually land before manual and exchange balances.
+ *
+ * `cachedLoadComplete` is decided once, as that latch flips: whether the database already held
+ * balances for every chain with accounts. Only then is the cached total the whole portfolio at its
+ * last known value, worth showing before the network query; otherwise it is a fraction that jumps.
  */
 export const useBalanceRefreshState = defineStore('balances/refresh-state', () => {
   const refreshingChains = ref<Set<string>>(new Set());
   const hydratingChains = ref<Set<string>>(new Set());
   const firstLoadSettled = ref<boolean>(false);
   const cachedLoadSettled = ref<boolean>(false);
+  const cachedLoadComplete = ref<boolean>(false);
   const appliedNetworkResults = new Map<string, number>();
 
   /**
@@ -100,7 +105,9 @@ export const useBalanceRefreshState = defineStore('balances/refresh-state', () =
     set(firstLoadSettled, true);
   };
 
-  const settleCachedLoad = (): void => {
+  /** @param complete - Whether every chain with accounts had cached balances. */
+  const settleCachedLoad = (complete = false): void => {
+    set(cachedLoadComplete, complete);
     set(cachedLoadSettled, true);
   };
 
@@ -111,10 +118,12 @@ export const useBalanceRefreshState = defineStore('balances/refresh-state', () =
     set(hydratingChains, new Set());
     set(firstLoadSettled, false);
     set(cachedLoadSettled, false);
+    set(cachedLoadComplete, false);
   };
 
   return {
     busyChains,
+    cachedLoadComplete,
     cachedLoadSettled,
     firstLoadSettled,
     hydratingChains,
