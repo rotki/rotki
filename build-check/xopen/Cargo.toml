@@ -1,0 +1,12 @@
+# Throwaway: checks that databases encrypted by rotki's Python sqlcipher and by
+# colibri's rusqlite build open on the other side. Not for merging.
+[package]
+name = "xopen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rusqlite = { version = "=0.42.0", features = ["bundled", "bundled-sqlcipher-vendored-openssl"] }
+
+[workspace]

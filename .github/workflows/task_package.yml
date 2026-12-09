@@ -172,6 +172,46 @@ jobs:
           name: package-frontend
           path: frontend/app/dist
 
+      # Throwaway check, not for merging: build OpenSSL the way rotki-pysqlcipher3 does (trimmed,
+      # static, from its pinned Conan recipe) and have colibri link it instead of openssl-src.
+      - name: 'Throwaway: build the trimmed OpenSSL from pysqlcipher3'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          git clone -q --depth 1 --branch v2026.12.1 https://github.com/rotki/pysqlcipher3 "${RUNNER_TEMP}/pysqlcipher3"
+          cd "${RUNNER_TEMP}/pysqlcipher3"
+          export CONAN_HOME="${RUNNER_TEMP}/conan-home"
+          conan=(uvx --from conan==2.35.0 conan)
+          "${conan[@]}" profile detect --name rotki --force
+          options=(-o 'openssl/*:no_autoload_config=True')
+          case "${RUNNER_OS}" in
+            Windows)
+              settings=(-s os=Windows -s arch=x86_64)
+              options+=(-o 'openssl/*:openssldir=C:/Program Files/Common Files/SSL' -o 'openssl/*:no_filenames=True')
+              ;;
+            macOS)
+              conan_arch=x86_64
+              if [[ "${ARCH}" == arm64 ]]; then conan_arch=armv8; fi
+              settings=(-s os=Macos -s os.version=11.0 -s compiler=apple-clang -s compiler.libcxx=libc++ -s "arch=${conan_arch}")
+              options+=(-o 'openssl/*:openssldir=/usr/local/ssl')
+              ;;
+            *)
+              settings=(-s os=Linux -s arch=x86_64)
+              ;;
+          esac
+          start=$(date +%s)
+          "${conan[@]}" install -pr:a rotki "${settings[@]}" -b missing "${options[@]}" --lockfile=conan.lock -of out --deployer=direct_deploy .
+          echo "::notice::conan OpenSSL build took $(( $(date +%s) - start ))s"
+          dir="${RUNNER_TEMP}/pysqlcipher3/out/direct_deploy/openssl"
+          if [[ "${RUNNER_OS}" == Windows ]]; then dir="$(cygpath -w "${dir}")"; fi
+          ls "${dir}/lib"
+          {
+            echo "OPENSSL_NO_VENDOR=1"
+            echo "OPENSSL_DIR=${dir}"
+            echo "OPENSSL_STATIC=1"
+          } >> "$GITHUB_ENV"
+
       # pnpm install and cargo in the background, PyInstaller in the foreground. Their logs go to
       # files and are printed once all are done, so the log groups do not interleave. All of them
       # finish before the step fails, so a failure in one does not hide the others' results.
@@ -246,6 +286,29 @@ jobs:
             dist/rotki-win32*.exe
             dist/rotki-win32*.exe.sha512
           if-no-files-found: error
+
+      - name: 'Throwaway: check the linked OpenSSL and cross-open encrypted databases'
+        shell: bash
+        run: |
+          set -x
+          colibri=build/colibri/bin/colibri
+          xopen=build/xopen-target/release/xopen
+          if [[ "${RUNNER_OS}" == Windows ]]; then colibri+=.exe; xopen+=.exe; fi
+          grep -a -o -m1 'OpenSSL 3\.[0-9.]* [0-9]* [A-Z][a-z]* 20[0-9][0-9]' "${colibri}" | head -1
+          case "${RUNNER_OS}" in
+            Linux) ldd "${colibri}" ;;
+            macOS) otool -L "${colibri}"; otool -l "${colibri}" | grep -A4 LC_BUILD_VERSION ;;
+          esac
+          cargo build --release --locked --manifest-path build-check/xopen/Cargo.toml --target-dir build/xopen-target
+          grep -a -o -m1 'OpenSSL 3\.[0-9.]* [0-9]* [A-Z][a-z]* 20[0-9][0-9]' "${xopen}" | head -1
+          dbs="${RUNNER_TEMP}/dbs"
+          mkdir -p "${dbs}"
+          key='correct horse battery'
+          uv run --no-sync python -I build-check/xopen/py_side.py write "${dbs}/py.db" "${key}"
+          "${xopen}" read "${dbs}/py.db" "${key}"
+          "${xopen}" wrongkey "${dbs}/py.db" 'wrong key'
+          "${xopen}" write "${dbs}/rust.db" "${key}"
+          uv run --no-sync python -I build-check/xopen/py_side.py read "${dbs}/rust.db" "${key}"
 
       - name: Upload colibri files
         if: ${{ !inputs.release && runner.os == 'macOS' }}
