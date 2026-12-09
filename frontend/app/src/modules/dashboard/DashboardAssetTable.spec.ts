@@ -1,9 +1,10 @@
 import { type AssetBalanceWithPrice, bigNumberify, Zero } from '@rotki/common';
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { type DOMWrapper, mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
-import { createPinia, setActivePinia } from 'pinia';
+import { createPinia, type Pinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type Component, computed, type ComputedRef, defineComponent, h, nextTick, ref, type VNode } from 'vue';
+import { useBalancePricesStore } from '@/modules/balances/use-balance-prices-store';
 import DashboardAssetTable from '@/modules/dashboard/DashboardAssetTable.vue';
 import { DashboardTableType } from '@/modules/settings/types/frontend-settings';
 
@@ -46,6 +47,7 @@ const RuiDataTableStub = defineComponent({
   setup(props, { slots }): () => VNode {
     return () => h('div', { 'data-page': props.pagination?.page, 'data-pager': props.hidePagination ? 'hidden' : 'shown' }, [
       ...props.rows.map(row => h('div', slots['item.value']?.({ row }))),
+      ...props.rows.map(row => h('div', { 'data-slot': 'price' }, slots['item.price']?.({ row }))),
       h('div', slots['body.append']?.({})),
       ...(props.rows.length === 0 ? [h('div', { 'data-testid': 'empty' }, props.empty?.description)] : []),
     ]);
@@ -86,6 +88,7 @@ function createBalances(count: number): AssetBalanceWithPrice[] {
 
 describe('dashboardAssetTable', () => {
   let wrapper: VueWrapper<InstanceType<typeof DashboardAssetTable>>;
+  let pinia: Pinia;
 
   function createWrapper(
     balances: AssetBalanceWithPrice[],
@@ -93,7 +96,7 @@ describe('dashboardAssetTable', () => {
   ): VueWrapper<InstanceType<typeof DashboardAssetTable>> {
     return mount(DashboardAssetTable, {
       global: {
-        plugins: [createPinia()],
+        plugins: [pinia],
         stubs: {
           AssetValueDisplay: valueStub('row-value'),
           DashboardExpandableTable: { template: '<div><slot name="details" /><slot /></div>' },
@@ -119,10 +122,14 @@ describe('dashboardAssetTable', () => {
   const rowValues = (): Record<string, string> => Object.fromEntries(
     wrapper.findAll('[data-testid=row-value]').map(el => [el.attributes('data-asset') ?? '', el.attributes('data-loading') ?? '']),
   );
-  const totalValues = (): string[] => wrapper.findAll('[data-testid=total-value]').map(el => el.attributes('data-loading') ?? '');
+  /** The total's FiatDisplay, not the per-row price cells, which share the stub. */
+  const totals = (): DOMWrapper<Element>[] => wrapper.findAll('[data-testid=total-value]')
+    .filter(el => !el.element.closest('[data-slot=price]'));
+  const totalValues = (): string[] => totals().map(el => el.attributes('data-loading') ?? '');
 
   beforeEach(() => {
-    setActivePinia(createPinia());
+    pinia = createPinia();
+    setActivePinia(pinia);
     set(pendingAssets, new Set());
     set(tracksNothing, false);
   });
@@ -150,6 +157,19 @@ describe('dashboardAssetTable', () => {
 
   afterEach(() => {
     wrapper?.unmount();
+  });
+
+  it('should name the unknown price marker and let the keyboard reach it', () => {
+    useBalancePricesStore().prices = {
+      ETH: { isManualPrice: false, oracle: 'blockchain', priceMissing: true, value: Zero },
+    };
+    wrapper = createWrapper([createBalance('ETH'), createBalance('DAI')]);
+
+    const markers = wrapper.findAll('[data-testid=dashboard-asset-price-unknown]');
+    expect(markers).toHaveLength(1);
+    expect(markers[0].attributes('tabindex')).toBe('0');
+    expect(markers[0].attributes('role')).toBe('img');
+    expect(markers[0].attributes('aria-label')).toBe('dashboard_asset_table.price_unknown');
   });
 
   it('should show the value once every price is known', () => {
@@ -219,12 +239,12 @@ describe('dashboardAssetTable', () => {
       await wrapper.setProps({ balances: createBalances(5) });
       expect(Object.keys(rowValues()).sort()).toEqual(['A0', 'A1', 'A2', 'A3', 'A4']);
       expect(wrapper.find('[data-testid=search]').exists()).toBe(false);
-      expect(wrapper.findAll('[data-testid=total-value]').map(el => el.attributes('data-value'))).toEqual(['30']);
+      expect(totals().map(el => el.attributes('data-value'))).toEqual(['30']);
 
       await wrapper.setProps({ balances: createBalances(12) });
       expect(Object.keys(rowValues())).toHaveLength(12);
       expect(wrapper.find('[data-testid=search]').exists()).toBe(true);
-      expect(wrapper.findAll('[data-testid=total-value]').map(el => el.attributes('data-value'))).toEqual(['72']);
+      expect(totals().map(el => el.attributes('data-value'))).toEqual(['72']);
       expect(wrapper.get('[data-pager]').attributes('data-pager')).toBe('shown');
     });
 
@@ -233,7 +253,7 @@ describe('dashboardAssetTable', () => {
 
       await wrapper.setProps({ balances: [createBalance('ETH', { value: bigNumberify(100) }), createBalance('DAI')] });
 
-      expect(wrapper.findAll('[data-testid=total-value]').map(el => el.attributes('data-value'))).toEqual(['106']);
+      expect(totals().map(el => el.attributes('data-value'))).toEqual(['106']);
     });
 
     it('should mark a row pending once its new price is not known', async () => {
