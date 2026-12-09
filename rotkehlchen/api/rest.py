@@ -1766,6 +1766,11 @@ class RestAPI:
         # else
         return api_response(OkResult(True))
 
+    def get_assets_details(self, identifiers: list[str]) -> Response:
+        """Minimal endpoint made only for the MCP server to retrieve asset details by id."""
+        response_data = self.assets_service.get_assets_details(identifiers)
+        return api_response(response_data)
+
     def get_assets_mappings(self, identifiers: list[str]) -> Response:
         response_data = self.assets_service.get_assets_mappings(identifiers)
         return api_response(response_data)

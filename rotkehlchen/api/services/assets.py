@@ -182,6 +182,22 @@ class AssetsService:
 
         return OkResult(result)
 
+    def get_assets_details(self, identifiers: list[str]) -> ApiResult:
+        """Return GlobalDB details for the requested asset identifiers.
+
+        This minimal endpoint is made only for the MCP server to retrieve asset details
+        by exact identifier without needing to talk to Colibri.
+        """
+        rebasing_ids = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+        entries = [
+            asset.to_dict() | {'is_rebasing': asset.identifier in rebasing_ids}
+            for asset in GlobalDBHandler.retrieve_assets_optimized(identifiers)
+        ]
+        return OkResult({
+            'entries': entries,
+            'entries_found': len(entries),
+        })
+
     def get_assets_mappings(self, identifiers: list[str]) -> ApiResult:
         try:
             asset_mappings, asset_collections = GlobalDBHandler.get_assets_mappings(identifiers)
