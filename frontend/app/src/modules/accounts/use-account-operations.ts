@@ -12,17 +12,49 @@ import { useAccountAddresses } from '@/modules/balances/blockchain/use-account-a
 import { RefreshMode } from '@/modules/balances/types/refresh-mode';
 import { useBalanceHydration } from '@/modules/balances/use-balance-hydration';
 import { useBlockchainBalances } from '@/modules/balances/use-blockchain-balances';
+import { arrayify } from '@/modules/core/common/data/array';
 import { logger } from '@/modules/core/common/logging/logging';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 
 /** Chains read at a time during the account walk. */
 const ACCOUNT_READ_CONCURRENCY = 2;
 
+/** How long a walk that waits for balances waits for the eth2 validators, in milliseconds. */
+const ETH2_BALANCE_WAIT = 10_000;
+
+/** Resolves when `promise` settles or after `ms`, whichever comes first, and never rejects. */
+async function settleWithin(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([promise.catch(() => {}), timeout]);
+  }
+  finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Settles every promise in `pending`, including ones pushed while it waits. */
+async function settleAll(pending: Promise<void>[] = []): Promise<void> {
+  let batch = pending.splice(0);
+  while (batch.length > 0) {
+    await Promise.allSettled(batch);
+    batch = pending.splice(0);
+  }
+}
+
 export interface FetchAccountsParams {
   /** Omit for the full walk over every supported chain. */
   blockchain?: string | string[];
   /** Re-resolve ENS names for the chains that were read. */
   refreshEns?: boolean;
+  /**
+   * For the full walk: also wait for every chain's cached balances, eth2's included, instead of
+   * returning once the accounts are read. The login load needs them all to judge the cached total.
+   */
+  awaitBalances?: boolean;
 }
 
 export interface RefreshAccountsParams {
@@ -69,38 +101,57 @@ export function useAccountOperations(): UseAccountOperationsReturn {
     await allWithConcurrency(factories, ACCOUNT_READ_CONCURRENCY);
   };
 
-  const fetchAccounts = async (params: FetchAccountsParams = {}): Promise<void> => {
-    const { blockchain, refreshEns = false } = params;
-    let chains: string[];
-    if (blockchain)
-      chains = Array.isArray(blockchain) ? blockchain : [blockchain];
+  /**
+   * Reads the eth2 validators apart from the walk, which must not wait on them. With `pending`, eth2's
+   * cached balances are read once they land, and the wait for both joins `pending`, capped at
+   * {@link ETH2_BALANCE_WAIT}: a validator read that hangs must not hold the login.
+   */
+  const readValidators = (hydrateChain: (chain: string) => void, pending?: Promise<void>[]): void => {
+    const validators = fetch(Blockchain.ETH2);
+    if (!pending) {
+      startPromise(validators);
+      return;
+    }
+    pending.push(settleWithin(validators.then(() => hydrateChain(Blockchain.ETH2)), ETH2_BALANCE_WAIT));
+  };
+
+  /** Reads a chain's cached balances, into `pending` to be waited for, or in the background. */
+  const hydratorFor = (pending?: Promise<void>[]) => (chain: string): void => {
+    const hydration = hydrate({ blockchain: chain });
+    if (pending)
+      pending.push(hydration);
     else
-      chains = get(supportedChains).map(chain => chain.id);
+      startPromise(hydration);
+  };
+
+  /** Starts resolving the ENS names of the evm accounts on `chains`. */
+  const resolveNames = (chains: string[], refresh: boolean): void => {
+    const namesPayload: AddressBookSimplePayload[] = chains
+      .filter(chain => isEvm(chain))
+      .flatMap(chain => getAddresses(chain).map(address => ({ address, blockchain: chain })));
+
+    if (namesPayload.length > 0)
+      startPromise(fetchEnsNames(namesPayload, refresh));
+  };
+
+  const fetchAccounts = async (params: FetchAccountsParams = {}): Promise<void> => {
+    const { awaitBalances = false, blockchain, refreshEns = false } = params;
+    const pending: Promise<void>[] | undefined = awaitBalances ? [] : undefined;
+    const hydrateChain = hydratorFor(pending);
+
+    let chains: string[] = blockchain ? arrayify(blockchain) : get(supportedChains).map(chain => chain.id);
 
     if (!blockchain && chains.includes(Blockchain.ETH2)) {
       chains = chains.filter(chain => chain !== Blockchain.ETH2);
-      startPromise(fetch(Blockchain.ETH2));
+      readValidators(hydrateChain, pending);
     }
-
-    const hydrateChain = (chain: string): void => {
-      startPromise(hydrate({ blockchain: chain }));
-    };
 
     const read = readChains(chains, blockchain ? undefined : hydrateChain);
     await (blockchain ? read : track(read));
 
-    const namesPayload: AddressBookSimplePayload[] = [];
+    resolveNames(chains, refreshEns);
 
-    chains.forEach((chain) => {
-      if (!isEvm(chain))
-        return;
-
-      const addresses = getAddresses(chain);
-      namesPayload.push(...addresses.map(address => ({ address, blockchain: chain })));
-    });
-
-    if (namesPayload.length > 0)
-      startPromise(fetchEnsNames(namesPayload, refreshEns));
+    await settleAll(pending);
   };
 
   /**

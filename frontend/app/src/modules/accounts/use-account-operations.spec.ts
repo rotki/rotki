@@ -163,6 +163,63 @@ describe('useAccountOperations', () => {
       await walk;
     });
 
+    it('should wait, when asked, for every chain\'s cached balances, eth2\'s after its validators', async () => {
+      h.chainIds = ['eth', 'eth2'];
+      let finishEth = (): void => {};
+      h.hydrate.mockImplementation(async ({ blockchain }: { blockchain: string }) => {
+        if (blockchain === 'eth') {
+          return new Promise<void>((resolve) => {
+            finishEth = resolve;
+          });
+        }
+        return undefined;
+      });
+
+      const { useAccountOperations } = await importModule();
+      let done = false;
+      const walk = useAccountOperations().fetchAccounts({ awaitBalances: true }).then(() => {
+        done = true;
+      });
+      await flushPromises();
+
+      expect(h.hydrate).toHaveBeenCalledWith({ blockchain: 'eth2' });
+      expect(done).toBe(false);
+
+      finishEth();
+      await walk;
+      expect(done).toBe(true);
+    });
+
+    it('should stop waiting, when asked, for eth2 validators that never land', async () => {
+      vi.useFakeTimers();
+      h.chainIds = ['eth', 'eth2'];
+      h.fetch.mockImplementation(async (chain: string) => (chain === 'eth2' ? neverSettles<void>() : undefined));
+
+      const { useAccountOperations } = await importModule();
+      let done = false;
+      const walk = useAccountOperations().fetchAccounts({ awaitBalances: true }).then(() => {
+        done = true;
+      });
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(done).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await walk;
+      expect(done).toBe(true);
+      expect(h.hydrate).not.toHaveBeenCalledWith({ blockchain: 'eth2' });
+      vi.useRealTimers();
+    });
+
+    it('should not read eth2\'s cached balances without being asked to wait', async () => {
+      h.chainIds = ['eth', 'eth2'];
+
+      const { useAccountOperations } = await importModule();
+      await useAccountOperations().fetchAccounts();
+      await flushPromises();
+
+      expect(h.hydrate).not.toHaveBeenCalledWith({ blockchain: 'eth2' });
+    });
+
     it('should not sweep every chain again after the walk', async () => {
       const { useAccountOperations } = await importModule();
       await useAccountOperations().fetchAccounts({ refreshEns: true });
