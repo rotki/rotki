@@ -327,8 +327,8 @@ describe('composables::session::load', () => {
 
   describe('cached load latch', () => {
     it('should settle only once every source has been read from the database', async () => {
-      let finishCached: () => void = (): void => {};
-      mockFetchCached.mockReturnValue(new Promise<void>((resolve) => {
+      let finishCached: (complete: boolean) => void = (): void => {};
+      mockFetchCached.mockReturnValue(new Promise<boolean>((resolve) => {
         finishCached = resolve;
       }));
       const { cachedLoadSettled } = storeToRefs(useBalanceRefreshState());
@@ -338,7 +338,7 @@ describe('composables::session::load', () => {
 
       expect(get(cachedLoadSettled)).toBe(false);
 
-      finishCached();
+      finishCached(false);
       await flushPromises();
 
       expect(get(cachedLoadSettled)).toBe(true);
@@ -361,6 +361,26 @@ describe('composables::session::load', () => {
       useDataLoader().load();
 
       expect(get(cachedLoadSettled)).toBe(true);
+    });
+
+    it('should pass on that the cached total is complete', async () => {
+      mockFetchCached.mockResolvedValue(true);
+      const { cachedLoadComplete } = storeToRefs(useBalanceRefreshState());
+
+      useDataLoader().load();
+      await flushPromises();
+
+      expect(get(cachedLoadComplete)).toBe(true);
+    });
+
+    it('should treat a failed cached read as incomplete', async () => {
+      mockFetchCached.mockRejectedValue(new Error('Fetch failed'));
+      const { cachedLoadComplete } = storeToRefs(useBalanceRefreshState());
+
+      useDataLoader().load();
+      await flushPromises();
+
+      expect(get(cachedLoadComplete)).toBe(false);
     });
   });
 });

@@ -13,11 +13,29 @@ describe('useNetWorthLoading', () => {
     expect(get(useNetWorthLoading())).toBe(true);
   });
 
-  it('should stay closed once the database read is done but the network query is not', () => {
+  it('should stay closed after a database read that misses some chain\'s balances', () => {
     const netWorthLoading = useNetWorthLoading();
 
     // chains without cached balances add nothing here, so the total is still partial
     useBalanceRefreshState().settleCachedLoad();
+
+    expect(get(netWorthLoading)).toBe(true);
+  });
+
+  it('should open once the database read holds balances for every chain', () => {
+    const netWorthLoading = useNetWorthLoading();
+
+    useBalanceRefreshState().settleCachedLoad(true);
+
+    expect(get(netWorthLoading)).toBe(false);
+  });
+
+  it('should forget a complete cache at logout', () => {
+    const state = useBalanceRefreshState();
+    const netWorthLoading = useNetWorthLoading();
+
+    state.settleCachedLoad(true);
+    state.reset();
 
     expect(get(netWorthLoading)).toBe(true);
   });

@@ -64,15 +64,17 @@ export function useDataLoader(): UseDataLoaderReturn {
       fetchIgnoredAssets(),
       fetchWhitelistedAssets(),
     ]);
+    let cacheComplete = false;
     try {
-      await Promise.allSettled([
+      const [cached] = await Promise.allSettled([
         fetchCached(),
         fetchNetValue(),
       ]);
+      cacheComplete = cached.status === 'fulfilled' && cached.value;
     }
     finally {
       releaseAccountLoad();
-      settleCachedLoad();
+      settleCachedLoad(cacheComplete);
     }
     await seedFromHistoric();
     startPromise(refreshFromNetwork());

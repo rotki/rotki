@@ -2,9 +2,11 @@
 import type { SourceKind } from '@/modules/dashboard/holdings/core/holdings-types';
 import { useElementBounding, useElementSize, useSessionStorage } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
+import { storeToRefs } from 'pinia';
 import { computed, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import HistoryDeltaCell from '@/modules/balances/components/HistoryDeltaCell.vue';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { provideHistoryView } from '@/modules/balances/view/balance-view';
 import { useBalanceView } from '@/modules/balances/view/use-balance-view';
 import { useBalanceViewData } from '@/modules/balances/view/use-balance-view-data';
@@ -14,7 +16,6 @@ import DynamicMessageDisplay from '@/modules/dashboard/DynamicMessageDisplay.vue
 import DashboardLocations from '@/modules/dashboard/holdings/components/DashboardLocations.vue';
 import NftBalanceTable from '@/modules/dashboard/NftBalanceTable.vue';
 import OverallBalances from '@/modules/dashboard/OverallBalances.vue';
-import { useNetWorthLoading } from '@/modules/dashboard/use-net-worth-loading';
 import { Module, useModuleEnabled } from '@/modules/session/use-module-enabled';
 import { DashboardTableType } from '@/modules/settings/types/frontend-settings';
 import PoolTable from './liquidity-pools/PoolTable.vue';
@@ -39,8 +40,12 @@ const { enabled: nftEnabled } = useModuleEnabled(Module.NFTS);
 const { width } = useElementSize(dashboardRef);
 const { height: floatingHeight } = useElementBounding(floatingRef);
 
-/** The tables break down the same total as the header, so they wait for the same first load. */
-const isAnyLoading = useNetWorthLoading();
+/**
+ * The tables keep their loading bar for the whole first load, also while the header shows a cached
+ * total: their rows are on screen either way, and the bar says the values may still move.
+ */
+const { firstLoadSettled } = storeToRefs(useBalanceRefreshState());
+const isAnyLoading = computed<boolean>(() => !get(firstLoadSettled));
 const dismissedMessage = useSessionStorage('rotki.messages.dash.dismissed', false);
 
 const paddingTop = computed<number>(() => get(floatingHeight) || 0);

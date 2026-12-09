@@ -7,6 +7,7 @@ import { storeToRefs } from 'pinia';
 import { computed, ref, shallowRef, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useBalancesLoading } from '@/modules/balances/use-balance-loading';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { useBalanceView } from '@/modules/balances/view/use-balance-view';
 import { computeNetValueDelta, type NetValueZoomRange } from '@/modules/dashboard/graph/net-value-stats';
 import NetWorthChart from '@/modules/dashboard/graph/NetWorthChart.vue';
@@ -32,6 +33,10 @@ const { available: viewAvailable, isHistory } = useBalanceView();
 const { loadingBlockchainBalances: isLoading } = useBalancesLoading();
 
 const loadingNetWorth = useNetWorthLoading();
+const { firstLoadSettled } = storeToRefs(useBalanceRefreshState());
+
+/** A cached total on screen before the first load settled: the last known value, still updating. */
+const provisional = computed<boolean>(() => !get(firstLoadSettled));
 
 /**
  * Whether the delta and the chart have a total worth drawing.
@@ -41,7 +46,7 @@ const loadingNetWorth = useNetWorthLoading();
  * half-loaded total is a number that is wrong while it moves, so these two wait for every load. The
  * latch is what carries them through the first frames, before any balance activity is submitted.
  */
-const isBusy = computed<boolean>(() => get(loadingNetWorth) || get(isLoading));
+const isBusy = computed<boolean>(() => get(loadingNetWorth) || get(provisional) || get(isLoading));
 
 const { fetchNetValue } = useStatisticsDataFetching();
 
@@ -93,6 +98,7 @@ const percentage = computed<string>(() => {
       :percentage="percentage"
       :loading-net-worth="loadingNetWorth"
       :busy="isBusy"
+      :provisional="provisional"
       :approximate="hasEstimates"
     />
     <div class="lg:col-span-8 lg:row-span-2 flex flex-col">

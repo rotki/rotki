@@ -19,8 +19,12 @@ import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-s
  * read and the network query: a profile whose chains have no cached balances showed its manual
  * total there, then jumped to the real one. And once the first load has settled the number stays:
  * a later refresh must not blank the total the user is reading.
+ *
+ * The one exception is a database read that held balances for every chain with accounts
+ * (`cachedLoadComplete`): that total is the whole portfolio at its last known value, so it shows as
+ * soon as the read settles, and the header marks it as still updating until the first load settles.
  */
 export function useNetWorthLoading(): ComputedRef<boolean> {
-  const { firstLoadSettled } = storeToRefs(useBalanceRefreshState());
-  return computed<boolean>(() => !get(firstLoadSettled));
+  const { cachedLoadComplete, cachedLoadSettled, firstLoadSettled } = storeToRefs(useBalanceRefreshState());
+  return computed<boolean>(() => !get(firstLoadSettled) && !(get(cachedLoadSettled) && get(cachedLoadComplete)));
 }

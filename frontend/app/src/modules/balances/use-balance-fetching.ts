@@ -1,5 +1,6 @@
 import { createSharedComposable } from '@vueuse/core';
 import { useBlockchainAccountManagement } from '@/modules/accounts/use-blockchain-account-management';
+import { useBlockchainAccountsStore } from '@/modules/accounts/use-blockchain-accounts-store';
 import { usePriceRefresh } from '@/modules/assets/prices/use-price-refresh';
 import { usePriceTaskManager } from '@/modules/assets/prices/use-price-task-manager';
 import { useAutoTokenDetection } from '@/modules/balances/blockchain/use-auto-token-detection';
@@ -8,8 +9,10 @@ import { useManualBalances } from '@/modules/balances/manual/use-manual-balances
 import { RefreshMode } from '@/modules/balances/types/refresh-mode';
 import { useAllBalancesQuery } from '@/modules/balances/use-all-balances-query';
 import { useBlockchainBalances } from '@/modules/balances/use-blockchain-balances';
+import { useBlockchainRefreshTimestampsStore } from '@/modules/balances/use-blockchain-refresh-timestamps-store';
 import { useSnapshotSchedule } from '@/modules/balances/use-snapshot-schedule';
 import { useBanks } from '@/modules/banks/use-banks';
+import { toChainKey } from '@/modules/core/common/chains';
 import { logger } from '@/modules/core/common/logging/logging';
 import { useStatisticsDataFetching } from '@/modules/statistics/use-statistics-data-fetching';
 
@@ -33,13 +36,27 @@ export const useBalanceFetching = createSharedComposable(() => {
   const { fetchBalances, queueSnapshot } = useAllBalancesQuery();
 
   /**
+   * Whether every chain with accounts holds balances from the database. The backend sends a chain's
+   * refresh timestamp only with balances a past query stored, so a chain without one (never queried,
+   * or its accounts changed since) is missing from the cached total.
+   */
+  const cachedChainsComplete = (): boolean => {
+    const { refreshTimestamps: timestamps } = useBlockchainRefreshTimestampsStore();
+    const tracked = Object.entries(useBlockchainAccountsStore().accounts).filter(([, chainAccounts]) => chainAccounts.length > 0);
+    return tracked.length > 0 && tracked.every(([chain]) => timestamps[toChainKey(chain)] !== undefined);
+  };
+
+  /**
    * `fetchAccounts`, not `refreshAccounts`. Passing no chain made the latter an accounts read and
    * nothing else (both halves of its balance decision need one), so the name promised work it
    * never did here. Each chain's hydration still happens inside the walk, as its accounts land.
+   *
+   * @returns Whether every chain with accounts had cached balances, so the cached total is whole.
    */
-  const fetchCached = async (): Promise<void> => {
+  const fetchCached = async (): Promise<boolean> => {
     await fetchExchangeRates();
     await Promise.allSettled([fetchManualBalances(), fetchAccounts({ refreshEns: true }), fetchConnectedExchangeBalances(), fetchBanks()]);
+    return cachedChainsComplete();
   };
 
   /**
