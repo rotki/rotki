@@ -13,23 +13,20 @@ from rotkehlchen.accounting.cost_basis.export import (
     _decode_tx_hash,
     _format_period_slug,
     _format_utc_ts_and_date,
-    _resolve_spend_pnl_flags,
     _sanitize_filename_token,
     export_pnl_report,
 )
 from rotkehlchen.accounting.cost_basis.report import (
-    CostBasisEventRow,
     PnlExportFile,
     query_pnl_report_summary,
 )
 from rotkehlchen.accounting.export.csv import CSVWriteError
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
-from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
+from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_KFEE, A_USD
 from rotkehlchen.constants.timing import DAY_IN_SECONDS as DAY
-from rotkehlchen.db.accounting_rules import RuleInformation
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import COST_BASIS_SETTINGS
@@ -154,6 +151,63 @@ def _setup_eth2_validator(database: DBHandler, validator_index: int = 42) -> Non
         )
 
 
+def _run_eth2_exit(
+        database: DBHandler,
+        *,
+        deposit_amount: str,
+        exit_amount: str,
+        exit_price: str | None,
+        taxable_after_withdrawal: bool = True,
+        validator_index: int = 42,
+) -> list[int]:
+    _setup_eth2_validator(database, validator_index=validator_index)
+    return _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, amount=deposit_amount),  # noqa: E501
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=validator_index,
+                sequence_index=0,
+                timestamp=TimestampMS(JAN_10_2024 * 1000),
+                amount=FVal(deposit_amount),
+                depositor=TEST_ADDR1,
+            ),
+            EthWithdrawalEvent(
+                validator_index=validator_index,
+                timestamp=TimestampMS(FEB_15_2024 * 1000),
+                amount=FVal(exit_amount),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=True,
+            ),
+        ],
+        price_map={
+            (A_ETH, Timestamp(JAN_10_2024 - 100)): '1000',
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, FEB_15_2024): exit_price,
+        },
+        eth_staking_taxable_after_withdrawal_enabled=taxable_after_withdrawal,
+    )
+
+
+def _assert_lot_totals_reconcile(
+        pnl_row: Mapping[str, str],
+        lot_rows: list[dict[str, str]],
+) -> None:
+    assert sum(FVal(r['amount_disposed']) for r in lot_rows) == FVal(pnl_row['amount'])
+    assert sum(FVal(r['proceeds_usd']) for r in lot_rows) == FVal(pnl_row['proceeds_usd'])
+    assert sum(FVal(r['cost_basis_usd']) for r in lot_rows) == FVal(pnl_row['cost_basis_usd'])
+    assert sum(FVal(r['taxable_pnl_usd']) for r in lot_rows) == FVal(pnl_row['taxable_pnl_usd'])
+    assert sum(FVal(r['taxfree_pnl_usd']) for r in lot_rows) == FVal(pnl_row['taxfree_pnl_usd'])
+    assert sum(FVal(r['total_pnl_usd']) for r in lot_rows) == FVal(pnl_row['total_pnl_usd'])
+    for r in lot_rows:
+        assert (
+            FVal(r['proceeds_usd']) - FVal(r['cost_basis_usd']) - FVal(r['expense_usd']) ==
+            FVal(r['total_pnl_usd'])
+        )
+        assert FVal(r['taxable_pnl_usd']) + FVal(r['taxfree_pnl_usd']) == FVal(r['total_pnl_usd'])
+
+
 def test_export_all_five_csvs_columns_values_and_enrichment(
         database: DBHandler,
         tmp_path: Path,
@@ -263,7 +317,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'protocol', 'asset_symbol', 'asset_id', 'direction', 'amount', 'unit_price_usd',
         'proceeds_usd', 'cost_basis_usd', 'taxable_pnl_usd', 'taxfree_pnl_usd',
         'total_pnl_usd', 'tax_status', 'lots_count', 'basis_source', 'rule_applied',
-        'tx_hash', 'explorer_url', 'notes',
+        'data_issues', 'tx_hash', 'explorer_url', 'notes',
     ]
     assert len(pnl_rows) == summary['export_counts']['pnl_events'] == 4
     by_id = {row['event_id']: row for row in pnl_rows}
@@ -286,6 +340,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'tax_status': 'taxable',
         'lots_count': '1',
         'basis_source': '',
+        'data_issues': '',
         'tx_hash': str(tx_sell),
         'explorer_url': f'https://custom.etherscan.example/tx/{tx_sell}',
         'notes': 'Swap on Uniswap',
@@ -316,51 +371,89 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'taxable_pnl_usd': '',
         'taxfree_pnl_usd': '',
         'total_pnl_usd': '',
+        'data_issues': 'missing_price',
     })
 
     # 2. lot_disposals.csv
     lot_headers, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
     assert lot_headers == [
         'disposal_event_id', 'group_id', 'disposal_timestamp_utc', 'disposal_date',
-        'location', 'account_label', 'protocol', 'asset_symbol', 'asset_id',
+        'category', 'location', 'account_label', 'protocol', 'asset_symbol', 'asset_id',
         'amount_disposed', 'acquired_event_id', 'acquired_timestamp_utc', 'acquired_date',
-        'acquired_location', 'acquired_account_label', 'holding_days', 'term',
-        'basis_per_unit_usd', 'cost_basis_usd', 'proceeds_usd', 'realized_pnl_usd',
-        'taxable', 'method',
+        'acquired_location', 'acquired_account_label', 'acquired_basis_source',
+        'holding_days', 'holding_term',
+        'basis_per_unit_usd', 'cost_basis_usd', 'proceeds_usd', 'expense_usd',
+        'taxable_pnl_usd', 'taxfree_pnl_usd', 'total_pnl_usd',
+        'tax_status', 'method',
     ]
     assert len(lot_rows) == summary['export_counts']['lot_disposals'] == 2
     lot_by_disp = {row['disposal_event_id']: row for row in lot_rows}
     _assert_subset(lot_by_disp[str(sell_id)], {
+        'category': 'disposal',
         'acquired_event_id': str(buy_id),
         'acquired_date': '2024-01-10',
         'acquired_location': 'ethereum',
         'acquired_account_label': f'{TEST_ADDR1} [Ledger]',
+        'acquired_basis_source': 'price_oracle',
         'holding_days': '36',
-        'term': 'taxable',
+        'holding_term': 'short_term',
         'basis_per_unit_usd': '1000',
         'cost_basis_usd': '1500',
         'proceeds_usd': '3750',
-        'realized_pnl_usd': '2250',
-        'taxable': 'true',
+        'expense_usd': '0',
+        'taxable_pnl_usd': '2250',
+        'taxfree_pnl_usd': '0',
+        'total_pnl_usd': '2250',
+        'tax_status': 'taxable',
         'method': 'fifo',
     })
     _assert_subset(lot_by_disp[str(fee_id)], {
-        'realized_pnl_usd': '-100',
+        'category': 'fee',
+        'acquired_basis_source': 'price_oracle',
         'cost_basis_usd': '100',
         'proceeds_usd': '300',
+        'expense_usd': '300',
+        'taxable_pnl_usd': '-100',
+        'taxfree_pnl_usd': '0',
+        'total_pnl_usd': '-100',
+        'tax_status': 'taxable',
     })
 
     # 3. summary.csv
     sum_headers, sum_rows = parsed[PnlExportFile.SUMMARY]
     assert sum_headers == [
-        'section', 'key', 'events', 'unpriced_events', 'proceeds_usd',
+        'section', 'key', 'label', 'events', 'unpriced_events', 'proceeds_usd',
         'cost_basis_usd', 'taxable_pnl_usd', 'taxfree_pnl_usd', 'total_pnl_usd',
     ]
     assert len(sum_rows) == summary['export_counts']['summary']
+    by_section_key = {(row['section'], row['key']): row for row in sum_rows}
+    assert by_section_key['by_asset', A_ETH.identifier]['label'] == 'ETH'
+    assert by_section_key['by_location', 'ethereum']['label'] == 'Blockchains > EVM Chains > Ethereum Mainnet'  # noqa: E501
+    assert by_section_key['by_category', 'staking_reward']['label'] == 'Staking Reward'
+    _assert_subset(by_section_key['by_tax_schedule', 'capital_gains'], {
+        'label': 'Capital Gains (Disposals)',
+        'events': '1',
+        'proceeds_usd': '3750',
+        'total_pnl_usd': '2250',
+    })
+    _assert_subset(by_section_key['by_tax_schedule', 'ordinary_income'], {
+        'label': 'Ordinary Income (Staking & Income)',
+        'events': '2',
+        'unpriced_events': '1',
+        'proceeds_usd': '800',
+        'total_pnl_usd': '800',
+    })
+    _assert_subset(by_section_key['by_tax_schedule', 'fees_and_expenses'], {
+        'label': 'Fees & Expenses',
+        'events': '1',
+        'proceeds_usd': '300',
+        'total_pnl_usd': '-100',
+    })
     grand = [row for row in sum_rows if row['section'] == 'grand_total']
     assert len(grand) == 1
     _assert_subset(grand[0], {
         'key': 'total',
+        'label': 'Grand Total',
         'total_pnl_usd': summary['totals']['total_pnl'],
         'taxable_pnl_usd': summary['totals']['taxable_pnl'],
         'proceeds_usd': summary['totals']['proceeds'],
@@ -391,7 +484,8 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'event_id', 'group_id', 'timestamp_utc', 'date', 'event_type', 'event_subtype',
         'counterparty', 'location', 'location_path', 'account_label', 'protocol',
         'asset_symbol', 'asset_id', 'direction', 'amount', 'basis_per_unit_usd',
-        'total_basis_usd', 'basis_source', 'lot_ids', 'tx_hash', 'explorer_url', 'notes',
+        'total_basis_usd', 'basis_source', 'lot_ids', 'rule_applied',
+        'data_issues', 'tx_hash', 'explorer_url', 'notes',
     ]
     assert len(acq_rows) == summary['export_counts']['acquisitions_and_transfers'] == 1
     _assert_subset(acq_rows[0], {
@@ -400,7 +494,11 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'total_basis_usd': '2000',
         'basis_source': 'price_oracle',
         'lot_ids': str(buy_id),
+        'rule_applied': 'none',  # no receive/none rule configured -> matches unruled_events=1
+        'data_issues': '',
     })
+    health_map = {r['key']: r['value'] for r in rs_rows if r['section'] == 'data_health'}
+    assert health_map['unruled_events'] == '1'
 
 
 @pytest.mark.parametrize(('method', 'expected_lot_order', 'expected_cost_basis', 'expected_pnl'), [
@@ -453,13 +551,10 @@ def test_multi_lot_split_fifo_lifo_hifo_reconciles(
         str(ids[idx]) for idx in expected_lot_order
     ]
     assert [row['cost_basis_usd'] for row in lot_rows] == expected_cost_basis
-    assert [row['realized_pnl_usd'] for row in lot_rows] == expected_pnl
+    assert [row['total_pnl_usd'] for row in lot_rows] == expected_pnl
     assert all(row['method'] == method.serialize() for row in lot_rows)
 
-    assert sum(FVal(r['amount_disposed']) for r in lot_rows) == FVal(pnl_rows[0]['amount'])
-    assert sum(FVal(r['proceeds_usd']) for r in lot_rows) == FVal(pnl_rows[0]['proceeds_usd'])
-    assert sum(FVal(r['cost_basis_usd']) for r in lot_rows) == FVal(pnl_rows[0]['cost_basis_usd'])
-    assert sum(FVal(r['realized_pnl_usd']) for r in lot_rows) == FVal(pnl_rows[0]['total_pnl_usd'])
+    _assert_lot_totals_reconcile(pnl_rows[0], lot_rows)
 
 
 def test_missing_lot_remainder_reconciles_with_pnl_events(
@@ -493,10 +588,10 @@ def test_missing_lot_remainder_reconciles_with_pnl_events(
     _assert_subset(sell_lots[0], {
         'acquired_event_id': str(buy_id),
         'amount_disposed': '1',
-        'term': 'taxable',
+        'tax_status': 'taxable',
         'cost_basis_usd': '1000',
         'proceeds_usd': '2000',
-        'realized_pnl_usd': '1000',
+        'total_pnl_usd': '1000',
     })
     _assert_subset(sell_lots[1], {
         'acquired_event_id': 'missing_lot',
@@ -504,14 +599,18 @@ def test_missing_lot_remainder_reconciles_with_pnl_events(
         'acquired_date': '',
         'acquired_location': '',
         'acquired_account_label': '',
+        'acquired_basis_source': '',
         'holding_days': '',
-        'term': 'missing_basis',
+        'holding_term': '',
+        'tax_status': 'missing_basis',
         'basis_per_unit_usd': '0',
         'cost_basis_usd': '0',
         'amount_disposed': '1.5',
         'proceeds_usd': '3000',
-        'realized_pnl_usd': '3000',
-        'taxable': 'true',
+        'expense_usd': '0',
+        'taxable_pnl_usd': '3000',
+        'taxfree_pnl_usd': '0',
+        'total_pnl_usd': '3000',
     })
 
     naked_lots = [r for r in lot_rows if r['disposal_event_id'] == str(naked_id)]
@@ -519,12 +618,13 @@ def test_missing_lot_remainder_reconciles_with_pnl_events(
     _assert_subset(naked_lots[0], {
         'acquired_event_id': 'missing_lot',
         'proceeds_usd': '1500',
-        'realized_pnl_usd': '1500',
+        'total_pnl_usd': '1500',
     })
+    assert all(r['data_issues'] == 'missing_cost_basis' for r in pnl_rows)
 
     assert sum(FVal(r['proceeds_usd']) for r in lot_rows) == sum(FVal(r['proceeds_usd']) for r in pnl_rows)  # noqa: E501
     assert sum(FVal(r['cost_basis_usd']) for r in lot_rows) == sum(FVal(r['cost_basis_usd']) for r in pnl_rows)  # noqa: E501
-    assert sum(FVal(r['realized_pnl_usd']) for r in lot_rows) == sum(FVal(r['total_pnl_usd']) for r in pnl_rows)  # noqa: E501
+    assert sum(FVal(r['total_pnl_usd']) for r in lot_rows) == sum(FVal(r['total_pnl_usd']) for r in pnl_rows)  # noqa: E501
 
 
 def test_acb_method_and_taxfree_split(
@@ -569,9 +669,17 @@ def test_acb_method_and_taxfree_split(
         'total_pnl_usd': '3000',
     })
     assert len(lot_rows) == 2
-    assert all(r['method'] == 'acb' and r['holding_days'] == '' and r['basis_per_unit_usd'] == '2000' for r in lot_rows)  # noqa: E501
-    _assert_subset(lot_rows[0], {'term': 'tax_free', 'taxable': 'false', 'realized_pnl_usd': '2000'})  # noqa: E501
-    _assert_subset(lot_rows[1], {'term': 'taxable', 'taxable': 'true', 'realized_pnl_usd': '1000'})
+    assert all(
+        r['method'] == 'acb' and r['holding_days'] == '' and r['holding_term'] == '' and r['basis_per_unit_usd'] == '2000'  # noqa: E501
+        for r in lot_rows
+    )
+    _assert_subset(lot_rows[0], {
+        'tax_status': 'tax_free', 'taxable_pnl_usd': '0', 'taxfree_pnl_usd': '2000', 'total_pnl_usd': '2000',  # noqa: E501
+    })
+    _assert_subset(lot_rows[1], {
+        'tax_status': 'taxable', 'taxable_pnl_usd': '1000', 'taxfree_pnl_usd': '0', 'total_pnl_usd': '1000',  # noqa: E501
+    })
+    _assert_lot_totals_reconcile(pnl_rows[0], lot_rows)
 
 
 def test_internal_transfer_excluded_from_lot_disposals_and_preserves_origin(
@@ -623,6 +731,8 @@ def test_internal_transfer_excluded_from_lot_disposals_and_preserves_origin(
     })
     acq_event_dirs = [(r['event_id'], r['direction']) for r in acq_rows]
     assert {(str(buy_id), 'receive'), (str(transfer_id), 'spend'), (str(transfer_id), 'receive')} <= set(acq_event_dirs)  # noqa: E501
+    transfer_rows = [r for r in acq_rows if r['event_id'] == str(transfer_id)]
+    assert all(r['rule_applied'] == 'built_in' for r in transfer_rows)
 
 
 def test_custom_delimiter_rfc4180_quoting_and_currency_suffix(
@@ -699,7 +809,7 @@ def test_single_file_vs_zip_packaging_and_period_slugs(database: DBHandler) -> N
         if single.download_path is not None:
             shutil.rmtree(single.download_path.parent, ignore_errors=True)
 
-    # Multiple files (default 4 core files)
+    # Multiple files (default 5 files including acquisitions_and_transfers)
     bundle = export_pnl_report(
         database=database,
         filter_query=HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024),
@@ -717,6 +827,7 @@ def test_single_file_vs_zip_packaging_and_period_slugs(database: DBHandler) -> N
                 'lot_disposals.csv',
                 'summary.csv',
                 'rules_and_settings.csv',
+                'acquisitions_and_transfers.csv',
             ]
     finally:
         if bundle.download_path is not None:
@@ -783,31 +894,10 @@ def test_csv_formula_injection_neutralized_on_text_columns_only(
         database=database,
         events=[
             make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='1', notes='+acquire'),
-            make_evm_event(
-                FEB_15_2024,
-                HistoryEventType.SPEND,
-                amount='1',
-                counterparty='@evil-dex',
-                notes='=CMD|"/C calc"!A0',
-            ),
-            make_evm_event(
-                MAR_20_2024,
-                HistoryEventType.SPEND,
-                amount='0.5',
-                notes='\t=1+1',
-            ),
-            make_evm_event(
-                JUN_01_2024,
-                HistoryEventType.SPEND,
-                amount='0.5',
-                notes='  =1+1',
-            ),
-            make_evm_event(
-                Timestamp(JUN_01_2024 + 60),
-                HistoryEventType.SPEND,
-                amount='0.5',
-                notes='\n=1+1',
-            ),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1', counterparty='@evil-dex', notes='=CMD|"/C calc"!A0'),  # noqa: E501
+            make_evm_event(MAR_20_2024, HistoryEventType.SPEND, amount='0.5', notes='\t=1+1'),
+            make_evm_event(JUN_01_2024, HistoryEventType.SPEND, amount='0.5', notes='  =1+1'),
+            make_evm_event(Timestamp(JUN_01_2024 + 60), HistoryEventType.SPEND, amount='0.5', notes='\n=1+1'),  # noqa: E501
         ],
         price_map={
             (A_ETH, JAN_10_2024): '2000',
@@ -866,7 +956,7 @@ def test_multi_lot_non_terminating_unit_price_reconciles_without_rounding_drift(
     _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
     assert len(lot_rows) == 3
     assert sum(FVal(r['proceeds_usd']) for r in lot_rows) == FVal(pnl_rows[0]['proceeds_usd'])
-    assert sum(FVal(r['realized_pnl_usd']) for r in lot_rows) == FVal(pnl_rows[0]['total_pnl_usd'])
+    assert sum(FVal(r['total_pnl_usd']) for r in lot_rows) == FVal(pnl_rows[0]['total_pnl_usd'])
 
 
 def test_taxfree_lot_with_entire_amount_spend_marks_mixed_and_reconciles(
@@ -909,10 +999,15 @@ def test_taxfree_lot_with_entire_amount_spend_marks_mixed_and_reconciles(
     })
     assert len(lot_rows) == 1
     _assert_subset(lot_rows[0], {
-        'term': 'mixed',
-        'taxable': 'true',
-        'realized_pnl_usd': '-1000',
+        'category': 'fee',
+        'holding_term': 'long_term',
+        'tax_status': 'mixed',
+        'expense_usd': '3000',
+        'taxable_pnl_usd': '-3000',
+        'taxfree_pnl_usd': '2000',
+        'total_pnl_usd': '-1000',
     })
+    _assert_lot_totals_reconcile(pnl_rows[0], lot_rows)
 
 
 def test_eth2_slashing_exit_loss_reconciles_without_emitting_moved_principal_lots(
@@ -920,37 +1015,7 @@ def test_eth2_slashing_exit_loss_reconciles_without_emitting_moved_principal_lot
         tmp_path: Path,
 ) -> None:
     """ETH2 slashing exit exports only the disposed loss lot(s) and accurate market unit_price."""
-    _setup_eth2_validator(database)
-    deposit_ev = EthDepositEvent(
-        tx_ref=make_evm_tx_hash(),
-        validator_index=42,
-        sequence_index=0,
-        timestamp=TimestampMS(JAN_10_2024 * 1000),
-        amount=FVal('32'),
-        depositor=TEST_ADDR1,
-    )
-    exit_ev = EthWithdrawalEvent(
-        validator_index=42,
-        timestamp=TimestampMS(FEB_15_2024 * 1000),
-        amount=FVal('30'),
-        withdrawal_address=TEST_ADDR1,
-        is_exit=True,
-    )
-    _run_usd_cost_basis(
-        database=database,
-        events=[
-            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, amount='32'),
-            deposit_ev,
-            exit_ev,
-        ],
-        price_map={
-            (A_ETH, Timestamp(JAN_10_2024 - 100)): '1000',
-            (A_ETH, JAN_10_2024): '1000',
-            (A_ETH, FEB_15_2024): '2500',
-        },
-        eth_staking_taxable_after_withdrawal_enabled=True,
-    )
-
+    _run_eth2_exit(database, deposit_amount='32', exit_amount='30', exit_price='2500')
     parsed = _export_and_parse(
         database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
     )
@@ -969,56 +1034,37 @@ def test_eth2_slashing_exit_loss_reconciles_without_emitting_moved_principal_lot
     })
     assert len(lot_rows) == 1
     _assert_subset(lot_rows[0], {
+        'category': 'disposal',
         'amount_disposed': '2',
         'cost_basis_usd': '2000',
         'proceeds_usd': '5000',
-        'realized_pnl_usd': '-2000',
-        'taxable': 'true',
+        'expense_usd': '5000',
+        'taxable_pnl_usd': '-2000',
+        'taxfree_pnl_usd': '0',
+        'total_pnl_usd': '-2000',
+        'tax_status': 'taxable',
     })
     assert FVal(pnl_rows[0]['amount']) * FVal(pnl_rows[0]['unit_price_usd']) == FVal(pnl_rows[0]['proceeds_usd'])  # noqa: E501
-    assert sum(FVal(r['amount_disposed']) for r in lot_rows) == FVal(pnl_rows[0]['amount'])
-    assert sum(FVal(r['cost_basis_usd']) for r in lot_rows) == FVal(pnl_rows[0]['cost_basis_usd'])
-    assert sum(FVal(r['proceeds_usd']) for r in lot_rows) == FVal(pnl_rows[0]['proceeds_usd'])
-    assert sum(FVal(r['realized_pnl_usd']) for r in lot_rows) == FVal(pnl_rows[0]['total_pnl_usd'])
+    _assert_lot_totals_reconcile(pnl_rows[0], lot_rows)
 
 
-def test_eth2_slashing_uncovered_reconciles_with_summary(
+@pytest.mark.parametrize(('deposit_amount', 'exit_price', 'expected_lots', 'expected_basis'), [
+    ('1', '2500', 2, '1000'),
+    ('32', None, 0, '2000'),
+])
+def test_eth2_slashing_uncovered_and_unpriced_match_summary(
         database: DBHandler,
         tmp_path: Path,
+        deposit_amount: str,
+        exit_price: str | None,
+        expected_lots: int,
+        expected_basis: str,
 ) -> None:
-    """Partially uncovered ETH2 slashing emits a missing_lot row matching export_counts and
-    reconciles amounts, proceeds, basis, and PnL with pnl_events.csv."""
-    _setup_eth2_validator(database, validator_index=42)
-    partial_deposit_ev = EthDepositEvent(
-        tx_ref=make_evm_tx_hash(),
-        validator_index=42,
-        sequence_index=0,
-        timestamp=TimestampMS(JAN_10_2024 * 1000),
-        amount=FVal('1'),
-        depositor=TEST_ADDR1,
+    """Uncovered ETH2 slashing emits missing_lot matching export_counts; unpriced slashing
+    reports only disposed loss basis rather than moved principal basis."""
+    _run_eth2_exit(
+        database, deposit_amount=deposit_amount, exit_amount='30', exit_price=exit_price,
     )
-    exit_ev = EthWithdrawalEvent(
-        validator_index=42,
-        timestamp=TimestampMS(FEB_15_2024 * 1000),
-        amount=FVal('30'),
-        withdrawal_address=TEST_ADDR1,
-        is_exit=True,
-    )
-    _run_usd_cost_basis(
-        database=database,
-        events=[
-            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, amount='1'),
-            partial_deposit_ev,
-            exit_ev,
-        ],
-        price_map={
-            (A_ETH, Timestamp(JAN_10_2024 - 100)): '1000',
-            (A_ETH, JAN_10_2024): '1000',
-            (A_ETH, FEB_15_2024): '2500',
-        },
-        eth_staking_taxable_after_withdrawal_enabled=True,
-    )
-
     summary = query_pnl_report_summary(database=database, filter_query=HistoryEventFilterQuery.make())  # noqa: E501
     parsed = _export_and_parse(
         database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.SUMMARY},  # noqa: E501
@@ -1027,64 +1073,22 @@ def test_eth2_slashing_uncovered_reconciles_with_summary(
     _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
 
     assert len(pnl_rows) == 1
-    assert len(lot_rows) == summary['export_counts']['lot_disposals'] == 2
-    assert lot_rows[1]['acquired_event_id'] == 'missing_lot'
-    assert lot_rows[1]['amount_disposed'] == '1'
-    assert sum(FVal(r['amount_disposed']) for r in lot_rows) == FVal(pnl_rows[0]['amount'])
-    assert sum(FVal(r['proceeds_usd']) for r in lot_rows) == FVal(pnl_rows[0]['proceeds_usd'])
-    assert sum(FVal(r['cost_basis_usd']) for r in lot_rows) == FVal(pnl_rows[0]['cost_basis_usd'])
-    assert sum(FVal(r['realized_pnl_usd']) for r in lot_rows) == FVal(pnl_rows[0]['total_pnl_usd'])
+    assert pnl_rows[0]['cost_basis_usd'] == summary['totals']['basis_removed'] == expected_basis
+    assert len(lot_rows) == summary['export_counts']['lot_disposals'] == expected_lots
+    if exit_price is None:
+        assert pnl_rows[0]['tax_status'] == 'unpriced'
+    else:
+        assert lot_rows[1]['acquired_event_id'] == 'missing_lot'
+        assert lot_rows[1]['amount_disposed'] == '1'
+        _assert_lot_totals_reconcile(pnl_rows[0], lot_rows)
 
 
-def test_eth2_slashing_unpriced_basis_matches_summary(
-        database: DBHandler,
-        tmp_path: Path,
-) -> None:
-    """Unpriced ETH2 slashing reports only disposed loss basis rather than moved principal basis."""  # noqa: E501
-    _setup_eth2_validator(database, validator_index=42)
-    deposit_ev = EthDepositEvent(
-        tx_ref=make_evm_tx_hash(),
-        validator_index=42,
-        sequence_index=0,
-        timestamp=TimestampMS(JAN_10_2024 * 1000),
-        amount=FVal('32'),
-        depositor=TEST_ADDR1,
-    )
-    exit_ev = EthWithdrawalEvent(
-        validator_index=42,
-        timestamp=TimestampMS(FEB_15_2024 * 1000),
-        amount=FVal('30'),
-        withdrawal_address=TEST_ADDR1,
-        is_exit=True,
-    )
-    _run_usd_cost_basis(
-        database=database,
-        events=[
-            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, amount='32'),
-            deposit_ev,
-            exit_ev,
-        ],
-        price_map={
-            (A_ETH, Timestamp(JAN_10_2024 - 100)): '1000',
-            (A_ETH, JAN_10_2024): '1000',
-            (A_ETH, FEB_15_2024): None,
-        },
-        eth_staking_taxable_after_withdrawal_enabled=True,
-    )
-    summary = query_pnl_report_summary(database=database, filter_query=HistoryEventFilterQuery.make())  # noqa: E501
-    parsed = _export_and_parse(database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY})  # noqa: E501
-    _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
-    assert len(pnl_rows) == 1
-    assert pnl_rows[0]['tax_status'] == 'unpriced'
-    assert pnl_rows[0]['cost_basis_usd'] == summary['totals']['basis_removed'] == '2000'
-
-
-def test_ignored_accounting_rules_report_none_in_pnl_events(
+def test_ignored_accounting_rules_report_built_in_in_pnl_events(
         database: DBHandler,
         tmp_path: Path,
 ) -> None:
     """Events whose user rules are ignored by `_CostBasisPass` (Kraken staking rewards, KFEE
-    spends, ETH2 withdrawals) must report `rule_applied == 'none'`."""
+    spends, ETH2 withdrawals) report `rule_applied == 'built_in'` rather than a user rule."""
     add_accounting_rule(
         database,
         HistoryEventType.STAKING,
@@ -1134,7 +1138,7 @@ def test_ignored_accounting_rules_report_none_in_pnl_events(
     )
     _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
     by_id = {row['event_id']: row for row in pnl_rows}
-    assert by_id[str(reward_id)]['rule_applied'] == 'none'
+    assert by_id[str(reward_id)]['rule_applied'] == 'built_in'
     assert summary['applied_rules'] == []
 
 
@@ -1144,35 +1148,12 @@ def test_acquisitions_handles_non_lot_metadata_and_unpriced_receive(
 ) -> None:
     """Non-lot metadata in `lots_consumed` never raises KeyError, and NULL basis_per_unit emits
     empty basis cells rather than fabricating zero basis."""
-    _setup_eth2_validator(database, validator_index=42)
-    deposit_ev = EthDepositEvent(
-        tx_ref=make_evm_tx_hash(),
-        validator_index=42,
-        sequence_index=0,
-        timestamp=TimestampMS(JAN_10_2024 * 1000),
-        amount=FVal('1'),
-        depositor=TEST_ADDR1,
-    )
-    exit_ev = EthWithdrawalEvent(
-        validator_index=42,
-        timestamp=TimestampMS(FEB_15_2024 * 1000),
-        amount=FVal('30'),
-        withdrawal_address=TEST_ADDR1,
-        is_exit=True,
-    )
-    _recv_id, _dep_id, exit_id = _run_usd_cost_basis(
-        database=database,
-        events=[
-            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, amount='1'),
-            deposit_ev,
-            exit_ev,
-        ],
-        price_map={
-            (A_ETH, Timestamp(JAN_10_2024 - 100)): '1000',
-            (A_ETH, JAN_10_2024): '1000',
-            (A_ETH, FEB_15_2024): '2500',
-        },
-        eth_staking_taxable_after_withdrawal_enabled=False,
+    _recv_id, _dep_id, exit_id = _run_eth2_exit(
+        database,
+        deposit_amount='1',
+        exit_amount='30',
+        exit_price='2500',
+        taxable_after_withdrawal=False,
     )
     # Also insert a non-taxable receive row with NULL basis_per_unit
     with database.user_write() as write_cursor:
@@ -1260,38 +1241,9 @@ def test_mixed_receive_proceeds_matches_summary_grand_total(
         database: DBHandler,
         tmp_path: Path,
 ) -> None:
-    """Priced taxable receive with blended basis (e.g. mixed ETH2 exit) uses realized_pnl as
-    proceeds so pnl_events.csv agrees with summary.csv grand_total."""
-    _run_usd_cost_basis(database=database, events=[], price_map={})
-    with database.user_write() as write_cursor:
-        ev_id = DBHistoryEvents(database).add_history_event(
-            write_cursor=write_cursor,
-            event=make_evm_event(
-                timestamp=JAN_10_2024,
-                event_type=HistoryEventType.STAKING,
-                event_subtype=HistoryEventSubType.REMOVE_ASSET,
-                amount='33',
-            ),
-        )
-        assert ev_id is not None
-        write_cursor.execute(
-            'INSERT INTO event_cost_basis ('
-            'event_identifier, location, location_label, protocol, asset, timestamp, '
-            'sequence_index, direction, lot_created_id, basis_per_unit, basis_source, '
-            'lots_consumed_json, proceeds, realized_pnl, taxfree_pnl, basis_removed, '
-            'post_spend_basis_remaining, is_taxable, method'
-            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            (
-                ev_id, LOCATION_ETHEREUM, TEST_ADDR1, None, A_ETH.identifier,
-                JAN_10_2024 * 1000, 0, 'receive', str(ev_id), str(FVal('34000') / FVal('33')),
-                'price_oracle', None, None, '2000', '0', None, None, 1, 'fifo',
-            ),
-        )
-        write_cursor.execute(
-            'DELETE FROM key_value_cache WHERE name=?',
-            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
-        )
-
+    """Priced taxable receive with blended basis (mixed ETH2 exit: 32 principal + 1 reward)
+    uses realized_pnl as proceeds so pnl_events.csv agrees with summary.csv grand_total."""
+    _run_eth2_exit(database, deposit_amount='32', exit_amount='33', exit_price='2000')
     parsed = _export_and_parse(
         database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY},
     )
@@ -1302,98 +1254,146 @@ def test_mixed_receive_proceeds_matches_summary_grand_total(
     assert pnl_rows[0]['proceeds_usd'] == grand['proceeds_usd'] == '2000'
 
 
-def test_resolve_spend_pnl_flags_handles_expense_only_and_paired_swap_fee() -> None:
-    """Preserve (False, True) for expense-only spends and (True, False) for capitalized swap fees
-    even when event_basis == 2 * event_proceeds."""
-    base_kwargs: dict[str, Any] = {
-        'event_identifier': 1,
-        'group_identifier': 'g1',
-        'timestamp_ms': TimestampMS(JAN_10_2024 * 1000),
-        'entry_type': HistoryBaseEntryType.EVM_EVENT,
-        'event_type': HistoryEventType.SPEND,
-        'event_subtype': HistoryEventSubType.FEE,
-        'counterparty': None,
-        'location': LOCATION_ETHEREUM,
-        'location_label': TEST_ADDR1,
-        'protocol': None,
-        'asset_id': A_ETH.identifier,
-        'amount': FVal('2'),
-        'direction': 'spend',
-        'lot_created_id': None,
-        'basis_per_unit': None,
-        'basis_source': None,
-        'lots_consumed': [],
-        'proceeds': '100',
-        'realized_pnl': '-100',
-        'taxfree_pnl': '0',
-        'basis_removed': '200',
-        'is_taxable': 1,
-        'method': 'fifo',
-        'tx_ref': None,
-        'extra_data': None,
-        'notes': None,
-    }
-    expense_only_rule = RuleInformation(
-        identifier=1,
-        is_event_specific=False,
-        event_ids=None,
-        event_key=(HistoryEventType.SPEND, HistoryEventSubType.FEE, None),
-        rule=BaseEventSettings(
-            taxable=True,
-            count_cost_basis_pnl=False,
-            count_entire_amount_spend=True,
-        ),
-        links={},
-    )
-    standalone_row = CostBasisEventRow(**base_kwargs)
-    assert _resolve_spend_pnl_flags(standalone_row, expense_only_rule) == (False, True)
-
-    swap_fee_row = CostBasisEventRow(**base_kwargs, swap_out_event_id=99, counts_cost_basis=True)
-    assert _resolve_spend_pnl_flags(swap_fee_row, expense_only_rule) == (True, False)
-
-
-def test_expense_only_crypto_spend_with_partial_lots_matches_export_counts(
+def test_paired_swap_fee_overrides_fee_rule_and_reconciles_under_non_terminating_rate(
         database: DBHandler,
         tmp_path: Path,
 ) -> None:
-    """Expense-only crypto spend (count_cost_basis_pnl=False) with partial lots is excluded
-    from lot_disposals.csv and matches summary export_counts['lot_disposals']."""
+    """Uncapitalized paired swap fee ignores standalone fee rules (reporting `rule_applied=none`
+    to match `rules_and_settings.csv`), deducts full proceeds on top of cost basis, and marks
+    long-term lots `mixed` even when a non-terminating rate introduces 1-ULP Decimal rounding."""
     add_accounting_rule(
-        database,
-        HistoryEventType.SPEND,
-        HistoryEventSubType.PAYMENT,
-        taxable=True,
-        count_cost_basis_pnl=False,
-        count_entire_amount_spend=True,
+        database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
     )
-    _run_usd_cost_basis(
+    # Deliberately configure TRADE/FEE as non-taxable: `_price_swap` must override it.
+    add_accounting_rule(
+        database, HistoryEventType.TRADE, HistoryEventSubType.FEE,
+        taxable=False, count_cost_basis_pnl=False, count_entire_amount_spend=False,
+    )
+    t_old = Timestamp(JAN_01_2024 - 400 * DAY)
+    t_recent = Timestamp(JAN_01_2024 - 10 * DAY)
+    tx_swap = make_evm_tx_hash()
+
+    _, _, _, out_id, _in_id, fee_id = _run_usd_cost_basis(
         database=database,
+        include_fees_in_cost_basis=False,
+        taxfree_after_period=365 * DAY,
         events=[
-            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='0.5'),
-            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1', event_subtype=HistoryEventSubType.PAYMENT),  # noqa: E501
+            make_evm_event(t_old, HistoryEventType.RECEIVE, amount='0.7', asset=A_ETH),
+            make_evm_event(t_recent, HistoryEventType.RECEIVE, amount='0.3', asset=A_ETH),
+            make_evm_event(t_recent, HistoryEventType.RECEIVE, amount='1', asset=A_BTC),
+            make_evm_event(JAN_10_2024, HistoryEventType.TRADE, amount='1', event_subtype=HistoryEventSubType.SPEND, asset=A_BTC, tx_ref=tx_swap, sequence_index=0),  # noqa: E501
+            make_evm_event(JAN_10_2024, HistoryEventType.TRADE, amount='100', event_subtype=HistoryEventSubType.RECEIVE, asset=A_USD, tx_ref=tx_swap, sequence_index=1),  # noqa: E501
+            make_evm_event(JAN_10_2024, HistoryEventType.TRADE, amount='1', event_subtype=HistoryEventSubType.FEE, asset=A_ETH, tx_ref=tx_swap, sequence_index=2),  # noqa: E501
         ],
-        price_map={(A_ETH, JAN_10_2024): '1000', (A_ETH, FEB_15_2024): '2000'},
+        price_map={
+            (A_ETH, t_old): '20',
+            (A_ETH, t_recent): '10',
+            (A_BTC, t_recent): '50',
+            (A_BTC, JAN_10_2024): '100',
+            (A_ETH, JAN_10_2024): str(FVal('1000') / FVal('7')),
+        },
     )
 
-    summary = query_pnl_report_summary(database=database, filter_query=HistoryEventFilterQuery.make())  # noqa: E501
+    fq = HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024)
+    summary = query_pnl_report_summary(database=database, filter_query=fq)
     parsed = _export_and_parse(
-        database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
+        database,
+        tmp_path,
+        {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.RULES_AND_SETTINGS},
+        filter_query=fq,
     )
     _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
     _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
+    _, rs_rows = parsed[PnlExportFile.RULES_AND_SETTINGS]
 
-    assert len(pnl_rows) == 1
-    assert pnl_rows[0]['total_pnl_usd'] == '-2000'
-    assert lot_rows == []
-    assert summary['export_counts']['lot_disposals'] == 0
+    pnl_by_id = {row['event_id']: row for row in pnl_rows}
+    _assert_subset(pnl_by_id[str(out_id)], {
+        'rule_applied': 'trade/spend',
+        'total_pnl_usd': '50',
+    })
+    _assert_subset(pnl_by_id[str(fee_id)], {
+        'category': 'fee',
+        'rule_applied': 'built_in',
+        'tax_status': 'mixed',
+        'cost_basis_usd': '17',
+    })
+    # Summary & rules_and_settings attribute only the swap rule, never the overridden fee rule.
+    rule_keys = [row['key'] for row in rs_rows if row['section'] == 'rule']
+    assert rule_keys == ['trade/spend']
+    assert len(summary['applied_rules']) == 1
+
+    fee_lots = [row for row in lot_rows if row['disposal_event_id'] == str(fee_id)]
+    assert len(fee_lots) == 2
+    _assert_subset(fee_lots[0], {
+        'category': 'fee',
+        'amount_disposed': '0.7',
+        'holding_term': 'long_term',
+        'tax_status': 'mixed',
+        'cost_basis_usd': '14',
+        'total_pnl_usd': '-14',
+    })
+    assert FVal(fee_lots[0]['taxable_pnl_usd']) == -FVal(fee_lots[0]['proceeds_usd'])
+    assert FVal(fee_lots[0]['taxfree_pnl_usd']) == FVal(fee_lots[0]['proceeds_usd']) - FVal('14')
+    _assert_subset(fee_lots[1], {
+        'category': 'fee',
+        'amount_disposed': '0.3',
+        'holding_term': 'short_term',
+        'tax_status': 'taxable',
+        'cost_basis_usd': '3',
+        'taxable_pnl_usd': '-3',
+        'taxfree_pnl_usd': '0',
+        'total_pnl_usd': '-3',
+    })
+    assert sum(FVal(r['proceeds_usd']) for r in fee_lots) == FVal(pnl_by_id[str(fee_id)]['proceeds_usd'])  # noqa: E501
+    assert sum(FVal(r['cost_basis_usd']) for r in fee_lots) == FVal('17')
+    assert sum(FVal(r['total_pnl_usd']) for r in fee_lots) == FVal('-17')
 
 
-def test_expense_only_spend_of_long_term_lot_is_taxable_not_mixed(
+def test_zero_cost_acquisition_surfaces_acquired_basis_source_and_data_issue(
         database: DBHandler,
         tmp_path: Path,
 ) -> None:
-    """Expense-only crypto spend (count_cost_basis_pnl=False) consuming a long-term tax-free lot
-    realizes 100% taxable expense PnL and must be labeled `taxable`, not `mixed`."""
+    """When an acquisition had no historical price (`zero_cost`), `lot_disposals.csv` exposes
+    `acquired_basis_source=zero_cost` and `acquisitions_and_transfers.csv` flags `missing_price`."""  # noqa: E501
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy_id, sell_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1'),
+        ],
+        price_map={(A_ETH, JAN_10_2024): None, (A_ETH, FEB_15_2024): '2500'},
+    )
+    parsed = _export_and_parse(
+        database, tmp_path, {PnlExportFile.LOT_DISPOSALS, PnlExportFile.ACQUISITIONS_AND_TRANSFERS},  # noqa: E501
+    )
+    _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
+    _, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+
+    assert len(lot_rows) == 1
+    _assert_subset(lot_rows[0], {
+        'disposal_event_id': str(sell_id),
+        'acquired_event_id': str(buy_id),
+        'acquired_basis_source': 'zero_cost',
+        'cost_basis_usd': '0',
+        'total_pnl_usd': '2500',
+    })
+    assert len(acq_rows) == 1
+    _assert_subset(acq_rows[0], {
+        'event_id': str(buy_id),
+        'basis_source': 'zero_cost',
+        'data_issues': 'missing_price',
+    })
+
+
+def test_expense_only_crypto_spend_excluded_from_lot_disposals_and_taxable(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Expense-only crypto spends (`count_cost_basis_pnl=False`) — both partial-lot and
+    long-term tax-free lots — realize 100% taxable expense PnL (`tax_status=taxable`, not
+    `mixed`) and emit zero rows in `lot_disposals.csv`, matching `export_counts`."""
     add_accounting_rule(
         database,
         HistoryEventType.SPEND,
@@ -1406,30 +1406,42 @@ def test_expense_only_spend_of_long_term_lot_is_taxable_not_mixed(
     _run_usd_cost_basis(
         database=database,
         events=[
-            make_evm_event(t_old, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(t_old, HistoryEventType.RECEIVE, amount='1.5'),
+            make_evm_event(JAN_10_2024, HistoryEventType.SPEND, amount='1', event_subtype=HistoryEventSubType.PAYMENT),  # noqa: E501
             make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1', event_subtype=HistoryEventSubType.PAYMENT),  # noqa: E501
         ],
-        price_map={(A_ETH, t_old): '1000', (A_ETH, FEB_15_2024): '2000'},
+        price_map={
+            (A_ETH, t_old): '1000',
+            (A_ETH, JAN_10_2024): '2000',
+            (A_ETH, FEB_15_2024): '2500',
+        },
         taxfree_after_period=365 * DAY,
     )
 
+    fq = HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024)
+    summary = query_pnl_report_summary(database=database, filter_query=fq)
     parsed = _export_and_parse(
-        database,
-        tmp_path,
-        {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
-        filter_query=HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024),
+        database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
+        filter_query=fq,
     )
     _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
     _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
 
-    assert len(pnl_rows) == 1
+    assert len(pnl_rows) == 2
     _assert_subset(pnl_rows[0], {
         'tax_status': 'taxable',
         'taxable_pnl_usd': '-2000',
         'taxfree_pnl_usd': '0',
         'total_pnl_usd': '-2000',
     })
+    _assert_subset(pnl_rows[1], {
+        'tax_status': 'taxable',
+        'taxable_pnl_usd': '-2500',
+        'taxfree_pnl_usd': '0',
+        'total_pnl_usd': '-2500',
+    })
     assert lot_rows == []
+    assert summary['export_counts']['lot_disposals'] == 0
 
 
 def test_export_uses_single_read_transaction(

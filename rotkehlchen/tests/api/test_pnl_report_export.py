@@ -85,6 +85,7 @@ def test_pnl_export_web_zip_and_single_csv_download(
             'lot_disposals.csv',
             'summary.csv',
             'rules_and_settings.csv',
+            'acquisitions_and_transfers.csv',
         ]
         pnl_rows = list(csv.DictReader(io.StringIO(zf.read('pnl_events.csv').decode('utf-8'))))
         assert len(pnl_rows) == 2

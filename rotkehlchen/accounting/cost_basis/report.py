@@ -92,6 +92,7 @@ DEFAULT_PNL_EXPORT_FILES: Final[tuple[PnlExportFile, ...]] = (
     PnlExportFile.LOT_DISPOSALS,
     PnlExportFile.SUMMARY,
     PnlExportFile.RULES_AND_SETTINGS,
+    PnlExportFile.ACQUISITIONS_AND_TRANSFERS,
 )
 
 CATEGORY_ORDER: Final[tuple[PnlEventCategory, ...]] = (
@@ -647,7 +648,7 @@ class _OpenIssueRow(NamedTuple):
     related_event_ids: tuple[int, ...] = ()
 
 
-def _parse_incomplete_swap_leg_ids(payload_json: str | None) -> tuple[int, ...]:
+def parse_incomplete_swap_leg_ids(payload_json: str | None) -> tuple[int, ...]:
     if not payload_json:
         return ()
     try:
@@ -848,12 +849,24 @@ def _ignores_accounting_rule(row: _SummaryRow) -> bool:
     )
 
 
-def _is_builtin_cost_basis_event(row: _SummaryRow) -> bool:
+def is_builtin_cost_basis_event(
+        entry_type: HistoryBaseEntryType,
+        event_type: HistoryEventType,
+        asset_id: str,
+) -> bool:
     """Whether an event without a matching rule is handled by built-in cost-basis mechanics."""
     return (
-        row.entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES or
-        row.event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
-        row.asset == A_KFEE.identifier
+        entry_type in BUILTIN_RULE_FREE_ENTRY_TYPES or
+        event_type in BUILTIN_RULE_FREE_EVENT_TYPES or
+        asset_id == A_KFEE.identifier
+    )
+
+
+def _is_builtin_cost_basis_event(row: _SummaryRow) -> bool:
+    return is_builtin_cost_basis_event(
+        entry_type=row.entry_type,
+        event_type=row.event_type,
+        asset_id=row.asset,
     )
 
 
@@ -1026,7 +1039,7 @@ def _count_open_data_issues(
             protocol=protocol,
             asset=asset,
             event_identifier=event_identifier,
-            related_event_ids=_parse_incomplete_swap_leg_ids(payload_json),
+            related_event_ids=parse_incomplete_swap_leg_ids(payload_json),
         )
         for (
             kind, location, location_label, protocol, asset, event_identifier, payload_json,
@@ -1135,7 +1148,7 @@ def _count_open_data_issues(
                         event_identifier in lineage_event_ids or
                         any(
                             leg_id in lineage_event_ids
-                            for leg_id in _parse_incomplete_swap_leg_ids(payload_json)
+                            for leg_id in parse_incomplete_swap_leg_ids(payload_json)
                         )
                     ):
                         issues_by_kind[IssueKind.INCOMPLETE_SWAP.value] += 1
@@ -1770,11 +1783,20 @@ def _build_summary_response(
         )
     ]
 
+    tax_schedule_rows_count = (
+        int(PnlEventCategory.DISPOSAL.value in agg.by_category) +
+        int(
+            PnlEventCategory.STAKING_REWARD.value in agg.by_category or
+            PnlEventCategory.INCOME.value in agg.by_category,
+        ) +
+        int(PnlEventCategory.FEE.value in agg.by_category)
+    )
     summary_rows_count = (
         len(by_category_rows) +
         len(by_asset_rows) +
         len(by_location_rows) +
         len(by_month_rows) +
+        tax_schedule_rows_count +
         (1 if len(agg.totals_acc.events) > 0 else 0)
     )
 

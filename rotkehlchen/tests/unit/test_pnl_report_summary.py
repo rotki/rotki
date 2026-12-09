@@ -559,12 +559,12 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
     expected_summary_rows = sum(
         len(summary['breakdowns'][k])
         for k in ('by_category', 'by_asset', 'by_location', 'by_month')
-    ) + 1
+    ) + 3 + 1  # 3 tax-schedule subtotals (capital_gains, ordinary_income, fees) + grand_total
     assert summary['export_counts']['summary'] == expected_summary_rows
     assert summary['export_counts']['rules_and_settings'] == (
         RULES_AND_SETTINGS_STATIC_ROWS + len(summary['applied_rules'])
     )
-    assert len(DEFAULT_PNL_EXPORT_FILES) == 4
+    assert len(DEFAULT_PNL_EXPORT_FILES) == 5
 
 
 def test_summary_rule_attribution(database: DBHandler) -> None:
@@ -5762,5 +5762,5 @@ def test_summary_out_of_range_timestamps_use_fallback_month_key(database: DBHand
         sum(
             len(summary['breakdowns'][k])
             for k in ('by_category', 'by_asset', 'by_location', 'by_month')
-        ) + 1
+        ) + 1 + 1  # 1 tax-schedule subtotal (capital_gains) + grand_total
     )
