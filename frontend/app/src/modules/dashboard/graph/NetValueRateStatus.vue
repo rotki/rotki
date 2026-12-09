@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RuiButton, RuiDialog } from '@rotki/ui-library';
+import { RuiButton, RuiDialog, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -33,9 +33,29 @@ const canAddRates = computed<boolean>(() => get(failedDailyPrices)[CURRENCY_USD]
     </p>
     <p
       v-else-if="status.pending > 0 && status.paused"
+      class="flex items-center gap-1 text-rui-text-disabled"
       data-testid="net-value-rate-status-paused"
     >
-      {{ t('net_value_rate_status.paused', { count: status.pending }, status.pending) }}
+      <span>{{ t('net_value_rate_status.paused', { count: status.pending }, status.pending) }}</span>
+      <RuiTooltip
+        :open-delay="400"
+        :class-names="{ tooltip: 'max-w-64' }"
+      >
+        <template #activator>
+          <span
+            tabindex="0"
+            role="img"
+            class="inline-flex rounded-sm cursor-help focus-visible:focus-ring"
+            :aria-label="t('net_value_rate_status.paused_hint')"
+          >
+            <RuiIcon
+              name="lu-circle-pause"
+              size="14"
+            />
+          </span>
+        </template>
+        {{ t('net_value_rate_status.paused_hint') }}
+      </RuiTooltip>
     </p>
     <p
       v-else-if="status.pending > 0"

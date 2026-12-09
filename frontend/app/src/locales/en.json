@@ -6157,7 +6157,8 @@
   },
   "net_value_rate_status": {
     "add_rates": "Add rates",
-    "paused": "The historical exchange rate of {count} point is fetched once rotki is back in focus | The historical exchange rates of {count} points are fetched once rotki is back in focus",
+    "paused": "Historical exchange rate of {count} point pending | Historical exchange rates of {count} points pending",
+    "paused_hint": "Fetching resumes once rotki is back in focus",
     "pending": "Fetching the historical exchange rate of {count} point | Fetching the historical exchange rates of {count} points",
     "rate_limited": "The price oracles are rate limiting requests, so exchange rates will be fetched again in a few minutes",
     "unavailable": "No historical exchange rate could be found or fetched for {count} point, so it uses an estimated rate | No historical exchange rate could be found or fetched for {count} points, so they use an estimated rate"
