@@ -1443,25 +1443,11 @@
       }
     },
     "exchanges": {
-      "gate": {
-        "location": {
-          "europe": "欧洲",
-          "global": "全球",
-          "us": "美国（US）"
-        }
-      },
       "kraken": {
         "type": {
           "intermediate": "中级",
           "pro": "Pro",
           "starter": "Starter / Express"
-        }
-      },
-      "okx": {
-        "location": {
-          "eea": "欧洲经济区（EEA）",
-          "global": "全球",
-          "us": "美国（US）"
         }
       }
     },
