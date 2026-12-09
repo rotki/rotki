@@ -160,6 +160,73 @@ impl AssetType {
             AssetType::HyperliquidToken => "hyperliquid token".to_string(),
         }
     }
+
+    pub fn is_crypto_asset(self) -> bool {
+        !matches!(
+            self,
+            AssetType::Fiat | AssetType::Nft | AssetType::CustomAsset
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum TokenKind {
+    Erc20 = 1,
+    Erc721 = 2,
+    Unknown = 3,
+    SplToken = 4,
+    SplNft = 5,
+}
+
+impl TokenKind {
+    pub fn deserialize_from_db(value: &str) -> Result<Self, String> {
+        if value.len() != 1 {
+            return Err(format!(
+                "Failed to deserialize TokenKind DB value from multi-character value: {value}"
+            ));
+        }
+        let code = value.chars().next().ok_or_else(|| {
+            "Failed to deserialize TokenKind DB value from empty string".to_string()
+        })? as u32;
+        if code < 65 {
+            return Err(format!("Failed to deserialize TokenKind DB value {value}"));
+        }
+        match code - 64 {
+            1 => Ok(TokenKind::Erc20),
+            2 => Ok(TokenKind::Erc721),
+            3 => Ok(TokenKind::Unknown),
+            4 => Ok(TokenKind::SplToken),
+            5 => Ok(TokenKind::SplNft),
+            _ => Err(format!("Failed to deserialize TokenKind DB value {value}")),
+        }
+    }
+
+    pub fn deserialize_evm_from_db(value: &str) -> Result<Self, String> {
+        let kind = Self::deserialize_from_db(value)?;
+        if !matches!(kind, TokenKind::Erc20 | TokenKind::Erc721) {
+            return Err(format!("Expected EVM token kind, got {kind:?}"));
+        }
+        Ok(kind)
+    }
+
+    pub fn deserialize_solana_from_db(value: &str) -> Result<Self, String> {
+        let kind = Self::deserialize_from_db(value)?;
+        if !matches!(kind, TokenKind::SplToken | TokenKind::SplNft) {
+            return Err(format!("Expected solana token kind, got {kind:?}"));
+        }
+        Ok(kind)
+    }
+
+    pub fn serialize(self) -> &'static str {
+        match self {
+            TokenKind::Erc20 => "erc20",
+            TokenKind::Erc721 => "erc721",
+            TokenKind::Unknown => "unknown",
+            TokenKind::SplToken => "spl token",
+            TokenKind::SplNft => "spl nft",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

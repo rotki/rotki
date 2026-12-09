@@ -31,6 +31,66 @@ impl EvmAddress {
     }
 }
 
+/// Converts any valid 40-hex-character `0x`/`0X` EVM address to its EIP-55 checksummed form.
+pub fn to_checksum_address(value: &str) -> Option<String> {
+    let hex_part = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))?;
+    if hex_part.len() != 40 || hex::decode(hex_part).is_err() {
+        return None;
+    }
+
+    let lowercase = hex_part.to_ascii_lowercase();
+    let hash = Keccak256::digest(lowercase.as_bytes());
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (index, ch) in lowercase.bytes().enumerate() {
+        if ch.is_ascii_alphabetic() {
+            let hash_nibble = if index % 2 == 0 {
+                hash[index / 2] >> 4
+            } else {
+                hash[index / 2] & 0x0f
+            };
+            if hash_nibble >= 8 {
+                out.push(ch.to_ascii_uppercase() as char);
+            } else {
+                out.push(ch as char);
+            }
+        } else {
+            out.push(ch as char);
+        }
+    }
+    Some(out)
+}
+
+/// Checks whether `address` is a valid base58-encoded 32-byte Solana address.
+pub fn is_valid_solana_address(address: &str) -> bool {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    if address.is_empty() {
+        return false;
+    }
+
+    let mut bytes = Vec::new();
+    for &b in address.as_bytes() {
+        let Some(digit) = ALPHABET.iter().position(|&c| c == b) else {
+            return false;
+        };
+        let mut carry = digit;
+        for byte in bytes.iter_mut().rev() {
+            carry += (*byte as usize) * 58;
+            *byte = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.insert(0, (carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+
+    let leading_zeros = address.bytes().take_while(|&b| b == b'1').count();
+    leading_zeros + bytes.len() == 32
+}
+
 impl Display for EvmAddress {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "0x{}", hex::encode(self.0))
@@ -274,5 +334,32 @@ mod tests {
 
         // Missing Solana address
         assert_eq!(parse_asset_identifier("solana/token:"), None);
+    }
+
+    #[test]
+    fn test_to_checksum_address() {
+        assert_eq!(
+            to_checksum_address("0x6b175474e89094c44da98b954eedeac495271d0f").as_deref(),
+            Some("0x6B175474E89094C44Da98b954EedeAC495271d0F")
+        );
+        assert_eq!(
+            to_checksum_address("0X6B175474E89094C44DA98B954EEDEAC495271D0F").as_deref(),
+            Some("0x6B175474E89094C44Da98b954EedeAC495271d0F")
+        );
+        assert_eq!(to_checksum_address("0xInvalid"), None);
+        assert_eq!(to_checksum_address("6b175474e89094c44da98b954eedeac495271d0f"), None);
+    }
+
+    #[test]
+    fn test_is_valid_solana_address() {
+        assert!(is_valid_solana_address(
+            "So11111111111111111111111111111111111111112"
+        ));
+        assert!(is_valid_solana_address(
+            "11111111111111111111111111111111"
+        ));
+        assert!(!is_valid_solana_address("short"));
+        assert!(!is_valid_solana_address("0OIl"));
+        assert!(!is_valid_solana_address(""));
     }
 }
