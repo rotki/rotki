@@ -5,14 +5,10 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Self, TypeVar
 
-from eth_utils import is_hex_address
-
 from rotkehlchen.accounting.types import SchemaEventType
 from rotkehlchen.api.v1.types import IncludeExcludeFilterData
 from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
-from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
-from rotkehlchen.chain.hyperliquid.validation import is_valid_hyperliquid_token_address
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.db.constants import (
     CHAIN_EVENT_FIELDS,
@@ -54,6 +50,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Sequence
 
     from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.assets.types import AssetFlag, AssetType
     from rotkehlchen.chain.evm.types import EvmAccount
     from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
     from rotkehlchen.locations.types import LocationIdentifier
@@ -111,24 +108,9 @@ class TimestampProximityOrder:
     ascending: bool = True
 
 
-@dataclass(frozen=True)
-class LevenshteinOrder:
-    """Order rows by the Levenshtein distance of their name/symbol to a search term.
-
-    The term is emitted as bound query parameters, never spliced into the SQL, so this can only
-    ever express the fuzzy ordering and not arbitrary SQL. Requires the ``levenshtein`` scalar
-    function to be registered on the connection (done for the global DB connection in
-    rotkehlchen/db/drivers/sqlite.py).
-    """
-    term: str
-    name_field: str = 'name'
-    symbol_field: str = 'symbol'
-    ascending: bool = True
-
-
 # A single ordering rule is either a (column_name, ascending) pair - validated as a plain column
-# name - or a typed proximity/levenshtein ordering. No other shape can reach the ORDER BY clause.
-OrderByRule = tuple[str, bool] | TimestampProximityOrder | LevenshteinOrder
+# name - or a typed proximity ordering. No other shape can reach the ORDER BY clause.
+OrderByRule = tuple[str, bool] | TimestampProximityOrder
 
 
 class DBFilterOrder(NamedTuple):
@@ -145,21 +127,6 @@ class DBFilterOrder(NamedTuple):
             if isinstance(rule, TimestampProximityOrder):
                 querystr += f"ABS(timestamp - ?) {'ASC' if rule.ascending else 'DESC'}"
                 bindings.append(rule.anchor)
-                continue
-
-            if isinstance(rule, LevenshteinOrder):
-                if not (
-                    is_valid_order_by_attribute(rule.name_field) and
-                    is_valid_order_by_attribute(rule.symbol_field)
-                ):
-                    raise InvalidFilter(f'Invalid levenshtein order fields {rule.name_field}, {rule.symbol_field}')  # noqa: E501
-                querystr += (
-                    'MIN('
-                    f"levenshtein(?, lower(COALESCE({rule.name_field}, ''))), "
-                    f"levenshtein(?, lower(COALESCE({rule.symbol_field}, '')))"
-                    f") {'ASC' if rule.ascending else 'DESC'}"
-                )
-                bindings.extend((rule.term, rule.term))
                 continue
 
             attribute, ascending = rule
@@ -2254,16 +2221,9 @@ class AssetsFilterQuery(DBFilterQuery):
             chain_id: ChainID | None = None,
             identifier_column_name: str = 'identifier',
             ignored_assets_handling: IgnoredAssetsHandling = IgnoredAssetsHandling.NONE,
-            rank_by_levenshtein: bool = False,
     ) -> AssetsFilterQuery:
         if order_by_rules is None:
             order_by_rules = [('name', True)]
-
-        # When a name/symbol search is active, rank the (already LIKE-prefiltered) matches by
-        # levenshtein closeness so the best matches lead, mirroring the assets search dropdown.
-        # The requested/default column sort is kept as the tiebreaker.
-        if rank_by_levenshtein and (term := name if name is not None else symbol) is not None:
-            order_by_rules = [LevenshteinOrder(term=term.casefold()), *order_by_rules]
 
         filter_query = cls.create(
             and_op=and_op,
@@ -2584,113 +2544,6 @@ class MultiTableFilterQuery:
             query_parts.append(filter_query)
 
         return ' '.join(query_parts), bindings
-
-
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
-class LevenshteinFilterQuery(MultiTableFilterQuery):
-    """
-    Filter query for levenshtein search. Accepts a substring or an address to filter by and a
-    chain id. Is used for querying both assets and nfts.
-    """
-    substring_search: str | None
-    ignored_assets_handling: IgnoredAssetsHandling = IgnoredAssetsHandling.NONE
-
-    @classmethod
-    def make(
-            cls,
-            and_op: bool = True,
-            substring_search: str | None = None,
-            chain_id: ChainID | None = None,
-            address: ChecksumEvmAddress | SolanaAddress | str | None = None,
-            asset_type: AssetType | None = None,
-            ignored_assets_handling: IgnoredAssetsHandling = IgnoredAssetsHandling.NONE,
-    ) -> LevenshteinFilterQuery:
-        assert substring_search is not None or address is not None  # substring search and address can't be none at the same time  # noqa: E501
-        filter_query = LevenshteinFilterQuery(
-            and_op=and_op,
-            filters=[],
-            substring_search=substring_search,
-        )
-        filter_query.ignored_assets_handling = ignored_assets_handling
-        filters: list[tuple[DBFilter, str]] = []  # filter + table name for which to use it.
-        if substring_search is not None:
-            name_filter = DBSubStringFilter(
-                and_op=True,
-                field='name',
-                search_string=substring_search,
-            )
-            assets_substring_filter = DBNestedFilter(
-                and_op=False,
-                filters=[
-                    name_filter,
-                    DBSubStringFilter(
-                        and_op=True,
-                        field='symbol',
-                        search_string=substring_search,
-                    ),
-                ],
-            )
-            filters.append((assets_substring_filter, 'assets'))
-            nfts_substring_filter = DBNestedFilter(
-                and_op=False,
-                filters=[
-                    name_filter,
-                    DBSubStringFilter(
-                        and_op=True,
-                        field='collection_name',
-                        search_string=substring_search,
-                    ),
-                ],
-            )
-            filters.append((nfts_substring_filter, 'nfts'))
-
-        # Handle chain_id and asset_type filters with native token inclusion
-        chain_and_type_filters: list[DBFilter] = []
-        native_token_id: str | None = None
-
-        if chain_id is not None:
-            chain_and_type_filters.append(DBEqualsFilter(
-                and_op=True,
-                column='chain',
-                value=chain_id.serialize_for_db(),
-            ))
-            native_token_id = chain_id.to_blockchain().get_native_token_id()
-
-        if asset_type is not None:
-            chain_and_type_filters.append(DBEqualsFilter(
-                and_op=True,
-                column='assets.type',
-                value=asset_type.serialize_for_db(),
-            ))
-            if asset_type == AssetType.SOLANA_TOKEN:
-                native_token_id = SupportedBlockchain.SOLANA.get_native_token_id()
-
-        # Combine chain and type filters with the native token identifier filter
-        if len(chain_and_type_filters) > 0:
-            chain_and_type_filter = DBNestedFilter(and_op=True, filters=chain_and_type_filters)
-            filters.append((
-                DBNestedFilter(
-                    and_op=False,
-                    filters=[chain_and_type_filter, DBEqualsFilter(
-                        and_op=True,
-                        column='assets.identifier',
-                        value=native_token_id,
-                    )],
-                ) if native_token_id is not None else chain_and_type_filter,
-                'assets',
-            ))
-
-        if address is not None:
-            if is_valid_hyperliquid_token_address(address):
-                column = 'hyperliquid_tokens.address'
-            elif is_hex_address(address):
-                column = 'evm_tokens.address'
-            else:
-                column = 'solana_tokens.address'
-            filters.append((DBEqualsFilter(and_op=True, column=column, value=address), 'assets'))
-
-        filter_query.filters = filters
-        return filter_query
 
 
 class EvmTransactionsNotDecodedFilterQuery(DBFilterQuery):

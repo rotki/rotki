@@ -7,6 +7,7 @@ import requests
 
 from rotkehlchen.accounting.structures.balance import BalanceType
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
+from rotkehlchen.assets.types import AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
@@ -15,6 +16,7 @@ from rotkehlchen.constants.resolver import (
     ethaddress_to_identifier,
     evm_address_to_identifier,
 )
+from rotkehlchen.db.filtering import AssetsFilterQuery
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.locations.constants import (
@@ -61,45 +63,43 @@ def assert_token_entry_exists_in_result(
 def test_query_user_tokens(rotkehlchen_api_server: APIServer) -> None:
     """Test that using the query user ethereum tokens endpoint works"""
     expected_tokens = create_initial_expected_globaldb_test_tokens()
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     # Test querying by address
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
+    entries, _ = GlobalDBHandler.retrieve_assets(
+        userdb=db,
+        filter_query=AssetsFilterQuery.make(
+            address=user_token_address1,
+            chain_id=ChainID.ETHEREUM,
         ),
-        json={'address': user_token_address1, 'evm_chain': ChainID.ETHEREUM.to_name()},
     )
-    result: Any = assert_proper_sync_response_with_result(response)['entries'][0]
+    result: Any = entries[0]
     expected_result = expected_tokens[0].to_dict()
     expected_result['identifier'] = ethaddress_to_identifier(user_token_address1)
     expected_result['is_rebasing'] = False
     assert result == expected_result
 
     # Test querying all
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
-        ),
-        json={'asset_type': 'evm token'},
+    entries, _ = GlobalDBHandler.retrieve_assets(
+        userdb=db,
+        filter_query=AssetsFilterQuery.make(asset_type=AssetType.EVM_TOKEN),
     )
-    result = assert_proper_sync_response_with_result(response)['entries']
     expected_result_2 = [x.to_dict() for x in expected_tokens]
-    assert_token_entry_exists_in_result(result, expected_result_2)
+    assert_token_entry_exists_in_result(entries, expected_result_2)
     # This check is to make sure the sqlite query works correctly and queries only for tokens
-    assert all(x['address'] is not None for x in result), 'All returned tokens should have address'
+    assert all(x['address'] is not None for x in entries), (
+        'All returned tokens should have address'
+    )
 
     # test that querying an unknown address for a token is properly handled
     unknown_address = make_evm_address()
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
+    entries, _ = GlobalDBHandler.retrieve_assets(
+        userdb=db,
+        filter_query=AssetsFilterQuery.make(
+            address=unknown_address,
+            chain_id=ChainID.ETHEREUM,
         ),
-        json={'address': unknown_address, 'evm_chain': ChainID.ETHEREUM.to_name()},
     )
-    result = assert_proper_sync_response_with_result(response)
-    assert len(result['entries']) == 0
+    assert len(entries) == 0
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -130,14 +130,10 @@ def test_adding_user_tokens(
     result = assert_proper_sync_response_with_result(response)
     assert result == {'identifier': USER_TOKEN3.identifier}
 
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
-        ),
-        json={'asset_type': 'evm token'},
+    result, _ = GlobalDBHandler.retrieve_assets(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        filter_query=AssetsFilterQuery.make(asset_type=AssetType.EVM_TOKEN),
     )
-    result = assert_proper_sync_response_with_result(response)['entries']
     expected_tokens = expected_tokens.copy() + [
         USER_TOKEN3,
         EvmToken.initialize(
@@ -347,14 +343,10 @@ def test_editing_user_tokens(
     )
     assert_proper_response(response)
 
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
-        ),
-        json={'asset_type': 'evm token'},
+    result, _ = GlobalDBHandler.retrieve_assets(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        filter_query=AssetsFilterQuery.make(asset_type=AssetType.EVM_TOKEN),
     )
-    result = assert_proper_sync_response_with_result(response)['entries']
     expected_tokens = deepcopy(expected_tokens)
     object.__setattr__(expected_tokens[0], 'name', new_name)
     object.__setattr__(expected_tokens[0], 'symbol', new_symbol)
@@ -452,14 +444,10 @@ def test_deleting_user_tokens(rotkehlchen_api_server: APIServer) -> None:
     )
     assert_proper_response(response)
 
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
-        ),
-        json={'asset_type': 'evm token'},
+    result, _ = GlobalDBHandler.retrieve_assets(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        filter_query=AssetsFilterQuery.make(asset_type=AssetType.EVM_TOKEN),
     )
-    result = assert_proper_sync_response_with_result(response)['entries']
     expected_tokens = initial_expected_tokens[:-1]
     expected_result = [x.to_dict() for x in expected_tokens]
     assert_token_entry_exists_in_result(result, expected_result)
@@ -508,14 +496,14 @@ def test_deleting_user_tokens(rotkehlchen_api_server: APIServer) -> None:
 
     # Check that the initial token of the test has MKR as swapped for token
     # this is just a sanity check as the fixture initialization should take care of it
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
+    entries, _ = GlobalDBHandler.retrieve_assets(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        filter_query=AssetsFilterQuery.make(
+            address=initial_tokens[0].evm_address,
+            chain_id=ChainID.ETHEREUM,
         ),
-        json={'address': initial_tokens[0].evm_address, 'evm_chain': ChainID.ETHEREUM.to_name()},
     )
-    result = assert_proper_sync_response_with_result(response)['entries'][0]
+    result = entries[0]
     assert result['swapped_for'] == A_MKR.identifier
 
     # test that trying to delete a token (MKR) that is used as swapped_for
@@ -542,14 +530,10 @@ def test_deleting_user_tokens(rotkehlchen_api_server: APIServer) -> None:
     )
     assert_proper_response(response)
 
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
-        ),
-        json={'asset_type': 'evm token'},
+    result, _ = GlobalDBHandler.retrieve_assets(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        filter_query=AssetsFilterQuery.make(asset_type=AssetType.EVM_TOKEN),
     )
-    result = assert_proper_sync_response_with_result(response)['entries']
     expected_tokens = initial_expected_tokens[2:-1]
     expected_result = [x.to_dict() for x in expected_tokens]
     assert_token_entry_exists_in_result(result, expected_result)
@@ -713,16 +697,10 @@ def test_adding_evm_token_with_underlying_token(
     result = assert_proper_sync_response_with_result(response)
     assert result['identifier'] == token_identifier
 
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
-        ),
-        json={
-            'identifiers': [token_identifier],
-        },
+    entries, _ = GlobalDBHandler.retrieve_assets(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        filter_query=AssetsFilterQuery.make(identifiers=[token_identifier]),
     )
-    result = assert_proper_sync_response_with_result(response)
     underlying_tokens = [
         {
             'address': '0xB2FdD60AD80ca7bA89B9BAb3b5336c2601C020b4',
@@ -755,42 +733,31 @@ def test_adding_evm_token_with_underlying_token(
             'coingecko': 'blackpool-token',
         },
     ]
-    assert result['entries'] == expected_result
+    assert entries == expected_result
 
     # Check that pagination with underlying tokens returns the correct result
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
+    entries, entries_found = GlobalDBHandler.retrieve_assets(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        filter_query=AssetsFilterQuery.make(
+            name='my balancer token',
+            limit=2,
         ),
-        json={
-            'name': 'my balancer token',
-            'limit': 2,
-        },
     )
-    result = assert_proper_sync_response_with_result(response)
-    assert result['entries_found'] == 2
-    # the search is now relevance-ranked, so the exact match 'my balancer token' leads and
-    # 'my balancer token b' follows
-    assert result['entries'][0]['underlying_tokens'] == underlying_tokens
-    assert len(result['entries'][1]['underlying_tokens']) == 2
+    assert entries_found == 2
+    assert entries[0]['underlying_tokens'] == underlying_tokens
+    assert len(entries[1]['underlying_tokens']) == 2
 
-    response = requests.post(
-        api_url_for(
-            rotkehlchen_api_server,
-            'allassetsresource',
+    entries, entries_found = GlobalDBHandler.retrieve_assets(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        filter_query=AssetsFilterQuery.make(
+            name='my balancer token',
+            limit=1,
+            offset=1,
+            order_by_rules=[('name', True)],
         ),
-        json={
-            'name': 'my balancer token',
-            'limit': 1,
-            'offset': 1,
-            'order_by_attributes': ['name'],
-            'ascending': [True],
-        },
     )
-    result = assert_proper_sync_response_with_result(response)
-    assert result['entries_found'] == 2
-    assert result['entries'][0]['underlying_tokens'] == [
+    assert entries_found == 2
+    assert entries[0]['underlying_tokens'] == [
         {
             'address': underlying_token_1,
             'token_kind': 'erc20',

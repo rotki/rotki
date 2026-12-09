@@ -26,8 +26,6 @@ from rotkehlchen.assets.asset import (
     SolanaToken,
 )
 from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
-from rotkehlchen.assets.nft_handling import NftHandling
-from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.banks.manifest import BankConnectorType
 from rotkehlchen.chain.accounts import OptionalBlockchainAccount
@@ -51,7 +49,6 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAcc
 from rotkehlchen.chain.evm.decoding.ens.utils import is_valid_ens_name
 from rotkehlchen.chain.evm.names import maybe_resolve_name
 from rotkehlchen.chain.evm.types import EvmIndexer, SerializableChainIndexerOrder
-from rotkehlchen.chain.hyperliquid.validation import is_valid_hyperliquid_token_address
 from rotkehlchen.chain.solana.validation import is_valid_solana_address
 from rotkehlchen.chain.substrate.types import SubstrateAddress, SubstratePublicKey
 from rotkehlchen.chain.substrate.utils import (
@@ -75,7 +72,6 @@ from rotkehlchen.db.filtering import (
     INTERNAL_TX_CONFLICTS_COLUMN_MAP,
     AccountingRulesFilterQuery,
     AddressbookFilterQuery,
-    AssetsFilterQuery,
     ConnectorAssetMappingsFilterQuery,
     CounterpartyAssetMappingsFilterQuery,
     CustomAssetsFilterQuery,
@@ -87,7 +83,6 @@ from rotkehlchen.db.filtering import (
     HistoryEventWithCounterpartyFilterQuery,
     HistoryEventWithTxRefFilterQuery,
     InternalTxConflictsFilterQuery,
-    LevenshteinFilterQuery,
     NFTFilterQuery,
     PaginatedFilterQuery,
     ReportDataFilterQuery,
@@ -187,7 +182,6 @@ from rotkehlchen.types import (
     DEFAULT_ADDRESS_NAME_PRIORITY,
     EVM_CHAIN_IDS_WITH_TRANSACTIONS,
     EVM_CHAINS_WITH_TRANSACTIONS,
-    EVMLIKE_CHAIN_NAMES,
     NON_EVM_CHAINS,
     SUPPORTED_SUBSTRATE_CHAINS_TYPE,
     AddressbookEntry,
@@ -3051,191 +3045,6 @@ class IgnoredAssetsSchema(Schema):
 
 class IgnoredActionsModifySchema(Schema):
     data = DelimitedOrNormalList(NonEmptyStringField(required=True), required=True)
-
-
-class AssetsPostSchema(DBPaginationSchema, DBOrderBySchema):
-    name = EmptyAsNoneStringField(load_default=None)
-    symbol = EmptyAsNoneStringField(load_default=None)
-    asset_type = SerializableEnumField(enum_class=AssetType, load_default=None)
-    asset_flag = StrEnumField(enum_class=AssetFlag, load_default=None)
-    address = EmptyAsNoneStringField(load_default=None)
-    evm_chain = EvmChainNameField(load_default=None)
-    ignored_assets_handling = SerializableEnumField(enum_class=IgnoredAssetsHandling, load_default=IgnoredAssetsHandling.NONE)  # noqa: E501
-    show_user_owned_assets_only = fields.Boolean(load_default=False)
-    show_whitelisted_assets_only = fields.Boolean(load_default=False)
-    identifiers = DelimitedOrNormalList(
-        NonEmptyStringField(required=True),
-        load_default=None,
-    )
-
-    def __init__(self, db: DBHandler) -> None:
-        super().__init__()
-        self.db = db
-
-    @validates_schema
-    def validate_schema(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> None:
-        # the length of `order_by_attributes` and `ascending` are the same. So check only one.
-        if data['order_by_attributes'] is not None and len(data['order_by_attributes']) > 1:
-            raise ValidationError(
-                message='Multiple fields ordering is not allowed.',
-                field_name='order_by_attributes',
-            )
-
-        if (
-            data['evm_chain'] is not None and
-            data['asset_type'] not in (None, AssetType.EVM_TOKEN)
-        ):
-            raise ValidationError(
-                message='Filtering by evm_chain is only supported for evm tokens',
-                field_name='evm_chain',
-            )
-
-    @post_load
-    def make_assets_post_query(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> dict[str, Any]:
-        if (address := data['address']) is not None:
-            if is_valid_hyperliquid_token_address(address):
-                address = address.lower()
-            elif not is_valid_solana_address(address):
-                try:
-                    address = to_checksum_address(address)
-                except (ValueError, TypeError) as e:
-                    raise ValidationError(
-                        message=f'Given value {address} is not a valid EVM, Solana, or Hyperliquid Core token address',  # noqa: E501
-                        field_name='address',
-                    ) from e
-
-        filter_query = AssetsFilterQuery.make(
-            and_op=True,
-            order_by_rules=create_order_by_rules_list(
-                data=data,
-                default_order_by_fields=['name'],
-            ),
-            limit=data['limit'],
-            offset=data['offset'],
-            name=data['name'],
-            symbol=data['symbol'],
-            asset_type=data['asset_type'],
-            asset_flag=data['asset_flag'],
-            chain_id=data['evm_chain'],
-            address=address,
-            identifiers=data['identifiers'],
-            show_user_owned_assets_only=data['show_user_owned_assets_only'],
-            show_whitelisted_assets_only=data['show_whitelisted_assets_only'],
-            ignored_assets_handling=data['ignored_assets_handling'],
-            # when a name/symbol search is active, always rank by fuzzy closeness first so the
-            # best matches lead (like the asset search dropdown). The requested/default column
-            # sort is kept as the tiebreaker. Only takes effect when name or symbol is set.
-            rank_by_levenshtein=True,
-        )
-        return {'filter_query': filter_query}
-
-
-class AssetsSearchLevenshteinSchema(Schema):
-    value = EmptyAsNoneStringField(load_default=None)
-    evm_chain = EvmChainNameField(load_default=None)
-    address = EmptyAsNoneStringField(load_default=None)
-    limit = fields.Integer(required=True)
-    nft_handling = SerializableEnumField(enum_class=NftHandling, load_default=NftHandling.EXCLUDE)
-    asset_type = SerializableEnumField(enum_class=AssetType, load_default=None)
-
-    def __init__(self, db: DBHandler) -> None:
-        super().__init__()
-        self.db = db
-
-    @pre_load
-    def maybe_replace_evmlike_chain(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> dict[str, Any]:
-        """Evmlike chains (zksync lite) have no tokens of their own since they
-        use the L1 tokens, so search as if on ethereum"""
-        if isinstance(data, dict) and data.get('evm_chain') in EVMLIKE_CHAIN_NAMES:
-            data['evm_chain'] = ChainID.ETHEREUM.to_name()
-        return data
-
-    @validates_schema
-    def validate_schema(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> None:
-        if data['value'] is None and data['address'] is None:
-            raise ValidationError('Either value or address need to be provided')
-
-    @post_load
-    def make_levenshtein_search_query(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> dict[str, Any]:
-        if (address := data['address']) is not None:
-            if is_valid_hyperliquid_token_address(address):
-                address = address.lower()
-            elif not is_valid_solana_address(address):
-                try:
-                    address = deserialize_evm_address(address)
-                except DeserializationError as e:
-                    raise ValidationError(
-                        message=f'Given value {address} is not a valid EVM, Solana, or Hyperliquid Core token address',  # noqa: E501
-                        field_name='address',
-                    ) from e
-
-        filter_query = LevenshteinFilterQuery.make(
-            and_op=True,
-            substring_search=data['value'].strip().casefold() if data['value'] else None,
-            chain_id=data['evm_chain'],
-            address=address,
-            asset_type=data['asset_type'],
-            ignored_assets_handling=IgnoredAssetsHandling.EXCLUDE,  # do not check ignored assets at search  # noqa: E501
-        )
-        return {
-            'filter_query': filter_query,
-            'limit': data['limit'],
-            'nft_handling': data['nft_handling'],
-        }
-
-
-class AssetsSearchByColumnSchema(DBOrderBySchema, DBPaginationSchema):
-    search_column = fields.String(
-        required=True,
-        validate=webargs.validate.OneOf(choices=('name', 'symbol')),
-    )
-    value = NonEmptyStringField(required=True)
-    evm_chain = EvmChainNameField(load_default=None)
-    return_exact_matches = fields.Boolean(load_default=False)
-
-    def __init__(self, db: DBHandler) -> None:
-        super().__init__()
-        self.db = db
-
-    @post_load
-    def make_assets_search_query(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> dict[str, Any]:
-        filter_query = AssetsFilterQuery.make(
-            and_op=True,
-            order_by_rules=create_order_by_rules_list(data=data, default_order_by_fields=['name']),
-            limit=data['limit'],
-            offset=0,  # this is needed for the `limit` argument to work.
-            substring_search=data['value'].strip(),
-            search_column=data['search_column'],
-            return_exact_matches=data['return_exact_matches'],
-            chain_id=data['evm_chain'],
-            identifier_column_name='assets.identifier',
-            ignored_assets_handling=IgnoredAssetsHandling.EXCLUDE,  # do not check ignored assets at search  # noqa: E501
-        )
-        return {'filter_query': filter_query}
 
 
 class AssetsMappingSchema(Schema):
