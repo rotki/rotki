@@ -1455,25 +1455,11 @@
       }
     },
     "exchanges": {
-      "gate": {
-        "location": {
-          "europe": "Avrupa",
-          "global": "Küresel",
-          "us": "Amerika Birleşik Devletleri (ABD)"
-        }
-      },
       "kraken": {
         "type": {
           "intermediate": "Intermediate",
           "pro": "Pro",
           "starter": "Starter / Express"
-        }
-      },
-      "okx": {
-        "location": {
-          "eea": "Avrupa Ekonomik Alanı (AEA)",
-          "global": "Küresel",
-          "us": "Amerika Birleşik Devletleri (ABD)"
         }
       }
     },
