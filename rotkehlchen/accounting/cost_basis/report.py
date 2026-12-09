@@ -276,7 +276,7 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
     counts_entire_amount_spend = _extract_bool_field(first, COUNTS_ENTIRE_AMOUNT_SPEND)
     basis_transfer_in_event_id = _extract_int_field(first, BASIS_TRANSFER_IN_EVENT_ID)
     eth2_principal_amount = _extract_fval_field(first, ETH2_PRINCIPAL_AMOUNT)
-    if 'lot_id' not in first and (
+    if 'lot_id' not in first and 'uncovered_amount' not in first and (
         swap_out_event_id is not None or
         BASIS_DEPENDENCY_EVENT_IDS in first or
         counts_cost_basis is not None or
@@ -1601,6 +1601,7 @@ class _SummaryAggregator:
                 is_paired_swap_receive=is_paired_swap_receive,
                 is_paired_swap_fee=is_paired_swap_fee,
                 is_paired_basis_transfer_spend=is_paired_basis_transfer_spend,
+                has_eth2_principal_receive=has_eth2_principal_receive,
             )
             return
 
@@ -1624,8 +1625,9 @@ class _SummaryAggregator:
             is_paired_swap_receive: bool,
             is_paired_swap_fee: bool,
             is_paired_basis_transfer_spend: bool,
+            has_eth2_principal_receive: bool = False,
     ) -> None:
-        self.acquisitions_and_transfers_count += 1
+        self.acquisitions_and_transfers_count += 2 if has_eth2_principal_receive else 1
         if not self._can_attribute_rule(row):
             return
 

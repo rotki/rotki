@@ -176,13 +176,14 @@ def test_pnl_export_validation_and_error_responses(
         response=_post_export(rotkehlchen_api_server, {'directory_path': []}),
         status_code=HTTPStatus.BAD_REQUEST,
     )
-    # Settings endpoint rejects multi-char CSV delimiter with 400
+    # Settings endpoint rejects multi-char CSV delimiter with 400 (nested under 'settings')
     assert_error_response(
         response=requests.put(
             api_url_for(rotkehlchen_api_server, 'settingsresource'),
-            json={'csv_export_delimiter': ';;'},
+            json={'settings': {'csv_export_delimiter': ';;'}},
         ),
         status_code=HTTPStatus.BAD_REQUEST,
+        contained_in_msg='CSV export delimiter must be a single character',
     )
     # Existing profile with a bad persisted delimiter fails cleanly with 400 without touching disk
     database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db

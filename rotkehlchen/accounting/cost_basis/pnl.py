@@ -49,7 +49,13 @@ SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset(
 
 
 def evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:
-    """Return the inclusive upper timestamp bound of `filter_query` in ms, or None if unbounded."""
+    """Return the inclusive last millisecond covered by `filter_query`, or None if unbounded.
+
+    For second-precision `to_ts` scaled to milliseconds (`scaling_factor = 1000`), this returns
+    `to_ts * 1000 + 999` — matching `DBTimestampFilter`'s half-open `< (to_ts + 1) * 1000`
+    predicate so sub-second events and issues inside the ending second are included while the
+    first millisecond of the next second is excluded.
+    """
     ts_filter = filter_query.timestamp_filter
     if ts_filter.to_ts is None:
         return None
@@ -278,6 +284,8 @@ def query_realized_pnl(
     and it is in the profit currency and cost basis method that the pass ran with.
 
     The amounts are summed here and not in SQLite, where they would be summed as floats.
+    `report_readiness.evaluated_through_ts` reports the inclusive last millisecond evaluated
+    (i.e. `to_ts * 1000 + 999` when bounded by a second-precision `to_ts`, or `None` if unbounded).
     """
     filters, bindings = filter_query.prepare(with_pagination=False, with_order=False)
     evaluated_through_ts = evaluated_through_ts_ms(filter_query)
