@@ -23,7 +23,6 @@ from rotkehlchen.db.locations import subtree_query
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
-from rotkehlchen.globaldb.cache import compute_cache_key
 from rotkehlchen.history.events.structures.auto_notes import AUTO_NOTES_SQL
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.locations.types import ROOT_LOCATION_IDENTIFIER, LocationScope
@@ -33,7 +32,6 @@ from rotkehlchen.types import (
     SUPPORTED_CHAIN_IDS,
     BTCAddress,
     BTCTxId,
-    CacheType,
     ChainID,
     ChecksumEvmAddress,
     EVMTxHash,
@@ -50,7 +48,6 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Sequence
 
     from rotkehlchen.assets.asset import Asset
-    from rotkehlchen.assets.types import AssetFlag, AssetType
     from rotkehlchen.chain.evm.types import EvmAccount
     from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
     from rotkehlchen.locations.types import LocationIdentifier
@@ -415,16 +412,6 @@ class DBSubStringFilter(DBFilter):
 
     def prepare(self) -> tuple[list[str], list[Any]]:
         return [f'{self.field} LIKE ?'], [f'%{self.search_string}%']
-
-
-@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
-class DBAssetFlagFilter(DBFilter):
-    asset_flag: AssetFlag
-
-    def prepare(self) -> tuple[list[str], list[Any]]:
-        return [
-            'INNER JOIN asset_flags AS AF USING(identifier) WHERE AF.flag=?',
-        ], [self.asset_flag.value]
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
@@ -2192,117 +2179,6 @@ class AddressbookFilterQuery(DBFilterQuery):
             filters.append(DBOptionalChainAddressesFilter(
                 and_op=False,
                 optional_chain_addresses=optional_chain_addresses,
-            ))
-        filter_query.filters = filters
-        return filter_query
-
-
-class AssetsFilterQuery(DBFilterQuery):
-    ignored_assets_handling: IgnoredAssetsHandling = IgnoredAssetsHandling.NONE
-
-    @classmethod
-    def make(
-            cls: type[AssetsFilterQuery],
-            and_op: bool = True,
-            order_by_rules: Sequence[OrderByRule] | None = None,
-            limit: int | None = None,
-            offset: int | None = None,
-            name: str | None = None,
-            symbol: str | None = None,
-            address: ChecksumEvmAddress | str | None = None,
-            substring_search: str | None = None,
-            search_column: str | None = None,
-            asset_type: AssetType | None = None,
-            asset_flag: AssetFlag | None = None,
-            identifiers: list[str] | None = None,
-            show_user_owned_assets_only: bool = False,
-            show_whitelisted_assets_only: bool = False,
-            return_exact_matches: bool = False,
-            chain_id: ChainID | None = None,
-            identifier_column_name: str = 'identifier',
-            ignored_assets_handling: IgnoredAssetsHandling = IgnoredAssetsHandling.NONE,
-    ) -> AssetsFilterQuery:
-        if order_by_rules is None:
-            order_by_rules = [('name', True)]
-
-        filter_query = cls.create(
-            and_op=and_op,
-            limit=limit,
-            offset=offset,
-            order_by_rules=order_by_rules,
-            order_by_case_sensitive=False,
-        )
-        filter_query.ignored_assets_handling = ignored_assets_handling
-        if asset_flag is not None:
-            filter_query.join_clause = DBAssetFlagFilter(and_op=True, asset_flag=asset_flag)
-
-        filters: list[DBFilter] = []
-        if name is not None:
-            filters.append(DBSubStringFilter(
-                and_op=True,
-                field='name',
-                search_string=name,
-            ))
-        if symbol is not None:
-            filters.append(DBSubStringFilter(
-                and_op=True,
-                field='symbol',
-                search_string=symbol,
-            ))
-        if asset_type is not None:
-            filters.append(DBEqualsFilter(
-                and_op=True,
-                column='type',
-                value=asset_type.serialize_for_db(),
-            ))
-        if substring_search is not None and search_column is not None:
-            if return_exact_matches is True:
-                filters.append(DBEqualsFilter(
-                    and_op=True,
-                    column=search_column,
-                    value=substring_search,
-                ))
-            else:
-                filters.append(DBSubStringFilter(
-                    and_op=True,
-                    field=search_column,
-                    search_string=substring_search,
-                ))
-        if identifiers is not None:
-            filters.append(DBMultiStringFilter(
-                and_op=True,
-                column=identifier_column_name,
-                values=identifiers,
-            ))
-        if show_user_owned_assets_only is True:
-            filters.append(DBSubtableSelectFilter(
-                and_op=True,
-                asset_key=identifier_column_name,
-                operator='IN',
-                select_value='asset_id',
-                select_table='user_owned_assets',
-                select_condition=None,
-            ))
-        if chain_id is not None:
-            filters.append(DBEqualsFilter(
-                and_op=True,
-                column='chain',
-                value=chain_id.serialize_for_db(),
-            ))
-        if address is not None:
-            filters.append(DBEqualsFilter(
-                and_op=True,
-                column='address',
-                value=address,
-            ))
-        if show_whitelisted_assets_only is True:
-            filters.append(DBSubtableSelectFilter(
-                and_op=True,
-                asset_key=identifier_column_name,
-                operator='IN',
-                select_value='value',
-                select_table='general_cache',
-                select_condition=f"key='{compute_cache_key((CacheType.SPAM_ASSET_FALSE_POSITIVE,))}'",
             ))
         filter_query.filters = filters
         return filter_query

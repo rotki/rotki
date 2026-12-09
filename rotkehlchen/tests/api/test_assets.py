@@ -1,6 +1,7 @@
 from contextlib import ExitStack
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -9,7 +10,7 @@ import requests
 from rotkehlchen.accounting.structures.balance import Balance, BalanceType
 from rotkehlchen.assets.asset import Asset, CustomAsset, EvmToken, HyperliquidToken
 from rotkehlchen.assets.resolver import AssetResolver
-from rotkehlchen.assets.types import AssetType
+from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
 from rotkehlchen.constants.assets import A_BTC, A_DAI, A_EUR, A_OP, A_USDC, A_WSOL
 from rotkehlchen.constants.misc import DEFAULT_BALANCE_LABEL, ONE
@@ -17,8 +18,8 @@ from rotkehlchen.constants.resolver import (
     hyperliquid_token_address_to_identifier,
     solana_address_to_identifier,
 )
+from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.custom_assets import DBCustomAssets
-from rotkehlchen.db.filtering import AssetsFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import (
@@ -439,15 +440,6 @@ def test_false_positive(rotkehlchen_api_server: APIServer, globaldb: GlobalDBHan
     result = assert_proper_sync_response_with_result(response)
     assert A_DAI in result
 
-    # test that the filter in the search for assets works
-    entries, entries_found = GlobalDBHandler.retrieve_assets(
-        userdb=db,
-        filter_query=AssetsFilterQuery.make(show_whitelisted_assets_only=True),
-    )
-    with globaldb.conn.read_ctx() as cursor:
-        assert entries_found == existing_whitelisted_count + 1
-    assert A_DAI.identifier in {entry['identifier'] for entry in entries}
-
     # remove it from the list of false positives
     response = requests.delete(
         api_url_for(
@@ -715,12 +707,12 @@ def test_add_solana_token(rotkehlchen_api_server: APIServer) -> None:
     result = assert_proper_sync_response_with_result(response)
     assert result['identifier'] == token_identifier
 
-    entries, entries_found = GlobalDBHandler.retrieve_assets(
-        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
-        filter_query=AssetsFilterQuery.make(identifiers=[token_identifier]),
-    )
-    assert entries_found == 1
-    assert entries == [
+    result = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': [token_identifier]},
+    ))
+    assert result['entries_found'] == 1
+    assert result['entries'] == [
         {
             'address': token_address,
             'identifier': token_identifier,
@@ -796,12 +788,12 @@ def test_add_and_retrieve_hyperliquid_token(rotkehlchen_api_server: APIServer) -
         token_identifier := hyperliquid_token_address_to_identifier(token_address)
     )
 
-    entries, entries_found = GlobalDBHandler.retrieve_assets(
-        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
-        filter_query=AssetsFilterQuery.make(address=token_address),
-    )
-    assert entries_found == 1
-    assert entries == [{
+    result = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': [token_identifier]},
+    ))
+    assert result['entries_found'] == 1
+    assert result['entries'] == [{
         'address': token_address,
         'identifier': token_identifier,
         'is_rebasing': False,
@@ -885,3 +877,129 @@ def test_edit_hyperliquid_token(
         api_url_for(rotkehlchen_api_server, 'allassetsresource'),
         json=incomplete_token_dict,
     ))
+
+
+def test_get_assets_details(rotkehlchen_api_server: APIServer) -> None:
+    """Test the minimal MCP-only POST /assets/details endpoint."""
+    response = requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': [A_BTC.identifier, A_DAI.identifier, 'NON_EXISTENT_ASSET']},
+    )
+    result = assert_proper_sync_response_with_result(response)
+    assert result['entries_found'] == 2
+    entries_by_id = {entry['identifier']: entry for entry in result['entries']}
+    assert set(entries_by_id) == {A_BTC.identifier, A_DAI.identifier}
+
+    assert entries_by_id[A_BTC.identifier]['asset_type'] == AssetType.OWN_CHAIN.serialize()
+    assert entries_by_id[A_BTC.identifier]['symbol'] == 'BTC'
+    assert entries_by_id[A_BTC.identifier]['is_rebasing'] is False
+
+    dai = entries_by_id[A_DAI.identifier]
+    assert dai['asset_type'] == AssetType.EVM_TOKEN.serialize()
+    assert dai['symbol'] == 'DAI'
+    assert dai['evm_chain'] == 'ethereum'
+    assert dai['decimals'] == 18
+    assert dai['is_rebasing'] is False
+
+    # Missing required identifiers field returns 400
+    response = requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={},
+    )
+    assert_error_response(
+        response=response,
+        contained_in_msg='Missing data for required field',
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+
+
+def test_edit_rebasing_asset_flag(
+        rotkehlchen_api_server: APIServer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    token = EvmToken.initialize(
+        address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC20,
+        name=None,
+    )
+    globaldb.add_asset(token)
+    payload = {
+        'asset_type': token.asset_type.serialize(),
+        'identifier': token.identifier,
+        'name': None,
+        'address': token.evm_address,
+        'token_kind': str(token.token_kind.name),
+        'evm_chain': token.chain_id.to_name(),
+        'symbol': None,
+        'decimals': None,
+    }
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(
+            write_cursor=write_cursor,
+            asset_identifiers=[token.identifier],
+        )
+        events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[HistoryEvent(
+                group_identifier='unrelated',
+                sequence_index=0,
+                timestamp=TimestampMS(1000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_DAI,
+                amount=ONE,
+            ), HistoryEvent(
+                group_identifier='rebasing',
+                sequence_index=0,
+                timestamp=TimestampMS(5000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=token,
+                amount=ONE,
+            )],
+        )
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?)',
+            (
+                DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+                DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,
+            ),
+        )
+
+    with patch(
+        'rotkehlchen.db.history_events.is_accounting_update_enabled',
+        return_value=True,
+    ):
+        assert_proper_response(requests.patch(
+            api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+            json=payload | {'is_rebasing': True},
+        ))
+    assert token.identifier in globaldb.get_asset_ids_with_flag(AssetFlag.REBASING)
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) == '5000'
+    result = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'assetsdetailsresource'),
+        json={'identifiers': [token.identifier]},
+    ))
+    assert result['entries'][0]['is_rebasing'] is True
+
+    # Omitting the optional field must preserve the existing flag.
+    assert_proper_response(requests.patch(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json=payload,
+    ))
+    assert token.identifier in globaldb.get_asset_ids_with_flag(AssetFlag.REBASING)
+
+    assert_proper_response(requests.patch(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json=payload | {'is_rebasing': False},
+    ))
+    assert token.identifier not in globaldb.get_asset_ids_with_flag(AssetFlag.REBASING)
