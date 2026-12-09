@@ -1,8 +1,8 @@
 import logging
 from collections import defaultdict
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, Literal, NamedTuple
-
-import pandas as pd
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.assets.asset import Asset
@@ -766,62 +766,61 @@ class HistoricalBalancesManager:
         from_ts_ms, to_ts_ms = ts_sec_to_ms(from_ts), ts_sec_to_ms(to_ts)
         metric_key = EventMetricKey.BALANCE.serialize()
         asset_ids = [asset.resolve_swapped_for().identifier for asset in assets]
-        columns = ['timestamp', 'sort_key', 'delta']
-        frames: list[pd.DataFrame] = []
+        rows: list[tuple[int, int, str, str | None]] = []
+        chunk_count = 0
         with self.db.conn.read_ctx() as cursor:
             for chunk, placeholders in get_query_chunks(data=asset_ids):
-                chunk_df = pd.DataFrame(
-                    cursor.execute(
-                        f"""
-                        WITH all_events AS (
-                            SELECT
-                                timestamp,
-                                CAST(metric_value AS REAL) as balance,
-                                sort_key,
-                                location,
-                                location_label,
-                                protocol,
-                                asset
-                            FROM event_metrics em
-                            WHERE metric_key = ? AND asset IN ({placeholders})
-                            AND asset NOT IN (
-                                SELECT value FROM multisettings WHERE name='ignored_asset'
-                            )
-                        ),
-                        with_delta AS (
-                            SELECT
-                                timestamp,
-                                sort_key,
-                                balance - COALESCE(
-                                    LAG(balance) OVER (
-                                        PARTITION BY location, location_label, protocol, asset
-                                        ORDER BY sort_key
-                                    ),
-                                    0
-                                ) as delta
-                            FROM all_events
+                chunk_rows = cursor.execute(
+                    f"""
+                    WITH all_events AS (
+                        SELECT
+                            timestamp,
+                            metric_value AS balance,
+                            sort_key,
+                            location,
+                            location_label,
+                            protocol,
+                            asset
+                        FROM event_metrics em
+                        WHERE metric_key = ? AND asset IN ({placeholders})
+                        AND asset NOT IN (
+                            SELECT value FROM multisettings WHERE name='ignored_asset'
                         )
-                        SELECT timestamp, sort_key, delta
-                        FROM with_delta
-                        WHERE timestamp >= ? AND timestamp <= ?
-                        """,
-                        (metric_key, *chunk, from_ts_ms, to_ts_ms),
                     ),
-                    columns=columns,
-                )
-                if len(chunk_df) > 0:
-                    frames.append(chunk_df)
+                    with_prev AS (
+                        SELECT
+                            timestamp,
+                            sort_key,
+                            balance,
+                            LAG(balance) OVER (
+                                PARTITION BY location, location_label, protocol, asset
+                                ORDER BY sort_key
+                            ) AS prev_balance
+                        FROM all_events
+                    )
+                    SELECT sort_key, timestamp, balance, prev_balance
+                    FROM with_prev
+                    WHERE timestamp >= ? AND timestamp <= ?
+                    ORDER BY sort_key
+                    """,
+                    (metric_key, *chunk, from_ts_ms, to_ts_ms),
+                ).fetchall()
+                if chunk_rows:
+                    chunk_count += 1
+                    rows.extend(chunk_rows)
 
-        data = None
-        if frames:
-            df = pd.concat(frames, ignore_index=True).astype(
-                {'timestamp': 'int64', 'sort_key': 'int64', 'delta': 'float64'},
-            ).sort_values('sort_key')
-            df['amount'] = df['delta'].cumsum()
-            data = {
-                ts_ms_to_sec(TimestampMS(int(ts))): FVal(amt)
-                for ts, amt in zip(df['timestamp'].tolist(), df['amount'].tolist(), strict=True)
-            }
+        data: dict[Timestamp, FVal] | None = None
+        if rows:
+            if chunk_count > 1:
+                rows.sort(key=itemgetter(0))
+            running = ZERO
+            data = {}
+            for _, ts, balance_str, prev_balance_str in rows:
+                delta = FVal(balance_str) - (
+                    FVal(prev_balance_str) if prev_balance_str is not None else ZERO
+                )
+                running += delta
+                data[ts_ms_to_sec(TimestampMS(ts))] = running
 
         for chunk, placeholders in get_query_chunks(data=asset_ids):
             if self._has_unprocessed_events(
@@ -838,71 +837,59 @@ class HistoricalBalancesManager:
     ) -> tuple[bool, tuple[list[Timestamp], list[dict[str, FVal]]] | None]:
         """Returns daily snapshots of asset balances between the given timestamps.
 
-        Computes balance deltas using SQL LAG() over location/protocol buckets, then
-        accumulates them per asset with pandas. Days without activity for an asset
-        carry forward the last known balance.
+        Computes exact balance deltas using SQL LAG() over location/protocol buckets, then
+        accumulates them per asset. Days without activity for an asset carry forward the
+        last known balance.
 
         Returns a tuple of a boolean representing whether processing is still needed,
         and either None or a pair of day timestamps and their corresponding balances.
         """
         from_ts_ms, to_ts_ms = ts_sec_to_ms(from_ts), ts_sec_to_ms(to_ts)
+        running: dict[str, FVal] = {}
+        timestamps: list[Timestamp] = []
+        balances_per_day: list[dict[str, FVal]] = []
         with self.db.conn.read_ctx() as cursor:
-            df = pd.DataFrame(
-                cursor.execute(
-                    """
-                    WITH all_events AS (
-                        SELECT timestamp, asset, CAST(metric_value AS REAL) as balance,
-                               sort_key, location, location_label, protocol
-                        FROM event_metrics em
-                        WHERE metric_key = ?
-                        AND asset NOT IN (
-                            SELECT value FROM multisettings WHERE name='ignored_asset'
-                        )
-                    ), with_delta AS (
-                        SELECT timestamp, sort_key, asset,
-                               balance - COALESCE(
-                                   LAG(balance) OVER (
-                                       PARTITION BY location, location_label, protocol, asset
-                                       ORDER BY sort_key
-                                   ),
-                                   0
-                               ) as delta
-                        FROM all_events
+            rows = cursor.execute(
+                """
+                WITH all_events AS (
+                    SELECT timestamp, asset, metric_value AS balance,
+                           sort_key, location, location_label, protocol
+                    FROM event_metrics em
+                    WHERE metric_key = ?
+                    AND asset NOT IN (
+                        SELECT value FROM multisettings WHERE name='ignored_asset'
                     )
-                    SELECT timestamp, sort_key, asset, delta FROM with_delta
-                    WHERE timestamp >= ? AND timestamp <= ?
-                    """,
-                    (EventMetricKey.BALANCE.serialize(), from_ts_ms, to_ts_ms),
+                ), with_prev AS (
+                    SELECT timestamp, sort_key, asset, balance,
+                           LAG(balance) OVER (
+                               PARTITION BY location, location_label, protocol, asset
+                               ORDER BY sort_key
+                           ) AS prev_balance
+                    FROM all_events
+                )
+                SELECT (timestamp / ?) * ? AS day, asset, balance, prev_balance
+                FROM with_prev
+                WHERE timestamp >= ? AND timestamp <= ?
+                ORDER BY day, sort_key
+                """,
+                (
+                    EventMetricKey.BALANCE.serialize(),
+                    DAY_IN_MILLISECONDS,
+                    DAY_IN_MILLISECONDS,
+                    from_ts_ms,
+                    to_ts_ms,
                 ),
-                columns=['timestamp', 'sort_key', 'asset', 'delta'],
             )
+            for day, day_rows in groupby(rows, key=itemgetter(0)):
+                for _, asset, balance_str, prev_balance_str in day_rows:
+                    delta = FVal(balance_str) - (
+                        FVal(prev_balance_str) if prev_balance_str is not None else ZERO
+                    )
+                    running[asset] = running.get(asset, ZERO) + delta
+                timestamps.append(ts_ms_to_sec(TimestampMS(day)))
+                balances_per_day.append(running.copy())
 
-        data = None
-        if len(df) != 0:
-            # The query returns balance deltas (changes) for each event.
-            # Sum them up in order to reconstruct the running balance for each asset,
-            # then keep only the last balance of each day (the end-of-day snapshot).
-            df = df.astype(
-                {'timestamp': 'int64', 'sort_key': 'int64', 'asset': 'str', 'delta': 'float64'},
-            ).sort_values('sort_key')
-            df['balance'] = df.groupby('asset', sort=False)['delta'].cumsum()
-            df['day'] = (df['timestamp'] // DAY_IN_MILLISECONDS) * DAY_IN_MILLISECONDS
-            pivoted = (
-                df.groupby(['day', 'asset'], sort=False)['balance']
-                .last().reset_index()
-                .pivot(index='day', columns='asset', values='balance')
-                .sort_index()
-                # Forward-fill so each asset's balance carries independently to days
-                # without activity.
-                .ffill()
-            )
-            timestamps = [ts_ms_to_sec(TimestampMS(int(d))) for d in pivoted.index.tolist()]
-            balances_per_day = [
-                {str(asset): FVal(val) for asset, val in row.items() if pd.notna(val)}
-                for row in pivoted.to_dict('records')
-            ]
-            data = (timestamps, balances_per_day)
-
+        data = (timestamps, balances_per_day) if timestamps else None
         return self._has_unprocessed_events(
             where_clause='timestamp >= ? AND timestamp <= ?',
             bindings=[from_ts_ms, to_ts_ms],

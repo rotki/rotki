@@ -109,7 +109,7 @@ async def describe_table(table: str) -> dict[str, Any]:
 
     Use this to discover the schema before writing SQL. Each column reports:
 
-    - ``sqlite_type``, which is what your query actually sees, alongside the pandas
+    - ``sqlite_type``, which is what your query actually sees, alongside the inferred
       ``dtype`` it was built from. They differ: booleans arrive as 0/1 integers.
     - ``null_fraction``, and ``all_null`` for columns that are present but carry nothing —
       many ``extra_data_*`` columns exist only for one protocol and are empty otherwise.

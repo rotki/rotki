@@ -1,3 +1,4 @@
+import csv
 import datetime
 import gzip
 import json
@@ -8,7 +9,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
 
-import pandas as pd
 import pytest
 
 from rotkehlchen.assets.asset import Asset
@@ -421,9 +421,10 @@ def test_check_airdrops(
         ).fetchone()[0] == MOCK_AIRDROP_INDEX['airdrops']['diva']['file_hash']
 
     # invalid CSV is also, updated
-    shapeshift_rows = list(
-        pd.read_csv(csv_dir / 'shapeshift.csv.gz', dtype=str).itertuples(index=False, name=None),
-    )
+    with gzip.open(csv_dir / 'shapeshift.csv.gz', 'rt', encoding='utf-8', newline='') as f:
+        reader = csv.reader(f)
+        next(reader)  # skip header
+        shapeshift_rows = [(row[0], row[1]) for row in reader]
     assert shapeshift_rows == [(TEST_ADDR1, '200')]
 
     # verify new asset's presence and details
