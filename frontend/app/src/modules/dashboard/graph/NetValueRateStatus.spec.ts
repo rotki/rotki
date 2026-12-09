@@ -10,7 +10,7 @@ const { failedDailyPrices, status } = await vi.hoisted(async () => {
   const { shallowRef: createShallowRef } = await import('vue');
   return {
     failedDailyPrices: createShallowRef<Record<string, FailedHistoricalAssetPriceResponse>>({}),
-    status: createShallowRef<SnapshotRateStatus>({ pending: 0, rateLimited: false, unavailable: 0 }),
+    status: createShallowRef<SnapshotRateStatus>({ paused: false, pending: 0, rateLimited: false, unavailable: 0 }),
   };
 });
 
@@ -36,7 +36,7 @@ function createWrapper(): VueWrapper<InstanceType<typeof NetValueRateStatus>> {
 
 describe('netValueRateStatus', () => {
   beforeEach(() => {
-    set(status, { pending: 0, rateLimited: false, unavailable: 0 });
+    set(status, { paused: false, pending: 0, rateLimited: false, unavailable: 0 });
     set(failedDailyPrices, {});
   });
 
@@ -45,18 +45,27 @@ describe('netValueRateStatus', () => {
   });
 
   it('should say rates are being fetched, or that the oracles are rate limiting instead', async () => {
-    set(status, { pending: 3, rateLimited: false, unavailable: 0 });
+    set(status, { paused: false, pending: 3, rateLimited: false, unavailable: 0 });
     const wrapper = createWrapper();
     expect(wrapper.find('[data-testid=net-value-rate-status-pending]').exists()).toBe(true);
 
-    set(status, { pending: 3, rateLimited: true, unavailable: 0 });
+    set(status, { paused: false, pending: 3, rateLimited: true, unavailable: 0 });
     await nextTick();
     expect(wrapper.find('[data-testid=net-value-rate-status-pending]').exists()).toBe(false);
     expect(wrapper.find('[data-testid=net-value-rate-status-rate-limited]').exists()).toBe(true);
   });
 
+  it('should say pending rates wait for the window to have focus again', async () => {
+    set(status, { paused: true, pending: 3, rateLimited: false, unavailable: 0 });
+    const wrapper = createWrapper();
+    await nextTick();
+
+    expect(wrapper.find('[data-testid=net-value-rate-status-paused]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid=net-value-rate-status-pending]').exists()).toBe(false);
+  });
+
   it('should open the missing rates of USD to add them by hand when the oracles have none', async () => {
-    set(status, { pending: 0, rateLimited: false, unavailable: 2 });
+    set(status, { paused: false, pending: 0, rateLimited: false, unavailable: 2 });
     set(failedDailyPrices, { USD: { failedPricesTimestamps: [], noPricesTimestamps: [86400], rateLimitedPricesTimestamps: [] } });
     const wrapper = createWrapper();
     expect(wrapper.find('[data-testid=net-value-rate-status-unavailable]').exists()).toBe(true);
@@ -66,7 +75,7 @@ describe('netValueRateStatus', () => {
   });
 
   it('should not offer to add rates before the backend reported which days lack one', () => {
-    set(status, { pending: 0, rateLimited: false, unavailable: 2 });
+    set(status, { paused: false, pending: 0, rateLimited: false, unavailable: 2 });
     expect(createWrapper().find('[data-testid=net-value-rate-status-add]').exists()).toBe(false);
   });
 });
