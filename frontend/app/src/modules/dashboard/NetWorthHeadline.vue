@@ -32,6 +32,9 @@ const { approximate = false, balanceDelta, busy, loadingNetWorth, percentage } =
 
 const { t } = useI18n({ useScope: 'global' });
 
+/** Without a starting value there is nothing to compare with, so no amount is shown either. */
+const hasBaseline = computed<boolean>(() => percentage !== '-');
+
 const { isHistory: historyView, netWorth, netWorthDifference } = useBalanceViewData();
 
 const indicator = computed<string>(() => {
@@ -122,7 +125,11 @@ const balanceClass = computed<string>(() => {
         class="pr-4"
         :value="percentage"
       />
-      <span class="whitespace-nowrap before:content-['('] after:content-[')']">
+      <span
+        v-if="hasBaseline"
+        class="whitespace-nowrap before:content-['('] after:content-[')']"
+        data-testid="overall-balances-delta-amount"
+      >
         <FiatDisplay :value="balanceDelta" />
       </span>
     </div>
