@@ -284,8 +284,10 @@
     "cost_basis_method": "Cost basis method",
     "crypto2crypto": "Crypto to crypto trades",
     "days": "{days} days",
+    "disabled": "Disabled",
     "eth_staking_taxable_after_withdrawal_enabled": "ETH staking deferred to withdrawals",
     "gas_costs": "Gas costs",
+    "negative_balance_dust_threshold": "Negative balance dust threshold",
     "no": "No",
     "past_cost_basis": "Past cost basis calculated",
     "profit_currency": "Profit currency",
@@ -5011,6 +5013,170 @@
       "title": "Total value on {date}"
     }
   },
+  "history": {
+    "pnl": {
+      "actions": {
+        "accounting_settings": "Accounting settings",
+        "recalculate": "Recalculate",
+        "recalculate_confirm_message": "This clears all materialized cost basis records and recalculates PnL from your history events. Depending on your history size, this may take a few minutes.",
+        "recalculate_confirm_title": "Recalculate cost basis?"
+      },
+      "breakdown": {
+        "categories": {
+          "disposal": {
+            "description": "Trades, DEX swaps, and taxable spends",
+            "title": "Swaps & Disposals"
+          },
+          "fee": {
+            "description": "Network gas and exchange trading fees",
+            "title": "Gas & Trading Fees"
+          },
+          "income": {
+            "description": "Taxable receipts, interest, and airdrops",
+            "title": "Yield, Interest & Airdrops"
+          },
+          "staking_reward": {
+            "description": "Validator and protocol staking rewards",
+            "title": "Staking Rewards"
+          }
+        },
+        "columns": {
+          "cost_basis": "Cost Basis",
+          "inspect": "Inspect",
+          "month": "Month",
+          "proceeds": "Proceeds",
+          "taxable_pnl": "Taxable PnL",
+          "taxfree_pnl": "Tax-Free PnL",
+          "total_pnl": "Total PnL"
+        },
+        "empty": "No breakdown entries for this period.",
+        "empty_search": "No matching assets found.",
+        "inspect_all_events": "Inspect all events",
+        "period_total": "Period total",
+        "showing_count": "Showing {shown} of {total}",
+        "tabs": {
+          "by_asset": "By Asset",
+          "by_category": "By Category",
+          "by_location": "By Location",
+          "by_month": "By Month"
+        },
+        "title": "Breakdown"
+      },
+      "empty": {
+        "description": "No taxable disposals, income, or deductible fees occurred in the selected period. Try choosing a different time range or reviewing your accounting rules.",
+        "inspect_events": "Inspect events",
+        "stale_description": "Process cost basis above to calculate realized PnL for this period. Your current calculation settings are shown below.",
+        "stale_title": "Cost basis processing required for this period",
+        "title": "No realized PnL events in this period",
+        "unruled_note": "1 event in this period had no matching accounting rule and realized 0. | {count} events in this period had no matching accounting rule and realized 0."
+      },
+      "error": "Could not load PnL report: {message}",
+      "health": {
+        "incomplete_title": "Some inputs for this period are incomplete",
+        "inspect_data_issues": "Review data issues",
+        "inspect_unpriced": "Inspect events",
+        "open_data_issues": "{count} open data issue affects accounts active in this period ({breakdown}). | {count} open data issues affect accounts active in this period ({breakdown}).",
+        "process_failed": "Could not start cost basis processing: {message}",
+        "process_not_started": "Processing could not start right now because another history task is running.",
+        "process_now": "Process now",
+        "process_running": "Cost basis recalculation is in progress. This report will refresh automatically when processing finishes.",
+        "review_accounting_rules": "Review accounting rules",
+        "review_missing_prices": "Review missing prices",
+        "stale_after_period_description": "History events, accounting rules, or settings changed after this period (starting {date}). Figures below are unaffected, though processing is needed for newer periods.",
+        "stale_after_period_description_empty": "History events, accounting rules, or settings changed after this period (starting {date}). This period is unaffected, though processing is needed for newer periods.",
+        "stale_after_period_title": "Newer cost basis changes pending",
+        "stale_description": "History events, accounting rules, or settings changed since the last cost basis pass. Figures below may be outdated until reprocessed.",
+        "stale_description_empty": "History events, accounting rules, or settings changed since the last cost basis pass. Process cost basis to calculate realized PnL for this period.",
+        "stale_description_empty_from": "History events, accounting rules, or settings changed from {date}. Process cost basis to calculate realized PnL for this period.",
+        "stale_description_from": "History events, accounting rules, or settings changed from {date}. Figures below may be outdated until reprocessed.",
+        "stale_title": "Cost basis needs reprocessing",
+        "unpriced_events": "{count} event in this period has no price and is excluded from PnL until priced. | {count} events in this period have no price and are excluded from PnL until priced.",
+        "unruled_events": "{count} event in this period had no matching accounting rule and realized 0. | {count} events in this period had no matching accounting rule and realized 0."
+      },
+      "insights": {
+        "bar_aria_label": "{label}: {amount}",
+        "chart_empty": "No realized PnL buckets in this period.",
+        "chart_subtitle": "Net realized PnL (taxable + tax-free)",
+        "largest_loss": "Largest loss",
+        "monthly_chart_title": "Monthly realized PnL",
+        "net_fee_pnl": "Net fee PnL",
+        "taxable_split_label": "Taxable {percent}%",
+        "taxfree_split_label": "Tax-free {percent}%",
+        "title": "Key insights",
+        "tooltip_events": "{count} event | {count} events",
+        "tooltip_taxable": "Taxable",
+        "tooltip_taxfree": "Tax-free",
+        "tooltip_total": "Net total",
+        "top_gainer": "Top gainer",
+        "yearly_chart_title": "Yearly realized PnL"
+      },
+      "kpi": {
+        "all_priced": "100% priced",
+        "cost_basis_short": "Cost basis",
+        "disposals_short": "Disposals",
+        "events_health": "Events & data health",
+        "fees_short": "Fees",
+        "income_short": "Income",
+        "lots_consumed": "{count} lot consumed | {count} lots consumed",
+        "missing_basis_count": "{count} missing cost basis",
+        "open_issues_count": "{count} open issue | {count} open issues",
+        "proceeds_short": "Proceeds",
+        "taxable_pnl": "Taxable realized PnL",
+        "taxfree_disabled": "Tax-free period disabled",
+        "taxfree_long_term_lots": "({count} long-term lot) | ({count} long-term lots)",
+        "taxfree_pnl": "Tax-free realized PnL",
+        "taxfree_threshold": "Held > {days} days",
+        "total_pnl": "Total realized PnL",
+        "unpriced_count": "{count} unpriced"
+      },
+      "period": {
+        "all_time": "All time",
+        "all_time_utc": "All time · UTC",
+        "custom": "Custom",
+        "custom_utc_hint": "Dates and times use your local timezone and are converted to the UTC range shown above.",
+        "invalid_range": "Adjust the custom date range above to load the PnL report.",
+        "older": "Older",
+        "quarter_all": "All",
+        "start_in_future": "Start date cannot be in the future."
+      },
+      "rules": {
+        "attribution_incomplete_note": "(incomplete while cost basis awaits reprocessing)",
+        "columns": {
+          "event_match": "Event Match",
+          "matched_events": "Matched Events",
+          "pnl_impact": "PnL Impact",
+          "scope": "Scope",
+          "treatment": "Treatment"
+        },
+        "edit_rules_and_settings": "Edit rules & settings",
+        "empty": "No matching accounting rules in this period.",
+        "event_id_single": "Event #{id}",
+        "event_ids_multiple": "{count} events",
+        "filters": {
+          "all": "All",
+          "event_overrides": "Event Overrides",
+          "taxable": "Taxable"
+        },
+        "scope": {
+          "default": "Default",
+          "event_override": "Event override",
+          "protocol": "Protocol"
+        },
+        "settings_subtitle": "Accounting settings currently applied to this summary",
+        "summary": "{rules} · {overrides}",
+        "summary_overrides": "1 event override | {count} event overrides",
+        "summary_rules": "1 rule | {count} rules",
+        "title": "Applied accounting rules",
+        "treatment": {
+          "cost_basis_pnl": "Cost basis PnL",
+          "entire_spend": "Entire spend",
+          "non_taxable": "Non-taxable",
+          "taxable": "Taxable"
+        },
+        "unruled_note": "(1 event in period had no matching rule and realized 0) | ({count} events in period had no matching rule and realized 0)"
+      }
+    }
+  },
   "history_event_action": {
     "direction": {
       "in": "In",
@@ -5942,7 +6108,8 @@
     "history": "History",
     "history_sub": {
       "data_issues": "Data Issues",
-      "events": "Events"
+      "events": "Events",
+      "pnl": "Realized PnL"
     },
     "import_data": "Import Data",
     "location_manager": "Location manager",

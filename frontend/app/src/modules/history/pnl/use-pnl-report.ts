@@ -1,0 +1,266 @@
+import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
+import { startPromise } from '@shared/utils';
+import { get, set } from '@vueuse/shared';
+import { storeToRefs } from 'pinia';
+import {
+  computed,
+  type ComputedRef,
+  type DeepReadonly,
+  onWatcherCleanup,
+  readonly,
+  type Ref,
+  shallowRef,
+  watch,
+} from 'vue';
+import { useI18n } from 'vue-i18n';
+import { useRoute, useRouter } from 'vue-router';
+import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
+import { isSessionExpired } from '@/modules/core/api/response-handlers';
+import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
+import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
+import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
+import {
+  ALL_TIME_YEAR,
+  CUSTOM_YEAR,
+  type CustomRangeError,
+  formatUtcRangeLabel,
+  getCustomRangeError,
+  isQuarterInFuture,
+  mergePeriodQuery,
+  parsePeriodQuery,
+  type PnlPeriodState,
+  resolvePeriodFilter,
+} from '@/modules/history/pnl/pnl-period';
+import { usePnlReportApi } from '@/modules/history/pnl/use-pnl-report-api';
+import { Quarter } from '@/modules/settings/types/frontend-settings';
+import { useSetting } from '@/modules/settings/use-setting';
+import {
+  ProcessingState,
+  useHistoricalBalancesProcessing,
+} from '@/modules/statistics/historical-balances/use-historical-balances-processing';
+
+interface UsePnlReportReturn {
+  customRangeError: ComputedRef<CustomRangeError | null>;
+  error: DeepReadonly<Ref<string | undefined>>;
+  isInvalidCustomRange: ComputedRef<boolean>;
+  loadedFilter: ComputedRef<PnlSummaryFilter | undefined>;
+  loading: DeepReadonly<Ref<boolean>>;
+  modelCustomEnd: Ref<number | undefined>;
+  modelCustomStart: Ref<number | undefined>;
+  modelQuarter: Ref<Quarter>;
+  modelYear: Ref<string>;
+  processingFailure: DeepReadonly<Ref<string | undefined>>;
+  processingState: ComputedRef<ProcessingState>;
+  processNow: () => Promise<void>;
+  refresh: () => Promise<void>;
+  reprocessCostBasis: () => Promise<void>;
+  summary: ComputedRef<PnlReportSummary | undefined>;
+  utcRangeLabel: ComputedRef<string | null>;
+}
+
+/**
+ * State and data loading for the History-based PnL Report page.
+ *
+ * @remarks
+ * Selecting any year, quarter, all-time, or valid custom range persists the period in the route
+ * query and triggers an immediate summary query (cancelling any in-flight request for an earlier
+ * period). The report refreshes automatically when historical balances/cost basis processing,
+ * sync, data-issue remediation, or the user's main currency changes.
+ */
+export function usePnlReport(initialYear: string = String(new Date().getUTCFullYear())): UsePnlReportReturn {
+  const { locale } = useI18n({ useScope: 'global' });
+  const route = useRoute();
+  const router = useRouter();
+  const initialPeriod = parsePeriodQuery(route.query, initialYear);
+
+  const modelYear = shallowRef<string>(initialPeriod.year);
+  const modelQuarter = shallowRef<Quarter>(initialPeriod.quarter);
+  const modelCustomStart = shallowRef<number | undefined>(initialPeriod.customStart);
+  const modelCustomEnd = shallowRef<number | undefined>(initialPeriod.customEnd);
+
+  const summary = shallowRef<PnlReportSummary | undefined>();
+  const loadedFilter = shallowRef<PnlSummaryFilter | undefined>();
+  const loading = shallowRef<boolean>(false);
+  const error = shallowRef<string | undefined>();
+
+  const { fetchPnlSummary } = usePnlReportApi();
+  const { refreshSummary } = useDataIssuesSummary();
+  const currencySymbol = useSetting('currencySymbol');
+  const { processingPhase } = storeToRefs(useHistoricalBalanceProcessingStore());
+  const {
+    failure: processingFailure,
+    processNow,
+    reprocessCostBasis,
+    state: rawProcessingState,
+  } = useHistoricalBalancesProcessing();
+
+  let activeController: AbortController | undefined;
+  let isSyncingFromRoute = false;
+
+  const processingState = computed<ProcessingState>(() =>
+    (get(processingPhase) !== undefined ? ProcessingState.RUNNING : get(rawProcessingState)));
+
+  const customRangeError = computed<CustomRangeError | null>(() =>
+    getCustomRangeError(get(modelYear), get(modelCustomStart), get(modelCustomEnd)));
+
+  const isInvalidCustomRange = computed<boolean>(() => get(customRangeError) !== null);
+
+  const filter = computed<PnlSummaryFilter>(() =>
+    resolvePeriodFilter(get(modelYear), get(modelQuarter), get(modelCustomStart), get(modelCustomEnd)));
+
+  const utcRangeLabel = computed<string | null>(() => {
+    const active = get(filter);
+    return formatUtcRangeLabel(active.fromTimestamp, active.toTimestamp, get(locale));
+  });
+
+  function currentPeriodState(): PnlPeriodState {
+    return {
+      customEnd: get(modelCustomEnd),
+      customStart: get(modelCustomStart),
+      quarter: get(modelQuarter),
+      year: get(modelYear),
+    };
+  }
+
+  function seedCustomBoundsFromYear(prevYear: string | undefined): void {
+    if (get(modelCustomStart) !== undefined || get(modelCustomEnd) !== undefined)
+      return;
+    if (!prevYear || prevYear === ALL_TIME_YEAR || prevYear === CUSTOM_YEAR)
+      return;
+
+    const { fromTimestamp, toTimestamp } = resolvePeriodFilter(prevYear, get(modelQuarter));
+    set(modelCustomStart, fromTimestamp);
+    set(modelCustomEnd, toTimestamp !== undefined ? Math.min(toTimestamp, Math.floor(Date.now() / 1000)) : undefined);
+  }
+
+  /**
+   * Switching from an older year to the current year resets an unreachable future quarter to All;
+   * switching into Custom seeds its pickers from the previously active bounds when unset, and
+   * leaving Custom clears stale custom bounds so re-entering Custom seeds from the new year.
+   */
+  watch(
+    modelYear,
+    (nextYear, prevYear) => {
+      if (isSyncingFromRoute)
+        return;
+
+      if (nextYear === CUSTOM_YEAR) {
+        seedCustomBoundsFromYear(prevYear);
+        return;
+      }
+
+      if (prevYear === CUSTOM_YEAR) {
+        set(modelCustomStart, undefined);
+        set(modelCustomEnd, undefined);
+      }
+
+      if (nextYear === ALL_TIME_YEAR || isQuarterInFuture(nextYear, get(modelQuarter)))
+        set(modelQuarter, Quarter.ALL);
+    },
+    { flush: 'sync' },
+  );
+
+  watch(
+    [modelYear, modelQuarter, modelCustomStart, modelCustomEnd],
+    () => {
+      const { changed, query } = mergePeriodQuery(route.query, currentPeriodState());
+      if (changed)
+        startPromise(router.replace({ query }));
+    },
+  );
+
+  watch(
+    () => route.query,
+    (query) => {
+      if (!mergePeriodQuery(query, currentPeriodState()).changed)
+        return;
+
+      const next = parsePeriodQuery(query, initialYear);
+      isSyncingFromRoute = true;
+      try {
+        set(modelCustomStart, next.customStart);
+        set(modelCustomEnd, next.customEnd);
+        set(modelQuarter, next.quarter);
+        set(modelYear, next.year);
+      }
+      finally {
+        isSyncingFromRoute = false;
+      }
+    },
+    { deep: true },
+  );
+
+  async function load(activeFilter: PnlSummaryFilter): Promise<void> {
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
+
+    set(loading, true);
+    set(error, undefined);
+    try {
+      const response = await fetchPnlSummary(activeFilter, controller.signal);
+      if (controller.signal.aborted)
+        return;
+      set(summary, response);
+      set(loadedFilter, activeFilter);
+    }
+    catch (error_: unknown) {
+      if (controller.signal.aborted || isRequestCancellation(error_) || isSessionExpired(error_))
+        return;
+      set(error, getErrorMessage(error_));
+    }
+    finally {
+      if (activeController === controller)
+        set(loading, false);
+    }
+  }
+
+  async function refresh(): Promise<void> {
+    if (get(isInvalidCustomRange))
+      return;
+    await load(get(filter));
+  }
+
+  async function refreshWithSummary(): Promise<void> {
+    await Promise.all([refresh(), refreshSummary()]);
+  }
+
+  watch(
+    [(): number | undefined => get(filter).fromTimestamp, (): number | undefined => get(filter).toTimestamp],
+    () => {
+      if (get(isInvalidCustomRange))
+        return;
+      startPromise(load(get(filter)));
+      onWatcherCleanup(() => {
+        activeController?.abort();
+      });
+    },
+    { immediate: true },
+  );
+
+  watch(currencySymbol, () => {
+    startPromise(refresh());
+  });
+
+  useDataIssuesAutoReload(refreshWithSummary);
+
+  return {
+    customRangeError,
+    error: readonly(error),
+    isInvalidCustomRange,
+    loadedFilter: computed<PnlSummaryFilter | undefined>(() => get(loadedFilter)),
+    loading: readonly(loading),
+    modelCustomEnd,
+    modelCustomStart,
+    modelQuarter,
+    modelYear,
+    processingFailure,
+    processingState,
+    processNow,
+    refresh,
+    reprocessCostBasis,
+    summary: computed<PnlReportSummary | undefined>(() => get(summary)),
+    utcRangeLabel,
+  };
+}

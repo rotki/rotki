@@ -24,5 +24,6 @@ export function isAccountingUpdateEnabled(): boolean {
 export const ACCOUNTING_UPDATE_ROUTES: ReadonlySet<string> = new Set<RouteName>([
   '/balances/history/',
   '/history/data-issues/[[tab]]',
+  '/history/pnl/',
   '/statistics/historical-balances/',
 ]);

@@ -1,3 +1,4 @@
+import { BigNumber } from '@rotki/common';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
@@ -47,9 +48,18 @@ describe('accountingSettingsDisplay', () => {
 
     expect(wrapper.get('[data-testid="setting-profit_currency"]').text()).toContain('EUR');
     expect(wrapper.text()).toContain('FIFO (account_settings.cost_basis_method_settings.labels.fifo)');
-    expect(wrapper.text()).toContain('account_settings_display.days::1.5');
+    expect(wrapper.get('[data-testid="setting-taxfree_after_period"]').text()).toContain('account_settings_display.days::2');
     expect(wrapper.text()).toContain('account_settings_display.past_cost_basis');
     expect(wrapper.text()).not.toContain('account_settings_display.treat_eth2_as_eth');
+    expect(wrapper.find('[data-testid="setting-negative_balance_dust_threshold"]').exists()).toBe(false);
+
+    const roundedDown = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        taxfreeAfterPeriod: 86400 * 365.4,
+      }),
+      testIdPrefix: 'setting',
+    });
+    expect(roundedDown.get('[data-testid="setting-taxfree_after_period"]').text()).toContain('account_settings_display.days::365');
 
     const disabled = mountDisplay({
       accountingSettings: makeDisplaySettings({
@@ -80,5 +90,55 @@ describe('accountingSettingsDisplay', () => {
     expect(wrapper.find('[data-testid="pnl-setting-calculate_past_cost_basis"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-setting-treat_eth2_as_eth"]').text()).toContain('account_settings_display.yes');
     expect(wrapper.get('[data-testid="header-action-link"]').text()).toBe('Edit');
+  });
+
+  it('should render negativeBalanceDustThreshold for BigNumber, string, scientific notation, and disabled zero values', () => {
+    const decimalWrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        negativeBalanceDustThreshold: new BigNumber('0.0001'),
+      }),
+      testIdPrefix: 'pnl-setting',
+    });
+    expect(decimalWrapper.get('[data-testid="pnl-setting-negative_balance_dust_threshold"]').text()).toContain('0.0001');
+
+    const tinyWrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        negativeBalanceDustThreshold: '0.000000000000000001',
+      }),
+      testIdPrefix: 'pnl-setting',
+    });
+    expect(tinyWrapper.get('[data-testid="pnl-setting-negative_balance_dust_threshold"]').text()).toContain('1e-18');
+
+    const zeroWrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        negativeBalanceDustThreshold: new BigNumber('0'),
+      }),
+      testIdPrefix: 'pnl-setting',
+    });
+    expect(zeroWrapper.get('[data-testid="pnl-setting-negative_balance_dust_threshold"]').text()).toContain('account_settings_display.disabled');
+  });
+
+  it('should use 3 desktop columns for 9 items to avoid an orphan row and keep 4 columns for 8 items', () => {
+    const eightItems = mountDisplay();
+    expect(eightItems.findAll('dl > div')).toHaveLength(8);
+    expect(eightItems.get('dl').classes()).toContain('@3xl:grid-cols-4');
+
+    const nineItems = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        calculatePastCostBasis: undefined,
+        negativeBalanceDustThreshold: new BigNumber('0.0001'),
+        treatEth2AsEth: false,
+      }),
+    });
+    expect(nineItems.findAll('dl > div')).toHaveLength(9);
+    expect(nineItems.get('dl').classes()).toContain('@3xl:grid-cols-3');
+  });
+
+  it('should render the default subtitle unless a custom subtitle prop is provided', () => {
+    const defaultWrapper = mountDisplay();
+    expect(defaultWrapper.get('p').text()).toBe('account_settings_display.subtitle');
+
+    const customWrapper = mountDisplay({ subtitle: 'Custom live summary subtitle' });
+    expect(customWrapper.get('p').text()).toBe('Custom live summary subtitle');
   });
 });

@@ -1,0 +1,401 @@
+import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
+import type { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
+import { makePnlSummary, makePnlTotals } from '@test/fixtures/pnl-report';
+import { RuiAlertStub } from '@test/stubs/RuiAlert';
+import { mount, type VueWrapper } from '@vue/test-utils';
+import { get, set } from '@vueuse/shared';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { computed, defineComponent, h, readonly, type VNodeChild } from 'vue';
+import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
+import { Quarter } from '@/modules/settings/types/frontend-settings';
+import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
+import PnlReportPage from '@/pages/history/pnl/index.vue';
+
+const {
+  customRangeErrorRef,
+  errorRef,
+  isInvalidCustomRangeRef,
+  loadedFilterRef,
+  loadingRef,
+  modelCustomEnd,
+  modelCustomStart,
+  modelQuarter,
+  modelYear,
+  processingFailureRef,
+  processingStateRef,
+  processNow,
+  refresh,
+  reprocessCostBasis,
+  summaryRef,
+  utcRangeLabelRef,
+} = await vi.hoisted(async () => {
+  const { ref: vueRef } = await import('vue');
+  const { Quarter: QuarterEnum } = await import('@/modules/settings/types/frontend-settings');
+  const { ProcessingState: ProcessingStateConst } = await import('@/modules/statistics/historical-balances/use-historical-balances-processing');
+  return {
+    customRangeErrorRef: vueRef<CustomRangeError | null>(null),
+    errorRef: vueRef<string | undefined>(),
+    isInvalidCustomRangeRef: vueRef<boolean>(false),
+    loadedFilterRef: vueRef<PnlSummaryFilter | undefined>({ fromTimestamp: 1735689600, toTimestamp: 1767225599 }),
+    loadingRef: vueRef<boolean>(false),
+    modelCustomEnd: vueRef<number | undefined>(),
+    modelCustomStart: vueRef<number | undefined>(),
+    modelQuarter: vueRef<Quarter>(QuarterEnum.ALL),
+    modelYear: vueRef<string>('2025'),
+    processingFailureRef: vueRef<string | undefined>(),
+    processingStateRef: vueRef<ProcessingState>(ProcessingStateConst.IDLE),
+    processNow: vi.fn<() => Promise<void>>(),
+    refresh: vi.fn<() => Promise<void>>(),
+    reprocessCostBasis: vi.fn<() => Promise<void>>(),
+    summaryRef: vueRef<PnlReportSummary | undefined>(),
+    utcRangeLabelRef: vueRef<string | null>('Jan 1, 2025 – Dec 31, 2025 · UTC'),
+  };
+});
+
+vi.mock('@/modules/history/pnl/use-pnl-report', () => ({
+  usePnlReport: (): ReturnType<typeof usePnlReport> => ({
+    customRangeError: computed<CustomRangeError | null>(() => get(customRangeErrorRef)),
+    error: readonly(errorRef),
+    isInvalidCustomRange: computed<boolean>(() => get(isInvalidCustomRangeRef)),
+    loadedFilter: computed<PnlSummaryFilter | undefined>(() => get(loadedFilterRef)),
+    loading: readonly(loadingRef),
+    modelCustomEnd,
+    modelCustomStart,
+    modelQuarter,
+    modelYear,
+    processingFailure: readonly(processingFailureRef),
+    processingState: computed<ProcessingState>(() => get(processingStateRef)),
+    processNow,
+    refresh,
+    reprocessCostBasis,
+    summary: computed<PnlReportSummary | undefined>(() => get(summaryRef)),
+    utcRangeLabel: computed<string | null>(() => get(utcRangeLabelRef)),
+  }),
+}));
+
+const RuiButtonStub = defineComponent({
+  inheritAttrs: false,
+  props: {
+    disabled: { default: false, type: Boolean },
+    loading: { default: false, type: Boolean },
+  },
+  template: '<button v-bind="$attrs" :disabled="disabled" :data-loading="String(loading)"><slot /></button>',
+});
+
+const RouterLinkStub = defineComponent({
+  inheritAttrs: false,
+  props: {
+    custom: { default: false, type: Boolean },
+    to: { required: true, type: [String, Object] },
+  },
+  setup(props, { attrs, slots }): () => VNodeChild {
+    return () => (props.custom
+      ? slots.default?.({ navigate: vi.fn() })
+      : h('a', attrs, slots.default?.()));
+  },
+});
+
+const PnlPeriodBarStub = defineComponent({
+  inheritAttrs: false,
+  props: {
+    customRangeError: { default: null, type: String },
+    method: { default: undefined, type: String },
+    profitCurrency: { default: undefined, type: String },
+  },
+  template: '<div data-testid="pnl-period-stub" />',
+});
+
+const PnlBreakdownSectionStub = defineComponent({
+  inheritAttrs: false,
+  props: {
+    fromTimestamp: { default: undefined, type: Number },
+    totals: { required: true, type: Object },
+    toTimestamp: { default: undefined, type: Number },
+  },
+  template: '<div data-testid="pnl-breakdown-stub" />',
+});
+
+const PnlHealthAlertsStub = defineComponent({
+  emits: ['process-now'],
+  inheritAttrs: false,
+  props: {
+    fromTimestamp: { default: undefined, type: Number },
+    hasRealizedEvents: { default: true, type: Boolean },
+    health: { default: undefined, type: Object },
+    toTimestamp: { default: undefined, type: Number },
+    unruledEventsCount: { default: 0, type: Number },
+  },
+  template: '<button data-testid="pnl-health-stub" @click="$emit(\'process-now\')" />',
+});
+
+const PnlInsightsRowStub = defineComponent({
+  emits: ['select-year'],
+  inheritAttrs: false,
+  props: {
+    fromTimestamp: { default: undefined, type: Number },
+    toTimestamp: { default: undefined, type: Number },
+  },
+  template: '<button data-testid="pnl-insights-stub" @click="$emit(\'select-year\', \'2024\')" />',
+});
+
+const PnlKpiCardsStub = defineComponent({
+  inheritAttrs: false,
+  props: {
+    openDataIssues: { default: undefined, type: Object },
+  },
+  template: '<div data-testid="pnl-kpi-stub" />',
+});
+
+const PnlRulesAndSettingsSectionStub = defineComponent({
+  inheritAttrs: false,
+  props: {
+    hasRealizedEvents: { default: true, type: Boolean },
+    periodKey: { required: true, type: String },
+    rulesAttributionComplete: { required: true, type: Boolean },
+  },
+  template: '<div data-testid="pnl-rules-stub" :data-attribution-complete="String(rulesAttributionComplete)" />',
+});
+
+const RuiMenuStub = defineComponent({
+  emits: ['update:modelValue'],
+  inheritAttrs: false,
+  props: {
+    modelValue: { default: false, type: Boolean },
+  },
+  setup(props, { emit, slots }): () => VNodeChild {
+    return () => h('div', [
+      slots.activator?.({
+        attrs: {
+          onClick: () => emit('update:modelValue', !props.modelValue),
+        },
+      }),
+      props.modelValue ? h('div', { 'data-testid': 'pnl-recalculate-confirm-popover' }, slots.default?.()) : null,
+    ]);
+  },
+});
+
+const PAGE_STUBS = {
+  PnlBreakdownSection: PnlBreakdownSectionStub,
+  PnlHealthAlerts: PnlHealthAlertsStub,
+  PnlInsightsRow: PnlInsightsRowStub,
+  PnlKpiCards: PnlKpiCardsStub,
+  PnlPeriodBar: PnlPeriodBarStub,
+  PnlRulesAndSettingsSection: PnlRulesAndSettingsSectionStub,
+  RouterLink: RouterLinkStub,
+  RuiAlert: RuiAlertStub,
+  RuiButton: RuiButtonStub,
+  RuiMenu: RuiMenuStub,
+  RuiProgress: defineComponent({ inheritAttrs: false, template: '<div v-bind="$attrs" />' }),
+  TablePageLayout: defineComponent({
+    inheritAttrs: false,
+    props: { title: { default: () => [], type: Array } },
+    template: '<div><slot name="buttons" /><slot /></div>',
+  }),
+};
+
+describe('history pnl report page', () => {
+  beforeEach(() => {
+    set(customRangeErrorRef, null);
+    set(errorRef, undefined);
+    set(isInvalidCustomRangeRef, false);
+    set(loadedFilterRef, { fromTimestamp: 1735689600, toTimestamp: 1767225599 });
+    set(loadingRef, false);
+    set(modelYear, '2025');
+    set(modelQuarter, Quarter.ALL);
+    set(processingFailureRef, undefined);
+    set(processingStateRef, ProcessingState.IDLE);
+    set(summaryRef, makePnlSummary());
+    processNow.mockReset().mockResolvedValue(undefined);
+    refresh.mockReset().mockResolvedValue(undefined);
+    reprocessCostBasis.mockReset().mockResolvedValue(undefined);
+  });
+
+  function mountPage(): VueWrapper {
+    return mount(PnlReportPage, { global: { stubs: PAGE_STUBS } });
+  }
+
+  it('should render report sections, forward props and processNow, and handle year drill-down', async () => {
+    const summary = makePnlSummary({
+      health: { openDataIssues: { byKind: { negative_balance: 2 }, total: 2 }, stale: false, unprocessedFromTs: null },
+      rulesAttributionComplete: false,
+      unruledEventsCount: 3,
+    });
+    set(summaryRef, summary);
+    const wrapper = mountPage();
+
+    expect(wrapper.getComponent(PnlKpiCardsStub).props('openDataIssues')).toEqual({
+      byKind: { negative_balance: 2 },
+      total: 2,
+    });
+    expect(wrapper.getComponent(PnlInsightsRowStub).props()).toMatchObject({
+      fromTimestamp: 1735689600,
+      toTimestamp: 1767225599,
+    });
+    expect(wrapper.getComponent(PnlBreakdownSectionStub).props()).toMatchObject({
+      fromTimestamp: 1735689600,
+      totals: summary.totals,
+      toTimestamp: 1767225599,
+    });
+    expect(wrapper.getComponent(PnlHealthAlertsStub).props()).toMatchObject({
+      fromTimestamp: 1735689600,
+      hasRealizedEvents: true,
+      toTimestamp: 1767225599,
+      unruledEventsCount: 3,
+    });
+    expect(wrapper.get('[data-testid="pnl-rules-stub"]').attributes('data-attribution-complete')).toBe('false');
+    expect(wrapper.getComponent(PnlRulesAndSettingsSectionStub).props()).toMatchObject({
+      hasRealizedEvents: true,
+      periodKey: '1735689600:1767225599',
+    });
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.getComponent(RouterLinkStub).props('to')).toEqual({ name: '/settings/accounting/' });
+
+    set(modelQuarter, Quarter.Q2);
+    await wrapper.get('[data-testid="pnl-insights-stub"]').trigger('click');
+    expect(get(modelQuarter)).toBe(Quarter.ALL);
+    expect(get(modelYear)).toBe('2024');
+
+    await wrapper.get('[data-testid="pnl-health-stub"]').trigger('click');
+    expect(processNow).toHaveBeenCalledTimes(1);
+  });
+
+  it('should confirm in a popover before recalculating and disable recalculate while processing', async () => {
+    const wrapper = mountPage();
+    const recalculateBtn = wrapper.get('[data-testid="pnl-recalculate-button"]');
+    expect(recalculateBtn.attributes('disabled')).toBeUndefined();
+    expect(recalculateBtn.attributes('data-loading')).toBe('false');
+    expect(wrapper.find('[data-testid="inline-confirm"]').exists()).toBe(false);
+
+    await recalculateBtn.trigger('click');
+    expect(reprocessCostBasis).not.toHaveBeenCalled();
+    const confirmPanel = wrapper.get('[data-testid="inline-confirm"]');
+    expect(confirmPanel.text()).toContain('history.pnl.actions.recalculate_confirm_title');
+    expect(confirmPanel.text()).toContain('history.pnl.actions.recalculate_confirm_message');
+
+    await wrapper.get('[data-testid="inline-confirm-cancel"]').trigger('click');
+    expect(reprocessCostBasis).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="inline-confirm"]').exists()).toBe(false);
+
+    await recalculateBtn.trigger('click');
+    await wrapper.get('[data-testid="inline-confirm-accept"]').trigger('click');
+    expect(reprocessCostBasis).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-testid="inline-confirm"]').exists()).toBe(false);
+
+    set(processingStateRef, ProcessingState.RUNNING);
+    const runningWrapper = mountPage();
+    const disabledBtn = runningWrapper.get('[data-testid="pnl-recalculate-button"]');
+    expect(disabledBtn.attributes('disabled')).toBeDefined();
+    expect(disabledBtn.attributes('data-loading')).toBe('true');
+  });
+
+  it('should handle empty, stale-after-period, and stale-in-period states while keeping rules visible', () => {
+    set(summaryRef, makePnlSummary({
+      totals: makePnlTotals({ numEvents: 0 }),
+      unruledEventsCount: 3,
+    }));
+    const emptyWrapper = mountPage();
+
+    expect(emptyWrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(true);
+    expect(emptyWrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(emptyWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
+    expect(emptyWrapper.get('[data-testid="pnl-empty-unruled-note"]').text()).toContain('history.pnl.empty.unruled_note');
+    expect(emptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+    expect(emptyWrapper.getComponent(PnlRulesAndSettingsSectionStub).props('hasRealizedEvents')).toBe(false);
+    expect(emptyWrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(false);
+
+    const inspectLink = emptyWrapper.findAllComponents(RouterLinkStub)
+      .find(link => link.attributes('data-testid') === 'pnl-empty-inspect-events');
+    assert(inspectLink);
+    expect(inspectLink.props('to')).toEqual({
+      name: '/history/events/',
+      query: {
+        fromTimestamp: '1735689600',
+        overlay: 'cost_basis',
+        toTimestamp: '1767225599',
+      },
+    });
+
+    set(summaryRef, makePnlSummary({ totals: makePnlTotals({ numEvents: 0 }), unruledEventsCount: 0 }));
+    expect(mountPage().find('[data-testid="pnl-empty-unruled-note"]').exists()).toBe(false);
+
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: Date.UTC(2026, 0, 15, 10, 0, 0) },
+      totals: makePnlTotals({ numEvents: 0 }),
+      unruledEventsCount: 2,
+    }));
+    const staleAfterWrapper = mountPage();
+    expect(staleAfterWrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(true);
+    expect(staleAfterWrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(staleAfterWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: 1700000000000 },
+      totals: makePnlTotals({ numEvents: 0 }),
+      unruledEventsCount: 2,
+    }));
+    const staleEmptyWrapper = mountPage();
+    expect(staleEmptyWrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(staleEmptyWrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
+    const staleCard = staleEmptyWrapper.get('[data-testid="pnl-stale-empty-state"]');
+    expect(staleCard.text()).toContain('history.pnl.empty.stale_title');
+    expect(staleCard.text()).toContain('history.pnl.empty.stale_description');
+    expect(staleEmptyWrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+    expect(staleEmptyWrapper.getComponent(PnlRulesAndSettingsSectionStub).props('hasRealizedEvents')).toBe(false);
+    expect(staleEmptyWrapper.getComponent(PnlHealthAlertsStub).props('hasRealizedEvents')).toBe(false);
+  });
+
+  it('should hide stale sections, health, and calculation badge on invalid custom range', () => {
+    set(customRangeErrorRef, CustomRangeError.INVERTED);
+    set(isInvalidCustomRangeRef, true);
+    const wrapper = mountPage();
+
+    expect(wrapper.find('[data-testid="pnl-invalid-range-alert"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(false);
+    expect(wrapper.getComponent(PnlHealthAlertsStub).props('health')).toBeUndefined();
+    expect(wrapper.getComponent(PnlPeriodBarStub).props()).toEqual({
+      customRangeError: CustomRangeError.INVERTED,
+      method: undefined,
+      profitCurrency: undefined,
+    });
+  });
+
+  it('should handle initial loading, reloading aria-busy state, error masking, and retry', async () => {
+    set(summaryRef, undefined);
+    set(loadingRef, true);
+    const initialLoading = mountPage();
+    expect(initialLoading.find('[data-testid="pnl-report-loading"]').exists()).toBe(true);
+    expect(initialLoading.find('[data-testid="pnl-report-reloading"]').exists()).toBe(false);
+    expect(initialLoading.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
+
+    set(summaryRef, makePnlSummary());
+    const reloading = mountPage();
+    const reloadingBar = reloading.get('[data-testid="pnl-report-reloading"]');
+    expect(reloadingBar.classes()).toContain('absolute');
+    expect(reloading.find('[data-testid="pnl-report-loading"]').exists()).toBe(false);
+    expect(reloading.get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('true');
+
+    set(loadingRef, false);
+    expect(mountPage().get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('false');
+
+    set(errorRef, 'Period query failed');
+    const reloadError = mountPage();
+    expect(reloadError.get('[data-testid="pnl-report-error"]').text()).toContain('history.pnl.error');
+    expect(reloadError.get('[data-testid="pnl-report-error"]').text()).toContain('Period query failed');
+    expect(reloadError.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(false);
+    expect(reloadError.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(false);
+    expect(reloadError.getComponent(PnlPeriodBarStub).props('method')).toBeUndefined();
+    expect(reloadError.getComponent(PnlPeriodBarStub).props('profitCurrency')).toBeUndefined();
+    expect(reloadError.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
+
+    await reloadError.get('[data-testid="pnl-report-retry"]').trigger('click');
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    set(summaryRef, undefined);
+    set(errorRef, 'Backend offline');
+    const initialError = mountPage();
+    expect(initialError.get('[data-testid="pnl-report-error"]').text()).toContain('Backend offline');
+    expect(initialError.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
+  });
+});

@@ -1,0 +1,372 @@
+import type { PnlHealth } from '@/modules/history/pnl/types';
+import { RuiAlertStub } from '@test/stubs/RuiAlert';
+import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
+import { set } from '@vueuse/shared';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent } from 'vue';
+import { IssueKind } from '@/modules/history/data-issues/constants';
+import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vue';
+import { formatUtcDate } from '@/modules/history/pnl/pnl-period';
+import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
+
+const { mockLocale } = await vi.hoisted(async () => {
+  const { ref } = await import('vue');
+  return { mockLocale: ref<string>('') };
+});
+
+vi.mock('vue-i18n', async () => {
+  const { mockT } = await import('@test/i18n');
+  return {
+    useI18n: (): { locale: typeof mockLocale; t: typeof mockT; te: typeof mockT } => ({ locale: mockLocale, t: mockT, te: mockT }),
+  };
+});
+
+const RuiButtonStub = defineComponent({
+  inheritAttrs: false,
+  props: { loading: { default: false, type: Boolean } },
+  template: '<button v-bind="$attrs" :data-loading="String(loading)"><slot /></button>',
+});
+
+const JAN_15_2026_MS = Date.UTC(2026, 0, 15, 10, 0, 0);
+const END_OF_2025 = Math.floor(Date.UTC(2025, 11, 31, 23, 59, 59) / 1000);
+const END_OF_2026 = Math.floor(Date.UTC(2026, 11, 31, 23, 59, 59) / 1000);
+
+function makeHealth(overrides: Partial<PnlHealth> = {}): PnlHealth {
+  return {
+    openDataIssues: { byKind: {}, total: 0 },
+    stale: false,
+    unprocessedFromTs: null,
+    ...overrides,
+  };
+}
+
+function mountAlerts(props: {
+  fromTimestamp?: number;
+  hasRealizedEvents?: boolean;
+  health?: PnlHealth;
+  numUnpricedEvents?: number;
+  processingFailure?: string;
+  processingState?: ProcessingState;
+  toTimestamp?: number;
+  unruledEventsCount?: number;
+} = {}): VueWrapper {
+  return mount(PnlHealthAlerts, {
+    global: {
+      stubs: {
+        RouterLink: RouterLinkStub,
+        RuiAlert: RuiAlertStub,
+        RuiButton: RuiButtonStub,
+      },
+    },
+    props: {
+      health: makeHealth(),
+      numUnpricedEvents: 0,
+      processingState: ProcessingState.IDLE,
+      ...props,
+    },
+  });
+}
+
+function getLink(wrapper: VueWrapper, testId: string): VueWrapper<InstanceType<typeof RouterLinkStub>> {
+  const link = wrapper.findAllComponents(RouterLinkStub)
+    .find(item => item.attributes('data-testid') === testId);
+  assert(link);
+  return link;
+}
+
+describe('pnl health alerts', () => {
+  beforeEach(() => {
+    set(mockLocale, '');
+  });
+
+  it('should render nothing when cost basis is fresh and inputs are complete', () => {
+    const wrapper = mountAlerts();
+
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-processing-status-alert"]').exists()).toBe(false);
+  });
+
+  it.each([
+    {
+      expectedAlertType: 'warning',
+      expectedDescription: 'history.pnl.health.stale_description_from',
+      expectedTitle: 'history.pnl.health.stale_title',
+      hasRealizedEvents: true,
+      label: 'in-period (non-empty)',
+      toTimestamp: END_OF_2026,
+    },
+    {
+      expectedAlertType: 'info',
+      expectedDescription: 'history.pnl.health.stale_after_period_description',
+      expectedTitle: 'history.pnl.health.stale_after_period_title',
+      hasRealizedEvents: true,
+      label: 'after-period (non-empty)',
+      toTimestamp: END_OF_2025,
+    },
+    {
+      expectedAlertType: 'warning',
+      expectedDescription: 'history.pnl.health.stale_description_empty_from',
+      expectedTitle: 'history.pnl.health.stale_title',
+      hasRealizedEvents: false,
+      label: 'in-period (empty)',
+      toTimestamp: END_OF_2026,
+    },
+    {
+      expectedAlertType: 'info',
+      expectedDescription: 'history.pnl.health.stale_after_period_description_empty',
+      expectedTitle: 'history.pnl.health.stale_after_period_title',
+      hasRealizedEvents: false,
+      label: 'after-period (empty)',
+      toTimestamp: END_OF_2025,
+    },
+  ])('should format unprocessedFromTs and select stale copy and severity for $label', async ({
+    expectedAlertType,
+    expectedDescription,
+    expectedTitle,
+    hasRealizedEvents,
+    toTimestamp,
+  }) => {
+    const wrapper = mountAlerts({
+      hasRealizedEvents,
+      health: makeHealth({ stale: true, unprocessedFromTs: JAN_15_2026_MS }),
+      toTimestamp,
+    });
+
+    const alert = wrapper.get('[data-testid="pnl-stale-alert"]');
+    expect(alert.attributes('data-type')).toBe(expectedAlertType);
+    expect(alert.text()).toContain(expectedTitle);
+    expect(alert.text()).toContain(expectedDescription);
+    expect(alert.text()).toContain('Jan 15, 2026 · UTC');
+
+    await wrapper.get('[data-testid="pnl-process-now"]').trigger('click');
+    expect(wrapper.emitted('process-now')).toHaveLength(1);
+  });
+
+  it('should format unprocessedFromTs using the active i18n locale in UTC', () => {
+    const mar15Ms = Date.UTC(2026, 2, 15, 10, 0, 0);
+    set(mockLocale, 'de');
+
+    const wrapper = mountAlerts({
+      health: makeHealth({ stale: true, unprocessedFromTs: mar15Ms }),
+      toTimestamp: END_OF_2026,
+    });
+
+    const alertText = wrapper.get('[data-testid="pnl-stale-alert"]').text();
+    expect(alertText).toContain(`${formatUtcDate(new Date(mar15Ms), 'de')} · UTC`);
+    expect(alertText).not.toContain('Mar 15, 2026');
+  });
+
+  it.each([
+    {
+      expectedDescription: 'history.pnl.health.stale_description',
+      hasRealizedEvents: true,
+      label: 'null unprocessedFromTs (non-empty)',
+      unprocessedFromTs: null,
+    },
+    {
+      expectedDescription: 'history.pnl.health.stale_description',
+      hasRealizedEvents: true,
+      label: 'zero unprocessedFromTs sentinel',
+      unprocessedFromTs: 0,
+    },
+    {
+      expectedDescription: 'history.pnl.health.stale_description_empty',
+      hasRealizedEvents: false,
+      label: 'null unprocessedFromTs (empty)',
+      unprocessedFromTs: null,
+    },
+  ])('should fall back to undated stale warning for $label', ({
+    expectedDescription,
+    hasRealizedEvents,
+    unprocessedFromTs,
+  }) => {
+    const wrapper = mountAlerts({
+      hasRealizedEvents,
+      health: makeHealth({ stale: true, unprocessedFromTs }),
+      toTimestamp: END_OF_2025,
+    });
+
+    const alert = wrapper.get('[data-testid="pnl-stale-alert"]');
+    expect(alert.attributes('data-type')).toBe('warning');
+    expect(alert.text()).toContain('history.pnl.health.stale_title');
+    expect(alert.text()).toContain(expectedDescription);
+    expect(alert.text()).not.toContain('history.pnl.health.stale_description_from');
+    expect(alert.text()).not.toContain('Jan 1, 1970');
+  });
+
+  it.each([
+    {
+      expectedAlertTestId: 'pnl-processing-running-alert',
+      expectedAlertType: 'info',
+      expectedStatusTestId: 'pnl-process-running',
+      expectedText: 'history.pnl.health.process_running',
+      processingState: ProcessingState.RUNNING,
+    },
+    {
+      expectedAlertTestId: 'pnl-processing-status-alert',
+      expectedAlertType: 'warning',
+      expectedStatusTestId: 'pnl-process-not-started',
+      expectedText: 'history.pnl.health.process_not_started',
+      processingState: ProcessingState.NOT_STARTED,
+    },
+    {
+      expectedAlertTestId: 'pnl-processing-status-alert',
+      expectedAlertType: 'error',
+      expectedStatusTestId: 'pnl-process-failed',
+      expectedText: 'history.pnl.health.process_failed::Database locked',
+      processingFailure: 'Database locked',
+      processingState: ProcessingState.FAILED,
+    },
+  ])('should show $processingState feedback inside stale alert when stale and as standalone alert when fresh', ({
+    expectedAlertTestId,
+    expectedAlertType,
+    expectedStatusTestId,
+    expectedText,
+    processingFailure,
+    processingState,
+  }) => {
+    const staleWrapper = mountAlerts({
+      health: makeHealth({ stale: true }),
+      processingFailure,
+      processingState,
+    });
+    expect(staleWrapper.get(`[data-testid="${expectedStatusTestId}"]`).text()).toContain(expectedText);
+    expect(staleWrapper.find(`[data-testid="${expectedAlertTestId}"]`).exists()).toBe(false);
+    expect(staleWrapper.get('[data-testid="pnl-process-now"]').attributes('data-loading'))
+      .toBe(String(processingState === ProcessingState.RUNNING));
+
+    const freshWrapper = mountAlerts({
+      health: makeHealth({ stale: false }),
+      processingFailure,
+      processingState,
+    });
+    expect(freshWrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    const standalone = freshWrapper.get(`[data-testid="${expectedAlertTestId}"]`);
+    expect(standalone.attributes('data-type')).toBe(expectedAlertType);
+    expect(standalone.get(`[data-testid="${expectedStatusTestId}"]`).text()).toContain(expectedText);
+  });
+
+  it('should route unpriced events to missing_price issues when open, otherwise fall back to cost basis events', () => {
+    const fallback = mountAlerts({
+      fromTimestamp: 1735689600,
+      health: makeHealth({
+        openDataIssues: { byKind: { negative_balance: 1 }, total: 1 },
+      }),
+      numUnpricedEvents: 4,
+      toTimestamp: 1767225599,
+    });
+    const fallbackLink = getLink(fallback, 'pnl-unpriced-link');
+    expect(fallbackLink.text()).toContain('history.pnl.health.inspect_unpriced');
+    expect(fallbackLink.props('to')).toEqual({
+      name: '/history/events/',
+      query: {
+        fromTimestamp: '1735689600',
+        overlay: 'cost_basis',
+        toTimestamp: '1767225599',
+      },
+    });
+
+    const missingPriceBounded = mountAlerts({
+      fromTimestamp: 1735689600,
+      health: makeHealth({
+        openDataIssues: {
+          byKind: { [IssueKind.MISSING_PRICE]: 2, [IssueKind.NEGATIVE_BALANCE]: 1 },
+          total: 3,
+        },
+      }),
+      numUnpricedEvents: 2,
+      toTimestamp: 1767225599,
+    });
+    const boundedLink = getLink(missingPriceBounded, 'pnl-unpriced-link');
+    expect(boundedLink.text()).toContain('history.pnl.health.review_missing_prices');
+    expect(boundedLink.props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: {
+        kind: IssueKind.MISSING_PRICE,
+        toTimestamp: '1767225599',
+      },
+    });
+
+    const missingPriceUnbounded = mountAlerts({
+      fromTimestamp: 1735689600,
+      health: makeHealth({
+        openDataIssues: { byKind: { [IssueKind.MISSING_PRICE]: 1 }, total: 1 },
+      }),
+      numUnpricedEvents: 1,
+    });
+    expect(getLink(missingPriceUnbounded, 'pnl-unpriced-link').props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: { kind: IssueKind.MISSING_PRICE },
+    });
+  });
+
+  it('should format open data issue kinds and route with non-zero kinds and optional toTimestamp only', () => {
+    const bounded = mountAlerts({
+      fromTimestamp: 1735689600,
+      health: makeHealth({
+        openDataIssues: {
+          byKind: { custom_issue_type: 1, negative_balance: 1, rebasing_token: 0, unmatched_bridge: 2 },
+          total: 4,
+        },
+      }),
+      toTimestamp: 1767225599,
+    });
+
+    const issuesText = bounded.get('[data-testid="pnl-data-issues-row"]').text();
+    expect(issuesText).toContain('1 Custom issue type');
+    expect(issuesText).toContain('1 data_issues.kind.negative_balance');
+    expect(issuesText).toContain('2 data_issues.kind.unmatched_bridge');
+    expect(issuesText).not.toContain('rebasing_token');
+    expect(getLink(bounded, 'pnl-data-issues-link').props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: {
+        kind: ['custom_issue_type', 'negative_balance', 'unmatched_bridge'],
+        toTimestamp: '1767225599',
+      },
+    });
+
+    const startOnly = mountAlerts({
+      fromTimestamp: 1735689600,
+      health: makeHealth({ openDataIssues: { byKind: { negative_balance: 1, rebasing_token: 0 }, total: 1 } }),
+    });
+    expect(getLink(startOnly, 'pnl-data-issues-link').props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: { kind: ['negative_balance'] },
+    });
+
+    const noKinds = mountAlerts({
+      health: makeHealth({ openDataIssues: { byKind: {}, total: 1 } }),
+    });
+    expect(getLink(noKinds, 'pnl-data-issues-link').props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+    });
+  });
+
+  it('should surface unruled events inside incomplete inputs alert only on non-empty periods', () => {
+    const nonEmpty = mountAlerts({ hasRealizedEvents: true, unruledEventsCount: 4 });
+    expect(nonEmpty.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(true);
+    expect(nonEmpty.get('[data-testid="pnl-unruled-row"]').text()).toContain('history.pnl.health.unruled_events::4');
+    const rulesLink = getLink(nonEmpty, 'pnl-unruled-rules-link');
+    expect(rulesLink.text()).toContain('history.pnl.health.review_accounting_rules');
+    expect(rulesLink.props('to')).toEqual({ name: '/settings/accounting/' });
+
+    const emptyOnlyUnruled = mountAlerts({ hasRealizedEvents: false, unruledEventsCount: 4 });
+    expect(emptyOnlyUnruled.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(false);
+
+    const emptyWithUnpriced = mountAlerts({
+      hasRealizedEvents: false,
+      numUnpricedEvents: 1,
+      unruledEventsCount: 4,
+    });
+    expect(emptyWithUnpriced.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(true);
+    expect(emptyWithUnpriced.find('[data-testid="pnl-unpriced-row"]').exists()).toBe(true);
+    expect(emptyWithUnpriced.find('[data-testid="pnl-unruled-row"]').exists()).toBe(false);
+  });
+});

@@ -1,0 +1,146 @@
+import { NumericString } from '@rotki/common';
+import { z } from 'zod';
+import { AccountingTreatment } from '@/modules/settings/types/accounting';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
+
+export const PnlEventCategory = {
+  DISPOSAL: 'disposal',
+  FEE: 'fee',
+  INCOME: 'income',
+  STAKING_REWARD: 'staking_reward',
+} as const;
+
+export type PnlEventCategory = typeof PnlEventCategory[keyof typeof PnlEventCategory];
+
+export const PnlRuleScope = {
+  DEFAULT: 'default',
+  EVENT_OVERRIDE: 'event_override',
+  PROTOCOL: 'protocol',
+} as const;
+
+export type PnlRuleScope = typeof PnlRuleScope[keyof typeof PnlRuleScope];
+
+const CostBasisMethodSchema = z.enum(CostBasisMethod);
+const PnlRuleScopeSchema = z.enum(PnlRuleScope);
+const AccountingTreatmentSchema = z.enum(AccountingTreatment);
+
+const PnlTotalsSchema = z.object({
+  basisRemoved: NumericString,
+  disposalsTaxablePnl: NumericString,
+  feesTaxablePnl: NumericString,
+  incomeTaxablePnl: NumericString,
+  lotsConsumedCount: z.number(),
+  numEvents: z.number(),
+  numUnpricedEvents: z.number(),
+  proceeds: NumericString,
+  taxablePnl: NumericString,
+  taxfreeLotsCount: z.number(),
+  taxfreePnl: NumericString,
+  totalPnl: NumericString,
+});
+
+export type PnlTotals = z.infer<typeof PnlTotalsSchema>;
+
+const PnlAssetHighlightSchema = z.object({
+  asset: z.string(),
+  totalPnl: NumericString,
+});
+
+const PnlInsightsSchema = z.object({
+  largestLoss: PnlAssetHighlightSchema.nullable(),
+  netFeePnl: NumericString,
+  topGainer: PnlAssetHighlightSchema.nullable(),
+});
+
+export type PnlInsights = z.infer<typeof PnlInsightsSchema>;
+
+const PnlBreakdownRowSchema = z.object({
+  basisRemoved: NumericString,
+  key: z.string(),
+  numEvents: z.number(),
+  numUnpricedEvents: z.number(),
+  proceeds: NumericString,
+  realizedPnl: NumericString,
+  taxfreePnl: NumericString,
+  totalPnl: NumericString,
+});
+
+export type PnlBreakdownRow = z.infer<typeof PnlBreakdownRowSchema>;
+
+const PnlBreakdownsSchema = z.object({
+  byAsset: z.array(PnlBreakdownRowSchema),
+  byCategory: z.array(PnlBreakdownRowSchema),
+  byLocation: z.array(PnlBreakdownRowSchema),
+  byMonth: z.array(PnlBreakdownRowSchema),
+});
+
+export type PnlBreakdowns = z.infer<typeof PnlBreakdownsSchema>;
+
+/** Snapshot of all 9 `COST_BASIS_SETTINGS` used to materialize cost basis. */
+const PnlCostBasisSettingsSchema = z.object({
+  costBasisMethod: CostBasisMethodSchema,
+  ethStakingTaxableAfterWithdrawalEnabled: z.boolean(),
+  includeCrypto2crypto: z.boolean(),
+  includeFeesInCostBasis: z.boolean(),
+  includeGasCosts: z.boolean(),
+  mainCurrency: z.string(),
+  negativeBalanceDustThreshold: NumericString,
+  /** Holding threshold in seconds, or null when tax-free holding period is disabled. */
+  taxfreeAfterPeriod: z.number().nullable(),
+  treatEth2AsEth: z.boolean(),
+});
+
+export type PnlCostBasisSettings = z.infer<typeof PnlCostBasisSettingsSchema>;
+
+const PnlAppliedRuleSchema = z.object({
+  accountingTreatment: AccountingTreatmentSchema.nullable(),
+  countCostBasisPnl: z.boolean(),
+  countEntireAmountSpend: z.boolean(),
+  counterparty: z.string().nullable(),
+  eventIds: z.array(z.number()).nullable(),
+  eventSubtype: z.string(),
+  eventType: z.string(),
+  identifier: z.number(),
+  matchedEvents: z.number(),
+  pnlImpact: NumericString,
+  scope: PnlRuleScopeSchema,
+  taxable: z.boolean(),
+});
+
+export type PnlAppliedRule = z.infer<typeof PnlAppliedRuleSchema>;
+
+const PnlOpenDataIssuesSchema = z.object({
+  byKind: z.record(z.string(), z.number()),
+  total: z.number(),
+});
+
+const PnlHealthSchema = z.object({
+  openDataIssues: PnlOpenDataIssuesSchema,
+  stale: z.boolean(),
+  /** Timestamp in milliseconds from which cost basis needs reprocessing, or null when current. */
+  unprocessedFromTs: z.number().nullable(),
+});
+
+export type PnlHealth = z.infer<typeof PnlHealthSchema>;
+
+export const PnlReportSummarySchema = z.object({
+  appliedRules: z.array(PnlAppliedRuleSchema),
+  breakdowns: PnlBreakdownsSchema,
+  health: PnlHealthSchema,
+  insights: PnlInsightsSchema,
+  method: CostBasisMethodSchema,
+  profitCurrency: z.string(),
+  rulesAttributionComplete: z.boolean(),
+  settings: PnlCostBasisSettingsSchema,
+  totals: PnlTotalsSchema,
+  unruledEventsCount: z.number(),
+});
+
+export type PnlReportSummary = z.infer<typeof PnlReportSummarySchema>;
+
+export interface PnlSummaryFilter {
+  /** Period start in Unix seconds (inclusive). Omit for all-time start. */
+  fromTimestamp?: number;
+  /** Period end in Unix seconds (inclusive). Omit for all-time end. */
+  toTimestamp?: number;
+}

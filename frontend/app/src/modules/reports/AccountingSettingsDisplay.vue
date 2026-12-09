@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { BaseAccountingSettings } from '@/modules/settings/types/user-settings';
+import { BigNumber } from '@rotki/common';
 import { RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
@@ -9,6 +10,7 @@ import { useCostBasisMethod } from '@/modules/reports/use-reports';
 
 export type DisplayableAccountingSettings = Omit<BaseAccountingSettings, 'calculatePastCostBasis'> & {
   calculatePastCostBasis?: boolean;
+  negativeBalanceDustThreshold?: BigNumber | string;
   treatEth2AsEth?: boolean;
 };
 
@@ -20,9 +22,11 @@ interface SettingDisplayItem {
 
 const {
   accountingSettings,
+  subtitle,
   testIdPrefix,
 } = defineProps<{
   accountingSettings: DisplayableAccountingSettings;
+  subtitle?: string;
   testIdPrefix?: string;
 }>();
 
@@ -38,7 +42,17 @@ function formatTaxfreeValue(): boolean | string {
   if (!period || period <= 0)
     return false;
 
-  return t('account_settings_display.days', { days: period / SECONDS_PER_DAY });
+  return t('account_settings_display.days', { days: Math.round(period / SECONDS_PER_DAY) });
+}
+
+function formatDustThreshold(value: BigNumber | string): string {
+  const parsed = BigNumber.isBigNumber(value) ? value : BigNumber(value);
+  if (!parsed.isFinite())
+    return String(value);
+  if (parsed.isZero())
+    return t('account_settings_display.disabled');
+
+  return parsed.toString();
 }
 
 const costBasisMethodLabel = computed<string | null>(() => {
@@ -117,8 +131,18 @@ const items = computed<SettingDisplayItem[]>(() => {
     });
   }
 
+  if (settings.negativeBalanceDustThreshold !== undefined && settings.negativeBalanceDustThreshold !== '') {
+    entries.push({
+      data: formatDustThreshold(settings.negativeBalanceDustThreshold),
+      key: 'negative_balance_dust_threshold',
+      label: t('account_settings_display.negative_balance_dust_threshold'),
+    });
+  }
+
   return entries;
 });
+
+const gridColsClass = computed<string>(() => (get(items).length % 4 === 1 ? '@3xl:grid-cols-3' : '@3xl:grid-cols-4'));
 </script>
 
 <template>
@@ -132,12 +156,15 @@ const items = computed<SettingDisplayItem[]>(() => {
           {{ t('account_settings_display.title') }}
         </h2>
         <p class="text-sm text-rui-text-secondary">
-          {{ t('account_settings_display.subtitle') }}
+          {{ subtitle ?? t('account_settings_display.subtitle') }}
         </p>
       </div>
       <slot name="header-action" />
     </div>
-    <dl class="grid grid-cols-2 @3xl:grid-cols-4 gap-x-6 gap-y-4 p-4 rounded-rui-card border border-rui-divider bg-rui-surface">
+    <dl
+      class="grid grid-cols-2 gap-x-6 gap-y-4 p-4 rounded-rui-card border border-rui-divider bg-rui-surface"
+      :class="gridColsClass"
+    >
       <div
         v-for="item in items"
         :key="item.key"
