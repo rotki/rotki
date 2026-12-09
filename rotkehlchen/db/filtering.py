@@ -228,6 +228,7 @@ class DBTimestampFilter(DBFilter):
     to_ts: Timestamp | None = None
     scaling_factor: FVal | None = None
     timestamp_field: str | None = None
+    inclusive_end_second: bool = False
 
     def prepare(self) -> tuple[list[str], list[Any]]:
         filters = []
@@ -242,15 +243,17 @@ class DBTimestampFilter(DBFilter):
                 from_ts = Timestamp((from_ts * self.scaling_factor).to_int(exact=False))
             bindings.append(from_ts)
         if self.to_ts is not None:
-            if self.scaling_factor is not None:
+            if self.scaling_factor is not None and self.inclusive_end_second:
                 # Second-precision upper bounds are inclusive of the entire second
                 # [to_ts * scale, (to_ts + 1) * scale) so sub-second timestamps like
-                # 23:59:59.500 are not dropped between adjacent periods.
+                # 23:59:59.500 are not dropped between adjacent PnL periods.
                 filters.append(f'{timestamp_field} < ?')
                 to_ts = Timestamp(((self.to_ts + 1) * self.scaling_factor).to_int(exact=False))
             else:
                 filters.append(f'{timestamp_field} <= ?')
                 to_ts = self.to_ts
+                if self.scaling_factor is not None:
+                    to_ts = Timestamp((to_ts * self.scaling_factor).to_int(exact=False))
             bindings.append(to_ts)
 
         return filters, bindings
@@ -3021,8 +3024,8 @@ class HistoricalBalancesFilterQuery(DBFilterQuery, FilterWithTimestamp):
             unprocessed_clauses.append('timestamp >= ?')
             unprocessed_bindings.append((from_timestamp * scaling_factor).to_int(exact=False))
         if timestamp is not None:
-            unprocessed_clauses.append('timestamp < ?')
-            unprocessed_bindings.append(((timestamp + 1) * scaling_factor).to_int(exact=False))
+            unprocessed_clauses.append('timestamp <= ?')
+            unprocessed_bindings.append((timestamp * scaling_factor).to_int(exact=False))
 
         if asset is not None:
             asset_filter = DBEqualsFilter(

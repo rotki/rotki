@@ -85,12 +85,14 @@ class Lot(AssetAcquisitionEvent):
 
     `index` is the position of the acquisition among all lots of the user. A lot moved to
     another bucket keeps it, so that FIFO and LIFO consume it by when it was acquired and not
-    by when it arrived.
+    by when it arrived. `basis_source` preserves per-lot provenance when a single event creates
+    lots with distinct basis origins (e.g. uncovered zero-basis principal vs priced ETH2 reward).
     """
     lot_id: str
+    basis_source: BasisSource | None = None
 
     def serialize_state(self) -> list[str | int]:
-        return [
+        state: list[str | int] = [
             self.lot_id,
             self.timestamp,
             self.index,
@@ -98,16 +100,20 @@ class Lot(AssetAcquisitionEvent):
             str(self.remaining_amount),
             str(self.rate),
         ]
+        if self.basis_source is not None:
+            state.append(self.basis_source.value)
+        return state
 
     @classmethod
     def from_state(cls, state: list[str | int]) -> Lot:
-        lot_id, timestamp, index, amount, remaining_amount, rate = state
+        lot_id, timestamp, index, amount, remaining_amount, rate, *extra = state
         lot = cls(
             amount=FVal(amount),
             timestamp=Timestamp(int(timestamp)),
             rate=Price(FVal(rate)),
             index=int(index),
             lot_id=str(lot_id),
+            basis_source=BasisSource(str(extra[0])) if extra else None,
         )
         lot.remaining_amount = FVal(remaining_amount)
         return lot
@@ -120,13 +126,16 @@ class ConsumedLot(NamedTuple):
     taxable: bool  # False if the lot was held for longer than the tax free period
 
     def serialize(self) -> dict[str, str | int | bool]:
-        return {
+        result: dict[str, str | int | bool] = {
             'lot_id': self.lot.lot_id,
             'acquired_at': self.lot.timestamp,
             'amount_consumed': str(self.amount),
             'basis_per_unit': str(self.basis_per_unit),
             'taxable': self.taxable,
         }
+        if self.lot.basis_source is not None:
+            result['basis_source'] = self.lot.basis_source.value
+        return result
 
 
 class SpendResult(NamedTuple):
@@ -225,6 +234,7 @@ class BucketLots[K: Hashable]:
             basis_per_unit: FVal,
             timestamp: Timestamp,
             order: int | None = None,
+            basis_source: BasisSource | None = None,
     ) -> None:
         """Add a new lot to the bucket, at `order` if given or after every lot added before it."""
         if order is None:
@@ -240,6 +250,7 @@ class BucketLots[K: Hashable]:
             rate=Price(basis_per_unit),
             index=lot_order,
             lot_id=lot_id,
+            basis_source=basis_source,
         )
         manager = self._get(bucket)
         manager.add_in_event(lot, order=lot.index)
@@ -380,6 +391,7 @@ class BucketLots[K: Hashable]:
                 rate=lot_rate,
                 index=entry.lot.index,
                 lot_id=entry.lot.lot_id,
+                basis_source=entry.lot.basis_source,
             ), order=entry.lot.index)
             if not is_acb:
                 amount_added += lot_amount

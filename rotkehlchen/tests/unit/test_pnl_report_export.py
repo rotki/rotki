@@ -11,11 +11,14 @@ import pytest
 from rotkehlchen.accounting.cost_basis.export import (
     StaleCostBasisError,
     _decode_tx_hash,
+    _format_filter_scope,
     _format_period_slug,
     _format_utc_ts_and_date,
+    _load_open_event_data_issues,
     _sanitize_filename_token,
     export_pnl_report,
 )
+from rotkehlchen.accounting.cost_basis.pnl import with_pnl_timestamp_bounds
 from rotkehlchen.accounting.cost_basis.report import (
     PnlExportFile,
     query_pnl_report_summary,
@@ -31,7 +34,12 @@ from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import COST_BASIS_CALCULATION_VERSION, COST_BASIS_SETTINGS
 from rotkehlchen.db.eth2 import DBEth2
-from rotkehlchen.db.filtering import HistoryEventFilterQuery
+from rotkehlchen.db.filtering import (
+    DBTimestampFilter,
+    HistoricalBalancesFilterQuery,
+    HistoryEventFilterQuery,
+    HistoryEventWithTxRefFilterQuery,
+)
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
@@ -62,6 +70,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.filtering import HistoryBaseEntryFilterQuery
 
 pytestmark = pytest.mark.accounting_update
 
@@ -101,7 +110,7 @@ def _export_and_parse(
         tmp_path: Path,
         files: Collection[PnlExportFile],
         *,
-        filter_query: HistoryEventFilterQuery | None = None,
+        filter_query: HistoryBaseEntryFilterQuery | None = None,
         delimiter: str = ',',
 ) -> dict[PnlExportFile, tuple[list[str], list[dict[str, str]]]]:
     result = export_pnl_report(
@@ -1972,3 +1981,305 @@ def test_outdated_cost_basis_version_invalidates_legacy_eth2_rows_before_export(
         'unit_price_usd': '2000',
         'proceeds_usd': '2000',
     })
+
+
+def test_taxable_slashing_eth2_exit_exports_validator_principal_transfer(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """A taxable 32 -> 30 ETH slashing exit exports the 2 ETH loss in `pnl_events.csv` AND
+    the 30 ETH validator spend + 30 ETH wallet receipt in `acquisitions_and_transfers.csv`,
+    with exact parity in `export_counts` and acquisitions-only exports."""
+    recv_id, _dep_id, exit_id = _run_eth2_exit(
+        database,
+        deposit_amount='32',
+        exit_amount='30',
+        exit_price='2500',
+        taxable_after_withdrawal=True,
+    )
+    summary = query_pnl_report_summary(database=database, filter_query=HistoryEventFilterQuery.make())  # noqa: E501
+    parsed = _export_and_parse(
+        database,
+        tmp_path / 'full',
+        {PnlExportFile.PNL_EVENTS, PnlExportFile.ACQUISITIONS_AND_TRANSFERS},
+    )
+    _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
+    _, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+
+    assert len(pnl_rows) == summary['export_counts']['pnl_events'] == 1
+    _assert_subset(pnl_rows[0], {
+        'event_id': str(exit_id),
+        'direction': 'spend',
+        'amount': '2',
+        'basis_consumed_usd': '2000',
+        'cost_basis_usd': '2000',
+    })
+
+    assert len(acq_rows) == summary['export_counts']['acquisitions_and_transfers']
+    exit_acq_rows = [row for row in acq_rows if row['event_id'] == str(exit_id)]
+    assert len(exit_acq_rows) == 2
+    val_spend = next(r for r in exit_acq_rows if r['direction'] == 'spend')
+    wallet_recv = next(r for r in exit_acq_rows if r['direction'] == 'receive')
+    _assert_subset(val_spend, {
+        'amount': '30',
+        'basis_per_unit_usd': '1000',
+        'total_basis_usd': '30000',
+        'basis_source': '',
+        'lot_ids': str(recv_id),
+        'rule_applied': 'built_in',
+    })
+    _assert_subset(wallet_recv, {
+        'amount': '30',
+        'basis_per_unit_usd': '1000',
+        'total_basis_usd': '30000',
+        'basis_source': 'transfer_in',
+        'lot_ids': str(recv_id),
+        'rule_applied': 'built_in',
+    })
+
+    # Acquisitions-only export must also include the validator-side principal spend
+    acq_only = _export_and_parse(
+        database,
+        tmp_path / 'acq_only',
+        {PnlExportFile.ACQUISITIONS_AND_TRANSFERS},
+    )
+    _, acq_only_rows = acq_only[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+    assert acq_only_rows == acq_rows
+
+
+def test_eth2_exit_uncovered_principal_preserves_per_lot_basis_source(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """When an ETH2 exit has uncovered principal (31 ETH recorded principal, 33 ETH exit),
+    a subsequent sale preserves `acquired_basis_source=zero_cost` for the 1 ETH uncovered
+    principal lot and `acquired_basis_source=price_oracle` for the 1 ETH reward lot."""
+    _setup_eth2_validator(database, validator_index=77)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    recv_id, _dep_id, exit_id, sell_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, amount='31'),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=77,
+                sequence_index=0,
+                timestamp=TimestampMS(JAN_10_2024 * 1000),
+                amount=FVal('31'),
+                depositor=TEST_ADDR1,
+            ),
+            EthWithdrawalEvent(
+                validator_index=77,
+                timestamp=TimestampMS(FEB_15_2024 * 1000),
+                amount=FVal('33'),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=True,
+            ),
+            make_evm_event(MAR_20_2024, HistoryEventType.SPEND, amount='33'),
+        ],
+        price_map={
+            (A_ETH, Timestamp(JAN_10_2024 - 100)): '1000',
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, FEB_15_2024): '2000',
+            (A_ETH, MAR_20_2024): '3000',
+        },
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+
+    parsed = _export_and_parse(database, tmp_path, {PnlExportFile.LOT_DISPOSALS})
+    _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
+    assert len(lot_rows) == 3, f'ids={(recv_id, exit_id, sell_id)} rows={lot_rows}'
+
+    _assert_subset(lot_rows[0], {
+        'disposal_event_id': str(sell_id),
+        'acquired_event_id': str(recv_id),
+        'amount_disposed': '31',
+        'basis_per_unit_usd': '1000',
+        'acquired_basis_source': 'price_oracle',
+    })
+    _assert_subset(lot_rows[1], {
+        'disposal_event_id': str(sell_id),
+        'acquired_event_id': str(exit_id),
+        'amount_disposed': '1',
+        'basis_per_unit_usd': '0',
+        'acquired_basis_source': 'zero_cost',
+    })
+    _assert_subset(lot_rows[2], {
+        'disposal_event_id': str(sell_id),
+        'acquired_event_id': str(exit_id),
+        'amount_disposed': '1',
+        'basis_per_unit_usd': '2000',
+        'acquired_basis_source': 'price_oracle',
+    })
+
+
+def test_end_of_second_boundary_scoped_to_pnl_not_historical_balances() -> None:
+    """`DBTimestampFilter` and `HistoricalBalancesFilterQuery` keep `<= to_ts * 1000` by default,
+    while `with_pnl_timestamp_bounds` applies `< (to_ts + 1) * 1000` without mutating the input."""
+    ts_filter = DBTimestampFilter(and_op=True, to_ts=Timestamp(1), scaling_factor=FVal(1000))
+    assert ts_filter.prepare() == (['timestamp <= ?'], [Timestamp(1000)])
+
+    hb_query = HistoricalBalancesFilterQuery.make(timestamp=Timestamp(1))
+    hb_sql, hb_bindings = hb_query.prepare(with_pagination=False, with_order=False)
+    assert 'timestamp <= ?' in hb_sql
+    assert hb_bindings == [Timestamp(1000)]
+    assert hb_query.unprocessed_where_clause == 'timestamp <= ?'
+    assert hb_query.unprocessed_bindings == [1000]
+
+    base_query = HistoryEventFilterQuery.make(to_ts=Timestamp(1))
+    pnl_query = with_pnl_timestamp_bounds(base_query)
+    assert base_query.timestamp_filter.inclusive_end_second is False
+    assert pnl_query.timestamp_filter.inclusive_end_second is True
+    pnl_sql, pnl_bindings = pnl_query.prepare(with_pagination=False, with_order=False)
+    assert 'timestamp < ?' in pnl_sql
+    assert Timestamp(2000) in pnl_bindings
+
+
+def test_filter_scope_records_tx_refs_and_nested_location_label_values(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """`filter_scope` records concrete byte values for `tx_refs` and expands nested location and
+    address filters so exports with different selections have distinct audit metadata."""
+    tx_hash_a = make_evm_tx_hash()
+    tx_hash_b = make_evm_tx_hash()
+    fq_a = HistoryEventWithTxRefFilterQuery.make(tx_refs=[tx_hash_a])
+    fq_b = HistoryEventWithTxRefFilterQuery.make(tx_refs=[tx_hash_b])
+    scope_a = _format_filter_scope(fq_a)
+    scope_b = _format_filter_scope(fq_b)
+    assert 'DBMultiBytesFilter' not in scope_a
+    assert f'tx_ref=0x{bytes(tx_hash_a).hex()}' in scope_a
+    assert f'tx_ref=0x{bytes(tx_hash_b).hex()}' in scope_b
+    assert scope_a != scope_b
+
+    fq_label = HistoryEventWithTxRefFilterQuery.make(location_labels=[TEST_ADDR1])
+    label_scope = _format_filter_scope(fq_label)
+    assert 'DBNestedFilter' not in label_scope
+    assert f'(location_label={TEST_ADDR1} OR address={TEST_ADDR1})' in label_scope
+
+    # End-to-end check in rules_and_settings.csv
+    _run_usd_cost_basis(
+        database=database,
+        events=[make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='1')],
+        price_map={(A_ETH, JAN_10_2024): '2000'},
+    )
+    parsed = _export_and_parse(
+        database,
+        tmp_path,
+        {PnlExportFile.RULES_AND_SETTINGS},
+        filter_query=fq_a,
+    )
+    _, rules_rows = parsed[PnlExportFile.RULES_AND_SETTINGS]
+    scope_row = next(r for r in rules_rows if r['section'] == 'metadata' and r['key'] == 'filter_scope')  # noqa: E501
+    assert f'tx_ref=0x{bytes(tx_hash_a).hex()}' in scope_row['value']
+
+
+def test_open_event_data_issues_scoped_for_narrow_export(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Filtered exports pass exported event IDs to `_load_open_event_data_issues`, omitting
+    unrelated open issues while still matching `INCOMPLETE_SWAP` leg IDs from `payload_json`."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    ev1, ev2 = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1'),
+        ],
+        price_map={(A_ETH, JAN_10_2024): '2000', (A_ETH, FEB_15_2024): '2500'},
+    )
+    with database.conn.write_ctx() as write_cursor:
+        write_cursor.executemany(
+            'INSERT INTO data_issues '
+            '(kind, location, location_label, protocol, asset, event_identifier, '
+            'ts_start, ts_end, severity, state, payload_json, created_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                (
+                    IssueKind.MISSING_PRICE.value, LOCATION_ETHEREUM, TEST_ADDR1, '',
+                    A_ETH.identifier, ev2, FEB_15_2024 * 1000, FEB_15_2024 * 1000,
+                    IssueSeverity.WARNING.value, IssueState.OPEN.value, '{}', FEB_15_2024,
+                ),
+                (
+                    IssueKind.MISSING_COST_BASIS.value, LOCATION_ETHEREUM, TEST_ADDR1, '',
+                    A_ETH.identifier, 999_999, FEB_15_2024 * 1000, FEB_15_2024 * 1000,
+                    IssueSeverity.WARNING.value, IssueState.OPEN.value, '{}', FEB_15_2024,
+                ),
+                (
+                    IssueKind.INCOMPLETE_SWAP.value, LOCATION_ETHEREUM, TEST_ADDR1, '',
+                    '', None, FEB_15_2024 * 1000, FEB_15_2024 * 1000,
+                    IssueSeverity.WARNING.value, IssueState.OPEN.value,
+                    json.dumps({'present_legs': [
+                        {'event_identifier': ev2},
+                        {'event_identifier': ev1},
+                    ]}),
+                    FEB_15_2024,
+                ),
+            ],
+        )
+
+    with database.conn.read_ctx() as read_cursor:
+        scoped = _load_open_event_data_issues(cursor=read_cursor, event_ids={ev2})
+    assert scoped == {
+        ev2: f'{IssueKind.INCOMPLETE_SWAP.value},{IssueKind.MISSING_PRICE.value}',
+    }
+
+    captured_event_ids: list[Collection[int] | None] = []
+    real_loader = _load_open_event_data_issues
+
+    def _spy_loader(cursor: Any, event_ids: Collection[int] | None = None) -> dict[int, str]:
+        captured_event_ids.append(event_ids)
+        return real_loader(cursor=cursor, event_ids=event_ids)
+
+    with patch(
+        'rotkehlchen.accounting.cost_basis.export._load_open_event_data_issues',
+        side_effect=_spy_loader,
+    ):
+        parsed = _export_and_parse(
+            database,
+            tmp_path,
+            {PnlExportFile.PNL_EVENTS},
+            filter_query=HistoryEventFilterQuery.make(
+                from_ts=FEB_15_2024,
+                to_ts=FEB_15_2024,
+            ),
+        )
+
+    assert captured_event_ids == [{ev2}]
+    _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
+    assert len(pnl_rows) == 1
+    assert pnl_rows[0]['data_issues'] == (
+        f'{IssueKind.INCOMPLETE_SWAP.value},{IssueKind.MISSING_PRICE.value}'
+    )
+
+
+def test_zip_export_streams_past_zip64_limit(
+        database: DBHandler,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streamed CSV members enable `force_zip64=True` so exports crossing `ZIP64_LIMIT` do not
+    raise `RuntimeError` when closing the member stream."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1'),
+        ],
+        price_map={(A_ETH, JAN_10_2024): '2000', (A_ETH, FEB_15_2024): '2500'},
+    )
+    monkeypatch.setattr(zipfile, 'ZIP64_LIMIT', 64)
+    result = export_pnl_report(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(),
+        files={PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY},
+        directory_path=None,
+    )
+    assert result.download_path is not None
+    try:
+        with zipfile.ZipFile(result.download_path, 'r') as archive:
+            assert set(archive.namelist()) == {'pnl_events.csv', 'summary.csv'}
+            assert len(archive.read('pnl_events.csv')) > 64
+    finally:
+        shutil.rmtree(result.download_path.parent, ignore_errors=True)

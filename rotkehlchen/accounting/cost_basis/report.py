@@ -29,6 +29,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     BUILTIN_RULE_FREE_EVENT_TYPES,
     evaluated_through_ts_ms,
     get_unprocessed_from_ts,
+    with_pnl_timestamp_bounds,
 )
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
@@ -350,18 +351,18 @@ def iter_cost_basis_event_rows(
         is_taxable: int | None = None,
         direction: CostBasisDirection | None = None,
         priced_only: bool = False,
-        include_eth2_mixed_receives: bool = False,
+        include_eth2_mixed_rows: bool = False,
 ) -> Iterator[CostBasisEventRow]:
     """Stream ordered `event_cost_basis` rows with joined history event metadata."""
-    filters, base_bindings = filter_query.prepare(with_pagination=False, with_order=False)
+    pnl_filter_query = with_pnl_timestamp_bounds(filter_query)
+    filters, base_bindings = pnl_filter_query.prepare(with_pagination=False, with_order=False)
     extra_clauses: list[str] = []
     extra_bindings: list[Any] = []
     if is_taxable is not None:
-        if is_taxable == 0 and include_eth2_mixed_receives:
+        if is_taxable == 0 and include_eth2_mixed_rows:
             extra_clauses.append(
                 '(cost_basis.is_taxable = 0 OR '
-                "(cost_basis.is_taxable = 1 AND cost_basis.direction = 'receive' "
-                'AND history_events.entry_type = ?))',
+                '(cost_basis.is_taxable = 1 AND history_events.entry_type = ?))',
             )
             extra_bindings.append(HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db())
         else:
@@ -453,7 +454,7 @@ def load_cost_basis_event_rows(
         is_taxable: int | None = None,
         direction: CostBasisDirection | None = None,
         priced_only: bool = False,
-        include_eth2_mixed_receives: bool = False,
+        include_eth2_mixed_rows: bool = False,
 ) -> list[CostBasisEventRow]:
     """Materialize ordered `event_cost_basis` rows for multi-pass consumers (e.g. export)."""
     return list(iter_cost_basis_event_rows(
@@ -462,7 +463,7 @@ def load_cost_basis_event_rows(
         is_taxable=is_taxable,
         direction=direction,
         priced_only=priced_only,
-        include_eth2_mixed_receives=include_eth2_mixed_receives,
+        include_eth2_mixed_rows=include_eth2_mixed_rows,
     ))
 
 
@@ -517,6 +518,21 @@ def is_acquisition_or_transfer_row(is_taxable: int) -> bool:
 def is_pnl_event_row(is_taxable: int) -> bool:
     """Whether an event_cost_basis row belongs to realized PnL events."""
     return is_taxable == 1
+
+
+def has_eth2_slashing_principal_spend(
+        entry_type: HistoryBaseEntryType,
+        direction: str,
+        is_taxable: int,
+        amount: FVal,
+) -> bool:
+    """Whether a taxable ETH2 withdrawal spend row also moves principal lots to the wallet."""
+    return (
+        entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
+        direction == CostBasisDirection.SPEND.value and
+        is_taxable == 1 and
+        amount > ZERO
+    )
 
 
 def classify_pnl_event_category(
@@ -1738,7 +1754,12 @@ class _SummaryAggregator:
             has_eth2_principal_receive: bool = False,
     ) -> None:
         self.pnl_events_count += 1
-        if has_eth2_principal_receive:
+        if has_eth2_principal_receive or has_eth2_slashing_principal_spend(
+            entry_type=row.entry_type,
+            direction=row.direction,
+            is_taxable=row.is_taxable,
+            amount=_to_fval(row.amount_or_raw),
+        ):
             self.acquisitions_and_transfers_count += 1
         is_unpriced = row.realized_pnl_raw is None
         if row.realized_pnl_raw is None:
@@ -2042,6 +2063,7 @@ def query_pnl_report_summary(
     Rule attribution and the unruled count only cover events before the unprocessed boundary;
     the response flags attribution as incomplete if the requested period overlaps that boundary.
     """
+    filter_query = with_pnl_timestamp_bounds(filter_query)
     prepared_conditions = filter_query.prepare_conditions()
     filters, bindings = filter_query.prepare(
         with_pagination=False,

@@ -54,6 +54,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     classify_pnl_event_category,
     get_disposal_lots_and_amount,
     get_missing_lot_remainder,
+    has_eth2_slashing_principal_spend,
     ignores_accounting_rule,
     includes_lot_disposals,
     is_acquisition_or_transfer_row,
@@ -78,11 +79,16 @@ from rotkehlchen.db.filtering import (
     DBAssetFilter,
     DBEqualsFilter,
     DBExcludedLocationsFilter,
+    DBFilter,
     DBFullyIgnoredGroupsFilter,
     DBIgnoredActionsFilter,
+    DBIgnoreValuesFilter,
     DBLocationFilter,
+    DBMultiBytesFilter,
     DBMultiIntegerFilter,
     DBMultiStringFilter,
+    DBNestedFilter,
+    DBNullFilter,
     DBSubStringFilter,
     DBTimestampFilter,
     DBUntrackedWithdrawalsFilter,
@@ -234,49 +240,88 @@ def _format_period_slug(filter_query: HistoryBaseEntryFilterQuery) -> str:
     return 'all_time'
 
 
+_MAX_SCOPED_ISSUE_EVENT_IDS: Final = 5_000
+
+
+def _format_db_filter(db_filter: DBFilter) -> str | None:
+    """Format a single `DBFilter` (recursing into nested filters) into a reproducible scope string."""  # noqa: E501
+    if isinstance(
+        db_filter,
+        (
+            DBTimestampFilter,
+            DBIgnoredActionsFilter,
+            DBUntrackedWithdrawalsFilter,
+            DBFullyIgnoredGroupsFilter,
+        ),
+    ):
+        return None
+    if isinstance(db_filter, DBNestedFilter):
+        sub_parts = [
+            part for sub in db_filter.filters
+            if (part := _format_db_filter(sub)) is not None
+        ]
+        if not sub_parts:
+            return None
+        if len(sub_parts) == 1:
+            return sub_parts[0]
+        joiner = ' AND ' if db_filter.and_op else ' OR '
+        return f'({joiner.join(sub_parts)})'
+    if isinstance(db_filter, DBAssetFilter):
+        return f'asset={db_filter.asset.identifier}'
+    if isinstance(db_filter, DBLocationFilter):
+        return f'location={db_filter.location} ({db_filter.scope.value})'
+    if isinstance(db_filter, DBExcludedLocationsFilter):
+        locs = ','.join(sorted(str(loc) for loc in db_filter.locations))
+        return f'excluded_locations={locs} ({db_filter.scope.value})'
+    if isinstance(db_filter, DBMultiBytesFilter):
+        vals = ','.join(sorted(v.hex() for v in db_filter.values))
+        op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
+        return f'{db_filter.column}{op}{vals}'
+    if isinstance(db_filter, DBMultiStringFilter):
+        vals = ','.join(sorted(str(v) for v in db_filter.values))
+        op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
+        return f'{db_filter.column}{op}{vals}'
+    if isinstance(db_filter, DBMultiIntegerFilter):
+        vals = ','.join(str(v) for v in sorted(db_filter.values))
+        op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
+        return f'{db_filter.column}{op}{vals}'
+    if isinstance(db_filter, DBIgnoreValuesFilter):
+        vals = ','.join(sorted(str(v) for v in db_filter.values))
+        return f'{db_filter.column}!={vals}'
+    if isinstance(db_filter, DBNullFilter):
+        cols = ','.join(sorted(db_filter.columns))
+        return f'{cols} {db_filter.verb} NULL'
+    if isinstance(db_filter, DBAmountRangeFilter):
+        bounds: list[str] = []
+        if db_filter.min_amount is not None:
+            bounds.append(f'min_amount={db_filter.min_amount}')
+        if db_filter.max_amount is not None:
+            bounds.append(f'max_amount={db_filter.max_amount}')
+        return '; '.join(bounds) if bounds else None
+    if isinstance(db_filter, DBSubStringFilter):
+        field_name = 'notes' if db_filter.field.startswith('COALESCE(notes,') else db_filter.field
+        return f'{field_name}~{db_filter.search_string}'
+    if isinstance(db_filter, DBEqualsFilter):
+        if db_filter.column == 'ignored' and db_filter.value == 0:
+            return None
+        val = db_filter.value.hex() if isinstance(db_filter.value, bytes) else str(db_filter.value)
+        return f'{db_filter.column}={val}'
+
+    clauses, bindings = db_filter.prepare()
+    formatted_bindings = ','.join(
+        b.hex() if isinstance(b, bytes) else str(b) for b in bindings
+    )
+    if clauses or formatted_bindings:
+        return f'{type(db_filter).__name__}({"; ".join(clauses)} | {formatted_bindings})'
+    return type(db_filter).__name__
+
+
 def _format_filter_scope(filter_query: HistoryBaseEntryFilterQuery) -> str:
     """Summarize non-date filter constraints so exported reports are self-describing."""
-    parts: list[str] = []
-    for db_filter in filter_query.filters:
-        if isinstance(
-            db_filter,
-            (
-                DBTimestampFilter,
-                DBIgnoredActionsFilter,
-                DBUntrackedWithdrawalsFilter,
-                DBFullyIgnoredGroupsFilter,
-            ),
-        ):
-            continue
-        if isinstance(db_filter, DBAssetFilter):
-            parts.append(f'asset={db_filter.asset.identifier}')
-        elif isinstance(db_filter, DBLocationFilter):
-            parts.append(f'location={db_filter.location} ({db_filter.scope.value})')
-        elif isinstance(db_filter, DBExcludedLocationsFilter):
-            locs = ','.join(sorted(str(loc) for loc in db_filter.locations))
-            parts.append(f'excluded_locations={locs} ({db_filter.scope.value})')
-        elif isinstance(db_filter, DBMultiStringFilter):
-            vals = ','.join(sorted(str(v) for v in db_filter.values))
-            op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
-            parts.append(f'{db_filter.column}{op}{vals}')
-        elif isinstance(db_filter, DBMultiIntegerFilter):
-            vals = ','.join(str(v) for v in sorted(db_filter.values))
-            op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
-            parts.append(f'{db_filter.column}{op}{vals}')
-        elif isinstance(db_filter, DBAmountRangeFilter):
-            if db_filter.min_amount is not None:
-                parts.append(f'min_amount={db_filter.min_amount}')
-            if db_filter.max_amount is not None:
-                parts.append(f'max_amount={db_filter.max_amount}')
-        elif isinstance(db_filter, DBSubStringFilter):
-            parts.append(f'notes~{db_filter.search_string}')
-        elif isinstance(db_filter, DBEqualsFilter):
-            if db_filter.column == 'ignored' and db_filter.value == 0:
-                continue
-            val = db_filter.value.hex() if isinstance(db_filter.value, bytes) else str(db_filter.value)  # noqa: E501
-            parts.append(f'{db_filter.column}={val}')
-        else:
-            parts.append(type(db_filter).__name__)
+    parts = [
+        part for db_filter in filter_query.filters
+        if (part := _format_db_filter(db_filter)) is not None
+    ]
 
     if isinstance(filter_query.join_clause, HistoryEventStateMarkersJoinsFilter):
         markers = ','.join(sorted(m.serialize() for m in filter_query.join_clause.state_markers))
@@ -826,13 +871,17 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 lot_id = str(lot['lot_id'])
                 acquired_ts_sec = int(lot['acquired_at'])
                 acquired_ts_utc, acquired_date = _format_utc_ts_and_date(acquired_ts_sec)
+                lot_basis_source = lot.get('basis_source')
                 if (acq := ctx.lot_acquisitions.get(lot_id)) is None:
-                    acq_location = acq_label = acq_basis_source = ''
+                    acq_location = acq_label = ''
+                    acq_basis_source = lot_basis_source if isinstance(lot_basis_source, str) else ''  # noqa: E501
                 else:
                     acq_loc = LocationIdentifier(acq.location)
                     acq_location = _sanitize_csv_text(acq_loc)
                     acq_label = ctx.enrich_account_label(acq_loc, acq.location_label)
-                    acq_basis_source = acq.basis_source
+                    acq_basis_source = (
+                        lot_basis_source if isinstance(lot_basis_source, str) else acq.basis_source
+                    )
                 holding_days = '' if is_acb else str((disposal_ts_sec - acquired_ts_sec) // DAY_IN_SECONDS)  # noqa: E501
                 is_mixed_expense = (
                     not lot_taxable and count_entire_amount_spend and lot_proceeds != ZERO
@@ -1034,6 +1083,32 @@ def _make_eth2_principal_receive_row(
     )
 
 
+def _make_eth2_principal_spend_row(
+        ctx: _ExportContext,
+        row: CostBasisEventRow,
+) -> tuple[str, ...]:
+    moved_lots = [lot for lot in row.lots_consumed if lot.get('moved')]
+    total_basis = sum(
+        (FVal(lot['amount_consumed']) * FVal(lot['basis_per_unit']) for lot in moved_lots),
+        start=ZERO,
+    )
+    basis_unit_str = str(total_basis / row.amount) if row.amount > ZERO else ''
+    lot_ids = ','.join(dict.fromkeys(
+        str(lot['lot_id']) for lot in moved_lots if 'lot_id' in lot
+    ))
+    leading, middle, trailing = ctx.common_event_parts(row, amount=row.amount)
+    return (
+        *leading,
+        *middle,
+        basis_unit_str,
+        str(total_basis),
+        '',
+        _sanitize_csv_text(lot_ids),
+        BUILTIN_RULE_LABEL,
+        *trailing,
+    )
+
+
 def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
     for row in ctx.rows:
         if not is_acquisition_or_transfer_row(row.is_taxable):
@@ -1044,6 +1119,15 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 row.eth2_receive_breakdown is not None
             ):
                 yield _make_eth2_principal_receive_row(ctx, row)
+            elif has_eth2_slashing_principal_spend(
+                entry_type=row.entry_type,
+                direction=row.direction,
+                is_taxable=row.is_taxable,
+                amount=row.amount,
+            ):
+                # A taxable slashing ETH2 exit also transfers the surviving principal from the
+                # validator to the wallet; emit the validator-side spend leg to reconcile balances.
+                yield _make_eth2_principal_spend_row(ctx, row)
             continue
 
         # A non-taxable mixed ETH2 exit also combines principal transfer-in + reward acquisition;
@@ -1196,31 +1280,52 @@ def _load_open_event_data_issues(
         cursor: DBCursor,
         event_ids: Collection[int] | None = None,
 ) -> dict[int, str]:
-    """Load open event-scoped data issues in a single index scan, including incomplete-swap legs.
+    """Load open event-scoped data issues, including incomplete-swap leg matches.
 
-    When `event_ids` is provided, restricts the returned map to those identifiers; when omitted,
-    returns all open event-scoped issues (avoiding allocating a large ID set for full exports).
+    When `event_ids` is provided and small enough for chunked `IN` predicates, filters directly in
+    SQLite so narrow exports avoid streaming unrelated open issues into Python.
     """
     event_id_set = None if event_ids is None else set(event_ids)
     if event_id_set is not None and len(event_id_set) == 0:
         return {}
 
-    placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
+    state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
     incomplete_swap_kind = IssueKind.INCOMPLETE_SWAP.value
     issues_by_event: defaultdict[int, set[str]] = defaultdict(set)
-    for kind, event_id, payload_json in cursor.execute(
-        'SELECT kind, event_identifier, '
-        'CASE WHEN kind = ? THEN payload_json END '
-        f'FROM data_issues WHERE state IN ({placeholders}) '
-        'AND (event_identifier IS NOT NULL OR kind = ?)',
-        [incomplete_swap_kind, *OPEN_ISSUE_STATES, incomplete_swap_kind],
-    ):
-        if event_id is not None and (event_id_set is None or event_id in event_id_set):
-            issues_by_event[event_id].add(kind)
-        if payload_json:
-            for leg_id in parse_incomplete_swap_leg_ids(payload_json):
-                if event_id_set is None or leg_id in event_id_set:
-                    issues_by_event[leg_id].add(incomplete_swap_kind)
+
+    if event_id_set is not None and len(event_id_set) <= _MAX_SCOPED_ISSUE_EVENT_IDS:
+        for chunk, id_placeholders in get_query_chunks(data=sorted(event_id_set)):
+            for kind, event_id in cursor.execute(
+                'SELECT kind, event_identifier FROM data_issues '
+                f'WHERE state IN ({state_placeholders}) '
+                f'AND event_identifier IN ({id_placeholders})',
+                [*OPEN_ISSUE_STATES, *chunk],
+            ):
+                issues_by_event[event_id].add(kind)
+
+        for (payload_json,) in cursor.execute(
+            'SELECT payload_json FROM data_issues '
+            f'WHERE kind = ? AND state IN ({state_placeholders})',
+            [incomplete_swap_kind, *OPEN_ISSUE_STATES],
+        ):
+            if payload_json:
+                for leg_id in parse_incomplete_swap_leg_ids(payload_json):
+                    if leg_id in event_id_set:
+                        issues_by_event[leg_id].add(incomplete_swap_kind)
+    else:
+        for kind, event_id, payload_json in cursor.execute(
+            'SELECT kind, event_identifier, '
+            'CASE WHEN kind = ? THEN payload_json END '
+            f'FROM data_issues WHERE state IN ({state_placeholders}) '
+            'AND (event_identifier IS NOT NULL OR kind = ?)',
+            [incomplete_swap_kind, *OPEN_ISSUE_STATES, incomplete_swap_kind],
+        ):
+            if event_id is not None and (event_id_set is None or event_id in event_id_set):
+                issues_by_event[event_id].add(kind)
+            if payload_json:
+                for leg_id in parse_incomplete_swap_leg_ids(payload_json):
+                    if event_id_set is None or leg_id in event_id_set:
+                        issues_by_event[leg_id].add(incomplete_swap_kind)
 
     return {
         eid: ','.join(sorted(kinds))
@@ -1256,7 +1361,7 @@ def _load_export_rows(
                 cursor=cursor,
                 filter_query=filter_query,
                 is_taxable=0,
-                include_eth2_mixed_receives=True,
+                include_eth2_mixed_rows=True,
             )
     return load_cost_basis_event_rows(cursor=cursor, filter_query=filter_query)
 
@@ -1401,10 +1506,23 @@ def export_pnl_report(
             )
         else:
             lot_acquisitions = {}
-        open_event_issues = (
-            _load_open_event_data_issues(cursor=cursor)
-            if need_common_parts and len(rows) > 0 else {}
-        )
+        if need_common_parts and len(rows) > 0:
+            tf = filter_query.timestamp_filter
+            is_filtered = (
+                tf.from_ts is not None or
+                tf.to_ts is not None or
+                _format_filter_scope(filter_query) != 'all_events'
+            )
+            issue_event_ids = (
+                {row.event_identifier for row in rows}
+                if is_filtered or len(rows) <= _MAX_SCOPED_ISSUE_EVENT_IDS else None
+            )
+            open_event_issues = _load_open_event_data_issues(
+                cursor=cursor,
+                event_ids=issue_event_ids,
+            )
+        else:
+            open_event_issues = {}
 
     ctx = _ExportContext(
         ccy=ccy,
@@ -1455,7 +1573,11 @@ def export_pnl_report(
         with ZipFile(file=zip_path, mode='w', compression=ZIP_DEFLATED) as archive:
             for file_kind in ordered_files:
                 with (
-                    archive.open(f'{file_kind.value}.csv', mode='w') as raw_entry,
+                    archive.open(
+                        f'{file_kind.value}.csv',
+                        mode='w',
+                        force_zip64=True,
+                    ) as raw_entry,
                     io.TextIOWrapper(raw_entry, encoding='utf-8', newline='') as text_entry,
                 ):
                     _write_csv_file(file_kind, ctx, text_entry)

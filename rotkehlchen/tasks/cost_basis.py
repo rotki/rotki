@@ -819,6 +819,7 @@ class _CostBasisPass:
                 basis_per_unit=ZERO,
                 timestamp=ts_ms_to_sec(received.timestamp),
                 order=self.next_lot_order(),
+                basis_source=BasisSource.ZERO_COST,
             )
         basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
         return lot_ids, basis

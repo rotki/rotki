@@ -444,6 +444,7 @@ class Eth2StakingCostBasis:
                 basis_per_unit=excess_basis,
                 timestamp=timestamp,
                 order=self._host.next_lot_order(),
+                basis_source=excess_basis_source,
             )
             if lot_id not in lot_ids:
                 lot_ids.append(lot_id)
