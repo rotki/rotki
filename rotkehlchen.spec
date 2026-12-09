@@ -19,11 +19,9 @@ PyInstaller spec file to build one-folder distributions.
 """
 
 MACOS_IDENTITY = os.environ.get('IDENTITY', None)
-# Do not strip bundled native libraries. Besides corrupting PE binaries on
-# Windows, GNU strip can produce an invalid ELF for NumPy's OpenBLAS library on
-# Linux ("ELF load command address/offset not page-aligned"). PyInstaller's
-# strip pass is optional, while the libraries supplied by their wheels are
-# already suitable for distribution.
+# Do not strip bundled native libraries: besides corrupting PE binaries on
+# Windows, PyInstaller's strip pass is optional while the libraries supplied
+# by their wheels are already suitable for distribution.
 STRIP_BINARIES = False
 
 
@@ -166,11 +164,8 @@ a = Entrypoint(
         # pydantic only imports the v1 compatibility models for objects that define
         # __get_validators__, i.e. pydantic v1 models. rotki uses pydantic v2 only.
         'pydantic.v1',
-        # numpy exposes f2py from its module __getattr__, so it is only reached by
-        # `from numpy import *` or an explicit numpy.f2py import.
-        'numpy.f2py',
-        # pydoc_data is only imported by pydoc, which reaches the bundle via the
-        # function-level imports in numpy.lib._utils_impl and werkzeug's debug repr.
+        # pydoc_data is only imported by pydoc, which reaches the bundle via
+        # werkzeug's debug repr.
         'pydoc_data',
     ],
 )
