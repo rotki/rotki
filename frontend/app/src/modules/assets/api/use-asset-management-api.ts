@@ -11,6 +11,7 @@ import {
   NON_EVM_CHAIN_ASSET_TYPES,
   SupportedAssets,
 } from '@/modules/assets/types';
+import { RequestTarget } from '@/modules/core/api/constants';
 import { api } from '@/modules/core/api/rotki-api';
 import {
   VALID_WITH_SESSION_AND_EXTERNAL_SERVICE,
@@ -53,6 +54,7 @@ export function useAssetManagementApi(): UseAssetManagementApiReturn {
       '/assets/all',
       transformedPayload,
       {
+        target: RequestTarget.COLIBRI,
         validStatuses: VALID_WITH_SESSION_AND_EXTERNAL_SERVICE,
       },
     );
