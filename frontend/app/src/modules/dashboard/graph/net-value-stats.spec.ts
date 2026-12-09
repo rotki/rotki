@@ -94,4 +94,31 @@ describe('computeNetValueDelta', () => {
     expect(result.endValue.toNumber()).toBe(0);
     expect(result.balanceDelta.toNumber()).toBe(0);
   });
+
+  describe('without a non-zero snapshot', () => {
+    // the statistics store appends the live total as the last point
+    const liveTimes = [1000, 2000, 3000];
+
+    it('should not measure the live total against itself', () => {
+      const series = [0, 0, 60].map(v => bigNumberify(v));
+      const result = computeNetValueDelta(series, liveTimes, bigNumberify(60));
+      expect(result.startingValue.toNumber()).toBe(0);
+      expect(result.balanceDelta.toNumber()).toBe(0);
+      expect(result.endValue.toNumber()).toBe(60);
+    });
+
+    it('should have no baseline when the only point is the live total', () => {
+      const result = computeNetValueDelta([bigNumberify(60)], [1000], bigNumberify(60));
+      expect(result.startingValue.toNumber()).toBe(0);
+      expect(result.balanceDelta.toNumber()).toBe(0);
+    });
+
+    it('should have no baseline in a zoom window holding only zeros and the live total', () => {
+      const series = [10, 0, 60].map(v => bigNumberify(v));
+      const result = computeNetValueDelta(series, liveTimes, bigNumberify(60), { end: 3000, start: 2000 });
+      expect(result.startingValue.toNumber()).toBe(0);
+      expect(result.balanceDelta.toNumber()).toBe(0);
+      expect(result.endValue.toNumber()).toBe(60);
+    });
+  });
 });

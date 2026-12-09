@@ -120,6 +120,31 @@ describe('overallBalances', () => {
     expect(wrapper.find(deltaSkeletonSelector).exists()).toBe(false);
   });
 
+  it('should show no delta amount when there is no snapshot to compare with', async () => {
+    state.chart = {
+      data: [bigNumberify(0), bigNumberify('1500.5')],
+      snapshotCount: 1,
+      times: [1, 2],
+    };
+    wrapper = createWrapper();
+    await nextTick();
+
+    expect(wrapper.find('[data-testid=overall-balances-delta-amount]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('0.00');
+  });
+
+  it('should show the delta amount against a real snapshot', async () => {
+    state.chart = {
+      data: [bigNumberify('1000'), bigNumberify('1500.5')],
+      snapshotCount: 1,
+      times: [1, 2],
+    };
+    wrapper = createWrapper();
+    await nextTick();
+
+    expect(wrapper.find('[data-testid=overall-balances-delta-amount]').text()).toBe('500.5');
+  });
+
   it('should mark the delta approximate only when a point uses an estimated rate', async () => {
     wrapper = createWrapper();
     expect(wrapper.find('[data-testid=overall-balances-delta-approximate]').exists()).toBe(false);

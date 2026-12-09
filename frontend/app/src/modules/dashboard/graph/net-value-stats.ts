@@ -14,25 +14,28 @@ export interface NetValueDeltaResult {
 }
 
 /**
- * The first value in the range that is not zero, or the range's first value if all are.
+ * The first snapshot in the range that is not zero, or undefined when there is none to measure
+ * from.
  *
  * @remarks
  * Leading zeros are skipped because a portfolio reports zero for every point before its first
  * snapshot. Measuring a delta from one of those would report the whole balance as growth.
+ *
+ * The last point of the series is the live total, appended by the statistics store, so it is never
+ * a baseline. Taking it as one when every snapshot is zero would compare the total with itself and
+ * report "0.00 %" for a portfolio that has no history at all.
  */
-function firstNonZero(data: BigNumber[], from: number, to: number): BigNumber {
-  let start = data[from];
-  if (!start)
-    return Zero;
-  if (start.isZero()) {
-    for (let i = from + 1; i <= to; i++) {
-      if (data[i]?.gt(0)) {
-        start = data[i];
-        break;
-      }
-    }
+function firstNonZero(data: BigNumber[], from: number, to: number): BigNumber | undefined {
+  const lastSnapshot = Math.min(to, data.length - 2);
+  if (from > lastSnapshot)
+    return undefined;
+
+  for (let i = from; i <= lastSnapshot; i++) {
+    const value = data[i];
+    if (value && !value.isZero())
+      return value;
   }
-  return start;
+  return undefined;
 }
 
 interface IndexRange {
@@ -64,6 +67,9 @@ function isFullRange(times: number[], zoom: NetValueZoomRange | undefined): bool
  * Without a zoom (or when zoom covers the full range) returns the legacy
  * delta: first non-zero datapoint vs live `totalNetWorth`. With a partial
  * zoom, both ends come from the visible window.
+ *
+ * Without a non-zero snapshot to start from, both the starting value and the delta are zero, so
+ * the percentage reads as "no baseline" rather than as "no change".
  */
 export function computeNetValueDelta(
   data: BigNumber[],
@@ -77,6 +83,8 @@ export function computeNetValueDelta(
 
   if (!zoom || isFullRange(times, zoom)) {
     const startingValue = firstNonZero(data, 0, data.length - 1);
+    if (!startingValue)
+      return { balanceDelta: Zero, endValue: totalNetWorth, startingValue: Zero };
     const balanceDelta = totalNetWorth.minus(startingValue);
     return { balanceDelta, endValue: totalNetWorth, startingValue };
   }
@@ -86,8 +94,10 @@ export function computeNetValueDelta(
     return { balanceDelta: Zero, endValue: Zero, startingValue: Zero };
   }
 
-  const startingValue = firstNonZero(data, first, last);
   const endValue = data[last] ?? Zero;
+  const startingValue = firstNonZero(data, first, last);
+  if (!startingValue)
+    return { balanceDelta: Zero, endValue, startingValue: Zero };
   const balanceDelta = endValue.minus(startingValue);
   return { balanceDelta, endValue, startingValue };
 }
