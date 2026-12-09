@@ -1750,13 +1750,6 @@
       }
     },
     "exchanges": {
-      "gate": {
-        "location": {
-          "europe": "Europe",
-          "global": "Global",
-          "us": "United States (US)"
-        }
-      },
       "kraken": {
         "type": {
           "intermediate": "Intermediate",
@@ -1764,12 +1757,11 @@
           "starter": "Starter / Express"
         }
       },
-      "okx": {
-        "location": {
-          "eea": "European Economic Area (EEA)",
-          "global": "Global",
-          "us": "United States (US)"
-        }
+      "region": {
+        "eea": "European Economic Area (EEA)",
+        "europe": "Europe",
+        "global": "Global",
+        "us": "United States (US)"
       }
     },
     "profit_loss_event_type": {
@@ -3998,6 +3990,7 @@
     "region": "Region",
     "validation": {
       "futures_both_required": "Both Futures API Key and Secret must be provided together.",
+      "invalid_region": "This region is not available for the selected exchange.",
       "non_empty": "This field cannot be empty."
     },
     "waiting_time_warning": "If you have just created an API key from this exchange for use in rotki keep in mind that it may take up to few hours for the key to be active."

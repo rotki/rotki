@@ -2870,13 +2870,14 @@ Get a list of setup exchanges
       {
           "result": [
                {"identifier": "0b6f5c1e-3f2a-4a4e-8d1c-5e7a9b2c4d6f", "name": "kraken1", "connector": "kraken", "location": "kraken", "kraken_account_type": "starter"},
-               {"identifier": "7d2e9a4b-1c3f-4e5a-9b8c-0f1e2d3c4b5a", "name": "okx1", "connector": "okx", "location": "okx", "okx_location": "global"},
+               {"identifier": "7d2e9a4b-1c3f-4e5a-9b8c-0f1e2d3c4b5a", "name": "okx1", "connector": "okx", "location": "okx", "region": "global", "okx_location": "global"},
+               {"identifier": "9e4f1a2b-3c5d-4e6f-8a7b-1c2d3e4f5a6b", "name": "bybit1", "connector": "bybit", "location": "bybit", "region": "eea"},
                {"identifier": "c3a1b2d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "name": "binance1", "connector": "binance", "location": "binance"}
            ],
           "message": ""
       }
 
-   :resjson list result: One entry per connection. ``identifier`` is the connection's stable identifier, which the other exchange endpoints take and which survives renames. ``connector`` is the exchange integration that queries it and ``location`` the location its data belongs to.
+   :resjson list result: One entry per connection. ``identifier`` is the connection's stable identifier, which the other exchange endpoints take and which survives renames. ``connector`` is the exchange integration that queries it and ``location`` the location its data belongs to. Kraken entries also have the ``kraken_account_type`` and entries of exchanges with regional entities (Bybit, Gate and OKX) also have the ``region``. Gate and OKX also return their legacy ``gate_location`` and ``okx_location`` fields, respectively.
    :statuscode 200: The exchanges list has been successfully setup
    :statuscode 401: No user is logged in.
    :statuscode 500: Internal rotki error
@@ -2905,6 +2906,7 @@ Get the supported exchange connectors
       {
           "result": [
               {"connector": "kraken", "location": "kraken", "is_exchange_with_passphrase": false, "is_exchange_without_api_secret": false, "experimental": false},
+              {"connector": "bybit", "location": "bybit", "is_exchange_with_passphrase": false, "is_exchange_without_api_secret": false, "experimental": false, "regions": ["global", "eea"]},
               {"connector": "kucoin", "location": "kucoin", "is_exchange_with_passphrase": true, "is_exchange_without_api_secret": false, "experimental": false},
               {"connector": "bitpanda", "location": "bitpanda", "is_exchange_with_passphrase": false, "is_exchange_without_api_secret": true, "experimental": false}
           ],
@@ -2916,6 +2918,7 @@ Get the supported exchange connectors
    :resjson bool is_exchange_with_passphrase: Whether the setup needs a passphrase
    :resjson bool is_exchange_without_api_secret: Whether the setup needs no API secret
    :resjson bool experimental: Whether the connector is experimental
+   :resjson list[string] regions: Optional. If the exchange has regional entities served by different API endpoints, the valid values of the exchange's ``region``, the default one first.
    :statuscode 200: Connectors returned
    :statuscode 500: Internal rotki error
 
@@ -2942,6 +2945,7 @@ Setup or remove an exchange
    :reqjson string api_secret: The API secret for the exchange. Required for all exchanges except Bitpanda, which only uses API key.
    :reqjson string passphrase: An optional passphrase, only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
+   :reqjson string region: An optional setting. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Defaults to "global" when the exchange is set up. Gate and OKX also accept their legacy ``gate_location`` and ``okx_location`` fields, respectively. The legacy field and ``region`` must agree when both are supplied.
    :reqjson list binance_markets: An optional setting for binance and binanceus. A list of string for markets that should be queried.
 
    **Example Response**:
@@ -3013,7 +3017,7 @@ Edit an exchange entry
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"identifier": "0b6f5c1e-3f2a-4a4e-8d1c-5e7a9b2c4d6f", "new_name": "my_kraken", "api_key": "my_new_api_key", "api_secret": "my_new_api_secret", "passphrase": "my_new_passphrase", "kraken_account_type": "intermediate", "okx_location": "eea"}
+      {"identifier": "0b6f5c1e-3f2a-4a4e-8d1c-5e7a9b2c4d6f", "new_name": "my_kraken", "api_key": "my_new_api_key", "api_secret": "my_new_api_secret", "passphrase": "my_new_passphrase", "kraken_account_type": "intermediate"}
 
    :reqjson string identifier: The identifier of the connection to edit
    :reqjson string new_name: Optional. If given this will be the new name for the exchange credentials.
@@ -3021,7 +3025,7 @@ Edit an exchange entry
    :reqjson string api_secret: Optional. If given this will be the new api secret for the exchange credentials.
    :reqjson string passphrase: Optional. If given this will be the new passphrase. Only for exchanges, like coinbase pro, which need a passphrase.
    :reqjson string kraken_account_type: Optional. An optional setting for kraken. The type of the user's kraken account. Valid values are "starter", "intermediate" and "pro".
-   :reqjson string okx_location: Optional. An optional setting for okx. The location of the user's account, needed to route to specific subdomain API. Valid values are "global", "eea" and "usd".
+   :reqjson string region: Optional. The regional entity of the user's account, which decides the API endpoint used. Only for Bybit (valid values "global" and "eea"), Gate (valid values "global", "europe" and "us") and OKX (valid values "global", "eea" and "us"). Gate and OKX also accept their legacy ``gate_location`` and ``okx_location`` fields, respectively. The legacy field and ``region`` must agree when both are supplied.
 
    **Example Response**:
 
@@ -14963,6 +14967,7 @@ Get all valid locations
             "qonto": {"image": "qonto.svg"},
             "cryptocom": {"image": "crypto_com.svg", "is_exchange": true},
             "external": {"icon": "mdi-book"}
+          }
         }
       }
 

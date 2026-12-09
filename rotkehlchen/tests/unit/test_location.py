@@ -6,6 +6,7 @@ from rotkehlchen.exchanges.constants import (
     SUPPORTED_EXCHANGES,
     serialize_exchange_connectors,
 )
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS
 from rotkehlchen.locations.catalog import load_builtin_catalog
 
 
@@ -28,6 +29,8 @@ def test_exchange_connectors_serialization():
         assert details['location'] in builtin
         assert details['is_exchange_with_passphrase'] is (connector in EXCHANGES_WITH_PASSPHRASE)
         assert details['is_exchange_without_api_secret'] is (connector in EXCHANGES_WITHOUT_API_SECRET)  # noqa: E501
+        if connector in EXCHANGE_REGIONS:
+            assert details['regions'][0] == 'global'  # the default region
 
 
 def test_coinex_exists_in_db_schema():

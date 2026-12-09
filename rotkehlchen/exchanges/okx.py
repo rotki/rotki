@@ -13,7 +13,6 @@ from rotkehlchen.api.websockets.typedefs import UserMessageRecord
 from rotkehlchen.assets.converters import asset_from_okx
 from rotkehlchen.constants import ZERO
 from rotkehlchen.data_import.utils import maybe_set_transaction_extra_data
-from rotkehlchen.db.constants import OKX_LOCATION_KEY
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.cause import FailureCause
@@ -28,9 +27,10 @@ from rotkehlchen.exchanges.exchange import (
     ApiKeyCheck,
     ExchangeInterface,
     ExchangeQueryBalances,
-    ExchangeWithExtras,
+    ExchangeWithRegion,
     HistoryEventQueue,
 )
+from rotkehlchen.exchanges.regions import OkxRegion
 from rotkehlchen.exchanges.utils import SignatureGeneratorMixin, deserialize_asset_movement_address
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.deserialization import deserialize_price
@@ -61,7 +61,7 @@ from rotkehlchen.types import (
 )
 from rotkehlchen.user_messages import BadData
 from rotkehlchen.utils.misc import ts_sec_to_ms
-from rotkehlchen.utils.mixins.enums import SerializableEnumNameMixin
+from rotkehlchen.utils.mixins.lockable import protect_with_lock
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -91,13 +91,7 @@ class OkxEndpoint(Enum):
     WITHDRAWALS = '/api/v5/asset/withdrawal-history'
 
 
-class OkxLocation(SerializableEnumNameMixin):
-    GLOBAL = 'www'
-    EEA = 'my'
-    US = 'app'
-
-
-class Okx(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
+class Okx(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
     """
     OKX exchange API docs: https://www.okx.com/docs-v5
     """
@@ -113,7 +107,7 @@ class Okx(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             passphrase: str,
             database: DBHandler,
             msg_aggregator: MessagesAggregator,
-            okx_location: OkxLocation = OkxLocation.GLOBAL,
+            region: OkxRegion = OkxRegion.GLOBAL,
     ):
         super().__init__(
             name=name,
@@ -124,8 +118,7 @@ class Okx(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             msg_aggregator=msg_aggregator,
         )
         self.passphrase = passphrase
-        self.okx_location = okx_location
-        self.base_uri = f'https://{okx_location.value}.okx.com/'
+        self.region = region
         self.session.headers.update({
             'OK-ACCESS-KEY': self.api_key,
             'OK-ACCESS-PASSPHRASE': self.passphrase,
@@ -136,16 +129,9 @@ class Okx(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
         if credentials.api_key is not None:
             self.session.headers.update({'OK-ACCESS-KEY': self.api_key})
         if credentials.passphrase is not None:
-            self.session.headers.update({'OK-ACCESS-PASSPHRASE': credentials.passphrase})
+            self.passphrase = credentials.passphrase
+            self.session.headers.update({'OK-ACCESS-PASSPHRASE': self.passphrase})
         return changed
-
-    def edit_exchange_extras(self, extras: dict) -> tuple[bool, str]:
-        okx_location = extras.get(OKX_LOCATION_KEY)
-        if okx_location is not None:
-            self.okx_location = okx_location
-            self.base_uri = f'https://{okx_location.value}.okx.com/'
-
-        return True, ''
 
     def _generate_signature(
             self,
@@ -202,7 +188,7 @@ class Okx(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
             'OK-ACCESS-TIMESTAMP': datestr,
             'OK-ACCESS-SIGN': signature,
         }
-        url = urljoin(self.base_uri, path)
+        url = urljoin(self.region.value, path)
 
         log.debug(f'Querying OKX {url} with {method=}')
         try:
@@ -389,6 +375,7 @@ class Okx(ExchangeInterface, ExchangeWithExtras, SignatureGeneratorMixin):
                         amount_keys=('earnings',),
                     )
 
+    @protect_with_lock()
     def query_balances(self, **kwargs: Any) -> ExchangeQueryBalances:
         """
         https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-balance

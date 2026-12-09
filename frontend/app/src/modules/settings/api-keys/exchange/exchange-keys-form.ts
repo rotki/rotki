@@ -1,6 +1,7 @@
 import { z, type ZodType } from 'zod';
 import { type MessageKey, msg } from '@/message-key';
-import { GateLocation, KrakenAccountType, OkxLocation } from '@/modules/balances/types/exchanges';
+import { KrakenAccountType } from '@/modules/balances/types/exchanges';
+import { ExchangeRegion } from '@/modules/core/common/location';
 
 /**
  * Which fields the exchange key form demands, and which parts of it render, is decided entirely by
@@ -27,6 +28,7 @@ const HISTORY_LIMIT_MESSAGES: Record<string, MessageKey> = {
 
 /** What the backend says a given exchange supports. Empty lists mean "not loaded yet". */
 export interface ExchangeCapabilities {
+  readonly regions: ReadonlyMap<string, readonly ExchangeRegion[]>;
   readonly withoutApiSecret: string[];
   readonly withPassphrase: string[];
 }
@@ -39,16 +41,8 @@ export function isBinance(location: string): boolean {
   return BINANCE_EXCHANGES.includes(location);
 }
 
-export function isGate(location: string): boolean {
-  return location === 'gate';
-}
-
 export function isKraken(location: string): boolean {
   return location === 'kraken';
-}
-
-export function isOkx(location: string): boolean {
-  return location === 'okx';
 }
 
 export function isCoinbase(location: string): boolean {
@@ -66,6 +60,11 @@ export function requiresApiSecret(location: string, capabilities: ExchangeCapabi
 
 export function requiresPassphrase(location: string, capabilities: ExchangeCapabilities): boolean {
   return capabilities.withPassphrase.includes(location);
+}
+
+/** The regions the exchange's API is split into, the default one first. Empty when it has none. */
+export function regionsOf(location: string, capabilities: ExchangeCapabilities): readonly ExchangeRegion[] {
+  return capabilities.regions.get(location) ?? [];
 }
 
 /** The one-off history import is offered while connecting, not when editing an existing entry. */
@@ -93,7 +92,7 @@ export function acceptsSensitiveEdit(mode: string, editing: boolean): boolean {
  * The fields the form's inputs bind to. The rest of the entry (the location, the mode) is carried
  * by the entry itself and never edited here.
  *
- * The three enum-typed fields keep the entry's own types rather than widening to `string`, so the
+ * The enum-typed fields keep the entry's own types rather than widening to `string`, so the
  * state can be folded back over the entry without anything having to re-narrow it.
  */
 export interface ExchangeKeysFormState {
@@ -101,14 +100,13 @@ export interface ExchangeKeysFormState {
   apiSecret: string;
   binanceHistoryStartTs?: number;
   binanceMarkets?: string[];
-  gateLocation?: GateLocation;
   krakenAccountType?: KrakenAccountType;
   krakenFuturesApiKey?: string;
   krakenFuturesApiSecret?: string;
   name: string;
   newName?: string;
-  okxLocation?: OkxLocation;
   passphrase?: string;
+  region?: ExchangeRegion;
 }
 
 /**
@@ -125,14 +123,13 @@ export function toExchangeKeysFormState(entry: ExchangeKeysFormState): ExchangeK
     apiSecret: entry.apiSecret,
     binanceHistoryStartTs: entry.binanceHistoryStartTs,
     binanceMarkets: entry.binanceMarkets,
-    gateLocation: entry.gateLocation,
     krakenAccountType: entry.krakenAccountType,
     krakenFuturesApiKey: entry.krakenFuturesApiKey,
     krakenFuturesApiSecret: entry.krakenFuturesApiSecret,
     name: entry.name,
     newName: entry.newName,
-    okxLocation: entry.okxLocation,
     passphrase: entry.passphrase,
+    region: entry.region,
   };
 }
 
@@ -179,14 +176,13 @@ export function exchangeKeysSchema(context: ExchangeKeysContext): ZodType<Exchan
     apiSecret: z.string(),
     binanceHistoryStartTs: z.number().optional(),
     binanceMarkets: z.array(z.string()).optional(),
-    gateLocation: GateLocation.optional(),
     krakenAccountType: KrakenAccountType.optional(),
     krakenFuturesApiKey: z.string().optional(),
     krakenFuturesApiSecret: z.string().optional(),
     name: z.string(),
     newName: z.string().optional(),
-    okxLocation: OkxLocation.optional(),
     passphrase: z.string().optional(),
+    region: ExchangeRegion.optional(),
   }).superRefine((state, ctx) => {
     const demand = (required: boolean, path: keyof ExchangeKeysFormState, message: MessageKey): void => {
       if (required && !isPresent(state[path]))
@@ -206,8 +202,11 @@ export function exchangeKeysSchema(context: ExchangeKeysContext): ZodType<Exchan
 
     demand(isBinance(location), 'binanceMarkets', nonEmpty);
     demand(showsBinanceHistoryImport(location, mode), 'binanceHistoryStartTs', nonEmpty);
-    demand(isGate(location), 'gateLocation', nonEmpty);
-    demand(isOkx(location), 'okxLocation', nonEmpty);
+    const regions = regionsOf(location, capabilities);
+    demand(regions.length > 0, 'region', nonEmpty);
+    // A region is only meaningful to the exchange it belongs to.
+    if (state.region !== undefined && !regions.includes(state.region))
+      ctx.addIssue({ code: 'custom', message: msg.$t('exchange_keys_form.validation.invalid_region'), path: ['region'] });
 
     demand(!editing, 'name', nameRequired);
     demand(editing, 'newName', nameRequired);

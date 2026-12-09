@@ -22,6 +22,7 @@ import {
   requiresApiSecret as needsApiSecret,
   requiresPassphrase as needsPassphrase,
   normalizeApiSecret,
+  regionsOf,
   showsBinanceHistoryImport,
   toExchangeKeysFormState,
 } from '@/modules/settings/api-keys/exchange/exchange-keys-form';
@@ -41,13 +42,14 @@ const editKeys = ref<boolean>(false);
 const editFuturesKeys = ref<boolean>(false);
 
 const locationStore = useLocationStore();
-const { exchangesWithoutApiSecret, exchangesWithPassphrase } = storeToRefs(locationStore);
+const { exchangeRegions, exchangesWithoutApiSecret, exchangesWithPassphrase } = storeToRefs(locationStore);
 
 const { connectedExchanges } = storeToRefs(useConnectedExchangesStore());
 const { getLocationData } = useLocations();
 const { t } = useI18n({ useScope: 'global' });
 
 const capabilities = computed<ExchangeCapabilities>(() => ({
+  regions: get(exchangeRegions),
   withoutApiSecret: get(exchangesWithoutApiSecret),
   withPassphrase: get(exchangesWithPassphrase),
 }));
@@ -239,14 +241,13 @@ function onExchangeChange(exchange?: string) {
     binanceMarkets: undefined,
     krakenAccountType: isKraken ? 'starter' : undefined,
     krakenFuturesApiKey: isKraken ? '' : undefined,
-    gateLocation: name === 'gate' ? 'global' : undefined,
     krakenFuturesApiSecret: isKraken ? '' : undefined,
     location: name,
     mode: get(modelValue, 'mode'),
     name: suggestedName(name),
     newName: '',
-    okxLocation: name === 'okx' ? 'global' : undefined,
     passphrase: '',
+    region: regionsOf(name, get(capabilities))[0],
   });
 }
 
@@ -310,11 +311,10 @@ defineExpose({
 
     <ExchangeVariantSelectors
       v-model:kraken-account-type="form.state.krakenAccountType"
-      v-model:gate-location="form.state.gateLocation"
-      v-model:okx-location="form.state.okxLocation"
+      v-model:region="form.state.region"
       :location="modelValue.location"
+      :regions="regionsOf(location, capabilities)"
     />
-
     <div
       v-if="editMode"
       class="flex items-center gap-2 text-subtitle-2 pb-4"

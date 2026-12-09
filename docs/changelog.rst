@@ -132,6 +132,7 @@ Changelog
 * :feature:`12914` Beets pool joins and exits on Sonic are now decoded, and gauge balances for Beets v2 and v3 pools are queried.
 * :feature:`9110` Sonic is now a fully supported EVM chain. Transactions and balances can be tracked on it.
 * :feature:`13089` Venice.ai is now supported. VVV, sVVV and DIEM balances will be queried and events involving VVV and DIEM are now decoded.
+* :bug:`13818` Bybit EU (bybit.eu) accounts can now be connected by choosing the EEA region when adding or editing a Bybit API key.
 * :bug:`-` Transactions containing Lido stETH and wstETH withdrawal request and claims are now properly decoded in rotki.
 * :bug:`-` Bridging xDAI from Gnosis chain to Ethereum is now decoded as a bridge transfer and matched with the DAI that arrives on Ethereum. Before, such transfers were shown as a plain spend.
 * :bug:`-` Several exchange deposits or withdrawals matched with events of the same transaction are now each shown with their own matched onchain event. Before, one of them was shown with all the onchain events and the others were missing from the history view.

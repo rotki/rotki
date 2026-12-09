@@ -1,5 +1,5 @@
 import type { ExchangeConnector } from '@/modules/balances/types/exchanges';
-import type { AllLocation, TradeLocationData } from '@/modules/core/common/location';
+import type { AllLocation, ExchangeRegion, TradeLocationData } from '@/modules/core/common/location';
 import { toSentenceCase } from '@rotki/common';
 import { get } from '@vueuse/shared';
 import { acceptHMRUpdate, defineStore, storeToRefs } from 'pinia';
@@ -95,6 +95,12 @@ export const useLocationStore = defineStore('locations', () => {
   const experimentalExchanges = computed<string[]>(() =>
     get(exchangeConnectors).filter(item => item.experimental).map(item => item.connector));
 
+  /** The regions of each exchange that has more than one regional entity, the default one first. */
+  const exchangeRegions = computed<ReadonlyMap<string, readonly ExchangeRegion[]>>(() =>
+    new Map(get(exchangeConnectors).flatMap((item): [string, ExchangeRegion[]][] =>
+      item.regions ? [[item.connector, item.regions]] : [])),
+  );
+
   function useIsExperimentalExchange(location: MaybeRefOrGetter<string>): ComputedRef<boolean> {
     return computed(() => get(experimentalExchanges).includes(toValue(location)));
   }
@@ -104,6 +110,7 @@ export const useLocationStore = defineStore('locations', () => {
     allLocations,
     banks,
     exchangeConnectors,
+    exchangeRegions,
     exchangesWithKey,
     exchangesWithoutApiSecret,
     exchangesWithPassphrase,

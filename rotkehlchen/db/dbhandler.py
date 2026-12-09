@@ -74,14 +74,12 @@ from rotkehlchen.db.constants import (
     EVM_ACCOUNTS_DETAILS_LAST_QUERIED_TS,
     EVM_ACCOUNTS_DETAILS_TOKENS,
     EXTRAINTERNALTXPREFIX,
-    GATE_LOCATION_KEY,
     HISTORICAL_BALANCES_CALCULATION_VERSION,
     HISTORY_MAPPING_KEY_STATE,
     KDF_ITER,
     KRAKEN_ACCOUNT_TYPE_KEY,
     KRAKEN_FUTURES_API_KEY_KEY,
     KRAKEN_FUTURES_API_SECRET_KEY,
-    OKX_LOCATION_KEY,
     SQL_VARIABLE_CHUNK_SIZE,
     USER_CREDENTIAL_MAPPING_KEYS,
     HistoryMappingState,
@@ -145,9 +143,8 @@ from rotkehlchen.errors.misc import (
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.constants import SUPPORTED_EXCHANGES, exchange_location
 from rotkehlchen.exchanges.data_structures import MarginPosition
-from rotkehlchen.exchanges.gate import GateLocation
 from rotkehlchen.exchanges.kraken import KrakenAccountType
-from rotkehlchen.exchanges.okx import OkxLocation
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS, REGION_KEY, ExchangeRegion
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -169,9 +166,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_BINANCE,
     LOCATION_BINANCEUS,
     LOCATION_EXTERNAL,
-    LOCATION_GATE,
     LOCATION_KRAKEN,
-    LOCATION_OKX,
     LOCATION_SOLANA,
     LOCATION_TOTAL,
     LOCATION_ZKSYNC_LITE,
@@ -3191,8 +3186,7 @@ class DBHandler:
             kraken_futures_api_secret: ApiSecret | None = None,
             binance_selected_trade_pairs: list[str] | None = None,
             binance_history_start_ts: Timestamp | None = None,
-            okx_location: OkxLocation | None = None,
-            gate_location: GateLocation | None = None,
+            region: ExchangeRegion | None = None,
     ) -> ConnectionIdentifier:
         """Persist a new exchange connection. Its data belongs to the exchange's location.
 
@@ -3218,10 +3212,8 @@ class DBHandler:
                 if kraken_futures_api_key is not None and kraken_futures_api_secret is not None:
                     settings[KRAKEN_FUTURES_API_KEY_KEY] = kraken_futures_api_key
                     settings[KRAKEN_FUTURES_API_SECRET_KEY] = kraken_futures_api_secret
-            if connector == LOCATION_GATE and gate_location is not None:
-                settings[GATE_LOCATION_KEY] = gate_location.serialize()
-            if connector == LOCATION_OKX and okx_location is not None:
-                settings[OKX_LOCATION_KEY] = okx_location.serialize()
+            if region is not None:
+                settings[EXCHANGE_REGIONS[connector].db_key] = region.serialize()
             if connector in (LOCATION_BINANCE, LOCATION_BINANCEUS):
                 if binance_selected_trade_pairs is not None:
                     settings[BINANCE_MARKETS_KEY] = json.dumps(binance_selected_trade_pairs)
@@ -3275,8 +3267,7 @@ class DBHandler:
             kraken_futures_api_key: ApiKey | None,
             kraken_futures_api_secret: ApiSecret | None,
             binance_selected_trade_pairs: list[str] | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None = None,
+            region: ExchangeRegion | None,
     ) -> None:
         """May raise InputError if the connection does not exist or the name is taken"""
         DBConnections(self).edit(
@@ -3298,10 +3289,20 @@ class DBHandler:
             if kraken_futures_api_key is not None and kraken_futures_api_secret is not None:
                 settings[KRAKEN_FUTURES_API_KEY_KEY] = kraken_futures_api_key
                 settings[KRAKEN_FUTURES_API_SECRET_KEY] = kraken_futures_api_secret
-        if connection.connector == LOCATION_GATE and gate_location is not None:
-            settings[GATE_LOCATION_KEY] = gate_location.serialize()
-        if connection.connector == LOCATION_OKX and okx_location is not None:
-            settings[OKX_LOCATION_KEY] = okx_location.serialize()
+        if region is not None:
+            region_setting = EXCHANGE_REGIONS[connection.connector]
+            stored_region = DBConnections.get_settings(write_cursor, identifier).get(region_setting.db_key)  # noqa: E501
+            previous_region = (
+                stored_region if stored_region is not None
+                else next(iter(region_setting.regions)).serialize()
+            )
+            if previous_region != region.serialize():
+                # The old endpoint's coverage cannot establish what the new one has returned.
+                write_cursor.execute(
+                    'DELETE FROM used_query_ranges WHERE name=?',
+                    (connection_range_name(identifier, 'history_events'),),
+                )
+            settings[region_setting.db_key] = region.serialize()
         if connection.connector in (LOCATION_BINANCE, LOCATION_BINANCEUS) and binance_selected_trade_pairs is not None:  # noqa: E501
             settings[BINANCE_MARKETS_KEY] = json.dumps(binance_selected_trade_pairs)
         DBConnections.set_settings(write_cursor, identifier, settings)
@@ -3337,9 +3338,12 @@ class DBHandler:
     def get_exchange_credentials_extras(self, identifier: str) -> dict[str, Any]:
         """Returns any extra settings of an exchange connection"""
         with self.conn.read_ctx() as cursor:
+            connection = DBConnections.get(cursor, identifier)
             raw_settings = DBConnections.get_settings(cursor, identifier)
 
         extras: dict[str, Any] = {}
+        connector = connection.connector if connection is not None else None
+        region_setting = EXCHANGE_REGIONS.get(connector) if connector is not None else None
         for key, value in raw_settings.items():
             if key not in USER_CREDENTIAL_MAPPING_KEYS:
                 log.error('Unknown credential setting %s found in the DB. Skipping.', key)
@@ -3352,16 +3356,11 @@ class DBHandler:
                     log.error('Couldnt deserialize kraken account type from DB. %s', e)
             elif key in (KRAKEN_FUTURES_API_KEY_KEY, KRAKEN_FUTURES_API_SECRET_KEY):
                 extras[key] = value
-            elif key == GATE_LOCATION_KEY:
+            elif region_setting is not None and key == region_setting.db_key:
                 try:
-                    extras[key] = GateLocation.deserialize(value)
+                    extras[REGION_KEY] = region_setting.regions.deserialize(value)
                 except DeserializationError as e:
-                    log.error('Couldnt deserialize gate location from DB. %s', e)
-            elif key == OKX_LOCATION_KEY:
-                try:
-                    extras[key] = OkxLocation.deserialize(value)
-                except DeserializationError as e:
-                    log.error('Couldnt deserialize okx location from DB. %s', e)
+                    log.error('Couldnt deserialize %s region from DB. %s', connector, e)
             elif key == BINANCE_HISTORY_START_TS_KEY:
                 try:
                     extras[key] = Timestamp(int(value))

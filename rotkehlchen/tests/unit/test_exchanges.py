@@ -181,7 +181,7 @@ def test_change_credentials(rotkehlchen_api_server: APIServer) -> None:
             kraken_futures_api_key=None,
             kraken_futures_api_secret=None,
             binance_selected_trade_pairs=None,
-            okx_location=None,
+            region=None,
         )
         assert success is False, 'Should not have been able to change credentials'
         assert _saved_credentials(rotki.data.db, identifier) == get_current_credentials(kucoin) == TEST_CREDENTIALS_1, 'Credentials should not have changed'  # noqa: E501
@@ -197,7 +197,7 @@ def test_change_credentials(rotkehlchen_api_server: APIServer) -> None:
             kraken_futures_api_key=None,
             kraken_futures_api_secret=None,
             binance_selected_trade_pairs=None,
-            okx_location=None,
+            region=None,
         )
         assert success is True, 'Should have been able to change credentials'
         assert _saved_credentials(rotki.data.db, identifier) == get_current_credentials(kucoin) == TEST_CREDENTIALS_3  # noqa: E501

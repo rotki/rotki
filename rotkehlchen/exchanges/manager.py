@@ -1,10 +1,13 @@
 import logging
 import threading
+import time
 from collections import defaultdict
+from contextlib import ExitStack, nullcontext
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.api.websockets.typedefs import HistoryEventsStep
+from rotkehlchen.concurrency import CancellationToken, Task, result_of
 from rotkehlchen.connections.types import (
     ConnectionIdentifier,
     ConnectorIdentifier,
@@ -13,11 +16,9 @@ from rotkehlchen.connections.types import (
 )
 from rotkehlchen.db.constants import (
     BINANCE_MARKETS_KEY,
-    GATE_LOCATION_KEY,
     KRAKEN_ACCOUNT_TYPE_KEY,
     KRAKEN_FUTURES_API_KEY_KEY,
     KRAKEN_FUTURES_API_SECRET_KEY,
-    OKX_LOCATION_KEY,
 )
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
@@ -27,8 +28,10 @@ from rotkehlchen.exchanges.exchange import (
     ApiKeyCheck,
     ExchangeInterface,
     ExchangeWithExtras,
+    ExchangeWithRegion,
     HistoryEventQueue,
 )
+from rotkehlchen.exchanges.regions import LEGACY_REGION_FIELDS, REGION_KEY
 from rotkehlchen.locations.constants import (
     LOCATION_BINANCE,
     LOCATION_BINANCEUS,
@@ -62,6 +65,7 @@ from rotkehlchen.types import (
     ExchangeAuthCredentials,
     Timestamp,
 )
+from rotkehlchen.utils.mixins.common import function_sig_key
 
 from .constants import EXCHANGES_WITHOUT_API_SECRET, SUPPORTED_EXCHANGES
 
@@ -69,9 +73,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from rotkehlchen.db.dbhandler import DBHandler
-    from rotkehlchen.exchanges.gate import GateLocation
     from rotkehlchen.exchanges.kraken import KrakenAccountType
-    from rotkehlchen.exchanges.okx import OkxLocation
+    from rotkehlchen.exchanges.regions import ExchangeRegion
     from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
@@ -104,6 +107,13 @@ EXCHANGE_CONNECTOR_CLASSES: Final[dict[str, tuple[str, str]]] = {
     LOCATION_POLONIEX: ('rotkehlchen.exchanges.poloniex', 'Poloniex'),
     LOCATION_WOO: ('rotkehlchen.exchanges.woo', 'Woo'),
 }
+
+# How long an edit waits for a running balance or history query of a regional exchange
+# before giving up. A history query can run for minutes, far longer than an API request.
+REGIONAL_EDIT_LOCK_TIMEOUT: Final = 5
+# Leave time to return the result before the frontend's 30-second request timeout.
+REGIONAL_EDIT_TIMEOUT: Final = 25
+REGIONAL_EDIT_TIMEOUT_MESSAGE: Final = 'Exchange edit timed out. Try again.'
 
 
 def exchange_connector_class(connector: str) -> type[ExchangeInterface]:
@@ -177,8 +187,7 @@ class ExchangeManager:
             kraken_futures_api_key: ApiKey | None,
             kraken_futures_api_secret: ApiSecret | None,
             binance_selected_trade_pairs: list[str] | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None = None,
+            region: ExchangeRegion | None,
     ) -> tuple[bool, str, FailureCause | None]:
         """Edits both the exchange object and the database entry
 
@@ -202,59 +211,146 @@ class ExchangeManager:
                 FailureCause.CONFLICT,
             )
 
-        # First validate exchange credentials
-        edited = exchangeobj.edit_exchange_credentials(ExchangeAuthCredentials(
-            api_key=api_key,
-            api_secret=api_secret,
-            passphrase=passphrase,
-        ))
-        if edited is True:
-            check = _checked_api_key(exchangeobj)
-            if check.valid is False:
-                exchangeobj.reset_to_db_credentials()
-                return False, f'New credentials are invalid. {check.message}', check.cause
+        deadline = None
+        # Keep a regional edit from switching endpoints during a balance or history query.
+        with ExitStack() as locks:
+            if isinstance(exchangeobj, ExchangeWithRegion):
+                start = time.monotonic()
+                deadline = start + REGIONAL_EDIT_TIMEOUT
+                lock_deadline = min(deadline, start + REGIONAL_EDIT_LOCK_TIMEOUT)
+                for query in ('query_history_events', 'requery_exchange_history_events', 'query_balances'):  # noqa: E501
+                    lock = exchangeobj.get_query_lock(function_sig_key(query, False, False))
+                    if not lock.acquire(timeout=max(0, lock_deadline - time.monotonic())):
+                        return False, (
+                            f'{exchangeobj.location!s} exchange {exchangeobj.name} is being queried. '  # noqa: E501
+                            'Try again once the query finishes'
+                        ), FailureCause.CONFLICT
+                    locks.callback(lock.release)
 
-        # Then edit extra properties if needed
-        if isinstance(exchangeobj, ExchangeWithExtras):
-            success, msg = exchangeobj.edit_exchange_extras({
-                KRAKEN_ACCOUNT_TYPE_KEY: kraken_account_type,
-                KRAKEN_FUTURES_API_KEY_KEY: kraken_futures_api_key,
-                KRAKEN_FUTURES_API_SECRET_KEY: kraken_futures_api_secret,
-                BINANCE_MARKETS_KEY: binance_selected_trade_pairs,
-                OKX_LOCATION_KEY: okx_location,
-                GATE_LOCATION_KEY: gate_location,
-            })
-            if success is False:
-                exchangeobj.reset_to_db_credentials()
-                return False, f'Failed to edit exchange extras. {msg}', FailureCause.INVALID_INPUT
-
-        try:
-            with self.database.user_write() as cursor:
-                self.database.edit_exchange(
-                    cursor,
-                    identifier=exchangeobj.connection_identifier,
-                    new_name=new_name,
-                    api_key=api_key,
-                    api_secret=api_secret,
-                    passphrase=passphrase,
-                    kraken_account_type=kraken_account_type,
-                    kraken_futures_api_key=kraken_futures_api_key,
-                    kraken_futures_api_secret=kraken_futures_api_secret,
-                    binance_selected_trade_pairs=binance_selected_trade_pairs,
-                    okx_location=okx_location,
-                    gate_location=gate_location,
+            if self.get_exchange(identifier) is not exchangeobj:
+                return (
+                    False,
+                    f'Could not find exchange connection {identifier} for editing',
+                    FailureCause.NOT_FOUND,
                 )
-        except InputError as e:
-            exchangeobj.reset_to_db_credentials()  # DB is already rolled back at this point
-            if isinstance(exchangeobj, ExchangeWithExtras):
-                exchangeobj.reset_to_db_extras()
-            return False, f"Couldn't update exchange properties in the DB. {e!s}", FailureCause.CONFLICT  # noqa: E501
 
-        # Finally edit the name of the exchange object
-        if new_name is not None:
-            exchangeobj.name = new_name
+            credentials = ExchangeAuthCredentials(
+                api_key=api_key,
+                api_secret=api_secret,
+                passphrase=passphrase,
+            )
+            if isinstance(exchangeobj, ExchangeWithRegion):
+                assert deadline is not None
+                valid, msg, cause = self._validate_regional_exchange_edit(
+                    exchangeobj, credentials, region, deadline,
+                )
+                if not valid:
+                    return False, msg, cause
+            else:
+                if exchangeobj.edit_exchange_credentials(credentials):
+                    check = _checked_api_key(exchangeobj)
+                    if check.valid is False:
+                        exchangeobj.reset_to_db_credentials()
+                        return False, f'New credentials are invalid. {check.message}', check.cause
+
+                if isinstance(exchangeobj, ExchangeWithExtras):
+                    success, msg = exchangeobj.edit_exchange_extras({
+                        KRAKEN_ACCOUNT_TYPE_KEY: kraken_account_type,
+                        KRAKEN_FUTURES_API_KEY_KEY: kraken_futures_api_key,
+                        KRAKEN_FUTURES_API_SECRET_KEY: kraken_futures_api_secret,
+                        BINANCE_MARKETS_KEY: binance_selected_trade_pairs,
+                    })
+                    if not success:
+                        exchangeobj.reset_to_db_credentials()
+                        return False, f'Failed to edit exchange extras. {msg}', FailureCause.INVALID_INPUT  # noqa: E501
+
+            with self.registry_lock:
+                if self.get_exchange(identifier) is not exchangeobj:
+                    return (
+                        False,
+                        f'Could not find exchange connection {identifier} for editing',
+                        FailureCause.NOT_FOUND,
+                    )
+                try:
+                    with self.database.user_write() as cursor:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise InputError(REGIONAL_EDIT_TIMEOUT_MESSAGE)
+                        self.database.edit_exchange(
+                            cursor,
+                            identifier=exchangeobj.connection_identifier,
+                            new_name=new_name,
+                            api_key=api_key,
+                            api_secret=api_secret,
+                            passphrase=passphrase,
+                            kraken_account_type=kraken_account_type,
+                            kraken_futures_api_key=kraken_futures_api_key,
+                            kraken_futures_api_secret=kraken_futures_api_secret,
+                            binance_selected_trade_pairs=binance_selected_trade_pairs,
+                            region=region,
+                        )
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise InputError(REGIONAL_EDIT_TIMEOUT_MESSAGE)
+                except InputError as e:
+                    if not isinstance(exchangeobj, ExchangeWithRegion):
+                        exchangeobj.reset_to_db_credentials()
+                        if isinstance(exchangeobj, ExchangeWithExtras):
+                            exchangeobj.reset_to_db_extras()
+                    return False, f"Couldn't update exchange properties in the DB. {e!s}", FailureCause.CONFLICT  # noqa: E501
+
+                if isinstance(exchangeobj, ExchangeWithRegion):
+                    exchangeobj.edit_exchange_credentials(credentials)
+                    exchangeobj.edit_exchange_extras({REGION_KEY: region})
+                if new_name is not None:
+                    exchangeobj.name = new_name
 
         return True, '', None
+
+    def _validate_regional_exchange_edit(
+            self,
+            exchange: ExchangeWithRegion,
+            credentials: ExchangeAuthCredentials,
+            region: ExchangeRegion | None,
+            deadline: float,
+    ) -> tuple[bool, str, FailureCause | None]:
+        effective_region = exchange.region if region is None else region
+        if effective_region == exchange.region and all(value is None for value in credentials):
+            return True, '', None
+
+        assert isinstance(exchange, ExchangeInterface)
+        # A separate connection keeps the live endpoint and credentials intact until commit.
+        candidate = self.initialize_exchange(
+            connector=exchange.location,
+            name=exchange.name,
+            api_key=exchange.api_key if credentials.api_key is None else credentials.api_key,
+            api_secret=exchange.secret if credentials.api_secret is None else credentials.api_secret,  # noqa: E501
+            passphrase=(
+                getattr(exchange, 'passphrase', None) if credentials.passphrase is None
+                else credentials.passphrase
+            ),
+            database=self.database,
+            region=effective_region,
+        )
+
+        def validate() -> ApiKeyCheck:
+            try:
+                return _checked_api_key(candidate)
+            finally:
+                candidate.session.close()
+
+        # Only the caller can persist the edit. A request still blocked in network I/O
+        # after the deadline can finish on the candidate without touching the live exchange.
+        validation = Task(
+            name='validate_regional_exchange_edit',
+            target=validate,
+            token=CancellationToken(),
+        ).start()
+        validation.join(timeout=max(0, deadline - time.monotonic()))
+        if not validation.dead or time.monotonic() >= deadline:
+            validation.request_cancellation(REGIONAL_EDIT_TIMEOUT_MESSAGE)
+            return False, REGIONAL_EDIT_TIMEOUT_MESSAGE, FailureCause.CONFLICT
+
+        check = result_of(validation)
+        return (True, '', None) if check.valid else (False, f'New credentials are invalid. {check.message}', check.cause)  # noqa: E501
 
     def delete_exchange(self, identifier: str) -> tuple[bool, str]:
         """Deletes an exchange connection from both connected_exchanges and the DB"""
@@ -292,10 +388,10 @@ class ExchangeManager:
                 }
                 if connector == LOCATION_KRAKEN:  # ignore type since we know this is kraken here
                     data[KRAKEN_ACCOUNT_TYPE_KEY] = str(exchangeobj.account_type)  # type: ignore
-                elif connector == LOCATION_OKX:  # ignore type since we know this is okx here
-                    data[OKX_LOCATION_KEY] = exchangeobj.okx_location.serialize()  # type: ignore
-                elif connector == LOCATION_GATE:  # ignore type since we know this is gate here
-                    data[GATE_LOCATION_KEY] = exchangeobj.gate_location.serialize()  # type: ignore
+                elif isinstance(exchangeobj, ExchangeWithRegion):
+                    data[REGION_KEY] = exchangeobj.region.serialize()
+                    if (legacy_field := LEGACY_REGION_FIELDS.get(connector)) is not None:
+                        data[legacy_field] = data[REGION_KEY]
 
                 exchange_info.append(data)
 
@@ -364,8 +460,7 @@ class ExchangeManager:
                 kraken_futures_api_secret=kwargs.get('kraken_futures_api_secret'),
                 binance_selected_trade_pairs=kwargs.get('binance_selected_trade_pairs'),
                 binance_history_start_ts=binance_history_start_ts,
-                okx_location=kwargs.get('okx_location'),
-                gate_location=kwargs.get('gate_location'),
+                region=kwargs.get(REGION_KEY),
             )
             if (
                     connector in (LOCATION_BINANCE, LOCATION_BINANCEUS) and
@@ -523,34 +618,38 @@ class ExchangeManager:
         if exchange.connection_identifier in excluded:
             raise InputError(f'Syncing for {exchange.location!s} exchange {exchange.name} is disabled')  # noqa: E501
 
-        exchange.send_history_events_status_msg(
-            step=HistoryEventsStep.QUERYING_EVENTS_STARTED,
-        )
-        exchange.send_history_events_status_msg(
-            step=HistoryEventsStep.QUERYING_EVENTS_STATUS_UPDATE,
-            period=[start_ts, end_ts],
-        )
-        event_queue = HistoryEventQueue(
-            database=self.database,
-            location_string=connection_range_name(exchange.connection_identifier, 'history_events'),  # noqa: E501
-            query_start_ts=start_ts,
-        )
-        try:
-            actual_end_ts = exchange.requery_online_history_events_into_queue(
-                start_ts=start_ts,
-                end_ts=end_ts,
-                event_queue=event_queue,
+        with (
+            exchange.get_query_lock(function_sig_key('requery_exchange_history_events', False, False))  # noqa: E501
+            if isinstance(exchange, ExchangeWithRegion) else nullcontext()
+        ):
+            exchange.send_history_events_status_msg(
+                step=HistoryEventsStep.QUERYING_EVENTS_STARTED,
             )
-        finally:
+            exchange.send_history_events_status_msg(
+                step=HistoryEventsStep.QUERYING_EVENTS_STATUS_UPDATE,
+                period=[start_ts, end_ts],
+            )
+            event_queue = HistoryEventQueue(
+                database=self.database,
+                location_string=connection_range_name(exchange.connection_identifier, 'history_events'),  # noqa: E501
+                query_start_ts=start_ts,
+            )
             try:
-                event_queue.flush()
-            finally:
-                exchange.send_history_events_status_msg(
-                    step=HistoryEventsStep.QUERYING_EVENTS_FINISHED,
+                actual_end_ts = exchange.requery_online_history_events_into_queue(
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    event_queue=event_queue,
                 )
+            finally:
+                try:
+                    event_queue.flush()
+                finally:
+                    exchange.send_history_events_status_msg(
+                        step=HistoryEventsStep.QUERYING_EVENTS_FINISHED,
+                    )
 
-        if (total_events := event_queue.queried_events) == 0:
-            return 0, 0, 0, actual_end_ts
+            if (total_events := event_queue.queried_events) == 0:
+                return 0, 0, 0, actual_end_ts
 
-        skipped_events = total_events - event_queue.saved_events
-        return total_events, event_queue.saved_events, skipped_events, actual_end_ts
+            skipped_events = total_events - event_queue.saved_events
+            return total_events, event_queue.saved_events, skipped_events, actual_end_ts

@@ -175,9 +175,8 @@ if TYPE_CHECKING:
     from rotkehlchen.connections.types import ConnectionIdentifier
     from rotkehlchen.db.drivers.sqlite import DBConnection, DBCursor
     from rotkehlchen.errors.cause import FailureCause
-    from rotkehlchen.exchanges.gate import GateLocation
     from rotkehlchen.exchanges.kraken import KrakenAccountType
-    from rotkehlchen.exchanges.okx import OkxLocation
+    from rotkehlchen.exchanges.regions import ExchangeRegion
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -1735,8 +1734,7 @@ class Rotkehlchen:
             kraken_futures_api_secret: ApiSecret | None = None,
             binance_selected_trade_pairs: list[str] | None = None,
             binance_history_start_ts: Timestamp | None = None,
-            okx_location: OkxLocation | None = None,
-            gate_location: GateLocation | None = None,
+            region: ExchangeRegion | None = None,
     ) -> tuple[ConnectionIdentifier | None, str, FailureCause | None]:
         """
         Setup a new exchange with an api key and an api secret and optionally a passphrase.
@@ -1755,8 +1753,7 @@ class Rotkehlchen:
             passphrase=passphrase,
             binance_selected_trade_pairs=binance_selected_trade_pairs,
             binance_history_start_ts=binance_history_start_ts,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=region,
         )
 
     def query_periodic_data(self) -> dict[str, Any]:

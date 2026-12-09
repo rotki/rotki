@@ -9,6 +9,11 @@ from rotkehlchen.api.result import ApiResult, FailResult, OkResult
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError, alternatives_cause, cause_of
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.exchanges.regions import (
+    ExchangeRegion,
+    RawExchangeRegion,
+    resolve_exchange_region,
+)
 from rotkehlchen.utils.misc import combine_dicts, ts_now
 
 if TYPE_CHECKING:
@@ -17,9 +22,7 @@ if TYPE_CHECKING:
     from rotkehlchen.accounting.structures.balance import Balance
     from rotkehlchen.assets.asset import AssetWithOracles
     from rotkehlchen.exchanges.exchange import ExchangeInterface
-    from rotkehlchen.exchanges.gate import GateLocation
     from rotkehlchen.exchanges.kraken import KrakenAccountType
-    from rotkehlchen.exchanges.okx import OkxLocation
     from rotkehlchen.fval import FVal
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.rotkehlchen import Rotkehlchen
@@ -56,8 +59,7 @@ class ExchangesService:
             kraken_futures_api_secret: ApiSecret | None,
             binance_markets: list[str] | None,
             binance_history_start_ts: Timestamp | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None,
+            region: ExchangeRegion | None,
     ) -> ApiResult:
         """Returns the identifier of the new connection"""
         identifier, msg, cause = self.rotkehlchen.setup_exchange(
@@ -71,8 +73,7 @@ class ExchangesService:
             kraken_futures_api_secret=kraken_futures_api_secret,
             binance_selected_trade_pairs=binance_markets,
             binance_history_start_ts=binance_history_start_ts,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=region,
         )
         if identifier is None:
             return FailResult(msg, HTTPStatus.CONFLICT, cause or FailureCause.INTERNAL)
@@ -100,9 +101,28 @@ class ExchangesService:
             kraken_futures_api_key: ApiKey | None,
             kraken_futures_api_secret: ApiSecret | None,
             binance_markets: list[str] | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None,
+            region: ExchangeRegion | RawExchangeRegion | None,
     ) -> ApiResult:
+        resolved_region: ExchangeRegion | None
+        if isinstance(region, RawExchangeRegion):
+            if (exchange := self.rotkehlchen.exchange_manager.get_exchange(identifier)) is None:
+                return FailResult(
+                    f'Could not find exchange connection {identifier} for editing',
+                    HTTPStatus.CONFLICT,
+                    FailureCause.NOT_FOUND,
+                )
+            try:
+                resolved_region = resolve_exchange_region(
+                    connector=exchange.location,
+                    region=region.region,
+                    gate_region=region.gate_region,
+                    okx_region=region.okx_region,
+                )
+            except InputError as e:
+                return FailResult(str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT)
+        else:
+            resolved_region = region
+
         edited, msg, cause = self.rotkehlchen.exchange_manager.edit_exchange(
             identifier=identifier,
             new_name=new_name,
@@ -113,8 +133,7 @@ class ExchangesService:
             kraken_futures_api_key=kraken_futures_api_key,
             kraken_futures_api_secret=kraken_futures_api_secret,
             binance_selected_trade_pairs=binance_markets,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=resolved_region,
         )
         if not edited:
             return FailResult(msg, HTTPStatus.CONFLICT, cause or FailureCause.INTERNAL)

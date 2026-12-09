@@ -338,9 +338,8 @@ if TYPE_CHECKING:
     from rotkehlchen.db.calendar import CalendarEntry, CalendarFilterQuery, ReminderEntry
     from rotkehlchen.db.settings import ModifiableDBSettings
     from rotkehlchen.db.utils import DBAssetBalance, LocationData
-    from rotkehlchen.exchanges.gate import GateLocation
     from rotkehlchen.exchanges.kraken import KrakenAccountType
-    from rotkehlchen.exchanges.okx import OkxLocation
+    from rotkehlchen.exchanges.regions import ExchangeRegion, RawExchangeRegion
     from rotkehlchen.history.data_issues.bucket_checks import BucketStatus
     from rotkehlchen.history.data_issues.types import DataIssue
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
@@ -1010,8 +1009,7 @@ class RestAPI:
             kraken_futures_api_secret: ApiSecret | None,
             binance_markets: list[str] | None,
             binance_history_start_ts: Timestamp | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None,
+            region: ExchangeRegion | None,
     ) -> Response:
         return api_response(self.exchanges_service.setup_exchange(
             name=name,
@@ -1024,8 +1022,7 @@ class RestAPI:
             kraken_futures_api_secret=kraken_futures_api_secret,
             binance_markets=binance_markets,
             binance_history_start_ts=binance_history_start_ts,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=region,
         ))
 
     def get_binance_history_start_timestamp(self) -> Response:
@@ -1042,8 +1039,7 @@ class RestAPI:
             kraken_futures_api_key: ApiKey | None,
             kraken_futures_api_secret: ApiSecret | None,
             binance_markets: list[str] | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None,
+            region: ExchangeRegion | RawExchangeRegion | None,
     ) -> Response:
         return api_response(self.exchanges_service.edit_exchange(
             identifier=identifier,
@@ -1055,8 +1051,7 @@ class RestAPI:
             kraken_futures_api_key=kraken_futures_api_key,
             kraken_futures_api_secret=kraken_futures_api_secret,
             binance_markets=binance_markets,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=region,
         ))
 
     def remove_exchange(self, identifier: str) -> Response:

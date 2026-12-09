@@ -2135,7 +2135,7 @@ def test_add_edit_remove_kraken_futures(database: DBHandler) -> None:
             kraken_futures_api_key=(new_futures_api_key := ApiKey('new_kraken_futures_api_key')),
             kraken_futures_api_secret=(new_futures_api_secret := ApiSecret(b'a3Jia2VuX2FwaV9zZWNyZXQz')),  # noqa: E501
             binance_selected_trade_pairs=None,
-            okx_location=None,
+            region=None,
         )
         assert [(x.name, x.api_key, x.api_secret) for x in database.get_exchange_credentials(cursor)] == [  # noqa: E501
             ('kraken1', kraken_api_key, kraken_api_secret),
@@ -2233,7 +2233,7 @@ def test_edit_binance_pairs_keeps_history_events_query_range(database: DBHandler
             kraken_futures_api_key=None,
             kraken_futures_api_secret=None,
             binance_selected_trade_pairs=['ETHBTC', 'BTCUSDT'],
-            okx_location=None,
+            region=None,
         )
 
     with database.conn.read_ctx() as cursor:
@@ -2275,7 +2275,7 @@ def test_connection_progress_follows_its_identifier(database: DBHandler) -> None
             kraken_futures_api_key=None,
             kraken_futures_api_secret=None,
             binance_selected_trade_pairs=None,
-            okx_location=None,
+            region=None,
         )
     assert progress(main_id) == progress(backup_id) == ((Timestamp(0), Timestamp(10)), 7, 42)
 

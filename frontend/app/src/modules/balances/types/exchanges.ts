@@ -3,37 +3,11 @@ import type { PaginationRequestPayload } from '@/modules/core/common/common-type
 import { AssetBalance, type BigNumber, NumericString } from '@rotki/common';
 import { z } from 'zod';
 import { type Collection, CollectionCommonFields } from '@/modules/core/common/collection';
+import { ExchangeRegion } from '@/modules/core/common/location';
 
 export const KrakenAccountType = z.enum(['starter', 'intermediate', 'pro']);
 
 export type KrakenAccountType = z.infer<typeof KrakenAccountType>;
-
-const GATE_LOCATIONS = ['global', 'europe', 'us'] as const;
-const OKX_LOCATIONS = ['global', 'eea', 'us'] as const;
-
-/**
- * Sets rather than the tuples themselves: `includes` on a readonly tuple narrows its argument to the
- * member union, which an `unknown` narrowed only to `string` cannot satisfy, while a set lookup
- * takes a plain string.
- */
-const GATE_LOCATION_VALUES: ReadonlySet<string> = new Set(GATE_LOCATIONS);
-const OKX_LOCATION_VALUES: ReadonlySet<string> = new Set(OKX_LOCATIONS);
-
-export const GateLocation = z.enum(GATE_LOCATIONS);
-
-export const OkxLocation = z.enum(OKX_LOCATIONS);
-
-export type GateLocation = z.infer<typeof GateLocation>;
-
-export type OkxLocation = z.infer<typeof OkxLocation>;
-
-function isValidGateLocation(val: unknown): val is GateLocation {
-  return typeof val === 'string' && GATE_LOCATION_VALUES.has(val);
-}
-
-function isValidOkxLocation(val: unknown): val is OkxLocation {
-  return typeof val === 'string' && OKX_LOCATION_VALUES.has(val);
-}
 
 /** Which exchange connection to pull the history of. */
 export const QueryExchangeEventsPayload = z.object({
@@ -49,6 +23,8 @@ export const ExchangeConnector = z.object({
   isExchangeWithPassphrase: z.boolean(),
   isExchangeWithoutApiSecret: z.boolean(),
   experimental: z.boolean(),
+  // The exchange's own regions, the default one first.
+  regions: z.array(ExchangeRegion).optional(),
 });
 
 export type ExchangeConnector = z.infer<typeof ExchangeConnector>;
@@ -63,25 +39,10 @@ export const Exchange = z.object({
   /** The exchange location the connection's data belongs to. */
   location: z.string(),
   krakenAccountType: KrakenAccountType.optional(),
-  gateLocation: z.preprocess(
-    (val) => {
-      if (val === undefined)
-        return undefined;
-      if (isValidGateLocation(val))
-        return val;
-      return 'global';
-    },
-    GateLocation.optional(),
-  ),
-  okxLocation: z.preprocess(
-    (val) => {
-      if (val === undefined)
-        return undefined;
-      if (isValidOkxLocation(val))
-        return val;
-      return 'global';
-    },
-    OkxLocation.optional(),
+  // An unknown region falls back to the default one rather than dropping the exchange.
+  region: z.preprocess(
+    val => (val === undefined || ExchangeRegion.safeParse(val).success ? val : 'global'),
+    ExchangeRegion.optional(),
   ),
 });
 
@@ -118,8 +79,7 @@ interface ExchangePayload {
   readonly krakenFuturesApiSecret?: string;
   readonly binanceMarkets?: string[];
   readonly binanceHistoryStartTs?: number;
-  readonly gateLocation?: GateLocation;
-  readonly okxLocation?: OkxLocation;
+  readonly region?: ExchangeRegion;
 }
 
 export interface ExchangeFormData extends ExchangePayload {

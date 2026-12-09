@@ -107,9 +107,13 @@ from rotkehlchen.exchanges.constants import (
     EXCHANGES_WITHOUT_API_SECRET,
     SUPPORTED_EXCHANGES,
 )
-from rotkehlchen.exchanges.gate import GateLocation
 from rotkehlchen.exchanges.kraken import KrakenAccountType
-from rotkehlchen.exchanges.okx import OkxLocation
+from rotkehlchen.exchanges.regions import (
+    GateRegion,
+    OkxRegion,
+    RawExchangeRegion,
+    resolve_exchange_region,
+)
 from rotkehlchen.externalapis.ipfs import normalize_ipfs_gateway_url
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_checks import BucketStatus
@@ -2260,18 +2264,63 @@ class KrakenFutureKeysSchemaMixin(Schema):
             )
 
 
-class ExchangesResourceEditSchema(BinanceMarketsSchemaMixin, KrakenFutureKeysSchemaMixin):
+class ExchangeRegionSchemaMixin(Schema):
+    """Region of an exchange served by different API endpoints per regional entity"""
+    region = NonEmptyStringField(load_default=None)
+    gate_location = SerializableEnumField(enum_class=GateRegion, load_default=None)
+    okx_location = SerializableEnumField(enum_class=OkxRegion, load_default=None)
+
+    @post_load
+    def deserialize_region(
+            self,
+            data: dict[str, Any],
+            **_kwargs: Any,
+    ) -> dict[str, Any]:
+        gate_region = data.pop('gate_location')
+        okx_region = data.pop('okx_location')
+        region = data['region']
+        if (connector := data.get('connector')) is None:
+            # Edit requests identify the connection by identifier, so the connector is looked up
+            # in ExchangesService before validating the region.
+            if any(x is not None for x in (region, gate_region, okx_region)):
+                data['region'] = RawExchangeRegion(
+                    region=region,
+                    gate_region=gate_region,
+                    okx_region=okx_region,
+                )
+            return data
+
+        try:
+            data['region'] = resolve_exchange_region(
+                connector=connector,
+                region=region,
+                gate_region=gate_region,
+                okx_region=okx_region,
+            )
+        except InputError as e:
+            raise ValidationError(str(e), field_name='region') from e
+
+        return data
+
+
+class ExchangesResourceEditSchema(
+        BinanceMarketsSchemaMixin,
+        KrakenFutureKeysSchemaMixin,
+        ExchangeRegionSchemaMixin,
+):
     identifier = NonEmptyStringField(required=True)
     new_name = EmptyAsNoneStringField(load_default=None)
     api_key = ApiKeyField(load_default=None)
     api_secret = ApiSecretField(load_default=None)
     passphrase = EmptyAsNoneStringField(load_default=None)
     kraken_account_type = SerializableEnumField(enum_class=KrakenAccountType, load_default=None)
-    okx_location = SerializableEnumField(enum_class=OkxLocation, load_default=None)
-    gate_location = SerializableEnumField(enum_class=GateLocation, load_default=None)
 
 
-class ExchangesResourceAddSchema(BinanceMarketsSchemaMixin, KrakenFutureKeysSchemaMixin):
+class ExchangesResourceAddSchema(
+        BinanceMarketsSchemaMixin,
+        KrakenFutureKeysSchemaMixin,
+        ExchangeRegionSchemaMixin,
+):
     name = NonEmptyStringField(required=True)
     connector = NonEmptyStringField(
         required=True,
@@ -2281,8 +2330,6 @@ class ExchangesResourceAddSchema(BinanceMarketsSchemaMixin, KrakenFutureKeysSche
     api_secret = ApiSecretField(load_default=None)
     passphrase = EmptyAsNoneStringField(load_default=None)
     kraken_account_type = SerializableEnumField(enum_class=KrakenAccountType, load_default=None)
-    okx_location = SerializableEnumField(enum_class=OkxLocation, load_default=None)
-    gate_location = SerializableEnumField(enum_class=GateLocation, load_default=None)
     binance_history_start_ts = TimestampField(load_default=None)
 
     @validates_schema

@@ -1,5 +1,6 @@
 from typing import Any
 
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS
 from rotkehlchen.locations.constants import (
     LOCATION_BINANCE,
     LOCATION_BINANCEUS,
@@ -86,10 +87,16 @@ def exchange_location(connector: str) -> LocationIdentifier:
 
 def serialize_exchange_connectors() -> list[dict[str, Any]]:
     """What the setup of each supported exchange connector needs"""
-    return [{
-        'connector': connector,
-        'location': exchange_location(connector),
-        'is_exchange_with_passphrase': connector in EXCHANGES_WITH_PASSPHRASE,
-        'is_exchange_without_api_secret': connector in EXCHANGES_WITHOUT_API_SECRET,
-        'experimental': connector in EXPERIMENTAL_EXCHANGES,
-    } for connector in SUPPORTED_EXCHANGES]
+    connectors: list[dict[str, Any]] = []
+    for connector in SUPPORTED_EXCHANGES:
+        entry: dict[str, Any] = {
+            'connector': connector,
+            'location': exchange_location(connector),
+            'is_exchange_with_passphrase': connector in EXCHANGES_WITH_PASSPHRASE,
+            'is_exchange_without_api_secret': connector in EXCHANGES_WITHOUT_API_SECRET,
+            'experimental': connector in EXPERIMENTAL_EXCHANGES,
+        }
+        if (region_setting := EXCHANGE_REGIONS.get(connector)) is not None:
+            entry['regions'] = [x.serialize() for x in region_setting.regions]
+        connectors.append(entry)
+    return connectors

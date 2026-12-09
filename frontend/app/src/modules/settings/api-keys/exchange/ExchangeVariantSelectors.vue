@@ -1,67 +1,57 @@
 <script setup lang="ts">
+import type { ExchangeRegion } from '@/modules/core/common/location';
 import { RuiMenuSelect } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type MessageKey, msg } from '@/message-key';
-import { GateLocation, KrakenAccountType, OkxLocation } from '@/modules/balances/types/exchanges';
-import { isGate as gate, isKraken as kraken, isOkx as okx } from '@/modules/settings/api-keys/exchange/exchange-keys-form';
-import GateRegionSelectorItem from '@/modules/settings/api-keys/exchange/GateRegionSelectorItem.vue';
-import OkxRegionSelectorItem from '@/modules/settings/api-keys/exchange/OkxRegionSelectorItem.vue';
+import { KrakenAccountType } from '@/modules/balances/types/exchanges';
+import { isKraken as kraken } from '@/modules/settings/api-keys/exchange/exchange-keys-form';
+import ExchangeRegionSelectorItem from '@/modules/settings/api-keys/exchange/ExchangeRegionSelectorItem.vue';
 
 const krakenAccountType = defineModel<KrakenAccountType | undefined>('krakenAccountType');
 
-const gateLocation = defineModel<GateLocation | undefined>('gateLocation');
+const region = defineModel<ExchangeRegion | undefined>('region');
 
-const okxLocation = defineModel<OkxLocation | undefined>('okxLocation');
-
-const { location } = defineProps<{
+const { location, regions = [] } = defineProps<{
   /** The exchange being connected, which decides the one selector shown, if any. */
   location: string;
+  /** The exchange's own regions, the default one first. */
+  regions?: readonly ExchangeRegion[];
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
 
-const isGate = computed<boolean>(() => gate(location));
 const isKraken = computed<boolean>(() => kraken(location));
-const isOkx = computed<boolean>(() => okx(location));
 
 /**
  * Spelled out per option rather than built by interpolation, so that adding one fails typecheck here
  * instead of silently falling back to the raw identifier, and so the keys stay visible to the i18n
- * lint rules. The same holds for the two records below it.
+ * lint rules. The same holds for the record below it.
  */
-const GATE_LOCATION_KEYS: Record<GateLocation, MessageKey> = {
-  europe: msg.$t('backend_mappings.exchanges.gate.location.europe'),
-  global: msg.$t('backend_mappings.exchanges.gate.location.global'),
-  us: msg.$t('backend_mappings.exchanges.gate.location.us'),
-};
-
 const KRAKEN_ACCOUNT_TYPE_KEYS: Record<KrakenAccountType, MessageKey> = {
   intermediate: msg.$t('backend_mappings.exchanges.kraken.type.intermediate'),
   pro: msg.$t('backend_mappings.exchanges.kraken.type.pro'),
   starter: msg.$t('backend_mappings.exchanges.kraken.type.starter'),
 };
 
-const OKX_LOCATION_KEYS: Record<OkxLocation, MessageKey> = {
-  eea: msg.$t('backend_mappings.exchanges.okx.location.eea'),
-  global: msg.$t('backend_mappings.exchanges.okx.location.global'),
-  us: msg.$t('backend_mappings.exchanges.okx.location.us'),
+const REGION_KEYS: Record<ExchangeRegion, MessageKey> = {
+  eea: msg.$t('backend_mappings.exchanges.region.eea'),
+  europe: msg.$t('backend_mappings.exchanges.region.europe'),
+  global: msg.$t('backend_mappings.exchanges.region.global'),
+  us: msg.$t('backend_mappings.exchanges.region.us'),
 };
-
-const gateLocations = GateLocation.options.map(item => ({
-  identifier: item,
-  label: t(GATE_LOCATION_KEYS[item]),
-}));
 
 const krakenAccountTypes = KrakenAccountType.options.map(item => ({
   identifier: item,
   label: t(KRAKEN_ACCOUNT_TYPE_KEYS[item]),
 }));
 
-const okxLocations = OkxLocation.options.map(item => ({
-  identifier: item,
-  label: t(OKX_LOCATION_KEYS[item]),
-}));
+const regionOptions = computed<{ identifier: ExchangeRegion; label: string }[]>(() =>
+  regions.map(item => ({
+    identifier: item,
+    label: t(REGION_KEYS[item]),
+  })),
+);
 </script>
 
 <template>
@@ -76,45 +66,22 @@ const okxLocations = OkxLocation.options.map(item => ({
   />
 
   <RuiMenuSelect
-    v-if="isGate"
-    v-model="gateLocation"
-    data-testid="gate-location"
-    :options="gateLocations"
+    v-if="regionOptions.length > 0"
+    v-model="region"
+    data-testid="region"
+    :options="regionOptions"
     :label="t('exchange_keys_form.region')"
     key-attr="identifier"
     text-attr="label"
   >
     <template #selection="{ item }">
-      <GateRegionSelectorItem
+      <ExchangeRegionSelectorItem
         :identifier="item.identifier"
         :label="item.label"
       />
     </template>
     <template #item="{ item }">
-      <GateRegionSelectorItem
-        :identifier="item.identifier"
-        :label="item.label"
-      />
-    </template>
-  </RuiMenuSelect>
-
-  <RuiMenuSelect
-    v-if="isOkx"
-    v-model="okxLocation"
-    data-testid="okx-location"
-    :options="okxLocations"
-    :label="t('exchange_keys_form.region')"
-    key-attr="identifier"
-    text-attr="label"
-  >
-    <template #selection="{ item }">
-      <OkxRegionSelectorItem
-        :identifier="item.identifier"
-        :label="item.label"
-      />
-    </template>
-    <template #item="{ item }">
-      <OkxRegionSelectorItem
+      <ExchangeRegionSelectorItem
         :identifier="item.identifier"
         :label="item.label"
       />

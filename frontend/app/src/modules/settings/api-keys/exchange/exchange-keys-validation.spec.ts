@@ -9,17 +9,22 @@ import '@test/i18n';
 
 const capabilities = vi.hoisted(() => ({
   locations: new Array<string>(),
+  regions: new Map<string, string[]>(),
   withoutSecret: new Array<string>(),
   withPassphrase: new Array<string>(),
 }));
 
-const KNOWN_LOCATIONS = ['binance', 'binanceus', 'bitpanda', 'gate', 'kraken', 'kucoin', 'okx'];
+const KNOWN_LOCATIONS = ['binance', 'binanceus', 'bitpanda', 'bybit', 'gate', 'kraken', 'kucoin', 'okx'];
+
+// What the backend sends as each exchange's regions, the default one first.
+const REGIONS = new Map([['bybit', ['global', 'eea']], ['gate', ['global', 'europe', 'us']], ['okx', ['global', 'eea', 'us']]]);
 
 vi.mock('@/modules/core/common/use-location-store', async () => {
   const { defineStore } = await import('pinia');
   const { computed } = await import('vue');
   return {
     useLocationStore: defineStore('location-stub', () => ({
+      exchangeRegions: computed(() => capabilities.regions),
       exchangesWithoutApiSecret: computed(() => capabilities.withoutSecret),
       exchangesWithPassphrase: computed(() => capabilities.withPassphrase),
       tradeLocations: computed(() => capabilities.locations.map(
@@ -37,6 +42,7 @@ describe('settings/api-keys/exchange validation', () => {
     pinia = createCustomPinia();
     setActivePinia(pinia);
     capabilities.locations = [...KNOWN_LOCATIONS];
+    capabilities.regions = REGIONS;
     capabilities.withoutSecret = [];
     capabilities.withPassphrase = [];
   });
@@ -266,20 +272,20 @@ describe('settings/api-keys/exchange validation', () => {
   });
 
   describe('the region selectors', () => {
-    it('should require the gate region', async () => {
-      await expect(validate({ location: 'gate', name: 'Gate 1' })).resolves.toBe(false);
+    it.each(['bybit', 'gate', 'okx'])('should require the %s region', async (location) => {
+      await expect(validate({ location, name: `${location} 1` })).resolves.toBe(false);
     });
 
-    it('should accept a chosen gate region', async () => {
-      await expect(validate({ gateLocation: 'global', location: 'gate', name: 'Gate 1' })).resolves.toBe(true);
+    it.each(['bybit', 'gate', 'okx'])('should accept a chosen %s region', async (location) => {
+      await expect(validate({ location, name: `${location} 1`, region: 'global' })).resolves.toBe(true);
     });
 
-    it('should require the okx region', async () => {
-      await expect(validate({ location: 'okx', name: 'Okx 1' })).resolves.toBe(false);
+    it('should accept the bybit eea region', async () => {
+      await expect(validate({ location: 'bybit', name: 'Bybit 1', region: 'eea' })).resolves.toBe(true);
     });
 
-    it('should accept a chosen okx region', async () => {
-      await expect(validate({ location: 'okx', name: 'Okx 1', okxLocation: 'global' })).resolves.toBe(true);
+    it('should reject a region the exchange does not have', async () => {
+      await expect(validate({ location: 'bybit', name: 'Bybit 1', region: 'us' })).resolves.toBe(false);
     });
   });
 

@@ -28,7 +28,7 @@ definePage({
 
 const exchange = ref<ExchangeFormData>();
 
-const { exchangesWithKey } = storeToRefs(useLocationStore());
+const { exchangeRegions, exchangesWithKey } = storeToRefs(useLocationStore());
 const { removeExchange } = useExchanges();
 const { connectedExchanges: rows } = storeToRefs(useConnectedExchangesStore());
 
@@ -45,21 +45,21 @@ const { balanceOf, cols, highlight: highlightExchange, modelSort: sort, rowClass
  */
 function createNewExchange(location?: string): ExchangeFormData {
   const supported = get(exchangesWithKey);
+  const selected = location && supported.includes(location) ? location : supported[0];
   return {
     apiKey: '',
     apiSecret: '',
     binanceHistoryStartTs: undefined,
     binanceMarkets: undefined,
-    gateLocation: 'global',
     krakenAccountType: 'starter',
     krakenFuturesApiKey: '',
     krakenFuturesApiSecret: '',
-    location: location && supported.includes(location) ? location : supported[0],
+    location: selected,
     mode: 'add',
     name: '',
     newName: '',
-    okxLocation: 'global',
     passphrase: '',
+    region: get(exchangeRegions).get(selected)?.[0],
   };
 }
 

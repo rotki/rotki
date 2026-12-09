@@ -349,9 +349,8 @@ if TYPE_CHECKING:
     )
     from rotkehlchen.db.settings import ModifiableDBSettings
     from rotkehlchen.db.utils import DBAssetBalance, LocationData
-    from rotkehlchen.exchanges.gate import GateLocation
     from rotkehlchen.exchanges.kraken import KrakenAccountType
-    from rotkehlchen.exchanges.okx import OkxLocation
+    from rotkehlchen.exchanges.regions import ExchangeRegion, RawExchangeRegion
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.data_issues.bucket_checks import BucketStatus
     from rotkehlchen.history.data_issues.remediation.plans import PlanKind
@@ -667,8 +666,7 @@ class ExchangesResource(BaseMethodView):
             kraken_futures_api_secret: ApiSecret | None,
             binance_markets: list[str] | None,
             binance_history_start_ts: Timestamp | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None,
+            region: ExchangeRegion | None,
     ) -> Response:
         return self.rest_api.setup_exchange(
             name=name,
@@ -681,8 +679,7 @@ class ExchangesResource(BaseMethodView):
             kraken_futures_api_secret=kraken_futures_api_secret,
             binance_markets=binance_markets,
             binance_history_start_ts=binance_history_start_ts,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=region,
         )
 
     @require_loggedin_user()
@@ -698,8 +695,7 @@ class ExchangesResource(BaseMethodView):
             kraken_futures_api_key: ApiKey | None,
             kraken_futures_api_secret: ApiSecret | None,
             binance_markets: list[str] | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None,
+            region: ExchangeRegion | RawExchangeRegion | None,
     ) -> Response:
         return self.rest_api.edit_exchange(
             identifier=identifier,
@@ -711,8 +707,7 @@ class ExchangesResource(BaseMethodView):
             kraken_futures_api_key=kraken_futures_api_key,
             kraken_futures_api_secret=kraken_futures_api_secret,
             binance_markets=binance_markets,
-            okx_location=okx_location,
-            gate_location=gate_location,
+            region=region,
         )
 
     @require_loggedin_user()
