@@ -53,6 +53,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     PnlRuleScope,
     classify_pnl_event_category,
     get_disposal_lots_and_amount,
+    get_eth2_nontaxable_slashing_loss,
     get_missing_lot_remainder,
     has_eth2_slashing_principal_spend,
     ignores_accounting_rule,
@@ -278,7 +279,7 @@ def _format_db_filter(db_filter: DBFilter) -> str | None:
         op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
         return f'{db_filter.column}{op}{vals}'
     if isinstance(db_filter, DBMultiStringFilter):
-        vals = ','.join(sorted(str(v) for v in db_filter.values))
+        vals = json.dumps(sorted(str(v) for v in db_filter.values), separators=(',', ':'))
         op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
         return f'{db_filter.column}{op}{vals}'
     if isinstance(db_filter, DBMultiIntegerFilter):
@@ -286,7 +287,7 @@ def _format_db_filter(db_filter: DBFilter) -> str | None:
         op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
         return f'{db_filter.column}{op}{vals}'
     if isinstance(db_filter, DBIgnoreValuesFilter):
-        vals = ','.join(sorted(str(v) for v in db_filter.values))
+        vals = json.dumps(sorted(str(v) for v in db_filter.values), separators=(',', ':'))
         return f'{db_filter.column}!={vals}'
     if isinstance(db_filter, DBNullFilter):
         cols = ','.join(sorted(db_filter.columns))
@@ -300,18 +301,24 @@ def _format_db_filter(db_filter: DBFilter) -> str | None:
         return '; '.join(bounds) if bounds else None
     if isinstance(db_filter, DBSubStringFilter):
         field_name = 'notes' if db_filter.field.startswith('COALESCE(notes,') else db_filter.field
-        return f'{field_name}~{db_filter.search_string}'
+        return f'{field_name}~{json.dumps(db_filter.search_string)}'
     if isinstance(db_filter, DBEqualsFilter):
         if db_filter.column == 'ignored' and db_filter.value == 0:
             return None
-        val = db_filter.value.hex() if isinstance(db_filter.value, bytes) else str(db_filter.value)
+        if isinstance(db_filter.value, bytes):
+            val = db_filter.value.hex()
+        elif isinstance(db_filter.value, str):
+            val = json.dumps(db_filter.value)
+        else:
+            val = str(db_filter.value)
         return f'{db_filter.column}={val}'
 
     clauses, bindings = db_filter.prepare()
-    formatted_bindings = ','.join(
-        b.hex() if isinstance(b, bytes) else str(b) for b in bindings
+    formatted_bindings = json.dumps(
+        [b.hex() if isinstance(b, bytes) else b for b in bindings],
+        separators=(',', ':'),
     )
-    if clauses or formatted_bindings:
+    if clauses or bindings:
         return f'{type(db_filter).__name__}({"; ".join(clauses)} | {formatted_bindings})'
     return type(db_filter).__name__
 
@@ -543,6 +550,29 @@ def _counts_entire_amount_spend(row: CostBasisEventRow, rule: BaseEventSettings 
     )
 
 
+def _is_missing_remainder_taxable(
+        row: CostBasisEventRow,
+        disposal_lots: Sequence[dict[str, Any]],
+        count_entire_amount_spend: bool,
+) -> bool:
+    """Return whether an uncovered disposal remainder was treated as taxable by the engine."""
+    if row.uncovered_taxable is not None:
+        return row.uncovered_taxable
+    # Fallback for rows materialized before `uncovered_taxable` was persisted: the engine only
+    # treats a dust shortfall as tax-free when every matched lot is tax-free.
+    if (
+        disposal_lots and
+        all(not lot.get('taxable', True) for lot in disposal_lots) and
+        row.proceeds is not None and
+        row.realized_pnl is not None
+    ):
+        realized = FVal(row.realized_pnl)
+        if count_entire_amount_spend:
+            return realized != -FVal(row.proceeds)
+        return realized != ZERO
+    return True
+
+
 def _compute_tax_status(
         row: CostBasisEventRow,
         rule: BaseEventSettings | None,
@@ -573,11 +603,19 @@ def _compute_tax_status(
         fiat_cache=fiat_cache,
         counts_cost_basis=True,
     )
-    has_taxable = (
-        any(lot.get('taxable', True) for lot in disposal_lots) or
-        missing_amount > ZERO
+    missing_taxable = (
+        missing_amount > ZERO and
+        _is_missing_remainder_taxable(
+            row=row,
+            disposal_lots=disposal_lots,
+            count_entire_amount_spend=_counts_entire_amount_spend(row, rule),
+        )
     )
-    has_taxfree = any(not lot.get('taxable', True) for lot in disposal_lots)
+    has_taxable = any(lot.get('taxable', True) for lot in disposal_lots) or missing_taxable
+    has_taxfree = (
+        any(not lot.get('taxable', True) for lot in disposal_lots) or
+        (missing_amount > ZERO and not missing_taxable)
+    )
     if has_taxfree and (has_taxable or FVal(row.realized_pnl) != ZERO):
         return 'mixed'
     return 'tax_free' if has_taxfree else 'taxable'
@@ -610,14 +648,8 @@ def _allocate_lot_amounts(
         cost_bases.append(basis)
 
     # 2. Partition proceeds across tax-free vs taxable classes so both PnL sums reconcile exactly.
-    taxfree_indices = [
-        i for i, e in enumerate(entries)
-        if e.lot is not None and not e.taxable
-    ]
-    taxable_indices = [
-        i for i, e in enumerate(entries)
-        if e.lot is None or e.taxable
-    ]
+    taxfree_indices = [i for i, e in enumerate(entries) if not e.taxable]
+    taxable_indices = [i for i, e in enumerate(entries) if e.taxable]
     proceeds_list: list[FVal] = [ZERO] * len(entries)
     if not exact_coverage:
         for idx, entry in enumerate(entries):
@@ -832,7 +864,11 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 lot=None,
                 amount=missing_amount,
                 basis_per_unit=ZERO,
-                taxable=True,
+                taxable=_is_missing_remainder_taxable(
+                    row=row,
+                    disposal_lots=disposal_lots,
+                    count_entire_amount_spend=count_entire_amount_spend,
+                ),
             ))
 
         if row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
@@ -866,7 +902,13 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             lot_taxable = entry.taxable
             if lot is None:
                 acq_fields = ('missing_lot', '', '', '', '', '', '')
-                lot_tax_status = 'missing_basis'
+                is_mixed_expense = (
+                    not lot_taxable and count_entire_amount_spend and lot_proceeds != ZERO
+                )
+                lot_tax_status = (
+                    'missing_basis' if lot_taxable
+                    else ('mixed' if is_mixed_expense else 'tax_free')
+                )
             else:
                 lot_id = str(lot['lot_id'])
                 acquired_ts_sec = int(lot['acquired_at'])
@@ -1087,21 +1129,58 @@ def _make_eth2_principal_spend_row(
         ctx: _ExportContext,
         row: CostBasisEventRow,
 ) -> tuple[str, ...]:
-    moved_lots = [lot for lot in row.lots_consumed if lot.get('moved')]
-    total_basis = sum(
-        (FVal(lot['amount_consumed']) * FVal(lot['basis_per_unit']) for lot in moved_lots),
-        start=ZERO,
+    principal_amount = (
+        row.eth2_principal_amount if row.eth2_principal_amount is not None else row.amount
     )
-    basis_unit_str = str(total_basis / row.amount) if row.amount > ZERO else ''
-    lot_ids = ','.join(dict.fromkeys(
-        str(lot['lot_id']) for lot in moved_lots if 'lot_id' in lot
-    ))
-    leading, middle, trailing = ctx.common_event_parts(row, amount=row.amount)
+    if row.eth2_principal_basis is not None:
+        total_basis = row.eth2_principal_basis
+    else:
+        moved_lots = [lot for lot in row.lots_consumed if lot.get('moved')]
+        total_basis = sum(
+            (FVal(lot['amount_consumed']) * FVal(lot['basis_per_unit']) for lot in moved_lots),
+            start=ZERO,
+        )
+    basis_unit_str = str(total_basis / principal_amount) if principal_amount > ZERO else ''
+    if row.eth2_principal_lot_ids is not None:
+        lot_ids = ','.join(row.eth2_principal_lot_ids)
+    else:
+        moved_lots = [lot for lot in row.lots_consumed if lot.get('moved')]
+        lot_ids = ','.join(dict.fromkeys(
+            str(lot['lot_id']) for lot in moved_lots if 'lot_id' in lot
+        ))
+    leading, middle, trailing = ctx.common_event_parts(row, amount=principal_amount)
     return (
         *leading,
         *middle,
         basis_unit_str,
         str(total_basis),
+        '',
+        _sanitize_csv_text(lot_ids),
+        BUILTIN_RULE_LABEL,
+        *trailing,
+    )
+
+
+def _make_eth2_nontaxable_loss_spend_row(
+        ctx: _ExportContext,
+        row: CostBasisEventRow,
+        loss_lots: Sequence[dict[str, Any]],
+        loss_amount: FVal,
+) -> tuple[str, ...]:
+    loss_basis = sum(
+        (FVal(lot['amount_consumed']) * FVal(lot['basis_per_unit']) for lot in loss_lots),
+        start=ZERO,
+    )
+    basis_unit_str = str(loss_basis / loss_amount) if loss_amount > ZERO else ''
+    lot_ids = ','.join(dict.fromkeys(
+        str(lot['lot_id']) for lot in loss_lots if 'lot_id' in lot
+    ))
+    leading, middle, trailing = ctx.common_event_parts(row, amount=loss_amount)
+    return (
+        *leading,
+        *middle,
+        basis_unit_str,
+        str(loss_basis),
         '',
         _sanitize_csv_text(lot_ids),
         BUILTIN_RULE_LABEL,
@@ -1149,6 +1228,28 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 *trailing,
             )
             continue
+
+        if (
+            row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
+            row.direction == CostBasisDirection.SPEND.value
+        ):
+            loss_lots, loss_amount = get_eth2_nontaxable_slashing_loss(
+                entry_type=row.entry_type,
+                direction=row.direction,
+                is_taxable=row.is_taxable,
+                lots_consumed=row.lots_consumed,
+            )
+            if loss_amount > ZERO:
+                principal_amount = (
+                    row.eth2_principal_amount if row.eth2_principal_amount is not None else row.amount  # noqa: E501
+                )
+                if principal_amount > ZERO:
+                    yield _make_eth2_principal_spend_row(ctx, row)
+                yield _make_eth2_nontaxable_loss_spend_row(ctx, row, loss_lots, loss_amount)
+                continue
+            if row.eth2_principal_basis is not None:
+                yield _make_eth2_principal_spend_row(ctx, row)
+                continue
 
         effective_amount = (
             row.eth2_principal_amount

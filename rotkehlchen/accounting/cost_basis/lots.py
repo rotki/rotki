@@ -51,6 +51,9 @@ COUNTS_ENTIRE_AMOUNT_SPEND: Final = 'counts_entire_amount_spend'
 # Stored on the first spend-list entry when a BASIS_TRANSFER rule pairs the spend with its
 # receiving leg, even when it consumes no lots.
 BASIS_TRANSFER_IN_EVENT_ID: Final = 'basis_transfer_in_event_id'
+# Stored on the first spend-list entry for a taxable spend when a dust shortfall was treated as
+# tax-free by the engine (all matched lots were tax-free and shortfall <= dust threshold).
+UNCOVERED_TAXABLE: Final = 'uncovered_taxable'
 # Stored on ETH2 withdrawal rows when a single event combines validator principal transfer and
 # excess staking reward so downstream surfaces preserve both components without re-deriving them.
 ETH2_PRINCIPAL_AMOUNT: Final = 'eth2_principal_amount'

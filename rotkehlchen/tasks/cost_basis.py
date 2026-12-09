@@ -29,7 +29,10 @@ from rotkehlchen.accounting.cost_basis.lots import (
     COUNTS_COST_BASIS,
     COUNTS_ENTIRE_AMOUNT_SPEND,
     ETH2_PRINCIPAL_AMOUNT,
+    ETH2_PRINCIPAL_BASIS,
+    ETH2_PRINCIPAL_LOT_IDS,
     SWAP_OUT_EVENT_ID,
+    UNCOVERED_TAXABLE,
     BasisSource,
     BucketLots,
     ConsumedLot,
@@ -715,7 +718,10 @@ class _CostBasisPass:
             counts_cost_basis: bool | None = None,
             counts_entire_amount_spend: bool | None = None,
             basis_transfer_in_event_id: int | None = None,
+            uncovered_taxable: bool | None = None,
             eth2_principal_amount: FVal | None = None,
+            eth2_principal_basis: FVal | None = None,
+            eth2_principal_lot_ids: Sequence[str] | None = None,
             eth2_receive_breakdown: Mapping[str, str | list[str]] | None = None,
     ) -> None:
         assert event.identifier is not None
@@ -735,7 +741,7 @@ class _CostBasisPass:
         elif lots_consumed is None:
             lots_json = None
         else:
-            spend_metadata: dict[str, int | bool | str | Sequence[int]] = {}
+            spend_metadata: dict[str, int | bool | str | Sequence[int] | Sequence[str]] = {}
             if swap_out_event_id is not None:
                 spend_metadata[SWAP_OUT_EVENT_ID] = swap_out_event_id
             if counts_cost_basis is not None:
@@ -744,8 +750,14 @@ class _CostBasisPass:
                 spend_metadata[COUNTS_ENTIRE_AMOUNT_SPEND] = counts_entire_amount_spend
             if basis_transfer_in_event_id is not None:
                 spend_metadata[BASIS_TRANSFER_IN_EVENT_ID] = basis_transfer_in_event_id
+            if uncovered_taxable is not None:
+                spend_metadata[UNCOVERED_TAXABLE] = uncovered_taxable
             if eth2_principal_amount is not None:
                 spend_metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal_amount)
+            if eth2_principal_basis is not None:
+                spend_metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal_basis)
+            if eth2_principal_lot_ids is not None:
+                spend_metadata[ETH2_PRINCIPAL_LOT_IDS] = list(eth2_principal_lot_ids)
             if basis_dependency_event_ids:
                 spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
@@ -1162,6 +1174,17 @@ class _CostBasisPass:
             ),
             counts_cost_basis=counts_cost_basis if is_taxable else None,
             counts_entire_amount_spend=count_entire_amount_spend if is_taxable else None,
+            uncovered_taxable=(
+                False
+                if (
+                    is_taxable and
+                    counts_cost_basis and
+                    result.uncovered_amount > ZERO and
+                    result.taxable_amount == ZERO and
+                    any(not entry.taxable for entry in result.consumed)
+                )
+                else None
+            ),
         )
 
     def _apply_fiat_event(

@@ -85,7 +85,10 @@ if TYPE_CHECKING:
                 acb_source_event_ids: Sequence[int] | None = None,
                 counts_cost_basis: bool | None = None,
                 counts_entire_amount_spend: bool | None = None,
+                uncovered_taxable: bool | None = None,
                 eth2_principal_amount: FVal | None = None,
+                eth2_principal_basis: FVal | None = None,
+                eth2_principal_lot_ids: Sequence[str] | None = None,
                 eth2_receive_breakdown: Mapping[str, str | list[str]] | None = None,
         ) -> None: ...
 
@@ -507,6 +510,7 @@ class Eth2StakingCostBasis:
             else:
                 serialized_lots = [entry.serialize() for entry in moved_and_drained]
 
+            transferred_lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
             self._host.add_row(
                 event=event,
                 bucket=eth2_row_bucket,
@@ -521,11 +525,20 @@ class Eth2StakingCostBasis:
                 acb_source_event_ids=acb_sources,
                 counts_cost_basis=True if taxable_loss else None,
                 counts_entire_amount_spend=True if taxable_loss else None,
-                eth2_principal_amount=(
-                    move_amount
-                    if loss_result is None and move_amount > ZERO and move_amount != event.amount
+                uncovered_taxable=(
+                    False
+                    if (
+                        taxable_loss and
+                        loss_result is not None and
+                        loss_result.uncovered_amount > ZERO and
+                        loss_result.taxable_amount == ZERO and
+                        any(not entry.taxable for entry in loss_result.consumed)
+                    )
                     else None
                 ),
+                eth2_principal_amount=move_amount if move_amount > ZERO else None,
+                eth2_principal_basis=transferred_basis if move_amount > ZERO else None,
+                eth2_principal_lot_ids=transferred_lot_ids if move_amount > ZERO else None,
             )
 
         if event.amount > ZERO:

@@ -21,6 +21,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ETH2_REWARD_AMOUNT,
     ETH2_REWARD_BASIS_PER_UNIT,
     SWAP_OUT_EVENT_ID,
+    UNCOVERED_TAXABLE,
     BasisSource,
     CostBasisDirection,
 )
@@ -46,6 +47,7 @@ from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
+from rotkehlchen.history.events.structures.auto_notes import AUTO_NOTES_SQL
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
@@ -148,6 +150,14 @@ _PRICING_DEPENDENCY_ISSUE_KINDS: Final = frozenset((
     IssueKind.INVALID_EVENT_AMOUNT.value,
 ))
 
+_RESOLVED_NOTES_SQL: Final = (
+    'COALESCE(history_events.notes, ('
+    f'SELECT {AUTO_NOTES_SQL} '
+    'FROM (SELECT history_events.*, history_events.identifier AS history_events_identifier '
+    'FROM history_events) AS auto_notes_src '
+    'WHERE auto_notes_src.identifier = cost_basis.event_identifier'
+    '))'
+)
 _FULL_COST_BASIS_COLUMNS: Final = (
     'cost_basis.event_identifier, history_events.group_identifier, '
     'cost_basis.timestamp, history_events.entry_type, history_events.type, '
@@ -157,7 +167,7 @@ _FULL_COST_BASIS_COLUMNS: Final = (
     'cost_basis.basis_per_unit, cost_basis.basis_source, cost_basis.lots_consumed_json, '
     'cost_basis.proceeds, cost_basis.realized_pnl, cost_basis.taxfree_pnl, '
     'cost_basis.basis_removed, cost_basis.is_taxable, cost_basis.method, '
-    'chain_events_info.tx_ref, history_events.extra_data, history_events.notes, cost_basis.id'
+    f'chain_events_info.tx_ref, history_events.extra_data, {_RESOLVED_NOTES_SQL}, cost_basis.id'
 )
 _SUMMARY_COST_BASIS_COLUMNS: Final = (
     'cost_basis.event_identifier, cost_basis.location, '
@@ -214,7 +224,10 @@ class CostBasisEventRow(NamedTuple):
     counts_entire_amount_spend: bool | None = None
     acb_source_event_ids: tuple[int, ...] | None = None
     basis_transfer_in_event_id: int | None = None
+    uncovered_taxable: bool | None = None
     eth2_principal_amount: FVal | None = None
+    eth2_principal_basis: FVal | None = None
+    eth2_principal_lot_ids: tuple[str, ...] | None = None
     eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None
 
 
@@ -263,12 +276,15 @@ class _SpendMetadata(NamedTuple):
     counts_cost_basis: bool | None
     counts_entire_amount_spend: bool | None
     basis_transfer_in_event_id: int | None
+    uncovered_taxable: bool | None
     eth2_principal_amount: FVal | None
+    eth2_principal_basis: FVal | None
+    eth2_principal_lot_ids: tuple[str, ...] | None
 
 
 def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
     if not raw_json or not (lots := json.loads(raw_json)):
-        return _SpendMetadata([], None, (), None, None, None, None)
+        return _SpendMetadata([], None, (), None, None, None, None, None, None, None)
 
     first = lots[0]
     swap_out_event_id = _extract_int_field(first, SWAP_OUT_EVENT_ID)
@@ -276,14 +292,24 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
     counts_cost_basis = _extract_bool_field(first, COUNTS_COST_BASIS)
     counts_entire_amount_spend = _extract_bool_field(first, COUNTS_ENTIRE_AMOUNT_SPEND)
     basis_transfer_in_event_id = _extract_int_field(first, BASIS_TRANSFER_IN_EVENT_ID)
+    uncovered_taxable = _extract_bool_field(first, UNCOVERED_TAXABLE)
     eth2_principal_amount = _extract_fval_field(first, ETH2_PRINCIPAL_AMOUNT)
+    eth2_principal_basis = _extract_fval_field(first, ETH2_PRINCIPAL_BASIS)
+    raw_eth2_lot_ids = first.get(ETH2_PRINCIPAL_LOT_IDS)
+    eth2_principal_lot_ids = (
+        tuple(str(lid) for lid in raw_eth2_lot_ids)
+        if isinstance(raw_eth2_lot_ids, list) else None
+    )
     if 'lot_id' not in first and 'uncovered_amount' not in first and (
         swap_out_event_id is not None or
         BASIS_DEPENDENCY_EVENT_IDS in first or
         counts_cost_basis is not None or
         counts_entire_amount_spend is not None or
         basis_transfer_in_event_id is not None or
-        eth2_principal_amount is not None
+        uncovered_taxable is not None or
+        eth2_principal_amount is not None or
+        eth2_principal_basis is not None or
+        eth2_principal_lot_ids is not None
     ):
         lots = lots[1:]
     return _SpendMetadata(
@@ -293,7 +319,10 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
         counts_cost_basis,
         counts_entire_amount_spend,
         basis_transfer_in_event_id,
+        uncovered_taxable,
         eth2_principal_amount,
+        eth2_principal_basis,
+        eth2_principal_lot_ids,
     )
 
 
@@ -390,7 +419,10 @@ def iter_cost_basis_event_rows(
                 counts_cost_basis,
                 counts_entire_amount_spend,
                 basis_transfer_in_event_id,
+                uncovered_taxable,
                 eth2_principal_amount,
+                eth2_principal_basis,
+                eth2_principal_lot_ids,
             ) = _parse_spend_lots(raw[16])
             acb_source_event_ids = None
             eth2_receive_breakdown = None
@@ -400,8 +432,11 @@ def iter_cost_basis_event_rows(
                 counts_cost_basis,
                 counts_entire_amount_spend,
                 basis_transfer_in_event_id,
+                uncovered_taxable,
                 eth2_principal_amount,
-            ) = [], None, None, None, None
+                eth2_principal_basis,
+                eth2_principal_lot_ids,
+            ) = [], None, None, None, None, None, None, None
             (
                 basis_dependency_event_ids,
                 swap_out_event_id,
@@ -442,7 +477,10 @@ def iter_cost_basis_event_rows(
             counts_entire_amount_spend=counts_entire_amount_spend,
             acb_source_event_ids=acb_source_event_ids,
             basis_transfer_in_event_id=basis_transfer_in_event_id,
+            uncovered_taxable=uncovered_taxable,
             eth2_principal_amount=eth2_principal_amount,
+            eth2_principal_basis=eth2_principal_basis,
+            eth2_principal_lot_ids=eth2_principal_lot_ids,
             eth2_receive_breakdown=eth2_receive_breakdown,
         )
 
@@ -533,6 +571,36 @@ def has_eth2_slashing_principal_spend(
         is_taxable == 1 and
         amount > ZERO
     )
+
+
+def get_eth2_nontaxable_slashing_loss(
+        entry_type: HistoryBaseEntryType,
+        direction: str,
+        is_taxable: int,
+        lots_consumed: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], FVal]:
+    """Return `(loss_lots, total_loss_amount)` for a non-taxable ETH2 slashing spend row."""
+    if (
+        entry_type != HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT or
+        direction != CostBasisDirection.SPEND.value or
+        is_taxable != 0
+    ):
+        return [], ZERO
+
+    loss_lots = [
+        dict(lot) for lot in lots_consumed
+        if lot.get('moved') is False and 'lot_id' in lot
+    ]
+    covered_amount = sum((FVal(lot['amount_consumed']) for lot in loss_lots), start=ZERO)
+    uncovered_amount = sum(
+        (
+            FVal(lot['uncovered_amount'])
+            for lot in lots_consumed
+            if lot.get('moved') is False and 'uncovered_amount' in lot
+        ),
+        start=ZERO,
+    )
+    return loss_lots, covered_amount + uncovered_amount
 
 
 def classify_pnl_event_category(
@@ -1542,7 +1610,10 @@ class _SummaryAggregator:
                     counts_cost_basis,
                     _counts_entire_amount_spend,
                     basis_transfer_in_event_id,
+                    _uncovered_taxable,
                     _eth2_principal_amount,
+                    _eth2_principal_basis,
+                    _eth2_principal_lot_ids,
                 ) = _parse_spend_lots(row.lots_consumed_or_json)
             if basis_dependency_event_ids:
                 self.issue_scope.pricing_dependency_event_ids.update(basis_dependency_event_ids)
@@ -1611,13 +1682,24 @@ class _SummaryAggregator:
         )
 
         if is_acquisition_or_transfer_row(row.is_taxable):
+            _, nontaxable_slash_loss = get_eth2_nontaxable_slashing_loss(
+                entry_type=row.entry_type,
+                direction=row.direction,
+                is_taxable=row.is_taxable,
+                lots_consumed=consumed_lots,
+            )
+            has_eth2_nontaxable_slashing_split = (
+                nontaxable_slash_loss > ZERO and _to_fval(row.amount_or_raw) > ZERO
+            )
             self._process_non_taxable_row(
                 row=row,
                 rule_info=rule_info,
                 is_paired_swap_receive=is_paired_swap_receive,
                 is_paired_swap_fee=is_paired_swap_fee,
                 is_paired_basis_transfer_spend=is_paired_basis_transfer_spend,
-                has_eth2_principal_receive=has_eth2_principal_receive,
+                has_eth2_split_rows=(
+                    has_eth2_principal_receive or has_eth2_nontaxable_slashing_split
+                ),
             )
             return
 
@@ -1641,9 +1723,9 @@ class _SummaryAggregator:
             is_paired_swap_receive: bool,
             is_paired_swap_fee: bool,
             is_paired_basis_transfer_spend: bool,
-            has_eth2_principal_receive: bool = False,
+            has_eth2_split_rows: bool = False,
     ) -> None:
-        self.acquisitions_and_transfers_count += 2 if has_eth2_principal_receive else 1
+        self.acquisitions_and_transfers_count += 2 if has_eth2_split_rows else 1
         if not self._can_attribute_rule(row):
             return
 
