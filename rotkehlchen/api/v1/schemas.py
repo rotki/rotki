@@ -889,6 +889,11 @@ class HistoryEventFilterSchema(
         else:
             filter_query = HistoryEventFilterQuery.make(**common_arguments)
 
+        # Second-precision `to_timestamp` on history/PnL API queries includes the full ending
+        # second so History Events drill-downs match PnL report periods without altering internal
+        # historical balance queries.
+        filter_query.timestamp_filter.inclusive_end_second = True
+
         return self.generate_fields_post_validation(data) | {
             'filter_query': filter_query,
         }

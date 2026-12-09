@@ -89,6 +89,9 @@ if TYPE_CHECKING:
                 eth2_principal_amount: FVal | None = None,
                 eth2_principal_basis: FVal | None = None,
                 eth2_principal_lot_ids: Sequence[str] | None = None,
+                eth2_cleanup_amount: FVal | None = None,
+                eth2_cleanup_basis: FVal | None = None,
+                eth2_cleanup_lot_ids: Sequence[str] | None = None,
                 eth2_receive_breakdown: Mapping[str, str | list[str]] | None = None,
         ) -> None: ...
 
@@ -133,8 +136,6 @@ if TYPE_CHECKING:
                 timestamp: Timestamp,
                 is_stale: bool,
                 swap_basis: tuple[FVal, BasisSource] | None = None,
-                *,
-                use_stored_basis: bool = True,
         ) -> tuple[FVal, BasisSource]: ...
 
         @staticmethod
@@ -430,14 +431,10 @@ class Eth2StakingCostBasis:
         excess_basis = ZERO
         excess_basis_source = BasisSource.TRANSFER_IN
         if excess_eth > ZERO:
-            # A mixed principal+excess exit writes a blended basis_per_unit on its single RECEIVE
-            # row, so incremental replay must not feed that blended value back as the excess lot's
-            # basis; only pure-excess exits store an unblended basis_per_unit.
             excess_basis, excess_basis_source = self._host.resolve_receive_basis(
                 event=event,
                 timestamp=timestamp,
                 is_stale=is_stale,
-                use_stored_basis=move_amount == ZERO,
             )
             lot_id = str(event.identifier)
             self._host.lots.obtain(
@@ -511,6 +508,14 @@ class Eth2StakingCostBasis:
                 serialized_lots = [entry.serialize() for entry in moved_and_drained]
 
             transferred_lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
+            drained_amount = (
+                sum((entry.amount for entry in drained.consumed), start=ZERO)
+                if drained is not None else ZERO
+            )
+            drained_lot_ids = (
+                list(dict.fromkeys(entry.lot.lot_id for entry in drained.consumed))
+                if drained is not None else []
+            )
             self._host.add_row(
                 event=event,
                 bucket=eth2_row_bucket,
@@ -539,6 +544,12 @@ class Eth2StakingCostBasis:
                 eth2_principal_amount=move_amount if move_amount > ZERO else None,
                 eth2_principal_basis=transferred_basis if move_amount > ZERO else None,
                 eth2_principal_lot_ids=transferred_lot_ids if move_amount > ZERO else None,
+                eth2_cleanup_amount=drained_amount if drained_amount > ZERO else None,
+                eth2_cleanup_basis=(
+                    drained.basis_removed
+                    if drained is not None and drained_amount > ZERO else None
+                ),
+                eth2_cleanup_lot_ids=drained_lot_ids if drained_amount > ZERO else None,
             )
 
         if event.amount > ZERO:

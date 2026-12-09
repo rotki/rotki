@@ -28,9 +28,13 @@ from rotkehlchen.accounting.cost_basis.lots import (
     BASIS_TRANSFER_IN_EVENT_ID,
     COUNTS_COST_BASIS,
     COUNTS_ENTIRE_AMOUNT_SPEND,
+    ETH2_CLEANUP_AMOUNT,
+    ETH2_CLEANUP_BASIS,
+    ETH2_CLEANUP_LOT_IDS,
     ETH2_PRINCIPAL_AMOUNT,
     ETH2_PRINCIPAL_BASIS,
     ETH2_PRINCIPAL_LOT_IDS,
+    ETH2_REWARD_BASIS_PER_UNIT,
     SWAP_OUT_EVENT_ID,
     UNCOVERED_TAXABLE,
     BasisSource,
@@ -320,7 +324,7 @@ class _CostBasisPass:
             settings: DBSettings,
             rules: _Rules,
             from_ts: TimestampMS | None,
-            stored_basis: dict[int, FVal],
+            stored_basis: dict[int, tuple[FVal, BasisSource]],
             tracked_eth_accounts: set[str] | None = None,
             validator_types: dict[int, ValidatorType] | None = None,
             ignored_asset_ids: set[str] | None = None,
@@ -722,6 +726,9 @@ class _CostBasisPass:
             eth2_principal_amount: FVal | None = None,
             eth2_principal_basis: FVal | None = None,
             eth2_principal_lot_ids: Sequence[str] | None = None,
+            eth2_cleanup_amount: FVal | None = None,
+            eth2_cleanup_basis: FVal | None = None,
+            eth2_cleanup_lot_ids: Sequence[str] | None = None,
             eth2_receive_breakdown: Mapping[str, str | list[str]] | None = None,
     ) -> None:
         assert event.identifier is not None
@@ -758,6 +765,12 @@ class _CostBasisPass:
                 spend_metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal_basis)
             if eth2_principal_lot_ids is not None:
                 spend_metadata[ETH2_PRINCIPAL_LOT_IDS] = list(eth2_principal_lot_ids)
+            if eth2_cleanup_amount is not None:
+                spend_metadata[ETH2_CLEANUP_AMOUNT] = str(eth2_cleanup_amount)
+            if eth2_cleanup_basis is not None:
+                spend_metadata[ETH2_CLEANUP_BASIS] = str(eth2_cleanup_basis)
+            if eth2_cleanup_lot_ids is not None:
+                spend_metadata[ETH2_CLEANUP_LOT_IDS] = list(eth2_cleanup_lot_ids)
             if basis_dependency_event_ids:
                 spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
@@ -955,17 +968,14 @@ class _CostBasisPass:
             timestamp: Timestamp,
             is_stale: bool,
             swap_basis: tuple[FVal, BasisSource] | None = None,
-            *,
-            use_stored_basis: bool = True,
     ) -> tuple[FVal, BasisSource]:
         """Resolve per-unit basis and source for an incoming lot."""
         assert event.identifier is not None
         if (
             not is_stale and
-            use_stored_basis and
             (stored := self.stored_basis.get(event.identifier)) is not None
         ):
-            return stored, BasisSource.PRICE_ORACLE
+            return stored
         if swap_basis is not None:
             return swap_basis
         if (price := self.get_price(asset=event.asset, timestamp=timestamp)) is not None:
@@ -2713,20 +2723,30 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
 
             cost_basis_pass.from_ts = from_ts
 
-            cost_basis_pass.stored_basis = {
-                event_identifier: FVal(basis_per_unit)
-                for event_identifier, basis_per_unit in cursor.execute(
-                    'SELECT event_identifier, basis_per_unit FROM event_cost_basis '
-                    'WHERE direction = ? AND basis_source != ? AND timestamp >= ? '
-                    'AND timestamp < ?',
-                    (
-                        CostBasisDirection.RECEIVE.value,
-                        BasisSource.TRANSFER_IN.value,
-                        start_ts,
-                        from_ts,
-                    ),
-                )
-            }
+            stored_basis: dict[int, tuple[FVal, BasisSource]] = {}
+            for event_identifier, basis_per_unit, raw_basis_source, raw_lots_json in cursor.execute(  # noqa: E501
+                'SELECT event_identifier, basis_per_unit, basis_source, lots_consumed_json '
+                'FROM event_cost_basis '
+                'WHERE direction = ? AND basis_source != ? AND timestamp >= ? '
+                'AND timestamp < ?',
+                (
+                    CostBasisDirection.RECEIVE.value,
+                    BasisSource.TRANSFER_IN.value,
+                    start_ts,
+                    from_ts,
+                ),
+            ):
+                basis_source = BasisSource(raw_basis_source)
+                basis = FVal(basis_per_unit)
+                if (
+                    raw_lots_json and
+                    isinstance(metadata := json.loads(raw_lots_json), dict) and
+                    isinstance(raw_reward_basis := metadata.get(ETH2_REWARD_BASIS_PER_UNIT), str) and  # noqa: E501
+                    raw_reward_basis != ''
+                ):
+                    basis = FVal(raw_reward_basis)
+                stored_basis[event_identifier] = (basis, basis_source)
+            cost_basis_pass.stored_basis = stored_basis
 
         events_db = DBHistoryEvents(database)
         event_filter = HistoryEventFilterQuery.make(

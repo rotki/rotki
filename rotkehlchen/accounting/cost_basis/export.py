@@ -10,8 +10,8 @@ CSV contract:
   `'missing_lot'` when no acquisition lot covered that portion).
 - Reconciliation policy:
   - In `pnl_events.csv`, `basis_consumed_{ccy}` is the inventory lot basis removed (matching
-    `summary.csv` `cost_basis_{ccy}`), `cost_basis_{ccy}` is the portion actually deducted in PnL
-    (`'0'` for expense-only spends where `count_cost_basis_pnl=False`, matching
+    `summary.csv` `basis_consumed_{ccy}`), `cost_basis_{ccy}` is the portion actually deducted in
+    PnL (`'0'` for expense-only spends where `count_cost_basis_pnl=False`, matching
     `lot_disposals.csv` `cost_basis_{ccy}`), and `expense_{ccy}` is the full-spend deduction.
   - Across `lot_disposals.csv` rows for a disposal, column sums equal the materialized
     `pnl_events.csv` row identically (`==`) for `amount_disposed`, `proceeds_{ccy}`,
@@ -1188,6 +1188,29 @@ def _make_eth2_nontaxable_loss_spend_row(
     )
 
 
+def _make_eth2_cleanup_spend_row(
+        ctx: _ExportContext,
+        row: CostBasisEventRow,
+) -> tuple[str, ...]:
+    assert row.eth2_cleanup_amount is not None
+    assert row.eth2_cleanup_basis is not None
+    cleanup_amount = row.eth2_cleanup_amount
+    cleanup_basis = row.eth2_cleanup_basis
+    basis_unit_str = str(cleanup_basis / cleanup_amount) if cleanup_amount > ZERO else ''
+    lot_ids = ','.join(row.eth2_cleanup_lot_ids) if row.eth2_cleanup_lot_ids else ''
+    leading, middle, trailing = ctx.common_event_parts(row, amount=cleanup_amount)
+    return (
+        *leading,
+        *middle,
+        basis_unit_str,
+        str(cleanup_basis),
+        '',
+        _sanitize_csv_text(lot_ids),
+        BUILTIN_RULE_LABEL,
+        *trailing,
+    )
+
+
 def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
     for row in ctx.rows:
         if not is_acquisition_or_transfer_row(row.is_taxable):
@@ -1198,15 +1221,23 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 row.eth2_receive_breakdown is not None
             ):
                 yield _make_eth2_principal_receive_row(ctx, row)
-            elif has_eth2_slashing_principal_spend(
-                entry_type=row.entry_type,
-                direction=row.direction,
-                is_taxable=row.is_taxable,
-                amount=row.amount,
+            elif (
+                row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
+                row.direction == CostBasisDirection.SPEND.value
             ):
-                # A taxable slashing ETH2 exit also transfers the surviving principal from the
-                # validator to the wallet; emit the validator-side spend leg to reconcile balances.
-                yield _make_eth2_principal_spend_row(ctx, row)
+                if has_eth2_slashing_principal_spend(
+                    entry_type=row.entry_type,
+                    direction=row.direction,
+                    is_taxable=row.is_taxable,
+                    amount=row.amount,
+                ):
+                    # A taxable slashing ETH2 exit also transfers the surviving principal from the
+                    # validator to the wallet; emit the validator-side spend leg to reconcile
+                    # balances.
+                    yield _make_eth2_principal_spend_row(ctx, row)
+                if row.eth2_cleanup_amount is not None and row.eth2_cleanup_amount > ZERO:
+                    # Emit leftover validator balance drained on exit as a separate adjustment.
+                    yield _make_eth2_cleanup_spend_row(ctx, row)
             continue
 
         # A non-taxable mixed ETH2 exit also combines principal transfer-in + reward acquisition;
@@ -1233,6 +1264,7 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
             row.direction == CostBasisDirection.SPEND.value
         ):
+            has_cleanup = row.eth2_cleanup_amount is not None and row.eth2_cleanup_amount > ZERO
             loss_lots, loss_amount = get_eth2_nontaxable_slashing_loss(
                 entry_type=row.entry_type,
                 direction=row.direction,
@@ -1246,9 +1278,14 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 if principal_amount > ZERO:
                     yield _make_eth2_principal_spend_row(ctx, row)
                 yield _make_eth2_nontaxable_loss_spend_row(ctx, row, loss_lots, loss_amount)
+                if has_cleanup:
+                    yield _make_eth2_cleanup_spend_row(ctx, row)
                 continue
-            if row.eth2_principal_basis is not None:
-                yield _make_eth2_principal_spend_row(ctx, row)
+            if row.eth2_principal_basis is not None or has_cleanup:
+                if row.eth2_principal_basis is not None:
+                    yield _make_eth2_principal_spend_row(ctx, row)
+                if has_cleanup:
+                    yield _make_eth2_cleanup_spend_row(ctx, row)
                 continue
 
         effective_amount = (
@@ -1328,7 +1365,7 @@ _CSV_SPEC: Final[dict[
     PnlExportFile.SUMMARY: (
         (
             'section', 'key', 'label', 'events', 'unpriced_events',
-            'proceeds_{ccy}', 'cost_basis_{ccy}',
+            'proceeds_{ccy}', 'basis_consumed_{ccy}',
             'taxable_pnl_{ccy}', 'taxfree_pnl_{ccy}', 'total_pnl_{ccy}',
         ),
         _iter_summary_rows,

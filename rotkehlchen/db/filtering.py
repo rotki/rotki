@@ -1244,7 +1244,6 @@ class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWith
             from_ts=from_ts,
             to_ts=to_ts,
             scaling_factor=FVal(1000),  # these timestamps are in MS
-            inclusive_end_second=True,
         )
         if exclude_fully_ignored_groups is True:
             filters.append(DBFullyIgnoredGroupsFilter(
