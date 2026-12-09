@@ -1056,7 +1056,7 @@ def test_sync_events_repeated_calendar_deletion_is_bounded(google_calendar_api, 
 
 
 def test_sync_events_concurrent_404_creates_single_replacement_calendar(database):
-    """Two concurrent syncs listing a deleted calendar serialize recovery and create only one."""
+    """Two concurrent syncs on a deleted calendar serialize, create one calendar, and avoid duplicate inserts."""  # noqa: E501
     _store_credentials(database, user_email='user@example.com', calendar_id='stale_cal')
     api_one = GoogleCalendarAPI(database)
     api_two = GoogleCalendarAPI(database)
@@ -1064,28 +1064,48 @@ def test_sync_events_concurrent_404_creates_single_replacement_calendar(database
     timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
     events = [_calendar_entry(1, 'Shared Event', timestamp)]
 
-    both_listed = threading.Barrier(2)
+    first_sync_in_flight = threading.Event()
     create_calls = 0
-    create_lock = threading.Lock()
+    insert_calls = 0
+    update_calls = 0
+    stored_events: list[dict] = []
+    state_lock = threading.Lock()
 
-    def handler(method, url, **_kwargs):
-        nonlocal create_calls
+    def handler(method, url, **kwargs):
+        nonlocal create_calls, insert_calls, update_calls
         if method == 'GET' and url == _events_url('stale_cal'):
-            both_listed.wait(timeout=5)
+            first_sync_in_flight.set()
             return _calendar_response(status_code=404, text='Not Found')
         if method == 'POST' and url == f'{GOOGLE_CALENDAR_API_BASE}/calendars':
-            with create_lock:
+            with state_lock:
                 create_calls += 1
             return _calendar_response(json_data={'id': 'fresh_cal'})
+        if method == 'GET' and url == _events_url('fresh_cal'):
+            with state_lock:
+                return _calendar_response(json_data={'items': list(stored_events)})
         if method == 'POST' and url == _events_url('fresh_cal'):
+            with state_lock:
+                insert_calls += 1
+                event_body = kwargs['json']
+                stored_events.append({
+                    'id': f'event_{insert_calls}',
+                    'summary': event_body['summary'],
+                    'start': event_body['start'],
+                })
+            return _calendar_response(json_data={'id': f'event_{insert_calls}'})
+        if method == 'PUT' and url.startswith(f'{_events_url("fresh_cal")}/'):
+            with state_lock:
+                update_calls += 1
             return _calendar_response(json_data={})
         raise AssertionError(f'Unexpected calendar request: {method} {url}')
 
     results: list[dict] = []
     errors: list[BaseException] = []
 
-    def run_sync(api: GoogleCalendarAPI) -> None:
+    def run_sync(api: GoogleCalendarAPI, wait_for_first: bool = False) -> None:
         try:
+            if wait_for_first:
+                assert first_sync_in_flight.wait(timeout=5)
             results.append(api.sync_events(events))
         except BaseException as exc:
             errors.append(exc)
@@ -1096,17 +1116,138 @@ def test_sync_events_concurrent_404_creates_single_replacement_calendar(database
         patch.object(api_two._session, 'request', side_effect=handler),
     ):
         t1 = threading.Thread(target=run_sync, args=(api_one,))
-        t2 = threading.Thread(target=run_sync, args=(api_two,))
+        t2 = threading.Thread(target=run_sync, args=(api_two, True))
         t1.start()
         t2.start()
         t1.join(timeout=5)
         t2.join(timeout=5)
 
-    assert not errors
+    assert errors == []
     assert len(results) == 2
     assert create_calls == 1
+    assert insert_calls == 1
+    assert update_calls == 1
     assert all(r['calendar_id'] == 'fresh_cal' for r in results)
     assert _stored_credentials(database)['calendar_id'] == 'fresh_cal'
+
+
+@pytest.mark.parametrize('fail_during_write', [False, True])
+def test_sync_events_adopted_replacement_calendar_reconciles_existing_events(
+        google_calendar_api,
+        database,
+        fail_during_write,
+):
+    """Adopting a replacement calendar re-lists it so already-present events are updated, not duplicated."""  # noqa: E501
+    _store_credentials(database, user_email='user@example.com', calendar_id='stale_cal')
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    event_start_iso = datetime.datetime.fromtimestamp(timestamp, tz=datetime.UTC).isoformat()
+    events = [_calendar_entry(1, 'Shared Event', timestamp)]
+
+    def handler(method, url, **_kwargs):
+        if method == 'GET' and url == _events_url('stale_cal'):
+            if fail_during_write:
+                return _calendar_response(json_data={'items': []})
+            # Another sync already replaced the calendar and populated it
+            google_calendar_api._store_external_credentials(
+                'mock_token',
+                'mock_refresh_token',
+                'user@example.com',
+                calendar_id='fresh_cal',
+            )
+            return _calendar_response(status_code=404, text='Not Found')
+        if method == 'POST' and url == _events_url('stale_cal'):
+            google_calendar_api._store_external_credentials(
+                'mock_token',
+                'mock_refresh_token',
+                'user@example.com',
+                calendar_id='fresh_cal',
+            )
+            return _calendar_response(status_code=404, text='Not Found')
+        if method == 'GET' and url == _events_url('fresh_cal'):
+            return _calendar_response(json_data={'items': [{
+                'id': 'existing_fresh_event',
+                'summary': 'Shared Event',
+                'start': {'dateTime': event_start_iso},
+            }]})
+        if method == 'PUT' and url == f'{_events_url("fresh_cal")}/existing_fresh_event':
+            return _calendar_response(json_data={})
+        raise AssertionError(f'Unexpected calendar request: {method} {url}')
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=handler,
+        ) as request_mock,
+    ):
+        result = google_calendar_api.sync_events(events)
+
+    assert result['calendar_id'] == 'fresh_cal'
+    assert result['events_processed'] == 1
+    assert result['events_created'] == 0
+    assert result['events_updated'] == 1
+    assert 'errors' not in result
+    post_calls = [
+        c for c in request_mock.call_args_list
+        if c.kwargs['method'] == 'POST' and c.kwargs['url'] == _events_url('fresh_cal')
+    ]
+    assert post_calls == []
+
+
+def test_calendar_request_uses_single_credential_snapshot_when_account_switches(
+        google_calendar_api,
+        database,
+):
+    """_calendar_request must authorize from the same DB snapshot it validated."""
+    _store_credentials(
+        database,
+        token='old_token',
+        refresh_token='old_refresh',
+        user_email='old@example.com',
+        calendar_id='old_cal',
+    )
+    real_load = google_calendar_api._load_external_credentials
+    load_count = 0
+
+    def load_then_switch():
+        nonlocal load_count
+        load_count += 1
+        data = real_load()
+        if load_count == 1:
+            # Simulate user reconnecting a different account right after the snapshot is read
+            google_calendar_api._store_external_credentials(
+                'new_token',
+                'new_refresh',
+                'new@example.com',
+            )
+        return data
+
+    def make_creds(*, token, refresh_token, scopes):
+        return _create_mock_credentials(
+            token=token,
+            refresh_token=refresh_token,
+            scopes=scopes,
+        )
+
+    with (
+        patch.object(google_calendar_api, '_load_external_credentials', side_effect=load_then_switch),  # noqa: E501
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', side_effect=make_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            return_value=_calendar_response(json_data={'id': 'cal'}),
+        ) as request_mock,
+    ):
+        google_calendar_api._calendar_request(
+            'POST',
+            '/calendars',
+            expected_connection=('old_refresh', 'old@example.com'),
+        )
+
+    assert load_count == 1
+    assert request_mock.call_args.kwargs['auth'] == _BearerAuth('old_token')
 
 
 def test_sync_events_404_aborts_if_account_changed_in_flight(google_calendar_api, database):
