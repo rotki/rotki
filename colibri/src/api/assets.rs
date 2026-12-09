@@ -1,22 +1,25 @@
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{extract::Json, extract::State, http::StatusCode, response::IntoResponse};
 use rusqlite::types::Value;
 use serde::Serialize;
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use strsim::levenshtein;
 
 use crate::api::schemas::assets::{
-    AssetsIdentifier, AssetsLevenshteinSearch, NftHandling, SpamPredictionsRequest,
+    AssetsAllRequest, AssetsIdentifier, AssetsLevenshteinSearch, IgnoredAssetsHandling,
+    NftHandling, SpamPredictionsRequest,
 };
 use crate::api::utils::ApiResponse;
 use crate::api::AppState;
+use crate::blockchain::utils::{is_valid_solana_address, to_checksum_address};
 use crate::blockchain::SupportedBlockchain;
 use crate::database::sql_utils::escape_like_pattern;
 use crate::database::user_db::{NftData, ReceiptContextRequest};
 use crate::globaldb::{AssetMappings, CollectionInfo};
 use crate::spam_detection::{predict_spam, SpamPrediction, SpamRecord};
-use crate::types::{AssetType, ChainID};
+use crate::types::{AssetType, ChainID, TokenKind};
 
 /// Maximum number of tokens accepted in one spam prediction request.
 const MAX_SPAM_PREDICTION_BATCH_SIZE: usize = 100;
@@ -753,6 +756,512 @@ pub async fn get_spam_predictions(
         }),
     )
         .into_response()
+}
+
+#[derive(Serialize)]
+pub struct AssetsAllResponse {
+    pub entries: Vec<JsonValue>,
+    pub entries_found: usize,
+    pub entries_total: usize,
+    pub entries_limit: i32,
+}
+
+fn bad_assets_all_request(message: impl Into<String>) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiResponse::<AssetsAllResponse> {
+            result: None,
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+fn is_valid_order_by_attribute(attribute: &str) -> bool {
+    let mut chars = attribute.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+fn tokenid_to_collectible_id(identifier: &str) -> Option<&str> {
+    if !identifier.contains("erc721") {
+        return None;
+    }
+    let parts: Vec<&str> = identifier.split('/').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some(parts[2])
+}
+
+struct RawAllAssetRow {
+    identifier: String,
+    asset_type_db: String,
+    address: Option<String>,
+    decimals: Option<i64>,
+    name: Option<String>,
+    symbol: Option<String>,
+    started: Option<i64>,
+    forked: Option<String>,
+    swapped_for: Option<String>,
+    coingecko: Option<String>,
+    cryptocompare: Option<String>,
+    protocol: Option<String>,
+    chain: Option<u32>,
+    token_kind: Option<String>,
+    notes: Option<String>,
+    custom_asset_type: Option<String>,
+}
+
+pub async fn query_all_assets(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AssetsAllRequest>,
+) -> impl IntoResponse {
+    match (&payload.order_by_attributes, &payload.ascending) {
+        (Some(_), None) | (None, Some(_)) => {
+            return bad_assets_all_request(
+                "order_by_attributes and ascending have to be both null or have a value",
+            );
+        }
+        (Some(attrs), Some(asc)) => {
+            if attrs.len() != asc.len() {
+                return bad_assets_all_request(
+                    "order_by_attributes and ascending don't have the same length",
+                );
+            }
+            if attrs.len() > 1 {
+                return bad_assets_all_request("Multiple fields ordering is not allowed.");
+            }
+            for attr in attrs {
+                if !is_valid_order_by_attribute(attr) {
+                    return bad_assets_all_request(format!(
+                        "Unsupported value {attr} for order_by_attributes"
+                    ));
+                }
+            }
+        }
+        (None, None) => {}
+    }
+
+    let asset_type = match payload.asset_type.as_deref() {
+        Some(raw) => match AssetType::from_name(raw) {
+            Some(at) => Some(at),
+            None => return bad_assets_all_request(format!("Invalid asset_type: {raw}")),
+        },
+        None => None,
+    };
+
+    if let Some(ref flag) = payload.asset_flag {
+        if flag != "rebasing" {
+            return bad_assets_all_request(format!("Invalid asset_flag: {flag}"));
+        }
+    }
+
+    let chain_id = match payload.evm_chain.as_deref() {
+        Some(raw) => match ChainID::from_name(raw) {
+            Some(c) => Some(c),
+            None => return bad_assets_all_request(format!("Invalid evm_chain: {raw}")),
+        },
+        None => None,
+    };
+
+    if chain_id.is_some() && !matches!(asset_type, None | Some(AssetType::EvmToken)) {
+        return bad_assets_all_request(
+            "Filtering by evm_chain is only supported for evm tokens",
+        );
+    }
+
+    let normalized_address = match payload.address.as_deref() {
+        Some(addr) => {
+            if is_hyperliquid_token_address(addr) {
+                Some(addr.to_ascii_lowercase())
+            } else if is_valid_solana_address(addr) {
+                Some(addr.to_string())
+            } else if let Some(checksummed) = to_checksum_address(addr) {
+                Some(checksummed)
+            } else {
+                return bad_assets_all_request(format!(
+                    "Given value {addr} is not a valid EVM, Solana, or Hyperliquid Core token address"
+                ));
+            }
+        }
+        None => None,
+    };
+
+    let ignored_assets: HashSet<String> = if payload.ignored_assets_handling == IgnoredAssetsHandling::None {
+        HashSet::new()
+    } else {
+        let userdb = state.userdb.read().await;
+        userdb
+            .get_ignored_assets(false)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    };
+
+    let order_col = payload
+        .order_by_attributes
+        .as_ref()
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("name");
+    let order_dir = if payload
+        .ascending
+        .as_ref()
+        .and_then(|v| v.first())
+        .copied()
+        .unwrap_or(true)
+    {
+        "ASC"
+    } else {
+        "DESC"
+    };
+
+    let mut conditions: Vec<String> = Vec::new();
+    let mut bindings: Vec<Value> = Vec::new();
+    let mut join_clause = String::new();
+
+    if let Some(ref flag) = payload.asset_flag {
+        join_clause = "INNER JOIN asset_flags AS AF USING(identifier) ".to_string();
+        conditions.push("AF.flag = ?".to_string());
+        bindings.push(Value::Text(flag.clone()));
+    }
+    if let Some(ref name) = payload.name {
+        conditions.push("name LIKE ? ESCAPE '\\'".to_string());
+        bindings.push(Value::Text(format!("%{}%", escape_like_pattern(name))));
+    }
+    if let Some(ref symbol) = payload.symbol {
+        conditions.push("symbol LIKE ? ESCAPE '\\'".to_string());
+        bindings.push(Value::Text(format!("%{}%", escape_like_pattern(symbol))));
+    }
+    if let Some(at) = asset_type {
+        conditions.push("type = ?".to_string());
+        bindings.push(Value::Text(at.serialize_for_db()));
+    }
+    if let Some(ref ids) = payload.identifiers {
+        if ids.is_empty() {
+            conditions.push("1 = 0".to_string());
+        } else {
+            let placeholders = std::iter::repeat_n("?", ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            conditions.push(format!("identifier IN ({placeholders})"));
+            for id in ids {
+                bindings.push(Value::Text(id.clone()));
+            }
+        }
+    }
+    if payload.show_user_owned_assets_only {
+        conditions.push("identifier IN (SELECT asset_id FROM user_owned_assets)".to_string());
+    }
+    if let Some(cid) = chain_id {
+        conditions.push("chain = ?".to_string());
+        bindings.push(Value::Integer(cid as u32 as i64));
+    }
+    if let Some(ref addr) = normalized_address {
+        conditions.push("address = ?".to_string());
+        bindings.push(Value::Text(addr.clone()));
+    }
+    if payload.show_whitelisted_assets_only {
+        conditions.push(
+            "identifier IN (SELECT value FROM general_cache WHERE key='SPAM_ASSET_FALSE_POSITIVE')"
+                .to_string(),
+        );
+    }
+
+    let where_clause = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {} ", conditions.join(" AND "))
+    };
+
+    let parent_query = "
+        SELECT A.identifier AS identifier, A.type,
+        COALESCE(B.address, S.address, H.address) AS address,
+        COALESCE(B.decimals, S.decimals, H.decimals) AS decimals,
+        A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare,
+        COALESCE(B.protocol, S.protocol) AS protocol,
+        B.chain,
+        COALESCE(B.token_kind, S.token_kind) AS token_kind,
+        D.notes, D.type AS custom_asset_type
+        FROM assets as A
+        LEFT JOIN common_asset_details AS C ON C.identifier = A.identifier
+        LEFT JOIN evm_tokens as B ON B.identifier = A.identifier
+        LEFT JOIN custom_assets as D ON D.identifier = A.identifier
+        LEFT JOIN solana_tokens as S ON S.identifier = A.identifier
+        LEFT JOIN hyperliquid_tokens as H ON H.identifier = A.identifier
+    ";
+
+    let full_query = format!(
+        "SELECT * FROM ({parent_query}) {join_clause}{where_clause}ORDER BY {order_col} COLLATE NOCASE {order_dir}"
+    );
+
+    let db_result: Result<(Vec<JsonValue>, usize, usize), String> = (|| async {
+        let conn = state.globaldb.conn.lock().await;
+
+        let mut rebasing_ids: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT identifier FROM asset_flags WHERE flag='rebasing'")
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                rebasing_ids.insert(row.get::<_, String>(0).map_err(|e| e.to_string())?);
+            }
+        }
+
+        let entries_total: usize = conn
+            .query_row("SELECT COUNT(*) FROM assets", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .max(0) as usize;
+
+        let mut raw_rows: Vec<RawAllAssetRow> = Vec::new();
+        {
+            let mut stmt = conn.prepare(&full_query).map_err(|e| e.to_string())?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(bindings.iter()))
+                .map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                raw_rows.push(RawAllAssetRow {
+                    identifier: row.get(0).map_err(|e| e.to_string())?,
+                    asset_type_db: row.get(1).map_err(|e| e.to_string())?,
+                    address: row.get(2).map_err(|e| e.to_string())?,
+                    decimals: row.get(3).map_err(|e| e.to_string())?,
+                    name: row.get(4).map_err(|e| e.to_string())?,
+                    symbol: row.get(5).map_err(|e| e.to_string())?,
+                    started: row.get(6).map_err(|e| e.to_string())?,
+                    forked: row.get(7).map_err(|e| e.to_string())?,
+                    swapped_for: row.get(8).map_err(|e| e.to_string())?,
+                    coingecko: row.get(9).map_err(|e| e.to_string())?,
+                    cryptocompare: row.get(10).map_err(|e| e.to_string())?,
+                    protocol: row.get(11).map_err(|e| e.to_string())?,
+                    chain: row.get(12).map_err(|e| e.to_string())?,
+                    token_kind: row.get(13).map_err(|e| e.to_string())?,
+                    notes: row.get(14).map_err(|e| e.to_string())?,
+                    custom_asset_type: row.get(15).map_err(|e| e.to_string())?,
+                });
+            }
+        }
+
+        if let Some(term) = payload
+            .name
+            .as_deref()
+            .or(payload.symbol.as_deref())
+            .map(str::to_lowercase)
+        {
+            raw_rows.sort_by_key(|r| {
+                let name_l = r.name.as_deref().unwrap_or("").to_lowercase();
+                let symbol_l = r.symbol.as_deref().unwrap_or("").to_lowercase();
+                levenshtein(&term, &name_l).min(levenshtein(&term, &symbol_l))
+            });
+        }
+
+        let filtered_rows: Vec<RawAllAssetRow> = raw_rows
+            .into_iter()
+            .filter(|r| match payload.ignored_assets_handling {
+                IgnoredAssetsHandling::None => true,
+                IgnoredAssetsHandling::Exclude => !ignored_assets.contains(&r.identifier),
+                IgnoredAssetsHandling::ShowOnly => ignored_assets.contains(&r.identifier),
+            })
+            .collect();
+
+        let entries_found = filtered_rows.len();
+        let offset = payload.offset.unwrap_or(0);
+        let page_rows = filtered_rows
+            .into_iter()
+            .skip(offset)
+            .take(payload.limit.unwrap_or(usize::MAX));
+
+        let mut entries: Vec<JsonValue> = Vec::new();
+        let mut evm_identifiers: Vec<String> = Vec::new();
+        let mut evm_indices: HashMap<String, usize> = HashMap::new();
+
+        for row in page_rows {
+            let asset_type = AssetType::deserialize_from_db(&row.asset_type_db)?;
+            let mut map = JsonMap::new();
+            map.insert("identifier".to_string(), json!(row.identifier));
+            map.insert(
+                "is_rebasing".to_string(),
+                json!(rebasing_ids.contains(&row.identifier)),
+            );
+            map.insert("asset_type".to_string(), json!(asset_type.serialize()));
+            map.insert("name".to_string(), json!(row.name));
+
+            let insert_common = |m: &mut JsonMap<String, JsonValue>| {
+                m.insert("symbol".to_string(), json!(row.symbol));
+                m.insert("started".to_string(), json!(row.started));
+                m.insert("swapped_for".to_string(), json!(row.swapped_for));
+                m.insert("forked".to_string(), json!(row.forked));
+                m.insert("cryptocompare".to_string(), json!(row.cryptocompare));
+                m.insert("coingecko".to_string(), json!(row.coingecko));
+            };
+
+            match asset_type {
+                AssetType::Fiat => {
+                    map.insert("symbol".to_string(), json!(row.symbol));
+                    map.insert("started".to_string(), json!(row.started));
+                }
+                AssetType::EvmToken => {
+                    let chain_val = row
+                        .chain
+                        .ok_or_else(|| format!("Missing chain for EVM token {}", row.identifier))?;
+                    let evm_chain = ChainID::deserialize_from_db(chain_val)?.to_name();
+                    let kind_raw = row.token_kind.as_deref().ok_or_else(|| {
+                        format!("Missing token_kind for EVM token {}", row.identifier)
+                    })?;
+                    let token_kind = TokenKind::deserialize_evm_from_db(kind_raw)?;
+                    map.insert("address".to_string(), json!(row.address));
+                    map.insert("evm_chain".to_string(), json!(evm_chain));
+                    map.insert("token_kind".to_string(), json!(token_kind.serialize()));
+                    map.insert("decimals".to_string(), json!(row.decimals));
+                    map.insert("underlying_tokens".to_string(), JsonValue::Null);
+                    map.insert("protocol".to_string(), json!(row.protocol));
+                    insert_common(&mut map);
+                    if token_kind == TokenKind::Erc721 {
+                        map.insert(
+                            "collectible_id".to_string(),
+                            json!(tokenid_to_collectible_id(&row.identifier)),
+                        );
+                    }
+                    evm_indices.insert(row.identifier.clone(), entries.len());
+                    evm_identifiers.push(row.identifier);
+                }
+                AssetType::SolanaToken => {
+                    let kind_raw = row.token_kind.as_deref().ok_or_else(|| {
+                        format!("Missing token_kind for Solana token {}", row.identifier)
+                    })?;
+                    let token_kind = TokenKind::deserialize_solana_from_db(kind_raw)?;
+                    map.insert("protocol".to_string(), json!(row.protocol));
+                    map.insert("token_kind".to_string(), json!(token_kind.serialize()));
+                    map.insert("address".to_string(), json!(row.address));
+                    map.insert("decimals".to_string(), json!(row.decimals));
+                    insert_common(&mut map);
+                }
+                AssetType::HyperliquidToken => {
+                    map.insert("address".to_string(), json!(row.address));
+                    map.insert("decimals".to_string(), json!(row.decimals));
+                    insert_common(&mut map);
+                }
+                AssetType::CustomAsset => {
+                    map.insert("notes".to_string(), json!(row.notes));
+                    map.insert(
+                        "custom_asset_type".to_string(),
+                        json!(row.custom_asset_type),
+                    );
+                }
+                _ if asset_type.is_crypto_asset() => {
+                    insert_common(&mut map);
+                }
+                _ => {
+                    return Err(format!(
+                        "Unsupported AssetType {:?} found in the DB",
+                        asset_type
+                    ));
+                }
+            }
+
+            entries.push(JsonValue::Object(map));
+        }
+
+        if !evm_identifiers.is_empty() {
+            let mut underlying_map: HashMap<String, Vec<(String, TokenKind, f64)>> = HashMap::new();
+            for chunk in evm_identifiers.chunks(SQLITE_SAFE_VARIABLE_LIMIT) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let ut_query = format!(
+                    "SELECT parent_token_entry, address, token_kind, weight FROM \
+                     underlying_tokens_list LEFT JOIN evm_tokens ON \
+                     underlying_tokens_list.identifier=evm_tokens.identifier \
+                     WHERE parent_token_entry IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&ut_query).map_err(|e| e.to_string())?;
+                let mut rows = stmt
+                    .query(rusqlite::params_from_iter(chunk.iter()))
+                    .map_err(|e| e.to_string())?;
+                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    let parent: String = row.get(0).map_err(|e| e.to_string())?;
+                    let addr: String = row.get(1).map_err(|e| e.to_string())?;
+                    let kind_raw: String = row.get(2).map_err(|e| e.to_string())?;
+                    let weight_str: String = row.get(3).map_err(|e| e.to_string())?;
+                    let token_kind = TokenKind::deserialize_evm_from_db(&kind_raw)?;
+                    let weight: f64 = weight_str
+                        .parse()
+                        .map_err(|e| format!("Invalid underlying token weight {weight_str}: {e}"))?;
+                    underlying_map
+                        .entry(parent)
+                        .or_default()
+                        .push((addr, token_kind, weight));
+                }
+            }
+
+            for (parent, tokens) in underlying_map {
+                let last_idx = tokens.len().saturating_sub(1);
+                let mut weight_sum = 0.0_f64;
+                let mut serialized_tokens = Vec::with_capacity(tokens.len());
+                for (idx, (addr, token_kind, weight)) in tokens.into_iter().enumerate() {
+                    let normalized = if idx == last_idx {
+                        1.0 - weight_sum
+                    } else {
+                        weight
+                    };
+                    weight_sum += weight;
+                    let pct = normalized * 100.0;
+                    serialized_tokens.push(json!({
+                        "address": addr,
+                        "token_kind": token_kind.serialize(),
+                        "weight": pct.to_string(),
+                    }));
+                }
+                if let Some(&entry_idx) = evm_indices.get(&parent) {
+                    if let Some(obj) = entries[entry_idx].as_object_mut() {
+                        obj.insert(
+                            "underlying_tokens".to_string(),
+                            JsonValue::Array(serialized_tokens),
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok((entries, entries_found, entries_total))
+    })()
+    .await;
+
+    match db_result {
+        Ok((entries, entries_found, entries_total)) => (
+            StatusCode::OK,
+            Json(ApiResponse::<AssetsAllResponse> {
+                result: Some(AssetsAllResponse {
+                    entries,
+                    entries_found,
+                    entries_total,
+                    entries_limit: -1,
+                }),
+                message: "".to_string(),
+            }),
+        )
+            .into_response(),
+        Err(e) => {
+            log::error!("Failed to query all assets: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<AssetsAllResponse> {
+                    result: None,
+                    message: "Failed to query assets from database".to_string(),
+                }),
+            )
+                .into_response()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1637,5 +2146,219 @@ mod tests {
                 "expected real {real} not to be flagged: {prediction}"
             );
         }
+    }
+
+    async fn call_query_all(
+        state: Arc<AppState>,
+        payload: AssetsAllRequest,
+    ) -> (StatusCode, JsonValue) {
+        let response = query_all_assets(State(state), Json(payload))
+            .await
+            .into_response();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_query_all_assets_fiat_and_validation() {
+        let (state, _dirs) = create_test_state().await;
+
+        let (status, body) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                limit: Some(5),
+                offset: Some(0),
+                asset_type: Some("fiat".to_string()),
+                order_by_attributes: Some(vec!["name".to_string()]),
+                ascending: Some(vec![true]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = body["result"]["entries"].as_array().unwrap();
+        assert!(!entries.is_empty());
+        assert!(entries.len() <= 5);
+        assert_eq!(body["result"]["entries_limit"], -1);
+        for entry in entries {
+            assert_eq!(entry["asset_type"], "fiat");
+        }
+
+        // Invalid evm_chain + asset_type combination
+        let (status, _) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                asset_type: Some("fiat".to_string()),
+                evm_chain: Some("ethereum".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Mismatched order_by_attributes and ascending
+        let (status, _) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                order_by_attributes: Some(vec!["name".to_string()]),
+                ascending: None,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Invalid address
+        let (status, _) = call_query_all(
+            state,
+            AssetsAllRequest {
+                address: Some("not-an-address".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_query_all_assets_levenshtein_ranking_and_pagination() {
+        let (state, _dirs) = create_test_state().await;
+        {
+            let conn = state.globaldb.conn.lock().await;
+            for (id, name, symbol) in [
+                ("zztop-spam", "Asset Gamma", "MYZZTOPSPAM"),
+                ("zztop-coin", "Asset Beta", "ZZTOPCOIN"),
+                ("zztop-exact", "Asset Alpha", "ZZTOP"),
+            ] {
+                conn.execute(
+                    "INSERT INTO assets(identifier, type, name) VALUES(?, 'B', ?)",
+                    rusqlite::params![id, name],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO common_asset_details(identifier, symbol) VALUES(?, ?)",
+                    rusqlite::params![id, symbol],
+                )
+                .unwrap();
+            }
+        }
+
+        let (status, body) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                limit: Some(50),
+                offset: Some(0),
+                symbol: Some("zztop".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = body["result"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(body["result"]["entries_found"], 3);
+        assert_eq!(entries[0]["identifier"], "zztop-exact");
+        assert_eq!(entries[1]["identifier"], "zztop-coin");
+        assert_eq!(entries[2]["identifier"], "zztop-spam");
+
+        // Pagination stays contiguous under levenshtein ranking
+        let (_, page1) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                limit: Some(2),
+                offset: Some(0),
+                symbol: Some("zztop".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let (_, page2) = call_query_all(
+            state,
+            AssetsAllRequest {
+                limit: Some(2),
+                offset: Some(2),
+                symbol: Some("zztop".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(page1["result"]["entries_found"], 3);
+        assert_eq!(page1["result"]["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(page2["result"]["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["result"]["entries"][0]["identifier"], "zztop-spam");
+    }
+
+    #[tokio::test]
+    async fn test_query_all_assets_ignored_and_filters() {
+        let (state, _dirs) = create_test_state().await;
+        {
+            let conn = state.globaldb.conn.lock().await;
+            for (id, name, symbol) in [
+                ("ign-1", "Ignored One", "IGN1"),
+                ("ign-2", "Ignored Two", "IGN2"),
+            ] {
+                conn.execute(
+                    "INSERT INTO assets(identifier, type, name) VALUES(?, 'B', ?)",
+                    rusqlite::params![id, name],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO common_asset_details(identifier, symbol) VALUES(?, ?)",
+                    rusqlite::params![id, symbol],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO asset_flags(identifier, flag) VALUES('ign-1', 'rebasing')",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let userdb = state.userdb.read().await;
+            if let Some(client) = &userdb.client {
+                client
+                    .conn(|conn| {
+                        conn.execute(
+                            "INSERT INTO multisettings(name, value) VALUES('ignored_asset', 'ign-1')",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // Exclude ignored
+        let (status, body) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                identifiers: Some(vec!["ign-1".to_string(), "ign-2".to_string()]),
+                ignored_assets_handling: IgnoredAssetsHandling::Exclude,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries_found"], 1);
+        assert_eq!(body["result"]["entries"][0]["identifier"], "ign-2");
+
+        // Show only ignored + rebasing flag
+        let (status, body) = call_query_all(
+            state,
+            AssetsAllRequest {
+                identifiers: Some(vec!["ign-1".to_string(), "ign-2".to_string()]),
+                ignored_assets_handling: IgnoredAssetsHandling::ShowOnly,
+                asset_flag: Some("rebasing".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries_found"], 1);
+        assert_eq!(body["result"]["entries"][0]["identifier"], "ign-1");
+        assert_eq!(body["result"]["entries"][0]["is_rebasing"], true);
     }
 }

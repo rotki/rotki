@@ -1,4 +1,53 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+fn deserialize_empty_as_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.filter(|s| !s.is_empty()))
+}
+
+#[derive(Deserialize, Default, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnoredAssetsHandling {
+    #[default]
+    None,
+    Exclude,
+    ShowOnly,
+}
+
+#[derive(Deserialize, Default)]
+pub struct AssetsAllRequest {
+    #[serde(default, deserialize_with = "deserialize_empty_as_none")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_empty_as_none")]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub asset_type: Option<String>,
+    #[serde(default)]
+    pub asset_flag: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_empty_as_none")]
+    pub address: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_empty_as_none")]
+    pub evm_chain: Option<String>,
+    #[serde(default)]
+    pub ignored_assets_handling: IgnoredAssetsHandling,
+    #[serde(default)]
+    pub show_user_owned_assets_only: bool,
+    #[serde(default)]
+    pub show_whitelisted_assets_only: bool,
+    #[serde(default)]
+    pub identifiers: Option<Vec<String>>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub order_by_attributes: Option<Vec<String>>,
+    #[serde(default)]
+    pub ascending: Option<Vec<bool>>,
+}
 
 #[derive(Deserialize)]
 pub struct AssetsIdentifier {
