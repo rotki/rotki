@@ -51,6 +51,7 @@ describe('overallBalances', () => {
   const netWorthSelector = '[data-testid=overall-balances-net-worth] [data-testid=fiat-display]';
   const skeletonSelector = '[data-testid=overall-balances-net-worth-loading]';
   const deltaSkeletonSelector = '[data-testid=overall-balances-delta-loading]';
+  const deltaSelector = '[data-testid=overall-balances-delta]';
 
   function createWrapper(): VueWrapper<InstanceType<typeof OverallBalances>> {
     return mount(OverallBalances, {
@@ -102,22 +103,33 @@ describe('overallBalances', () => {
     expect(wrapper.find(deltaSkeletonSelector).exists()).toBe(true);
   });
 
-  it('should keep showing a known net worth during a refresh', () => {
+  it('should keep showing a known net worth and a muted delta during a refresh', () => {
     state.loading = true;
     state.netWorthLoading = false;
-    wrapper = createWrapper();
-
-    expect(wrapper.find(skeletonSelector).exists()).toBe(false);
-    expect(wrapper.find(netWorthSelector).text()).toBe('1500.5');
-    expect(wrapper.find(deltaSkeletonSelector).exists()).toBe(true);
-  });
-
-  it('should show the net worth and the delta once everything settles', () => {
+    state.chart = { data: [bigNumberify('1000'), bigNumberify('1500.5')], snapshotCount: 1, times: [1, 2] };
     wrapper = createWrapper();
 
     expect(wrapper.find(skeletonSelector).exists()).toBe(false);
     expect(wrapper.find(netWorthSelector).text()).toBe('1500.5');
     expect(wrapper.find(deltaSkeletonSelector).exists()).toBe(false);
+
+    const delta = wrapper.get(deltaSelector);
+    expect(delta.attributes('aria-busy')).toBe('true');
+    expect(delta.classes()).toContain('text-rui-text-secondary!');
+    expect(delta.classes()).not.toContain('text-rui-success!');
+  });
+
+  it('should show the net worth and the delta once everything settles', () => {
+    state.chart = { data: [bigNumberify('1000'), bigNumberify('1500.5')], snapshotCount: 1, times: [1, 2] };
+    wrapper = createWrapper();
+
+    expect(wrapper.find(skeletonSelector).exists()).toBe(false);
+    expect(wrapper.find(netWorthSelector).text()).toBe('1500.5');
+    expect(wrapper.find(deltaSkeletonSelector).exists()).toBe(false);
+
+    const delta = wrapper.get(deltaSelector);
+    expect(delta.attributes('aria-busy')).toBe('false');
+    expect(delta.classes()).toContain('text-rui-success!');
   });
 
   it('should show no delta amount when there is no snapshot to compare with', async () => {
