@@ -1,11 +1,11 @@
 import datetime
 import json
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
+from urllib.parse import quote
 
 import pytest
 import requests
 from google.auth.exceptions import RefreshError
-from googleapiclient.errors import HttpError
 
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
@@ -13,7 +13,7 @@ from rotkehlchen.db.calendar import CalendarEntry
 from rotkehlchen.errors.api import AuthenticationError
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
-from rotkehlchen.externalapis.google_calendar import GoogleCalendarAPI
+from rotkehlchen.externalapis.google_calendar import GOOGLE_CALENDAR_API_BASE, GoogleCalendarAPI
 from rotkehlchen.types import SupportedBlockchain, Timestamp
 
 
@@ -28,6 +28,7 @@ def _store_credentials(
         token='mock_token',  # noqa: S107
         refresh_token='mock_refresh_token',  # noqa: S107
         user_email=None,
+        calendar_id=None,
 ):
     """Helper to store credentials in database."""
     creds_data = {
@@ -36,12 +37,23 @@ def _store_credentials(
     }
     if user_email:
         creds_data['user_email'] = user_email
+    if calendar_id:
+        creds_data['calendar_id'] = calendar_id
 
     with database.conn.write_ctx() as cursor:
         cursor.execute(
             'INSERT INTO key_value_cache (name, value) VALUES (?, ?)',
             ('google_calendar_credentials', json.dumps(creds_data)),
         )
+
+
+def _stored_credentials(database):
+    with database.conn.read_ctx() as cursor:
+        row = cursor.execute(
+            'SELECT value FROM key_value_cache WHERE name=?',
+            ('google_calendar_credentials',),
+        ).fetchone()
+    return json.loads(row[0]) if row is not None else None
 
 
 def _create_mock_credentials(
@@ -61,28 +73,61 @@ def _create_mock_credentials(
     return mock_creds
 
 
-def _create_mock_service(calendar_list_items=None, existing_events=None):
-    """Helper to create mock Google Calendar service."""
-    mock_service = MagicMock()
-    if calendar_list_items is not None:
-        mock_service.calendarList().list().execute.return_value = {
-            'items': calendar_list_items,
-        }
+def _calendar_response(status_code=200, json_data=None, text=''):
+    """Helper to create a mock Calendar API response."""
+    response = Mock(spec=requests.Response)
+    response.status_code = status_code
+    response.ok = status_code < 400
+    response.text = text
+    if json_data is not None:
+        response.json.return_value = json_data
+    else:
+        response.json.side_effect = requests.exceptions.JSONDecodeError('bad', text, 0)
+    return response
 
-    if existing_events is not None:
-        mock_service.events().list().execute.return_value = {
-            'items': existing_events,
-        }
 
-    mock_service.events().update().execute.return_value = {}
-    mock_service.events().insert().execute.return_value = {}
-    mock_service.calendars().insert().execute.return_value = {'id': 'new_rotki_cal'}
+def _events_url(calendar_id):
+    return f'{GOOGLE_CALENDAR_API_BASE}/calendars/{quote(calendar_id, safe="")}/events'
 
-    return mock_service
+
+def _route_request(routes):
+    """Build a requests.request side effect serving (method, url) -> response(s).
+
+    A list value is consumed one response per matching call, in order.
+    """
+    def handler(method, url, **_kwargs):
+        key = (method, url)
+        assert key in routes, f'Unexpected calendar request: {method} {url}'
+        value = routes[key]
+        return value.pop(0) if isinstance(value, list) else value
+
+    return handler
+
+
+def _calendar_entry(
+        identifier,
+        name,
+        timestamp,
+        description='',
+        counterparty=None,
+        address=None,
+        blockchain=None,
+):
+    return CalendarEntry(
+        identifier=identifier,
+        name=name,
+        description=description,
+        timestamp=timestamp,
+        counterparty=counterparty,
+        address=address,
+        blockchain=blockchain,
+        color=None,
+        auto_delete=False,
+    )
 
 
 def _create_mock_response(status_code=200, json_data=None, text=''):
-    """Helper to create mock HTTP response."""
+    """Helper to create mock HTTP response for the OAuth endpoints."""
     mock_response = Mock()
     mock_response.status_code = status_code
     mock_response.text = text
@@ -95,7 +140,6 @@ def test_init(google_calendar_api, database):
     """Test initialization of GoogleCalendarAPI."""
     assert google_calendar_api.db == database
     assert google_calendar_api._credentials is None
-    assert google_calendar_api._service is None
 
 
 def test_is_authenticated_no_credentials(google_calendar_api):
@@ -198,68 +242,95 @@ def test_disconnect(google_calendar_api, database):
         assert count == 0
 
 
-def test_get_service_not_authenticated(google_calendar_api):
-    """Test _get_service raises AuthenticationError when not authenticated."""
+def test_calendar_request_not_authenticated(google_calendar_api):
+    """Test _calendar_request raises AuthenticationError when not authenticated."""
     with pytest.raises(AuthenticationError, match='Google Calendar not authenticated'):
-        google_calendar_api._get_service()
+        google_calendar_api._calendar_request('GET', '/calendars/cal/events')
 
 
-def test_get_service_success(google_calendar_api, database):
-    """Test _get_service creates service successfully."""
+def test_calendar_request_sends_authenticated_request(google_calendar_api, database):
+    """Test _calendar_request sends method, URL, bearer header, params and body."""
     _store_credentials(database)
     mock_creds = _create_mock_credentials()
-    mock_service = Mock()
+    response = _calendar_response(json_data={'id': 'cal'})
 
     with (
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
-        patch('rotkehlchen.externalapis.google_calendar.build', return_value=mock_service),
+        patch('requests.request', return_value=response) as request_mock,
     ):
-        service = google_calendar_api._get_service()
-        assert service == mock_service
-        # Test caching
-        service2 = google_calendar_api._get_service()
-        assert service2 == mock_service
+        result = google_calendar_api._calendar_request(
+            'POST',
+            '/calendars',
+            params={'fields': 'id'},
+            json_body={'summary': 'Rotki Events'},
+        )
+
+    assert result is response
+    request_mock.assert_called_once_with(
+        method='POST',
+        url=f'{GOOGLE_CALENDAR_API_BASE}/calendars',
+        headers={'Authorization': 'Bearer mock_token'},
+        params={'fields': 'id'},
+        json={'summary': 'Rotki Events'},
+        timeout=30,
+    )
+
+
+def test_calendar_request_network_error(google_calendar_api, database):
+    """Test _calendar_request wraps network failures in RemoteError."""
+    _store_credentials(database)
+    mock_creds = _create_mock_credentials()
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', side_effect=requests.ConnectionError('no route')),
+        pytest.raises(RemoteError, match='Failed to connect to Google Calendar API') as excinfo,
+    ):
+        google_calendar_api._calendar_request('GET', '/calendars/cal/events')
+
+    assert excinfo.value.cause == FailureCause.NETWORK
+
+
+def test_get_or_create_calendar_not_authenticated(google_calendar_api):
+    """Test _get_or_create_calendar raises AuthenticationError when not authenticated."""
+    with pytest.raises(AuthenticationError, match='Google Calendar not authenticated'):
+        google_calendar_api._get_or_create_calendar()
 
 
 def test_get_or_create_calendar_existing(google_calendar_api, database):
-    """Test _get_or_create_calendar returns existing calendar_id from stored credentials."""
-    # Store credentials with calendar_id already set
-    creds_data = {
-        'token': 'mock_token',
-        'refresh_token': 'mock_refresh_token',
-        'user_email': 'test@example.com',
-        'calendar_id': 'existing_rotki_cal',
-    }
-
-    with database.conn.write_ctx() as cursor:
-        cursor.execute(
-            'INSERT INTO key_value_cache (name, value) VALUES (?, ?)',
-            ('google_calendar_credentials', json.dumps(creds_data)),
-        )
-
+    """Test _get_or_create_calendar returns existing calendar_id without any API call."""
+    _store_credentials(database, user_email='test@example.com', calendar_id='existing_rotki_cal')
     mock_creds = _create_mock_credentials()
-    mock_service = _create_mock_service()
 
     with (
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
-        patch('rotkehlchen.externalapis.google_calendar.build', return_value=mock_service),
+        patch('requests.request') as request_mock,
     ):
         calendar_id = google_calendar_api._get_or_create_calendar()
         assert calendar_id == 'existing_rotki_cal'
+        request_mock.assert_not_called()
 
 
 def test_get_or_create_calendar_create_new(google_calendar_api, database):
-    """Test _get_or_create_calendar creates new calendar when not found."""
+    """Test _get_or_create_calendar creates and stores a new calendar."""
     _store_credentials(database)
     mock_creds = _create_mock_credentials()
-    mock_service = _create_mock_service(calendar_list_items=[])
 
     with (
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
-        patch('rotkehlchen.externalapis.google_calendar.build', return_value=mock_service),
+        patch(
+            'requests.request',
+            return_value=_calendar_response(json_data={'id': 'new_rotki_cal'}),
+        ) as request_mock,
     ):
         calendar_id = google_calendar_api._get_or_create_calendar()
-        assert calendar_id == 'new_rotki_cal'
+
+    assert calendar_id == 'new_rotki_cal'
+    assert _stored_credentials(database)['calendar_id'] == 'new_rotki_cal'
+    assert request_mock.call_args.kwargs['method'] == 'POST'
+    assert request_mock.call_args.kwargs['url'] == f'{GOOGLE_CALENDAR_API_BASE}/calendars'
+    assert request_mock.call_args.kwargs['json']['summary'] == 'Rotki Events'
+    assert request_mock.call_args.kwargs['json']['timeZone'] == 'UTC'
 
 
 def test_get_or_create_calendar_insufficient_permissions(google_calendar_api, database):
@@ -267,18 +338,35 @@ def test_get_or_create_calendar_insufficient_permissions(google_calendar_api, da
     _store_credentials(database)
     mock_creds = _create_mock_credentials()
 
-    mock_service = MagicMock()
-    mock_response = Mock()
-    mock_response.status = 403
-    mock_error = HttpError(mock_response, b'insufficient authentication scopes')
-    mock_service.calendars().insert().execute.side_effect = mock_error
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', return_value=_calendar_response(
+            status_code=403,
+            text='Request had insufficient authentication scopes.',
+        )),
+        pytest.raises(RemoteError, match='Insufficient permissions') as excinfo,
+    ):
+        google_calendar_api._get_or_create_calendar()
+
+    assert excinfo.value.cause == FailureCause.AUTH
+
+
+def test_get_or_create_calendar_remote_error(google_calendar_api, database):
+    """Test _get_or_create_calendar surfaces other API errors as RemoteError."""
+    _store_credentials(database)
+    mock_creds = _create_mock_credentials()
 
     with (
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
-        patch('rotkehlchen.externalapis.google_calendar.build', return_value=mock_service),
-        pytest.raises(RemoteError, match='Insufficient permissions'),
+        patch('requests.request', return_value=_calendar_response(
+            status_code=500,
+            text='backend error',
+        )),
+        pytest.raises(RemoteError, match='Failed to get or create Rotki calendar') as excinfo,
     ):
         google_calendar_api._get_or_create_calendar()
+
+    assert excinfo.value.cause == FailureCause.REMOTE_REJECTED
 
 
 def test_sync_events_empty_list(google_calendar_api):
@@ -296,23 +384,11 @@ def test_sync_events_empty_list(google_calendar_api):
 
 def test_sync_events_success(google_calendar_api, database):
     """Test sync_events creates and updates events successfully."""
-    # Store credentials with calendar_id already set
-    creds_data = {
-        'token': 'mock_token',
-        'refresh_token': 'mock_refresh_token',
-        'user_email': 'test@example.com',
-        'calendar_id': 'rotki_cal',
-    }
-
-    with database.conn.write_ctx() as cursor:
-        cursor.execute(
-            'INSERT INTO key_value_cache (name, value) VALUES (?, ?)',
-            ('google_calendar_credentials', json.dumps(creds_data)),
-        )
-
+    # A real calendar ID contains '@', which must be percent-escaped in the URL path
+    calendar_id = 'rotki_cal@group.calendar.google.com'
+    _store_credentials(database, user_email='test@example.com', calendar_id=calendar_id)
     mock_creds = _create_mock_credentials()
 
-    # Create test events
     ens_timestamp = Timestamp(int(
         datetime.datetime.now(tz=datetime.UTC).timestamp() + DAY_IN_SECONDS,
     ))
@@ -320,100 +396,79 @@ def test_sync_events_success(google_calendar_api, database):
         datetime.datetime.now(tz=datetime.UTC).timestamp() + 2 * DAY_IN_SECONDS,
     ))
     events = [
-        CalendarEntry(
+        _calendar_entry(
             identifier=1,
             name='ENS Renewal',
-            description='Renew ENS domain',
             timestamp=ens_timestamp,
+            description='Renew ENS domain',
             counterparty='ENS',
             address=string_to_evm_address('0xc37b40ABdB939635068d3c5f13E7faF686F03B65'),
             blockchain=SupportedBlockchain.ETHEREUM,
-            color='FF0000',
-            auto_delete=False,
         ),
-        CalendarEntry(
+        _calendar_entry(
             identifier=2,
             name='CRV Unlock',
-            description='CRV tokens unlock',
             timestamp=crv_timestamp,
+            description='CRV tokens unlock',
             counterparty='Curve',
-            address=None,
-            blockchain=None,
-            color='00FF00',
-            auto_delete=True,
         ),
     ]
 
-    # Mock service with one existing event
-    mock_service = _create_mock_service(
-        existing_events=[{
+    routes = {
+        ('GET', _events_url(calendar_id)): _calendar_response(json_data={'items': [{
             'id': 'existing_event',
             'summary': 'ENS Renewal',
             'start': {'dateTime': datetime.datetime.fromtimestamp(ens_timestamp, tz=datetime.UTC).isoformat()},  # noqa: E501
-        }],
-    )
+        }]}),
+        ('PUT', f'{_events_url(calendar_id)}/existing_event'): _calendar_response(json_data={}),
+        ('POST', _events_url(calendar_id)): _calendar_response(json_data={}),
+    }
 
     with (
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
-        patch('rotkehlchen.externalapis.google_calendar.build', return_value=mock_service),
+        patch('requests.request', side_effect=_route_request(routes)) as request_mock,
     ):
         result = google_calendar_api.sync_events(events)
 
     assert result['events_processed'] == 2
     assert result['events_created'] == 1  # CRV Unlock
     assert result['events_updated'] == 1  # ENS Renewal
-    assert result['calendar_id'] == 'rotki_cal'
+    assert result['calendar_id'] == calendar_id
     assert 'errors' not in result
+
+    list_call, update_call, create_call = request_mock.call_args_list
+    assert list_call.kwargs['params'] == {
+        'maxResults': 2500,
+        'fields': 'items(id,summary,description,start,end),nextPageToken',
+    }
+    assert update_call.kwargs['method'] == 'PUT'
+    assert update_call.kwargs['json']['summary'] == 'ENS Renewal'
+    assert 'Counterparty: ENS' in update_call.kwargs['json']['description']
+    assert 'Blockchain: ETH' in update_call.kwargs['json']['description']
+    assert 'Address: 0xc37b40ABdB939635068d3c5f13E7faF686F03B65' in update_call.kwargs['json']['description']  # noqa: E501
+    assert create_call.kwargs['method'] == 'POST'
+    assert create_call.kwargs['json']['summary'] == 'CRV Unlock'
+    assert create_call.kwargs['json']['start'] == {
+        'dateTime': datetime.datetime.fromtimestamp(crv_timestamp, tz=datetime.UTC).isoformat(),
+        'timeZone': 'UTC',
+    }
 
 
 def test_sync_events_same_summary_different_times(google_calendar_api, database):
     """Events sharing the same name but different timestamps should both sync."""
-    # Store credentials with calendar_id already set
-    creds_data = {
-        'token': 'mock_token',
-        'refresh_token': 'mock_refresh_token',
-        'user_email': 'test@example.com',
-        'calendar_id': 'rotki_cal',
-    }
-
-    with database.conn.write_ctx() as cursor:
-        cursor.execute(
-            'INSERT INTO key_value_cache (name, value) VALUES (?, ?)',
-            ('google_calendar_credentials', json.dumps(creds_data)),
-        )
-
+    _store_credentials(database, user_email='test@example.com', calendar_id='rotki_cal')
     mock_creds = _create_mock_credentials()
 
     base_ts = int(datetime.datetime.now(tz=datetime.UTC).timestamp())
     first_timestamp = Timestamp(base_ts + DAY_IN_SECONDS)
     second_timestamp = Timestamp(base_ts + 2 * DAY_IN_SECONDS)
     events = [
-        CalendarEntry(
-            identifier=1,
-            name='Recurring Reminder',
-            description='First reminder',
-            timestamp=first_timestamp,
-            counterparty=None,
-            address=None,
-            blockchain=None,
-            color=None,
-            auto_delete=False,
-        ),
-        CalendarEntry(
-            identifier=2,
-            name='Recurring Reminder',
-            description='Second reminder',
-            timestamp=second_timestamp,
-            counterparty=None,
-            address=None,
-            blockchain=None,
-            color=None,
-            auto_delete=False,
-        ),
+        _calendar_entry(1, 'Recurring Reminder', first_timestamp, description='First reminder'),
+        _calendar_entry(2, 'Recurring Reminder', second_timestamp, description='Second reminder'),
     ]
 
-    mock_service = _create_mock_service(
-        existing_events=[
+    routes = {
+        ('GET', _events_url('rotki_cal')): _calendar_response(json_data={'items': [
             {
                 'id': 'existing_event_1',
                 'summary': 'Recurring Reminder',
@@ -424,12 +479,14 @@ def test_sync_events_same_summary_different_times(google_calendar_api, database)
                 'summary': 'Recurring Reminder',
                 'start': {'dateTime': datetime.datetime.fromtimestamp(second_timestamp, tz=datetime.UTC).isoformat()},  # noqa: E501
             },
-        ],
-    )
+        ]}),
+        ('PUT', f'{_events_url("rotki_cal")}/existing_event_1'): _calendar_response(json_data={}),
+        ('PUT', f'{_events_url("rotki_cal")}/existing_event_2'): _calendar_response(json_data={}),
+    }
 
     with (
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
-        patch('rotkehlchen.externalapis.google_calendar.build', return_value=mock_service),
+        patch('requests.request', side_effect=_route_request(routes)),
     ):
         result = google_calendar_api.sync_events(events)
 
@@ -443,29 +500,24 @@ def test_sync_events_with_errors(google_calendar_api, database):
     _store_credentials(database)
     mock_creds = _create_mock_credentials()
 
-    # Create test event with invalid timestamp
-    events = [
-        CalendarEntry(
-            identifier=1,
-            name='Invalid Event',
-            description='This has invalid timestamp',
-            timestamp=Timestamp(999999999999999),  # Invalid timestamp
-            counterparty='Test',
-            address=None,
-            blockchain=None,
-            color='0000FF',
-            auto_delete=False,
-        ),
-    ]
+    events = [_calendar_entry(
+        identifier=1,
+        name='Invalid Event',
+        timestamp=Timestamp(999999999999999),  # Invalid timestamp
+        description='This has invalid timestamp',
+        counterparty='Test',
+    )]
 
-    mock_service = _create_mock_service(
-        calendar_list_items=[{'id': 'rotki_cal', 'summary': 'Rotki Events'}],
-        existing_events=[],
-    )
+    routes = {
+        ('POST', f'{GOOGLE_CALENDAR_API_BASE}/calendars'): _calendar_response(
+            json_data={'id': 'new_rotki_cal'},
+        ),
+        ('GET', _events_url('new_rotki_cal')): _calendar_response(json_data={'items': []}),
+    }
 
     with (
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
-        patch('rotkehlchen.externalapis.google_calendar.build', return_value=mock_service),
+        patch('requests.request', side_effect=_route_request(routes)),
     ):
         result = google_calendar_api.sync_events(events)
 
@@ -474,6 +526,237 @@ def test_sync_events_with_errors(google_calendar_api, database):
     assert result['events_updated'] == 0
     assert 'errors' in result
     assert len(result['errors']) == 1
+
+
+def test_sync_events_event_http_error(google_calendar_api, database):
+    """A non-404 error on event creation is reported per event without aborting the sync."""
+    _store_credentials(database, calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    events = [_calendar_entry(1, 'Failing Event', timestamp)]
+
+    routes = {
+        ('GET', _events_url('rotki_cal')): _calendar_response(json_data={'items': []}),
+        ('POST', _events_url('rotki_cal')): _calendar_response(status_code=500, text='boom'),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', side_effect=_route_request(routes)),
+    ):
+        result = google_calendar_api.sync_events(events)
+
+    assert result['events_created'] == 0
+    assert result['events_updated'] == 0
+    assert len(result['errors']) == 1
+    assert 'Failed to sync event "Failing Event"' in result['errors'][0]
+    assert '500' in result['errors'][0]
+
+
+def test_sync_events_list_404_recreates_calendar(google_calendar_api, database):
+    """A 404 while listing events drops the stale calendar ID and creates a new calendar."""
+    _store_credentials(database, calendar_id='stale_cal')
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    events = [_calendar_entry(1, 'New Event', timestamp)]
+
+    routes = {
+        ('GET', _events_url('stale_cal')): _calendar_response(status_code=404, text='Not Found'),
+        ('POST', f'{GOOGLE_CALENDAR_API_BASE}/calendars'): _calendar_response(
+            json_data={'id': 'fresh_cal'},
+        ),
+        ('GET', _events_url('fresh_cal')): _calendar_response(json_data={'items': []}),
+        ('POST', _events_url('fresh_cal')): _calendar_response(json_data={}),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', side_effect=_route_request(routes)),
+    ):
+        result = google_calendar_api.sync_events(events)
+
+    assert result['calendar_id'] == 'fresh_cal'
+    assert result['events_created'] == 1
+    assert 'errors' not in result
+    assert _stored_credentials(database)['calendar_id'] == 'fresh_cal'
+
+
+def test_sync_events_insert_404_recreates_calendar(google_calendar_api, database):
+    """A 404 on event creation recreates the calendar and retries the event there."""
+    _store_credentials(database, calendar_id='stale_cal')
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    events = [_calendar_entry(1, 'New Event', timestamp)]
+
+    routes = {
+        ('GET', _events_url('stale_cal')): _calendar_response(json_data={'items': []}),
+        ('POST', _events_url('stale_cal')): _calendar_response(status_code=404, text='Not Found'),
+        ('POST', f'{GOOGLE_CALENDAR_API_BASE}/calendars'): _calendar_response(
+            json_data={'id': 'fresh_cal'},
+        ),
+        ('POST', _events_url('fresh_cal')): _calendar_response(json_data={}),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', side_effect=_route_request(routes)),
+    ):
+        result = google_calendar_api.sync_events(events)
+
+    assert result['calendar_id'] == 'fresh_cal'
+    assert result['events_created'] == 1
+    assert 'errors' not in result
+    assert _stored_credentials(database)['calendar_id'] == 'fresh_cal'
+
+
+def test_sync_events_update_404_recreates_calendar(google_calendar_api, database):
+    """A 404 on event update recreates the calendar and inserts the event there instead."""
+    _store_credentials(database, calendar_id='stale_cal')
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    events = [_calendar_entry(1, 'Existing Event', timestamp)]
+
+    routes = {
+        ('GET', _events_url('stale_cal')): _calendar_response(json_data={'items': [{
+            'id': 'existing_event',
+            'summary': 'Existing Event',
+            'start': {'dateTime': datetime.datetime.fromtimestamp(timestamp, tz=datetime.UTC).isoformat()},  # noqa: E501
+        }]}),
+        ('PUT', f'{_events_url("stale_cal")}/existing_event'): _calendar_response(
+            status_code=404,
+            text='Not Found',
+        ),
+        ('POST', f'{GOOGLE_CALENDAR_API_BASE}/calendars'): _calendar_response(
+            json_data={'id': 'fresh_cal'},
+        ),
+        ('POST', _events_url('fresh_cal')): _calendar_response(json_data={}),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', side_effect=_route_request(routes)),
+    ):
+        result = google_calendar_api.sync_events(events)
+
+    assert result['calendar_id'] == 'fresh_cal'
+    assert result['events_created'] == 1
+    assert result['events_updated'] == 0
+    assert 'errors' not in result
+
+
+def test_sync_events_recreation_retry_failure(google_calendar_api, database):
+    """A failing retry after calendar recreation is reported as a per-event error."""
+    _store_credentials(database, calendar_id='stale_cal')
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    events = [_calendar_entry(1, 'Doomed Event', timestamp)]
+
+    routes = {
+        ('GET', _events_url('stale_cal')): _calendar_response(json_data={'items': []}),
+        ('POST', _events_url('stale_cal')): _calendar_response(status_code=404, text='Not Found'),
+        ('POST', f'{GOOGLE_CALENDAR_API_BASE}/calendars'): _calendar_response(
+            json_data={'id': 'fresh_cal'},
+        ),
+        ('POST', _events_url('fresh_cal')): _calendar_response(status_code=500, text='boom'),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', side_effect=_route_request(routes)),
+    ):
+        result = google_calendar_api.sync_events(events)
+
+    assert result['events_created'] == 0
+    assert len(result['errors']) == 1
+    assert 'Failed sync for "Doomed Event" after recreation' in result['errors'][0]
+
+
+def test_sync_events_pagination(google_calendar_api, database):
+    """Events on later pages are fetched via nextPageToken and matched for updates."""
+    _store_credentials(database, calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    base_ts = int(datetime.datetime.now(tz=datetime.UTC).timestamp())
+    first_timestamp = Timestamp(base_ts + DAY_IN_SECONDS)
+    second_timestamp = Timestamp(base_ts + 2 * DAY_IN_SECONDS)
+    events = [
+        _calendar_entry(1, 'First Event', first_timestamp),
+        _calendar_entry(2, 'Second Event', second_timestamp),
+    ]
+
+    def handler(method, url, **kwargs):
+        if method == 'GET':
+            assert url == _events_url('rotki_cal')
+            if 'pageToken' not in kwargs['params']:
+                return _calendar_response(json_data={
+                    'items': [{
+                        'id': 'event_1',
+                        'summary': 'First Event',
+                        'start': {'dateTime': datetime.datetime.fromtimestamp(first_timestamp, tz=datetime.UTC).isoformat()},  # noqa: E501
+                    }],
+                    'nextPageToken': 'page2',
+                })
+            assert kwargs['params']['pageToken'] == 'page2'
+            return _calendar_response(json_data={'items': [{
+                'id': 'event_2',
+                'summary': 'Second Event',
+                'start': {'dateTime': datetime.datetime.fromtimestamp(second_timestamp, tz=datetime.UTC).isoformat()},  # noqa: E501
+            }]})
+
+        assert method == 'PUT'
+        assert url in {
+            f'{_events_url("rotki_cal")}/event_1',
+            f'{_events_url("rotki_cal")}/event_2',
+        }
+        return _calendar_response(json_data={})
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', side_effect=handler) as request_mock,
+    ):
+        result = google_calendar_api.sync_events(events)
+
+    assert result['events_processed'] == 2
+    assert result['events_created'] == 0
+    assert result['events_updated'] == 2
+    list_calls = [c for c in request_mock.call_args_list if c.kwargs['method'] == 'GET']
+    assert len(list_calls) == 2
+    assert 'pageToken' not in list_calls[0].kwargs['params']
+    assert list_calls[1].kwargs['params']['pageToken'] == 'page2'
+
+
+def test_sync_events_list_remote_error(google_calendar_api, database):
+    """A non-404 error while listing events aborts the sync with RemoteError."""
+    _store_credentials(database, calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', return_value=_calendar_response(
+            status_code=500,
+            text='boom',
+        )),
+        pytest.raises(RemoteError, match='Failed to list existing calendar events') as excinfo,
+    ):
+        google_calendar_api.sync_events([_calendar_entry(1, 'Event', timestamp)])
+
+    assert excinfo.value.cause == FailureCause.REMOTE_REJECTED
+
+
+def test_sync_events_list_undecodable_body(google_calendar_api, database):
+    """A successful events listing with a non-JSON body raises a BAD_DATA RemoteError."""
+    _store_credentials(database, calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch('requests.request', return_value=_calendar_response(text='<html>')),
+        pytest.raises(RemoteError, match='undecodable calendar events') as excinfo,
+    ):
+        google_calendar_api.sync_events([_calendar_entry(1, 'Event', timestamp)])
+
+    assert excinfo.value.cause == FailureCause.BAD_DATA
 
 
 def test_complete_oauth_with_token_success(google_calendar_api, database):
@@ -487,12 +770,7 @@ def test_complete_oauth_with_token_success(google_calendar_api, database):
         json_data={'scope': 'https://www.googleapis.com/auth/calendar.app.created openid email'},
     )
 
-    mock_service = _create_mock_service(calendar_list_items=[])
-
-    with (
-        patch('requests.get', side_effect=[user_response, token_response]),
-        patch('rotkehlchen.externalapis.google_calendar.build', return_value=mock_service),
-    ):
+    with patch('requests.get', side_effect=[user_response, token_response]):
         result = google_calendar_api.complete_oauth_with_token(access_token, refresh_token)
 
     assert result['success'] is True
@@ -500,16 +778,10 @@ def test_complete_oauth_with_token_success(google_calendar_api, database):
     assert 'Successfully authenticated' in result['message']
 
     # Verify credentials were stored
-    with database.conn.read_ctx() as cursor:
-        stored = cursor.execute(
-            'SELECT value FROM key_value_cache WHERE name=?',
-            ('google_calendar_credentials',),
-        ).fetchone()
-        assert stored is not None
-        creds = json.loads(stored[0])
-        assert creds['token'] == access_token
-        assert creds['refresh_token'] == refresh_token
-        assert creds['user_email'] == 'user@example.com'
+    creds = _stored_credentials(database)
+    assert creds['token'] == access_token
+    assert creds['refresh_token'] == refresh_token
+    assert creds['user_email'] == 'user@example.com'
 
 
 def test_complete_oauth_with_token_invalid_token(google_calendar_api):
@@ -538,6 +810,15 @@ def test_complete_oauth_with_token_missing_scope(google_calendar_api):
 
     assert result['success'] is False
     assert 'missing required scope' in result['message']
+
+
+def test_complete_oauth_with_token_network_error(google_calendar_api):
+    """Test complete_oauth_with_token reports network failures without raising."""
+    with patch('requests.get', side_effect=requests.ConnectionError('no route')):
+        result = google_calendar_api.complete_oauth_with_token('token', 'refresh_token')
+
+    assert result['success'] is False
+    assert 'Network error during OAuth completion' in result['message']
 
 
 def test_validate_access_token_success(google_calendar_api):
