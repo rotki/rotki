@@ -221,6 +221,138 @@ Query oracle prices
    :statuscode 400: Invalid ``source_type`` value.
    :statuscode 500: Internal Colibri error.
 
+Querying all supported assets
+-----------------------------
+
+.. http:post:: /assets/all
+
+   Doing a ``POST`` on this Colibri endpoint returns a paginated list of supported assets and their details.
+   Note that ``PUT``, ``PATCH``, and ``DELETE`` on ``/api/(version)/assets/all`` remain on the Python backend.
+
+   .. note::
+      When filtering using ``evm_chain``, ``asset_type`` if provided must be ``evm token``.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /assets/all HTTP/1.1
+      Host: localhost:4343
+      Content-Type: application/json;charset=UTF-8
+
+      {
+        "asset_type": "own chain",
+        "limit": 15,
+        "offset": 0
+      }
+
+   :reqjson int limit: Maximum number of records to return. Optional.
+   :reqjson int offset: Offset from which to start returning records. Optional.
+   :reqjson list[string] order_by_attributes: Single-element list with the attribute to order by (defaults to ``["name"]``). Optional.
+   :reqjson list[bool] ascending: Single-element list indicating ascending (``true``) or descending (``false``) order. Optional.
+   :reqjson string name: Asset name substring filter (also triggers Levenshtein relevance ranking). Optional.
+   :reqjson string symbol: Asset symbol substring filter (also triggers Levenshtein relevance ranking). Optional.
+   :reqjson string asset_type: Asset type filter (e.g. ``"own chain"``, ``"evm token"``, ``"fiat"``, ``"solana token"``, ``"hyperliquid token"``, ``"custom asset"``). Optional.
+   :reqjson string asset_flag: Asset flag filter (e.g. ``"rebasing"``). Optional.
+   :reqjson string evm_chain: EVM chain name filter (e.g. ``"ethereum"``, ``"optimism"``). Optional.
+   :reqjson string address: Token contract address filter. Optional.
+   :reqjson bool show_user_owned_assets_only: Return only user-owned assets. Defaults to ``false``. Optional.
+   :reqjson bool show_whitelisted_assets_only: Return only whitelisted spam tokens. Defaults to ``false``. Optional.
+   :reqjson string ignored_assets_handling: How to handle ignored assets: ``"none"`` (default), ``"exclude"``, or ``"show_only"``. Optional.
+   :reqjson list[string] identifiers: List of asset identifiers to filter by. Optional.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {
+              "entries": [
+                  {
+                      "identifier": "DCR",
+                      "is_rebasing": false,
+                      "asset_type": "own chain",
+                      "name": "Decred",
+                      "symbol": "DCR",
+                      "started": 1450137600,
+                      "swapped_for": null,
+                      "forked": null,
+                      "cryptocompare": null,
+                      "coingecko": null
+                  }
+              ],
+              "entries_found": 1,
+              "entries_total": 1000,
+              "entries_limit": -1
+          },
+          "message": ""
+      }
+
+   :resjson list result.entries: A list of matching assets with their details.
+   :resjson int result.entries_found: Total number of assets matching the filters.
+   :resjson int result.entries_total: Total number of assets in ``global.db``.
+   :resjson int result.entries_limit: Always ``-1``.
+   :statuscode 200: Assets successfully queried.
+   :statuscode 400: Invalid filter or ordering parameters.
+   :statuscode 500: Internal Colibri error.
+
+Search for assets (Levenshtein)
+-------------------------------
+
+.. http:post:: /assets/search/levenshtein
+
+   Doing a ``POST`` on this Colibri endpoint searches assets (and optionally NFTs) by substring or address and ranks matches by Levenshtein distance, prioritizing fiat assets and native tokens.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /assets/search/levenshtein HTTP/1.1
+      Host: localhost:4343
+      Content-Type: application/json;charset=UTF-8
+
+      {
+        "value": "bitcoin",
+        "limit": 50
+      }
+
+   :reqjson int limit: Maximum number of results to return. Required.
+   :reqjson string value: Search keyword for name/symbol matching. Optional.
+   :reqjson string address: Contract address to search for. Optional.
+   :reqjson string evm_chain: EVM chain name filter. Optional.
+   :reqjson string asset_type: Asset type filter. Optional.
+   :reqjson string nft_handling: How to handle NFTs: ``"exclude"`` (default), ``"include"``, or ``"show_only"``. Optional.
+
+   .. note::
+      Either ``value`` or ``address`` must be provided when calling this endpoint.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": [
+              {
+                  "identifier": "BTC",
+                  "name": "Bitcoin",
+                  "symbol": "BTC",
+                  "asset_type": "own chain"
+              }
+          ],
+          "message": ""
+      }
+
+   :resjson list result: List of matching assets ordered by relevance.
+   :statuscode 200: Assets successfully queried.
+   :statuscode 400: Neither ``value`` nor ``address`` was provided, or invalid parameters.
+   :statuscode 500: Internal Colibri error.
+
 Handling user creation, sign-in, log-out and querying
 =======================================================
 
@@ -4528,156 +4660,6 @@ Querying all balances
    :statuscode 401: User is not logged in.
    :statuscode 500: Internal rotki error
 
-Querying all supported assets
-================================
-
-.. http:post:: /api/(version)/assets/all
-
-   Doing a POST on the all assets endpoint will return a list of all supported assets and their details.
-
-   .. note::
-      When filtering using ``evm_chain``, ``asset_type`` if provided must be ``evm_token``.
-
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      POST /api/1/assets/all HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-      {
-        "asset_type": "own chain",
-        "limit": 15,
-        "offset": 0
-      }
-
-   :reqjson int limit: This signifies the limit of records to return as per the `sql spec <https://www.sqlite.org/lang_select.html#limitoffset>`__.
-   :reqjson int offset: This signifies the offset from which to start the return of records per the `sql spec <https://www.sqlite.org/lang_select.html#limitoffset>`__.
-   :reqjson list[string] order_by_attributes: This is the list of attributes of the asset by which to order the results. By default we sort using ``name``.
-   :reqjson list[bool] ascending: Should the order be ascending? This is the default. If set to false, it will be on descending order.
-   :reqjson string name: The name of asset to be used to filter the result data. Optional.
-   :reqjson string symbol: An asset symbol to be used to filter the result data. Optional.
-   :reqjson string asset_type: The category of an asset to be used to filter the result data. Optional.
-   :reqjson string evm_chain: The name for the evm chain to be used to filter the result data. Possible values are ``ethereum``, ``optimism``, ``gnosis``, ``celo``, etc. Optional.
-   :reqjson string address: The address of the evm asset to be used to filter the result data. Optional.
-   :reqjson bool show_user_owned_assets_only: A flag to specify if only user owned assets should be returned. Defaults to ``"false"``. Optional.
-   :reqjson bool show_whitelisted_assets_only: If set to true then only whitelisted spam tokens are queried.
-   :reqjson string ignored_assets_handling: A flag to specify how to handle ignored assets. Possible values are `'none'`, `'exclude'` and `'show_only'`. You can write 'none' in order to not handle them in any special way (meaning to show them too). This is the default. You can write 'exclude' if you want to exclude them from the result. And you can write 'show_only' if you want to only see the ignored assets in the result.
-   :reqjson list[string] identifiers: A list of asset identifiers to filter by. Optional.
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": [
-              {
-                  "identifier": "eip155:1/erc20:0xB6eD7644C69416d67B522e20bC294A9a9B405B31",
-                  "evm_address": "0xB6eD7644C69416d67B522e20bC294A9a9B405B31",
-                  "evm_chain":"ethereum",
-                  "token_kind":"erc20",
-                  "decimals": 8,
-                  "name": "0xBitcoin",
-                  "started": 1517875200,
-                  "symbol": "0xBTC",
-                  "asset_type": "evm token"
-                  "cryptocompare":"0xbtc",
-                  "coingecko":"0xbtc",
-                  "protocol":"None"
-              },
-              {
-                  "identifier": "DCR",
-                  "name": "Decred",
-                  "started": 1450137600,
-                  "symbol": "DCR",
-                  "asset_type": "own chain"
-              },
-              {
-                  "identifier": "eip155:1/erc20:0xcC4eF9EEAF656aC1a2Ab886743E98e97E090ed38",
-                  "evm_address": "0xcC4eF9EEAF656aC1a2Ab886743E98e97E090ed38",
-                  "evm_chain":"ethereum",
-                  "token_kind":"erc20",
-                  "decimals": 18,
-                  "name": "DigitalDevelopersFund",
-                  "started": 1498504259,
-                  "symbol": "DDF",
-                  "asset_type": "evm token"
-                  "cryptocompare":"DDF",
-                  "coingecko":"ddf",
-                  "protocol":"None"
-              },
-              {
-                  "identifier": "ETC",
-                  "forked": "ETH",
-                  "name": "Ethereum classic",
-                  "started": 1469020840,
-                  "symbol": "ETC",
-                  "asset_type": "own chain"
-              },
-              {
-                  "identifier": "KRW",
-                  "name": "Korean won",
-                  "symbol": "KRW",
-                  "asset_type": "fiat"
-              },
-              {
-                  "identifier": "eip155:1/erc20:0xD850942eF8811f2A866692A623011bDE52a462C1",
-                  "evm_address": "0xD850942eF8811f2A866692A623011bDE52a462C1",
-                  "evm_chain":"ethereum",
-                  "token_kind":"erc20",
-                  "decimals": 18,
-                  "name": "Vechain Token",
-                  "started": 1503360000,
-                  "swapped_for": "VET",
-                  "symbol": "VEN",
-                  "asset_type": "evm token",
-                  "coingecko": "vechain"
-                  "cryptocompare":"VET",
-                  "coingecko":"vet",
-                  "protocol":"None"
-              },
-              {
-                  "identifier": "eip155:1/erc721:0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D/1234",
-                  "evm_address": "0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
-                  "evm_chain":"ethereum",
-                  "token_kind":"erc721",
-                  "name": "Bored Ape Yacht Club #1234",
-                  "symbol": "BAYC",
-                  "asset_type": "evm token",
-                  "collectible_id": "1234",
-                  "protocol":"None"
-              }
-          ],
-          "message": ""
-      }
-
-   :resjson list result: A list of assets that match the query with their respective asset details.
-   :resjson string asset_type: The type of asset. Valid values are ethereum token, own chain, omni token and more. For all valid values check `here <https://github.com/rotki/rotki/blob/8387c96eb77f9904b44a1ddd0eb2acbf3f8d03f6/rotkehlchen/assets/types.py#L10>`_.
-   :resjson integer started: An optional unix timestamp denoting when we know the asset started to have a price.
-   :resjson string name: The long name of the asset. Does not need to be the same as the unique identifier.
-   :resjson string forked: An optional attribute representing another asset out of which this asset forked from. For example ``ETC`` would have ``ETH`` here.
-   :resjson string swapped_for: An optional attribute representing another asset for which this asset was swapped for. For example ``VEN`` tokens were at some point swapped for ``VET`` tokens.
-   :resjson string symbol: The symbol used for this asset. This is not guaranteed to be unique.
-   :resjson string evm_address: If the type is ``evm_token`` then this will be the hexadecimal address of the token's contract.
-   :resjson string evm_chain: If the type is ``evm_token`` then this will be the name of the evm chain. "ethereum", "optimism" etc.
-   :resjson string token_kind:  If the type is ``evm_token`` then this will be the token type, for example ``erc20``.
-   :resjson integer decimals: If the type is ``evm_token`` then this will be the number of decimals the token has.
-   :resjson string cryptocompare: The cryptocompare identifier for the asset. can be missing if not known. If missing a query by symbol is attempted.
-   :resjson string coingecko: The coingecko identifier for the asset. can be missing if not known.
-   :resjson string protocol: An optional string for evm tokens denoting the protocol they belong to. For example uniswap, for uniswap LP tokens.
-   :resjson string collectible_id: Only present for ERC721 tokens. The token ID of the NFT.
-   :resjson object underlying_tokens: Optional. If the token is an LP token or a token set or something similar which represents a pool of multiple other tokens, then this is a list of the underlying token addresses and a percentage(value in the range of 0 to 100) that each token contributes to the pool.
-   :resjson string notes: If the type is ``custom_asset`` this is a string field with notes added by the user.
-   :resjson string custom_asset_type: If the type is ``custom_asset`` this field contains the custom type set by the user for the asset.
-   :statuscode 200: Assets successfully queried.
-   :statuscode 500: Internal rotki error
-
-
 Get asset identifiers mappings
 ================================
 
@@ -4763,144 +4745,6 @@ Get asset identifiers mappings
    :statuscode 200: Assets successfully queried.
    :statuscode 400: One of the identifiers is not valid. Provided JSON is in some way malformed.
    :statuscode 500: Internal rotki error.
-
-Search for assets
-===================
-
-.. http:post:: /api/(version)/assets/search
-
-   Doing a POST on the assets search endpoint will return a list of objects containing an asset's name, symbol and identifier in ascending order of the assets' names by default.
-   The result returned is based on the search keyword and column specified to search.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      POST /api/1/assets/search HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-      {
-        "value": "bitcoin",
-        "search_column": "name",
-        "limit": 50,
-        "order_by_attributes": ["symbol"],
-        "ascending": [false]
-      }
-
-   :reqjson int limit: This signifies the limit of records to return as per the `sql spec <https://www.sqlite.org/lang_select.html#limitoffset>`__.
-   :reqjson list[string] order_by_attributes: This is the list of attributes of the asset by which to order the results. By default we sort using ``name``.
-   :reqjson list[bool] ascending: Should the order be ascending? This is the default. If set to false, it will be on descending order.
-   :reqjson string value: A string to be used search the assets. Required.
-   :reqjson string search_column: A column on the assets table to perform the search on. One of ``"name"`` or ``"symbol"``. Required.
-   :reqjson bool return_exact_matches: A flag that specifies whether the result returned should match the search keyword. Defaults to ``"false"``.
-   :reqjson int[optional] chain_id: Chain id of the chain where the asset is located if the asset is an EVM token.
-
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": [
-              {
-                  "identifier": "eip155:1/erc20:0xB6eD7644C69416d67B522e20bC294A9a9B405B31",
-                  "name": "0xBitcoin",
-                  "symbol": "0xBTC"
-                  "chain_id": 1,
-                  "is_custom_asset": false
-              },
-              {
-                  "identifier": "BTC",
-                  "name": "bitcoin",
-                  "symbol": "BTC",
-                  "is_custom_asset": false
-              }
-          ],
-          "message": ""
-      }
-
-   :resjson object result: A list of objects that contain the asset details which match the search keyword.
-   :resjson string identifier: Identifier of the asset.
-   :resjson string name: Name of the asset.
-   :resjson string symbol: Symbol of the asset.
-   :resjson int chain_id: This value might not be included in all the results. Chain id of the chain where the asset is located if the asset is an EVM token.
-   :resjson string custom_asset_type: This value might not be included in all the results. It represents the custom asset type for a custom asset.
-   :resjson string asset_type: This value represents the asset type. Can be `custom asset`, `nft`, etc.
-   :resjson string collection_name: This value might not be included in all the results. It represents the nft collection name.
-   :statuscode 200: Assets successfully queried.
-   :statuscode 400: Provided JSON is in some way malformed.
-   :statuscode 500: Internal rotki error.
-
-
-Search for assets(Levenshtein)
-===============================
-
-.. http:post:: /api/(version)/assets/search/levenshtein
-
-   Doing a POST on the assets search endpoint will return a list of objects containing an asset's name, symbol and identifier based on the search keyword provided. This approach using Levenshtein distance for the search functionality and returns them by the closest match first.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      POST /api/1/assets/search/levenshtein HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
-
-      {
-        "value": "bitcoin",
-        "limit": 50
-      }
-
-   :reqjson int limit: This signifies the limit of records to return as per the `sql spec <https://www.sqlite.org/lang_select.html#limitoffset>`__.
-   :reqjson string value: A string to be used to search the assets. Optional.
-   :reqjson string address: An address to be used to search for. Optional.
-   :reqjson int[optional] chain_id: Chain id of a supported EVM chain used to filter the result
-   :reqjson list[string][optional] owner_addresses: A list of evm addresses. If provided, only nfts owned by these addresses will be returned.
-   :reqjson string[optional] name: Optional nfts name to filter by.
-   :reqjson string[optional] collection_name: Optional nfts collection_name to filter by.
-   :reqjson string[optional] ignored_assets_handling: A flag to specify how to handle ignored assets. Possible values are `'none'`, `'exclude'` and `'show_only'`. You can write 'none' in order to not handle them in any special way (meaning to show them too). This is the default. You can write 'exclude' if you want to exclude them from the result. And you can write 'show_only' if you want to only see the ignored assets in the result.
-   :reqjson string[optional] nft_handling: A flag to specify how to handle nfts. Possible values are `'exclude'`, `'include'` and `'show_only'`. You can write 'exclude' to leave nfts out of the result, which is the default. You can write 'include' to search nfts alongside the other assets. And you can write 'show_only' to search nfts alone. Note that 'show_only' is not the same as filtering the result of an 'include' search: nfts and assets are searched by separate queries whose results are merged and truncated to ``limit`` together, so the nfts can be cut off entirely when enough assets sort ahead of them.
-
-   .. note::
-      Either value or address need to be provided when calling this endpoint.
-
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": [
-              {
-                  "identifier": "eip155:1/erc20:0xB6eD7644C69416d67B522e20bC294A9a9B405B31",
-                  "name": "0xBitcoin",
-                  "symbol": "0xBTC"
-                  "chain_id": 1,
-                  "is_custom_asset": false
-              }
-          ],
-          "message": ""
-      }
-
-   :resjson object result: A list of objects that contain the asset details which match the search keyword ordered by distance to search keyword.
-   :resjson string identifier: Identifier of the asset.
-   :resjson string name: Name of the asset.
-   :resjson string symbol: Symbol of the asset.
-   :resjson int chain_id: This value might not be included in all the results. Chain id of the chain where the asset is located if the asset is an EVM token.
-   :resjson string custom_asset_type: This value might not be included in all the results. It represents the custom asset type for a custom asset.
-   :resjson string asset_type: This value represents the asset type. Can be `custom asset`, `nft`, etc.
-   :statuscode 200: Assets successfully queried.
-   :statuscode 400: Provided JSON is in some way malformed.
-   :statuscode 500: Internal rotki error.
-
 
 Querying owned assets
 ======================
