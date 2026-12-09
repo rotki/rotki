@@ -1562,32 +1562,6 @@ wheels = [
 ]
 
 [[package]]
-name = "polyleven"
-version = "0.12.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/57/bd/3cc0b6b183b2972f238f820551c57f929f89e00c6ddb4649b4f2f14885d1/polyleven-0.12.0.tar.gz", hash = "sha256:678e92333ff3e68dd7219f8df0791e824a06be6b8ef502510d8f360e7010aaad", size = 6435, upload-time = "2026-10-15T04:04:41.752Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/e7/0e7f34960cf008b7786996eccd8aeab9d81535809d6fec4cebe0c3b6fb86/polyleven-0.12.0-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:c0fb2ae7c13dbc8dbcec6d8e4324fe18dad84fd9c1ff503e8abf5337f179f096", size = 7489, upload-time = "2026-10-15T04:03:45.767Z" },
-    { url = "https://files.pythonhosted.org/packages/3a/24/fd5c0f8456484dbd73257d12104b0e2116de9ad74995c5575d55eaad7a01/polyleven-0.12.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:74ae49e774137e94182f151660a2e91a3b37fabd8b72cf4d8473398d5e3e227f", size = 7510, upload-time = "2026-10-15T04:03:46.82Z" },
-    { url = "https://files.pythonhosted.org/packages/cb/e6/acf190dcd69a2566d021f6e61bd5b626a11553b90c869ded9cfa84c5ee7c/polyleven-0.12.0-cp314-cp314-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:676f4329aee8ebe8d2dd077d838e74a41ea61003b256582b1e9cdd8e4fb4a801", size = 21064, upload-time = "2026-10-15T04:03:47.955Z" },
-    { url = "https://files.pythonhosted.org/packages/bc/ca/427effca00c50976763fd6a55384253bbf0018ac6809676943daca79e29b/polyleven-0.12.0-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:23f2e194043d2a65f0fc962e901f2cae206ffb2a10ccc0668de92011e221a73a", size = 21545, upload-time = "2026-10-15T04:03:49.175Z" },
-    { url = "https://files.pythonhosted.org/packages/76/c2/0c865d6794091f8a2ec71ad8abb8d428d22ff10b4714f736aa759c199638/polyleven-0.12.0-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:d1b5a2bd6bbfaae13054f09031649f81aa629c69a61090704ca16158e1b7b492", size = 20621, upload-time = "2026-10-15T04:03:50.371Z" },
-    { url = "https://files.pythonhosted.org/packages/30/52/953901f47be55e240bcf2894f7870b194e9a21f4cd42fa87ce227dcb8c1b/polyleven-0.12.0-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:0ceb353099d3cd4beff5947a710b776d2490bb2ab4b2ed4a2583f1a47dd04c3e", size = 20829, upload-time = "2026-10-15T04:03:51.508Z" },
-    { url = "https://files.pythonhosted.org/packages/88/11/a3e91b7ef7e1237a370980da77e7f34e85a92f8a475744cc281d322bc259/polyleven-0.12.0-cp314-cp314-win32.whl", hash = "sha256:73750e739002d752e2bfd4be9e7e07644521f921f248f162bc5b90bbd982864d", size = 11555, upload-time = "2026-10-15T04:03:52.719Z" },
-    { url = "https://files.pythonhosted.org/packages/61/96/0a5221c2cd1524475d06aa87968005103f35bb34e7e5ebde30b07fb8ebdc/polyleven-0.12.0-cp314-cp314-win_amd64.whl", hash = "sha256:e6a46c8a703ac88c872390386bd6e4ac057304b10d09e010e72a27db87ce9ff0", size = 10314, upload-time = "2026-10-15T04:03:53.958Z" },
-    { url = "https://files.pythonhosted.org/packages/01/4a/5c7c0c9f3ed5dece4989f216845bd04ad8b1d1479695c38941f5e76860b6/polyleven-0.12.0-cp314-cp314-win_arm64.whl", hash = "sha256:34c52810c3119499a4ffba6a5f8775a8b923362294b3e2cff08c5c625d626641", size = 9954, upload-time = "2026-10-15T04:03:55.129Z" },
-    { url = "https://files.pythonhosted.org/packages/64/b7/f3cd06df1e531d4eca1ba4f19adbd2c88f39d58e1a778c26e31bbefc3080/polyleven-0.12.0-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:4b6d608de23e2cf9f6d1e2704aaa3f7cdf1f5f6191748d1344646ed2df6e445b", size = 7498, upload-time = "2026-10-15T04:03:56.218Z" },
-    { url = "https://files.pythonhosted.org/packages/96/fe/2e30a00091742cbd78384ccac210b1bada968ccb3fa925800d0fca4a50d5/polyleven-0.12.0-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:d954b2729ca0425e31191cf8a866865e9b42c49851b3b5c27571f94c406b4386", size = 7520, upload-time = "2026-10-15T04:03:57.366Z" },
-    { url = "https://files.pythonhosted.org/packages/0b/2f/64c7c403a0b4eb0915beaa0194f815812f8e41e9bf8a01d7db2d2d8c87a0/polyleven-0.12.0-cp314-cp314t-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:4e163171b27e47e58f089e9abee5c96088910d951268e602d6bb3cc8f144c67d", size = 21137, upload-time = "2026-10-15T04:03:58.471Z" },
-    { url = "https://files.pythonhosted.org/packages/ef/35/ed5b4dd2627688fc3df10e49aaa370baea85582e268805321d519c83202a/polyleven-0.12.0-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:e3344b6e530c3d6652784e54ae47c278f27d4589b82843e2c5a128d625248d4b", size = 21629, upload-time = "2026-10-15T04:03:59.686Z" },
-    { url = "https://files.pythonhosted.org/packages/29/ac/8ca4cb72832331fae06c6f66edf3a08d8e1a90eabf054ee52388d406ff4e/polyleven-0.12.0-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:271a28d13ba09d84606417dc7c62aaf70b9e9a66fecdb2cd55dede247651b186", size = 20699, upload-time = "2026-10-15T04:04:00.88Z" },
-    { url = "https://files.pythonhosted.org/packages/4b/68/758f39112894d49956dbd966cae0a87ace5ab63c015b0c5889cc1f33ea65/polyleven-0.12.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:23a3c94c880ef0faef54c049e194c5e7fbac159143ddf0f834b618145f85cd43", size = 20883, upload-time = "2026-10-15T04:04:02.078Z" },
-    { url = "https://files.pythonhosted.org/packages/90/d3/beda052d9207ea4cb60f227a870e6436b2b0665796d2c3a78b8f2fc50cf0/polyleven-0.12.0-cp314-cp314t-win32.whl", hash = "sha256:0fa7568c5136598540ccbc3d53991b3e1fbeaa628d6ce2d925fa9694f33ba8fe", size = 11555, upload-time = "2026-10-15T04:04:03.306Z" },
-    { url = "https://files.pythonhosted.org/packages/3f/2a/13342cde8e03bbe37276b04354d4de0a2d4c64a40a2b2c764a3cb3b0a89f/polyleven-0.12.0-cp314-cp314t-win_amd64.whl", hash = "sha256:05e68baa6ce8839d2d8440cda11d4957950885546456763c36dd7de33cc63781", size = 10341, upload-time = "2026-10-15T04:04:04.763Z" },
-    { url = "https://files.pythonhosted.org/packages/31/ea/1fb8f992c3c5dff477d4948d1dcb5e82881cba3b484ed21f1a59ae6bc2a4/polyleven-0.12.0-cp314-cp314t-win_arm64.whl", hash = "sha256:99a82ab7bc00182fc01dc6bb3e02d95c04a5a98dec6333f114947ee437b58571", size = 9929, upload-time = "2026-10-15T04:04:05.918Z" },
-]
-
-[[package]]
 name = "pprintpp"
 version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2258,7 +2232,6 @@ dependencies = [
     { name = "multiformats" },
     { name = "oauthlib" },
     { name = "packaging" },
-    { name = "polyleven" },
     { name = "protobuf" },
     { name = "py-machineid" },
     { name = "pyjwt" },
@@ -2366,7 +2339,6 @@ requires-dist = [
     { name = "multiformats", specifier = "==0.3.1.post4" },
     { name = "oauthlib", specifier = "==4.0.1" },
     { name = "packaging", specifier = "==25.0" },
-    { name = "polyleven", specifier = "==0.12.0" },
     { name = "protobuf", specifier = "==6.33.6" },
     { name = "py-machineid", specifier = "==0.8.1" },
     { name = "pyjwt", specifier = "==2.15.1" },

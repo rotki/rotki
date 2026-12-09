@@ -32,7 +32,6 @@ from uuid import uuid4
 from weakref import WeakSet
 
 import rsqlite
-from polyleven import levenshtein
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint, current_token
@@ -489,11 +488,6 @@ class DBConnection:
             # never observe an object whose locks/underlying connection don't exist yet
             CONNECTION_MAP[connection_type] = self
         self._set_progress_handler()
-        if connection_type in (DBConnectionType.GLOBAL, DBConnectionType.PACKAGED_GLOBAL):
-            # Register a fuzzy-match helper so asset search/ranking can ORDER BY Levenshtein
-            # distance directly in SQL instead of pulling every matching row into memory.
-            with self.statement_lock:
-                self._conn.create_function('levenshtein', 2, levenshtein, deterministic=True)
         self.minimized_schema = None
         self.minimized_indexes = None
         if connection_type == DBConnectionType.USER:

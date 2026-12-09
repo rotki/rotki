@@ -133,7 +133,6 @@ from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.filtering import (
     AccountingRulesFilterQuery,
     AddressbookFilterQuery,
-    AssetsFilterQuery,
     ConnectorAssetMappingsFilterQuery,
     CounterpartyAssetMappingsFilterQuery,
     CustomAssetsFilterQuery,
@@ -143,7 +142,6 @@ from rotkehlchen.db.filtering import (
     HistoryBaseEntryFilterQuery,
     HistoryEventFilterQuery,
     InternalTxConflictsFilterQuery,
-    LevenshteinFilterQuery,
     NFTFilterQuery,
     ReportDataFilterQuery,
     TimestampProximityOrder,
@@ -326,7 +324,6 @@ if TYPE_CHECKING:
     from types import EllipsisType
 
     from rotkehlchen.assets.asset import CryptoAsset
-    from rotkehlchen.assets.nft_handling import NftHandling
     from rotkehlchen.balances.manual import ManuallyTrackedBalance
     from rotkehlchen.banks.manifest import BankConnectorType
     from rotkehlchen.chain.accounts import OptionalBlockchainAccount, SingleBlockchainAccountData
@@ -1769,30 +1766,8 @@ class RestAPI:
         # else
         return api_response(OkResult(True))
 
-    def query_list_of_all_assets(self, filter_query: AssetsFilterQuery) -> Response:
-        """Query assets using the provided filter_query and return them in a paginated format"""
-        response_data = self.assets_service.query_list_of_all_assets(filter_query)
-        return api_response(response_data)
-
     def get_assets_mappings(self, identifiers: list[str]) -> Response:
         response_data = self.assets_service.get_assets_mappings(identifiers)
-        return api_response(response_data)
-
-    def search_assets(self, filter_query: AssetsFilterQuery) -> Response:
-        response_data = self.assets_service.search_assets(filter_query)
-        return api_response(response_data)
-
-    def search_assets_levenshtein(
-            self,
-            filter_query: LevenshteinFilterQuery,
-            limit: int | None,
-            nft_handling: NftHandling,
-    ) -> Response:
-        response_data = self.assets_service.search_assets_levenshtein(
-            filter_query=filter_query,
-            limit=limit,
-            nft_handling=nft_handling,
-        )
         return api_response(response_data)
 
     @staticmethod

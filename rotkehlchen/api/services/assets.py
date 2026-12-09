@@ -65,7 +65,6 @@ from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.ens import DBEns
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.db.search_assets import search_assets_levenshtein
 from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset, WrongAssetType
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
@@ -121,15 +120,12 @@ CURRENT_TO_HISTORICAL_PRICE_ORACLES: Final = {
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from rotkehlchen.assets.nft_handling import NftHandling
     from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
     from rotkehlchen.chain.evm.manager import EvmManager
     from rotkehlchen.db.filtering import (
-        AssetsFilterQuery,
         ConnectorAssetMappingsFilterQuery,
         CounterpartyAssetMappingsFilterQuery,
         CustomAssetsFilterQuery,
-        LevenshteinFilterQuery,
         NFTFilterQuery,
     )
     from rotkehlchen.locations.types import LocationIdentifier
@@ -186,25 +182,6 @@ class AssetsService:
 
         return OkResult(result)
 
-    def query_list_of_all_assets(self, filter_query: AssetsFilterQuery) -> ApiResult:
-        assets, assets_found = GlobalDBHandler.retrieve_assets(
-            userdb=self.rotkehlchen.data.db,
-            filter_query=filter_query,
-        )
-        with GlobalDBHandler().conn.read_ctx() as cursor:
-            assets_total = self.rotkehlchen.data.db.get_entries_count(
-                cursor=cursor,
-                entries_table='assets',
-            )
-
-        result = {
-            'entries': assets,
-            'entries_found': assets_found,
-            'entries_total': assets_total,
-            'entries_limit': -1,
-        }
-        return OkResult(result)
-
     def get_assets_mappings(self, identifiers: list[str]) -> ApiResult:
         try:
             asset_mappings, asset_collections = GlobalDBHandler.get_assets_mappings(identifiers)
@@ -217,27 +194,6 @@ class AssetsService:
             'asset_collections': asset_collections,
         }
         return OkResult(data_dict)
-
-    def search_assets(self, filter_query: AssetsFilterQuery) -> ApiResult:
-        result = GlobalDBHandler.search_assets(
-            db=self.rotkehlchen.data.db,
-            filter_query=filter_query,
-        )
-        return OkResult(result)
-
-    def search_assets_levenshtein(
-            self,
-            filter_query: LevenshteinFilterQuery,
-            limit: int | None,
-            nft_handling: NftHandling,
-    ) -> ApiResult:
-        result = search_assets_levenshtein(
-            db=self.rotkehlchen.data.db,
-            filter_query=filter_query,
-            limit=limit,
-            nft_handling=nft_handling,
-        )
-        return OkResult(result)
 
     def query_owned_assets(self) -> ApiResult:
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:

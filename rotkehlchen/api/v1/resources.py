@@ -39,10 +39,7 @@ from rotkehlchen.api.v1.schemas import (
     AssetsExportingSchema,
     AssetsImportingFromFormSchema,
     AssetsMappingSchema,
-    AssetsPostSchema,
     AssetsReplaceSchema,
-    AssetsSearchByColumnSchema,
-    AssetsSearchLevenshteinSchema,
     AssetUpdatesRequestSchema,
     AsyncDirectoryPathSchema,
     AsyncFilePathSchema,
@@ -320,7 +317,6 @@ if TYPE_CHECKING:
         EvmToken,
         SolanaToken,
     )
-    from rotkehlchen.assets.nft_handling import NftHandling
     from rotkehlchen.balances.manual import ManuallyTrackedBalance
     from rotkehlchen.banks.manifest import BankConnectorType
     from rotkehlchen.chain.bitcoin.hdkey import HDKey
@@ -338,7 +334,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.filtering import (
         AccountingRulesFilterQuery,
         AddressbookFilterQuery,
-        AssetsFilterQuery,
         ConnectorAssetMappingsFilterQuery,
         CounterpartyAssetMappingsFilterQuery,
         CustomAssetsFilterQuery,
@@ -348,7 +343,6 @@ if TYPE_CHECKING:
         HistoryBaseEntryFilterQuery,
         HistoryEventFilterQuery,
         InternalTxConflictsFilterQuery,
-        LevenshteinFilterQuery,
         NFTFilterQuery,
         ReportDataFilterQuery,
         UserNotesFilterQuery,
@@ -1323,11 +1317,6 @@ class AllAssetsResource(BaseMethodView):
 
     delete_schema = StringIdentifierSchema()
 
-    def make_post_schema(self) -> AssetsPostSchema:
-        return AssetsPostSchema(
-            db=self.rest_api.rotkehlchen.data.db,
-        )
-
     def make_add_schema(self) -> AssetSchema:
         return AssetSchema(
             identifier_required=False,
@@ -1343,10 +1332,6 @@ class AllAssetsResource(BaseMethodView):
             coingecko=self.rest_api.rotkehlchen.coingecko,
             cryptocompare=self.rest_api.rotkehlchen.cryptocompare,
         )
-
-    @resource_parser.use_kwargs(make_post_schema, location='json')
-    def post(self, filter_query: AssetsFilterQuery) -> Response:
-        return self.rest_api.query_list_of_all_assets(filter_query=filter_query)
 
     @require_loggedin_user()
     @resource_parser.use_kwargs(make_add_schema, location='json')
@@ -1370,34 +1355,6 @@ class AssetsMappingResource(BaseMethodView):
     @use_kwargs(post_schema, location='json')
     def post(self, identifiers: list[str]) -> Response:
         return self.rest_api.get_assets_mappings(identifiers=identifiers)
-
-
-class AssetsSearchResource(BaseMethodView):
-
-    def make_post_schema(self) -> AssetsSearchByColumnSchema:
-        return AssetsSearchByColumnSchema(db=self.rest_api.rotkehlchen.data.db)
-
-    @resource_parser.use_kwargs(make_post_schema, location='json')
-    def post(self, filter_query: AssetsFilterQuery) -> Response:
-        return self.rest_api.search_assets(filter_query=filter_query)
-
-
-class AssetsSearchLevenshteinResource(BaseMethodView):
-    def make_post_schema(self) -> AssetsSearchLevenshteinSchema:
-        return AssetsSearchLevenshteinSchema(db=self.rest_api.rotkehlchen.data.db)
-
-    @resource_parser.use_kwargs(make_post_schema, location='json')
-    def post(
-            self,
-            filter_query: LevenshteinFilterQuery,
-            limit: int | None,
-            nft_handling: NftHandling,
-    ) -> Response:
-        return self.rest_api.search_assets_levenshtein(
-            filter_query=filter_query,
-            limit=limit,
-            nft_handling=nft_handling,
-        )
 
 
 class AssetsTypesResource(BaseMethodView):
