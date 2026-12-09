@@ -5,6 +5,8 @@ import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAccount } from '@/modules/accounts/create-account';
 import { useBlockchainAccountsStore } from '@/modules/accounts/use-blockchain-accounts-store';
 import { useBlockchainRefreshTimestampsStore } from '@/modules/balances/use-blockchain-refresh-timestamps-store';
+import { Module } from '@/modules/session/use-module-enabled';
+import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { type ActivityId, ActivityKind, makeActivityId } from '@/modules/task-center/core/types';
 import { type NativeActivitySpec, useNativeTask } from '@/modules/task-center/use-native-task';
 import { useBalanceFetching } from './use-balance-fetching';
@@ -335,6 +337,14 @@ describe('useBalanceFetching', () => {
 
     it('should report an incomplete cache when a chain with accounts has no cached balances', async () => {
       cacheChains({ eth: 1_700_000_000, optimism: undefined });
+
+      expect(await useBalanceFetching().fetchCached()).toBe(false);
+    });
+
+    it('should report an incomplete cache while the eth2 validators are not known', async () => {
+      const settings = useSettingsRepo();
+      settings.updateGeneral({ ...settings.general, activeModules: [Module.ETH2] });
+      cacheChains({ eth: 1_700_000_000 });
 
       expect(await useBalanceFetching().fetchCached()).toBe(false);
     });
