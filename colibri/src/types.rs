@@ -162,10 +162,7 @@ impl AssetType {
     }
 
     pub fn is_crypto_asset(self) -> bool {
-        !matches!(
-            self,
-            AssetType::Fiat | AssetType::Nft | AssetType::CustomAsset
-        )
+        !matches!(self, AssetType::Fiat | AssetType::CustomAsset)
     }
 }
 

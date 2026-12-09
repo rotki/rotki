@@ -113,10 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/assets/collections",
             routing::get(api::globaldb_endpoints::assets_collections::query_collection_assets),
         )
-        .route(
-            "/assets/all",
-            routing::post(api::assets::query_all_assets),
-        )
+        .route("/assets/all", routing::post(api::assets::query_all_assets))
         .route(
             "/assets/mappings",
             routing::post(api::assets::get_assets_mappings),
