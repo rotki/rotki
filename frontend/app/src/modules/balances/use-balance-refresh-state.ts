@@ -31,11 +31,17 @@ function removeChain(chains: Ref<Set<string>>, chain: string): void {
  * `firstLoadSettled` is the session-wide latch for the login load: it flips once that load's chain
  * and price refreshes have settled, or at once for a restored session that fetches nothing, and
  * stays set until logout. Readers that would misreport a half-loaded state wait on it.
+ *
+ * `cachedLoadSettled` is the earlier latch of the same load: it flips once every source has been
+ * read from the database (manual balances, accounts, exchanges, banks), before any network query.
+ * Until then an empty store says nothing about the portfolio, so "nothing tracked" and a zero total
+ * wait on it. Accounts alone are not enough: they usually land before manual and exchange balances.
  */
 export const useBalanceRefreshState = defineStore('balances/refresh-state', () => {
   const refreshingChains = ref<Set<string>>(new Set());
   const hydratingChains = ref<Set<string>>(new Set());
   const firstLoadSettled = ref<boolean>(false);
+  const cachedLoadSettled = ref<boolean>(false);
   const appliedNetworkResults = new Map<string, number>();
 
   /**
@@ -94,16 +100,22 @@ export const useBalanceRefreshState = defineStore('balances/refresh-state', () =
     set(firstLoadSettled, true);
   };
 
+  const settleCachedLoad = (): void => {
+    set(cachedLoadSettled, true);
+  };
+
   const reset = (): void => {
     appliedNetworkResults.clear();
     refreshCounts.clear();
     set(refreshingChains, new Set());
     set(hydratingChains, new Set());
     set(firstLoadSettled, false);
+    set(cachedLoadSettled, false);
   };
 
   return {
     busyChains,
+    cachedLoadSettled,
     firstLoadSettled,
     hydratingChains,
     isHydrating,
@@ -112,6 +124,7 @@ export const useBalanceRefreshState = defineStore('balances/refresh-state', () =
     networkResultCount,
     refreshingChains,
     reset,
+    settleCachedLoad,
     settleFirstLoad,
     start,
     startHydration,

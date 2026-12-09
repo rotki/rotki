@@ -1,6 +1,8 @@
 import { get, set } from '@vueuse/shared';
+import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, shallowRef, watch } from 'vue';
 import { useBalancesLoading } from '@/modules/balances/use-balance-loading';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { useBalanceStatus } from '@/modules/balances/use-balance-status';
 
 /**
@@ -19,19 +21,25 @@ import { useBalanceStatus } from '@/modules/balances/use-balance-status';
  * the header would flicker value, skeleton, value. And once the first load has settled the number
  * stays: a later refresh must not blank the total the user is reading.
  *
- * So: closed until a load settles with the ledger holding a completed chain, then open for good.
+ * Chains are not the only part of the sum. Manual, exchange and bank balances are read from the
+ * database in the same load, often after the chains have settled, so the latch also waits for that
+ * read: without it a profile holding only manual balances shows "0.00" until they arrive.
+ *
+ * So: closed until a load settles with the ledger holding a completed chain and every source read
+ * from the database, then open for good.
  */
 export function useNetWorthLoading(): ComputedRef<boolean> {
   const { loadingBlockchainBalances } = useBalancesLoading();
   const { hasCachedData } = useBalanceStatus();
+  const { cachedLoadSettled } = storeToRefs(useBalanceRefreshState());
 
   const loaded = shallowRef<boolean>(false);
 
-  watch([loadingBlockchainBalances, hasCachedData], ([loading, cached]) => {
+  watch([loadingBlockchainBalances, hasCachedData, cachedLoadSettled], ([loading, cached, sourcesRead]) => {
     if (get(loaded))
       return;
 
-    if (cached && !loading)
+    if (cached && !loading && sourcesRead)
       set(loaded, true);
   }, { immediate: true });
 
