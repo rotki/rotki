@@ -38,6 +38,7 @@ defineSlots<{
         target="_blank"
         :class="[className, !size && 'w-12! h-12!', !customColor && 'text-rui-text-secondary!']"
         :size="size"
+        :aria-label="tooltip"
         v-bind="$attrs"
       >
         <slot />

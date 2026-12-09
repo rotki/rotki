@@ -46,10 +46,10 @@ const indicator = computed<string>(() => {
 
 const balanceClass = computed<string>(() => {
   if (balanceDelta.isNegative())
-    return 'text-rui-error-lighter!';
+    return 'text-rui-error! dark:text-rui-error-lighter!';
 
   if (balanceDelta.isZero())
-    return 'text-rui-grey-500!';
+    return 'text-rui-text-secondary!';
 
   return 'text-rui-success!';
 });
@@ -105,7 +105,7 @@ const balanceClass = computed<string>(() => {
     <div
       v-else
       :class="balanceClass"
-      class="flex items-center gap-2 rounded-full font-medium"
+      class="flex items-center gap-2 font-medium"
     >
       <RuiIcon
         :name="indicator"

@@ -3,6 +3,7 @@ import type { DashboardMessage } from '@/modules/core/messaging/dynamic-messages
 import { RuiButton, RuiFooterStepper, RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRandomStepper } from '@/modules/core/common/use-random-stepper';
 import ExternalLink from '@/modules/shell/components/ExternalLink.vue';
 import FadeTransition from '@/modules/shell/components/FadeTransition.vue';
@@ -14,6 +15,8 @@ const { messages } = defineProps<{
 const emit = defineEmits<{
   dismiss: [];
 }>();
+
+const { t } = useI18n({ useScope: 'global' });
 
 const { onNavigate, onPause, onResume, step, steps } = useRandomStepper(messages.length);
 
@@ -68,6 +71,7 @@ const activeItem = computed<DashboardMessage>(() => messages[get(step) - 1]);
       icon
       color="primary"
       size="sm"
+      :aria-label="t('common.actions.dismiss')"
       @click="emit('dismiss')"
     >
       <RuiIcon name="lu-x" />

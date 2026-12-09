@@ -114,14 +114,14 @@ function labelOf(location: string | undefined, chain: string | undefined): strin
           v-if="hiddenCount > 0"
           class="inline-flex flex-wrap items-center justify-center gap-x-1.5"
         >
-          <span class="text-rui-primary">{{ t('dashboard.holdings.locations.show_more', { count: hiddenCount }) }}</span>
+          <span class="text-rui-primary dark:text-rui-primary-lighter">{{ t('dashboard.holdings.locations.show_more', { count: hiddenCount }) }}</span>
           <span class="inline-flex items-center gap-1.5 text-rui-text-secondary before:content-['·']">
             <FiatDisplay :value="hiddenValue" />
           </span>
         </span>
         <span
           v-else
-          class="text-rui-primary"
+          class="text-rui-primary dark:text-rui-primary-lighter"
         >
           {{ t('dashboard.holdings.locations.show_less') }}
         </span>
