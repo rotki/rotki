@@ -49,12 +49,12 @@ SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset(
 
 
 def evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:
-    """Return the upper timestamp bound of `filter_query` in milliseconds, or None if unbounded."""
+    """Return the inclusive upper timestamp bound of `filter_query` in ms, or None if unbounded."""
     ts_filter = filter_query.timestamp_filter
     if ts_filter.to_ts is None:
         return None
     if ts_filter.scaling_factor is not None:
-        return (ts_filter.to_ts * ts_filter.scaling_factor).to_int(exact=False)
+        return ((ts_filter.to_ts + 1) * ts_filter.scaling_factor).to_int(exact=False) - 1
     return int(ts_filter.to_ts)
 
 

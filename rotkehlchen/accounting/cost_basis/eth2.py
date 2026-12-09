@@ -1,7 +1,15 @@
 """ETH2 staking state and cost-basis mechanics for deposits, consolidations, and exits."""
 from typing import TYPE_CHECKING, Any
 
-from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
+from rotkehlchen.accounting.cost_basis.lots import (
+    ETH2_PRINCIPAL_AMOUNT,
+    ETH2_PRINCIPAL_BASIS,
+    ETH2_PRINCIPAL_LOT_IDS,
+    ETH2_REWARD_AMOUNT,
+    ETH2_REWARD_BASIS_PER_UNIT,
+    BasisSource,
+    CostBasisDirection,
+)
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
     MAX_EFFECTIVE_BALANCE,
@@ -20,7 +28,7 @@ from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from typing import Protocol
 
     from rotkehlchen.accounting.cost_basis.lots import BucketLots, ConsumedLot, SpendResult
@@ -75,6 +83,10 @@ if TYPE_CHECKING:
                 is_taxable: bool = False,
                 *,
                 acb_source_event_ids: Sequence[int] | None = None,
+                counts_cost_basis: bool | None = None,
+                counts_entire_amount_spend: bool | None = None,
+                eth2_principal_amount: FVal | None = None,
+                eth2_receive_breakdown: Mapping[str, str | list[str]] | None = None,
         ) -> None: ...
 
         def move_lots(
@@ -411,6 +423,7 @@ class Eth2StakingCostBasis:
             else None
         )
 
+        principal_lot_ids = list(lot_ids)
         excess_basis = ZERO
         excess_basis_source = BasisSource.TRANSFER_IN
         if excess_eth > ZERO:
@@ -505,9 +518,17 @@ class Eth2StakingCostBasis:
                 post_spend_basis_remaining=self._host.lots.basis_remaining(validator_bucket),
                 is_taxable=taxable_loss,
                 acb_source_event_ids=acb_sources,
+                counts_cost_basis=True if taxable_loss else None,
+                counts_entire_amount_spend=True if taxable_loss else None,
+                eth2_principal_amount=(
+                    move_amount
+                    if loss_result is None and move_amount > ZERO and move_amount != event.amount
+                    else None
+                ),
             )
 
         if event.amount > ZERO:
+            eth2_receive_breakdown: dict[str, str | list[str]] | None = None
             if excess_eth > ZERO:
                 is_taxable = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
                 if excess_basis_source == BasisSource.ZERO_COST:
@@ -528,6 +549,14 @@ class Eth2StakingCostBasis:
                     else (transferred_basis + excess_eth * excess_basis) / event.amount
                 )
                 recv_basis_source = excess_basis_source
+                if move_amount > ZERO:
+                    eth2_receive_breakdown = {
+                        ETH2_PRINCIPAL_AMOUNT: str(move_amount),
+                        ETH2_PRINCIPAL_BASIS: str(transferred_basis),
+                        ETH2_PRINCIPAL_LOT_IDS: principal_lot_ids,
+                        ETH2_REWARD_AMOUNT: str(excess_eth),
+                        ETH2_REWARD_BASIS_PER_UNIT: str(excess_basis),
+                    }
             else:
                 is_taxable = False
                 recv_realized_pnl = recv_taxfree_pnl = None
@@ -545,6 +574,7 @@ class Eth2StakingCostBasis:
                 taxfree_pnl=recv_taxfree_pnl,
                 is_taxable=is_taxable,
                 acb_source_event_ids=acb_sources if moved else (),
+                eth2_receive_breakdown=eth2_receive_breakdown,
             )
 
     def apply_withdrawal(

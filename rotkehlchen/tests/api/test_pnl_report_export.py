@@ -109,7 +109,7 @@ def test_pnl_export_directory_mode(
         rotkehlchen_api_server: APIServer,
         tmp_path: Path,
 ) -> None:
-    """Electron directory mode writes CSV files directly and returns their paths."""
+    """Electron directory mode publishes each export into a fresh subdirectory."""
     result = assert_proper_sync_response_with_result(_post_export(
         rotkehlchen_api_server,
         {
@@ -117,26 +117,46 @@ def test_pnl_export_directory_mode(
             'files': ['pnl_events', 'summary', 'acquisitions_and_transfers'],
         },
     ))
+    export_dir = tmp_path / 'rotki_pnl_all_time_eur_fifo'
     assert result == {
         'files': [
-            str(tmp_path / 'pnl_events.csv'),
-            str(tmp_path / 'summary.csv'),
-            str(tmp_path / 'acquisitions_and_transfers.csv'),
+            str(export_dir / 'pnl_events.csv'),
+            str(export_dir / 'summary.csv'),
+            str(export_dir / 'acquisitions_and_transfers.csv'),
         ],
     }
-    pnl_rows = list(csv.DictReader(io.StringIO((tmp_path / 'pnl_events.csv').read_text(encoding='utf-8'))))  # noqa: E501
-    sum_rows = list(csv.DictReader(io.StringIO((tmp_path / 'summary.csv').read_text(encoding='utf-8'))))  # noqa: E501
-    acq_rows = list(csv.DictReader(io.StringIO((tmp_path / 'acquisitions_and_transfers.csv').read_text(encoding='utf-8'))))  # noqa: E501
+    pnl_rows = list(csv.DictReader(io.StringIO((export_dir / 'pnl_events.csv').read_text(encoding='utf-8'))))  # noqa: E501
+    sum_rows = list(csv.DictReader(io.StringIO((export_dir / 'summary.csv').read_text(encoding='utf-8'))))  # noqa: E501
+    acq_rows = list(csv.DictReader(io.StringIO((export_dir / 'acquisitions_and_transfers.csv').read_text(encoding='utf-8'))))  # noqa: E501
     assert len(pnl_rows) == 2
     assert any(r['section'] == 'grand_total' and r['total_pnl_eur'] == '3000' for r in sum_rows)
     assert len(acq_rows) == 2
+
+    # Second export into the same directory must not overwrite or mix with the first
+    second = assert_proper_sync_response_with_result(_post_export(
+        rotkehlchen_api_server,
+        {
+            'directory_path': str(tmp_path),
+            'files': ['pnl_events'],
+        },
+    ))
+    second_dir = tmp_path / 'rotki_pnl_all_time_eur_fifo_1'
+    assert second == {'files': [str(second_dir / 'pnl_events.csv')]}
+    assert sorted(p.name for p in second_dir.iterdir()) == ['pnl_events.csv']
+    assert sorted(p.name for p in export_dir.iterdir()) == [
+        'acquisitions_and_transfers.csv',
+        'pnl_events.csv',
+        'summary.csv',
+    ]
 
 
 @pytest.mark.usefixtures('materialized_export_pnl')
 def test_pnl_export_validation_and_error_responses(
         rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
 ) -> None:
-    """Reject empty/invalid files with 400, CSVWriteError with 409, and disabled flag with 404."""
+    """Reject empty/invalid files, non-string directory_path, and bad delimiter with 400,
+    CSVWriteError with 409, and disabled flag with 404."""
     assert_error_response(
         response=_post_export(rotkehlchen_api_server, {'files': []}),
         status_code=HTTPStatus.BAD_REQUEST,
@@ -152,6 +172,36 @@ def test_pnl_export_validation_and_error_responses(
         ),
         status_code=HTTPStatus.BAD_REQUEST,
     )
+    assert_error_response(
+        response=_post_export(rotkehlchen_api_server, {'directory_path': []}),
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+    # Settings endpoint rejects multi-char CSV delimiter with 400
+    assert_error_response(
+        response=requests.put(
+            api_url_for(rotkehlchen_api_server, 'settingsresource'),
+            json={'csv_export_delimiter': ';;'},
+        ),
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+    # Existing profile with a bad persisted delimiter fails cleanly with 400 without touching disk
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            "INSERT OR REPLACE INTO settings (name, value) VALUES ('csv_export_delimiter', ';;')",
+        )
+    try:
+        assert_error_response(
+            response=_post_export(rotkehlchen_api_server, {'directory_path': str(tmp_path)}),
+            status_code=HTTPStatus.BAD_REQUEST,
+            contained_in_msg='csv_export_delimiter',
+        )
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        with database.user_write() as write_cursor:
+            write_cursor.execute(
+                "INSERT OR REPLACE INTO settings (name, value) VALUES ('csv_export_delimiter', ',')",  # noqa: E501
+            )
 
     with patch(
         'rotkehlchen.api.rest.run_pnl_report_export',

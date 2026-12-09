@@ -35,6 +35,7 @@ from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.constants import IssueKind, IssueSeverity, IssueState
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -103,15 +104,16 @@ def _export_and_parse(
         filter_query: HistoryEventFilterQuery | None = None,
         delimiter: str = ',',
 ) -> dict[PnlExportFile, tuple[list[str], list[dict[str, str]]]]:
-    export_pnl_report(
+    result = export_pnl_report(
         database=database,
         filter_query=HistoryEventFilterQuery.make() if filter_query is None else filter_query,
         files=files,
         directory_path=tmp_path,
     )
+    paths_by_name = {path.stem: path for path in result.paths}
     return {
         file_kind: _parse_csv(
-            (tmp_path / f'{file_kind.value}.csv').read_text(encoding='utf-8'),
+            paths_by_name[file_kind.value].read_text(encoding='utf-8'),
             delimiter=delimiter,
         )
         for file_kind in files
@@ -197,6 +199,7 @@ def _assert_lot_totals_reconcile(
     assert sum(FVal(r['amount_disposed']) for r in lot_rows) == FVal(pnl_row['amount'])
     assert sum(FVal(r['proceeds_usd']) for r in lot_rows) == FVal(pnl_row['proceeds_usd'])
     assert sum(FVal(r['cost_basis_usd']) for r in lot_rows) == FVal(pnl_row['cost_basis_usd'])
+    assert sum(FVal(r['expense_usd']) for r in lot_rows) == FVal(pnl_row['expense_usd'])
     assert sum(FVal(r['taxable_pnl_usd']) for r in lot_rows) == FVal(pnl_row['taxable_pnl_usd'])
     assert sum(FVal(r['taxfree_pnl_usd']) for r in lot_rows) == FVal(pnl_row['taxfree_pnl_usd'])
     assert sum(FVal(r['total_pnl_usd']) for r in lot_rows) == FVal(pnl_row['total_pnl_usd'])
@@ -302,8 +305,9 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'acquisitions_and_transfers.csv',
     ]
 
+    paths_by_name = {p.stem: p for p in result.paths}
     parsed = {
-        fk: _parse_csv((tmp_path / f'{fk.value}.csv').read_text(encoding='utf-8'))
+        fk: _parse_csv(paths_by_name[fk.value].read_text(encoding='utf-8'))
         for fk in PnlExportFile
     }
     for _, rows in parsed.values():
@@ -315,7 +319,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'event_id', 'group_id', 'timestamp_utc', 'date', 'category', 'event_type',
         'event_subtype', 'counterparty', 'location', 'location_path', 'account_label',
         'protocol', 'asset_symbol', 'asset_id', 'direction', 'amount', 'unit_price_usd',
-        'proceeds_usd', 'cost_basis_usd', 'taxable_pnl_usd', 'taxfree_pnl_usd',
+        'proceeds_usd', 'cost_basis_usd', 'expense_usd', 'taxable_pnl_usd', 'taxfree_pnl_usd',
         'total_pnl_usd', 'tax_status', 'lots_count', 'basis_source', 'rule_applied',
         'data_issues', 'tx_hash', 'explorer_url', 'notes',
     ]
@@ -334,6 +338,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'unit_price_usd': '2500',
         'proceeds_usd': '3750',
         'cost_basis_usd': '1500',
+        'expense_usd': '0',
         'taxable_pnl_usd': '2250',
         'taxfree_pnl_usd': '0',
         'total_pnl_usd': '2250',
@@ -349,6 +354,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'category': 'fee',
         'proceeds_usd': '300',
         'cost_basis_usd': '100',
+        'expense_usd': '300',
         'taxable_pnl_usd': '-100',
         'total_pnl_usd': '-100',
     })
@@ -359,6 +365,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'unit_price_usd': '3200',
         'proceeds_usd': '800',
         'cost_basis_usd': '0',
+        'expense_usd': '0',
         'taxable_pnl_usd': '800',
         'basis_source': 'price_oracle',
         'lots_count': '0',
@@ -368,6 +375,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'tax_status': 'unpriced',
         'unit_price_usd': '',
         'proceeds_usd': '',
+        'expense_usd': '',
         'taxable_pnl_usd': '',
         'taxfree_pnl_usd': '',
         'total_pnl_usd': '',
@@ -381,7 +389,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'category', 'location', 'account_label', 'protocol', 'asset_symbol', 'asset_id',
         'amount_disposed', 'acquired_event_id', 'acquired_timestamp_utc', 'acquired_date',
         'acquired_location', 'acquired_account_label', 'acquired_basis_source',
-        'holding_days', 'holding_term',
+        'holding_days',
         'basis_per_unit_usd', 'cost_basis_usd', 'proceeds_usd', 'expense_usd',
         'taxable_pnl_usd', 'taxfree_pnl_usd', 'total_pnl_usd',
         'tax_status', 'method',
@@ -396,7 +404,6 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'acquired_account_label': f'{TEST_ADDR1} [Ledger]',
         'acquired_basis_source': 'price_oracle',
         'holding_days': '36',
-        'holding_term': 'short_term',
         'basis_per_unit_usd': '1000',
         'cost_basis_usd': '1500',
         'proceeds_usd': '3750',
@@ -426,29 +433,11 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
         'cost_basis_usd', 'taxable_pnl_usd', 'taxfree_pnl_usd', 'total_pnl_usd',
     ]
     assert len(sum_rows) == summary['export_counts']['summary']
+    assert not any(row['section'] == 'by_tax_schedule' for row in sum_rows)
     by_section_key = {(row['section'], row['key']): row for row in sum_rows}
     assert by_section_key['by_asset', A_ETH.identifier]['label'] == 'ETH'
     assert by_section_key['by_location', 'ethereum']['label'] == 'Blockchains > EVM Chains > Ethereum Mainnet'  # noqa: E501
     assert by_section_key['by_category', 'staking_reward']['label'] == 'Staking Reward'
-    _assert_subset(by_section_key['by_tax_schedule', 'capital_gains'], {
-        'label': 'Capital Gains (Disposals)',
-        'events': '1',
-        'proceeds_usd': '3750',
-        'total_pnl_usd': '2250',
-    })
-    _assert_subset(by_section_key['by_tax_schedule', 'ordinary_income'], {
-        'label': 'Ordinary Income (Staking & Income)',
-        'events': '2',
-        'unpriced_events': '1',
-        'proceeds_usd': '800',
-        'total_pnl_usd': '800',
-    })
-    _assert_subset(by_section_key['by_tax_schedule', 'fees_and_expenses'], {
-        'label': 'Fees & Expenses',
-        'events': '1',
-        'proceeds_usd': '300',
-        'total_pnl_usd': '-100',
-    })
     grand = [row for row in sum_rows if row['section'] == 'grand_total']
     assert len(grand) == 1
     _assert_subset(grand[0], {
@@ -465,10 +454,12 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
     assert rs_headers == [
         'section', 'key', 'value', 'scope', 'matched_events', 'pnl_impact_usd', 'notes',
     ]
-    assert {r['key'] for r in rs_rows if r['section'] == 'metadata'} == {
-        'period_start_utc', 'period_end_utc', 'exported_at_utc',
+    metadata_map = {r['key']: r['value'] for r in rs_rows if r['section'] == 'metadata'}
+    assert set(metadata_map) == {
+        'period_start_utc', 'period_end_utc', 'filter_scope', 'exported_at_utc',
         'rotki_version', 'profit_currency',
     }
+    assert metadata_map['filter_scope'] == 'all_events'
     assert {r['key'] for r in rs_rows if r['section'] == 'setting'} == set(COST_BASIS_SETTINGS)
     assert {r['key'] for r in rs_rows if r['section'] == 'data_health'} == {
         'stale', 'unpriced_events', 'open_data_issues', 'unruled_events',
@@ -601,7 +592,6 @@ def test_missing_lot_remainder_reconciles_with_pnl_events(
         'acquired_account_label': '',
         'acquired_basis_source': '',
         'holding_days': '',
-        'holding_term': '',
         'tax_status': 'missing_basis',
         'basis_per_unit_usd': '0',
         'cost_basis_usd': '0',
@@ -670,7 +660,7 @@ def test_acb_method_and_taxfree_split(
     })
     assert len(lot_rows) == 2
     assert all(
-        r['method'] == 'acb' and r['holding_days'] == '' and r['holding_term'] == '' and r['basis_per_unit_usd'] == '2000'  # noqa: E501
+        r['method'] == 'acb' and r['holding_days'] == '' and r['basis_per_unit_usd'] == '2000'
         for r in lot_rows
     )
     _assert_subset(lot_rows[0], {
@@ -1000,7 +990,7 @@ def test_taxfree_lot_with_entire_amount_spend_marks_mixed_and_reconciles(
     assert len(lot_rows) == 1
     _assert_subset(lot_rows[0], {
         'category': 'fee',
-        'holding_term': 'long_term',
+        'holding_days': '409',
         'tax_status': 'mixed',
         'expense_usd': '3000',
         'taxable_pnl_usd': '-3000',
@@ -1237,30 +1227,66 @@ def test_fiat_fee_does_not_emit_missing_lot_in_lot_disposals(
     assert summary['export_counts']['lot_disposals'] == 0
 
 
-def test_mixed_receive_proceeds_matches_summary_grand_total(
+def test_mixed_eth2_exit_preserves_principal_transfer_and_reward_breakdown(
         database: DBHandler,
         tmp_path: Path,
 ) -> None:
-    """Priced taxable receive with blended basis (mixed ETH2 exit: 32 principal + 1 reward)
-    uses realized_pnl as proceeds so pnl_events.csv agrees with summary.csv grand_total."""
-    _run_eth2_exit(database, deposit_amount='32', exit_amount='33', exit_price='2000')
+    """Mixed ETH2 exit (32 principal + 1 reward at 2000 USD) emits only the 1 ETH reward in
+    pnl_events.csv and both the 32 ETH validator spend and 32 ETH wallet transfer-in in
+    acquisitions_and_transfers.csv, matching export_counts and summary grand_total."""
+    recv_id, _dep_id, exit_id = _run_eth2_exit(
+        database, deposit_amount='32', exit_amount='33', exit_price='2000',
+    )
+    summary = query_pnl_report_summary(database=database, filter_query=HistoryEventFilterQuery.make())  # noqa: E501
     parsed = _export_and_parse(
-        database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY},
+        database,
+        tmp_path,
+        {PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY, PnlExportFile.ACQUISITIONS_AND_TRANSFERS},  # noqa: E501
     )
     _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
     _, sum_rows = parsed[PnlExportFile.SUMMARY]
+    _, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
     grand = next(row for row in sum_rows if row['section'] == 'grand_total')
-    assert len(pnl_rows) == 1
+
+    assert len(pnl_rows) == summary['export_counts']['pnl_events'] == 1
+    _assert_subset(pnl_rows[0], {
+        'event_id': str(exit_id),
+        'category': 'staking_reward',
+        'amount': '1',
+        'unit_price_usd': '2000',
+        'proceeds_usd': '2000',
+        'taxable_pnl_usd': '2000',
+        'total_pnl_usd': '2000',
+    })
     assert pnl_rows[0]['proceeds_usd'] == grand['proceeds_usd'] == '2000'
+
+    assert len(acq_rows) == summary['export_counts']['acquisitions_and_transfers']
+    exit_acq = {row['direction']: row for row in acq_rows if row['event_id'] == str(exit_id)}
+    assert set(exit_acq) == {'spend', 'receive'}
+    _assert_subset(exit_acq['spend'], {
+        'amount': '32',
+        'basis_per_unit_usd': '1000',
+        'total_basis_usd': '32000',
+        'lot_ids': str(recv_id),
+        'rule_applied': 'built_in',
+    })
+    _assert_subset(exit_acq['receive'], {
+        'amount': '32',
+        'basis_per_unit_usd': '1000',
+        'total_basis_usd': '32000',
+        'basis_source': 'transfer_in',
+        'lot_ids': str(recv_id),
+        'rule_applied': 'built_in',
+    })
 
 
 def test_paired_swap_fee_overrides_fee_rule_and_reconciles_under_non_terminating_rate(
         database: DBHandler,
         tmp_path: Path,
 ) -> None:
-    """Uncapitalized paired swap fee ignores standalone fee rules (reporting `rule_applied=none`
-    to match `rules_and_settings.csv`), deducts full proceeds on top of cost basis, and marks
-    long-term lots `mixed` even when a non-terminating rate introduces 1-ULP Decimal rounding."""
+    """Uncapitalized paired swap fee ignores standalone fee rules (`rule_applied=built_in`
+    matching `rules_and_settings.csv`), deducts full proceeds on top of cost basis, and reconciles
+    exact Decimal sums even under non-terminating rates."""
     add_accounting_rule(
         database, HistoryEventType.TRADE, HistoryEventSubType.SPEND,
         accounting_treatment=TxAccountingTreatment.SWAP,
@@ -1328,7 +1354,7 @@ def test_paired_swap_fee_overrides_fee_rule_and_reconciles_under_non_terminating
     _assert_subset(fee_lots[0], {
         'category': 'fee',
         'amount_disposed': '0.7',
-        'holding_term': 'long_term',
+        'holding_days': '409',
         'tax_status': 'mixed',
         'cost_basis_usd': '14',
         'total_pnl_usd': '-14',
@@ -1338,16 +1364,22 @@ def test_paired_swap_fee_overrides_fee_rule_and_reconciles_under_non_terminating
     _assert_subset(fee_lots[1], {
         'category': 'fee',
         'amount_disposed': '0.3',
-        'holding_term': 'short_term',
+        'holding_days': '19',
         'tax_status': 'taxable',
         'cost_basis_usd': '3',
-        'taxable_pnl_usd': '-3',
         'taxfree_pnl_usd': '0',
-        'total_pnl_usd': '-3',
     })
+    assert abs(FVal(fee_lots[1]['taxable_pnl_usd']) - FVal('-3')) <= FVal('1e-70')
+    assert FVal(fee_lots[1]['taxable_pnl_usd']) == FVal(fee_lots[1]['total_pnl_usd'])
+    assert sum(FVal(r['amount_disposed']) for r in fee_lots) == FVal(pnl_by_id[str(fee_id)]['amount'])  # noqa: E501
     assert sum(FVal(r['proceeds_usd']) for r in fee_lots) == FVal(pnl_by_id[str(fee_id)]['proceeds_usd'])  # noqa: E501
-    assert sum(FVal(r['cost_basis_usd']) for r in fee_lots) == FVal('17')
-    assert sum(FVal(r['total_pnl_usd']) for r in fee_lots) == FVal('-17')
+    assert sum(FVal(r['cost_basis_usd']) for r in fee_lots) == FVal(pnl_by_id[str(fee_id)]['cost_basis_usd'])  # noqa: E501
+    assert sum(FVal(r['expense_usd']) for r in fee_lots) == FVal(pnl_by_id[str(fee_id)]['expense_usd'])  # noqa: E501
+    assert sum(FVal(r['taxable_pnl_usd']) for r in fee_lots) == FVal(pnl_by_id[str(fee_id)]['taxable_pnl_usd'])  # noqa: E501
+    assert sum(FVal(r['taxfree_pnl_usd']) for r in fee_lots) == FVal(pnl_by_id[str(fee_id)]['taxfree_pnl_usd'])  # noqa: E501
+    assert abs(
+        sum(FVal(r['total_pnl_usd']) for r in fee_lots) - FVal(pnl_by_id[str(fee_id)]['total_pnl_usd']),  # noqa: E501
+    ) <= FVal('1e-70')
 
 
 def test_zero_cost_acquisition_surfaces_acquired_basis_source_and_data_issue(
@@ -1476,3 +1508,297 @@ def test_export_uses_single_read_transaction(
         )
 
     assert read_ctx_calls == 1
+
+
+def test_year_end_subsecond_timestamps_included_in_period_and_excluded_from_next(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Events at 23:59:59.000/.500/.999 belong to the ending year in both summary and export,
+    while 00:00:00.000 of the next year belongs exclusively to the next year."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    next_year_start = Timestamp(DEC_31_2024 + 1)  # 2025-01-01T00:00:00Z
+    dec31_ms_000 = TimestampMS(DEC_31_2024 * 1000)
+    dec31_ms_500 = TimestampMS(DEC_31_2024 * 1000 + 500)
+    dec31_ms_999 = TimestampMS(DEC_31_2024 * 1000 + 999)
+    jan01_next_ms_000 = TimestampMS(next_year_start * 1000)
+
+    ev_buy = make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='10')
+    ev_000 = make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='1', sequence_index=0)
+    ev_500 = make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='1', sequence_index=1)
+    ev_999 = make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='1', sequence_index=2)
+    ev_next = make_evm_event(next_year_start, HistoryEventType.SPEND, amount='1', sequence_index=0)
+    ev_000.timestamp = dec31_ms_000
+    ev_500.timestamp = dec31_ms_500
+    ev_999.timestamp = dec31_ms_999
+    ev_next.timestamp = jan01_next_ms_000
+
+    _, id_000, id_500, id_999, id_next = _run_usd_cost_basis(
+        database=database,
+        events=[ev_buy, ev_000, ev_500, ev_999, ev_next],
+        price_map={
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, DEC_31_2024): '2000',
+            (A_ETH, next_year_start): '3000',
+        },
+    )
+
+    fq_2024 = HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024)
+    fq_2025 = HistoryEventFilterQuery.make(from_ts=next_year_start)
+    summary_2024 = query_pnl_report_summary(database=database, filter_query=fq_2024)
+    summary_2025 = query_pnl_report_summary(database=database, filter_query=fq_2025)
+    parsed_2024 = _export_and_parse(database, tmp_path / '2024', {PnlExportFile.PNL_EVENTS}, filter_query=fq_2024)  # noqa: E501
+    parsed_2025 = _export_and_parse(database, tmp_path / '2025', {PnlExportFile.PNL_EVENTS}, filter_query=fq_2025)  # noqa: E501
+
+    assert [r['event_id'] for r in parsed_2024[PnlExportFile.PNL_EVENTS][1]] == [
+        str(id_000), str(id_500), str(id_999),
+    ]
+    assert summary_2024['export_counts']['pnl_events'] == 3
+    assert summary_2024['totals']['total_pnl'] == '3000'
+    assert [r['event_id'] for r in parsed_2025[PnlExportFile.PNL_EVENTS][1]] == [str(id_next)]
+    assert summary_2025['export_counts']['pnl_events'] == 1
+    assert summary_2025['totals']['total_pnl'] == '2000'
+
+
+def test_directory_mode_atomic_and_non_overwriting(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Mid-write errors in directory mode leave prior exports intact and remove staging dirs,
+    and subsequent exports publish into fresh subdirectories without mixing files."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1'),
+        ],
+        price_map={(A_ETH, JAN_10_2024): '1000', (A_ETH, FEB_15_2024): '2000'},
+    )
+    fq = HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024)
+    first = export_pnl_report(
+        database=database,
+        filter_query=fq,
+        files={PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY},
+        directory_path=tmp_path,
+    )
+    first_dir = first.paths[0].parent
+    assert first_dir == tmp_path / 'rotki_pnl_2024_usd_fifo'
+    original_contents = {p.name: p.read_text(encoding='utf-8') for p in first.paths}
+
+    # Fail on the second file write during a retry into the same root directory
+    call_count = 0
+    real_write = export_pnl_report.__globals__['_write_csv_path']
+
+    def fail_on_second(path: Path, file_kind: PnlExportFile, ctx: Any) -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise OSError('simulated disk full on summary.csv')
+        real_write(path, file_kind, ctx)
+
+    with (
+        patch('rotkehlchen.accounting.cost_basis.export._write_csv_path', side_effect=fail_on_second),  # noqa: E501
+        pytest.raises(CSVWriteError, match='simulated disk full'),
+    ):
+        export_pnl_report(
+            database=database,
+            filter_query=fq,
+            files={PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY},
+            directory_path=tmp_path,
+        )
+
+    # First export is untouched and no temporary staging directory remains
+    assert list(tmp_path.iterdir()) == [first_dir]
+    assert {p.name: p.read_text(encoding='utf-8') for p in first_dir.iterdir()} == original_contents  # noqa: E501
+
+    # A subsequent single-file export lands in a fresh subdirectory without mixing with first_dir
+    second = export_pnl_report(
+        database=database,
+        filter_query=fq,
+        files={PnlExportFile.PNL_EVENTS},
+        directory_path=tmp_path,
+    )
+    assert second.paths == [tmp_path / 'rotki_pnl_2024_usd_fifo_1' / 'pnl_events.csv']
+    assert sorted(p.name for p in first_dir.iterdir()) == ['pnl_events.csv', 'summary.csv']
+
+
+@pytest.mark.parametrize('entire_spend', [False, True])
+@pytest.mark.parametrize(
+    'method',
+    [CostBasisMethod.FIFO, CostBasisMethod.LIFO, CostBasisMethod.ACB],
+)
+def test_exact_lot_reconciliation_under_non_terminating_rates_and_entire_spend(
+        database: DBHandler,
+        tmp_path: Path,
+        entire_spend: bool,
+        method: CostBasisMethod,
+) -> None:
+    """Per-lot sums reconcile with exact zero-ULP Decimal equality against pnl_events.csv across
+    FIFO/LIFO/ACB, mixed taxable/tax-free lots, non-terminating rates, and entire-spend rules."""
+    add_accounting_rule(
+        database,
+        HistoryEventType.SPEND,
+        HistoryEventSubType.NONE,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=entire_spend,
+    )
+    t_old = Timestamp(JAN_01_2024 - 400 * DAY)
+    t_recent = Timestamp(JAN_01_2024 - 10 * DAY)
+    _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(t_old, HistoryEventType.RECEIVE, amount='0.7'),
+            make_evm_event(t_recent, HistoryEventType.RECEIVE, amount='0.3'),
+            make_evm_event(JAN_10_2024, HistoryEventType.SPEND, amount='1'),
+        ],
+        price_map={
+            (A_ETH, t_old): str(FVal('100') / FVal('3')),
+            (A_ETH, t_recent): str(FVal('200') / FVal('7')),
+            (A_ETH, JAN_10_2024): str(FVal('1000') / FVal('7')),
+        },
+        method=method,
+        taxfree_after_period=365 * DAY,
+    )
+
+    fq = HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024)
+    parsed = _export_and_parse(
+        database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS}, filter_query=fq,  # noqa: E501
+    )
+    _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
+    _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
+    assert len(pnl_rows) == 1
+    assert len(lot_rows) == 2
+    assert sum(FVal(r['amount_disposed']) for r in lot_rows) == FVal(pnl_rows[0]['amount'])
+    assert sum(FVal(r['proceeds_usd']) for r in lot_rows) == FVal(pnl_rows[0]['proceeds_usd'])
+    assert sum(FVal(r['cost_basis_usd']) for r in lot_rows) == FVal(pnl_rows[0]['cost_basis_usd'])
+    assert sum(FVal(r['expense_usd']) for r in lot_rows) == FVal(pnl_rows[0]['expense_usd'])
+    assert sum(FVal(r['taxable_pnl_usd']) for r in lot_rows) == FVal(pnl_rows[0]['taxable_pnl_usd'])  # noqa: E501
+    assert sum(FVal(r['taxfree_pnl_usd']) for r in lot_rows) == FVal(pnl_rows[0]['taxfree_pnl_usd'])  # noqa: E501
+    assert abs(
+        sum(FVal(r['total_pnl_usd']) for r in lot_rows) - FVal(pnl_rows[0]['total_pnl_usd']),
+    ) <= FVal('1e-70')
+    for r in lot_rows:
+        assert FVal(r['taxable_pnl_usd']) + FVal(r['taxfree_pnl_usd']) == FVal(r['total_pnl_usd'])
+
+
+def test_partial_export_pushes_predicates_to_sql_and_scopes_data_issues(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Partial single-file exports push taxability/direction predicates into SQL instead of
+    materializing unrelated rows, while still attaching incomplete-swap issues to leg events."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    buy_id, sell_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='2'),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1'),
+        ],
+        price_map={(A_ETH, JAN_10_2024): '1000', (A_ETH, FEB_15_2024): '2000'},
+    )
+    # Attach an open INCOMPLETE_SWAP issue referencing sell_id via payload_json.present_legs
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO data_issues ('
+            'kind, location, location_label, protocol, asset, event_identifier, '
+            'ts_start, ts_end, severity, state, payload_json, created_at'
+            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                IssueKind.INCOMPLETE_SWAP.value,
+                LOCATION_ETHEREUM,
+                TEST_ADDR1,
+                '',
+                A_ETH.identifier,
+                None,
+                FEB_15_2024 * 1000,
+                FEB_15_2024 * 1000,
+                IssueSeverity.WARNING.value,
+                IssueState.OPEN.value,
+                json.dumps({'present_legs': [{'event_identifier': sell_id}]}),
+                FEB_15_2024,
+            ),
+        )
+
+    loaded_counts: list[int] = []
+    real_loader = export_pnl_report.__globals__['load_cost_basis_event_rows']
+
+    def tracking_loader(*args: Any, **kwargs: Any) -> list[Any]:
+        rows = real_loader(*args, **kwargs)
+        loaded_counts.append(len(rows))
+        return rows
+
+    with patch(
+        'rotkehlchen.accounting.cost_basis.export.load_cost_basis_event_rows',
+        side_effect=tracking_loader,
+    ):
+        pnl_only = _export_and_parse(database, tmp_path / 'pnl', {PnlExportFile.PNL_EVENTS})
+        lot_only = _export_and_parse(database, tmp_path / 'lot', {PnlExportFile.LOT_DISPOSALS})
+        acq_only = _export_and_parse(
+            database, tmp_path / 'acq', {PnlExportFile.ACQUISITIONS_AND_TRANSFERS},
+        )
+
+    # Each partial export loaded only 1 row from SQL (not both rows)
+    assert loaded_counts == [1, 1, 1]
+    assert pnl_only[PnlExportFile.PNL_EVENTS][1][0]['event_id'] == str(sell_id)
+    assert pnl_only[PnlExportFile.PNL_EVENTS][1][0]['data_issues'] == 'incomplete_swap'
+    assert lot_only[PnlExportFile.LOT_DISPOSALS][1][0]['disposal_event_id'] == str(sell_id)
+    assert acq_only[PnlExportFile.ACQUISITIONS_AND_TRANSFERS][1][0]['event_id'] == str(buy_id)
+    assert acq_only[PnlExportFile.ACQUISITIONS_AND_TRANSFERS][1][0]['data_issues'] == ''
+
+
+@pytest.mark.parametrize('bad_delimiter', [';;', '\n', '"'])
+def test_invalid_persisted_csv_delimiter_rejected_before_writing(
+        database: DBHandler,
+        tmp_path: Path,
+        bad_delimiter: str,
+) -> None:
+    """An invalid persisted csv_export_delimiter raises InputError before touching disk."""
+    _run_usd_cost_basis(database=database, events=[], price_map={})
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            "INSERT OR REPLACE INTO settings (name, value) VALUES ('csv_export_delimiter', ?)",
+            (bad_delimiter,),
+        )
+    target_dir = tmp_path / 'should_not_be_created'
+    with pytest.raises(InputError, match='csv_export_delimiter'):
+        export_pnl_report(
+            database=database,
+            filter_query=HistoryEventFilterQuery.make(),
+            files={PnlExportFile.PNL_EVENTS},
+            directory_path=target_dir,
+        )
+    assert not target_dir.exists()
+
+
+def test_rules_and_settings_records_active_filter_scope(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """rules_and_settings.csv records active non-date filter constraints in filter_scope."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='1'),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1'),
+        ],
+        price_map={(A_ETH, JAN_10_2024): '1000', (A_ETH, FEB_15_2024): '2000'},
+    )
+    filtered_fq = HistoryEventFilterQuery.make(
+        from_ts=JAN_01_2024,
+        to_ts=DEC_31_2024,
+        location=LOCATION_ETHEREUM,
+        assets=(A_ETH,),
+    )
+    parsed = _export_and_parse(
+        database, tmp_path, {PnlExportFile.RULES_AND_SETTINGS}, filter_query=filtered_fq,
+    )
+    metadata = {
+        r['key']: r['value']
+        for r in parsed[PnlExportFile.RULES_AND_SETTINGS][1]
+        if r['section'] == 'metadata'
+    }
+    assert 'location=ethereum (exact)' in metadata['filter_scope']
+    assert f'asset={A_ETH.identifier}' in metadata['filter_scope']

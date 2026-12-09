@@ -1059,11 +1059,16 @@ class DirectoryField(fields.Field):
 
     def _deserialize(
             self,
-            value: str,
+            value: Any,
             attr: str | None,  # pylint: disable=unused-argument
             data: Mapping[str, Any] | None,
             **_kwargs: Any,
     ) -> Path:
+        if not isinstance(value, str):
+            raise ValidationError('Directory path must be a string')
+        if value == '' or '\x00' in value:
+            raise ValidationError(f'Given path {value!r} is not a valid directory path')
+
         path = Path(value)
         if not path.exists():
             raise ValidationError(f'Given path {value} does not exist')

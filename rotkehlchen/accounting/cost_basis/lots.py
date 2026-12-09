@@ -45,9 +45,19 @@ SWAP_OUT_EVENT_ID: Final = 'swap_out_event_id'
 # Stored on the first spend-list entry for a taxable spend to record whether its effective
 # treatment counts cost-basis PnL, even when it consumes no lots.
 COUNTS_COST_BASIS: Final = 'counts_cost_basis'
+# Stored on the first spend-list entry for a taxable spend to record whether its effective
+# treatment also deducts the full spend proceeds as an expense, even when it consumes no lots.
+COUNTS_ENTIRE_AMOUNT_SPEND: Final = 'counts_entire_amount_spend'
 # Stored on the first spend-list entry when a BASIS_TRANSFER rule pairs the spend with its
 # receiving leg, even when it consumes no lots.
 BASIS_TRANSFER_IN_EVENT_ID: Final = 'basis_transfer_in_event_id'
+# Stored on ETH2 withdrawal rows when a single event combines validator principal transfer and
+# excess staking reward so downstream surfaces preserve both components without re-deriving them.
+ETH2_PRINCIPAL_AMOUNT: Final = 'eth2_principal_amount'
+ETH2_PRINCIPAL_BASIS: Final = 'eth2_principal_basis'
+ETH2_PRINCIPAL_LOT_IDS: Final = 'eth2_principal_lot_ids'
+ETH2_REWARD_AMOUNT: Final = 'eth2_reward_amount'
+ETH2_REWARD_BASIS_PER_UNIT: Final = 'eth2_reward_basis_per_unit'
 
 
 class BasisSource(StrEnum):

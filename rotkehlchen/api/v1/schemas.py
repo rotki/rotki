@@ -1838,6 +1838,15 @@ class DisabledChainQueriesField(fields.Field):
         return deserialized
 
 
+def _validate_csv_export_delimiter(value: str | None) -> None:
+    if value is None:
+        return
+    if len(value) != 1 or value in ('\r', '\n', '"'):
+        raise ValidationError(
+            'CSV export delimiter must be a single character (not a quote or newline)',
+        )
+
+
 class ModifiableSettingsSchema(Schema):
     """This is the Schema for the settings that can be modified via the API"""
     premium_should_sync = fields.Bool(load_default=None)
@@ -1975,7 +1984,10 @@ class ModifiableSettingsSchema(Schema):
     use_asset_collections_in_cost_basis = fields.Boolean(load_default=None)
     ask_user_upon_size_discrepancy = fields.Boolean(load_default=None)
     auto_detect_tokens = fields.Boolean(load_default=None)
-    csv_export_delimiter = EmptyAsNoneStringField(load_default=None)
+    csv_export_delimiter = EmptyAsNoneStringField(
+        load_default=None,
+        validate=_validate_csv_export_delimiter,
+    )
     asset_movement_amount_tolerance = fields.Decimal(
         load_default=None,
         as_string=True,
