@@ -1749,6 +1749,64 @@ def test_upload_restarts_when_server_names_another_upload(
     ))
     assert server.ranges == ['0-9', '10-19', '0-9', '10-19', '20-24']
     assert server.upload_ids == [None, 'abc', None, 'new', 'new']
+    assert server.sleeps == [2]  # backs off like a failed chunk
+
+
+def test_upload_fails_when_server_keeps_naming_another_upload(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """Restarts for another upload use up the attempts of a failed chunk, so a server that
+    keeps doing it fails the upload instead of being sent the backup back to back"""
+    server = _ChunkUploadServer(
+        _partial(),
+        _range_mismatch(expected_start=10, upload_id='other'),
+        *[_partial(), _range_mismatch(expected_start=10, upload_id='other')] * 3,
+    )
+    with pytest.raises(RemoteError):
+        chunk_upload(server)
+
+    assert server.ranges == ['0-9', '10-19'] * 4
+    assert server.sleeps == [2, 5, 10]
+
+
+@pytest.mark.parametrize('upload_id', [True, ''])
+def test_upload_ignores_invalid_upload_id_in_range_mismatch(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        upload_id: bool | str,
+) -> None:
+    """An upload_id that is not a usable id, such as a bool or an empty string, is not sent
+    with the next chunks"""
+    chunk_upload(server := _ChunkUploadServer(
+        MockResponse(
+            HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+            json.dumps({'error_code': 'range_mismatch', 'expected_start': 0, 'upload_id': upload_id}),  # noqa: E501
+        ),
+        _partial(),
+        _partial(),
+        DONE,
+    ))
+    assert server.ranges == ['0-9', '0-9', '10-19', '20-24']
+    assert server.upload_ids == [None, None, 'abc', 'abc']
+
+
+def test_upload_starts_over_when_server_does_not_recognize_smaller_retry(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """Nest versions that recognize only a retry reaching the end as the stored backup answer
+    the smaller retry of a cut off last chunk with a 416 to start over, which uploads the
+    backup again"""
+    chunk_upload(server := _ChunkUploadServer(
+        _partial(),
+        _partial(),
+        requests.exceptions.ReadTimeout('read timed out'),
+        _range_mismatch(expected_start=0),
+        *[_partial()] * 6,
+        DONE,
+    ))
+    assert server.ranges == [  # the chunk stays smaller after the cut off
+        '0-9', '10-19', '20-24', '20-23', '0-3', '4-7', '8-11', '12-15', '16-19', '20-23', '24-24',
+    ]
+    assert server.sleeps == [2, 2]
 
 
 def test_upload_fails_when_server_goes_back(

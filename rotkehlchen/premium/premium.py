@@ -333,7 +333,10 @@ def _range_mismatch_resume(
         return None
 
     upload_id = body.get('upload_id')
-    return expected_start, upload_id if isinstance(upload_id, (str, int)) else None
+    if type(upload_id) not in (str, int) or upload_id == '':  # no isinstance, as for bool
+        upload_id = None
+
+    return expected_start, upload_id
 
 
 def _is_backup_stored(response: requests.Response) -> bool:
@@ -1043,6 +1046,7 @@ class Premium:
         total_size, upload_id, chunk_size = len(data_blob), None, UPLOAD_CHUNK_SIZE
         max_requests = 2 * -(-total_size // MIN_UPLOAD_CHUNK_SIZE) + UPLOAD_EXTRA_REQUESTS
         offset = failed_attempts = refused_attempts = sent_requests = done_chunks = 0
+        restarts = 0  # of the whole upload, when the server names another one
         reported_range: tuple[int, int] | None = None
         while offset < total_size:
             if sent_requests == max_requests:
@@ -1098,8 +1102,10 @@ class Premium:
             if response is not None and response.status_code == HTTPStatus.OK:
                 # Nest answers 200 only once it holds the whole backup. A chunk that is not
                 # the last gets it when the last one was stored but its answer was lost, and
-                # the retry of that chunk was made smaller after the cut off. The body tells
-                # it apart from a 200 of something else, such as a captive portal.
+                # the retry of that chunk was made smaller after the cut off. Nest versions
+                # that only recognize a retry reaching the end answer it with a 416 to start
+                # over instead, which uploads it again. The body tells a 200 apart from one
+                # of something else, such as a captive portal.
                 if _is_backup_stored(response):
                     return
 
@@ -1144,20 +1150,27 @@ class Premium:
             ):
                 expected_start, server_upload_id = resume
                 # str() as one body may send the id as a number and the other as a string
-                if (
+                other_upload = (
                     server_upload_id is not None and upload_id is not None and
                     str(upload_id) != str(server_upload_id)
-                ):
+                )
+                if other_upload:
                     log.warning(  # not the upload we sent to, so start a new one
-                        'rotki server named another upload in a range mismatch. Restarting',
+                        'rotki server named another upload in a range mismatch',
                         upload_id=upload_id,
                         server_upload_id=server_upload_id,
+                        restarts=restarts,
                     )
-                    offset, upload_id, done_chunks = 0, None, 0
-                    failed_attempts = refused_attempts = 0
-                    continue
+                    # Restarts back off like a failed chunk and have as many attempts, but
+                    # for the whole upload, so a server or proxy that keeps doing it is not
+                    # sent the backup back to back and fails it instead
+                    if restarts < len(UPLOAD_CHUNK_RETRY_DELAYS):
+                        cancellable_sleep(UPLOAD_CHUNK_RETRY_DELAYS[restarts])
+                        restarts, failed_attempts, refused_attempts = restarts + 1, 0, 0
+                        offset, upload_id, done_chunks = 0, None, 0
+                        continue
 
-                if 0 < expected_start < offset:
+                elif 0 < expected_start < offset:
                     log.error(
                         'rotki server lost part of the backup upload it had accepted',
                         offset=offset,
@@ -1174,7 +1187,7 @@ class Premium:
                 progressed = expected_start > offset  # the server got more than we knew
                 # A server that keeps asking for what we sent uses up the attempts, so it
                 # can't loop forever. Without an upload_id only a new upload can start.
-                if (upload_id is not None or expected_start == 0) and (
+                if not other_upload and (upload_id is not None or expected_start == 0) and (
                     progressed or failed_attempts < len(UPLOAD_CHUNK_RETRY_DELAYS)
                 ):
                     log.info(
