@@ -1,13 +1,17 @@
+import csv
+import gzip
 import json
 import logging
+import re
+import zlib
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
 from json.decoder import JSONDecodeError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
-import pandas as pd
 import requests
 from requests import Response
 from web3 import Web3
@@ -66,6 +70,9 @@ AIRDROPS_INDEX: Final = f'{AIRDROPS_REPO_BASE}/airdrops/index_v4.json'
 ETAG_CACHE_KEY: Final = 'ETag'
 JSON_PATH_SEPARATOR_API_AIRDROPS: Final = '/'
 AIRDROP_IDENTIFIER_KEY: Final = 'airdrop_identifier'
+AIRDROP_CSV_CHUNK_SIZE: Final = 1 << 20  # 1 MiB decompressed buffer
+AIRDROP_MEMMEM_PREFILTER_LIMIT: Final = 64
+AIRDROP_SCAN_MAX_WORKERS: Final = 4
 
 LINEA_RPC_URL: Final = 'https://linea-rpc.publicnode.com'
 LINEA_AIRDROP_CUTOFF: Final = Timestamp(1765324740)  # Dec 9 2025 23:59
@@ -365,13 +372,15 @@ def _process_airdrop_csv(response: Response, filename: Path) -> None:
     """Write and validate a downloaded compressed airdrop CSV."""
     filename.write_bytes(response.content)
     try:
-        if len(pd.read_csv(filename, nrows=1).columns) < 2:
+        with gzip.open(filename, 'rt', encoding='utf-8', newline='') as fh:
+            header = next(csv.reader(fh), None)
+        if header is None or len(header) < 2:
             filename.unlink()
             raise RemoteError(
                 f'Invalid CSV file {filename}. Removing it.',
                 cause=FailureCause.BAD_DATA,
             )
-    except (OSError, UnicodeDecodeError, pd.errors.ParserError) as e:
+    except (OSError, zlib.error, UnicodeDecodeError, csv.Error) as e:
         filename.unlink()
         log.error('Deleted invalid CSV file %s due to %s', filename, e)
         raise RemoteError(
@@ -380,15 +389,66 @@ def _process_airdrop_csv(response: Response, filename: Path) -> None:
         ) from e
 
 
+def _compile_address_matcher(
+        addresses: Sequence[ChecksumEvmAddress],
+) -> tuple[frozenset[ChecksumEvmAddress], re.Pattern[bytes], tuple[bytes, ...] | None]:
+    """Compile a prefilter and regex to match rows for ``addresses`` in compressed CSV bytes."""
+    addr_set = frozenset(addresses)
+    pattern = re.compile(
+        rb'^"?(?:' + b'|'.join(re.escape(a.encode('utf-8')) for a in addr_set) + rb')"?,[^\r\n]*',
+        re.MULTILINE,
+    )
+    addr_bytes = (
+        tuple(a.encode('utf-8') for a in addr_set)
+        if len(addr_set) <= AIRDROP_MEMMEM_PREFILTER_LIMIT
+        else None
+    )
+    return addr_set, pattern, addr_bytes
+
+
+def _scan_airdrop_csv(
+        filename: Path,
+        addresses: frozenset[ChecksumEvmAddress],
+        pattern: re.Pattern[bytes],
+        addr_bytes: tuple[bytes, ...] | None,
+) -> list[tuple[str, str]]:
+    """Stream a gzip-compressed airdrop CSV and extract ``(address, amount)`` matches."""
+    matches: list[tuple[str, str]] = []
+
+    def _collect_matches(block: bytes) -> None:
+        if addr_bytes is not None and not any(ab in block for ab in addr_bytes):
+            return
+        for match in pattern.finditer(block):
+            row = next(csv.reader([match.group(0).decode('utf-8')]), None)
+            if row is not None and len(row) >= 2 and row[0] in addresses:
+                matches.append((row[0], row[1]))
+
+    with gzip.open(filename, 'rb') as fh:
+        if not fh.readline():  # skip header
+            return matches
+        tail = b''
+        while chunk := fh.read(AIRDROP_CSV_CHUNK_SIZE):
+            buf = tail + chunk
+            last_nl = buf.rfind(b'\n')
+            if last_nl == -1:
+                tail = buf
+                continue
+            _collect_matches(buf[:last_nl + 1])
+            tail = buf[last_nl + 1:]
+        if tail:
+            _collect_matches(tail)
+
+    return matches
+
+
 def get_airdrop_data(
         airdrop_data: AirdropFileMetadata,
         name: str,
         data_dir: Path,
         addresses: Sequence[ChecksumEvmAddress],
-) -> pd.DataFrame:
-    """Returns the airdrop's file after downloading it locally for the first time.
-    If a new file is found in the index, it will be downloaded again to update the local copy
-    and return new data."""
+) -> list[tuple[str, str]]:
+    """Returns matching ``(address, amount)`` rows from the airdrop's file after ensuring the
+    local copy is downloaded and up to date."""
     airdrops_dir = data_dir / APPDIR_NAME / AIRDROPSDIR_NAME
 
     filename = _maybe_get_updated_file(
@@ -399,19 +459,16 @@ def get_airdrop_data(
         process_response=_process_airdrop_csv,
     )
 
-    columns = pd.read_csv(filename, nrows=0).columns[:2].tolist()
     if len(addresses) == 0:
-        return pd.DataFrame(columns=columns)
+        return []
 
-    matching_chunks = [
-        filtered_chunk
-        for chunk in pd.read_csv(filename, usecols=columns, dtype=str, chunksize=100_000)
-        if not (filtered_chunk := chunk[chunk[columns[0]].isin(addresses)]).empty
-    ]
-    if len(matching_chunks) == 0:
-        return pd.DataFrame(columns=columns)
-
-    return pd.concat(matching_chunks, ignore_index=True)
+    addr_set, pattern, addr_bytes = _compile_address_matcher(addresses)
+    return _scan_airdrop_csv(
+        filename=filename,
+        addresses=addr_set,
+        pattern=pattern,
+        addr_bytes=addr_bytes,
+    )
 
 
 def get_poap_airdrop_data(airdrop_data: list[str], name: str, data_dir: Path) -> dict[str, Any]:
@@ -595,6 +652,69 @@ def process_airdrop_with_api_data(
     return temp_airdrop_tuples, found_data
 
 
+def _build_airdrop_file_results(
+        protocol_name: str,
+        airdrop_data: AirdropFileMetadata,
+        matched_rows: Sequence[tuple[str, str]],
+        tolerance_for_amount_check: FVal,
+) -> tuple[list[AirdropClaimEventQueryParams], dict[ChecksumEvmAddress, dict]]:
+    """Build claim query params and user payload from matched ``(address, amount)`` rows."""
+    # In the shutter airdrop the claim of the vested SHU is decoded as informational/none
+    if protocol_name == 'shutter':
+        claim_event_type = HistoryEventType.INFORMATIONAL
+        claim_event_subtype = HistoryEventSubType.NONE
+    else:
+        claim_event_type = HistoryEventType.RECEIVE
+        claim_event_subtype = HistoryEventSubType.AIRDROP
+
+    temp_found_data: dict[ChecksumEvmAddress, dict] = defaultdict(lambda: defaultdict(dict))
+    temp_airdrop_tuples = []
+    for address, amount_raw in matched_rows:
+        if protocol_name in {
+            'cornichon',
+            'tornado',
+            'grain',
+            'lido',
+            'sdl',
+            'cow_mainnet',
+            'cow_gnosis',
+        }:
+            amount: str | FVal = token_normalized_value_decimals(int(amount_raw), 18)
+        else:
+            amount = amount_raw
+
+        addr = string_to_evm_address(address)
+        temp_found_data[addr][protocol_name] = {
+            'amount': str(amount),
+            'asset': airdrop_data.asset,
+            'link': airdrop_data.url,
+            'claimed': False,
+            'has_decoder': airdrop_data.has_decoder,
+        }
+        if airdrop_data.cutoff_time is not None:
+            temp_found_data[addr][protocol_name]['cutoff_time'] = airdrop_data.cutoff_time
+
+        _enrich_user_airdrop_data(
+            user_data=temp_found_data[addr],
+            protocol_name=protocol_name,
+            airdrop_data=airdrop_data,
+        )
+        temp_airdrop_tuples.append(
+            AirdropClaimEventQueryParams(
+                protocol=protocol_name,
+                event_type=claim_event_type,
+                event_subtype=claim_event_subtype,
+                location_label=addr,
+                asset=airdrop_data.asset,
+                tolerance=FValWithTolerance(
+                    value=FVal(amount),
+                    tolerance=tolerance_for_amount_check,
+                ),
+            ),
+        )
+    return temp_airdrop_tuples, temp_found_data
+
+
 def _process_airdrop_file(
         addresses: Sequence[ChecksumEvmAddress],
         data_dir: Path,
@@ -609,70 +729,18 @@ def _process_airdrop_file(
     with information about the asset for the airdrop, the amount, deadlines and other
     relevant details.
     """
-
-    # In the shutter airdrop the claim of the vested SHU is decoded as informational/none
-    if protocol_name == 'shutter':
-        claim_event_type = HistoryEventType.INFORMATIONAL
-        claim_event_subtype = HistoryEventSubType.NONE
-    else:
-        claim_event_type = HistoryEventType.RECEIVE
-        claim_event_subtype = HistoryEventSubType.AIRDROP
-
-    # temporarily store this protocol's data here
-    temp_found_data: dict[ChecksumEvmAddress, dict] = defaultdict(lambda: defaultdict(dict))
-    temp_airdrop_tuples = []
-    airdrop_dataframe = get_airdrop_data(
+    matched_rows = get_airdrop_data(
         airdrop_data=airdrop_data,
         name=protocol_name,
         data_dir=data_dir,
         addresses=addresses,
     )
-
-    for address, amount_raw in airdrop_dataframe.itertuples(index=False, name=None):
-        if protocol_name in {
-            'cornichon',
-            'tornado',
-            'grain',
-            'lido',
-            'sdl',
-            'cow_mainnet',
-            'cow_gnosis',
-        }:
-            amount = token_normalized_value_decimals(int(amount_raw), 18)
-        else:
-            amount = amount_raw
-
-        if address in addresses:
-            addr = string_to_evm_address(address)
-            temp_found_data[addr][protocol_name] = {
-                'amount': str(amount),
-                'asset': airdrop_data.asset,
-                'link': airdrop_data.url,
-                'claimed': False,
-                'has_decoder': airdrop_data.has_decoder,
-            }
-            if airdrop_data.cutoff_time is not None:
-                temp_found_data[addr][protocol_name]['cutoff_time'] = airdrop_data.cutoff_time
-
-            _enrich_user_airdrop_data(
-                user_data=temp_found_data[addr],
-                protocol_name=protocol_name,
-                airdrop_data=airdrop_data,
-            )
-            temp_airdrop_tuples.append(
-                AirdropClaimEventQueryParams(
-                    protocol=protocol_name,
-                    event_type=claim_event_type,
-                    event_subtype=claim_event_subtype,
-                    location_label=addr,
-                    asset=airdrop_data.asset,
-                    tolerance=FValWithTolerance(
-                        value=FVal(amount),
-                        tolerance=tolerance_for_amount_check,
-                    ),
-                ),
-            )
-    return temp_airdrop_tuples, temp_found_data
+    return _build_airdrop_file_results(
+        protocol_name=protocol_name,
+        airdrop_data=airdrop_data,
+        matched_rows=matched_rows,
+        tolerance_for_amount_check=tolerance_for_amount_check,
+    )
 
 
 def check_airdrops(
@@ -689,16 +757,12 @@ def check_airdrops(
     airdrop_tuples = []
     airdrops, poap_airdrops = fetch_airdrops_metadata(database=database)
     data_dir = database.user_data_dir.parent.parent
+    airdrops_dir = data_dir / APPDIR_NAME / AIRDROPSDIR_NAME
 
+    file_airdrops: list[tuple[str, AirdropFileMetadata]] = []
     for protocol_name, airdrop_data in airdrops.items():
         if isinstance(airdrop_data, AirdropFileMetadata):
-            temp_airdrop_tuples, temp_found_data = _process_airdrop_file(
-                addresses=addresses,
-                data_dir=data_dir,
-                airdrop_data=airdrop_data,
-                protocol_name=protocol_name,
-                tolerance_for_amount_check=tolerance_for_amount_check,
-            )
+            file_airdrops.append((protocol_name, airdrop_data))
         else:  # airdrop with api metadata AirdropAPIData
             temp_airdrop_tuples, temp_found_data = process_airdrop_with_api_data(
                 addresses=addresses,
@@ -706,10 +770,54 @@ def check_airdrops(
                 protocol_name=protocol_name,
                 tolerance_for_amount_check=tolerance_for_amount_check,
             )
+            airdrop_tuples.extend(temp_airdrop_tuples)
+            for temp_addr, data in temp_found_data.items():
+                found_data[temp_addr].update(data)
 
-        airdrop_tuples.extend(temp_airdrop_tuples)
-        for temp_addr, data in temp_found_data.items():
-            found_data[temp_addr].update(data)
+    # Resolve/download files sequentially (GlobalDB writes), then scan local .csv.gz in parallel.
+    resolved_files = [
+        (
+            protocol_name,
+            airdrop_data,
+            _maybe_get_updated_file(
+                data_dir=airdrops_dir,
+                file_hash=airdrop_data.file_hash,
+                name=f'{protocol_name}.csv.gz',
+                remote_url=airdrop_data.file_path,
+                process_response=_process_airdrop_csv,
+            ),
+        )
+        for protocol_name, airdrop_data in file_airdrops
+    ]
+    if len(addresses) != 0 and resolved_files:
+        addr_set, pattern, addr_bytes = _compile_address_matcher(addresses)
+        if len(resolved_files) == 1:
+            matched_per_file = [
+                _scan_airdrop_csv(resolved_files[0][2], addr_set, pattern, addr_bytes),
+            ]
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(AIRDROP_SCAN_MAX_WORKERS, len(resolved_files)),
+            ) as executor:
+                matched_per_file = list(executor.map(
+                    lambda item: _scan_airdrop_csv(item[2], addr_set, pattern, addr_bytes),
+                    resolved_files,
+                ))
+
+        for (protocol_name, airdrop_data, _), matched_rows in zip(
+            resolved_files,
+            matched_per_file,
+            strict=True,
+        ):
+            temp_airdrop_tuples, temp_found_data = _build_airdrop_file_results(
+                protocol_name=protocol_name,
+                airdrop_data=airdrop_data,
+                matched_rows=matched_rows,
+                tolerance_for_amount_check=tolerance_for_amount_check,
+            )
+            airdrop_tuples.extend(temp_airdrop_tuples)
+            for temp_addr, data in temp_found_data.items():
+                found_data[temp_addr].update(data)
 
     claim_events_tuple = calculate_claimed_airdrops(
         airdrop_data=airdrop_tuples,
