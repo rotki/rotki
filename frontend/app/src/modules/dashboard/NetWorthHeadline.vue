@@ -17,6 +17,10 @@ import PercentageDisplay from '@/modules/shell/components/display/PercentageDisp
  * In the history view the timeframe delta is replaced by the difference from the queried net worth:
  * the delta measures against queried snapshots, so against a history total it would be meaningless.
  * Both occupy the same one-line slot, so switching views moves nothing below it.
+ *
+ * During a refresh the delta stays on screen and follows the total it describes, muted to the
+ * secondary text colour until the load settles: a refresh that dips red halfway would otherwise
+ * read as a real loss. Only the first load, with no total yet, shows a skeleton.
  */
 const { approximate = false, balanceDelta, busy, loadingNetWorth, percentage } = defineProps<{
   balanceDelta: BigNumber;
@@ -26,7 +30,7 @@ const { approximate = false, balanceDelta, busy, loadingNetWorth, percentage } =
   percentage: string;
   /** The first load has not produced a net worth yet. */
   loadingNetWorth: boolean;
-  /** Any load is running, so the delta would move while it is read. */
+  /** Any load is running, so the delta may still move: it is shown muted until the load settles. */
   busy: boolean;
 }>();
 
@@ -48,6 +52,9 @@ const indicator = computed<string>(() => {
 });
 
 const balanceClass = computed<string>(() => {
+  if (busy)
+    return 'text-rui-text-secondary!';
+
   if (balanceDelta.isNegative())
     return 'text-rui-error! dark:text-rui-error-lighter!';
 
@@ -101,14 +108,16 @@ const balanceClass = computed<string>(() => {
       />
     </div>
     <RuiSkeletonLoader
-      v-else-if="busy"
+      v-else-if="loadingNetWorth"
       class="w-48 h-6"
       data-testid="overall-balances-delta-loading"
     />
     <div
       v-else
       :class="balanceClass"
-      class="flex items-center gap-2 font-medium"
+      class="flex items-center gap-2 font-medium transition-colors"
+      :aria-busy="busy"
+      data-testid="overall-balances-delta"
     >
       <RuiIcon
         :name="indicator"
