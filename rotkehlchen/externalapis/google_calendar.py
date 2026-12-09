@@ -37,6 +37,7 @@ class GoogleCalendarAPI:
 
     def __init__(self, database: DBHandler) -> None:
         self.db = database
+        self._session = requests.Session()
         self._credentials: Credentials | None = None
         self._auth_code: str | None = None
         self._auth_error: str | None = None
@@ -168,11 +169,11 @@ class GoogleCalendarAPI:
         - RemoteError if the request could not reach Google
         """
         credentials = self._get_credentials()
-        if credentials is None:
+        if credentials is None or not credentials.valid or not credentials.token:
             raise AuthenticationError('Google Calendar not authenticated')
 
         try:
-            return requests.request(
+            return self._session.request(
                 method=method,
                 url=f'{GOOGLE_CALENDAR_API_BASE}{path}',
                 headers={'Authorization': f'Bearer {credentials.token}'},
@@ -185,6 +186,25 @@ class GoogleCalendarAPI:
                 f'Failed to connect to Google Calendar API: {e}',
                 cause=FailureCause.NETWORK,
             ) from e
+
+    @staticmethod
+    def _raise_for_auth_error(response: requests.Response, context: str) -> None:
+        """Raise RemoteError with FailureCause.AUTH on 401 or insufficient-scope 403."""
+        if response.status_code == 401:
+            raise RemoteError(
+                f'Google Calendar authentication failed while {context}: '
+                f'{response.status_code} {response.text}',
+                cause=FailureCause.AUTH,
+            )
+        if (
+            response.status_code == 403 and
+            'insufficient authentication scopes' in response.text.lower()
+        ):
+            raise RemoteError(
+                'Insufficient permissions for Google Calendar. Please disconnect and '
+                'reconnect to grant the necessary permissions.',
+                cause=FailureCause.AUTH,
+            )
 
     def _invalidate_calendar_id(self) -> None:
         """Forget the stored calendar ID so the next _get_or_create_calendar creates a new one.
@@ -206,7 +226,8 @@ class GoogleCalendarAPI:
         - AuthenticationError if Google Calendar is not authenticated
         - RemoteError if insufficient permissions or API errors occur
         """
-        if self._get_credentials() is None:
+        credentials = self._get_credentials()
+        if credentials is None or not credentials.valid or not credentials.token:
             raise AuthenticationError('Google Calendar not authenticated')
 
         cred_data = self._load_external_credentials()
@@ -226,22 +247,20 @@ class GoogleCalendarAPI:
             'timeZone': 'UTC',
         }
         response = self._calendar_request('POST', '/calendars', json_body=calendar_body)
-        if (
-            response.status_code == 403 and
-            'insufficient authentication scopes' in response.text.lower()
-        ):
-            raise RemoteError(
-                'Insufficient permissions for Google Calendar. Please disconnect and '
-                'reconnect to grant the necessary permissions.',
-                cause=FailureCause.AUTH,
-            )
+        self._raise_for_auth_error(response, 'creating calendar')
         if not response.ok:
             raise RemoteError(
                 f'Failed to get or create Rotki calendar: {response.status_code} {response.text}',
                 cause=FailureCause.REMOTE_REJECTED,
             )
 
-        calendar_id = self._decoded_body(response, 'created calendar')['id']
+        calendar_data = self._decoded_body(response, 'created calendar')
+        calendar_id = calendar_data.get('id')
+        if not isinstance(calendar_id, str) or not calendar_id:
+            raise RemoteError(
+                f'Google returned created calendar without a valid ID: {calendar_data}',
+                cause=FailureCause.BAD_DATA,
+            )
         log.info('Created new Rotki calendar with ID: %s', calendar_id)
 
         # Store the calendar ID in credentials
@@ -292,6 +311,7 @@ class GoogleCalendarAPI:
                 f'/calendars/{quote(calendar_id, safe="")}/events',
                 params=params,
             )
+            self._raise_for_auth_error(response, 'listing calendar events')
             if response.status_code == 404:
                 log.warning(f'Calendar {calendar_id} not found, creating new calendar')
                 self._invalidate_calendar_id()
@@ -392,29 +412,42 @@ class GoogleCalendarAPI:
             # Check if event already exists
             existing_event = existing_events.get((entry.name, event_start_iso))
             events_path = f'/calendars/{quote(calendar_id, safe="")}/events'
+            was_update = False
             if existing_event is not None:
                 response = self._calendar_request(
                     'PUT',
                     f'{events_path}/{quote(existing_event["id"], safe="")}',
                     json_body=event_data,
                 )
+                if response.status_code == 404:
+                    # PUT returns 404 both when the calendar is deleted and when just
+                    # this single event is missing. Retry POST on the same calendar first.
+                    response = self._calendar_request('POST', events_path, json_body=event_data)
+                else:
+                    was_update = True
             else:
                 response = self._calendar_request('POST', events_path, json_body=event_data)
+
+            self._raise_for_auth_error(response, f'syncing event "{entry.name}"')
 
             if response.status_code == 404:
                 # Calendar was deleted, recreate and retry the event
                 log.warning('Calendar %s not found during event sync, recreating', calendar_id)
                 self._invalidate_calendar_id()
                 calendar_id = self._get_or_create_calendar()
+                existing_events = {}  # the new calendar has no known events
                 retry_response = self._calendar_request(
                     'POST',
                     f'/calendars/{quote(calendar_id, safe="")}/events',
                     json_body=event_data,
                 )
+                self._raise_for_auth_error(
+                    retry_response,
+                    f'syncing event "{entry.name}" after calendar recreation',
+                )
                 if retry_response.ok:
                     events_created += 1
                     log.debug('Created event: %s (after calendar recreation)', entry.name)
-                    existing_events = {}  # the new calendar has no known events
                 else:
                     error_msg = (
                         f'Failed sync for "{entry.name}" after recreation: '
@@ -423,12 +456,12 @@ class GoogleCalendarAPI:
                     log.error(error_msg)
                     errors.append(error_msg)
             elif response.ok:
-                if existing_event is not None:
+                if was_update:
                     events_updated += 1
-                    log.debug(f'Updated event: {entry.name}')
+                    log.debug('Updated event: %s', entry.name)
                 else:
                     events_created += 1
-                    log.debug(f'Created event: {entry.name}')
+                    log.debug('Created event: %s', entry.name)
             else:
                 error_msg = (
                     f'Failed to sync event "{entry.name}": '
@@ -509,12 +542,18 @@ class GoogleCalendarAPI:
         - RemoteError if the body is not JSON, which no retry or other key would change
         """
         try:
-            return response.json()
+            body = response.json()
         except requests.exceptions.JSONDecodeError as e:
             raise RemoteError(
                 f'Google returned undecodable {what}: {response.text}',
                 cause=FailureCause.BAD_DATA,
             ) from e
+        if not isinstance(body, dict):
+            raise RemoteError(
+                f'Google returned unexpected {what} payload: {response.text}',
+                cause=FailureCause.BAD_DATA,
+            )
+        return body
 
     def _validate_access_token(self, access_token: str) -> dict[str, Any]:
         """Validate access token and return user info.
