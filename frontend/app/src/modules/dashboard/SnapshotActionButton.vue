@@ -47,6 +47,7 @@ async function forceSaveAndClose(): Promise<void> {
         variant="default"
         size="sm"
         custom-color
+        :loading="forceSaving"
         v-bind="attrs"
         class="p-2!"
         data-testid="snapshot-action"

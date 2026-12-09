@@ -71,7 +71,7 @@ function choose(source: SourceTotal): void {
       >
         <button
           type="button"
-          class="grid grid-cols-[10px_1fr_auto_4.5rem] items-center gap-2.5 w-full px-1.5 py-1 rounded-sm text-left text-sm hover:bg-rui-grey-100 dark:hover:bg-rui-grey-800"
+          class="grid grid-cols-[10px_1fr_auto_4.5rem] items-center gap-2.5 w-full px-1.5 py-1 rounded-sm text-left text-sm hover:bg-rui-grey-100 dark:hover:bg-rui-grey-800 focus-visible:focus-ring"
           :class="{ 'bg-rui-primary/10!': selectedKind === source.kind, 'text-rui-text-secondary': source.excluded }"
           :aria-pressed="source.kind === ExtraKind.NFT ? undefined : selectedKind === source.kind"
           :data-kind="source.kind"
@@ -124,7 +124,7 @@ function choose(source: SourceTotal): void {
       >
         <button
           type="button"
-          class="grid grid-cols-[10px_1fr_auto_4.5rem] items-center gap-2.5 w-full px-1.5 py-1 rounded-sm text-left text-sm hover:bg-rui-grey-100 dark:hover:bg-rui-grey-800"
+          class="grid grid-cols-[10px_1fr_auto_4.5rem] items-center gap-2.5 w-full px-1.5 py-1 rounded-sm text-left text-sm hover:bg-rui-grey-100 dark:hover:bg-rui-grey-800 focus-visible:focus-ring"
           data-testid="dashboard-source-legend-liabilities"
           @click="emit('jump', 'liabilities')"
         >

@@ -55,7 +55,7 @@ const claimable = computed<ProtocolBalance[]>(() => protocols.filter(hasAwaiting
       >
         <template #activator="{ open, attrs }">
           <div
-            class="rounded-full h-7 px-1.5 min-w-7 bg-rui-grey-100 dark:bg-rui-grey-800 flex items-center justify-center font-medium text-xs text-rui-text-secondary cursor-pointer transition-colors"
+            class="rounded-full h-7 px-1.5 min-w-7 bg-rui-grey-100 dark:bg-rui-grey-800 flex items-center justify-center font-medium text-xs text-rui-text-secondary dark:text-rui-text cursor-pointer transition-colors"
             :class="{ 'bg-rui-grey-200 dark:bg-rui-grey-700': open }"
             v-bind="attrs"
           >

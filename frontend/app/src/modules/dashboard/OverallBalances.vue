@@ -2,9 +2,9 @@
 import type { BigNumber } from '@rotki/common';
 import type { SourceKind } from '@/modules/dashboard/holdings/core/holdings-types';
 import { RuiButton, RuiCard, RuiIcon, RuiProgress } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
+import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
-import { computed, ref, useTemplateRef } from 'vue';
+import { computed, ref, shallowRef, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useBalancesLoading } from '@/modules/balances/use-balance-loading';
 import { useBalanceView } from '@/modules/balances/view/use-balance-view';
@@ -44,6 +44,18 @@ const loadingNetWorth = useNetWorthLoading();
 const isBusy = computed<boolean>(() => get(loadingNetWorth) || get(isLoading));
 
 const { fetchNetValue } = useStatisticsDataFetching();
+
+const retrying = shallowRef<boolean>(false);
+
+async function retryNetValue(): Promise<void> {
+  set(retrying, true);
+  try {
+    await fetchNetValue();
+  }
+  finally {
+    set(retrying, false);
+  }
+}
 
 const zoomRange = ref<NetValueZoomRange>();
 
@@ -128,7 +140,8 @@ const percentage = computed<string>(() => {
             color="primary"
             variant="outlined"
             data-testid="net-value-retry"
-            @click="fetchNetValue()"
+            :loading="retrying"
+            @click="retryNetValue()"
           >
             {{ t('common.actions.retry') }}
           </RuiButton>

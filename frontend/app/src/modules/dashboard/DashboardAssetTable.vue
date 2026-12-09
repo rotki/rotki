@@ -138,11 +138,19 @@ const { mark } = useAssetSpamEstimates(() => balances.map(({ asset }) => asset))
           :class-names="{ tooltip: 'max-w-64' }"
         >
           <template #activator>
-            <RuiIcon
-              name="lu-banknote-x"
-              size="16"
-              class="text-rui-text-disabled cursor-help"
-            />
+            <span
+              tabindex="0"
+              role="img"
+              class="inline-flex rounded-sm cursor-help focus-visible:focus-ring"
+              :aria-label="t('dashboard_asset_table.price_unknown')"
+              data-testid="dashboard-asset-price-unknown"
+            >
+              <RuiIcon
+                name="lu-banknote-x"
+                size="16"
+                class="text-rui-text-disabled"
+              />
+            </span>
           </template>
           {{ t('dashboard_asset_table.price_unknown') }}
         </RuiTooltip>

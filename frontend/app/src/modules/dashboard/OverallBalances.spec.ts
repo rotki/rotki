@@ -1,6 +1,6 @@
 import type { NetValueChartData } from '@/modules/dashboard/graph/types';
 import { bigNumberify } from '@rotki/common';
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -173,6 +173,23 @@ describe('overallBalances', () => {
       await wrapper.find('[data-testid=net-value-retry]').trigger('click');
 
       expect(mockFetchNetValue).toHaveBeenCalledOnce();
+    });
+
+    it('should show the retry as busy until the re-read settles', async () => {
+      let settle: () => void = () => {};
+      mockFetchNetValue.mockImplementationOnce(async () => new Promise<void>((resolve) => {
+        settle = resolve;
+      }));
+      wrapper = failWith('backend is down');
+      await nextTick();
+      const retrySelector = '[data-testid=net-value-retry]';
+
+      await wrapper.find(retrySelector).trigger('click');
+      expect(wrapper.find(retrySelector).attributes('aria-busy')).toBe('true');
+
+      settle();
+      await flushPromises();
+      expect(wrapper.find(retrySelector).attributes('aria-busy')).not.toBe('true');
     });
   });
 });
