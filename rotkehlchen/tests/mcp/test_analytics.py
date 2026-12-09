@@ -4,7 +4,6 @@ from threading import Event
 from typing import Any
 from unittest.mock import Mock
 
-import pandas as pd
 import pytest
 
 from rotkehlchen.mcp import analytics
@@ -75,7 +74,7 @@ class BlockingTableLoader:
         self.started.set()
         assert self.proceed.wait(timeout=5)
         return TableData(
-            frame=pd.DataFrame([{'asset': 'BTC', 'amount_float': 2.0}]),
+            rows=[{'asset': 'BTC', 'amount_float': 2.0}],
             source={'privacy_mode': scope.privacy_mode},
         )
 
@@ -93,7 +92,7 @@ class OrderedTableLoader:
         else:
             asset = 'NEW'
         return TableData(
-            frame=pd.DataFrame([{'asset': asset}]),
+            rows=[{'asset': asset}],
             source={'privacy_mode': scope.privacy_mode},
         )
 
@@ -892,8 +891,8 @@ def _described(session: AnalyticsSession, table: str = 'history_events') -> dict
     return {column['name']: column for column in session.describe_table(table)['columns']}
 
 
-def test_describe_should_report_sqlite_type_beside_pandas_dtype(monkeypatch) -> None:
-    """The pandas dtype is not what SQL sees; reporting it alone misled every query."""
+def test_describe_should_report_sqlite_type_beside_inferred_dtype(monkeypatch) -> None:
+    """The inferred Python dtype is not what SQL sees; reporting it alone misled every query."""
     configure_backend(base_url='http://backend/api/1', timeout=5, privacy_mode='balanced')
     _mock_history_pages(monkeypatch, [
         {'identifier': 1, 'asset': 'ETH', 'amount': '1', 'event_type': 'spend',

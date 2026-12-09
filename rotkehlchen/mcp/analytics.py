@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import re
 import secrets
 import sqlite3
 import threading
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final, cast
-
-import pandas as pd
 
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.locations.catalog import load_builtin_catalog
@@ -173,7 +173,15 @@ _session_seed: Final = secrets.token_bytes(32)
 
 @dataclass(frozen=True)
 class TableData:
-    frame: pd.DataFrame
+    rows: list[dict[str, Any]]
+    source: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class TableMetadata:
+    columns: tuple[str, ...]
+    column_dtypes: dict[str, str]
+    row_count: int
     source: dict[str, Any]
 
 
@@ -316,34 +324,7 @@ def _sanitize_row(row: dict[str, Any], privacy_mode: PrivacyMode) -> dict[str, A
     return sanitized
 
 
-def _add_partial_withdrawal_income(frame: pd.DataFrame) -> None:
-    """Reclassify partial beacon-chain withdrawals as ``income``, in place.
-
-    rotki records every beacon-chain withdrawal as ``staking``/``remove asset``, which the
-    taxonomy groups as ``staking`` -- returned principal. That is right for a full validator
-    exit and wrong for a partial withdrawal: the consensus layer only ever skims the balance
-    *above* the validator's effective balance, so a partial withdrawal is reward in its
-    entirety. rotki's own PnL engine agrees --
-    ``DBEth2.process_non_accumulating_validators_balances_and_pnl`` counts every partial
-    withdrawal as profit and subtracts principal only on an exit. Without this an account
-    with validator exits has its whole ETH staking income written off as principal.
-
-    Known imprecision: on an accumulating (0x02) validator a *requested* partial withdrawal
-    does return principal, unlike an automatic skim. Telling the two apart needs the running
-    per-validator deposit ledger (``process_accumulating_validators_balances_and_pnl``), not
-    anything on the row, so those are counted as income here. The recipe says so.
-    """
-    if not {'entry_type', 'is_exit', 'event_group'} <= set(frame.columns):
-        return
-
-    # NaN on every non-withdrawal row, and ``eq`` resolves those to False rather than raising.
-    frame.loc[
-        frame['entry_type'].eq(ETH_WITHDRAWAL_ENTRY_TYPE) & frame['is_exit'].eq(False),
-        'event_group',
-    ] = INCOME_GROUP
-
-
-def _add_taxonomy_columns(frame: pd.DataFrame) -> None:
+def _add_taxonomy_columns(rows: list[dict[str, Any]]) -> None:
     """Add rotki's own ``direction`` and ``event_group`` for each event, in place.
 
     The serialized event carries neither, so without them an agent has to infer income from
@@ -353,22 +334,42 @@ def _add_taxonomy_columns(frame: pd.DataFrame) -> None:
     Resolution is cached per type/subtype/location because a large history has ~100 distinct
     combinations across six figures of rows.
 
+    Also reclassifies partial beacon-chain withdrawals (``eth withdrawal event`` with
+    ``is_exit is False``) as ``income`` so validator exits do not swallow staking rewards
+    into principal.
+
     The column is ``event_group`` rather than ``group`` because ``group`` is a SQL keyword
     and every query touching it would need quoting.
     """
-    if not {'event_type', 'event_subtype', 'location'} <= set(frame.columns):
+    if not rows or not all(
+        any(col in row for row in rows) for col in ('event_type', 'event_subtype', 'location')
+    ):
         return
 
     cache: dict[tuple[Any, Any, Any], tuple[str | None, str | None]] = {}
-    resolved: list[tuple[str | None, str | None]] = []
-    for key in zip(frame['event_type'], frame['event_subtype'], frame['location'], strict=True):
+    for row in rows:
+        key = (row.get('event_type'), row.get('event_subtype'), row.get('location'))
         if key not in cache:
             cache[key] = (resolve_direction(*key), resolve_group(*key))
-        resolved.append(cache[key])
+        direction, group = cache[key]
+        row['direction'] = direction
+        if row.get('entry_type') == ETH_WITHDRAWAL_ENTRY_TYPE and row.get('is_exit') is False:
+            row['event_group'] = INCOME_GROUP
+        else:
+            row['event_group'] = group
 
-    frame['direction'] = [direction for direction, _ in resolved]
-    frame['event_group'] = [group for _, group in resolved]
-    _add_partial_withdrawal_income(frame)
+
+def _add_datetime_columns(rows: list[dict[str, Any]]) -> None:
+    """Add readable UTC ``datetime`` and ``year`` columns derived from ms ``timestamp``."""
+    if not rows or not all(type(row.get('timestamp')) is int for row in rows):
+        return
+    for row in rows:
+        dt = datetime.fromtimestamp(row['timestamp'] / 1000.0, tz=UTC)
+        row['datetime'] = (
+            f'{dt.year:04d}-{dt.month:02d}-{dt.day:02d}'
+            f'T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}Z'
+        )
+        row['year'] = dt.year
 
 
 def _iter_entries(entries: list[Any]) -> Iterator[dict[str, Any]]:
@@ -441,8 +442,8 @@ def _resolve_prices(
     return resolved
 
 
-def _add_fiat_values(frame: pd.DataFrame) -> dict[str, Any]:
-    """Add ``price``/``value``/``price_missing`` to a loaded history frame, in place.
+def _add_fiat_values(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Add ``price``/``value``/``price_missing`` to loaded history rows, in place.
 
     Mirrors how rotki itself values events for the CSV export (dedupe the lookups, read them
     from the price cache, multiply by the amount) minus the oracle fallback. Rows whose price
@@ -453,32 +454,47 @@ def _add_fiat_values(frame: pd.DataFrame) -> dict[str, Any]:
     summary: dict[str, Any] = {
         'value_currency': target_asset,
         'priced_rows': 0,
-        'unpriced_rows': len(frame),
+        'unpriced_rows': len(rows),
         'lookup_count': 0,
     }
-    if not {'asset', 'timestamp', 'amount_float'} <= set(frame.columns):
+    if not rows or not all(
+        any(col in row for row in rows) for col in ('asset', 'timestamp', 'amount_float')
+    ):
         return summary  # nothing to join on (empty history, or a fully ragged one)
 
-    # Bucket to the hour the tolerance already spans; ``to_numeric`` keeps a ragged timestamp
-    # column (missing on some entry types -> object dtype) from blowing up the arithmetic.
-    seconds: pd.Series = pd.to_numeric(frame['timestamp'], errors='coerce')
-    buckets = seconds // 1000 // PRICE_TOLERANCE_SECONDS * PRICE_TOLERANCE_SECONDS
-    keys = [
-        (asset, int(bucket)) if isinstance(asset, str) and pd.notna(bucket) else None
-        for asset, bucket in zip(frame['asset'], buckets, strict=True)
-    ]
+    # Bucket to the hour the tolerance already spans.
+    keys: list[tuple[str, int] | None] = []
+    for row in rows:
+        asset = row.get('asset')
+        ts = _to_float(row.get('timestamp'))
+        if isinstance(asset, str) and ts is not None and math.isfinite(ts):
+            bucket = int(ts) // 1000 // PRICE_TOLERANCE_SECONDS * PRICE_TOLERANCE_SECONDS
+            keys.append((asset, bucket))
+        else:
+            keys.append(None)
+
     if len(pairs := sorted({key for key in keys if key is not None})) == 0:
         return summary
 
     resolved = _resolve_prices(pairs=pairs, target_asset=target_asset)
-    frame['price'] = [resolved.get(key) if key is not None else None for key in keys]
-    # NaN propagates through the multiplication, so an unpriced row lands as NULL in sqlite.
-    amounts: pd.Series = pd.to_numeric(frame['amount_float'], errors='coerce')
-    frame['value'] = amounts * frame['price']
-    frame['price_missing'] = frame['price'].isna()
+    priced_rows = 0
+    for row, key in zip(rows, keys, strict=True):
+        price = resolved.get(key) if key is not None else None
+        amount_val = _to_float(row.get('amount_float'))
+        row['price'] = price
+        row['value'] = (
+            amount_val * price
+            if (amount_val is not None and math.isfinite(amount_val) and price is not None)
+            else None
+        )
+        price_missing = price is None
+        row['price_missing'] = price_missing
+        if not price_missing:
+            priced_rows += 1
+
     return summary | {
-        'priced_rows': int((~frame['price_missing']).sum()),
-        'unpriced_rows': int(frame['price_missing'].sum()),
+        'priced_rows': priced_rows,
+        'unpriced_rows': len(rows) - priced_rows,
         'lookup_count': len(pairs),
     }
 
@@ -544,30 +560,14 @@ def _load_history_events(scope: AnalyticsScope) -> TableData:
     )
     if cache_truncated:
         completeness = 'truncated_by_max_events'
-    frame = pd.DataFrame(rows) if rows else pd.DataFrame()
-    for column in frame.columns:
-        if str(column).startswith('has_'):
-            # These flags are only emitted for rows that carry the underlying field, so
-            # ragged event types leave gaps and the column ends up object dtype -- which then
-            # reaches SQL as a confusing 0/1/NULL mix. A missing flag means the field was
-            # absent on that event type, which is exactly false, so fill it and keep a real
-            # bool.
-            frame[column] = frame[column].fillna(value=False).astype(bool)
-
-    if 'timestamp' in frame.columns and pd.api.types.is_integer_dtype(frame['timestamp']):
-        # Add readable date columns derived from the ms timestamp so an LLM can filter on
-        # `year` / `datetime` instead of computing error-prone unix-millisecond bounds.
-        dt = pd.to_datetime(frame['timestamp'], unit='ms', utc=True)
-        frame['datetime'] = dt.dt.strftime('%Y-%m-%dT%H:%M:%SZ')
-        frame['year'] = dt.dt.year
-
-    _add_taxonomy_columns(frame)
+    _add_datetime_columns(rows)
+    _add_taxonomy_columns(rows)
 
     # Valuation runs here, in the loader, so its minutes of price lookups stay outside the
     # connection lock and queries keep serving the previous snapshot meanwhile.
-    values = _add_fiat_values(frame) if scope.include_values else {}
+    values = _add_fiat_values(rows) if scope.include_values else {}
     return TableData(
-        frame=frame,
+        rows=rows,
         source={
             'endpoint': 'history/events',
             'range_scoped': True,
@@ -605,7 +605,7 @@ def _load_balances(scope: AnalyticsScope) -> TableData:
             ))
 
     return TableData(
-        frame=pd.DataFrame(rows) if rows else pd.DataFrame(),
+        rows=rows,
         source={
             'endpoint': 'balances',
             'range_scoped': False,
@@ -667,47 +667,141 @@ def _hashed_reason(column: str, privacy_mode: PrivacyMode) -> str | None:
     return 'pii' if base in identifier_columns else 'unrecognized'
 
 
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _infer_column_types(py_types: set[type]) -> tuple[str, str]:
+    """Return ``(dtype_label, sqlite_type)`` from exact Python value types seen in a column."""
+    if not py_types:
+        return 'null', 'TEXT'
+    if py_types == {bool}:
+        return 'bool', 'INTEGER'
+    if py_types <= {int, bool}:
+        return 'int', 'INTEGER'
+    if py_types <= {int, float, bool}:
+        return 'float', 'REAL'
+    if py_types == {str}:
+        return 'str', 'TEXT'
+    return 'mixed', 'TEXT'
+
+
+def _new_memory_connection() -> sqlite3.Connection:
+    connection = sqlite3.connect(':memory:', check_same_thread=False)
+    connection.execute('PRAGMA synchronous = OFF')
+    connection.execute('PRAGMA journal_mode = OFF')
+    return connection
+
+
+def _write_table_to_sqlite(
+        connection: sqlite3.Connection,
+        table: str,
+        rows: list[dict[str, Any]],
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Replace ``table`` in ``connection`` with ``rows`` and return columns + inferred dtypes."""
+    col_types: dict[str, set[type]] = {}
+    for row in rows:
+        for key, value in row.items():
+            if (types := col_types.get(key)) is None:
+                types = col_types[key] = set()
+            if value is not None:
+                types.add(type(value))
+
+    for col, types in col_types.items():
+        if col.startswith('has_'):
+            # Missing has_* flags mean the field was absent on that event type -> False.
+            types.add(bool)
+
+    quoted_table = _quote_identifier(table)
+    if len(col_types) == 0:
+        with connection:
+            connection.execute(f'DROP TABLE IF EXISTS {quoted_table}')
+        return (), {}
+
+    columns = tuple(col_types)
+    col_dtypes: dict[str, str] = {}
+    col_defs: list[str] = []
+    for col in columns:
+        dtype_label, sqlite_type = _infer_column_types(col_types[col])
+        col_dtypes[col] = dtype_label
+        col_defs.append(f'{_quote_identifier(col)} {sqlite_type}')
+
+    col_idx = {col: idx for idx, col in enumerate(columns)}
+    base_row: list[Any] = [False if col.startswith('has_') else None for col in columns]
+    placeholders = ', '.join('?' * len(columns))
+
+    def _iter_rows() -> Iterator[list[Any]]:
+        for row in rows:
+            out = base_row.copy()
+            for key, value in row.items():
+                if value is not None:
+                    out[col_idx[key]] = value
+            yield out
+
+    with connection:
+        connection.execute(f'DROP TABLE IF EXISTS {quoted_table}')
+        connection.execute(f'CREATE TABLE {quoted_table} ({", ".join(col_defs)})')
+        connection.executemany(
+            f'INSERT INTO {quoted_table} VALUES ({placeholders})',
+            _iter_rows(),
+        )
+
+    return columns, col_dtypes
+
+
 def _describe_column(
+        cursor: sqlite3.Cursor,
+        quoted_table: str,
         name: str,
-        series: pd.Series,
+        dtype_label: str,
         sqlite_type: str | None,
+        total_rows: int,
+        non_null_count: int,
         privacy_mode: PrivacyMode,
 ) -> dict[str, Any]:
     """Describe one column: how SQL sees it, how empty it is, and -- for small enums -- what
     is actually in it, so an agent does not have to spend a round trip on SELECT DISTINCT.
     """
+    null_fraction = (
+        round((total_rows - non_null_count) / total_rows, 4) if total_rows > 0 else None
+    )
     column: dict[str, Any] = {
         'name': name,
-        # The pandas dtype is not what the query sees: everything goes through to_sql, so a
-        # bool lands as an integer and an all-null object column as a float.
-        'dtype': str(series.dtype),
+        # The inferred Python dtype is not what the query sees: everything goes through sqlite,
+        # so a bool lands as an integer and an all-null column as TEXT.
+        'dtype': dtype_label,
         'sqlite_type': sqlite_type,
-        'null_fraction': round(float(series.isna().mean()), 4) if len(series) > 0 else None,
+        'null_fraction': null_fraction,
     }
-    if column['null_fraction'] == 1.0:
+    if null_fraction == 1.0:
         column['all_null'] = True  # present but carries nothing; do not build a query on it
     if (reason := _hashed_reason(name, privacy_mode)) is not None:
         # Never list hashed values: pages of anon_ strings are pure noise to an agent.
         return column | {'hashed': True, 'hashed_reason': reason}
 
-    # pandas gives string columns a dedicated ``str`` dtype and only falls back to ``object``
-    # for ragged/mixed ones, so both are candidates for a value listing.
-    is_texty = pd.api.types.is_string_dtype(series) or pd.api.types.is_object_dtype(series)
-    scan_limit = WIDE_SCAN_COLUMN_LIMITS.get(name, MAX_DISTINCT_VALUES_SCANNED)
-    if is_texty and len(counts := series.value_counts()) <= scan_limit:
-        column['distinct_count'] = len(counts)
-        # A long tail of values that each occur once is not an enum -- it is per-row data
-        # that happens to be sparse, like extra_data_amount holding one distinct amount per
-        # row. Listing those puts row-level financial detail in what should be a schema
-        # summary and tells an agent nothing about the vocabulary. A short list is still
-        # worth showing even if nothing repeats: it is cheap and it is the whole domain.
-        if len(counts) <= MAX_DISTINCT_VALUES_REPORTED or int(counts.iloc[0]) > 1:
-            column['top_values'] = [
-                {'value': value, 'rows': int(rows)}
-                for value, rows in counts.head(MAX_DISTINCT_VALUES_REPORTED).items()
-                # defence in depth: a hash must never reach the agent through this path
-                if not (isinstance(value, str) and value.startswith('anon_'))
-            ]
+    if dtype_label in {'str', 'mixed'} and non_null_count > 0:
+        scan_limit = WIDE_SCAN_COLUMN_LIMITS.get(name, MAX_DISTINCT_VALUES_SCANNED)
+        quoted_col = _quote_identifier(name)
+        counts = cursor.execute(
+            f'SELECT {quoted_col}, COUNT(*) AS cnt FROM {quoted_table} '
+            f'WHERE {quoted_col} IS NOT NULL GROUP BY {quoted_col} '
+            f'ORDER BY cnt DESC LIMIT ?',
+            (scan_limit + 1,),
+        ).fetchall()
+        if len(counts) <= scan_limit:
+            column['distinct_count'] = len(counts)
+            # A long tail of values that each occur once is not an enum -- it is per-row data
+            # that happens to be sparse, like extra_data_amount holding one distinct amount per
+            # row. Listing those puts row-level financial detail in what should be a schema
+            # summary and tells an agent nothing about the vocabulary. A short list is still
+            # worth showing even if nothing repeats: it is cheap and it is the whole domain.
+            if len(counts) <= MAX_DISTINCT_VALUES_REPORTED or counts[0][1] > 1:
+                column['top_values'] = [
+                    {'value': value, 'rows': rows_count}
+                    for value, rows_count in counts[:MAX_DISTINCT_VALUES_REPORTED]
+                    # defence in depth: a hash must never reach the agent through this path
+                    if not (isinstance(value, str) and value.startswith('anon_'))
+                ]
     return column
 
 
@@ -715,24 +809,24 @@ def _error(error_type: str, message: str, **details: Any) -> dict[str, Any]:
     return {'error': {'type': error_type, 'message': message, 'hint': SQL_ERROR_HINT, **details}}
 
 
-def _summary(table: str, table_data: TableData) -> dict[str, Any]:
-    return {'table': table, 'rows': len(table_data.frame), 'source': table_data.source}
+def _summary(table: str, metadata: TableMetadata) -> dict[str, Any]:
+    return {'table': table, 'rows': metadata.row_count, 'source': metadata.source}
 
 
 class AnalyticsSession:
-    """In-memory, privacy-filtered table store queried with SQL (sqlite over pandas
-    DataFrames). One instance lives for the lifetime of the MCP server process and is
-    shared across tool calls running in worker threads.
+    """In-memory, privacy-filtered table store queried with SQLite. One instance lives for the
+    lifetime of the MCP server process and is shared across tool calls running in worker
+    threads.
     """
 
     def __init__(self) -> None:
-        self._tables: dict[str, TableData] = {}
+        self._tables: dict[str, TableMetadata] = {}
         # Refreshes must not overtake each other, but should not block queries while loading.
         self._refresh_lock = threading.Lock()
         # asyncio.to_thread() may use a different worker for every tool call. The lock
         # serializes all connection and matching metadata access when thread affinity is off.
         self._lock = threading.Lock()
-        self._connection = sqlite3.connect(':memory:', check_same_thread=False)
+        self._connection = _new_memory_connection()
 
     def _current_scope(
             self,
@@ -797,17 +891,22 @@ class AnalyticsSession:
                     }
                 for table, table_data in pending.items():
                     try:
-                        table_data.frame.to_sql(
-                            table,
-                            self._connection,
-                            if_exists='replace',
-                            index=False,
+                        columns, col_dtypes = _write_table_to_sqlite(
+                            connection=self._connection,
+                            table=table,
+                            rows=table_data.rows,
                         )
                     except (KeyError, TypeError, ValueError, sqlite3.Error) as e:
                         errors[table] = str(e)
                     else:
-                        self._tables[table] = table_data
-                        loaded[table] = _summary(table, table_data)
+                        metadata = TableMetadata(
+                            columns=columns,
+                            column_dtypes=col_dtypes,
+                            row_count=len(table_data.rows),
+                            source=table_data.source,
+                        )
+                        self._tables[table] = metadata
+                        loaded[table] = _summary(table, metadata)
 
             return {'tables': loaded, 'errors': errors, 'privacy_mode': scope.privacy_mode}
 
@@ -822,38 +921,62 @@ class AnalyticsSession:
 
     def describe_table(self, table: str) -> dict[str, Any]:
         with self._lock:
-            if (table_data := self._tables.get(table)) is None:
+            if (metadata := self._tables.get(table)) is None:
                 return _error(
                     'unknown_table',
                     f'Table {table!r} is not loaded. Call refresh_analytics_data first.',
                     available_tables=list(AVAILABLE_TABLES),
                 )
-            if table_data.source.get('privacy_mode') != get_backend_config().privacy_mode:
+            if metadata.source.get('privacy_mode') != get_backend_config().privacy_mode:
                 return _error(
                     'privacy_mode_changed',
                     'Privacy mode changed. Refresh analytics data before describing it.',
                 )
+            if metadata.row_count == 0 or not metadata.columns:
+                return {
+                    'table': table,
+                    'columns': [],
+                    'rows': metadata.row_count,
+                    'source': metadata.source,
+                }
+            quoted_table = _quote_identifier(table)
             with closing(self._connection.cursor()) as cursor:
                 # The declared sqlite types are the ones the query actually sees, so report
-                # them next to the pandas dtypes rather than instead of them.
+                # them next to the inferred dtypes rather than instead of them.
                 sqlite_types = {
                     row[1]: row[2]
-                    for row in cursor.execute(f'PRAGMA table_info("{table}")')
+                    for row in cursor.execute(f'PRAGMA table_info({quoted_table})')
                 }
+                count_exprs = ', '.join(
+                    f'COUNT({_quote_identifier(col)})' for col in metadata.columns
+                )
+                non_null_counts = cursor.execute(
+                    f'SELECT {count_exprs} FROM {quoted_table}',
+                ).fetchone()
+                # the mode the table was built under, not the current config
+                privacy_mode = metadata.source.get('privacy_mode', 'balanced')
+                described_columns = [
+                    _describe_column(
+                        cursor=cursor,
+                        quoted_table=quoted_table,
+                        name=name,
+                        dtype_label=metadata.column_dtypes[name],
+                        sqlite_type=sqlite_types.get(name),
+                        total_rows=metadata.row_count,
+                        non_null_count=non_null_count,
+                        privacy_mode=privacy_mode,
+                    )
+                    for name, non_null_count in zip(
+                        metadata.columns,
+                        non_null_counts,
+                        strict=True,
+                    )
+                ]
             return {
                 'table': table,
-                'columns': [
-                    _describe_column(
-                        name=str(name),
-                        series=table_data.frame[name],
-                        sqlite_type=sqlite_types.get(str(name)),
-                        # the mode the frame was built under, not the current config
-                        privacy_mode=table_data.source.get('privacy_mode', 'balanced'),
-                    )
-                    for name in table_data.frame.columns
-                ],
-                'rows': len(table_data.frame),
-                'source': table_data.source,
+                'columns': described_columns,
+                'rows': metadata.row_count,
+                'source': metadata.source,
             }
 
     def query_sql(self, sql: str, max_rows: int) -> dict[str, Any]:
@@ -878,10 +1001,7 @@ class AnalyticsSession:
             try:
                 with closing(self._connection.cursor()) as cursor:
                     cursor.execute(sql)
-                    # Read the rows straight from sqlite rather than through a DataFrame: a
-                    # NULL in a numeric result column would come back out of pandas as NaN,
-                    # which is not valid JSON and would corrupt the tool response. sqlite
-                    # already hands back None/int/float/str natives.
+                    # sqlite hands back None/int/float/str natives directly.
                     columns = [description[0] for description in cursor.description]
                     fetched = cursor.fetchall()
             except sqlite3.Error as e:
@@ -889,8 +1009,8 @@ class AnalyticsSession:
                     'sql_execution_error',
                     str(e),
                     available_columns={
-                        table: list(data.frame.columns)
-                        for table, data in self._tables.items()
+                        table: list(meta.columns)
+                        for table, meta in self._tables.items()
                     },
                 )
 
@@ -909,7 +1029,7 @@ class AnalyticsSession:
         with self._refresh_lock, self._lock:
             self._tables.clear()
             self._connection.close()
-            self._connection = sqlite3.connect(':memory:', check_same_thread=False)
+            self._connection = _new_memory_connection()
 
 
 _analytics_session = AnalyticsSession()
