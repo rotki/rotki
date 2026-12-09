@@ -23,7 +23,6 @@ from rotkehlchen.assets.asset import (
     UnderlyingToken,
 )
 from rotkehlchen.assets.converters import asset_from_nexo
-from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetData, AssetType
 from rotkehlchen.assets.utils import (
@@ -38,7 +37,6 @@ from rotkehlchen.constants.resolver import evm_address_to_identifier, strethaddr
 from rotkehlchen.constants.timing import SPAM_ASSETS_DETECTION_REFRESH
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.custom_assets import DBCustomAssets
-from rotkehlchen.db.filtering import AssetsFilterQuery
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.externalapis.coingecko import DELISTED_ASSETS, Coingecko
@@ -939,62 +937,6 @@ def test_autodetect_spam_assets_deletes_data_issues_and_notifies(
         call.kwargs.get('message_type') == WSMessageType.DATA_ISSUES_REMOVED
         for call in add_message.call_args_list
     )
-
-
-def test_all_assets_pagination(globaldb: GlobalDBHandler, database: DBHandler):
-    """Test the pagination by OFFSET and LIMIT parameters in the assets retrieval function.
-    With page1 having un-ignored assets from 0-10 and page2 having un-ignored assets from 10-20,
-    page1 and page2 should be different, and page1 + page2 should return assets from 0-20."""
-    page1, page2 = (globaldb.retrieve_assets(
-        userdb=database,
-        filter_query=AssetsFilterQuery.make(
-            and_op=True,
-            limit=10,
-            offset=offset,
-            ignored_assets_handling=IgnoredAssetsHandling.EXCLUDE,
-        ),
-    ) for offset in (10, 20))
-    both_pages = globaldb.retrieve_assets(
-        userdb=database,
-        filter_query=AssetsFilterQuery.make(
-            and_op=True,
-            limit=20,
-            offset=10,
-            ignored_assets_handling=IgnoredAssetsHandling.EXCLUDE,
-        ),
-    )
-    assert page1[0] != page2[0]
-    assert page1[0] + page2[0] == both_pages[0]
-
-    # test that we calculate the entries found correctly
-    _, found_without_ignored = globaldb.retrieve_assets(
-        userdb=database,
-        filter_query=AssetsFilterQuery.make(
-            and_op=True,
-            limit=10,
-            offset=0,
-            ignored_assets_handling=IgnoredAssetsHandling.EXCLUDE,
-        ),
-    )
-    _, found_all = globaldb.retrieve_assets(
-        userdb=database,
-        filter_query=AssetsFilterQuery.make(
-            and_op=True,
-            limit=10,
-            offset=0,
-            ignored_assets_handling=IgnoredAssetsHandling.NONE,
-        ),
-    )
-    _, found_ignored = globaldb.retrieve_assets(
-        userdb=database,
-        filter_query=AssetsFilterQuery.make(
-            and_op=True,
-            limit=10,
-            offset=0,
-            ignored_assets_handling=IgnoredAssetsHandling.SHOW_ONLY,
-        ),
-    )
-    assert found_ignored < found_without_ignored < found_all
 
 
 def test_merge_assets_timed_balances(database: DBHandler) -> None:

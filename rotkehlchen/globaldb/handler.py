@@ -20,9 +20,7 @@ from rotkehlchen.assets.asset import (
     Nft,
     SolanaToken,
     UnderlyingToken,
-    _serialize_underlying_tokens,
 )
-from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import (
     AssetData,
@@ -32,14 +30,14 @@ from rotkehlchen.assets.types import (
 from rotkehlchen.chain.evm.constants import DEFAULT_TOKEN_DECIMALS
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.structures import EvmTokenDetectionData
-from rotkehlchen.constants.assets import A_ETH, A_ETH2, CONSTANT_ASSETS
+from rotkehlchen.constants.assets import CONSTANT_ASSETS
 from rotkehlchen.constants.misc import (
     DEFAULT_SQL_VM_INSTRUCTIONS_CB,
     GLOBALDB_NAME,
     GLOBALDIR_NAME,
     NFT_DIRECTIVE,
 )
-from rotkehlchen.constants.resolver import evm_address_to_identifier, tokenid_to_collectible_id
+from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.constants.timing import DAY_IN_MILLISECONDS, DAY_IN_SECONDS, MONTH_IN_SECONDS
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
 from rotkehlchen.db.utils import get_query_chunks
@@ -87,7 +85,6 @@ if TYPE_CHECKING:
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.filtering import (
-        AssetsFilterQuery,
         ConnectorAssetMappingsFilterQuery,
         CounterpartyAssetMappingsFilterQuery,
     )
@@ -120,10 +117,6 @@ LEFT JOIN custom_assets ON custom_assets.identifier=assets.identifier
 LEFT JOIN solana_tokens ON solana_tokens.identifier=assets.identifier
 LEFT JOIN hyperliquid_tokens ON hyperliquid_tokens.identifier=assets.identifier
 """
-
-
-ALL_ASSETS_TABLES_QUERY = """
-SELECT assets.identifier, name, symbol, chain, assets.type, custom_assets.type, evm_tokens.address, solana_tokens.address, hyperliquid_tokens.address """ + _ALL_ASSETS_TABLES_JOINS  # noqa: E501
 
 
 ALL_ASSETS_TABLES_QUERY_WITH_COLLECTIONS = (
@@ -361,159 +354,6 @@ class GlobalDBHandler:
             ) from e
 
     @staticmethod
-    def retrieve_assets(userdb: DBHandler, filter_query: AssetsFilterQuery) -> tuple[list[dict[str, Any]], int]:  # noqa: E501
-        """
-        Returns a tuple that contains a list of assets details and a
-        count of those assets that match the filter query.
-        May raise:
-        - DeserializationError
-        """
-        assets_info, offset, limit = {}, None, None
-        rebasing_asset_ids = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
-        if filter_query.pagination is not None and filter_query.pagination.limit is not None:
-            # we don't apply pagination yet, but after skipping the ignored assets below
-            limit = filter_query.pagination.limit
-            offset = filter_query.pagination.offset
-
-        prepared_filter_query, bindings = filter_query.prepare(with_pagination=False)
-        parent_query = """
-        SELECT A.identifier AS identifier, A.type,
-        COALESCE(B.address, S.address, H.address) AS address,
-        COALESCE(B.decimals, S.decimals, H.decimals) AS decimals,
-        A.name, C.symbol, C.started, C.forked, C.swapped_for, C.coingecko, C.cryptocompare,
-        COALESCE(B.protocol, S.protocol) AS protocol,
-        B.chain,
-        COALESCE(B.token_kind, S.token_kind) AS token_kind,
-        D.notes, D.type AS custom_asset_type
-        FROM assets as A
-        LEFT JOIN common_asset_details AS C ON C.identifier = A.identifier
-        LEFT JOIN evm_tokens as B ON B.identifier = A.identifier
-        LEFT JOIN custom_assets as D ON D.identifier = A.identifier
-        LEFT JOIN solana_tokens as S ON S.identifier = A.identifier
-        LEFT JOIN hyperliquid_tokens as H ON H.identifier = A.identifier
-        """
-        query = f'SELECT * FROM ({parent_query}) {prepared_filter_query}'
-        should_skip = filter_query.ignored_assets_handling.get_should_skip_handler()
-        with userdb.conn.read_ctx() as cursor:
-            ignored_assets = userdb.get_ignored_asset_ids(cursor)
-
-        with GlobalDBHandler().conn.read_ctx() as cursor:
-            cursor.execute(query, bindings)
-            for entry in cursor:
-                if should_skip(entry[0], ignored_assets):
-                    continue
-                if offset is not None and offset > 0:
-                    offset -= 1  # keep track of the skipped rows to respect the offset
-                    continue
-
-                asset_type = AssetType.deserialize_from_db(entry[1])
-                data = {
-                    'identifier': entry[0],
-                    'is_rebasing': entry[0] in rebasing_asset_ids,
-                    'asset_type': str(asset_type),
-                    'name': entry[4],
-                }
-                # for evm tokens and crypto assets
-                common_data = {
-                    'symbol': entry[5],
-                    'started': entry[6],
-                    'swapped_for': entry[8],
-                    'forked': entry[7],
-                    'cryptocompare': entry[10],
-                    'coingecko': entry[9],
-                }
-                if asset_type == AssetType.FIAT:
-                    data.update({
-                        'symbol': entry[5],
-                        'started': entry[6],
-                    })
-                elif asset_type == AssetType.EVM_TOKEN:
-                    evm_data = {
-                        'address': entry[2],
-                        'evm_chain': ChainID.deserialize_from_db(entry[12]).to_name(),
-                        'token_kind': (token_kind := TokenKind.deserialize_evm_from_db(entry[13])).serialize(),  # noqa: E501
-                        'decimals': entry[3],
-                        'underlying_tokens': None,
-                        'protocol': entry[11],
-                    } | common_data
-                    if token_kind == TokenKind.ERC721:
-                        evm_data['collectible_id'] = tokenid_to_collectible_id(entry[0])
-
-                    data.update(evm_data)
-                elif asset_type == AssetType.SOLANA_TOKEN:
-                    data.update({
-                        'protocol': entry[11],
-                        'token_kind': TokenKind.deserialize_solana_from_db(entry[13]).serialize(),
-                        'address': entry[2],
-                        'decimals': entry[3],
-                    })
-                    data.update(common_data)
-                elif asset_type == AssetType.HYPERLIQUID_TOKEN:
-                    data.update({
-                        'address': entry[2],
-                        'decimals': entry[3],
-                    })
-                    data.update(common_data)
-                elif AssetType.is_crypto_asset(asset_type):
-                    data.update(common_data)
-                elif asset_type == AssetType.CUSTOM_ASSET:
-                    data.update({
-                        'notes': entry[14],
-                        'custom_asset_type': entry[15],
-                    })
-                else:
-                    raise NotImplementedError(f'Unsupported AssetType {asset_type} found in the DB. Should never happen')  # noqa: E501
-                assets_info[data['identifier']] = data
-                if limit is not None and len(assets_info) >= limit:
-                    break
-
-            # Get the identifier of the EVM tokens in the filter and query the underlying tokens
-            # where parent_token_entry is in that set of identifiers. We need to join with
-            # evm_tokens since the address column is present there. There are 3 methods to filter:
-            # 1. Use JOIN and apply the same filters with them.
-            # 2. Use a subquery to get identifiers of assets and filter using IN.
-            # 3. Directly pass the set of identifiers instead of a subquery and filter using IN.
-            # @yabirgb tested 1 and 2, where 1 took on average 1.53 seconds and 2 took 1.17 seconds
-            # 2nd is faster and 3rd is fastest because there the frontend limit the number of
-            # results before hand, in the range from 10 to 100 and this guarantees that the size of
-            # the query is small.
-            underlying_tokens_query = (
-                f'SELECT parent_token_entry, address, token_kind, weight FROM '
-                f'underlying_tokens_list LEFT JOIN evm_tokens ON '
-                f'underlying_tokens_list.identifier=evm_tokens.identifier '
-                f'WHERE parent_token_entry IN ({",".join(["?"] * len(assets_info))})'
-            )
-            # populate all underlying tokens
-            underlying_tokens_map: dict[str, list[UnderlyingToken]] = {}
-            for entry in cursor.execute(underlying_tokens_query, list(assets_info.keys())):
-                underlying_tokens_map.setdefault(entry[0], []).append(
-                    UnderlyingToken.deserialize_from_db((entry[1], entry[2], entry[3])),
-                )
-            for parent_token_entry, underlying_tokens in underlying_tokens_map.items():
-                serialized_underlying_tokens = _serialize_underlying_tokens(underlying_tokens)
-                assets_info[parent_token_entry]['underlying_tokens'] = serialized_underlying_tokens
-
-            # get `entries_found`. In the case of handling the ignored assets we need to manually
-            # count the assets found since the information needed is both in the
-            # userdb (ignored assets) and the globaldb (filtered identifiers)
-            # skip ORDER BY for the count: sorting (and the per-row levenshtein calls it may add)
-            # is pointless for COUNT(*)/identifier collection and would only add cost + bindings.
-            query, bindings = filter_query.prepare(with_pagination=False, with_order=False)
-            if filter_query.ignored_assets_handling == IgnoredAssetsHandling.NONE:
-                total_found_query = f'SELECT COUNT(*) FROM ({parent_query}) ' + query
-                entries_found = cursor.execute(total_found_query, bindings).fetchone()[0]
-            else:
-                total_found_query = f'SELECT identifier FROM ({parent_query}) ' + query
-                cursor.execute(total_found_query, bindings)
-                identifiers = {row[0] for row in cursor}
-                if filter_query.ignored_assets_handling == IgnoredAssetsHandling.EXCLUDE:
-                    entries_found = len(identifiers.difference(ignored_assets))
-                else:  # IgnoredAssetsHandling.SHOW_ONLY
-                    entries_found = len(identifiers.intersection(ignored_assets))
-
-        return list(assets_info.values()), entries_found
-
-    @staticmethod
     def get_assets_mappings(identifiers: list[str]) -> tuple[dict[str, dict], dict[str, dict[str, str]]]:  # noqa: E501
         """
         Given a list of asset identifiers, return a list of asset information
@@ -554,50 +394,6 @@ class GlobalDBHandler:
                 if entry[12] is not None:
                     result[entry[0]].update({'cryptocompare': entry[12]})
         return result, asset_collections
-
-    @staticmethod
-    def search_assets(filter_query: AssetsFilterQuery, db: DBHandler) -> list[dict[str, Any]]:
-        """Returns a list of asset details that match the search query provided."""
-        search_result = []
-        should_skip = filter_query.ignored_assets_handling.get_should_skip_handler()
-        with db.conn.read_ctx() as cursor:
-            treat_eth2_as_eth = db.get_settings(cursor).treat_eth2_as_eth
-            ignored_assets = db.get_ignored_asset_ids(cursor)
-
-        query, bindings = filter_query.prepare(without_ignored_asset_filter=True)
-        query = ALL_ASSETS_TABLES_QUERY + query
-        with GlobalDBHandler().conn.read_ctx() as cursor:
-            cursor.execute(query, bindings)
-            found_eth = False
-            for entry in cursor:
-                if should_skip(entry[0], ignored_assets):
-                    continue
-
-                if treat_eth2_as_eth is True and entry[0] in (A_ETH.identifier, A_ETH2.identifier):
-                    if found_eth is False:
-                        search_result.append({
-                            'identifier': 'ETH',
-                            'name': 'Ethereum',
-                            'symbol': 'ETH',
-                            'is_custom_asset': False,
-                        })
-                        found_eth = True
-                    continue
-
-                entry_info = {
-                    'identifier': entry[0],
-                    'name': entry[1],
-                    'symbol': entry[2],
-                    'is_custom_asset': AssetType.deserialize_from_db(entry[4]) == AssetType.CUSTOM_ASSET,  # noqa: E501
-                }
-                if entry[3] is not None:
-                    entry_info['evm_chain'] = ChainID.deserialize_from_db(entry[3]).to_name()
-                if entry[5] is not None:
-                    entry_info['custom_asset_type'] = entry[5]
-
-                search_result.append(entry_info)
-
-        return search_result
 
     @staticmethod
     def get_asset_data(
