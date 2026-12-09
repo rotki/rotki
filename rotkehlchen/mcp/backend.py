@@ -375,7 +375,7 @@ def query_asset_details(identifiers: list[str]) -> dict[str, Any]:
     backend_config = get_backend_config()
     payload = request_api(
         base_url=backend_config.base_url,
-        endpoint='assets/all',
+        endpoint='assets/details',
         timeout=backend_config.timeout,
         json_data={'identifiers': identifiers},
         method='POST',

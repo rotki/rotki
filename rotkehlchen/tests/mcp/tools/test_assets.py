@@ -34,7 +34,7 @@ def test_query_asset_details_should_query_globaldb_assets(monkeypatch) -> None:
     assert backend.query_asset_details(['eip155:1/erc20:0x123']) == expected_result
     assert captured == {
         'base_url': 'http://backend/api/1',
-        'endpoint': 'assets/all',
+        'endpoint': 'assets/details',
         'timeout': 5,
         'json_data': {'identifiers': ['eip155:1/erc20:0x123']},
         'method': 'POST',

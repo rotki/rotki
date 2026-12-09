@@ -4660,6 +4660,65 @@ Querying all balances
    :statuscode 401: User is not logged in.
    :statuscode 500: Internal rotki error
 
+Get asset details by identifiers (MCP)
+========================================
+
+.. http:post:: /api/(version)/assets/details
+
+   Doing a POST on this minimal endpoint with a list of exact asset identifiers returns their GlobalDB details.
+   This endpoint exists only for the MCP server to retrieve asset details by identifier; general asset querying and filtering live on Colibri's ``POST /assets/all`` endpoint.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /api/1/assets/details HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {
+        "identifiers": [
+            "BTC",
+            "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"
+        ]
+      }
+
+   :reqjson list[string] identifiers: List of exact rotki asset identifiers to look up. Required.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+        "result": {
+          "entries": [
+            {
+              "identifier": "BTC",
+              "name": "Bitcoin",
+              "asset_type": "own chain",
+              "symbol": "BTC",
+              "started": 1230940800,
+              "swapped_for": null,
+              "forked": null,
+              "cryptocompare": null,
+              "coingecko": "bitcoin",
+              "is_rebasing": false
+            }
+          ],
+          "entries_found": 1
+        },
+        "message": ""
+      }
+
+   :resjson list result.entries: A list of matching assets with their GlobalDB details. Unknown identifiers are omitted.
+   :resjson int result.entries_found: Number of matching assets returned.
+   :statuscode 200: Assets successfully queried.
+   :statuscode 400: Provided JSON is malformed or missing ``identifiers``.
+   :statuscode 500: Internal rotki error.
+
 Get asset identifiers mappings
 ================================
 

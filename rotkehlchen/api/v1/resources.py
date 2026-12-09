@@ -1348,6 +1348,16 @@ class AllAssetsResource(BaseMethodView):
         return self.rest_api.delete_asset(identifier=identifier)
 
 
+class AssetsDetailsResource(BaseMethodView):
+    """Minimal endpoint made only for the MCP server to retrieve asset details by exact id."""
+
+    post_schema = AssetsMappingSchema()
+
+    @use_kwargs(post_schema, location='json')
+    def post(self, identifiers: list[str]) -> Response:
+        return self.rest_api.get_assets_details(identifiers=identifiers)
+
+
 class AssetsMappingResource(BaseMethodView):
     post_schema = AssetsMappingSchema()
 
