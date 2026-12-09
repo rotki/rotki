@@ -20,17 +20,22 @@ import '@test/i18n';
 const capabilities = vi.hoisted(() => ({
   experimental: false,
   locations: new Array<string>(),
+  regions: new Map<string, string[]>(),
   withoutSecret: new Array<string>(),
   withPassphrase: new Array<string>(),
 }));
 
 const KNOWN_LOCATIONS = ['binance', 'binanceus', 'bitpanda', 'bybit', 'cryptocom', 'gate', 'htx', 'kraken', 'kucoin', 'okx'];
 
+// What the backend sends as each exchange's regions, the default one first.
+const REGIONS = new Map([['bybit', ['global', 'eea']], ['gate', ['global', 'europe', 'us']], ['okx', ['global', 'eea', 'us']]]);
+
 vi.mock('@/modules/core/common/use-location-store', async () => {
   const { defineStore } = await import('pinia');
   const { computed } = await import('vue');
   return {
     useLocationStore: defineStore('location-stub', () => ({
+      exchangeRegions: computed(() => capabilities.regions),
       exchangesWithoutApiSecret: computed(() => capabilities.withoutSecret),
       exchangesWithPassphrase: computed(() => capabilities.withPassphrase),
       tradeLocations: computed(() => capabilities.locations.map(
@@ -50,6 +55,7 @@ describe('settings/api-keys/exchange rendering', () => {
     setActivePinia(pinia);
     capabilities.experimental = false;
     capabilities.locations = [...KNOWN_LOCATIONS];
+    capabilities.regions = REGIONS;
     capabilities.withoutSecret = [];
     capabilities.withPassphrase = [];
   });
@@ -67,6 +73,11 @@ describe('settings/api-keys/exchange rendering', () => {
           I18nT: { template: '<span><slot name="csvImport" /></span>' },
           // `InternalLink` renders a `RouterLink` with a scoped slot, which needs a real router.
           RouterLink: true,
+          // The real select only renders its options once opened, so this one lists them up front.
+          RuiMenuSelect: {
+            props: ['options'],
+            template: '<div><span v-for="option in options" :key="option.identifier" data-testid="option">{{ option.identifier }}</span></div>',
+          },
         },
       },
       props: {
@@ -143,18 +154,38 @@ describe('settings/api-keys/exchange rendering', () => {
       expect(has('kraken-futures-api-secret')).toBe(false);
     });
 
-    it('should show the gate region only for gate', () => {
-      createWrapper({ gateLocation: 'global', location: 'gate', name: 'gate 1' });
+    it.each([
+      ['bybit', ['global', 'eea']],
+      ['gate', ['global', 'europe', 'us']],
+      ['okx', ['global', 'eea', 'us']],
+    ])('should offer only the %s regions', (location, expected) => {
+      createWrapper({ location, name: `${location} 1`, region: 'global' });
 
-      expect(has('gate-location')).toBe(true);
-      expect(has('okx-location')).toBe(false);
+      expect(wrapper.findAll('[data-testid=region] [data-testid=option]').map(option => option.text())).toStrictEqual(expected);
     });
 
-    it('should show the okx region only for okx', () => {
-      createWrapper({ location: 'okx', name: 'okx 1', okxLocation: 'global' });
+    it('should show no region for an exchange without regions', () => {
+      createWrapper();
 
-      expect(has('okx-location')).toBe(true);
-      expect(has('gate-location')).toBe(false);
+      expect(has('region')).toBe(false);
+    });
+
+    it('should pick the default region when switching to an exchange with regions', async () => {
+      createWrapper();
+
+      wrapper.findComponent({ name: 'ExchangeInput' }).vm.$emit('update:model-value', 'bybit');
+      await nextTick();
+
+      expect(wrapper.emitted('update:modelValue')?.at(-1)?.[0]).toMatchObject({ location: 'bybit', region: 'global' });
+    });
+
+    it('should drop the region when switching to an exchange without regions', async () => {
+      createWrapper({ location: 'bybit', name: 'bybit 1', region: 'eea' });
+
+      wrapper.findComponent({ name: 'ExchangeInput' }).vm.$emit('update:model-value', 'kraken');
+      await nextTick();
+
+      expect(wrapper.emitted('update:modelValue')?.at(-1)?.[0]).toMatchObject({ location: 'kraken', region: undefined });
     });
 
     it('should show the binance pairs selector for binance', () => {

@@ -1,4 +1,4 @@
-import type { AllLocation, TradeLocationData } from '@/modules/core/common/location';
+import type { AllLocation, ExchangeRegion, TradeLocationData } from '@/modules/core/common/location';
 import { toSentenceCase } from '@rotki/common';
 import { getPublicProtocolImagePath } from '@/modules/core/common/file/file';
 
@@ -64,6 +64,15 @@ export const useLocationStore = defineStore('locations', () => {
     return get(exchangesWithKey).filter(key => locations[key].exchangeDetails?.experimental);
   });
 
+  /** The regions of each exchange that has more than one regional entity, the default one first. */
+  const exchangeRegions = computed<ReadonlyMap<string, readonly ExchangeRegion[]>>(() => {
+    const locations = get(allLocations);
+    return new Map(get(exchangesWithKey).flatMap((key): [string, ExchangeRegion[]][] => {
+      const regions = locations[key].exchangeDetails?.regions;
+      return regions ? [[key, regions]] : [];
+    }));
+  });
+
   function useIsExperimentalExchange(location: MaybeRefOrGetter<string>): ComputedRef<boolean> {
     return computed(() => get(experimentalExchanges).includes(toValue(location)));
   }
@@ -71,6 +80,7 @@ export const useLocationStore = defineStore('locations', () => {
   return {
     allExchanges,
     allLocations,
+    exchangeRegions,
     exchangesWithKey,
     exchangesWithoutApiSecret,
     exchangesWithPassphrase,

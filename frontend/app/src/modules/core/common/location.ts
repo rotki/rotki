@@ -2,6 +2,11 @@ import type { RuiIcons } from '@rotki/ui-library';
 import type { ActionDataEntry } from '@/modules/core/common/action';
 import { z } from 'zod';
 
+/** The regional entities an exchange can have, each served by its own API endpoint. */
+export const ExchangeRegion = z.enum(['global', 'eea', 'europe', 'us']);
+
+export type ExchangeRegion = z.infer<typeof ExchangeRegion>;
+
 export interface TradeLocationData {
   readonly identifier: string;
   readonly name: string;
@@ -19,6 +24,7 @@ export type AllLocation = Record<
       isExchangeWithKey?: boolean;
       isExchangeWithoutApiSecret?: boolean;
       experimental?: boolean;
+      regions?: ExchangeRegion[];
     };
   }
 >;
@@ -28,6 +34,8 @@ const ExchangeDetailsSchema = z.object({
   isExchangeWithKey: z.boolean().optional(),
   isExchangeWithoutApiSecret: z.boolean().optional(),
   experimental: z.boolean().optional(),
+  // The exchange's own regions, the default one first.
+  regions: z.array(ExchangeRegion).optional(),
 });
 
 const AllLocationEntrySchema = z.object({

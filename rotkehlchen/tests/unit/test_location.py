@@ -6,6 +6,7 @@ from rotkehlchen.exchanges.constants import (
     EXCHANGES_WITHOUT_API_SECRET,
     SUPPORTED_EXCHANGES,
 )
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS
 from rotkehlchen.types import Location
 
 
@@ -25,6 +26,8 @@ def test_location_details_coverage():
                     assert 'is_exchange_with_passphrase' in exchange_details
                 if location in EXCHANGES_WITHOUT_API_SECRET:
                     assert 'is_exchange_without_api_secret' in exchange_details
+                if location in EXCHANGE_REGIONS:
+                    assert exchange_details['regions'][0] == 'global'  # the default region
                 continue
             assert 'is_exchange' in location_detail
 

@@ -54,13 +54,11 @@ from rotkehlchen.db.constants import (
     EVM_ACCOUNTS_DETAILS_LAST_QUERIED_TS,
     EVM_ACCOUNTS_DETAILS_TOKENS,
     EXTRAINTERNALTXPREFIX,
-    GATE_LOCATION_KEY,
     HISTORY_MAPPING_KEY_STATE,
     KDF_ITER,
     KRAKEN_ACCOUNT_TYPE_KEY,
     KRAKEN_FUTURES_API_KEY_KEY,
     KRAKEN_FUTURES_API_SECRET_KEY,
-    OKX_LOCATION_KEY,
     USER_CREDENTIAL_MAPPING_KEYS,
     HistoryMappingState,
 )
@@ -119,9 +117,8 @@ from rotkehlchen.errors.misc import (
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.constants import SUPPORTED_EXCHANGES
 from rotkehlchen.exchanges.data_structures import MarginPosition
-from rotkehlchen.exchanges.gate import GateLocation
 from rotkehlchen.exchanges.kraken import KrakenAccountType
-from rotkehlchen.exchanges.okx import OkxLocation
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS, REGION_KEY, ExchangeRegion
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventType
@@ -2788,8 +2785,7 @@ class DBHandler:
             kraken_futures_api_secret: ApiSecret | None = None,
             binance_selected_trade_pairs: list[str] | None = None,
             binance_history_start_ts: Timestamp | None = None,
-            okx_location: OkxLocation | None = None,
-            gate_location: GateLocation | None = None,
+            region: ExchangeRegion | None = None,
     ) -> None:
         if location not in SUPPORTED_EXCHANGES:
             raise InputError(f'Unsupported exchange {location!s}')
@@ -2833,20 +2829,12 @@ class DBHandler:
                     except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
                         raise InputError(f'Could not update DB user_credentials_mappings due to {e!s}') from e  # noqa: E501
 
-            if location == Location.GATE and gate_location is not None:
+            if region is not None:
                 self._insert_into_credentials_mappings(
                     cursor=cursor,
                     name=name,
                     location=location.serialize_for_db(),
-                    settings={GATE_LOCATION_KEY: gate_location.serialize()},
-                )
-
-            if location == Location.OKX and okx_location is not None:
-                self._insert_into_credentials_mappings(
-                    cursor=cursor,
-                    name=name,
-                    location=location.serialize_for_db(),
-                    settings={OKX_LOCATION_KEY: okx_location.serialize()},
+                    settings={EXCHANGE_REGIONS[location].db_key: region.serialize()},
                 )
 
             if location in (Location.BINANCE, Location.BINANCEUS) and binance_selected_trade_pairs is not None:  # noqa: E501
@@ -2906,8 +2894,7 @@ class DBHandler:
             kraken_futures_api_key: ApiKey | None,
             kraken_futures_api_secret: ApiSecret | None,
             binance_selected_trade_pairs: list[str] | None,
-            okx_location: OkxLocation | None,
-            gate_location: GateLocation | None = None,
+            region: ExchangeRegion | None,
     ) -> None:
         """May raise InputError if something is wrong with editing the DB"""
         if location not in SUPPORTED_EXCHANGES:
@@ -2964,24 +2951,31 @@ class DBHandler:
                 except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
                     raise InputError(f'Could not update DB user_credentials_mappings due to {e!s}') from e  # noqa: E501
 
-        if location == Location.GATE and gate_location is not None:
+        if region is not None:
             try:
-                self._insert_into_credentials_mappings(
-                    cursor=write_cursor,
-                    name=new_name if new_name is not None else name,
-                    location=location.serialize_for_db(),
-                    settings={GATE_LOCATION_KEY: gate_location.serialize()},
+                region_setting = EXCHANGE_REGIONS[location]
+                exchange_name = new_name if new_name is not None else name
+                stored_region = write_cursor.execute(
+                    'SELECT setting_value FROM user_credentials_mappings '
+                    'WHERE credential_name=? AND credential_location=? AND setting_name=?',
+                    (exchange_name, location.serialize_for_db(), region_setting.db_key),
+                ).fetchone()
+                previous_region = (
+                    stored_region[0] if stored_region is not None
+                    else next(iter(region_setting.regions)).serialize()
                 )
-            except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
-                raise InputError(f'Could not update DB user_credentials_mappings due to {e!s}') from e  # noqa: E501
+                if previous_region != region.serialize():
+                    # The old endpoint's coverage cannot establish what the new one has returned.
+                    write_cursor.execute(
+                        'DELETE FROM used_query_ranges WHERE name IN (?, ?)',
+                        (f'{location!s}_history_events_{name}', f'{location!s}_history_events_{exchange_name}'),  # noqa: E501
+                    )
 
-        if location == Location.OKX and okx_location is not None:
-            try:
                 self._insert_into_credentials_mappings(
                     cursor=write_cursor,
-                    name=new_name if new_name is not None else name,
+                    name=exchange_name,
                     location=location.serialize_for_db(),
-                    settings={OKX_LOCATION_KEY: okx_location.serialize()},
+                    settings={region_setting.db_key: region.serialize()},
                 )
             except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
                 raise InputError(f'Could not update DB user_credentials_mappings due to {e!s}') from e  # noqa: E501
@@ -3124,6 +3118,7 @@ class DBHandler:
                 (name, location.serialize_for_db()),
             )
             extras: dict[str, Any] = {}
+            region_setting = EXCHANGE_REGIONS.get(location)
             for entry in cursor:
                 if entry[0] not in USER_CREDENTIAL_MAPPING_KEYS:
                     log.error(
@@ -3139,16 +3134,11 @@ class DBHandler:
                         log.error(f'Couldnt deserialize kraken account type from DB. {e!s}')
                 elif key in (KRAKEN_FUTURES_API_KEY_KEY, KRAKEN_FUTURES_API_SECRET_KEY):
                     extras[key] = entry[1]
-                elif key == GATE_LOCATION_KEY:
+                elif region_setting is not None and key == region_setting.db_key:
                     try:
-                        extras[key] = GateLocation.deserialize(entry[1])
+                        extras[REGION_KEY] = region_setting.regions.deserialize(entry[1])
                     except DeserializationError as e:
-                        log.error('Couldnt deserialize gate location from DB. %s', e)
-                elif key == OKX_LOCATION_KEY:
-                    try:  # type is checked above
-                        extras[key] = OkxLocation.deserialize(entry[1])
-                    except DeserializationError as e:
-                        log.error('Couldnt deserialize okx location from DB. %s', e)
+                        log.error('Couldnt deserialize %s region from DB. %s', location, e)
                 elif key == BINANCE_HISTORY_START_TS_KEY:
                     try:
                         extras[key] = Timestamp(int(entry[1]))

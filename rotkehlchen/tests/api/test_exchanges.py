@@ -1,6 +1,7 @@
 import os
 import random
 from http import HTTPStatus
+from threading import Event
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import _patch, patch
 
@@ -14,11 +15,12 @@ from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.constants import BINANCE_HISTORY_START_TS_KEY, KRAKEN_ACCOUNT_TYPE_KEY
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import HISTORY_BASE_ENTRY_FIELDS, DBHistoryEvents
-from rotkehlchen.errors.misc import InputError
+from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.exchanges.bitfinex import API_KEY_ERROR_MESSAGE as BITFINEX_API_KEY_ERROR_MESSAGE
 from rotkehlchen.exchanges.bitstamp import (
     API_KEY_ERROR_CODE_ACTION as BITSTAMP_API_KEY_ERROR_CODE_ACTION,
 )
+from rotkehlchen.exchanges.bybit import Bybit
 from rotkehlchen.exchanges.constants import (
     EXCHANGES_WITH_PASSPHRASE,
     EXCHANGES_WITHOUT_API_SECRET,
@@ -27,7 +29,8 @@ from rotkehlchen.exchanges.constants import (
 from rotkehlchen.exchanges.data_structures import BinancePair
 from rotkehlchen.exchanges.kraken import DEFAULT_KRAKEN_ACCOUNT_TYPE, KrakenAccountType
 from rotkehlchen.exchanges.kucoin import API_KEY_ERROR_CODE_ACTION as KUCOIN_API_KEY_ERROR_CODE
-from rotkehlchen.exchanges.okx import OkxLocation
+from rotkehlchen.exchanges.okx import Okx, OkxEndpoint
+from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS, BybitRegion
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.binance import GlobalDBBinance
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -59,6 +62,7 @@ from rotkehlchen.types import (
     TimestampMS,
 )
 from rotkehlchen.utils.misc import ts_now
+from rotkehlchen.utils.mixins.common import function_sig_key
 
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
@@ -1068,8 +1072,8 @@ def test_edit_exchange_credentials(rotkehlchen_api_server_with_exchanges: APISer
             data['binance_markets'] = ['ETHBTC']
         elif location == Location.KRAKEN:
             data['kraken_account_type'] = KrakenAccountType.INTERMEDIATE.serialize()
-        elif location == Location.OKX:
-            data['okx_location'] = OkxLocation.EEA.serialize()
+        elif location in EXCHANGE_REGIONS:  # pick the last region so it is not the default one
+            data['region'] = list(EXCHANGE_REGIONS[location].regions)[-1].serialize()
 
         with (
             mock_validate_api_key_success(location),
@@ -1131,8 +1135,285 @@ def test_edit_exchange_credentials(rotkehlchen_api_server_with_exchanges: APISer
                 exchange_credentials=exchange_credentials,
                 database=rotki.data.db,
             )
-        assert rotki.exchange_manager.connected_exchanges[Location.OKX][0].okx_location == OkxLocation.EEA   # type: ignore  # noqa: E501
+        for region_location, region_setting in EXCHANGE_REGIONS.items():
+            assert rotki.exchange_manager.connected_exchanges[region_location][0].region == list(region_setting.regions)[-1]  # type: ignore[attr-defined]  # noqa: E501
         assert rotki.exchange_manager.connected_exchanges[Location.KRAKEN][0].account_type == KrakenAccountType.INTERMEDIATE    # type: ignore  # noqa: E501
+
+
+@pytest.mark.parametrize('added_exchanges', [(Location.BYBIT, Location.KRAKEN)])
+def test_edit_exchange_region(rotkehlchen_api_server_with_exchanges: APIServer) -> None:
+    """Test that the region of an exchange is edited, exposed and validated per exchange"""
+    server = rotkehlchen_api_server_with_exchanges
+    rotki = rotkehlchen_api_server_with_exchanges.rest_api.rotkehlchen
+    assert (bybit := try_get_first_exchange(rotki.exchange_manager, Location.BYBIT)) is not None
+    assert bybit.region.serialize() == 'global'
+    db = rotki.data.db
+    db.add_exchange(
+        name=(taken_name := 'other_bybit'),
+        location=Location.BYBIT,
+        api_key=bybit.api_key,
+        api_secret=bybit.secret,
+    )
+    range_name = f'bybit_history_events_{bybit.name}'
+    with db.user_write() as cursor:
+        db.update_used_query_range(cursor, range_name, Timestamp(0), Timestamp(10))
+        event_id = DBHistoryEvents(db).add_history_event(
+            write_cursor=cursor,
+            event=AssetMovement(
+                location=Location.BYBIT,
+                location_label=bybit.name,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                timestamp=TimestampMS(1000),
+                asset=A_BTC,
+                amount=ONE,
+            ),
+        )
+
+    def query_api(exchange: Bybit, *, path: str) -> dict[str, int]:
+        assert path == 'user/query-api'
+        assert bybit.region.serialize() == 'global'  # validation uses a separate connection
+        assert exchange.region == BybitRegion.EEA
+        if exchange.api_key != 'eea_key' or exchange.secret != b'eea_secret':
+            raise RemoteError('Invalid credentials for the EEA endpoint')
+
+        return {'uta': 1}
+
+    exchange_url = api_url_for(server, 'exchangesresource')
+    payload = {'name': bybit.name, 'location': 'bybit', 'region': 'eea'}
+    with patch.object(Bybit, '_api_query', autospec=True, side_effect=query_api) as api_query:
+        assert_error_response(
+            response=requests.patch(exchange_url, json=payload),
+            status_code=HTTPStatus.CONFLICT,
+            contained_in_msg='Invalid credentials for the EEA endpoint',
+        )
+        payload.update(api_key='eea_key', api_secret='eea_secret')
+        assert_error_response(
+            response=requests.patch(exchange_url, json={**payload, 'new_name': taken_name}),
+            status_code=HTTPStatus.CONFLICT,
+            contained_in_msg='Could not update DB user_credentials',
+        )
+        assert bybit.region.serialize() == 'global'
+        assert bybit.api_key != 'eea_key'
+        with db.conn.read_ctx() as cursor:
+            assert db.get_used_query_range(cursor, range_name) == (0, 10)
+        assert db.get_exchange_credentials_extras(bybit.name, Location.BYBIT) == {}
+
+        bybit.first_connection_made = True
+        assert_simple_ok_response(requests.patch(
+            exchange_url, json={**payload, 'new_name': (new_name := 'bybit_eea')},
+        ))
+        assert api_query.call_count == 3
+
+    assert (updated_bybit := try_get_first_exchange(
+        rotki.exchange_manager, Location.BYBIT,
+    )) is not None
+    assert updated_bybit.region == BybitRegion.EEA
+    assert updated_bybit.name == new_name
+    assert updated_bybit.api_key == 'eea_key'
+    assert updated_bybit.first_connection_made is False
+    with db.conn.read_ctx() as cursor:
+        assert db.get_used_query_range(cursor, range_name) is None
+        assert db.get_used_query_range(cursor, (
+            new_range_name := f'bybit_history_events_{new_name}'
+        )) is None
+        assert cursor.execute(
+            'SELECT location_label FROM history_events WHERE identifier=?',
+            (event_id,),
+        ).fetchone() == (updated_bybit.name,)
+
+    with db.user_write() as cursor:
+        db.update_used_query_range(cursor, new_range_name, Timestamp(0), Timestamp(20))
+    with patch.object(Bybit, '_api_query', autospec=True, side_effect=query_api) as api_query:
+        assert_simple_ok_response(requests.patch(exchange_url, json={
+            'name': updated_bybit.name, 'location': 'bybit', 'region': 'eea',
+        }))
+        api_query.assert_not_called()
+    with db.conn.read_ctx() as cursor:
+        assert db.get_used_query_range(cursor, new_range_name) == (0, 20)
+
+    response = requests.get(api_url_for(server, 'exchangesresource'))
+    assert {'location': 'bybit', 'name': updated_bybit.name, 'region': 'eea'} in assert_proper_sync_response_with_result(response)  # noqa: E501
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT setting_value FROM user_credentials_mappings '
+            'WHERE credential_name=? AND setting_name=?',
+            (updated_bybit.name, 'bybit_region'),
+        ).fetchone()[0] == 'eea'
+
+    # an edit does not wait for a running history query to finish
+    history_lock = updated_bybit.get_query_lock(function_sig_key('query_history_events', False, False))  # noqa: E501
+    with history_lock, patch('rotkehlchen.exchanges.manager.REGIONAL_EDIT_LOCK_TIMEOUT', 0):
+        assert_error_response(
+            response=requests.patch(exchange_url, json={
+                'name': updated_bybit.name, 'location': 'bybit', 'region': 'global',
+            }),
+            status_code=HTTPStatus.CONFLICT,
+            contained_in_msg=f'bybit exchange {updated_bybit.name} is being queried',
+        )
+    assert updated_bybit.region == BybitRegion.EEA
+    for query in ('query_history_events', 'requery_exchange_history_events', 'query_balances'):
+        assert (lock := updated_bybit.get_query_lock(function_sig_key(query, False, False))).acquire(blocking=False)  # noqa: E501
+        lock.release()
+
+    for data, error in (
+        (
+            {'name': updated_bybit.name, 'location': 'bybit', 'region': 'us'},
+            'Invalid region us for Bybit',
+        ),
+        ({'name': 'mockkraken', 'location': 'kraken', 'region': 'eea'}, 'Kraken does not support selecting a region'),  # noqa: E501
+    ):
+        assert_error_response(
+            response=requests.patch(api_url_for(server, 'exchangesresource'), json=data),
+            status_code=HTTPStatus.BAD_REQUEST,
+            contained_in_msg=error,
+        )
+    assert updated_bybit.region == BybitRegion.EEA
+
+
+@pytest.mark.parametrize('added_exchanges', [(Location.BYBIT,)])
+def test_regional_edit_validation_timeout(
+        rotkehlchen_api_server_with_exchanges: APIServer,
+) -> None:
+    server = rotkehlchen_api_server_with_exchanges
+    rotki = server.rest_api.rotkehlchen
+    assert (bybit := try_get_first_exchange(rotki.exchange_manager, Location.BYBIT)) is not None
+    validation_started, release_validation, validation_finished = Event(), Event(), Event()
+    name = bybit.name
+
+    def validate(candidate: Bybit) -> tuple[bool, str]:
+        assert candidate.region == BybitRegion.EEA
+        validation_started.set()
+        try:
+            assert release_validation.wait(timeout=10)
+            return True, ''
+        finally:
+            validation_finished.set()
+
+    with (
+        patch.object(Bybit, 'validate_api_key', autospec=True, side_effect=validate),
+        patch('rotkehlchen.exchanges.manager.REGIONAL_EDIT_TIMEOUT', 1),
+    ):
+        try:
+            response = requests.patch(api_url_for(server, 'exchangesresource'), json={
+                'name': name, 'location': 'bybit', 'new_name': 'bybit_eea', 'region': 'eea',
+            }, timeout=5)
+            assert validation_started.is_set()
+            assert_error_response(
+                response=response,
+                status_code=HTTPStatus.CONFLICT,
+                contained_in_msg='Exchange edit timed out',
+            )
+        finally:
+            release_validation.set()
+            assert validation_finished.wait(timeout=5)
+
+    assert bybit.name == name
+    assert bybit.region == BybitRegion.GLOBAL
+    assert rotki.data.db.get_exchange_credentials_extras(name, Location.BYBIT) == {}
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert [credential.name for credential in rotki.data.db.get_exchange_credentials(
+            cursor=cursor, location=Location.BYBIT,
+        )[Location.BYBIT]] == [name]
+
+
+def test_okx_region_edit_uses_rotated_passphrase(rotkehlchen_api_server: APIServer) -> None:
+    exchange_url = api_url_for(rotkehlchen_api_server, 'exchangesresource')
+    payload = {'name': 'okx account', 'location': 'okx'}
+    with mock_validate_api_key_success(Location.OKX):
+        assert_simple_ok_response(requests.put(exchange_url, json={
+            **payload, 'api_key': 'key', 'api_secret': 'secret', 'passphrase': 'initial',
+        }))
+
+    def query(candidate: Okx, *, endpoint: OkxEndpoint) -> dict[str, str]:
+        assert endpoint == OkxEndpoint.TRADING_BALANCE
+        assert candidate.session.headers['OK-ACCESS-PASSPHRASE'] == 'rotated'
+        return {'code': '0'}
+
+    with patch.object(Okx, '_api_query', autospec=True, side_effect=query) as api_query:
+        assert_simple_ok_response(requests.patch(exchange_url, json={
+            **payload, 'passphrase': 'rotated',
+        }))
+        assert_simple_ok_response(requests.patch(exchange_url, json={**payload, 'region': 'eea'}))
+        assert api_query.call_count == 2
+
+    assert assert_proper_sync_response_with_result(requests.get(exchange_url)) == [{
+        **payload, 'region': 'eea', 'okx_location': 'eea',
+    }]
+
+
+@pytest.mark.parametrize('added_exchanges', [(Location.BYBIT,)])
+def test_regional_edit_rolls_back_if_write_exceeds_deadline(
+        rotkehlchen_api_server_with_exchanges: APIServer,
+) -> None:
+    server = rotkehlchen_api_server_with_exchanges
+    rotki = server.rest_api.rotkehlchen
+    assert (bybit := try_get_first_exchange(rotki.exchange_manager, Location.BYBIT)) is not None
+    name = bybit.name
+    db = rotki.data.db
+    edit_exchange = db.edit_exchange
+    with patch('rotkehlchen.exchanges.manager.time') as clock:
+        clock.monotonic.return_value = 0
+
+        def finish_after_deadline(*args: Any, **kwargs: Any) -> None:
+            edit_exchange(*args, **kwargs)
+            clock.monotonic.return_value = 30
+
+        with (
+            mock_validate_api_key_success(Location.BYBIT),
+            patch.object(db, 'edit_exchange', side_effect=finish_after_deadline),
+        ):
+            assert_error_response(
+                response=requests.patch(api_url_for(server, 'exchangesresource'), json={
+                    'name': name, 'location': 'bybit', 'new_name': 'bybit_eea', 'region': 'eea',
+                }),
+                status_code=HTTPStatus.CONFLICT,
+                contained_in_msg='Exchange edit timed out',
+            )
+
+    assert bybit.name == name
+    assert bybit.region == BybitRegion.GLOBAL
+    assert db.get_exchange_credentials_extras('bybit_eea', Location.BYBIT) == {}
+    with db.conn.read_ctx() as cursor:
+        assert [credential.name for credential in db.get_exchange_credentials(
+            cursor=cursor, location=Location.BYBIT,
+        )[Location.BYBIT]] == [name]
+
+
+@pytest.mark.parametrize(('location', 'legacy_field', 'region'), [
+    (Location.GATE, 'gate_location', 'europe'),
+    (Location.OKX, 'okx_location', 'eea'),
+])
+def test_exchange_legacy_region(
+        rotkehlchen_api_server: APIServer,
+        location: Location,
+        legacy_field: str,
+        region: str,
+) -> None:
+    exchange_url = api_url_for(rotkehlchen_api_server, 'exchangesresource')
+    payload = {'name': 'legacy', 'location': str(location), legacy_field: region}
+    credentials = {'api_key': 'key', 'api_secret': 'secret'}
+    if location == Location.OKX:
+        credentials['passphrase'] = 'passphrase'
+
+    with mock_validate_api_key_success(location):
+        assert_simple_ok_response(requests.put(exchange_url, json={**payload, **credentials}))
+        assert assert_proper_sync_response_with_result(requests.get(exchange_url)) == [{
+            **payload, 'region': region,
+        }]
+        assert_simple_ok_response(requests.patch(
+            exchange_url, json={**payload, legacy_field: 'us'},
+        ))
+
+    assert assert_proper_sync_response_with_result(requests.get(exchange_url)) == [{
+        **payload, legacy_field: 'us', 'region': 'us',
+    }]
+    assert_error_response(
+        response=requests.patch(
+            exchange_url, json={**payload, legacy_field: 'us', 'region': region},
+        ),
+        status_code=HTTPStatus.BAD_REQUEST,
+        contained_in_msg='Conflicting region values',
+    )
 
 
 @pytest.mark.parametrize('added_exchanges', [(Location.BINANCE,)])
