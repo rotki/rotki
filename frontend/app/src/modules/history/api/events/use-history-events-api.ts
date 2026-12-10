@@ -166,7 +166,7 @@ export function useHistoryEventsApi(): UseHistoryEventsApiReturn {
   const editHistoryEvent = async (event: ModifyHistoryEventPayload): Promise<boolean> => api.patch<boolean>('/history/events', event);
 
   const deleteHistoryEvent = async (
-    filter: Omit<HistoryEventRequestPayload, 'aggregateByGroupIds' | 'inclusiveEndSecond' | 'limit' | 'offset'>,
+    filter: Omit<HistoryEventRequestPayload, 'aggregateByGroupIds' | 'limit' | 'offset'>,
     forceDelete = false,
   ): Promise<boolean> => api.delete<boolean>('/history/events', {
     body: { forceDelete, ...withLocationScope(filter) },

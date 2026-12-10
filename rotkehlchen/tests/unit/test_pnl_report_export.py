@@ -378,7 +378,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
 
     _assert_subset(by_id[str(sell_id)], {
         'category': 'disposal',
-        'timestamp_utc': '2024-02-15T00:00:00Z',
+        'timestamp_utc': '2024-02-15T00:00:00.000Z',
         'date': '2024-02-15',
         'location': 'ethereum',
         'location_path': 'Blockchains > EVM Chains > Ethereum Mainnet',
@@ -823,7 +823,7 @@ def test_single_file_vs_zip_packaging_and_period_slugs(database: DBHandler) -> N
 
     # Out-of-range timestamps fall back cleanly instead of raising OverflowError/ValueError
     huge_ts = Timestamp(10**16)
-    assert _format_utc_ts_and_date(huge_ts) == (str(huge_ts), '')
+    assert _format_utc_ts_and_date(huge_ts) == (f'{huge_ts}.000', '')
     assert _format_period_slug(HistoryEventFilterQuery.make(from_ts=huge_ts)) == f'from_{huge_ts}'
     assert _format_period_slug(HistoryEventFilterQuery.make(to_ts=huge_ts)) == f'until_{huge_ts}'
     assert _format_period_slug(HistoryEventFilterQuery.make(from_ts=JAN_10_2024, to_ts=huge_ts)) == f'{JAN_10_2024}_to_{huge_ts}'  # noqa: E501
@@ -1633,7 +1633,7 @@ def test_year_end_subsecond_timestamps_included_in_period_and_excluded_from_next
     ev_999.timestamp = dec31_ms_999
     ev_next.timestamp = jan01_next_ms_000
 
-    _, id_000, id_500, id_999, id_next = _run_usd_cost_basis(
+    id_buy, id_000, id_500, id_999, id_next = _run_usd_cost_basis(
         database=database,
         events=[ev_buy, ev_000, ev_500, ev_999, ev_next],
         price_map={
@@ -1661,22 +1661,38 @@ def test_year_end_subsecond_timestamps_included_in_period_and_excluded_from_next
 
     assert [r['event_id'] for r in pnl_2024] == [str(id_000), str(id_500), str(id_999)]
     expected_dec31_ts = [
-        '2024-12-31T23:59:59Z',
+        '2024-12-31T23:59:59.000Z',
         '2024-12-31T23:59:59.500Z',
         '2024-12-31T23:59:59.999Z',
     ]
+    assert expected_dec31_ts == sorted(expected_dec31_ts)
     assert [r['timestamp_utc'] for r in pnl_2024] == expected_dec31_ts
     assert [r['date'] for r in pnl_2024] == ['2024-12-31', '2024-12-31', '2024-12-31']
     assert [r['disposal_timestamp_utc'] for r in lots_2024] == expected_dec31_ts
     assert [r['disposal_date'] for r in lots_2024] == ['2024-12-31', '2024-12-31', '2024-12-31']
+    assert [r['acquired_timestamp_utc'] for r in lots_2024] == ['2024-01-10T00:00:00.005Z'] * 3
+    assert [r['acquired_date'] for r in lots_2024] == ['2024-01-10'] * 3
     assert acq_2024[0]['timestamp_utc'] == '2024-01-10T00:00:00.005Z'
     assert acq_2024[0]['date'] == '2024-01-10'
     assert summary_2024['export_counts']['pnl_events'] == 3
     assert summary_2024['totals']['total_pnl'] == '3000'
     assert [r['event_id'] for r in parsed_2025[PnlExportFile.PNL_EVENTS][1]] == [str(id_next)]
-    assert parsed_2025[PnlExportFile.PNL_EVENTS][1][0]['timestamp_utc'] == '2025-01-01T00:00:00Z'
+    assert parsed_2025[PnlExportFile.PNL_EVENTS][1][0]['timestamp_utc'] == '2025-01-01T00:00:00.000Z'  # noqa: E501
     assert summary_2025['export_counts']['pnl_events'] == 1
     assert summary_2025['totals']['total_pnl'] == '2000'
+
+    # When the origin acquisition event is unavailable, fall back to the lot's stored seconds
+    with database.user_write() as write_cursor:
+        write_cursor.execute('DELETE FROM history_events WHERE identifier = ?', (id_buy,))
+    parsed_fallback = _export_and_parse(
+        database,
+        tmp_path / '2024_fallback',
+        {PnlExportFile.LOT_DISPOSALS},
+        filter_query=fq_2024,
+    )
+    lots_fallback = parsed_fallback[PnlExportFile.LOT_DISPOSALS][1]
+    assert [r['acquired_timestamp_utc'] for r in lots_fallback] == ['2024-01-10T00:00:00.000Z'] * 3
+    assert [r['acquired_date'] for r in lots_fallback] == ['2024-01-10'] * 3
 
 
 def test_directory_mode_atomic_and_non_overwriting(
@@ -2060,8 +2076,9 @@ def test_eth2_exit_uncovered_principal_preserves_per_lot_basis_source(
 def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Path) -> None:
     """`DBTimestampFilter`, `HistoricalBalancesFilterQuery`, `HistoryEventFilterQuery`,
     `HistoryEventsDeletionSchema`, and History Events schemas default to `<= to_ts * 1000`.
-    History Events read/export/position schemas accept an explicit `inclusive_end_second=True`
-    opt-in, while PnL schemas and `with_pnl_timestamp_bounds` use `< (to_ts + 1) * 1000`."""
+    History Events read/export/position/deletion schemas accept an explicit
+    `inclusive_end_second=True` opt-in, while PnL schemas and `with_pnl_timestamp_bounds` use
+    `< (to_ts + 1) * 1000`."""
     ts_filter = DBTimestampFilter(and_op=True, to_ts=Timestamp(1), scaling_factor=FVal(1000))
     assert ts_filter.prepare() == (['timestamp <= ?'], [Timestamp(1000)])
 
@@ -2092,9 +2109,10 @@ def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Pat
         assert 'timestamp <= ?' in exact_sql
         assert Timestamp(1000) in exact_bindings
 
-    # Explicit opt-in aligns History Events table, export, and group position with PnL schemas
+    # Explicit opt-in aligns History Events table, export, group position, and deletion with PnL
     for schema, payload in (
         (HistoryEventSchema(), {'to_timestamp': 1, 'inclusive_end_second': True}),
+        (HistoryEventsDeletionSchema(), {'to_timestamp': 1, 'inclusive_end_second': True}),
         (
             EventGroupPositionSchema(),
             {'to_timestamp': 1, 'group_identifier': 'g1', 'inclusive_end_second': True},
@@ -2113,10 +2131,10 @@ def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Pat
         assert 'timestamp < ?' in api_sql
         assert Timestamp(2000) in api_bindings
 
-    # Deletion schema does not accept inclusive_end_second
+    # inclusive_end_second alone is not a filter for deletion (prevents accidental mass deletion)
     with pytest.raises(ValidationError) as del_exc:
-        HistoryEventsDeletionSchema().load({'to_timestamp': 1, 'inclusive_end_second': True})
-    assert 'inclusive_end_second' in del_exc.value.messages
+        HistoryEventsDeletionSchema().load({'inclusive_end_second': True})
+    assert 'identifiers' in del_exc.value.messages
 
     pnl_query = with_pnl_timestamp_bounds(base_query)
     assert pnl_query.timestamp_filter.inclusive_end_second is True
@@ -2129,6 +2147,7 @@ def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Pat
     for schema, payload in (
         (PnlReportExportSchema(), {'to_timestamp': max_sec}),
         (HistoryEventSchema(), {'to_timestamp': max_sec, 'inclusive_end_second': True}),
+        (HistoryEventsDeletionSchema(), {'to_timestamp': max_sec, 'inclusive_end_second': True}),
         (
             ExportHistoryEventSchema(),
             {'to_timestamp': max_sec, 'directory_path': str(tmp_path), 'inclusive_end_second': True},  # noqa: E501

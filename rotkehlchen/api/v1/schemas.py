@@ -687,8 +687,8 @@ class HistoryEventFilterSchema(
     # user facing query. Deletion turns this off so such events remain deletable.
     EXCLUDE_UNTRACKED_WITHDRAWALS: ClassVar[bool] = True
     # PnL schemas enable whole-second upper bounds unconditionally; History Events read/export/
-    # position schemas preserve `<= to_ts * 1000` by default and accept an explicit
-    # `inclusive_end_second` opt-in for PnL drill-downs, while deletion keeps exact bounds.
+    # position/deletion schemas preserve `<= to_ts * 1000` by default and accept an explicit
+    # `inclusive_end_second` opt-in for PnL drill-downs.
     INCLUSIVE_END_SECOND: ClassVar[bool] = False
     _MAX_TIMESTAMP_MS_SECONDS: ClassVar[int] = ((1 << 63) - 1) // 1000
     exclude_ignored_assets = fields.Boolean(load_default=True)
@@ -3976,11 +3976,13 @@ class HistoryEventsDeletionSchema(HistoryEventFilterSchema):
     EXCLUDE_UNTRACKED_WITHDRAWALS: ClassVar[bool] = False  # we should be able to delete withdrawals of untracked addresses  # noqa: E501
     force_delete = fields.Boolean(load_default=False)
     exclude_ignored_assets = fields.Boolean(load_default=False)  # we should be able to delete events with ignored assets  # noqa: E501
+    inclusive_end_second = fields.Boolean(load_default=False)
 
     # Fields that are not considered filters for deletion validation
     _NON_FILTER_FIELDS: Final = frozenset((
         'force_delete',  # deletion flag, not a filter
         'exclude_ignored_assets',  # display preference, not a filter
+        'inclusive_end_second',  # only widens to_timestamp, not a filter by itself
         'location_scope',  # only widens the location filter, not a filter by itself
     ))
 

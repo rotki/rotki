@@ -210,16 +210,21 @@ def _safe_utc_datetime(ts_sec: int) -> datetime | None:
         return None
 
 
-def _format_utc_ts_and_date(ts_sec: int, ms: int = 0) -> tuple[str, str]:
+def _format_utc_ts_and_date(
+        ts_sec: int,
+        ms: int = 0,
+        *,
+        include_ms: bool = True,
+) -> tuple[str, str]:
     if (dt := _safe_utc_datetime(ts_sec)) is None:
-        return (f'{ts_sec}.{ms:03d}' if ms else str(ts_sec)), ''
+        return (f'{ts_sec}.{ms:03d}' if include_ms else str(ts_sec)), ''
     date_str = f'{dt.year:04d}-{dt.month:02d}-{dt.day:02d}'
-    frac = f'.{ms:03d}' if ms else ''
+    frac = f'.{ms:03d}' if include_ms else ''
     return f'{date_str}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}{frac}Z', date_str
 
 
 def _format_utc_timestamp(ts_sec: int) -> str:
-    return _format_utc_ts_and_date(ts_sec)[0]
+    return _format_utc_ts_and_date(ts_sec, include_ms=False)[0]
 
 
 def _format_setting_value(value: Any) -> str:
@@ -401,6 +406,7 @@ def _decode_tx_hash(
 
 class _LotAcquisitionInfo(NamedTuple):
     """Acquisition metadata for a consumed lot used in `lot_disposals.csv`."""
+    timestamp_ms: int
     location: str
     location_label: str | None
     protocol: str | None
@@ -981,12 +987,13 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             else:
                 lot_id = str(lot['lot_id'])
                 acquired_ts_sec = int(lot['acquired_at'])
-                acquired_ts_utc, acquired_date = ctx.format_ts_and_date(acquired_ts_sec)
                 lot_basis_source = lot.get('basis_source')
                 if (acq := ctx.lot_acquisitions.get(lot_id)) is None:
+                    acquired_ts_utc, acquired_date = ctx.format_ts_and_date(acquired_ts_sec)
                     acq_location = acq_label = ''
                     acq_basis_source = lot_basis_source if isinstance(lot_basis_source, str) else ''  # noqa: E501
                 else:
+                    acquired_ts_utc, acquired_date = ctx.format_ts_ms_and_date(acq.timestamp_ms)
                     acq_loc = LocationIdentifier(acq.location)
                     acq_location = ctx.sanitize_cached(acq_loc)
                     acq_label = ctx.resolve_bucket_account_label(
@@ -1487,9 +1494,10 @@ def _load_lot_acquisition_info(
     info: dict[str, _LotAcquisitionInfo] = {}
     for chunk, placeholders in get_query_chunks(data=numeric_ids):
         for (
-            event_id, location, location_label, protocol, basis_source, validator_index,
+            event_id, timestamp_ms, location, location_label, protocol, basis_source,
+            validator_index,
         ) in cursor.execute(
-            'SELECT he.identifier, '
+            'SELECT he.identifier, he.timestamp, '
             'CASE WHEN ecb.event_identifier IS NOT NULL THEN ecb.location ELSE he.location END, '
             'CASE WHEN ecb.event_identifier IS NOT NULL THEN ecb.location_label '
             'ELSE he.location_label END, '
@@ -1504,6 +1512,7 @@ def _load_lot_acquisition_info(
             chunk,
         ):
             info[str(event_id)] = _LotAcquisitionInfo(
+                timestamp_ms=timestamp_ms,
                 location=location,
                 location_label=location_label,
                 protocol=protocol,

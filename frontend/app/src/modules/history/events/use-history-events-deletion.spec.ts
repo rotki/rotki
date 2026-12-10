@@ -118,7 +118,7 @@ describe('useHistoryEventsDeletion', () => {
       await deletion.deleteSelected();
 
       expect(spies.ask).toHaveBeenCalledOnce();
-      expect(spies.deleteHistoryEventApi).toHaveBeenCalledWith({ notesSubstring: 'needle' }, true);
+      expect(spies.deleteHistoryEventApi).toHaveBeenCalledWith({ inclusiveEndSecond: true, notesSubstring: 'needle' }, true);
       expect(get(actionFailure)).toBeUndefined();
       expect(get(selectionMode.isSelectAllMatching)).toBe(false);
       expect(refreshCallback).toHaveBeenCalledOnce();
