@@ -4,6 +4,8 @@ import datetime
 import json
 import logging
 import threading
+import time
+import uuid
 import weakref
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final
@@ -36,6 +38,16 @@ ROTKI_CALENDAR_NAME = 'Rotki Events'
 GOOGLE_CALENDAR_API_BASE: Final = 'https://www.googleapis.com/calendar/v3'
 MAX_CALENDAR_RECREATIONS: Final = 1
 PROFILE_LOCK_POLL_INTERVAL: Final = 0.1
+CALENDAR_404_CONFIRM_RETRIES: Final = 2
+CALENDAR_404_RETRY_BASE_DELAY: Final = 0.5
+ROTKI_EVENT_ID_PROPERTY: Final = 'rotki_event_id'
+_NEW_CONNECTION_ID: Final = object()
+
+type _ConnectionIdentity = tuple[str, str] | tuple[str, str, str | None]
+
+
+class GoogleCalendarSyncInProgressError(Exception):
+    """Raised when a non-blocking calendar sync finds another sync already running."""
 
 
 class _BearerAuth(requests.auth.AuthBase):
@@ -65,12 +77,25 @@ class _ProfileLock:
     def acquire_cancellable(
             self,
             poll_interval: float = PROFILE_LOCK_POLL_INTERVAL,
+            *,
+            blocking: bool = True,
     ) -> Generator[None]:
-        """Acquire the profile lock while honoring cooperative task cancellation."""
-        while True:
+        """Acquire the profile lock while honoring cooperative task cancellation.
+
+        When ``blocking`` is ``False``, raises ``GoogleCalendarSyncInProgressError``
+        immediately if another sync already holds the lock.
+        """
+        if not blocking:
             checkpoint()
-            if self.lock.acquire(timeout=poll_interval):
-                break
+            if not self.lock.acquire(blocking=False):
+                raise GoogleCalendarSyncInProgressError(
+                    'Google Calendar sync is already in progress',
+                )
+        else:
+            while True:
+                checkpoint()
+                if self.lock.acquire(timeout=poll_interval):
+                    break
         try:
             checkpoint()
             yield
@@ -98,20 +123,29 @@ def _get_profile_lock(database: DBHandler) -> _ProfileLock:
         return profile_lock
 
 
-def _connection_identity(cred_data: dict[str, str]) -> tuple[str, str | None]:
-    """Identify the connected Google account for a stored credentials payload."""
-    return (cred_data['refresh_token'], cred_data.get('user_email'))
+def _connection_identity(cred_data: dict[str, str]) -> _ConnectionIdentity:
+    """Identify the completed OAuth connection for a stored credentials payload."""
+    if isinstance(connection_id := cred_data.get('connection_id'), str) and connection_id:
+        return ('connection', connection_id)
+    return ('legacy', cred_data['refresh_token'], cred_data.get('user_email'))
 
 
-def _normalize_start_datetime(value: str) -> str:
-    """Normalize an RFC 3339 / ISO 8601 datetime string to canonical UTC ISO format."""
-    try:
-        parsed = datetime.datetime.fromisoformat(value)
-    except ValueError:
-        return value
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(datetime.UTC)
-    return parsed.isoformat()
+def _rotki_event_id(entry: CalendarEntry, event_start_iso: str) -> str:
+    """Return a stable rotki-owned identifier for reconciling a calendar entry."""
+    if entry.identifier != 0:
+        return str(entry.identifier)
+    return f'{entry.name}:{event_start_iso}'
+
+
+def _sleep_cancellable(delay: float) -> None:
+    """Sleep for ``delay`` seconds while honoring cooperative task cancellation."""
+    checkpoint()
+    if delay <= 0:
+        return
+    deadline = time.monotonic() + delay
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(remaining, PROFILE_LOCK_POLL_INTERVAL))
+        checkpoint()
 
 
 class GoogleCalendarAPI:
@@ -151,14 +185,17 @@ class GoogleCalendarAPI:
                 self._credentials and self._credentials.expired and
                 self._credentials.refresh_token
             ):
+                expected_connection = _connection_identity(creds_data)
                 log.debug('Refreshing expired Google Calendar credentials')
                 self._credentials.refresh(Request())  # type: ignore[no-untyped-call]
-                self._store_external_credentials(
-                    self._credentials.token or '',
-                    self._credentials.refresh_token,
-                    creds_data.get('user_email'),
-                    creds_data.get('calendar_id'),
-                )
+                checkpoint()
+                if not self._save_refreshed_tokens_for_connection(
+                    expected_connection=expected_connection,
+                    access_token=self._credentials.token or '',
+                    refresh_token=self._credentials.refresh_token,
+                ):
+                    self._credentials = None
+                    return None
 
         except KeyError as e:
             log.error('Failed to parse stored credentials: %s', e)
@@ -258,7 +295,7 @@ class GoogleCalendarAPI:
             path: str,
             params: dict[str, Any] | None = None,
             json_body: dict[str, Any] | None = None,
-            expected_connection: tuple[str, str | None] | None = None,
+            expected_connection: _ConnectionIdentity | None = None,
     ) -> requests.Response:
         """Send an authenticated request to the Google Calendar v3 REST API.
 
@@ -301,7 +338,7 @@ class GoogleCalendarAPI:
 
         checkpoint()
         try:
-            return self._session.request(
+            response = self._session.request(
                 method=method,
                 url=f'{GOOGLE_CALENDAR_API_BASE}{path}',
                 auth=_BearerAuth(credentials.token),
@@ -315,6 +352,8 @@ class GoogleCalendarAPI:
                 f'Failed to connect to Google Calendar API: {e}',
                 cause=FailureCause.NETWORK,
             ) from e
+        checkpoint()
+        return response
 
     @staticmethod
     def _is_success(response: requests.Response) -> bool:
@@ -340,9 +379,42 @@ class GoogleCalendarAPI:
                 cause=FailureCause.AUTH,
             )
 
+    def _save_refreshed_tokens_for_connection(
+            self,
+            expected_connection: _ConnectionIdentity,
+            access_token: str,
+            refresh_token: str,
+    ) -> bool:
+        """Atomically persist refreshed tokens only if the stored connection still matches."""
+        checkpoint()
+        with self.db.conn.write_ctx() as write_cursor:
+            row = write_cursor.execute(
+                'SELECT value FROM key_value_cache WHERE name=?',
+                ('google_calendar_credentials',),
+            ).fetchone()
+            if row is None:
+                return False
+
+            try:
+                cred_data = json.loads(row[0])
+                current_connection = _connection_identity(cred_data)
+            except (json.JSONDecodeError, KeyError):
+                return False
+
+            if current_connection != expected_connection:
+                return False
+
+            cred_data['token'] = access_token
+            cred_data['refresh_token'] = refresh_token
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO key_value_cache (name, value) VALUES (?, ?)',
+                ('google_calendar_credentials', json.dumps(cred_data)),
+            )
+            return True
+
     def _save_calendar_id_for_connection(
             self,
-            expected_connection: tuple[str, str | None],
+            expected_connection: _ConnectionIdentity,
             calendar_id: str | None,
             expected_calendar_id: str | None = None,
     ) -> bool:
@@ -353,7 +425,9 @@ class GoogleCalendarAPI:
 
         May raise:
         - AuthenticationError if credentials were removed or switched to another account
+        - TaskCancelledError if the current task was cancelled
         """
+        checkpoint()
         with self.db.conn.write_ctx() as write_cursor:
             row = write_cursor.execute(
                 'SELECT value FROM key_value_cache WHERE name=?',
@@ -388,7 +462,7 @@ class GoogleCalendarAPI:
             )
             return True
 
-    def _create_calendar(self, expected_connection: tuple[str, str | None]) -> str:
+    def _create_calendar(self, expected_connection: _ConnectionIdentity) -> str:
         """Create a new Rotki calendar in Google Calendar and return its ID."""
         calendar_body = {
             'summary': ROTKI_CALENDAR_NAME,
@@ -421,7 +495,7 @@ class GoogleCalendarAPI:
         log.info('Created new Rotki calendar with ID: %s', calendar_id)
         return calendar_id
 
-    def _load_connection_identity(self) -> tuple[str, str | None]:
+    def _load_connection_identity(self) -> _ConnectionIdentity:
         """Load the currently connected Google account identity from DB.
 
         May raise:
@@ -445,8 +519,8 @@ class GoogleCalendarAPI:
 
     def _get_or_create_calendar_with_connection(
             self,
-            expected_connection: tuple[str, str | None] | None = None,
-    ) -> tuple[str, tuple[str, str | None]]:
+            expected_connection: _ConnectionIdentity | None = None,
+    ) -> tuple[str, _ConnectionIdentity]:
         """Get or create the Rotki calendar and return ``(calendar_id, connection_id)``.
 
         May raise:
@@ -503,7 +577,7 @@ class GoogleCalendarAPI:
     def _recover_deleted_calendar(
             self,
             failed_calendar_id: str,
-            expected_connection: tuple[str, str | None],
+            expected_connection: _ConnectionIdentity,
     ) -> tuple[str, bool]:
         """Recover from a 404 on `failed_calendar_id` for `expected_connection`.
 
@@ -553,23 +627,68 @@ class GoogleCalendarAPI:
             )
             return new_calendar_id, True
 
+    def _confirm_calendar_deleted(
+            self,
+            calendar_id: str,
+            expected_connection: _ConnectionIdentity,
+    ) -> bool:
+        """Confirm that ``calendar_id`` is genuinely deleted via bounded-backoff GET retries.
+
+        Returns ``True`` only when every confirmation read returns 404, and ``False``
+        if the calendar responds with 2xx (indicating the earlier 404 was transient).
+        """
+        calendar_path = f'/calendars/{quote(calendar_id, safe="")}'
+        for attempt in range(CALENDAR_404_CONFIRM_RETRIES):
+            try:
+                current_connection = self._load_connection_identity()
+            except AuthenticationError as e:
+                raise AuthenticationError('Google Calendar account changed during sync') from e
+            if current_connection != expected_connection:
+                raise AuthenticationError('Google Calendar account changed during sync')
+
+            _sleep_cancellable(CALENDAR_404_RETRY_BASE_DELAY * (2 ** attempt))
+            response = self._calendar_request(
+                'GET',
+                calendar_path,
+                params={'fields': 'id'},
+                expected_connection=expected_connection,
+            )
+            self._raise_for_auth_error(response, 'confirming calendar existence')
+            if self._is_success(response):
+                log.info(
+                    'Calendar %s still exists on confirmation retry %s; keeping saved ID',
+                    calendar_id,
+                    attempt + 1,
+                )
+                return False
+            if response.status_code != 404:
+                raise RemoteError(
+                    f'Failed to confirm Google Calendar {calendar_id} existence: '
+                    f'{response.status_code} {response.text}',
+                    cause=FailureCause.REMOTE_REJECTED,
+                )
+        return True
+
     def _list_existing_events(
             self,
             calendar_id: str,
-            expected_connection: tuple[str, str | None],
-    ) -> dict[tuple[str, str | None], dict[str, Any]] | None:
-        """List events from Google Calendar indexed by ``(summary, start)``.
+            expected_connection: _ConnectionIdentity,
+    ) -> dict[str, dict[str, Any]] | None:
+        """List rotki-owned events from Google Calendar indexed by ``rotki_event_id``.
+
+        Events without a rotki-owned private extended property are skipped so manual
+        Google Calendar events are never matched or overwritten.
 
         Returns ``None`` if Google reports 404 for ``calendar_id``.
         """
         # API resource for calendar event
         # https://developers.google.com/workspace/calendar/api/v3/reference/events#resource
-        existing_events: dict[tuple[str, str | None], dict[str, Any]] = {}
+        existing_events: dict[str, dict[str, Any]] = {}
         page_token = None
         while True:
             params: dict[str, Any] = {
                 'maxResults': 2500,  # Max allowed by Google
-                'fields': 'items(id,summary,description,start,end),nextPageToken',
+                'fields': 'items(id,summary,description,start,end,extendedProperties),nextPageToken',  # noqa: E501
             }
             if page_token is not None:
                 params['pageToken'] = page_token
@@ -592,19 +711,32 @@ class GoogleCalendarAPI:
 
             events_result = self._decoded_body(response, 'calendar events')
             for event in events_result.get('items', []):
-                start_info = event.get('start', {})
-                if isinstance(date_time := start_info.get('dateTime'), str):
-                    start_value: str | None = _normalize_start_datetime(date_time)
-                else:
-                    start_value = start_info.get('date')
-                key = (event.get('summary', ''), start_value)
-                existing_events[key] = event
+                if not isinstance(event, dict):
+                    continue
+                extended_props = event.get('extendedProperties')
+                private_props = (
+                    extended_props.get('private')
+                    if isinstance(extended_props, dict)
+                    else None
+                )
+                rotki_id = (
+                    private_props.get(ROTKI_EVENT_ID_PROPERTY)
+                    if isinstance(private_props, dict)
+                    else None
+                )
+                if isinstance(rotki_id, str) and rotki_id:
+                    existing_events[rotki_id] = event
 
             page_token = events_result.get('nextPageToken')
             if not page_token:
                 return existing_events
 
-    def sync_events(self, events: Sequence[CalendarEntry]) -> dict[str, Any]:
+    def sync_events(
+            self,
+            events: Sequence[CalendarEntry],
+            *,
+            wait_for_lock: bool = True,
+    ) -> dict[str, Any]:
         """Sync rotki calendar events to Google Calendar."""
         log.debug('Syncing %s calendar entries to Google Calendar', len(events))
 
@@ -622,32 +754,47 @@ class GoogleCalendarAPI:
         checkpoint()
         intended_connection = self._load_connection_identity()
 
-        with self._profile_lock.acquire_cancellable():
+        with self._profile_lock.acquire_cancellable(blocking=wait_for_lock):
             calendar_id, sync_connection = self._get_or_create_calendar_with_connection(
                 expected_connection=intended_connection,
             )
             recreations = 0
-            existing_events: dict[tuple[str, str | None], dict[str, Any]] | None = None
+            existing_events: dict[str, dict[str, Any]] | None = None
 
             # Sync each rotki event; restart from the first entry if the calendar is replaced
             while True:
                 if existing_events is None:
                     existing_events = self._list_existing_events(calendar_id, sync_connection)
                     if existing_events is None:
-                        if recreations >= MAX_CALENDAR_RECREATIONS:
-                            raise RemoteError(
-                                f'Calendar {calendar_id} was repeatedly not found '
-                                'during event sync',
-                                cause=FailureCause.REMOTE_REJECTED,
+                        if not self._confirm_calendar_deleted(calendar_id, sync_connection):
+                            existing_events = self._list_existing_events(
+                                calendar_id,
+                                sync_connection,
                             )
-                        log.warning('Calendar %s not found, creating new calendar', calendar_id)
-                        calendar_id, created = self._recover_deleted_calendar(
-                            calendar_id,
-                            sync_connection,
-                        )
-                        recreations += 1
-                        existing_events = {} if created else None
-                        continue
+                            if existing_events is None:
+                                raise RemoteError(
+                                    f'Failed to list existing calendar events for {calendar_id}: '
+                                    '404 Not Found',
+                                    cause=FailureCause.REMOTE_REJECTED,
+                                )
+                        else:
+                            if recreations >= MAX_CALENDAR_RECREATIONS:
+                                raise RemoteError(
+                                    f'Calendar {calendar_id} was repeatedly not found '
+                                    'during event sync',
+                                    cause=FailureCause.REMOTE_REJECTED,
+                                )
+                            log.warning(
+                                'Calendar %s not found, creating new calendar',
+                                calendar_id,
+                            )
+                            calendar_id, created = self._recover_deleted_calendar(
+                                calendar_id,
+                                sync_connection,
+                            )
+                            recreations += 1
+                            existing_events = {} if created else None
+                            continue
 
                 events_processed = 0
                 events_created = 0
@@ -698,7 +845,8 @@ class GoogleCalendarAPI:
 
                     # Create event data
                     description = entry.description or ''
-                    event_start_iso = _normalize_start_datetime(event_date.isoformat())
+                    event_start_iso = event_date.isoformat()
+                    rotki_event_id = _rotki_event_id(entry, event_start_iso)
 
                     # Add additional details to description
                     details = []
@@ -719,12 +867,17 @@ class GoogleCalendarAPI:
                         'summary': entry.name,
                         'description': description.strip(),
                         'start': {
-                            'dateTime': event_date.isoformat(),
+                            'dateTime': event_start_iso,
                             'timeZone': 'UTC',
                         },
                         'end': {
                             'dateTime': (event_date + datetime.timedelta(hours=1)).isoformat(),
                             'timeZone': 'UTC',
+                        },
+                        'extendedProperties': {
+                            'private': {
+                                ROTKI_EVENT_ID_PROPERTY: rotki_event_id,
+                            },
                         },
                         'reminders': {
                             'useDefault': False,
@@ -736,13 +889,18 @@ class GoogleCalendarAPI:
                     }
 
                     # Check if event already exists
-                    existing_event = existing_events.get((entry.name, event_start_iso))
+                    existing_event = existing_events.get(rotki_event_id)
+                    existing_event_id = (
+                        existing_event.get('id')
+                        if isinstance(existing_event, dict)
+                        else None
+                    )
                     events_path = f'/calendars/{quote(calendar_id, safe="")}/events'
                     was_update = False
-                    if existing_event is not None:
+                    if isinstance(existing_event_id, str) and existing_event_id:
                         response = self._calendar_request(
                             'PUT',
-                            f'{events_path}/{quote(existing_event["id"], safe="")}',
+                            f'{events_path}/{quote(existing_event_id, safe="")}',
                             json_body=event_data,
                             expected_connection=sync_connection,
                         )
@@ -768,24 +926,33 @@ class GoogleCalendarAPI:
                     self._raise_for_auth_error(response, f'syncing event "{entry.name}"')
 
                     if response.status_code == 404:
-                        if recreations >= MAX_CALENDAR_RECREATIONS:
-                            raise RemoteError(
-                                f'Calendar {calendar_id} was repeatedly not found '
-                                'during event sync',
-                                cause=FailureCause.REMOTE_REJECTED,
+                        if not self._confirm_calendar_deleted(calendar_id, sync_connection):
+                            response = self._calendar_request(
+                                'POST',
+                                events_path,
+                                json_body=event_data,
+                                expected_connection=sync_connection,
                             )
-                        log.warning(
-                            'Calendar %s not found during event sync, recreating',
-                            calendar_id,
-                        )
-                        calendar_id, created = self._recover_deleted_calendar(
-                            calendar_id,
-                            sync_connection,
-                        )
-                        recreations += 1
-                        existing_events = {} if created else None
-                        restarted = True
-                        break
+                            self._raise_for_auth_error(response, f'syncing event "{entry.name}"')
+                        else:
+                            if recreations >= MAX_CALENDAR_RECREATIONS:
+                                raise RemoteError(
+                                    f'Calendar {calendar_id} was repeatedly not found '
+                                    'during event sync',
+                                    cause=FailureCause.REMOTE_REJECTED,
+                                )
+                            log.warning(
+                                'Calendar %s not found during event sync, recreating',
+                                calendar_id,
+                            )
+                            calendar_id, created = self._recover_deleted_calendar(
+                                calendar_id,
+                                sync_connection,
+                            )
+                            recreations += 1
+                            existing_events = {} if created else None
+                            restarted = True
+                            break
                     if self._is_success(response):
                         if was_update:
                             events_updated += 1
@@ -968,12 +1135,18 @@ class GoogleCalendarAPI:
             refresh_token: str,
             user_email: str | None = None,
             calendar_id: str | None = None,
+            connection_id: str | object | None = _NEW_CONNECTION_ID,
     ) -> None:
         """Store external OAuth credentials in database."""
         credentials_data = {
             'token': access_token,
             'refresh_token': refresh_token,
         }
+
+        if connection_id is _NEW_CONNECTION_ID:
+            credentials_data['connection_id'] = uuid.uuid4().hex
+        elif isinstance(connection_id, str) and connection_id:
+            credentials_data['connection_id'] = connection_id
 
         if user_email:
             credentials_data['user_email'] = user_email

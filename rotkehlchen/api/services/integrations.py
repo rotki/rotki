@@ -15,7 +15,10 @@ from rotkehlchen.externalapis.gnosispay import (
     init_gnosis_pay,
     verify_gnosis_pay_siwe_signature as external_verify_gnosis_pay_siwe_signature,
 )
-from rotkehlchen.externalapis.google_calendar import GoogleCalendarAPI
+from rotkehlchen.externalapis.google_calendar import (
+    GoogleCalendarAPI,
+    GoogleCalendarSyncInProgressError,
+)
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.premium.premium import (
     ASSET_MOVEMENT_MATCHING_CAPABILITY,
@@ -135,7 +138,13 @@ class IntegrationsService:
                 CalendarFilterQuery.make(),
             )
             calendar_entries = calendar_result['entries']
-            result = google_calendar.sync_events(calendar_entries)
+            result = google_calendar.sync_events(calendar_entries, wait_for_lock=False)
+        except GoogleCalendarSyncInProgressError as e:
+            return FailResult(
+                str(e),
+                HTTPStatus.CONFLICT,
+                FailureCause.CONFLICT,
+            )
         except Exception as e:
             return FailResult(
                 str(e),
