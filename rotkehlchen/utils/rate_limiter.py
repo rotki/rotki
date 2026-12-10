@@ -110,9 +110,9 @@ class TokenBucket:
             return changed
 
     def shrink_after_429(self) -> None:
-        """Halve rps (with a floor) after a 429. Capacity untouched."""
+        """Halve rps (with a floor) after a 429, never raising it. Capacity untouched."""
         with self._lock:
-            self.rps = max(self.minimum_rps, self.rps / 2)
+            self.rps = min(self.rps, max(self.minimum_rps, self.rps / 2))
 
     def reset(self, rps: float, capacity: int, minimum_rps: float | None = None) -> None:
         """Hard-set rps and capacity (e.g. after an API key change)."""
