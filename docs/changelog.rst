@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`-` Newly detected NFTs now link to the block explorer for their contract address and for the transaction they were seen in. Before, both only offered a copy button.
 * :bug:`13818` Bybit EU (bybit.eu) accounts can now be connected by choosing the EEA region when adding or editing a Bybit API key.
 * :bug:`-` Transactions containing Lido stETH and wstETH withdrawal request and claims are now properly decoded in rotki.
 * :bug:`-` Bridging xDAI from Gnosis chain to Ethereum is now decoded as a bridge transfer and matched with the DAI that arrives on Ethereum. Before, such transfers were shown as a plain spend.
