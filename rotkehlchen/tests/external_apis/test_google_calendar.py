@@ -1,3 +1,5 @@
+import contextlib
+import contextvars
 import datetime
 import json
 import threading
@@ -9,6 +11,11 @@ import requests
 from google.auth.exceptions import RefreshError
 
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.concurrency.cancellation import (
+    CancellationToken,
+    TaskCancelledError,
+    run_cancellable,
+)
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
 from rotkehlchen.db.calendar import CalendarEntry
 from rotkehlchen.errors.api import AuthenticationError
@@ -1087,10 +1094,12 @@ def test_sync_events_concurrent_404_creates_single_replacement_calendar(database
             with state_lock:
                 insert_calls += 1
                 event_body = kwargs['json']
+                stored_start = dict(event_body['start'])
+                stored_start['dateTime'] = stored_start['dateTime'].replace('+00:00', 'Z')
                 stored_events.append({
                     'id': f'event_{insert_calls}',
                     'summary': event_body['summary'],
-                    'start': event_body['start'],
+                    'start': stored_start,
                 })
             return _calendar_response(json_data={'id': f'event_{insert_calls}'})
         if method == 'PUT' and url.startswith(f'{_events_url("fresh_cal")}/'):
@@ -1129,6 +1138,253 @@ def test_sync_events_concurrent_404_creates_single_replacement_calendar(database
     assert update_calls == 1
     assert all(r['calendar_id'] == 'fresh_cal' for r in results)
     assert _stored_credentials(database)['calendar_id'] == 'fresh_cal'
+
+
+def test_sync_events_reconciles_equivalent_rfc3339_start_timestamps(
+        google_calendar_api,
+        database,
+):
+    """Events returned with Z or non-UTC offsets for the same UTC instant update instead of duplicating."""  # noqa: E501
+    _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    base_ts = int(datetime.datetime.now(tz=datetime.UTC).timestamp())
+    first_ts = Timestamp(base_ts + DAY_IN_SECONDS)
+    second_ts = Timestamp(base_ts + 2 * DAY_IN_SECONDS)
+    events = [
+        _calendar_entry(1, 'Z Event', first_ts),
+        _calendar_entry(2, 'Offset Event', second_ts),
+    ]
+    first_dt = datetime.datetime.fromtimestamp(first_ts, tz=datetime.UTC)
+    second_dt = datetime.datetime.fromtimestamp(
+        second_ts,
+        tz=datetime.timezone(datetime.timedelta(hours=2)),
+    )
+
+    routes = {
+        ('GET', _events_url('rotki_cal')): _calendar_response(json_data={'items': [
+            {
+                'id': 'event_z',
+                'summary': 'Z Event',
+                'start': {'dateTime': first_dt.isoformat().replace('+00:00', 'Z')},
+            },
+            {
+                'id': 'event_offset',
+                'summary': 'Offset Event',
+                'start': {'dateTime': second_dt.isoformat()},
+            },
+        ]}),
+        ('PUT', f'{_events_url("rotki_cal")}/event_z'): _calendar_response(json_data={}),
+        ('PUT', f'{_events_url("rotki_cal")}/event_offset'): _calendar_response(json_data={}),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request(routes),
+        ) as request_mock,
+    ):
+        result = google_calendar_api.sync_events(events)
+
+    assert result['events_processed'] == 2
+    assert result['events_created'] == 0
+    assert result['events_updated'] == 2
+    assert 'errors' not in result
+    post_calls = [c for c in request_mock.call_args_list if c.kwargs['method'] == 'POST']
+    assert post_calls == []
+
+
+def test_sync_events_queued_sync_aborts_if_account_switches_while_waiting_for_lock(database):
+    """A sync queued while account A is connected must abort if account B is connected before it runs."""  # noqa: E501
+    _store_credentials(
+        database,
+        token='token_a',
+        refresh_token='refresh_a',
+        user_email='a@example.com',
+        calendar_id='cal_a',
+    )
+    api_one = GoogleCalendarAPI(database)
+    api_two = GoogleCalendarAPI(database)
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    events = [_calendar_entry(1, 'Queued Event', timestamp)]
+
+    first_holding_lock = threading.Event()
+    second_captured_identity = threading.Event()
+    release_first = threading.Event()
+
+    def make_creds(*, token, refresh_token, scopes):
+        return _create_mock_credentials(
+            token=token,
+            refresh_token=refresh_token,
+            scopes=scopes,
+        )
+
+    def first_handler(method, url, **_kwargs):
+        if method == 'GET' and url == _events_url('cal_a'):
+            first_holding_lock.set()
+            assert release_first.wait(timeout=5)
+            return _calendar_response(json_data={'items': []})
+        return _calendar_response(json_data={})
+
+    real_load_identity = api_two._load_connection_identity
+
+    def capture_identity_then_signal():
+        identity = real_load_identity()
+        second_captured_identity.set()
+        return identity
+
+    second_errors: list[BaseException] = []
+
+    def run_first() -> None:
+        with contextlib.suppress(AuthenticationError):
+            api_one.sync_events(events)
+
+    def run_second() -> None:
+        try:
+            api_two.sync_events(events)
+        except BaseException as exc:
+            second_errors.append(exc)
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', side_effect=make_creds),
+        patch.object(api_one._session, 'request', side_effect=first_handler),
+        patch.object(api_two._session, 'request') as second_request_mock,
+        patch.object(
+            api_two,
+            '_load_connection_identity',
+            side_effect=capture_identity_then_signal,
+        ),
+    ):
+        t1 = threading.Thread(target=run_first)
+        t2 = threading.Thread(target=run_second)
+        t1.start()
+        assert first_holding_lock.wait(timeout=5)
+        t2.start()
+        assert second_captured_identity.wait(timeout=5)
+        # Switch connected account from A to B while t2 is waiting on the profile lock
+        api_one._store_external_credentials(
+            'token_b',
+            'refresh_b',
+            'b@example.com',
+            calendar_id='cal_b',
+        )
+        release_first.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+    assert len(second_errors) == 1
+    assert isinstance(second_errors[0], AuthenticationError)
+    assert 'account changed' in str(second_errors[0])
+    second_request_mock.assert_not_called()
+
+
+def test_sync_events_cancelled_while_waiting_for_profile_lock(database):
+    """Cancelling a task waiting for the profile lock exits promptly without sending Calendar requests."""  # noqa: E501
+    _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
+    api_one = GoogleCalendarAPI(database)
+    api_two = GoogleCalendarAPI(database)
+    mock_creds = _create_mock_credentials()
+    timestamp = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    events = [_calendar_entry(1, 'Cancelled Event', timestamp)]
+
+    first_holding_lock = threading.Event()
+    second_entering_wait = threading.Event()
+    release_first = threading.Event()
+    token = CancellationToken()
+
+    def first_handler(method, url, **_kwargs):
+        if method == 'GET' and url == _events_url('rotki_cal'):
+            first_holding_lock.set()
+            assert release_first.wait(timeout=5)
+            return _calendar_response(json_data={'items': []})
+        return _calendar_response(json_data={})
+
+    real_load_identity = api_two._load_connection_identity
+
+    def capture_identity_then_signal():
+        identity = real_load_identity()
+        second_entering_wait.set()
+        return identity
+
+    second_errors: list[BaseException] = []
+
+    def run_second() -> None:
+        try:
+            run_cancellable(token, api_two.sync_events, events)
+        except BaseException as exc:
+            second_errors.append(exc)
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(api_one._session, 'request', side_effect=first_handler),
+        patch.object(api_two._session, 'request') as second_request_mock,
+        patch.object(
+            api_two,
+            '_load_connection_identity',
+            side_effect=capture_identity_then_signal,
+        ),
+    ):
+        t1 = threading.Thread(target=api_one.sync_events, args=(events,))
+        t2 = threading.Thread(target=run_second)
+        t1.start()
+        assert first_holding_lock.wait(timeout=5)
+        t2.start()
+        assert second_entering_wait.wait(timeout=5)
+
+        # Cancel t2 while t1 still holds the profile lock; t2 must exit before t1 finishes
+        token.cancel('logout')
+        t2.join(timeout=2)
+        assert not t2.is_alive()
+
+        release_first.set()
+        t1.join(timeout=5)
+
+    assert len(second_errors) == 1
+    assert isinstance(second_errors[0], TaskCancelledError)
+    second_request_mock.assert_not_called()
+
+
+def test_sync_events_cancelled_during_http_request_stops_subsequent_writes(
+        google_calendar_api,
+        database,
+):
+    """Cancellation arriving during an HTTP request stops subsequent Calendar writes."""
+    _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    base_ts = int(datetime.datetime.now(tz=datetime.UTC).timestamp())
+    events = [
+        _calendar_entry(1, 'First Event', Timestamp(base_ts + DAY_IN_SECONDS)),
+        _calendar_entry(2, 'Second Event', Timestamp(base_ts + 2 * DAY_IN_SECONDS)),
+    ]
+    token = CancellationToken()
+
+    def handler(method, url, **_kwargs):
+        if method == 'GET' and url == _events_url('rotki_cal'):
+            return _calendar_response(json_data={'items': []})
+        if method == 'POST' and url == _events_url('rotki_cal'):
+            token.cancel('logout')
+            return _calendar_response(json_data={'id': 'event_1'})
+        raise AssertionError(f'Unexpected calendar request: {method} {url}')
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=handler,
+        ) as request_mock,
+        pytest.raises(TaskCancelledError),
+    ):
+        contextvars.copy_context().run(
+            run_cancellable,
+            token,
+            google_calendar_api.sync_events,
+            events,
+        )
+
+    post_calls = [c for c in request_mock.call_args_list if c.kwargs['method'] == 'POST']
+    assert len(post_calls) == 1
 
 
 @pytest.mark.parametrize('fail_during_write', [False, True])

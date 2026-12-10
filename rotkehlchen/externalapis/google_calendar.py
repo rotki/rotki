@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import weakref
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
 
@@ -14,13 +15,14 @@ from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 
+from rotkehlchen.concurrency.cancellation import checkpoint
 from rotkehlchen.errors.api import AuthenticationError
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, cause_for_credential_check
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
 
     from rotkehlchen.db.calendar import CalendarEntry
     from rotkehlchen.db.dbhandler import DBHandler
@@ -33,6 +35,7 @@ GOOGLE_CALENDAR_SCOPES = ['https://www.googleapis.com/auth/calendar.app.created'
 ROTKI_CALENDAR_NAME = 'Rotki Events'
 GOOGLE_CALENDAR_API_BASE: Final = 'https://www.googleapis.com/calendar/v3'
 MAX_CALENDAR_RECREATIONS: Final = 1
+PROFILE_LOCK_POLL_INTERVAL: Final = 0.1
 
 
 class _BearerAuth(requests.auth.AuthBase):
@@ -58,6 +61,22 @@ class _ProfileLock:
     def __init__(self) -> None:
         self.lock = threading.RLock()
 
+    @contextmanager
+    def acquire_cancellable(
+            self,
+            poll_interval: float = PROFILE_LOCK_POLL_INTERVAL,
+    ) -> Generator[None]:
+        """Acquire the profile lock while honoring cooperative task cancellation."""
+        while True:
+            checkpoint()
+            if self.lock.acquire(timeout=poll_interval):
+                break
+        try:
+            checkpoint()
+            yield
+        finally:
+            self.lock.release()
+
 
 _PROFILE_LOCKS_GUARD: Final = threading.Lock()
 _PROFILE_LOCKS: weakref.WeakValueDictionary[str | int, _ProfileLock] = (
@@ -82,6 +101,17 @@ def _get_profile_lock(database: DBHandler) -> _ProfileLock:
 def _connection_identity(cred_data: dict[str, str]) -> tuple[str, str | None]:
     """Identify the connected Google account for a stored credentials payload."""
     return (cred_data['refresh_token'], cred_data.get('user_email'))
+
+
+def _normalize_start_datetime(value: str) -> str:
+    """Normalize an RFC 3339 / ISO 8601 datetime string to canonical UTC ISO format."""
+    try:
+        parsed = datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(datetime.UTC)
+    return parsed.isoformat()
 
 
 class GoogleCalendarAPI:
@@ -241,7 +271,9 @@ class GoogleCalendarAPI:
         - AuthenticationError if Google Calendar is not authenticated or the connected
           account changed
         - RemoteError if the request could not reach Google
+        - TaskCancelledError if the current task was cancelled
         """
+        checkpoint()
         try:
             creds_data = self._load_external_credentials()
         except json.JSONDecodeError as e:
@@ -267,6 +299,7 @@ class GoogleCalendarAPI:
         if credentials is None or not credentials.valid or not credentials.token:
             raise AuthenticationError('Google Calendar not authenticated')
 
+        checkpoint()
         try:
             return self._session.request(
                 method=method,
@@ -388,14 +421,43 @@ class GoogleCalendarAPI:
         log.info('Created new Rotki calendar with ID: %s', calendar_id)
         return calendar_id
 
-    def _get_or_create_calendar_with_connection(self) -> tuple[str, tuple[str, str | None]]:
+    def _load_connection_identity(self) -> tuple[str, str | None]:
+        """Load the currently connected Google account identity from DB.
+
+        May raise:
+        - AuthenticationError if Google Calendar is not authenticated or credentials are invalid
+        """
+        try:
+            cred_data = self._load_external_credentials()
+        except json.JSONDecodeError as e:
+            log.error('Failed to parse stored credentials: %s', e)
+            raise AuthenticationError('Google Calendar not authenticated') from e
+
+        if cred_data is None:
+            self._credentials = None
+            raise AuthenticationError('Google Calendar not authenticated')
+
+        try:
+            return _connection_identity(cred_data)
+        except KeyError as e:
+            log.error('Failed to parse stored credentials: %s', e)
+            raise AuthenticationError('Google Calendar not authenticated') from e
+
+    def _get_or_create_calendar_with_connection(
+            self,
+            expected_connection: tuple[str, str | None] | None = None,
+    ) -> tuple[str, tuple[str, str | None]]:
         """Get or create the Rotki calendar and return ``(calendar_id, connection_id)``.
 
         May raise:
         - AuthenticationError if Google Calendar is not authenticated or account changed
         - RemoteError if insufficient permissions or API errors occur
+        - TaskCancelledError if the current task was cancelled
         """
-        with self._profile_lock.lock:
+        if expected_connection is None:
+            expected_connection = self._load_connection_identity()
+
+        with self._profile_lock.acquire_cancellable():
             try:
                 cred_data = self._load_external_credentials()
             except json.JSONDecodeError as e:
@@ -404,13 +466,21 @@ class GoogleCalendarAPI:
 
             if cred_data is None:
                 self._credentials = None
-                raise AuthenticationError('Google Calendar not authenticated')
+                raise AuthenticationError('Google Calendar account changed during sync')
+
+            try:
+                connection = _connection_identity(cred_data)
+            except KeyError as e:
+                log.error('Failed to parse stored credentials: %s', e)
+                raise AuthenticationError('Google Calendar not authenticated') from e
+
+            if connection != expected_connection:
+                raise AuthenticationError('Google Calendar account changed during sync')
 
             credentials = self._credentials_from_data(cred_data)
             if credentials is None or not credentials.valid or not credentials.token:
                 raise AuthenticationError('Google Calendar not authenticated')
 
-            connection = _connection_identity(cred_data)
             if (existing_id := cred_data.get('calendar_id')) is not None:
                 return existing_id, connection
 
@@ -445,7 +515,7 @@ class GoogleCalendarAPI:
         brand-new empty calendar was created by this call (and ``False`` when an
         existing replacement calendar was adopted).
         """
-        with self._profile_lock.lock:
+        with self._profile_lock.acquire_cancellable():
             try:
                 cred_data = self._load_external_credentials()
             except json.JSONDecodeError as e:
@@ -523,7 +593,10 @@ class GoogleCalendarAPI:
             events_result = self._decoded_body(response, 'calendar events')
             for event in events_result.get('items', []):
                 start_info = event.get('start', {})
-                start_value = start_info.get('dateTime') or start_info.get('date')
+                if isinstance(date_time := start_info.get('dateTime'), str):
+                    start_value: str | None = _normalize_start_datetime(date_time)
+                else:
+                    start_value = start_info.get('date')
                 key = (event.get('summary', ''), start_value)
                 existing_events[key] = event
 
@@ -546,8 +619,13 @@ class GoogleCalendarAPI:
                 'message': 'No calendar events found to sync',
             }
 
-        with self._profile_lock.lock:
-            calendar_id, sync_connection = self._get_or_create_calendar_with_connection()
+        checkpoint()
+        intended_connection = self._load_connection_identity()
+
+        with self._profile_lock.acquire_cancellable():
+            calendar_id, sync_connection = self._get_or_create_calendar_with_connection(
+                expected_connection=intended_connection,
+            )
             recreations = 0
             existing_events: dict[tuple[str, str | None], dict[str, Any]] | None = None
 
@@ -620,7 +698,7 @@ class GoogleCalendarAPI:
 
                     # Create event data
                     description = entry.description or ''
-                    event_start_iso = event_date.isoformat()
+                    event_start_iso = _normalize_start_datetime(event_date.isoformat())
 
                     # Add additional details to description
                     details = []
