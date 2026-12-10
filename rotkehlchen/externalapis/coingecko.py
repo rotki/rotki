@@ -559,15 +559,19 @@ class Coingecko(
     def _maybe_probe(self) -> None:
         """One-shot tier probe. Without an API key we stay at conservative public pacing.
 
-        Best-effort: any failure (network, HTTP, JSON) leaves _probed=True so we
-        don't fire a probe + a query on every call. If a key is configured and the
-        Pro probe returns 401, we widen to the Demo-key tier (30 calls/min).
+        Any configured API key grants at least the Demo tier (30 calls/min), so we widen to
+        Demo pacing before probing the Pro endpoint — that way a transient probe failure
+        leaves key holders at Demo pacing rather than public pacing.
         """
         if self._probed:
             return
         self._probed = True
         if (api_key := self._get_api_key()) is None:
             return  # unauthenticated public tier, nothing to probe
+        self._rate_limiter.widen(
+            observed_rps=COINGECKO_RATE_LIMIT_RPS,
+            observed_capacity=COINGECKO_RATE_LIMIT_BURST,
+        )
         try:
             response = self.session.get(
                 url='https://pro-api.coingecko.com/api/v3/key',
@@ -579,10 +583,6 @@ class Coingecko(
             return
 
         if response.status_code == HTTPStatus.UNAUTHORIZED:
-            self._rate_limiter.widen(
-                observed_rps=COINGECKO_RATE_LIMIT_RPS,
-                observed_capacity=COINGECKO_RATE_LIMIT_BURST,
-            )
             log.debug('Coingecko Pro probe returned 401; treating as demo key tier')
             return
         if response.status_code != HTTPStatus.OK:
@@ -699,6 +699,8 @@ class Coingecko(
                 f'code: {response.status_code}'
             )
             raise RemoteError(msg, cause=cause_for_status(response.status_code))
+
+        self._rate_limiter.note_success()
 
         try:
             decoded_json = json.loads(response.text)

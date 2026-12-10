@@ -2362,7 +2362,11 @@ def test_transient_oracle_failure_keeps_pass_stale_until_recovery(
         assert stalled_since is not None
         assert stalled_since > 0
         stalled = get_cost_basis_stalled_info(cursor=cursor, database=database)
-        assert stalled == {'reason': FailureCause.NETWORK.value, 'since': stalled_since}
+        assert stalled == {
+            'reason': FailureCause.NETWORK.value,
+            'since': stalled_since,
+            'retry_at': stalled_since + COST_BASIS_PROCESSING_RETRY,
+        }
 
     # After oracle recovery, the next pass materializes the real price instead of zero_cost.
     assert process_cost_basis(database, database.msg_aggregator) is True

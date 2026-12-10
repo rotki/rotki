@@ -182,9 +182,6 @@ export const useBackgroundTasks = createSharedComposable((): UseBackgroundTasksR
   }
 
   function formatWaitDuration(seconds: number): string {
-    if (seconds < 60)
-      return t(msg.$t('task_center.cost_basis_stalled.duration_seconds'), { seconds });
-
     const totalMinutes = Math.ceil(seconds / 60);
     if (totalMinutes < 60)
       return t(msg.$t('task_center.cost_basis_stalled.duration_minutes'), { minutes: totalMinutes });
@@ -206,11 +203,17 @@ export const useBackgroundTasks = createSharedComposable((): UseBackgroundTasksR
     if (remainingSeconds <= 0)
       return t(msg.$t('task_center.cost_basis_stalled.resuming_shortly'), { reason });
 
-    const timeFormat = remainingSeconds < 60 ? 'HH:mm:ss' : 'HH:mm';
+    if (remainingSeconds < 60) {
+      return t(msg.$t('task_center.cost_basis_stalled.resumes_at'), {
+        reason,
+        time: dayjs(stalled.retryAt * 1000).format('HH:mm:ss'),
+      });
+    }
+
     return t(msg.$t('task_center.cost_basis_stalled.resumes_in'), {
       duration: formatWaitDuration(remainingSeconds),
       reason,
-      time: dayjs(stalled.retryAt * 1000).format(timeFormat),
+      time: dayjs(stalled.retryAt * 1000).format('HH:mm'),
     });
   }
 

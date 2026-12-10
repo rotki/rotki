@@ -87,14 +87,17 @@ from rotkehlchen.tasks.assets import (
     maybe_detect_new_tokens,
 )
 from rotkehlchen.tasks.bridges import process_bridge_transactions
-from rotkehlchen.tasks.cost_basis import COST_BASIS_RATE_LIMIT_RETRY, process_cost_basis
+from rotkehlchen.tasks.cost_basis import (
+    COST_BASIS_PROCESSING_RETRY,
+    COST_BASIS_RATE_LIMIT_RETRY,
+    process_cost_basis,
+)
 from rotkehlchen.tasks.data_issues import (
     retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
 from rotkehlchen.tasks.events import process_asset_movements
 from rotkehlchen.tasks.manager import (
-    COST_BASIS_PROCESSING_RETRY,
     CURRENT_BALANCE_DETECTION_TASK_NAME,
     CURRENT_BALANCE_DETECTION_TIME_BUDGET,
     DATA_ISSUE_REMEDIATION_TASK_NAME,

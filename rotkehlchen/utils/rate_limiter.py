@@ -13,6 +13,10 @@ _UPDATE_THRESHOLD: Final = 0.10
 # Floor that shrink_after_429 won't drop below. Stops a misbehaving upstream
 # from pinning us at zero throughput.
 _MIN_RPS_FLOOR: Final = 0.5
+# Quiet window after a 429 before a successful call nudges rps back toward its target,
+# and the multiplier applied per quiet window until the target is restored.
+_RECOVERY_INTERVAL_S: Final = 60.0
+_RECOVERY_FACTOR: Final = 1.5
 
 
 class TokenBucket:
@@ -53,6 +57,8 @@ class TokenBucket:
         if minimum_rps <= 0:
             raise ValueError(f'minimum_rps must be positive, got {minimum_rps}')
         self.rps = rps
+        self._target_rps = rps
+        self._last_429_at: float | None = None
         self.minimum_rps = minimum_rps
         self.capacity = float(capacity)
         self.tokens = float(capacity)
@@ -103,6 +109,7 @@ class TokenBucket:
             changed = False
             if observed_rps > self.rps * (1 + _UPDATE_THRESHOLD):
                 self.rps = observed_rps
+                self._target_rps = max(self._target_rps, observed_rps)
                 changed = True
             if observed_capacity is not None and observed_capacity > self.capacity:
                 self.capacity = float(observed_capacity)
@@ -113,6 +120,19 @@ class TokenBucket:
         """Halve rps (with a floor) after a 429, never raising it. Capacity untouched."""
         with self._lock:
             self.rps = min(self.rps, max(self.minimum_rps, self.rps / 2))
+            self._last_429_at = time.monotonic()
+
+    def note_success(self, recovery_interval_s: float = _RECOVERY_INTERVAL_S) -> None:
+        """Step rps back toward the target rate after a quiet window without 429s."""
+        with self._lock:
+            if self._last_429_at is None or self.rps >= self._target_rps:
+                self._last_429_at = None
+                return
+            now = time.monotonic()
+            if now - self._last_429_at < recovery_interval_s:
+                return
+            self.rps = min(self._target_rps, self.rps * _RECOVERY_FACTOR)
+            self._last_429_at = None if self.rps >= self._target_rps else now
 
     def reset(self, rps: float, capacity: int, minimum_rps: float | None = None) -> None:
         """Hard-set rps and capacity (e.g. after an API key change)."""
@@ -122,6 +142,8 @@ class TokenBucket:
             raise ValueError(f'invalid reset value: {minimum_rps=}')
         with self._lock:
             self.rps = rps
+            self._target_rps = rps
+            self._last_429_at = None
             if minimum_rps is not None:
                 self.minimum_rps = minimum_rps
             self.capacity = float(capacity)

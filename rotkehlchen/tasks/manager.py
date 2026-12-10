@@ -67,7 +67,6 @@ from rotkehlchen.tasks.calendar import (
     notify_reminders,
 )
 from rotkehlchen.tasks.cost_basis import (
-    COST_BASIS_PROCESSING_RETRY,
     cost_basis_retry_delay,
     process_balances_and_cost_basis,
 )
@@ -881,11 +880,7 @@ class TaskManager:
             int(last_cost_basis_processing_ts or 0),
             int(last_cost_basis_failure_ts or 0),
         )
-        retry_delay = (
-            cost_basis_retry_delay(cost_basis_stalled_reason)
-            if last_cost_basis_failure_ts is None
-            else COST_BASIS_PROCESSING_RETRY
-        )
+        retry_delay = cost_basis_retry_delay(cost_basis_stalled_reason)
         is_cost_basis_due = (
             last_cost_basis_processing_ts is None or
             stale_cost_basis_from_ts is not None or

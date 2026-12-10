@@ -332,12 +332,13 @@ describe('useBackgroundTasks', () => {
       vi.useRealTimers();
     });
 
-    it('should include remaining wait duration and resume time and update in place as time advances', async () => {
+    it('should format short waits with clock time only, longer waits with duration and time, and update in place', async () => {
       vi.useFakeTimers();
       const nowSec = 1_700_000_000;
       vi.setSystemTime(nowSec * 1000);
       const { syncCostBasisStalled } = await setup();
 
+      // Short wait (< 60s): clock time only so it never goes stale between polls.
       const retryInSeconds = nowSec + 45;
       syncCostBasisStalled({ reason: 'rate_limited', retryAt: retryInSeconds, since: nowSec });
       const outcome = await outcomeOf(0);
@@ -345,9 +346,8 @@ describe('useBackgroundTasks', () => {
       expect(outcome.error).toMatchObject({
         attention: true,
         message: [
-          'task_center.cost_basis_stalled.resumes_in',
+          'task_center.cost_basis_stalled.resumes_at',
           [
-            'task_center.cost_basis_stalled.duration_seconds::45',
             'task_center.cost_basis_stalled.rate_limited',
             dayjs(retryInSeconds * 1000).format('HH:mm:ss'),
           ].join(', '),
@@ -363,7 +363,22 @@ describe('useBackgroundTasks', () => {
         'task_center.cost_basis_stalled.resuming_shortly::task_center.cost_basis_stalled.rate_limited',
       );
 
-      // A longer cooldown (1 hour) formats in hours and HH:mm.
+      // Minute-scale wait formats in minutes and HH:mm.
+      const retryInMinutes = retryInSeconds + 1 + 15 * 60;
+      syncCostBasisStalled({ reason: 'network', retryAt: retryInMinutes, since: nowSec });
+      expect(updateReason).toHaveBeenLastCalledWith(
+        `background-task:cost_basis_stalled:${nowSec}`,
+        [
+          'task_center.cost_basis_stalled.resumes_in',
+          [
+            'task_center.cost_basis_stalled.duration_minutes::15',
+            'task_center.cost_basis_stalled.network',
+            dayjs(retryInMinutes * 1000).format('HH:mm'),
+          ].join(', '),
+        ].join('::'),
+      );
+
+      // Exact hour wait formats in hours and HH:mm.
       const retryInHour = retryInSeconds + 1 + 3600;
       syncCostBasisStalled({ reason: 'network', retryAt: retryInHour, since: nowSec });
       expect(updateReason).toHaveBeenLastCalledWith(
@@ -374,6 +389,21 @@ describe('useBackgroundTasks', () => {
             'task_center.cost_basis_stalled.duration_hours::1',
             'task_center.cost_basis_stalled.network',
             dayjs(retryInHour * 1000).format('HH:mm'),
+          ].join(', '),
+        ].join('::'),
+      );
+
+      // Hour + minutes wait formats in hours and minutes.
+      const retryInHourAndMinutes = retryInSeconds + 1 + 3600 + 5 * 60;
+      syncCostBasisStalled({ reason: 'network', retryAt: retryInHourAndMinutes, since: nowSec });
+      expect(updateReason).toHaveBeenLastCalledWith(
+        `background-task:cost_basis_stalled:${nowSec}`,
+        [
+          'task_center.cost_basis_stalled.resumes_in',
+          [
+            'task_center.cost_basis_stalled.duration_hours_minutes::1, 5',
+            'task_center.cost_basis_stalled.network',
+            dayjs(retryInHourAndMinutes * 1000).format('HH:mm'),
           ].join(', '),
         ].join('::'),
       );
