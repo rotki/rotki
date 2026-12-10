@@ -446,7 +446,10 @@ what to watch, start the sampler, then log out and back in in the same page.
 
 `window.__timeline` lists only the moments something changed. Any moment that shows a state the
 data does not support (empty while sources are pending, 0 before the total is known) is a
-blocker. Stop with `clearInterval(window.__sampler)`. Timers slow down in a hidden pane, so keep
+blocker. From the same timeline read three numbers and report them before and after a fix: the
+time to the first number shown, the time to the final number, and the layout shift total from
+the layout-shift snippet started alongside it. Fixing a false empty state by waiting longer moves
+the first number later; compare both so the fix does not trade one problem for another. Stop with `clearInterval(window.__sampler)`. Timers slow down in a hidden pane, so keep
 the page on screen.
 
 ## Slowing things down
