@@ -66,7 +66,11 @@ from rotkehlchen.tasks.calendar import (
     maybe_create_calendar_reminders,
     notify_reminders,
 )
-from rotkehlchen.tasks.cost_basis import process_balances_and_cost_basis
+from rotkehlchen.tasks.cost_basis import (
+    COST_BASIS_PROCESSING_RETRY,
+    cost_basis_retry_delay,
+    process_balances_and_cost_basis,
+)
 from rotkehlchen.tasks.data_issues import (
     retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
@@ -95,9 +99,6 @@ from rotkehlchen.utils.misc import ts_now
 from .events import process_eth2_events
 
 HISTORICAL_BALANCE_PROCESSING_REFRESH: Final = DAY_IN_SECONDS
-# How long to wait before retrying a cost basis pass that stopped early, which is what a stale
-# cost basis that nothing changed since its last pass means.
-COST_BASIS_PROCESSING_RETRY: Final = HOUR_IN_SECONDS
 # How long to wait before retrying a Flying Tulip deposit scan of a chain that did not finish.
 # Only a finished scan is saved, so without this a failing one would rerun every scheduler tick.
 FLYING_TULIP_DEPOSITS_RETRY: Final = HOUR_IN_SECONDS
@@ -857,6 +858,7 @@ class TaskManager:
                 cost_basis_modification_ts,
                 last_cost_basis_processing_ts,
                 last_cost_basis_failure_ts,
+                cost_basis_stalled_reason,
             ) = self.database.get_static_caches(
                 cursor=cursor,
                 names=(
@@ -866,6 +868,7 @@ class TaskManager:
                     DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
                     DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
                     DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+                    DBCacheStatic.COST_BASIS_STALLED_REASON,
                 ),
             )
             collections_stale_from_ts = (
@@ -878,6 +881,11 @@ class TaskManager:
             int(last_cost_basis_processing_ts or 0),
             int(last_cost_basis_failure_ts or 0),
         )
+        retry_delay = (
+            cost_basis_retry_delay(cost_basis_stalled_reason)
+            if last_cost_basis_failure_ts is None
+            else COST_BASIS_PROCESSING_RETRY
+        )
         is_cost_basis_due = (
             last_cost_basis_processing_ts is None or
             stale_cost_basis_from_ts is not None or
@@ -886,7 +894,7 @@ class TaskManager:
             last_cost_basis_attempt_ts == 0 or
             int(cost_basis_modification_ts or 0) > 0 or
             (collections_stale_from_ts is not None and last_cost_basis_failure_ts is None) or
-            ts_now() - Timestamp(last_cost_basis_attempt_ts) >= COST_BASIS_PROCESSING_RETRY
+            ts_now() - Timestamp(last_cost_basis_attempt_ts) >= retry_delay
         )
         if (skip_balances := self._are_historical_balances_fresh(
             stale_from_ts=stale_from_ts,

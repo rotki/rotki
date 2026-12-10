@@ -7803,9 +7803,16 @@
       "xpub_derivation": "Xpub addresses"
     },
     "cost_basis_stalled": {
-      "network": "Paused because a price oracle could not be reached. Will retry automatically.",
-      "rate_limited": "Paused because a price oracle hit its rate limit. Will retry automatically.",
-      "unknown": "Paused while fetching historical prices. Will retry automatically."
+      "duration_hours": "{hours}h",
+      "duration_hours_minutes": "{hours}h {minutes}m",
+      "duration_minutes": "{minutes} min",
+      "duration_seconds": "{seconds} sec",
+      "network": "Paused because a price oracle could not be reached.",
+      "rate_limited": "Paused because a price oracle hit its rate limit.",
+      "resumes_automatically": "{reason} Will retry automatically.",
+      "resumes_in": "{reason} Resumes in {duration} (at {time}).",
+      "resuming_shortly": "{reason} Resuming shortly.",
+      "unknown": "Paused while fetching historical prices."
     },
     "count": {
       "transactions": "{count} transaction | {count} transactions"
