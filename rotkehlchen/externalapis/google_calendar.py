@@ -26,7 +26,7 @@ from rotkehlchen.errors.misc import RemoteError, cause_for_credential_check
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from rotkehlchen.db.calendar import CalendarEntry
     from rotkehlchen.db.dbhandler import DBHandler
@@ -48,17 +48,6 @@ ROTKI_DEFAULT_REMINDER_OVERRIDES: Final = frozenset({
     ('popup', 24 * 60),
     ('popup', 60),
 })
-_NON_ROTKI_EVENT_FIELDS: Final = (
-    'location',
-    'attendees',
-    'recurrence',
-    'recurringEventId',
-    'attachments',
-    'conferenceData',
-    'hangoutLink',
-    'colorId',
-    'source',
-)
 _NEW_CONNECTION_ID: Final = object()
 
 type _ConnectionIdentity = tuple[str, str] | tuple[str, str, str | None]
@@ -199,28 +188,8 @@ def _has_legacy_rotki_reminders(event: dict[str, Any]) -> bool:
     return frozenset(parsed) == ROTKI_DEFAULT_REMINDER_OVERRIDES
 
 
-def _is_legacy_rotki_event(event: dict[str, Any], event_data: dict[str, Any]) -> bool:
-    """Return True if an untagged Google event matches the exact payload of a legacy rotki sync.
-
-    Rejects events carrying user-authored or third-party fields that legacy rotki never wrote
-    (such as ``location``, ``attendees``, ``recurrence``, ``colorId``, or ``extendedProperties``).
-    """
-    if any(event.get(field) for field in _NON_ROTKI_EVENT_FIELDS):
-        return False
-    if event.get('status') not in {None, 'confirmed'}:
-        return False
-    if event.get('eventType') not in {None, 'default'}:
-        return False
-    if event.get('visibility') not in {None, 'default'}:
-        return False
-    if event.get('transparency') not in {None, 'opaque'}:
-        return False
-    extended_props = event.get('extendedProperties')
-    if isinstance(extended_props, dict) and (
-        extended_props.get('private') or extended_props.get('shared')
-    ):
-        return False
-
+def _event_matches_managed_fields(event: dict[str, Any], event_data: dict[str, Any]) -> bool:
+    """Return True if a Google Calendar event already matches every field rotki manages."""
     if event.get('summary') != event_data['summary']:
         return False
     if (event.get('description') or '').strip() != event_data['description']:
@@ -228,10 +197,6 @@ def _is_legacy_rotki_event(event: dict[str, Any], event_data: dict[str, Any]) ->
     start_info = event.get('start')
     end_info = event.get('end')
     if not isinstance(start_info, dict) or not isinstance(end_info, dict):
-        return False
-    if start_info.get('timeZone') not in {None, 'UTC'}:
-        return False
-    if end_info.get('timeZone') not in {None, 'UTC'}:
         return False
     start_dt = start_info.get('dateTime')
     end_dt = end_info.get('dateTime')
@@ -242,6 +207,23 @@ def _is_legacy_rotki_event(event: dict[str, Any], event_data: dict[str, Any]) ->
     if _normalize_start_datetime(end_dt) != event_data['end']['dateTime']:
         return False
     return _has_legacy_rotki_reminders(event)
+
+
+def _is_legacy_rotki_candidate(event: dict[str, Any], event_data: dict[str, Any]) -> bool:
+    """Return True if an untagged Google event could be a legacy rotki-synced event.
+
+    Matches rotki's managed fields even if the user later added extra Google-side fields
+    (such as ``location`` or ``colorId``), so unresolved legacy events are neither
+    silently overwritten nor duplicated without explicit adoption.
+    """
+    if event.get('status') not in {None, 'confirmed'}:
+        return False
+    extended_props = event.get('extendedProperties')
+    if isinstance(extended_props, dict) and (
+        extended_props.get('private') or extended_props.get('shared')
+    ):
+        return False
+    return _event_matches_managed_fields(event, event_data)
 
 
 def _sleep_cancellable(delay: float) -> None:
@@ -901,11 +883,47 @@ class GoogleCalendarAPI:
             if not page_token:
                 return existing_events, untagged_events
 
+    def _resolve_sync_entries(
+            self,
+            events: Sequence[CalendarEntry | tuple[CalendarEntry, str]],
+    ) -> list[tuple[CalendarEntry, str | None]]:
+        """Normalize incoming events to ``(entry, sync_id)`` pairs in a single DB snapshot."""
+        plain_indices: list[int] = []
+        plain_entries: list[CalendarEntry] = []
+        pre_resolved: dict[int, tuple[CalendarEntry, str | None]] = {}
+        for idx, item in enumerate(events):
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], str):
+                pre_resolved[idx] = (item[0], item[1])
+            else:
+                plain_indices.append(idx)
+                plain_entries.append(item)
+
+        if len(plain_entries) == 0:
+            return [pre_resolved[idx] for idx in range(len(events))]
+
+        db_calendar = DBCalendar(self.db)
+        resolved_plain = db_calendar.resolve_entries_with_sync_ids(plain_entries)
+        if len(pre_resolved) == 0:
+            return resolved_plain
+
+        # Reconstruct preserving order; skipped stale entries are omitted
+        resolved_iter = iter(resolved_plain)
+        plain_index_set = set(plain_indices)
+        merged: list[tuple[CalendarEntry, str | None]] = []
+        for idx in range(len(events)):
+            if idx in plain_index_set:
+                if (next_plain := next(resolved_iter, None)) is not None:
+                    merged.append(next_plain)
+            else:
+                merged.append(pre_resolved[idx])
+        return merged
+
     def sync_events(
             self,
-            events: Sequence[CalendarEntry],
+            events: Sequence[CalendarEntry | tuple[CalendarEntry, str]],
             *,
             wait_for_lock: bool = True,
+            adopted_event_ids: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Sync rotki calendar events to Google Calendar."""
         log.debug('Syncing %s calendar entries to Google Calendar', len(events))
@@ -925,13 +943,22 @@ class GoogleCalendarAPI:
         intended_connection = self._load_connection_identity()
 
         with self._profile_lock.acquire_cancellable(blocking=wait_for_lock):
+            resolved_entries = self._resolve_sync_entries(events)
+            if len(resolved_entries) == 0:
+                log.info('No current calendar events remain in rotki to sync')
+                return {
+                    'success': True,
+                    'calendar_id': '',
+                    'events_processed': 0,
+                    'events_created': 0,
+                    'events_updated': 0,
+                    'message': 'No calendar events found to sync',
+                }
+
             calendar_id, sync_connection, allow_legacy_adoption = (
                 self._get_or_create_calendar_with_connection(
                     expected_connection=intended_connection,
                 )
-            )
-            db_sync_ids = DBCalendar(self.db).get_or_create_sync_ids(
-                [entry.identifier for entry in events],
             )
             recreations = 0
             existing_events: dict[str, dict[str, Any]] | None = None
@@ -979,9 +1006,10 @@ class GoogleCalendarAPI:
                 events_created = 0
                 events_updated = 0
                 errors: list[str] = []
+                unresolved_legacy_events: list[dict[str, Any]] = []
                 restarted = False
 
-                for entry in events:
+                for entry, resolved_sync_id in resolved_entries:
                     events_processed += 1
 
                     log.debug(
@@ -1025,9 +1053,11 @@ class GoogleCalendarAPI:
                     # Create event data
                     description = entry.description or ''
                     event_start_iso = event_date.isoformat()
-                    rotki_event_id = db_sync_ids.get(
-                        entry.identifier,
-                    ) or _fallback_rotki_event_id(entry, event_start_iso)
+                    rotki_event_id = (
+                        resolved_sync_id
+                        if resolved_sync_id is not None
+                        else _fallback_rotki_event_id(entry, event_start_iso)
+                    )
 
                     # Add additional details to description
                     details = []
@@ -1069,18 +1099,44 @@ class GoogleCalendarAPI:
                         },
                     }
 
-                    # Check if event already exists (tagged first, then unambiguous legacy match)
+                    # Match tagged rotki-owned events first; skip no-op PATCHes when unchanged
                     existing_event = existing_events.get(rotki_event_id)
                     adopted_legacy = False
-                    if existing_event is None and allow_legacy_adoption and untagged_events:
-                        matching_indices = [
-                            idx
-                            for idx, candidate in enumerate(untagged_events)
-                            if _is_legacy_rotki_event(candidate, event_data)
+                    if existing_event is not None:
+                        if _event_matches_managed_fields(existing_event, event_data):
+                            log.debug('Event unchanged, skipping update: %s', entry.name)
+                            continue
+                    elif adopted_event_ids is not None and (
+                        confirmed_google_id := adopted_event_ids.get(rotki_event_id)
+                    ):
+                        for idx, candidate in enumerate(untagged_events):
+                            if candidate.get('id') == confirmed_google_id:
+                                existing_event = untagged_events.pop(idx)
+                                adopted_legacy = True
+                                break
+                    elif allow_legacy_adoption and untagged_events:
+                        matching_candidates = [
+                            candidate
+                            for candidate in untagged_events
+                            if _is_legacy_rotki_candidate(candidate, event_data)
                         ]
-                        if len(matching_indices) == 1:
-                            existing_event = untagged_events.pop(matching_indices[0])
-                            adopted_legacy = True
+                        if len(matching_candidates) > 0:
+                            unresolved_legacy_events.append({
+                                'entry_name': entry.name,
+                                'sync_id': rotki_event_id,
+                                'google_event_ids': [
+                                    cid
+                                    for c in matching_candidates
+                                    if isinstance(cid := c.get('id'), str) and cid
+                                ],
+                            })
+                            log.warning(
+                                'Skipping untagged Google event match for "%s"; explicit '
+                                'confirmation is required before adopting it',
+                                entry.name,
+                            )
+                            continue
+
                     existing_event_id = (
                         existing_event.get('id')
                         if isinstance(existing_event, dict)
@@ -1181,7 +1237,11 @@ class GoogleCalendarAPI:
                         errors.append(error_msg)
 
                 if not restarted:
-                    if allow_legacy_adoption and len(errors) == 0:
+                    if (
+                        allow_legacy_adoption
+                        and len(errors) == 0
+                        and len(unresolved_legacy_events) == 0
+                    ):
                         self._save_calendar_id_for_connection(
                             expected_connection=sync_connection,
                             calendar_id=calendar_id,
@@ -1190,7 +1250,7 @@ class GoogleCalendarAPI:
                         )
                     break
 
-        result = {
+        result: dict[str, Any] = {
             'events_processed': events_processed,
             'events_created': events_created,
             'events_updated': events_updated,
@@ -1199,6 +1259,8 @@ class GoogleCalendarAPI:
 
         if errors:
             result['errors'] = errors
+        if unresolved_legacy_events:
+            result['unresolved_legacy_events'] = unresolved_legacy_events
 
         log.info(
             'Calendar sync completed: %s created, %s updated out of %s total events',

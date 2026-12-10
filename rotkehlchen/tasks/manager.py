@@ -1443,11 +1443,10 @@ class TaskManager:
         google_calendar = GoogleCalendarAPI(self.database)
         db_calendar = DBCalendar(self.database)
 
-        # Get all calendar entries from rotki
-        calendar_result = db_calendar.query_calendar_entry(
+        # Get all calendar entries with their persistent sync IDs in a single DB snapshot
+        calendar_entries = db_calendar.query_calendar_entries_with_sync_ids(
             CalendarFilterQuery.make(),
         )
-        calendar_entries = calendar_result['entries']
 
         # Sync to Google Calendar
         result = google_calendar.sync_events(calendar_entries)

@@ -2336,8 +2336,8 @@ def test_integrations_service_sync_google_calendar_returns_conflict_when_in_prog
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
         patch.object(bg_api._session, 'request', side_effect=bg_handler),
         patch(
-            'rotkehlchen.api.services.integrations.DBCalendar.query_calendar_entry',
-            return_value={'entries': events},
+            'rotkehlchen.api.services.integrations.DBCalendar.query_calendar_entries_with_sync_ids',
+            return_value=[(events[0], 'sync-id-1')],
         ),
     ):
         t1 = threading.Thread(target=bg_api.sync_events, args=(events,))
@@ -2462,7 +2462,7 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
         google_calendar_api,
         database,
 ):
-    """An untagged event matching the exact legacy rotki payload is adopted in place via PUT."""
+    """An untagged legacy candidate requires explicit confirmation before tagging via PATCH."""
     _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
     mock_creds = _create_mock_credentials()
     ts = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
@@ -2477,6 +2477,7 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
             counterparty='ENS',
         ),
     ]
+    expected_sync_id = _fallback_rotki_event_id(events[0], event_dt.isoformat())
 
     legacy_event = {
         'id': 'legacy_google_event',
@@ -2492,9 +2493,8 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
             ],
         },
     }
-    routes = {
+    routes_unconfirmed = {
         ('GET', _events_url('rotki_cal')): _calendar_response(json_data={'items': [legacy_event]}),
-        ('PATCH', f'{_events_url("rotki_cal")}/legacy_google_event'): _calendar_response(json_data={}),  # noqa: E501
     }
 
     with (
@@ -2502,14 +2502,48 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
         patch.object(
             google_calendar_api._session,
             'request',
-            side_effect=_route_request(routes),
+            side_effect=_route_request(routes_unconfirmed),
+        ) as unconfirmed_mock,
+    ):
+        unconfirmed = google_calendar_api.sync_events(events)
+
+    assert unconfirmed['events_processed'] == 1
+    assert unconfirmed['events_updated'] == 0
+    assert unconfirmed['events_created'] == 0
+    assert unconfirmed['unresolved_legacy_events'] == [{
+        'entry_name': 'ENS Renewal',
+        'sync_id': expected_sync_id,
+        'google_event_ids': ['legacy_google_event'],
+    }]
+    assert [c for c in unconfirmed_mock.call_args_list if c.kwargs['method'] != 'GET'] == []
+    stored_before = google_calendar_api._load_external_credentials()
+    assert stored_before is not None
+    assert 'tagged_events_only' not in stored_before
+
+    routes_confirmed = {
+        ('GET', _events_url('rotki_cal')): _calendar_response(json_data={'items': [legacy_event]}),
+        ('PATCH', f'{_events_url("rotki_cal")}/legacy_google_event'): _calendar_response(
+            json_data={},
+        ),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request(routes_confirmed),
         ) as request_mock,
     ):
-        result = google_calendar_api.sync_events(events)
+        result = google_calendar_api.sync_events(
+            events,
+            adopted_event_ids={expected_sync_id: 'legacy_google_event'},
+        )
 
     assert result['events_processed'] == 1
     assert result['events_updated'] == 1
     assert result['events_created'] == 0
+    assert 'unresolved_legacy_events' not in result
     post_calls = [c for c in request_mock.call_args_list if c.kwargs['method'] == 'POST']
     assert post_calls == []
     patch_calls = [c for c in request_mock.call_args_list if c.kwargs['method'] == 'PATCH']
@@ -2517,10 +2551,13 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
     assert patch_calls[0].kwargs['json'] == {
         'extendedProperties': {
             'private': {
-                ROTKI_EVENT_ID_PROPERTY: _fallback_rotki_event_id(events[0], event_dt.isoformat()),
+                ROTKI_EVENT_ID_PROPERTY: expected_sync_id,
             },
         },
     }
+    stored_after = google_calendar_api._load_external_credentials()
+    assert stored_after is not None
+    assert stored_after['tagged_events_only'] is True
 
 
 def test_sync_events_does_not_adopt_manual_event_with_default_reminders(
@@ -2679,14 +2716,13 @@ def test_sync_events_distinct_wallets_same_title_and_start_and_rename(
         }
         assert len(tags) == 2
 
-        # Second sync updates each Google event independently
+        # Second sync with unchanged entries skips no-op PATCH writes
         second_result = google_calendar_api.sync_events(entries)
         assert second_result['events_created'] == 0
-        assert second_result['events_updated'] == 2
-        assert set(patch_targets) == {'g_event_1', 'g_event_2'}
+        assert second_result['events_updated'] == 0
+        assert patch_targets == []
 
-        # Renaming and rescheduling entry A updates its existing Google event in place
-        patch_targets.clear()
+        # Renaming and rescheduling entry A updates only entry A's Google event in place
         db_calendar.update_calendar_entry(
             _calendar_entry(
                 id_a,
@@ -2700,7 +2736,8 @@ def test_sync_events_distinct_wallets_same_title_and_start_and_rename(
         updated_entries = db_calendar.query_calendar_entry(CalendarFilterQuery.make())['entries']
         third_result = google_calendar_api.sync_events(updated_entries)
         assert third_result['events_created'] == 0
-        assert third_result['events_updated'] == 2
+        assert third_result['events_updated'] == 1
+        assert patch_targets == ['g_event_1']
         assert len(remote_events) == 2
         assert {e['summary'] for e in remote_events.values()} == {
             'ENS Renewal Renamed',
@@ -2712,7 +2749,7 @@ def test_sync_events_does_not_adopt_manual_event_with_location(
         google_calendar_api,
         database,
 ):
-    """A manual Google event matching title/time/description/reminders plus a location is never adopted or overwritten."""  # noqa: E501
+    """An untagged event matching managed fields plus a location is neither adopted nor duplicated, and keeps migration open."""  # noqa: E501
     _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
     mock_creds = _create_mock_credentials()
     ts = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
@@ -2746,7 +2783,6 @@ def test_sync_events_does_not_adopt_manual_event_with_location(
         ('GET', _events_url('rotki_cal')): _calendar_response(
             json_data={'items': [manual_event_with_location]},
         ),
-        ('POST', _events_url('rotki_cal')): _calendar_response(json_data={'id': 'rotki_event'}),
     }
 
     with (
@@ -2759,10 +2795,17 @@ def test_sync_events_does_not_adopt_manual_event_with_location(
     ):
         result = google_calendar_api.sync_events(events)
 
-    assert result['events_created'] == 1
+    assert result['events_created'] == 0
     assert result['events_updated'] == 0
-    patch_calls = [c for c in request_mock.call_args_list if c.kwargs['method'] == 'PATCH']
-    assert patch_calls == []
+    assert result['unresolved_legacy_events'] == [{
+        'entry_name': 'ENS Renewal',
+        'sync_id': _fallback_rotki_event_id(events[0], event_dt.isoformat()),
+        'google_event_ids': ['manual_event_with_loc'],
+    }]
+    assert [c for c in request_mock.call_args_list if c.kwargs['method'] != 'GET'] == []
+    stored = google_calendar_api._load_external_credentials()
+    assert stored is not None
+    assert 'tagged_events_only' not in stored
 
 
 def test_sync_events_retried_patch_404_recovers_deleted_calendar(
@@ -2869,6 +2912,7 @@ def test_sync_events_stops_legacy_adoption_after_migration_completes(
         ('POST', _events_url('rotki_cal')): _calendar_response(json_data={'id': 'new_rotki_ev'}),
     }
 
+    first_sync_id = _fallback_rotki_event_id(first_event, event_dt.isoformat())
     with (
         patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
         patch.object(
@@ -2877,7 +2921,10 @@ def test_sync_events_stops_legacy_adoption_after_migration_completes(
             side_effect=_route_request(routes_first),
         ),
     ):
-        first_result = google_calendar_api.sync_events([first_event])
+        first_result = google_calendar_api.sync_events(
+            [first_event],
+            adopted_event_ids={first_sync_id: 'legacy_ev'},
+        )
     assert first_result['events_updated'] == 1
     assert first_result['events_created'] == 0
 
@@ -2892,4 +2939,129 @@ def test_sync_events_stops_legacy_adoption_after_migration_completes(
         second_result = google_calendar_api.sync_events([second_event])
     assert second_result['events_created'] == 1
     assert second_result['events_updated'] == 0
+    assert 'unresolved_legacy_events' not in second_result
     assert [c for c in second_mock.call_args_list if c.kwargs['method'] == 'PATCH'] == []
+
+
+def test_sync_events_snapshot_prevents_reused_rowid_uuid_mismatch(
+        google_calendar_api,
+        database,
+):
+    """Deleting and replacing an entry during POST /calendars or before sync never pairs a stale payload with the replacement's UUID."""  # noqa: E501
+    _store_credentials(database, user_email='user@example.com')
+    mock_creds = _create_mock_credentials()
+    db_calendar = DBCalendar(database)
+    base_ts = int(datetime.datetime.now(tz=datetime.UTC).timestamp())
+    first_ts = Timestamp(base_ts + DAY_IN_SECONDS)
+    second_ts = Timestamp(base_ts + 2 * DAY_IN_SECONDS)
+
+    first_id = db_calendar.create_calendar_entry(
+        _calendar_entry(0, 'Deleted Entry', first_ts, description='Old payload'),
+    )
+    first_entries_with_ids = db_calendar.query_calendar_entries_with_sync_ids(
+        CalendarFilterQuery.make(),
+    )
+    assert len(first_entries_with_ids) == 1
+    original_entry, original_sync_id = first_entries_with_ids[0]
+    replacement_sync_id = ''
+    posted_bodies: list[dict] = []
+
+    def handler(method, url, **kwargs):
+        nonlocal replacement_sync_id
+        if method == 'POST' and url == f'{GOOGLE_CALENDAR_API_BASE}/calendars':
+            # Delete entry 1 and insert a replacement reusing its SQLite rowid while POST is in flight  # noqa: E501
+            with database.user_write() as write_cursor:
+                write_cursor.execute('DELETE FROM calendar WHERE identifier=?', (first_id,))
+            second_id = db_calendar.create_calendar_entry(
+                _calendar_entry(0, 'Replacement Entry', second_ts, description='New payload'),
+            )
+            assert second_id == first_id
+            replacement_pairs = db_calendar.query_calendar_entries_with_sync_ids(
+                CalendarFilterQuery.make(),
+            )
+            replacement_sync_id = replacement_pairs[0][1]
+            assert replacement_sync_id != original_sync_id
+            return _calendar_response(json_data={'id': 'fresh_cal'})
+        if method == 'GET' and url == _events_url('fresh_cal'):
+            return _calendar_response(json_data={'items': []})
+        if method == 'POST' and url == _events_url('fresh_cal'):
+            posted_bodies.append(kwargs['json'])
+            return _calendar_response(json_data={'id': 'g_ev_1'})
+        raise AssertionError(f'Unexpected request: {method} {url}')
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(google_calendar_api._session, 'request', side_effect=handler),
+    ):
+        result = google_calendar_api.sync_events([original_entry])
+
+    assert result['events_created'] == 1
+    assert len(posted_bodies) == 1
+    assert posted_bodies[0]['summary'] == 'Deleted Entry'
+    assert (
+        posted_bodies[0]['extendedProperties']['private'][ROTKI_EVENT_ID_PROPERTY]
+        == original_sync_id
+    )
+    assert replacement_sync_id != original_sync_id
+
+    # Passing the already-stale entry after rowid reuse skips it completely
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(google_calendar_api._session, 'request') as stale_request_mock,
+    ):
+        stale_result = google_calendar_api.sync_events([original_entry])
+
+    assert stale_result['events_processed'] == 0
+    assert stale_result['events_created'] == 0
+    stale_request_mock.assert_not_called()
+
+
+def test_sync_events_skips_unchanged_tagged_events_no_op_patch(
+        google_calendar_api,
+        database,
+):
+    """Consecutive syncs skip PATCH when normalized managed fields already match."""
+    _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    ts = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    event_dt = datetime.datetime.fromtimestamp(ts, tz=datetime.UTC)
+    end_dt = event_dt + datetime.timedelta(hours=1)
+    entry = _calendar_entry(1, 'Unchanged Event', ts, description='Same notes')
+    sync_id = _fallback_rotki_event_id(entry, event_dt.isoformat())
+
+    remote_item = {
+        'id': 'g_ev_unchanged',
+        'summary': 'Unchanged Event',
+        'description': 'Same notes',
+        'location': 'User Added Location',
+        'start': {'dateTime': event_dt.isoformat().replace('+00:00', 'Z')},
+        'end': {'dateTime': end_dt.isoformat().replace('+00:00', 'Z')},
+        'reminders': {
+            'useDefault': False,
+            'overrides': [
+                {'method': 'popup', 'minutes': 60},
+                {'method': 'popup', 'minutes': 24 * 60},
+            ],
+        },
+        'extendedProperties': {
+            'private': {ROTKI_EVENT_ID_PROPERTY: sync_id},
+        },
+    }
+    routes = {
+        ('GET', _events_url('rotki_cal')): _calendar_response(json_data={'items': [remote_item]}),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request(routes),
+        ) as request_mock,
+    ):
+        result = google_calendar_api.sync_events([entry])
+
+    assert result['events_processed'] == 1
+    assert result['events_updated'] == 0
+    assert result['events_created'] == 0
+    assert [c for c in request_mock.call_args_list if c.kwargs['method'] != 'GET'] == []

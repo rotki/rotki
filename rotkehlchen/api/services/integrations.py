@@ -134,10 +134,9 @@ class IntegrationsService:
         try:
             google_calendar = GoogleCalendarAPI(self.rotkehlchen.data.db)
             db_calendar = DBCalendar(self.rotkehlchen.data.db)
-            calendar_result = db_calendar.query_calendar_entry(
+            calendar_entries = db_calendar.query_calendar_entries_with_sync_ids(
                 CalendarFilterQuery.make(),
             )
-            calendar_entries = calendar_result['entries']
             result = google_calendar.sync_events(calendar_entries, wait_for_lock=False)
         except GoogleCalendarSyncInProgressError as e:
             return FailResult(
