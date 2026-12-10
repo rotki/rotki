@@ -168,7 +168,7 @@ export function useBalanceProcessingService(): UseBalanceProcessingServiceReturn
     );
 
     return settleChain(blockchain, result, {
-      overtaken: refreshState.networkResultCount(blockchain) !== networkResultsAtStart,
+      overtaken: () => refreshState.networkResultCount(blockchain) !== networkResultsAtStart,
     });
   };
 
