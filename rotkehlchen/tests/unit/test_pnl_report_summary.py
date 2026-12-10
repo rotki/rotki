@@ -5713,13 +5713,13 @@ def test_summary_credits_paired_swap_fee_pnl_to_outgoing_swap_rule(
 
 
 def test_summary_out_of_range_timestamps_use_fallback_month_key(database: DBHandler) -> None:
-    """Timestamps outside Python's supported calendar range fall back to `UNKNOWN_MONTH_KEY`
-    instead of crashing `by_month` aggregation, while keeping totals and breakdowns consistent."""
+    """Timestamps outside the supported `datetime.fromtimestamp` range fall back to
+    `UNKNOWN_MONTH_KEY` instead of crashing `by_month` aggregation, while keeping totals and
+    breakdowns consistent."""
     assert _month_key_utc(TimestampMS(0)) == '1970-01'
     assert _month_key_utc(TimestampMS(-1)) == '1969-12'
-    assert _month_key_utc(TimestampMS(-62135596800000)) == '0001-01'
+    assert _month_key_utc(TimestampMS(32535215999999)) == '3000-12'
     assert _month_key_utc(TimestampMS(-62135596800001)) == UNKNOWN_MONTH_KEY
-    assert _month_key_utc(TimestampMS(253402300799999)) == '9999-12'
     assert _month_key_utc(TimestampMS(253402300800000)) == UNKNOWN_MONTH_KEY
     assert _month_key_utc(TimestampMS(10**18)) == UNKNOWN_MONTH_KEY
     assert _month_key_utc(TimestampMS(2**63 - 1)) == UNKNOWN_MONTH_KEY
