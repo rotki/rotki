@@ -8,6 +8,7 @@ import requests
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import spawn, wait
+from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.hyperliquid import EntryContext, HyperliquidAPI, ParsedFillEntry
@@ -116,8 +117,8 @@ def test_create_fill_events_maps_negative_perp_fee_to_cashback() -> None:
         context=context,
         raw_coin='BTC',
         is_spot_fill=False,
-        spend=AssetAmount(api.arb_usdc, FVal('100')),
-        receive=AssetAmount(api.arb_usdc, FVal('99')),
+        closed_pnl=ZERO,
+        settlement_asset=api.arb_usdc,
         fee_amount=FVal('-0.25'),
         fee_asset=api.arb_usdc,
         direction='Open Long',
@@ -127,10 +128,315 @@ def test_create_fill_events_maps_negative_perp_fee_to_cashback() -> None:
     with patch.object(api, '_parse_fill_entry', return_value=parsed):
         events = api._create_fill_events(address=address, contexts=[context])
 
-    assert len(events) == 3
-    assert events[2].event_type == HistoryEventType.RECEIVE
-    assert events[2].event_subtype == HistoryEventSubType.CASHBACK
-    assert events[2].amount == FVal('0.25')
+    assert len(events) == 1
+    assert events[0].sequence_index == 0
+    assert events[0].event_type == HistoryEventType.RECEIVE
+    assert events[0].event_subtype == HistoryEventSubType.CASHBACK
+    assert events[0].amount == FVal('0.25')
+
+
+def test_create_fill_events_perp_open_and_close_short() -> None:
+    """Perp fills emit collateral-settled MARGIN events from closedPnl/fee and never invent
+    synthetic spot TRADE legs for the underlying contract asset (even for unlisted HIP-3 tickers).
+    """
+    api = HyperliquidAPI()
+    address = string_to_evm_address('0x7fC1b7863251Ac7F83c7a4E83ccd00d129Ee844c')
+    contexts = [
+        EntryContext(
+            entry={
+                'coin': 'xyz:NVDA',
+                'px': '166.16',
+                'sz': '0.0920',
+                'side': 'A',
+                'dir': 'Open Short',
+                'closedPnl': '0',
+                'fee': '0.005',
+                'feeToken': 'USDC',
+                'time': 1700000000000,
+            },
+            timestamp=TimestampMS(1700000000000),
+            unique_id='u-open-fee',
+            group_identifier='g-open-fee',
+        ),
+        EntryContext(
+            entry={
+                'coin': 'xyz:NVDA',
+                'px': '166.16',
+                'sz': '0.0920',
+                'side': 'A',
+                'dir': 'Open Short',
+                'closedPnl': '0',
+                'fee': '0',
+                'feeToken': 'USDC',
+                'time': 1700000001000,
+            },
+            timestamp=TimestampMS(1700000001000),
+            unique_id='u-open-zero',
+            group_identifier='g-open-zero',
+        ),
+        EntryContext(
+            entry={
+                'coin': 'xyz:NVDA',
+                'px': '166.27',
+                'sz': '0.0920',
+                'side': 'B',
+                'dir': 'Close Short',
+                'closedPnl': '-0.01',
+                'fee': '0.005',
+                'feeToken': 'USDC',
+                'time': 1700000002000,
+            },
+            timestamp=TimestampMS(1700000002000),
+            unique_id='u-close-loss',
+            group_identifier='g-close-loss',
+        ),
+        EntryContext(
+            entry={
+                'coin': 'xyz:NVDA',
+                'px': '160.00',
+                'sz': '0.0920',
+                'side': 'B',
+                'dir': 'Close Short',
+                'closedPnl': '2.5',
+                'fee': '-0.1',
+                'feeToken': 'USDC',
+                'time': 1700000003000,
+            },
+            timestamp=TimestampMS(1700000003000),
+            unique_id='u-close-profit',
+            group_identifier='g-close-profit',
+        ),
+    ]
+
+    with patch(
+        'rotkehlchen.externalapis.hyperliquid.asset_from_hyperliquid',
+        side_effect=AssertionError('perp fills must not resolve contract tickers as spot assets'),
+    ):
+        events = api._create_fill_events(address=address, contexts=contexts)
+
+    assert [
+        (e.group_identifier, e.sequence_index, e.event_type, e.event_subtype, e.asset, e.amount)
+        for e in events
+    ] == [
+        (
+            'g-open-fee',
+            0,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.FEE,
+            api.arb_usdc,
+            FVal('0.005'),
+        ),
+        (
+            'g-close-loss',
+            0,
+            HistoryEventType.MARGIN,
+            HistoryEventSubType.LOSS,
+            api.arb_usdc,
+            FVal('0.01'),
+        ),
+        (
+            'g-close-loss',
+            1,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.FEE,
+            api.arb_usdc,
+            FVal('0.005'),
+        ),
+        (
+            'g-close-profit',
+            0,
+            HistoryEventType.MARGIN,
+            HistoryEventSubType.PROFIT,
+            api.arb_usdc,
+            FVal('2.5'),
+        ),
+        (
+            'g-close-profit',
+            1,
+            HistoryEventType.RECEIVE,
+            HistoryEventSubType.CASHBACK,
+            api.arb_usdc,
+            FVal('0.1'),
+        ),
+    ]
+
+
+def test_query_history_events_real_perp_fills_no_remote_calls() -> None:
+    """End-to-end offline regression test using real Hyperliquid perp fills (ETH Open/Close Long
+    and HIP-3 xyz:NVDA Open/Close Short) through `query_history_events` without remote calls.
+    """
+    api = HyperliquidAPI()
+    address = string_to_evm_address('0x3Ba6eB0e4327B96aDe6D4f3b578724208a590CEF')
+    real_perp_fills = [
+        {
+            'coin': 'ETH',
+            'px': '2285.4',
+            'sz': '0.0048',
+            'side': 'B',
+            'time': 1741258961046,
+            'startPosition': '0.0',
+            'dir': 'Open Long',
+            'closedPnl': '0.0',
+            'hash': '0xe4f746be228b6e4ab1fd041f03c68602018c007b21061331f5e2cf27a3dd00a8',
+            'oid': 77626911659,
+            'crossed': True,
+            'fee': '0.003839',
+            'tid': 446910572146,
+            'feeToken': 'USDC',
+            'twapId': None,
+        },
+        {
+            'coin': 'ETH',
+            'px': '2182.9',
+            'sz': '0.0048',
+            'side': 'A',
+            'time': 1741283210806,
+            'startPosition': '0.0048',
+            'dir': 'Close Long',
+            'closedPnl': '-0.492',
+            'hash': '0x959e067d1ac58cbc4d97041f0865ef019800370b0f0a6392412d7bd308ebadb6',
+            'oid': 77717927503,
+            'crossed': True,
+            'fee': '0.003667',
+            'tid': 365659553804116,
+            'feeToken': 'USDC',
+            'twapId': None,
+        },
+        {
+            'coin': 'xyz:NVDA',
+            'px': '166.16',
+            'sz': '0.092',
+            'side': 'A',
+            'time': 1795450963455,
+            'startPosition': '0.0',
+            'dir': 'Open Short',
+            'closedPnl': '0.0',
+            'hash': '0xe3ea953bf1a53b34e56404496f47560202d400218ca85a0687b3408eb0a9151f',
+            'oid': 614203989402,
+            'crossed': True,
+            'fee': '0.001375',
+            'tid': 813816139882594,
+            'feeToken': 'USDC',
+            'twapId': None,
+        },
+        {
+            'coin': 'xyz:NVDA',
+            'px': '166.27',
+            'sz': '0.092',
+            'side': 'B',
+            'time': 1795450985001,
+            'startPosition': '-0.092',
+            'dir': 'Close Short',
+            'closedPnl': '-0.01012',
+            'hash': '0x995440dbd82765bc9acd04496f488a02047800c1732a848e3d1cec2e972b3fa7',
+            'oid': 614204375686,
+            'crossed': True,
+            'fee': '0.001376',
+            'tid': 616544737123083,
+            'feeToken': 'USDC',
+            'twapId': None,
+        },
+    ]
+
+    def fake_post_info(payload: dict[str, object], wait_for_rate_limit: bool = True) -> object:
+        if payload.get('type') == 'userFillsByTime':
+            return real_perp_fills
+        return []
+
+    with (
+        patch.object(api, '_populate_spot_market_cache'),
+        patch.object(api, '_post_info', side_effect=fake_post_info),
+        patch(
+            'rotkehlchen.externalapis.hyperliquid.asset_from_hyperliquid',
+            side_effect=AssertionError('perp fills must not resolve contract tickers as assets'),
+        ),
+    ):
+        events = query_history_events(
+            api=api,
+            address=address,
+            start_ts=Timestamp(1741250000),
+            end_ts=Timestamp(1795460000),
+        )
+
+    assert [
+        (e.timestamp, e.sequence_index, e.event_type, e.event_subtype, e.asset, e.amount, e.notes)
+        for e in events
+    ] == [
+        (
+            TimestampMS(1741258961046),
+            0,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.FEE,
+            api.arb_usdc,
+            FVal('0.003839'),
+            'Hyperliquid perp fee for ETH (Open Long)',
+        ),
+        (
+            TimestampMS(1741283210806),
+            0,
+            HistoryEventType.MARGIN,
+            HistoryEventSubType.LOSS,
+            api.arb_usdc,
+            FVal('0.492'),
+            'Hyperliquid perp realized PnL for ETH (Close Long)',
+        ),
+        (
+            TimestampMS(1741283210806),
+            1,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.FEE,
+            api.arb_usdc,
+            FVal('0.003667'),
+            'Hyperliquid perp fee for ETH (Close Long)',
+        ),
+        (
+            TimestampMS(1795450963455),
+            0,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.FEE,
+            api.arb_usdc,
+            FVal('0.001375'),
+            'Hyperliquid perp fee for xyz:NVDA (Open Short)',
+        ),
+        (
+            TimestampMS(1795450985001),
+            0,
+            HistoryEventType.MARGIN,
+            HistoryEventSubType.LOSS,
+            api.arb_usdc,
+            FVal('0.01012'),
+            'Hyperliquid perp realized PnL for xyz:NVDA (Close Short)',
+        ),
+        (
+            TimestampMS(1795450985001),
+            1,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.FEE,
+            api.arb_usdc,
+            FVal('0.001376'),
+            'Hyperliquid perp fee for xyz:NVDA (Close Short)',
+        ),
+    ]
+    assert events[3].extra_data == {
+        'market': 'xyz:NVDA',
+        'side': 'A',
+        'direction': 'Open Short',
+        'price': '166.16',
+        'size': '0.092',
+        'notional': '15.28672',
+        'dex': 'xyz',
+        'closed_pnl': '0.0',
+    }
+    assert events[4].extra_data == {
+        'market': 'xyz:NVDA',
+        'side': 'B',
+        'direction': 'Close Short',
+        'price': '166.27',
+        'size': '0.092',
+        'notional': '15.29684',
+        'dex': 'xyz',
+        'closed_pnl': '-0.01012',
+    }
 
 
 def test_create_fill_events_maps_negative_spot_fee_to_cashback() -> None:
@@ -185,16 +491,19 @@ def test_parse_fill_entry_extracts_hip3_dex_prefix() -> None:
         group_identifier='g1',
     )
 
-    with patch(
-        'rotkehlchen.externalapis.hyperliquid.asset_from_hyperliquid',
-        return_value=Asset('BTC'),
-    ):
-        parsed = api._parse_fill_entry(context)
+    parsed = api._parse_fill_entry(context)
 
     assert parsed is not None
     assert parsed.raw_coin == 'xyz:BTC'
+    assert parsed.is_spot_fill is False
+    assert parsed.spend is None
+    assert parsed.receive is None
+    assert parsed.settlement_asset == api.arb_usdc
     assert parsed.extra_data['dex'] == 'xyz'
     assert parsed.extra_data['market'] == 'xyz:BTC'
+    assert parsed.extra_data['price'] == '25000'
+    assert parsed.extra_data['size'] == '0.01'
+    assert parsed.extra_data['notional'] == '250'
 
 
 def test_parse_fill_entry_omits_dex_for_non_hip3_fills() -> None:
@@ -220,11 +529,7 @@ def test_parse_fill_entry_omits_dex_for_non_hip3_fills() -> None:
         group_identifier='g2',
     )
 
-    with patch(
-        'rotkehlchen.externalapis.hyperliquid.asset_from_hyperliquid',
-        return_value=Asset('BTC'),
-    ):
-        parsed = api._parse_fill_entry(context)
+    parsed = api._parse_fill_entry(context)
 
     assert parsed is not None
     assert 'dex' not in parsed.extra_data

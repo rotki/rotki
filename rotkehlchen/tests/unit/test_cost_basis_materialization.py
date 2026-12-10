@@ -46,6 +46,7 @@ from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, remote_error_for_status
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
+from rotkehlchen.externalapis.hyperliquid import HyperliquidAPI
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import MANUAL_PRICE_CHANGES_RETENTION_MS, GlobalDBHandler
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
@@ -63,6 +64,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
     LOCATION_COINBASE,
     LOCATION_ETHEREUM,
+    LOCATION_HYPERLIQUID,
     LOCATION_KRAKEN,
     LOCATION_OPTIMISM,
 )
@@ -83,6 +85,7 @@ from rotkehlchen.tasks.events import (
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.hyperliquid import query_history_events
 from rotkehlchen.types import (
     CacheType,
     CostBasisMethod,
@@ -9569,3 +9572,182 @@ def test_matched_transfer_uncovered_out_records_missing_cost_basis(
     assert issues[0].payload['covered_amount'] == '0.4'
     assert issues[0].payload['uncovered_amount'] == '0.6'
     assert issues[0].payload['fallback_basis'] == '0'
+
+
+def test_hyperliquid_perp_fills_cost_basis_and_pnl(database: DBHandler) -> None:
+    """Real Hyperliquid perp fills (ETH Open/Close Long and HIP-3 xyz:NVDA Open/Close Short)
+    run cleanly through historical balances and the new cost basis engine with zero negative
+    balance or missing cost basis issues, and record the expected realized PnL and fees.
+    """
+    dbevents = _init_cost_basis_db(database)
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        taxable=False,
+    )
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.MARGIN,
+        event_subtype=HistoryEventSubType.LOSS,
+        taxable=True,
+        count_entire_amount_spend=True,
+    )
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        taxable=True,
+        count_entire_amount_spend=True,
+    )
+    api = HyperliquidAPI()
+    address = string_to_evm_address('0x3Ba6eB0e4327B96aDe6D4f3b578724208a590CEF')
+    real_perp_fills = [
+        {
+            'coin': 'ETH',
+            'px': '2285.4',
+            'sz': '0.0048',
+            'side': 'B',
+            'time': 1741258961046,
+            'startPosition': '0.0',
+            'dir': 'Open Long',
+            'closedPnl': '0.0',
+            'hash': '0xe4f746be228b6e4ab1fd041f03c68602018c007b21061331f5e2cf27a3dd00a8',
+            'oid': 77626911659,
+            'crossed': True,
+            'fee': '0.003839',
+            'tid': 446910572146,
+            'feeToken': 'USDC',
+            'twapId': None,
+        },
+        {
+            'coin': 'ETH',
+            'px': '2182.9',
+            'sz': '0.0048',
+            'side': 'A',
+            'time': 1741283210806,
+            'startPosition': '0.0048',
+            'dir': 'Close Long',
+            'closedPnl': '-0.492',
+            'hash': '0x959e067d1ac58cbc4d97041f0865ef019800370b0f0a6392412d7bd308ebadb6',
+            'oid': 77717927503,
+            'crossed': True,
+            'fee': '0.003667',
+            'tid': 365659553804116,
+            'feeToken': 'USDC',
+            'twapId': None,
+        },
+        {
+            'coin': 'xyz:NVDA',
+            'px': '166.16',
+            'sz': '0.092',
+            'side': 'A',
+            'time': 1795450963455,
+            'startPosition': '0.0',
+            'dir': 'Open Short',
+            'closedPnl': '0.0',
+            'hash': '0xe3ea953bf1a53b34e56404496f47560202d400218ca85a0687b3408eb0a9151f',
+            'oid': 614203989402,
+            'crossed': True,
+            'fee': '0.001375',
+            'tid': 813816139882594,
+            'feeToken': 'USDC',
+            'twapId': None,
+        },
+        {
+            'coin': 'xyz:NVDA',
+            'px': '166.27',
+            'sz': '0.092',
+            'side': 'B',
+            'time': 1795450985001,
+            'startPosition': '-0.092',
+            'dir': 'Close Short',
+            'closedPnl': '-0.01012',
+            'hash': '0x995440dbd82765bc9acd04496f488a02047800c1732a848e3d1cec2e972b3fa7',
+            'oid': 614204375686,
+            'crossed': True,
+            'fee': '0.001376',
+            'tid': 616544737123083,
+            'feeToken': 'USDC',
+            'twapId': None,
+        },
+    ]
+
+    def fake_post_info(payload: dict[str, object], wait_for_rate_limit: bool = True) -> object:
+        if payload.get('type') == 'userFillsByTime':
+            return real_perp_fills
+        return []
+
+    with (
+        patch.object(api, '_populate_spot_market_cache'),
+        patch.object(api, '_post_info', side_effect=fake_post_info),
+    ):
+        perp_events = query_history_events(
+            api=api,
+            address=address,
+            start_ts=Timestamp(1741250000),
+            end_ts=Timestamp(1795460000),
+        )
+
+    deposit = HistoryEvent(
+        group_identifier='hl_usdc_deposit',
+        sequence_index=0,
+        timestamp=TimestampMS(1741250000000),
+        location=LOCATION_HYPERLIQUID,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=api.arb_usdc,
+        amount=FVal('100'),
+        location_label=address,
+    )
+    with database.user_write() as write_cursor:
+        dbevents.add_history_events(write_cursor=write_cursor, history=[deposit, *perp_events])
+
+    def query_historical_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        if from_asset == api.arb_usdc:
+            return Price(FVal(1))
+        raise NoPriceForGivenTimestamp(from_asset=from_asset, to_asset=to_asset, time=timestamp)
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = query_historical_price
+        assert process_balances_and_cost_basis(database, database.msg_aggregator) is True
+
+    manager = DataIssuesManager(database)
+    assert manager.list_issues(DataIssueFilters()) == []
+
+    # Verify cost basis rows were materialized for every perp event, consuming the exact loss
+    # and fee amounts from the USDC lot (100 - 0.512377 = 99.487623 remaining).
+    with database.conn.read_ctx() as cursor:
+        rows = cursor.execute(
+            'SELECT h.type, h.subtype, h.amount, cb.direction, cb.basis_removed, '
+            'cb.realized_pnl, cb.post_spend_basis_remaining '
+            'FROM event_cost_basis cb '
+            'INNER JOIN history_events h ON h.identifier = cb.event_identifier '
+            'WHERE h.type IN (?, ?) '
+            'ORDER BY h.timestamp, h.sequence_index',
+            ('margin', 'spend'),
+        ).fetchall()
+
+    assert [
+        (row[0], row[1], FVal(row[2]), row[3], FVal(row[4]), FVal(row[5]))
+        for row in rows
+    ] == [
+        ('spend', 'fee', FVal('0.003839'), 'spend', FVal('0.003839'), FVal('-0.003839')),
+        ('margin', 'loss', FVal('0.492'), 'spend', FVal('0.492'), FVal('-0.492')),
+        ('spend', 'fee', FVal('0.003667'), 'spend', FVal('0.003667'), FVal('-0.003667')),
+        ('spend', 'fee', FVal('0.001375'), 'spend', FVal('0.001375'), FVal('-0.001375')),
+        ('margin', 'loss', FVal('0.01012'), 'spend', FVal('0.01012'), FVal('-0.01012')),
+        ('spend', 'fee', FVal('0.001376'), 'spend', FVal('0.001376'), FVal('-0.001376')),
+    ]
+    assert FVal(rows[-1][6]) == FVal('99.487623')
+
+    pnl = query_realized_pnl(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(
+            from_ts=Timestamp(1741250000),
+            to_ts=Timestamp(1795460000),
+        ),
+        group_by=None,
+    )
+    assert pnl['num_unruled_events'] == 0
+    assert pnl['report_readiness']['ready'] is True
