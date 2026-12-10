@@ -1,21 +1,14 @@
-import json
-import logging
 from typing import TYPE_CHECKING
 
-from rotkehlchen.db.settings import (
-    CachedSettings,
-    ModifiableDBSettings,
-    _deserialize_evm_indexers_order,
-)
-from rotkehlchen.logging import RotkehlchenLogsAdapter, enter_exit_debug_log
+from rotkehlchen.chain.evm.types import EvmIndexer, SerializableChainIndexerOrder
+from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.logging import enter_exit_debug_log
+from rotkehlchen.types import ChainID
 from rotkehlchen.utils.progress import perform_userdb_migration_steps, progress_step
 
 if TYPE_CHECKING:
     from rotkehlchen.data_migrations.progress import MigrationProgressHandler
     from rotkehlchen.rotkehlchen import Rotkehlchen
-
-logger = logging.getLogger(__name__)
-log = RotkehlchenLogsAdapter(logger)
 
 
 @enter_exit_debug_log()
@@ -30,39 +23,15 @@ def data_migration_31(rotki: Rotkehlchen, progress_handler: MigrationProgressHan
     """
     @progress_step(description='Setting Etherscan as the Hyperliquid indexer')
     def _set_hyperliquid_indexer_to_etherscan(rotki: Rotkehlchen) -> None:
-        updated_value: str | None = None
         with rotki.data.db.user_write() as write_cursor:
-            if (result := write_cursor.execute(
-                "SELECT value FROM settings WHERE name='evm_indexers_order'",
-            ).fetchone()) is None:
-                return  # never customized, the new default applies
-
-            try:
-                orders = json.loads(result[0])
-            except json.JSONDecodeError as e:
-                log.error(
-                    'During migration 31 found a non-json evm_indexers_order entry. %s',
-                    e,
-                )
+            orders = rotki.data.db.get_settings(write_cursor).evm_indexers_order.order
+            if EvmIndexer.BLOCKSCOUT not in orders.get(ChainID.HYPERLIQUID, ()):
                 return
 
-            if (
-                not isinstance(orders, dict) or
-                not isinstance(hyperliquid_order := orders.get('hyperliquid'), list) or
-                'blockscout' not in hyperliquid_order
-            ):
-                return
-
-            orders['hyperliquid'] = ['etherscan']
-            updated_value = json.dumps(orders)
-            write_cursor.execute(
-                "UPDATE settings SET value=? WHERE name='evm_indexers_order'",
-                (updated_value,),
-            )
-
-        if updated_value is not None:
-            CachedSettings().update_entries(ModifiableDBSettings(
-                evm_indexers_order=_deserialize_evm_indexers_order(updated_value),
+            rotki.data.db.set_settings(write_cursor, ModifiableDBSettings(
+                evm_indexers_order=SerializableChainIndexerOrder(
+                    {**orders, ChainID.HYPERLIQUID: (EvmIndexer.ETHERSCAN,)},
+                ),
             ))
 
     perform_userdb_migration_steps(rotki, progress_handler, should_vacuum=False)

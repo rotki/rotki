@@ -2,14 +2,14 @@ import json
 import operator
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from unittest.mock import _patch, patch
 
 import pytest
 
 from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
-from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.evm.types import SerializableChainIndexerOrder, string_to_evm_address
 from rotkehlchen.chain.gnosis.constants import BRIDGE_QUERIED_ADDRESS_PREFIX
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import APPDIR_NAME, ONE
@@ -36,6 +36,7 @@ from rotkehlchen.db.internal_tx_conflicts import (
     INTERNAL_TX_CONFLICT_REDECODE_REASON_MIXED_ZERO_GAS_AND_DUPLICATE,
     INTERNAL_TX_CONFLICT_REPULL_REASON_ALL_ZERO_GAS,
 )
+from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.exchanges.manager import ExchangeManager
 from rotkehlchen.externalapis.coingecko import Coingecko
 from rotkehlchen.fval import FVal
@@ -1229,3 +1230,9 @@ def test_migration_31(
     else:
         assert row is not None
         assert json.loads(row[0]) == expected_orders
+        if expected_orders != saved_orders:
+            cached_order = cast(
+                'SerializableChainIndexerOrder',
+                CachedSettings().get_entry('evm_indexers_order'),
+            )
+            assert cached_order.serialize() == expected_orders

@@ -445,8 +445,8 @@ def test_detect_evm_accounts(
             'has_activity',
             return_value=HasChainActivity.TRANSACTIONS,
         ))
-        stack.enter_context(patch.object(
-            rotki.chains_aggregator.hyperliquid.node_inquirer.blockscout,
+        stack.enter_context(patch.object(  # shared Blockscout instance across EVM chains
+            rotki.chains_aggregator.ethereum.node_inquirer.blockscout,
             'has_activity',
             return_value=HasChainActivity.TRANSACTIONS,
         ))
