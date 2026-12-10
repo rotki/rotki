@@ -8,11 +8,12 @@ from base64 import b64decode
 from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from unittest.mock import MagicMock, call, patch
 
 import machineid
 import pytest
+import requests
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import DBUploadStatusStep, WSMessageType
@@ -29,10 +30,12 @@ from rotkehlchen.errors.api import (
 )
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
+    BackupTooLargeError,
     DBUpgradeError,
     RemoteBackupDowngrade,
     RemoteBackupMismatch,
     RemoteError,
+    cause_for_status,
 )
 from rotkehlchen.premium.premium import (
     DOCKER_PLATFORM_KEY,
@@ -69,8 +72,9 @@ from rotkehlchen.utils.network import create_session
 
 if TYPE_CHECKING:
 
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
+    from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.rotkehlchen import Rotkehlchen
 
 
@@ -1581,3 +1585,420 @@ def test_is_running_in_rotki_docker_image_detects_init_cmdline() -> None:
         patch('rotkehlchen.premium.premium.Path.read_bytes', return_value=f'{DOCKER_SUPERVISOR_PATH}\x00--mode\x00docker\x00'.encode()),  # noqa: E501
     ):
         assert is_running_in_rotki_docker_image() is True
+
+
+class _ChunkUploadServer:
+    """Stands in for session.post of a chunked backup upload. Answers each request with the
+    next of the given responses, raising it if it is an exception, and records what was sent,
+    the seconds slept between attempts and the (current, total) chunks reported as progress"""
+
+    def __init__(self, *responses: MockResponse | Exception) -> None:
+        self.responses = list(responses)
+        self.ranges: list[str] = []
+        self.upload_ids: list[str | None] = []
+        self.chunks: list[bytes] = []
+        self.sleeps: list[float] = []
+        self.progress: list[tuple[int, int]] = []
+
+    def post(self, url: str, data: dict, files: dict, headers: dict, timeout: int) -> MockResponse:
+        assert 'nonce' in data  # every attempt is signed again
+        self.ranges.append(headers['Content-Range'].removeprefix('bytes ').split('/')[0])
+        self.upload_ids.append(data.get('upload_id'))
+        self.chunks.append(files['chunk_data'][1])
+        if isinstance(response := self.responses.pop(0), Exception):
+            raise response
+        return response
+
+    def add_message(self, message_type: WSMessageType, data: dict) -> None:
+        assert message_type == WSMessageType.DATABASE_UPLOAD_PROGRESS
+        self.progress.append((data['current_chunk'], data['total_chunks']))
+
+
+def _partial(upload_id: str = 'abc') -> MockResponse:
+    return MockResponse(HTTPStatus.PARTIAL_CONTENT, json.dumps({'upload_id': upload_id}))
+
+
+def _range_mismatch(expected_start: int, upload_id: str = 'abc') -> MockResponse:
+    return MockResponse(
+        HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+        json.dumps({'error_code': 'range_mismatch', 'expected_start': expected_start, 'upload_id': upload_id}),  # noqa: E501
+    )
+
+
+# three chunks of the 10 byte chunk size patched in, shrinking down to 4 bytes
+BACKUP_BLOB: Final = bytes(range(25))
+DONE: Final = MockResponse(HTTPStatus.OK, '{"success": true}')
+CUT_OFF_FAILURES: Final = (
+    requests.exceptions.ReadTimeout('read timed out'),
+    MockResponse(499, 'Client Closed Request'),
+    MockResponse(HTTPStatus.REQUEST_TIMEOUT, 'Request Timeout'),
+)
+
+
+@pytest.fixture(name='chunk_upload')
+def fixture_chunk_upload(
+        rotki_premium_credentials: PremiumCredentials,
+        username: str,
+        database: DBHandler,
+) -> Callable[[_ChunkUploadServer], None]:
+    """Uploads BACKUP_BLOB in 10 byte chunks to the given fake server"""
+    premium = Premium(
+        credentials=rotki_premium_credentials,
+        username=username,
+        msg_aggregator=MessagesAggregator(),
+        db=database,
+    )
+
+    def upload(server: _ChunkUploadServer) -> None:
+        with (
+            patch('rotkehlchen.premium.premium.UPLOAD_CHUNK_SIZE', 10),
+            patch('rotkehlchen.premium.premium.MIN_UPLOAD_CHUNK_SIZE', 4),
+            patch('rotkehlchen.premium.premium.cancellable_sleep', side_effect=server.sleeps.append),  # noqa: E501
+            patch.object(premium.session, 'post', side_effect=server.post),
+            patch.object(premium.msg_aggregator, 'add_message', side_effect=server.add_message),
+        ):
+            try:
+                premium.upload_data(BACKUP_BLOB, our_hash='hash', last_modify_ts=Timestamp(1))
+            finally:
+                assert server.responses == []  # every response was asked for
+
+    return upload
+
+
+@pytest.mark.parametrize(('failure', 'expected_sleep'), [
+    (requests.exceptions.ConnectionError('connection refused'), 2),
+    (requests.exceptions.ConnectTimeout('connect timed out'), 2),
+    (MockResponse(HTTPStatus.BAD_GATEWAY, '<html>bad gateway</html>'), 2),
+    (MockResponse(HTTPStatus.TOO_MANY_REQUESTS, 'slow down', headers={'Retry-After': '7'}), 7),
+    (MockResponse(HTTPStatus.TOO_MANY_REQUESTS, 'slow down', headers={'Retry-After': '999'}), 60),
+    (MockResponse(HTTPStatus.TOO_MANY_REQUESTS, 'slow down'), 2),
+])
+def test_upload_retries_failed_chunk(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        failure: MockResponse | Exception,
+        expected_sleep: float,
+) -> None:
+    """A chunk that failed in a way waiting can fix is sent again at the same size, after a
+    delay, as part of the same upload instead of failing the whole upload"""
+    chunk_upload(server := _ChunkUploadServer(_partial(), failure, _partial(), DONE))
+    assert server.ranges == ['0-9', '10-19', '10-19', '20-24']
+    assert server.upload_ids == [None, 'abc', 'abc', 'abc']
+    assert server.sleeps == [expected_sleep]
+    assert server.progress == [(1, 3), (2, 3), (3, 3)]
+
+
+@pytest.mark.parametrize('failure', CUT_OFF_FAILURES)
+def test_upload_shrinks_cut_off_chunk(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        failure: MockResponse | Exception,
+) -> None:
+    """A chunk cut off before it arrived is sent again at half the size, which the rest of
+    the upload keeps, so a slow link that can't finish a whole chunk in time still can"""
+    chunk_upload(server := _ChunkUploadServer(_partial(), failure, _partial(), _partial(), DONE))
+    assert server.ranges == ['0-9', '10-19', '10-14', '15-19', '20-24']
+    assert server.upload_ids == [None, 'abc', 'abc', 'abc', 'abc']
+    assert server.sleeps == [2]
+    assert server.progress == [(1, 3), (2, 3), (2, 4), (3, 4), (4, 4)]
+
+
+def test_upload_resumes_from_expected_start(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """When the server answers a retried chunk with a range mismatch that says how much it
+    already holds, the upload continues from there, even in the middle of a chunk"""
+    chunk_upload(server := _ChunkUploadServer(
+        _partial(),
+        MockResponse(HTTPStatus.BAD_GATEWAY, 'bad gateway'),  # the server got 15 of 20 bytes
+        _range_mismatch(expected_start=15),
+        DONE,
+    ))
+    assert server.ranges == ['0-9', '10-19', '10-19', '15-24']
+    assert server.upload_ids == [None, 'abc', 'abc', 'abc']
+    assert server.chunks[3] == BACKUP_BLOB[15:]
+    assert server.sleeps == [2]  # resuming forward needs no wait
+    assert server.progress == [(1, 3), (2, 3), (2, 2)]
+
+
+def test_upload_resume_takes_upload_id_from_server(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """If the response to the first chunk was lost, the upload_id of the range mismatch
+    is used to continue the upload the server holds"""
+    chunk_upload(server := _ChunkUploadServer(
+        requests.exceptions.ConnectionError('connection dropped'),
+        _range_mismatch(expected_start=10, upload_id='xyz'),
+        _partial(upload_id='xyz'),
+        DONE,
+    ))
+    assert server.ranges == ['0-9', '0-9', '10-19', '20-24']
+    assert server.upload_ids == [None, None, 'xyz', 'xyz']
+    assert server.sleeps == [2]
+
+
+def test_upload_restarts_when_server_names_another_upload(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """A range mismatch about another upload than the one sent to starts a new upload
+    instead of continuing one the client knows nothing about"""
+    chunk_upload(server := _ChunkUploadServer(
+        _partial(),
+        _range_mismatch(expected_start=10, upload_id='other'),
+        _partial(upload_id='new'),
+        _partial(upload_id='new'),
+        DONE,
+    ))
+    assert server.ranges == ['0-9', '10-19', '0-9', '10-19', '20-24']
+    assert server.upload_ids == [None, 'abc', None, 'new', 'new']
+    assert server.sleeps == [2]  # backs off like a failed chunk
+
+
+def test_upload_fails_when_server_keeps_naming_another_upload(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """Restarts for another upload use up the attempts of a failed chunk, so a server that
+    keeps doing it fails the upload instead of being sent the backup back to back"""
+    server = _ChunkUploadServer(
+        _partial(),
+        _range_mismatch(expected_start=10, upload_id='other'),
+        *[_partial(), _range_mismatch(expected_start=10, upload_id='other')] * 3,
+    )
+    with pytest.raises(RemoteError):
+        chunk_upload(server)
+
+    assert server.ranges == ['0-9', '10-19'] * 4
+    assert server.sleeps == [2, 5, 10]
+
+
+@pytest.mark.parametrize('upload_id', [True, ''])
+def test_upload_ignores_invalid_upload_id_in_range_mismatch(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        upload_id: bool | str,
+) -> None:
+    """An upload_id that is not a usable id, such as a bool or an empty string, is not sent
+    with the next chunks"""
+    chunk_upload(server := _ChunkUploadServer(
+        MockResponse(
+            HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+            json.dumps({'error_code': 'range_mismatch', 'expected_start': 0, 'upload_id': upload_id}),  # noqa: E501
+        ),
+        _partial(),
+        _partial(),
+        DONE,
+    ))
+    assert server.ranges == ['0-9', '0-9', '10-19', '20-24']
+    assert server.upload_ids == [None, None, 'abc', 'abc']
+
+
+def test_upload_starts_over_when_server_does_not_recognize_smaller_retry(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """Nest versions that recognize only a retry reaching the end as the stored backup answer
+    the smaller retry of a cut off last chunk with a 416 to start over, which uploads the
+    backup again"""
+    chunk_upload(server := _ChunkUploadServer(
+        _partial(),
+        _partial(),
+        requests.exceptions.ReadTimeout('read timed out'),
+        _range_mismatch(expected_start=0),
+        *[_partial()] * 6,
+        DONE,
+    ))
+    assert server.ranges == [  # the chunk stays smaller after the cut off
+        '0-9', '10-19', '20-24', '20-23', '0-3', '4-7', '8-11', '12-15', '16-19', '20-23', '24-24',
+    ]
+    assert server.sleeps == [2, 2]
+
+
+def test_upload_fails_when_server_goes_back(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """A server that reports less of the upload than it already accepted fails the upload"""
+    server = _ChunkUploadServer(_partial(), _partial(), _range_mismatch(expected_start=5))
+    with pytest.raises(RemoteError, match='reported less of the upload'):
+        chunk_upload(server)
+
+    assert server.ranges == ['0-9', '10-19', '20-24']
+
+
+def test_upload_is_bounded_when_server_oscillates(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """A server that keeps sending the upload back to the start and forward again can't keep
+    it going forever, as each move forward resets the retries of a chunk"""
+    server = _ChunkUploadServer(
+        _partial(),
+        *[_range_mismatch(expected_start=0), _range_mismatch(expected_start=10)] * 11,
+        _range_mismatch(expected_start=0),
+    )
+    with pytest.raises(RemoteError, match='after 24 requests'):  # 2 * ceil(25 / 4) + 10
+        chunk_upload(server)
+
+    assert len(server.ranges) == 24
+
+
+@pytest.mark.parametrize('response_text', [
+    '{"error": "Range mismatch"}',  # nest versions before expected_start
+    '{"error_code": "range_mismatch", "expected_start": "15"}',
+    '{"error_code": "range_mismatch", "expected_start": 25}',  # past the end of the backup
+    'Range Not Satisfiable',
+])
+def test_upload_fails_on_416_without_expected_start(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        response_text: str,
+) -> None:
+    """A 416 that does not say where to continue fails the upload after the one immediate
+    retry other refusals get, as before resuming existed"""
+    mismatch = MockResponse(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, response_text)
+    server = _ChunkUploadServer(_partial(), mismatch, mismatch)
+    with pytest.raises(RemoteError, match='Could not upload database backup due to'):
+        chunk_upload(server)
+
+    assert server.ranges == ['0-9', '10-19', '10-19']
+    assert server.sleeps == []
+
+
+def test_upload_fails_when_range_mismatch_does_not_move(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """A server that keeps asking for the range already sent uses up the retries"""
+    server = _ChunkUploadServer(_partial(), *[_range_mismatch(expected_start=10)] * 4)
+    with pytest.raises(RemoteError, match='Could not upload database backup due to'):
+        chunk_upload(server)
+
+    assert server.ranges == ['0-9', *['10-19'] * 4]
+    assert server.sleeps == [2, 5, 10]
+
+
+@pytest.mark.parametrize(('response', 'error'), [
+    (MockResponse(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, 'Payload size is too big'), RemoteError),
+    (MockResponse(HTTPStatus.BAD_REQUEST, '{"error_code": "backup_size_limit_exceeded"}'), BackupTooLargeError),  # noqa: E501
+])
+def test_upload_does_not_retry_size_rejections(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        response: MockResponse,
+        error: type[Exception],
+) -> None:
+    """A backup the server refuses for its size fails at once, as retrying can't fix it"""
+    server = _ChunkUploadServer(_partial(), response)
+    with pytest.raises(error):
+        chunk_upload(server)
+
+    assert server.ranges == ['0-9', '10-19']
+    assert server.sleeps == []
+
+
+def test_upload_fails_when_server_errors_persist(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """A chunk the server keeps failing fails the upload after the last delay"""
+    server = _ChunkUploadServer(_partial(), *[MockResponse(HTTPStatus.SERVICE_UNAVAILABLE, 'x')] * 4)  # noqa: E501
+    with pytest.raises(RemoteError) as exc_info:
+        chunk_upload(server)
+
+    assert exc_info.value.cause == cause_for_status(HTTPStatus.SERVICE_UNAVAILABLE)
+    assert server.ranges == ['0-9', *['10-19'] * 4]
+    assert server.sleeps == [2, 5, 10]
+
+
+@pytest.mark.parametrize('failure', CUT_OFF_FAILURES)
+def test_upload_fails_when_cut_offs_persist(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        failure: MockResponse | Exception,
+) -> None:
+    """A chunk that keeps getting cut off shrinks to the smallest size, which then gets the
+    usual retries before the upload fails"""
+    server = _ChunkUploadServer(_partial(), *[failure] * 6)
+    with pytest.raises(RemoteError) as exc_info:
+        chunk_upload(server)
+
+    assert exc_info.value.cause == FailureCause.NETWORK  # not a refusal of the server
+    if isinstance(failure, MockResponse):
+        assert 'too slow' in str(exc_info.value)
+    assert server.ranges == ['0-9', '10-19', '10-14', *['10-13'] * 4]
+    assert server.sleeps == [2, 2, 2, 5, 10]
+
+
+@pytest.mark.parametrize(('failure', 'retried_range'), [
+    (requests.exceptions.ConnectionError('connection closed after the answer'), '20-24'),
+    # a cut off retry is smaller, so it is no longer the last chunk
+    (requests.exceptions.ReadTimeout('read timed out'), '20-23'),
+])
+def test_upload_done_when_retry_of_stored_last_chunk_gets_200(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        failure: Exception,
+        retried_range: str,
+) -> None:
+    """When the answer to the last chunk is lost after the server stored it, the server
+    answers the retry with a 200 as it holds the whole backup, which ends the upload"""
+    chunk_upload(server := _ChunkUploadServer(
+        _partial(),
+        _partial(),
+        failure,
+        MockResponse(HTTPStatus.OK, '{"success": true, "range": null, "upload_id": "abc", "msg": null}'),  # noqa: E501
+    ))
+    assert server.ranges == ['0-9', '10-19', '20-24', retried_range]
+    assert server.sleeps == [2]
+
+
+@pytest.mark.parametrize('response_text', [
+    '<html>Sign in to the network</html>',
+    '{"success": false}',
+    '{"error": "upload failed"}',
+])
+def test_upload_fails_on_200_not_from_nest(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+        response_text: str,
+) -> None:
+    """A 200 that does not say the backup is stored, such as a captive portal's page, fails
+    the upload instead of counting as a finished one"""
+    server = _ChunkUploadServer(MockResponse(HTTPStatus.OK, response_text))
+    with pytest.raises(RemoteError, match='unexpected answer') as exc_info:
+        chunk_upload(server)
+
+    assert exc_info.value.cause == FailureCause.BAD_DATA
+    assert server.ranges == ['0-9']
+
+
+def test_upload_resumes_when_upload_id_types_differ(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """The upload_id of a range mismatch is the same upload when only its json type differs"""
+    chunk_upload(server := _ChunkUploadServer(
+        _partial(upload_id='42'),
+        requests.exceptions.ConnectionError('connection dropped'),
+        MockResponse(
+            HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+            json.dumps({'error_code': 'range_mismatch', 'expected_start': 20, 'upload_id': 42}),
+        ),
+        DONE,
+    ))
+    assert server.ranges == ['0-9', '10-19', '10-19', '20-24']
+    assert server.upload_ids == [None, '42', '42', '42']
+
+
+def test_upload_keeps_immediate_retry_after_transient_failure(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """A refusal after a transient failure of the same chunk still gets its immediate retry"""
+    chunk_upload(server := _ChunkUploadServer(
+        _partial(),
+        MockResponse(HTTPStatus.BAD_GATEWAY, 'bad gateway'),
+        MockResponse(HTTPStatus.UNAUTHORIZED, '{"error": "nonce already used"}'),
+        _partial(),
+        DONE,
+    ))
+    assert server.ranges == ['0-9', '10-19', '10-19', '10-19', '20-24']
+    assert server.sleeps == [2]
+
+
+def test_upload_fails_when_connection_errors_persist(
+        chunk_upload: Callable[[_ChunkUploadServer], None],
+) -> None:
+    """A chunk that keeps failing to connect fails the upload at the same chunk size"""
+    server = _ChunkUploadServer(_partial(), *[requests.exceptions.ConnectionError('refused')] * 4)
+    with pytest.raises(RemoteError) as exc_info:
+        chunk_upload(server)
+
+    assert exc_info.value.cause == FailureCause.NETWORK
+    assert server.ranges == ['0-9', *['10-19'] * 4]
+    assert server.sleeps == [2, 5, 10]

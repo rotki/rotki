@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`-` Premium database backups no longer fail when one part of the upload is cut off by a slow or unstable connection. rotki now waits a few seconds and sends that part again, in smaller pieces if the connection is too slow to send it in time, continuing from what the rotki server already received, instead of failing the backup and starting over from the beginning on the next sync.
 * :bug:`-` The range slider under the dashboard net worth graph no longer collapses into a single handle in the middle when the selected period has no balance snapshots. It is hidden until the graph has two points to choose between.
 * :bug:`13820` Using rotki from more than one browser or device at the same time no longer makes balance and history refreshes in one of them come back empty or fail with "Task with id X not found". Each browser now only receives the results of the queries it started.
 * :bug:`-` The Back and Forward buttons now return to where you had scrolled on the previous page, including pages that load their content after opening, such as the profit and loss report checklist. Before, every page opened at the top.
