@@ -20,10 +20,10 @@ List which of these the scope can reach, and how to reach each one in the runnin
 | Long and extreme values | Long names, addresses, 18-decimal amounts, huge and tiny numbers, many rows, one row |
 | Disabled / premium-gated | The reason is visible (tooltip or text), not just a greyed control |
 | Privacy and scramble | Amounts hide everywhere, including tooltips, edit forms and exports. The app-bar eye cycles normal, semi-private and private (`PrivacyMode`); scramble is a separate setting that replaces every number with random values. Check which is on before reading numbers: scrambled totals look like a bug |
-| Sources finish at different times | Blockchain, exchanges, banks and manual balances load separately. Until every source has answered, nothing reads as final: no empty state, no 0 total, no "add a source" prompt because one source is done. Check with the first load timeline in `measure.md` |
+| Sources finish at different times | Blockchain, exchanges, banks and manual balances load separately, and some read in their own step (eth2 staking, exchanges never queried). Until every source has answered, nothing reads as final: no empty state, no 0 total, no "add a source" prompt because one source is done. The fix is not a longer skeleton: on a large profile waiting for the network took 76 s. Show what is already known (the cached total) muted and `aria-busy`, as `NetWorthHeadline.vue` does, and keep the skeleton only when nothing complete is known. Check with the first load timeline in `measure.md` |
 | Logged out and back in | State resets; nothing from the last session leaks or sticks |
 | Selection mode | Selection survives a refresh only for rows that still exist; it ends when the last row goes; a bulk action in flight shows busy and blocks a second run |
-| List changes under the user | After a delete, insert or refetch, every row key, selection and open menu still points at the same record |
+| List changes under the user | After a delete, insert or refetch, every row key, selection and open menu still points at the same record. A table sorted by a value that is still loading (balances, prices) holds its row order until the load ends and re-sorts once: use `useHeldRowOrder` (`modules/dashboard/use-held-row-order.ts`) |
 | Bulk action partly failed | A destructive bulk call that fails midway reloads the list, so rows already removed do not linger |
 | Next page / end of list | Infinite scroll or "load more" shows a busy row while fetching and a clear end, never a silent stall |
 | Reopen or tab switch | A drawer, tab or dialog that remounts its content (`v-if`, a changing `:key`) does not throw away cached data, typed search, or flash a skeleton each time |
@@ -146,8 +146,10 @@ everywhere.
   shown, stay long enough to read (roughly 300ms minimum) so it does not blink.
 - A refetch keeps existing data on screen; replacing it with a skeleton on every refresh is a
   finding. When a value would be misleading while it moves (a delta mid-recalculation), keep the
-  last value with an "updating" cue (dimmed, `aria-busy`) instead of a skeleton. A skeleton is
-  for when there is no previous value. If code comments defend the skeleton, report it as a
+  last value with an "updating" cue (dimmed, `aria-busy`) instead of a skeleton. The net worth
+  and its delta in `NetWorthHeadline.vue` are the reference: `text-rui-text-secondary` and
+  `aria-busy` while provisional, plain once settled. A skeleton is for when there is no previous
+  value. If code comments defend the skeleton, report it as a
   decision for the maintainer, not a fix.
 - A comparison with no baseline says so ("no earlier snapshot"); it does not render "0 %".
 - The control that started the work shows it is busy (`loading` prop) and blocks double submits;

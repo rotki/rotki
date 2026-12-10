@@ -33,7 +33,10 @@ and the composables that feed them before forming opinions.
    state from step 1, and measure with the snippets in
    [references/measure.md](references/measure.md). Check light and dark, privacy mode on, and at
    least two widths (a narrow window around 1024px and a wide one around 1600px). Throttle the
-   network or delay faked responses to see loading and transitions at human speed. A browser
+   network or delay faked responses to see loading and transitions at human speed. For a screen
+   that shows balances or long lists, also run it on a large profile (many chains, a hundred or
+   more assets) copied into the instance: a small seeded profile hides slow first loads and rows
+   reordering. Record the first load timeline from `measure.md` there. A browser
    pane or tab that is not visible never fires `requestAnimationFrame`, so transitions freeze
    mid-way and timings are wrong: judge motion only with the page on screen.
 4. **Fix in the right layer.** A problem in a `Rui*` component is fixed in
@@ -60,7 +63,8 @@ States checked: <list>, not checked: <list and why>
 Widths / themes: <what was looked at>
 
 ### Fixed
-- [severity] file:line. What was wrong, what changed, how it was verified.
+- [severity] file:line. What was wrong, what changed, how it was verified, and the measured
+  number before and after (contrast ratio, shift score, loader ms, seconds to the first number).
 
 ### Left open
 - [severity] file:line. What is wrong and why it is not fixed here (library fix, out of scope,
