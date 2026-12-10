@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`-` Debug logs no longer contain premium API keys, exchange and external service API keys, Monerium tokens or the password given when changing it. These are now redacted in logged requests and responses, as the login password already was.
 * :bug:`-` Hyperliquid transaction queries no longer try the discontinued Hyperscan (Blockscout) API. Etherscan is now the only Hyperliquid indexer, existing Hyperliquid indexer settings are migrated automatically, and Hyperliquid explorer links now open on HyperEVMScan (hyperevmscan.io).
 * :bug:`-` Newly detected NFTs now link to the block explorer for their contract address and for the transaction they were seen in. Before, both only offered a copy button.
 * :bug:`13818` Bybit EU (bybit.eu) accounts can now be connected by choosing the EEA region when adding or editing a Bybit API key.

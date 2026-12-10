@@ -1,4 +1,5 @@
 import dataclasses
+import logging
 import random
 import shutil
 import threading
@@ -1348,3 +1349,55 @@ def test_users_by_name_endpoint_errors(
         status_code=HTTPStatus.BAD_REQUEST,
     )
     assert rotki.user_is_logged_in is True
+
+
+def test_api_debug_log_redacts_secrets(
+        rotkehlchen_api_server: APIServer,
+        username: str,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Request bodies and responses carrying secrets are redacted in the debug api log"""
+    caplog.set_level(logging.DEBUG)
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    secrets = (
+        premium_key := VALID_PREMIUM_KEY,
+        premium_secret := VALID_PREMIUM_SECRET,
+        current_password := 'current-password-not-for-logs',
+        new_password := 'new-password-not-for-logs',
+        service_key := 'service-key-not-for-logs',
+    )
+    with patch.object(rotki, 'set_premium_credentials'):
+        assert_simple_ok_response(requests.patch(
+            api_url_for(rotkehlchen_api_server, 'usersbynameresource', name=username),
+            json={'premium_api_key': premium_key, 'premium_api_secret': premium_secret},
+        ))
+
+    assert_error_response(
+        response=requests.patch(
+            api_url_for(rotkehlchen_api_server, 'userpasswordchangeresource', name=username),
+            json={
+                'name': username,
+                'current_password': current_password,
+                'new_password': new_password,
+            },
+        ),
+        contained_in_msg='Provided current password is not correct',
+        status_code=HTTPStatus.UNAUTHORIZED,
+    )
+
+    # the add response and the get response both echo the key back, nested per service
+    assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'externalservicesresource'),
+        json={'services': [{'name': 'cryptocompare', 'api_key': service_key}]},
+    ))
+    assert assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'externalservicesresource'),
+    ))['cryptocompare'] == {'api_key': service_key}
+
+    assert "json_data={'premium_api_key': '[REDACTED]', 'premium_api_secret': '[REDACTED]'}" in caplog.text  # noqa: E501
+    assert "'current_password': '[REDACTED]'" in caplog.text
+    assert "'new_password': '[REDACTED]'" in caplog.text
+    assert "'services': [{'name': 'cryptocompare', 'api_key': '[REDACTED]'}]" in caplog.text
+    assert "'cryptocompare': {'api_key': '[REDACTED]'}" in caplog.text
+    for secret in secrets:
+        assert secret not in caplog.text
