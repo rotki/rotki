@@ -226,6 +226,24 @@ def _extract_error_msg(response: requests.Response) -> str:
     return response.text
 
 
+def _key_rejected_error(response: requests.Response) -> RemoteError:
+    """The error for a 401 from the rotki server at device check or registration.
+
+    The server rejected the API key, so the message gives its reason instead of the
+    generic "Failed to contact rotki server", which reads like a network problem. It stays
+    a RemoteError so the periodic premium check keeps retrying before it deactivates.
+    """
+    log.error(
+        'rotki server rejected the premium API key at %s with status %s and text %r',
+        response.url,
+        response.status_code,
+        response.text,
+    )
+    return RemoteError(
+        f'The rotki server rejected the premium API key: {_extract_error_msg(response)}',
+    )
+
+
 def _is_backup_size_limit_rejection(response: requests.Response) -> bool:
     """Whether the server refused an upload because the backup exceeds the tier's size. Nest
     answers that with the same 400 as other bad requests, so only the error_code tells."""
@@ -618,6 +636,8 @@ class Premium:
                 return None  # Device is already registered
             case HTTPStatus.FORBIDDEN:
                 raise PremiumAuthenticationError('Premium credentials not valid')
+            case HTTPStatus.UNAUTHORIZED:
+                raise _key_rejected_error(response)
             case HTTPStatus.NOT_FOUND:
                 # Device is not registered, try to register it
                 return self._register_new_device(device_id)
@@ -689,8 +709,8 @@ class Premium:
         """
         Register a new device at the rotki server using the provided id.
         May raise:
-        - RemoteError
-        - PremiumAuthenticationError: if the queried API returns a 401 error
+        - RemoteError: also when the server rejects the API key with a 401
+        - PremiumPermissionError: if the device limit is exceeded
         """
         log.debug(f'Registering new device {device_id}')
         if (
@@ -740,6 +760,9 @@ class Premium:
             except (KeyError, JSONDecodeError):
                 error_msg = response.text
             raise PremiumPermissionError(error_msg)
+
+        if response.status_code == HTTPStatus.UNAUTHORIZED:
+            raise _key_rejected_error(response)
 
         check_response_status_code(response=response, status_codes=[HTTPStatus.CREATED])
 
