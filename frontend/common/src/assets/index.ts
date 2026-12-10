@@ -91,8 +91,9 @@ export function getAddressFromEvmIdentifier(identifier?: string): string {
   return identifier.split(':')[2] ?? '';
 }
 
+/** Reads the chain id of an EVM identifier, including an erc721 one that carries an nft id. */
 export function getChainIdFromEvmIdentifier(identifier?: string): number | undefined {
-  if (!identifier || !isEvmIdentifier(identifier))
+  if (!identifier || !(isEvmIdentifier(identifier) || isEvmIdentifierWithNftId(identifier)))
     return undefined;
 
   const chainId = Number.parseInt(identifier.split(':')[1].split('/')[0]);

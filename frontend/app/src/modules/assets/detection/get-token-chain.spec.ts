@@ -46,6 +46,30 @@ describe('getTokenChain', () => {
     expect(chain).toBe('ethereum');
   });
 
+  it('should resolve the evm chain name from an erc721 identifier that carries an nft id', () => {
+    const chain = getTokenChain(
+      {
+        tokenIdentifier: 'eip155:1/erc721:0x73cD8626b3cD47B009E68380720CFE6679A3Ec3D/290',
+        tokenKind: NewDetectedTokenKind.EVM,
+      },
+      allEvmChains,
+    );
+
+    expect(chain).toBe('ethereum');
+  });
+
+  it('should fall back to the token kind when the nft id is not numeric', () => {
+    const chain = getTokenChain(
+      {
+        tokenIdentifier: 'eip155:1/erc721:0x73cD8626b3cD47B009E68380720CFE6679A3Ec3D/abc',
+        tokenKind: NewDetectedTokenKind.EVM,
+      },
+      allEvmChains,
+    );
+
+    expect(chain).toBe(NewDetectedTokenKind.EVM);
+  });
+
   it('should fall back to the token kind when the chain id is not in the supported chains list', () => {
     const chain = getTokenChain(
       {
