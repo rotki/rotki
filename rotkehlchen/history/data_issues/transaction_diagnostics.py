@@ -73,6 +73,7 @@ from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.settings import DBSettings
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import ChainID, ChecksumEvmAddress, EvmTransaction, TimestampMS
@@ -528,25 +529,37 @@ def explain_bridge_match(database: DBHandler, event_identifier: int) -> dict[str
     }
 
 
-def _movement_link_state(database: DBHandler, event_identifier: int) -> dict[str, Any]:
+def _movement_link_state_and_excluded_ids(
+        cursor: DBCursor,
+        event_identifier: int,
+) -> tuple[dict[str, Any], set[int]]:
+    """Read link/ignore state for ``event_identifier`` and all already-matched IDs in one scan."""
     link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
-    with database.conn.read_ctx() as cursor:
-        linked_ids = sorted({
-            int(right_id if left_id == event_identifier else left_id)
-            for left_id, right_id in cursor.execute(
-                'SELECT left_event_id, right_event_id FROM history_event_links '
-                'WHERE link_type = ? AND (left_event_id = ? OR right_event_id = ?)',
-                (link_type, event_identifier, event_identifier),
-            )
-        })
-        ignored = cursor.execute(
-            'SELECT 1 FROM history_event_link_ignores WHERE event_id = ? AND link_type = ?',
-            (event_identifier, link_type),
-        ).fetchone() is not None
-    return {
-        'linked_event_identifiers': linked_ids,
-        'ignored': ignored,
-    }
+    linked_ids: set[int] = set()
+    excluded_ids: set[int] = set()
+    for left_id, right_id in cursor.execute(
+        'SELECT left_event_id, right_event_id FROM history_event_links WHERE link_type = ?',
+        (link_type,),
+    ):
+        left, right = int(left_id), int(right_id)
+        excluded_ids.add(left)
+        excluded_ids.add(right)
+        if left == event_identifier:
+            linked_ids.add(right)
+        elif right == event_identifier:
+            linked_ids.add(left)
+    excluded_ids.discard(event_identifier)
+    ignored = cursor.execute(
+        'SELECT 1 FROM history_event_link_ignores WHERE event_id = ? AND link_type = ?',
+        (event_identifier, link_type),
+    ).fetchone() is not None
+    return (
+        {
+            'linked_event_identifiers': sorted(linked_ids),
+            'ignored': ignored,
+        },
+        excluded_ids,
+    )
 
 
 def is_exchange_transfer_anchor(event: HistoryBaseEntry) -> bool:
@@ -599,77 +612,94 @@ def explain_exchange_transfer_match(
 
     Returns None when the event does not exist or is not an exchange deposit/withdrawal movement.
     """
+    settings = CachedSettings().get_settings()
     events_db = DBHistoryEvents(database)
-    with database.conn.read_ctx() as cursor:
+    with database.conn.read_snapshot_ctx() as cursor:
         found = events_db.get_history_events_internal(
             cursor=cursor,
             filter_query=HistoryEventFilterQuery.make(identifiers=[event_identifier]),
         )
-    if len(found) != 1 or not is_exchange_transfer_anchor(found[0]):
-        return None
+        if len(found) != 1 or not is_exchange_transfer_anchor(found[0]):
+            return None
 
-    movement = found[0]
-    assert isinstance(movement, AssetMovement)
-    settings = CachedSettings().get_settings()
-    is_deposit = movement.event_subtype == HistoryEventSubType.RECEIVE
-    fee_event = next(
-        (
-            event for event in get_group_events(database, movement.group_identifier)
-            if isinstance(event, AssetMovement) and event.event_subtype == HistoryEventSubType.FEE
-        ),
-        None,
-    )
-    window = _get_movement_match_window(
-        asset_movement=movement,
-        default_match_window=settings.asset_movement_time_range,
-    )
-    in_from, in_to = _get_movement_timestamp_range_ms(
-        asset_movement=movement,
-        time_range_seconds=window,
-    )
-    near_from, near_to = _get_movement_timestamp_range_ms(
-        asset_movement=movement,
-        time_range_seconds=window * NEAR_MISS_WINDOW_FACTOR,
-    )
-    assets_in_collection = _get_assets_in_collection(
-        asset_movement=movement,
-        assets_in_collection_cache={},
-    )
-    expected_amounts = _get_expected_amounts(
-        asset_movement=movement,
-        is_deposit=is_deposit,
-        fee_event=fee_event,
-    )
-    link_state = _movement_link_state(database=database, event_identifier=event_identifier)
-    with database.conn.read_ctx() as cursor:
-        excluded_ids = get_already_matched_event_ids(
+        movement = found[0]
+        assert isinstance(movement, AssetMovement)
+        is_deposit = movement.event_subtype == HistoryEventSubType.RECEIVE
+        group_events = events_db.get_history_events_internal(
             cursor=cursor,
-            link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+            filter_query=HistoryEventFilterQuery.make(
+                group_identifiers=[movement.group_identifier],
+                order_by_rules=[('sequence_index', True)],
+            ),
         )
-        excluded_ids.discard(event_identifier)
+        group_fee_events = [
+            event for event in group_events
+            if isinstance(event, AssetMovement) and event.event_subtype == HistoryEventSubType.FEE
+        ]
+        fee_event = group_fee_events[0] if len(group_fee_events) != 0 else None
+        self_event_ids = {
+            event_identifier,
+            *(event.identifier for event in group_fee_events if event.identifier is not None),
+        }
+        window = _get_movement_match_window(
+            asset_movement=movement,
+            default_match_window=settings.asset_movement_time_range,
+        )
+        in_from, in_to = _get_movement_timestamp_range_ms(
+            asset_movement=movement,
+            time_range_seconds=window,
+        )
+        near_from, near_to = _get_movement_timestamp_range_ms(
+            asset_movement=movement,
+            time_range_seconds=window * NEAR_MISS_WINDOW_FACTOR,
+        )
+        assets_in_collection = _get_assets_in_collection(
+            asset_movement=movement,
+            assets_in_collection_cache={},
+        )
+        expected_amounts = _get_expected_amounts(
+            asset_movement=movement,
+            is_deposit=is_deposit,
+            fee_event=fee_event,
+        )
+        link_state, excluded_ids = _movement_link_state_and_excluded_ids(
+            cursor=cursor,
+            event_identifier=event_identifier,
+        )
         blockchain_accounts = database.get_blockchain_accounts(cursor)
         pool = _query_asset_movement_candidates(
             events_db=events_db,
             cursor=cursor,
             asset_timestamp_ranges=[(assets_in_collection, near_from, near_to)],
         )
-        in_window_pool = [
-            candidate for candidate in pool
-            if candidate.identifier != event_identifier and in_from <= candidate.timestamp <= in_to
-        ]
-        matched = find_asset_movement_matches(
-            events_db=events_db,
-            asset_movement=movement,
-            is_deposit=is_deposit,
-            fee_event=fee_event,
-            match_window=window,
-            cursor=cursor,
-            assets_in_collection=assets_in_collection,
-            blockchain_accounts=blockchain_accounts,
-            already_matched_event_ids=excluded_ids,
-            tolerance=settings.asset_movement_amount_tolerance,
-            preloaded_possible_matches=in_window_pool,
-        )
+        is_auto_ignored = _should_auto_ignore_movement(asset_movement=movement)
+        if (
+            len(link_state['linked_event_identifiers']) != 0 or
+            link_state['ignored'] or
+            is_auto_ignored
+        ):
+            matched: list[HistoryBaseEntry] = []
+        else:
+            in_window_pool = [
+                candidate for candidate in pool
+                if (
+                    candidate.identifier not in self_event_ids and
+                    in_from <= candidate.timestamp <= in_to
+                )
+            ]
+            matched = find_asset_movement_matches(
+                events_db=events_db,
+                asset_movement=movement,
+                is_deposit=is_deposit,
+                fee_event=fee_event,
+                match_window=window,
+                cursor=cursor,
+                assets_in_collection=assets_in_collection,
+                blockchain_accounts=blockchain_accounts,
+                already_matched_event_ids=excluded_ids,
+                tolerance=settings.asset_movement_amount_tolerance,
+                preloaded_possible_matches=in_window_pool,
+            )
         processing_state = get_processing_state(cursor=cursor, database=database)
 
     matched_ids = {event.identifier for event in matched if event.identifier is not None}
@@ -677,7 +707,7 @@ def explain_exchange_transfer_match(
     rejection_counts: defaultdict[str, int] = defaultdict(int)
     eligible_count = 0
     for candidate in pool:
-        if candidate.identifier == event_identifier:
+        if candidate.identifier in self_event_ids:
             continue
         rejection = classify_movement_candidate(
             asset_movement=movement,
@@ -710,7 +740,7 @@ def explain_exchange_transfer_match(
         conclusion = 'already_linked'
     elif link_state['ignored']:
         conclusion = 'ignored'
-    elif _should_auto_ignore_movement(asset_movement=movement):
+    elif is_auto_ignored:
         conclusion = 'auto_ignored'
     elif len(matched) == 1:
         conclusion = 'unique_eligible_candidate'
@@ -726,6 +756,8 @@ def explain_exchange_transfer_match(
         abs(x['seconds_from_anchor']),
     ))
     extra_data = movement.extra_data or {}
+    tx_ref = extra_data.get('transaction_id') or extra_data.get('reference')
+    address = extra_data.get('address')
     return {
         'movement_event': serialize_event_summary(movement),
         'direction': 'deposit' if is_deposit else 'withdrawal',
@@ -734,8 +766,8 @@ def explain_exchange_transfer_match(
             'amount': str(fee_event.amount),
         },
         'metadata': {
-            'tx_ref': extra_data.get('transaction_id'),
-            'address': extra_data.get('address'),
+            'tx_ref': tx_ref if isinstance(tx_ref, str) and tx_ref != '' else None,
+            'address': address if isinstance(address, str) and address != '' else None,
         },
         'processing': processing_state,
         'link_state': link_state,

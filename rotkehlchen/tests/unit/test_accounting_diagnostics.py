@@ -1493,7 +1493,9 @@ def test_explain_exchange_transfer_match_reports_candidates_and_rejections(
 
     by_id = {entry['event_identifier']: entry for entry in result['candidates']}
     assert gas_fee_id not in by_id  # noisy gas fees are omitted from candidates
+    assert fee_id not in by_id  # anchor movement's own fee row is not a counterpart candidate
     assert result['rejection_counts']['gas_fee'] == 1
+    assert result['rejection_counts']['same_location'] == 2
     assert by_id[eligible_id]['rejection'] is None
     assert by_id[eligible_id]['eligible_for_auto_match'] is True
     assert by_id[eligible_id]['amount_difference'] == '0'
@@ -1522,7 +1524,100 @@ def test_explain_exchange_transfer_match_reports_candidates_and_rejections(
     linked_result = explain_exchange_transfer_match(database, deposit_id)
     assert linked_result is not None
     assert linked_result['conclusion'] == 'already_linked'
+    assert linked_result['auto_match_candidate_ids'] == []
     assert linked_result['link_state'] == {
         'linked_event_identifiers': [eligible_id],
         'ignored': False,
     }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
+def test_explain_exchange_transfer_match_ineligible_anchors_and_reference_metadata(
+        database: DBHandler,
+) -> None:
+    """Linked, ignored, and auto-ignored anchors report no auto-match candidates even when
+    an eligible event sits in the window, and metadata.tx_ref falls back to extra_data.reference.
+    """
+    anchor_ts = 1_700_000_000_000
+    linked_dep = AssetMovement(
+        group_identifier='kraken_linked',
+        timestamp=TimestampMS(anchor_ts),
+        location=LOCATION_KRAKEN,
+        location_label='kraken_main',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal('2'),
+    )
+    linked_partner = _event(anchor_ts - 60_000, HistoryEventType.SPEND, '2')
+    extra_unlinked = _event(anchor_ts - 120_000, HistoryEventType.SPEND, '2')
+
+    ignored_dep = AssetMovement(
+        group_identifier='kraken_ignored',
+        timestamp=TimestampMS(anchor_ts + 500_000_000),
+        location=LOCATION_KRAKEN,
+        location_label='kraken_main',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal('3'),
+    )
+    ignored_candidate = _event(anchor_ts + 500_000_000 - 60_000, HistoryEventType.SPEND, '3')
+
+    auto_ignored_dep = AssetMovement(
+        group_identifier='kraken_tron',
+        timestamp=TimestampMS(anchor_ts + 1_000_000_000),
+        location=LOCATION_KRAKEN,
+        location_label='kraken_main',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal('4'),
+        extra_data={'blockchain': 'tron', 'reference': 'kraken-ref-123'},
+    )
+    auto_ignored_candidate = _event(
+        anchor_ts + 1_000_000_000 - 60_000,
+        HistoryEventType.SPEND,
+        '4',
+    )
+
+    (
+        linked_dep_id,
+        linked_partner_id,
+        extra_unlinked_id,
+        ignored_dep_id,
+        ignored_candidate_id,
+        auto_ignored_dep_id,
+        auto_ignored_candidate_id,
+    ) = _add(database, [
+        linked_dep,
+        linked_partner,
+        extra_unlinked,
+        ignored_dep,
+        ignored_candidate,
+        auto_ignored_dep,
+        auto_ignored_candidate,
+    ])
+    link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO history_event_links (left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (linked_dep_id, linked_partner_id, link_type),
+        )
+        write_cursor.execute(
+            'INSERT INTO history_event_link_ignores (event_id, link_type) VALUES (?, ?)',
+            (ignored_dep_id, link_type),
+        )
+
+    for anchor_id, expected_conclusion, candidate_id in (
+        (linked_dep_id, 'already_linked', extra_unlinked_id),
+        (ignored_dep_id, 'ignored', ignored_candidate_id),
+        (auto_ignored_dep_id, 'auto_ignored', auto_ignored_candidate_id),
+    ):
+        result = explain_exchange_transfer_match(database, anchor_id)
+        assert result is not None
+        assert result['conclusion'] == expected_conclusion
+        assert result['auto_match_candidate_ids'] == []
+        by_id = {entry['event_identifier']: entry for entry in result['candidates']}
+        assert by_id[candidate_id]['rejection'] is None
+        assert by_id[candidate_id]['eligible_for_auto_match'] is False
+        if anchor_id == auto_ignored_dep_id:
+            assert result['metadata'] == {'tx_ref': 'kraken-ref-123', 'address': None}
