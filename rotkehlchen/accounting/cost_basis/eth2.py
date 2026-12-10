@@ -245,7 +245,7 @@ class Eth2StakingCostBasis:
                 self._prebuffered_request_ids.add(event.identifier)
         return True
 
-    def handle_informational_event(self, event: HistoryBaseEntry) -> bool:
+    def handle_informational_event(self, event: HistoryBaseEntry, *, is_stale: bool) -> bool:
         """Handle ETH2 informational events (consolidations and EIP-7002 withdrawal requests)."""
         if not (
             isinstance(event, OnchainEvent) and
@@ -265,6 +265,7 @@ class Eth2StakingCostBasis:
                 event=event,
                 source_validator=source_validator,
                 target_validator=target_validator,
+                is_stale=is_stale,
             )
             return True
 
@@ -299,6 +300,8 @@ class Eth2StakingCostBasis:
             event: HistoryBaseEntry,
             source_validator: int,
             target_validator: int,
+            *,
+            is_stale: bool,
     ) -> None:
         """Transfer staked principal and lots from a consolidated source validator to target."""
         self._consolidated_sources.add(source_validator)
@@ -337,6 +340,8 @@ class Eth2StakingCostBasis:
                 event=event,
             )
             self._host.lots.add_acb_sources(target_bucket, acb_sources)
+            if not is_stale:
+                return
             transferred_basis = sum(
                 (entry.amount * entry.basis_per_unit for entry in moved),
                 start=ZERO,

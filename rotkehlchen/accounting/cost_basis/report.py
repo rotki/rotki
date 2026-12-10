@@ -172,7 +172,8 @@ _FULL_COST_BASIS_COLUMNS: Final = (
     'cost_basis.basis_removed, cost_basis.is_taxable, cost_basis.method, '
     'chain_events_info.tx_ref, history_events.extra_data, history_events.notes, cost_basis.id, '
     'eth_staking_events_info.validator_index, chain_events_info.address, '
-    'eth_staking_events_info.is_exit_or_blocknumber'
+    'eth_staking_events_info.is_exit_or_blocknumber, history_events.location_label, '
+    'history_events.asset'
 )
 _SUMMARY_COST_BASIS_COLUMNS: Final = (
     'cost_basis.event_identifier, cost_basis.location, '
@@ -240,6 +241,8 @@ class CostBasisEventRow(NamedTuple):
     validator_index: int | None = None
     address: str | None = None
     is_exit_or_blocknumber: int | None = None
+    event_location_label: str | None = None
+    event_asset_id: str | None = None
 
 
 def _extract_int_field(entry: Mapping[str, Any], key: str) -> int | None:
@@ -528,6 +531,8 @@ def iter_cost_basis_event_rows(
             validator_index=raw[27],
             address=raw[28],
             is_exit_or_blocknumber=raw[29],
+            event_location_label=raw[30],
+            event_asset_id=raw[31],
         )
 
 

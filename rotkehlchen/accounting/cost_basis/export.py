@@ -420,23 +420,32 @@ class _ExportContext:
     explorers: Mapping[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str]
     lot_acquisitions: Mapping[str, _LotAcquisitionInfo]
     open_event_issues: Mapping[int, str]
+    raw_symbol_cache: dict[str, str] = field(default_factory=dict)
     symbol_cache: dict[str, str] = field(default_factory=dict)
     fiat_cache: dict[str, bool] = field(default_factory=dict)
     account_label_cache: dict[tuple[str, str], str] = field(default_factory=dict)
     location_path_cache: dict[LocationIdentifier, str] = field(default_factory=dict)
 
+    def resolve_raw_asset_symbol(self, asset_id: str) -> str:
+        """Resolve unsanitized asset symbol and populate `fiat_cache` in one `Asset` lookup."""
+        if (symbol := self.raw_symbol_cache.get(asset_id)) is not None:
+            return symbol
+        try:
+            asset = Asset(asset_id)
+            symbol, is_fiat = asset.symbol_or_name(), asset.is_fiat()
+        except UnknownAsset:
+            symbol, is_fiat = asset_id, False
+        self.raw_symbol_cache[asset_id] = symbol
+        self.fiat_cache[asset_id] = is_fiat
+        return symbol
+
     def resolve_asset_symbol(self, asset_id: str) -> str:
         """Resolve CSV-sanitized asset symbol and populate `fiat_cache` in one `Asset` lookup."""
         if (symbol := self.symbol_cache.get(asset_id)) is not None:
             return symbol
-        try:
-            asset = Asset(asset_id)
-            symbol, is_fiat = _sanitize_csv_text(asset.symbol_or_name()), asset.is_fiat()
-        except UnknownAsset:
-            symbol, is_fiat = _sanitize_csv_text(asset_id), False
-        self.symbol_cache[asset_id] = symbol
-        self.fiat_cache[asset_id] = is_fiat
-        return symbol
+        sanitized = _sanitize_csv_text(self.resolve_raw_asset_symbol(asset_id))
+        self.symbol_cache[asset_id] = sanitized
+        return sanitized
 
     def resolve_location_path(self, location_id: LocationIdentifier) -> str:
         """Resolve CSV-sanitized display path for `location_id`."""
@@ -542,16 +551,17 @@ class _ExportContext:
         )
         notes = row.notes
         if notes is None:
+            note_asset_id = row.event_asset_id if row.event_asset_id is not None else row.asset_id
             notes = resolve_auto_notes(
                 entry_type_value=row.entry_type.serialize_for_db(),
                 event_type=row.event_type,
                 event_subtype=row.event_subtype,
                 counterparty=row.counterparty,
                 location=location_id,
-                location_label=row.location_label,
+                location_label=row.event_location_label,
                 address=row.address,
-                asset_id=row.asset_id,
-                symbol=asset_symbol,
+                asset_id=note_asset_id,
+                symbol=self.resolve_raw_asset_symbol(note_asset_id),
                 amount=row.amount,
                 validator_index=row.validator_index,
                 is_exit_or_blocknumber=row.is_exit_or_blocknumber,

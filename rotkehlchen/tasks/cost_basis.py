@@ -1586,16 +1586,16 @@ class _CostBasisPass:
             self._skipped_event_ids.remove(event.identifier)
             return
 
+        is_stale = self.from_ts is None or event.timestamp >= self.from_ts
         if (
             event.asset.identifier not in self.ignored_asset_ids and
-            self.eth2.handle_informational_event(event)
+            self.eth2.handle_informational_event(event, is_stale=is_stale)
         ):
             return
 
         if event.amount == ZERO:
             return
 
-        is_stale = self.from_ts is None or event.timestamp >= self.from_ts
         if (
             pending_transfer := self._pending_basis_transfers.pop(event.identifier, None)
         ) is not None:

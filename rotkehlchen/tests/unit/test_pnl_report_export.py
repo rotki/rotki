@@ -37,13 +37,14 @@ from rotkehlchen.api.v1.schemas import (
     PnlReportSummarySchema,
     RealizedPnlSchema,
 )
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_KFEE, A_USD
+from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_KFEE, A_USD, A_USDC
 from rotkehlchen.constants.timing import DAY_IN_SECONDS as DAY
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
@@ -64,6 +65,7 @@ from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
+from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN
 from rotkehlchen.tasks.cost_basis import process_cost_basis
@@ -3137,3 +3139,222 @@ def test_auto_notes_include_asset_symbol_and_avoid_correlated_sql_subqueries(
     with database.conn.read_ctx() as cursor:
         plan_lines = [str(row[3]) for row in cursor.execute(f'EXPLAIN QUERY PLAN {sql}', bindings)]
     assert not any('CORRELATED SCALAR SUBQUERY' in line for line in plan_lines)
+
+
+def test_eth2_consolidation_incremental_replay_preserves_pre_from_ts_row_ids(
+        database: DBHandler,
+) -> None:
+    """Incremental replay across a prior ETH2 consolidation rebuilds validator lots without
+    rewriting pre-`from_ts` consolidation rows in `event_cost_basis`."""
+    _setup_eth2_validator(database, validator_index=10)
+    with database.user_write() as write_cursor:
+        DBEth2(database).add_or_update_validators(
+            write_cursor=write_cursor,
+            validators=[ValidatorDetails(
+                validator_index=20,
+                public_key=Eth2PubKey(f'0x{20:096x}'),
+                validator_type=ValidatorType.ACCUMULATING,
+                ownership_proportion=FVal(1),
+                withdrawal_address=TEST_ADDR1,
+                activation_timestamp=Timestamp(JAN_01_2024 - 10_000),
+            )],
+        )
+
+    t1 = Timestamp(JAN_10_2024 - 100)
+    t2 = JAN_10_2024
+    t3 = Timestamp(JAN_10_2024 + DAY)
+    t4 = Timestamp(JAN_10_2024 + 2 * DAY)
+    t5 = FEB_15_2024
+    _recv_id, _dep_id, consol_id, exit_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(t1, HistoryEventType.RECEIVE, amount='32'),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=10,
+                sequence_index=0,
+                timestamp=TimestampMS(t2 * 1000),
+                amount=FVal('32'),
+                depositor=TEST_ADDR1,
+            ),
+            EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(t3 * 1000),
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+                event_type=HistoryEventType.INFORMATIONAL,
+                event_subtype=HistoryEventSubType.CONSOLIDATE,
+                asset=A_ETH,
+                amount=ZERO,
+                counterparty=CPT_ETH2,
+                extra_data={'source_validator_index': 10, 'target_validator_index': 20},
+            ),
+            EthWithdrawalEvent(
+                validator_index=20,
+                timestamp=TimestampMS(t5 * 1000),
+                amount=FVal('32'),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=True,
+            ),
+        ],
+        price_map={(A_ETH, t1): '1000', (A_ETH, t2): '1000', (A_ETH, t5): '2000'},
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+    with database.conn.read_ctx() as cursor:
+        before_consol = cursor.execute(
+            'SELECT id, direction, location_label, basis_removed, lot_created_id '
+            'FROM event_cost_basis WHERE event_identifier = ? ORDER BY id',
+            (consol_id,),
+        ).fetchall()
+    assert len(before_consol) == 2
+
+    # Insert an event at t4 (between consolidation t3 and checkpoint t5) to force incremental
+    # replay across t3 with `is_stale=False`.
+    dbevents = DBHistoryEvents(database)
+    mid_buy = make_evm_event(t4, HistoryEventType.RECEIVE, amount='1')
+    with database.user_write() as write_cursor:
+        dbevents.add_history_event(write_cursor=write_cursor, event=mid_buy)
+    run_cost_basis(
+        database=database,
+        events=[],
+        price_map={(A_ETH, t1): '1000', (A_ETH, t2): '1000', (A_ETH, t4): '1500', (A_ETH, t5): '2000'},  # noqa: E501
+        main_currency=A_USD,
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+
+    with database.conn.read_ctx() as cursor:
+        after_consol = cursor.execute(
+            'SELECT id, direction, location_label, basis_removed, lot_created_id '
+            'FROM event_cost_basis WHERE event_identifier = ? ORDER BY id',
+            (consol_id,),
+        ).fetchall()
+        exit_recv = cursor.execute(
+            "SELECT basis_per_unit FROM event_cost_basis WHERE event_identifier = ? AND direction = 'receive'",  # noqa: E501
+            (exit_id,),
+        ).fetchone()
+    assert after_consol == before_consol
+    assert exit_recv is not None and FVal(exit_recv[0]) == FVal('1000')
+
+
+def test_auto_notes_use_history_event_fields_and_raw_symbol(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """`resolve_auto_notes` uses original `history_events` fields (`location_label`, `asset`) and
+    unsanitized asset symbols rather than `cost_basis` bucket overrides or CSV-escaped symbols."""
+    add_accounting_rule(database, HistoryEventType.TRADE, HistoryEventSubType.SPEND)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR1),
+                BlockchainAccountData(chain=SupportedBlockchain.ETHEREUM, address=TEST_ADDR2),
+            ],
+        )
+
+    usdc_buy = make_evm_event(
+        JAN_10_2024, HistoryEventType.RECEIVE, amount='100', asset=A_USDC,
+    )
+    usdc_transfer = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=TimestampMS((JAN_10_2024 + DAY) * 1000),
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        address=TEST_ADDR2,
+        event_type=HistoryEventType.TRANSFER,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_USDC,
+        amount=FVal('50'),
+        counterparty=None,
+        notes=None,
+    )
+    swapped_old = Asset('AERO')
+    swapped_new = Asset('AM')
+    swapped_out = SwapEvent(
+        group_identifier='swapped',
+        sequence_index=0,
+        timestamp=TimestampMS((JAN_10_2024 + 2 * DAY) * 1000),
+        location=LOCATION_KRAKEN,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=swapped_old,
+        amount=FVal('10'),
+        location_label=None,
+        notes=None,
+    )
+    swapped_in = SwapEvent(
+        group_identifier='swapped',
+        sequence_index=1,
+        timestamp=TimestampMS((JAN_10_2024 + 2 * DAY) * 1000),
+        location=LOCATION_KRAKEN,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_USD,
+        amount=FVal('10'),
+        location_label=None,
+        notes=None,
+    )
+    formula_swap_out = SwapEvent(
+        group_identifier='fswap',
+        sequence_index=0,
+        timestamp=TimestampMS(FEB_15_2024 * 1000),
+        location=LOCATION_KRAKEN,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_BTC,
+        amount=FVal('10'),
+        location_label=None,
+        notes=None,
+    )
+    formula_swap_in = SwapEvent(
+        group_identifier='fswap',
+        sequence_index=1,
+        timestamp=TimestampMS(FEB_15_2024 * 1000),
+        location=LOCATION_KRAKEN,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_USD,
+        amount=FVal('20'),
+        location_label=None,
+        notes=None,
+    )
+    _buy_id, xfer_id, swapped_out_id, _swapped_in_id, swap_out_id, _swap_in_id = _run_usd_cost_basis(  # noqa: E501
+        database=database,
+        events=[
+            usdc_buy, usdc_transfer, swapped_out, swapped_in, formula_swap_out, formula_swap_in,
+        ],
+        price_map={
+            (A_USDC, JAN_10_2024): '1',
+            (swapped_old, Timestamp(JAN_10_2024 + 2 * DAY)): '1',
+            (swapped_new, Timestamp(JAN_10_2024 + 2 * DAY)): '1',
+            (A_BTC, FEB_15_2024): '2',
+        },
+    )
+
+    orig_symbol_or_name = Asset.symbol_or_name
+
+    def _patched_symbol_or_name(self: Asset) -> str:
+        return '=EVIL' if self == A_BTC else orig_symbol_or_name(self)
+
+    with patch.object(Asset, 'symbol_or_name', _patched_symbol_or_name):
+        parsed = _export_and_parse(
+            database,
+            tmp_path,
+            {PnlExportFile.ACQUISITIONS_AND_TRANSFERS, PnlExportFile.PNL_EVENTS},
+        )
+    _, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+    _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
+
+    xfer_rows = [r for r in acq_rows if r['event_id'] == str(xfer_id)]
+    assert len(xfer_rows) == 2
+    expected_xfer_note = usdc_transfer.auto_notes()
+    assert expected_xfer_note == f'Transfer 50 USDC from {TEST_ADDR1} to {TEST_ADDR2}'
+    assert {r['direction'] for r in xfer_rows} == {'spend', 'receive'}
+    for xfer_row in xfer_rows:
+        assert xfer_row['notes'] == expected_xfer_note
+
+    swapped_row = next(r for r in pnl_rows if r['event_id'] == str(swapped_out_id))
+    assert swapped_row['asset_id'] == swapped_new.identifier
+    assert swapped_row['notes'] == swapped_out.auto_notes() == 'Swap 10 AERO in Kraken'
+
+    swap_row = next(r for r in pnl_rows if r['event_id'] == str(swap_out_id))
+    assert swap_row['asset_symbol'] == "'=EVIL"
+    assert swap_row['notes'] == 'Swap 10 =EVIL in Kraken'
