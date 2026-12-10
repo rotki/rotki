@@ -137,7 +137,6 @@ from rotkehlchen.api.v1.schemas import (
     HistoricalPerAssetBalanceSchema,
     HistoricalPriceDeleteSchema,
     HistoricalPricesPerAssetSchema,
-    HistoryEventFilterSchema,
     HistoryEventSchema,
     HistoryEventsDeletionSchema,
     HistoryProcessingExportSchema,
@@ -181,6 +180,8 @@ from rotkehlchen.api.v1.schemas import (
     OptionalAddressesWithBlockchainsListSchema,
     PatchFrontendSettingsSchema,
     PendingTransactionDecodingSchema,
+    PnlReportExportSchema,
+    PnlReportSummarySchema,
     QueriedAddressesSchema,
     QueryAddressbookSchema,
     QueryCalendarSchema,
@@ -308,6 +309,7 @@ if TYPE_CHECKING:
     from werkzeug.datastructures import FileStorage
 
     from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy
+    from rotkehlchen.accounting.cost_basis.report import PnlExportFile
     from rotkehlchen.api.rest import RestAPI
     from rotkehlchen.assets.asset import (
         Asset,
@@ -3624,12 +3626,30 @@ class RealizedPnlResource(BaseMethodView):
 
 
 class PnlReportSummaryResource(BaseMethodView):
-    post_schema = HistoryEventFilterSchema()
+    post_schema = PnlReportSummarySchema()
 
     @require_loggedin_user()
     @use_kwargs(post_schema, location='json')
     def post(self, filter_query: HistoryBaseEntryFilterQuery) -> Response:
         return self.rest_api.get_pnl_report_summary(filter_query=filter_query)
+
+
+class PnlReportExportResource(BaseMethodView):
+    post_schema = PnlReportExportSchema()
+
+    @require_loggedin_user()
+    @use_kwargs(post_schema, location='json')
+    def post(
+            self,
+            filter_query: HistoryBaseEntryFilterQuery,
+            files: set[PnlExportFile],
+            directory_path: Path | None,
+    ) -> Response:
+        return self.rest_api.export_pnl_report(
+            filter_query=filter_query,
+            files=files,
+            directory_path=directory_path,
+        )
 
 
 class EventsCostBasisResource(BaseMethodView):

@@ -559,12 +559,12 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
     expected_summary_rows = sum(
         len(summary['breakdowns'][k])
         for k in ('by_category', 'by_asset', 'by_location', 'by_month')
-    ) + 1
+    ) + 1  # grand_total
     assert summary['export_counts']['summary'] == expected_summary_rows
     assert summary['export_counts']['rules_and_settings'] == (
         RULES_AND_SETTINGS_STATIC_ROWS + len(summary['applied_rules'])
     )
-    assert len(DEFAULT_PNL_EXPORT_FILES) == 4
+    assert len(DEFAULT_PNL_EXPORT_FILES) == 5
 
 
 def test_summary_rule_attribution(database: DBHandler) -> None:
@@ -4666,7 +4666,7 @@ def test_summary_unpaired_spend_under_expense_swap_rule_excludes_lot_disposals(
     report_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB)
     summary = query_pnl_report_summary(database, report_filter)
     assert_preloaded_parity(database, report_filter, summary)
-    assert summary['totals']['proceeds'] == '100'
+    assert summary['totals']['proceeds'] == '0'
     assert summary['totals']['taxable_pnl'] == '-100'
     assert summary['export_counts']['lot_disposals'] == 0
 
@@ -5762,5 +5762,5 @@ def test_summary_out_of_range_timestamps_use_fallback_month_key(database: DBHand
         sum(
             len(summary['breakdowns'][k])
             for k in ('by_category', 'by_asset', 'by_location', 'by_month')
-        ) + 1
+        ) + 1  # grand_total
     )

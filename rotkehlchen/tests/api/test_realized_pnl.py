@@ -680,7 +680,7 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
     assert in_2023['report_readiness'] == _readiness(
         open_issues_by_kind={IssueKind.MISSING_COST_BASIS.value: 1},
         num_unruled_events=0,
-        evaluated_through_ts=JAN_12_2023 * 1000,
+        evaluated_through_ts=JAN_12_2023 * 1000 + 999,
     )
     assert in_2023['report_readiness']['ready'] is False
 
@@ -701,15 +701,61 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
     assert in_2023_after['num_unruled_events'] == 2
     assert in_2023_after['report_readiness'] == _readiness(
         num_unruled_events=2,
-        evaluated_through_ts=JAN_12_2023 * 1000,
+        evaluated_through_ts=JAN_12_2023 * 1000 + 999,
     )
     assert in_2023_after['report_readiness']['ready'] is True
 
-    # Unbounded query still sees the post-window 2024 issue
+    # Sub-second boundary: an issue at .999 of JAN_12_2023 blocks the window while one at
+    # (JAN_12_2023 + 1) * 1000 (first ms after the window) does not.
+    manager.write_issue(
+        IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 502,
+            'group_identifier': 'subsec-in-grp',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'spend',
+        },
+        ts_start=JAN_12_2023 * 1000 + 999,
+        ts_end=JAN_12_2023 * 1000 + 999,
+    )
+    manager.write_issue(
+        IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': 503,
+            'group_identifier': 'subsec-out-grp',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'spend',
+        },
+        ts_start=(JAN_12_2023 + 1) * 1000,
+        ts_end=(JAN_12_2023 + 1) * 1000,
+    )
+    boundary = _query(
+        rotkehlchen_api_server,
+        from_timestamp=JAN_10_2023 - 200,
+        to_timestamp=JAN_12_2023,
+    )
+    assert boundary['report_readiness'] == _readiness(
+        open_issues_by_kind={IssueKind.MISSING_PRICE.value: 1},
+        num_unruled_events=2,
+        evaluated_through_ts=JAN_12_2023 * 1000 + 999,
+    )
+    assert boundary['report_readiness']['ready'] is False
+
+    # Unbounded query sees all 3 open MISSING_PRICE issues (in-window .999, next-ms, and 2024)
     unbounded = _query(rotkehlchen_api_server)
     assert unbounded['report_readiness']['ready'] is False
     assert unbounded['report_readiness']['open_issues_by_kind'] == {
-        IssueKind.MISSING_PRICE.value: 1,
+        IssueKind.MISSING_PRICE.value: 3,
     }
 
 

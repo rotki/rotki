@@ -1,7 +1,12 @@
 """ETH2 staking state and cost-basis mechanics for deposits, consolidations, and exits."""
 from typing import TYPE_CHECKING, Any
 
-from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
+from rotkehlchen.accounting.cost_basis.lots import (
+    BasisSource,
+    CostBasisDirection,
+    Eth2ReceiveBreakdown,
+    Eth2TransferSlice,
+)
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
     MAX_EFFECTIVE_BALANCE,
@@ -75,6 +80,12 @@ if TYPE_CHECKING:
                 is_taxable: bool = False,
                 *,
                 acb_source_event_ids: Sequence[int] | None = None,
+                counts_cost_basis: bool | None = None,
+                counts_entire_amount_spend: bool | None = None,
+                uncovered_taxable: bool | None = None,
+                eth2_principal: Eth2TransferSlice | None = None,
+                eth2_cleanup: Eth2TransferSlice | None = None,
+                eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None,
         ) -> None: ...
 
         def move_lots(
@@ -118,8 +129,6 @@ if TYPE_CHECKING:
                 timestamp: Timestamp,
                 is_stale: bool,
                 swap_basis: tuple[FVal, BasisSource] | None = None,
-                *,
-                use_stored_basis: bool = True,
         ) -> tuple[FVal, BasisSource]: ...
 
         @staticmethod
@@ -229,7 +238,7 @@ class Eth2StakingCostBasis:
                 self._prebuffered_request_ids.add(event.identifier)
         return True
 
-    def handle_informational_event(self, event: HistoryBaseEntry) -> bool:
+    def handle_informational_event(self, event: HistoryBaseEntry, *, is_stale: bool) -> bool:
         """Handle ETH2 informational events (consolidations and EIP-7002 withdrawal requests)."""
         if not (
             isinstance(event, OnchainEvent) and
@@ -249,6 +258,7 @@ class Eth2StakingCostBasis:
                 event=event,
                 source_validator=source_validator,
                 target_validator=target_validator,
+                is_stale=is_stale,
             )
             return True
 
@@ -283,6 +293,8 @@ class Eth2StakingCostBasis:
             event: HistoryBaseEntry,
             source_validator: int,
             target_validator: int,
+            *,
+            is_stale: bool,
     ) -> None:
         """Transfer staked principal and lots from a consolidated source validator to target."""
         self._consolidated_sources.add(source_validator)
@@ -313,7 +325,7 @@ class Eth2StakingCostBasis:
             (lot_amount := self._host.lots.amount_remaining(source_bucket)) > ZERO
         ):
             acb_sources = self._host.lots.acb_sources(source_bucket)
-            self._host.lots.transfer(
+            moved = self._host.lots.transfer(
                 source=source_bucket,
                 destination=target_bucket,
                 asset=A_ETH,
@@ -321,6 +333,41 @@ class Eth2StakingCostBasis:
                 event=event,
             )
             self._host.lots.add_acb_sources(target_bucket, acb_sources)
+            if not is_stale:
+                return
+            transferred_basis = sum(
+                (entry.amount * entry.basis_per_unit for entry in moved),
+                start=ZERO,
+            )
+            transferred_lot_ids = tuple(dict.fromkeys(entry.lot.lot_id for entry in moved))
+            principal_slice = Eth2TransferSlice(
+                amount=lot_amount,
+                basis=transferred_basis,
+                lot_ids=transferred_lot_ids,
+            )
+            self._host.add_row(
+                event=event,
+                bucket=source_bucket,
+                direction=CostBasisDirection.SPEND,
+                lots_consumed=[entry.serialize() for entry in moved],
+                realized_pnl=ZERO,
+                basis_removed=transferred_basis,
+                post_spend_basis_remaining=self._host.lots.basis_remaining(source_bucket),
+                is_taxable=False,
+                acb_source_event_ids=acb_sources,
+                eth2_principal=principal_slice,
+            )
+            self._host.add_row(
+                event=event,
+                bucket=target_bucket,
+                direction=CostBasisDirection.RECEIVE,
+                lot_created_id=','.join(transferred_lot_ids),
+                basis_per_unit=transferred_basis / lot_amount,
+                basis_source=BasisSource.TRANSFER_IN,
+                is_taxable=False,
+                acb_source_event_ids=acb_sources,
+                eth2_principal=Eth2TransferSlice(amount=lot_amount, basis=transferred_basis),
+            )
 
     def apply_deposit(
             self,
@@ -411,17 +458,14 @@ class Eth2StakingCostBasis:
             else None
         )
 
+        principal_lot_ids = list(lot_ids)
         excess_basis = ZERO
         excess_basis_source = BasisSource.TRANSFER_IN
         if excess_eth > ZERO:
-            # A mixed principal+excess exit writes a blended basis_per_unit on its single RECEIVE
-            # row, so incremental replay must not feed that blended value back as the excess lot's
-            # basis; only pure-excess exits store an unblended basis_per_unit.
             excess_basis, excess_basis_source = self._host.resolve_receive_basis(
                 event=event,
                 timestamp=timestamp,
                 is_stale=is_stale,
-                use_stored_basis=move_amount == ZERO,
             )
             lot_id = str(event.identifier)
             self._host.lots.obtain(
@@ -431,6 +475,7 @@ class Eth2StakingCostBasis:
                 basis_per_unit=excess_basis,
                 timestamp=timestamp,
                 order=self._host.next_lot_order(),
+                basis_source=excess_basis_source,
             )
             if lot_id not in lot_ids:
                 lot_ids.append(lot_id)
@@ -493,6 +538,20 @@ class Eth2StakingCostBasis:
             else:
                 serialized_lots = [entry.serialize() for entry in moved_and_drained]
 
+            transferred_lot_ids = tuple(dict.fromkeys(entry.lot.lot_id for entry in moved))
+            drained_amount = (
+                sum((entry.amount for entry in drained.consumed), start=ZERO)
+                if drained is not None else ZERO
+            )
+            eth2_cleanup = (
+                Eth2TransferSlice(
+                    amount=drained_amount,
+                    basis=drained.basis_removed,
+                    lot_ids=tuple(dict.fromkeys(entry.lot.lot_id for entry in drained.consumed)),
+                )
+                if drained is not None and drained_amount > ZERO
+                else None
+            )
             self._host.add_row(
                 event=event,
                 bucket=eth2_row_bucket,
@@ -505,9 +564,26 @@ class Eth2StakingCostBasis:
                 post_spend_basis_remaining=self._host.lots.basis_remaining(validator_bucket),
                 is_taxable=taxable_loss,
                 acb_source_event_ids=acb_sources,
+                counts_cost_basis=True if taxable_loss else None,
+                counts_entire_amount_spend=True if taxable_loss else None,
+                uncovered_taxable=(
+                    False
+                    if taxable_loss and loss_result is not None and loss_result.is_uncovered_taxfree_dust  # noqa: E501
+                    else None
+                ),
+                eth2_principal=(
+                    Eth2TransferSlice(
+                        amount=move_amount,
+                        basis=transferred_basis,
+                        lot_ids=transferred_lot_ids,
+                    )
+                    if move_amount > ZERO else None
+                ),
+                eth2_cleanup=eth2_cleanup,
             )
 
         if event.amount > ZERO:
+            eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None
             if excess_eth > ZERO:
                 is_taxable = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
                 if excess_basis_source == BasisSource.ZERO_COST:
@@ -528,6 +604,14 @@ class Eth2StakingCostBasis:
                     else (transferred_basis + excess_eth * excess_basis) / event.amount
                 )
                 recv_basis_source = excess_basis_source
+                if move_amount > ZERO:
+                    eth2_receive_breakdown = Eth2ReceiveBreakdown(
+                        principal_amount=move_amount,
+                        principal_basis=transferred_basis,
+                        principal_lot_ids=tuple(principal_lot_ids),
+                        reward_amount=excess_eth,
+                        reward_basis_per_unit=excess_basis,
+                    )
             else:
                 is_taxable = False
                 recv_realized_pnl = recv_taxfree_pnl = None
@@ -545,6 +629,7 @@ class Eth2StakingCostBasis:
                 taxfree_pnl=recv_taxfree_pnl,
                 is_taxable=is_taxable,
                 acb_source_event_ids=acb_sources if moved else (),
+                eth2_receive_breakdown=eth2_receive_breakdown,
             )
 
     def apply_withdrawal(

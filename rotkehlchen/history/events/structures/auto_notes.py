@@ -24,6 +24,7 @@ from rotkehlchen.locations.constants import (
 from rotkehlchen.types import CHAINS_WITH_TRANSACTIONS
 
 if TYPE_CHECKING:
+    from rotkehlchen.fval import FVal
     from rotkehlchen.locations.types import LocationIdentifier
 
 
@@ -324,3 +325,208 @@ AUTO_NOTES_SQL: Final = _case('entry_type', {
     9: _solana_sql(),
     10: _swap_sql(),
 })
+
+
+def _format_evm_transfer_note(
+        event_type: HistoryEventType,
+        event_subtype: HistoryEventSubType,
+        counterparty: str | None,
+        location: LocationIdentifier,
+        location_label: str | None,
+        address: str | None,
+        asset_id: str,
+        symbol: str,
+        amount: FVal,
+) -> str | None:
+    if not is_plain_transfer(event_type, event_subtype, counterparty):
+        return None
+    if (other := counterparty or address) is None:
+        return None
+    outgoing = event_type in OUTGOING_TRANSFER_TYPES
+    if NATIVE_ASSET_BY_LOCATION.get(location) == asset_id:
+        return NATIVE_TRANSFER_TEMPLATE.format(
+            verb=TRANSFER_VERBS[event_type],
+            amount=amount,
+            symbol=symbol,
+            preposition='to' if outgoing else 'from',
+            counterparty_or_address=other,
+        )
+    if '/erc721:' not in asset_id and location_label is not None:
+        template = TOKEN_TRANSFER_OUT_TEMPLATE if outgoing else TOKEN_TRANSFER_IN_TEMPLATE
+        return template.format(
+            verb=TRANSFER_VERBS[event_type],
+            amount=amount,
+            symbol=symbol,
+            location_label=location_label,
+            counterparty_or_address=other,
+        )
+    return None
+
+
+def resolve_auto_notes(
+        entry_type_value: int,
+        event_type: HistoryEventType,
+        event_subtype: HistoryEventSubType,
+        counterparty: str | None,
+        location: LocationIdentifier,
+        location_label: str | None,
+        address: str | None,
+        asset_id: str,
+        symbol: str,
+        amount: FVal,
+        validator_index: int | None = None,
+        is_exit_or_blocknumber: int | None = None,
+) -> str | None:
+    """Resolve full display auto-notes (including asset `symbol`) from raw DB columns.
+
+    Mirrors `AUTO_NOTES_SQL` / `HistoryBaseEntry.auto_notes` without running correlated SQL
+    subqueries or dropping `{symbol}`.
+    """
+    if entry_type_value == 1:  # HISTORY_EVENT
+        if location == LOCATION_KRAKEN and event_type == HistoryEventType.STAKING:
+            if event_subtype == HistoryEventSubType.REWARD:
+                return KRAKEN_STAKING_REWARD_TEMPLATE.format(amount=amount, symbol=symbol)
+            if event_subtype == HistoryEventSubType.FEE:
+                return KRAKEN_STAKING_FEE_TEMPLATE.format(amount=amount, symbol=symbol)
+        return None
+
+    if entry_type_value == 2:  # EVM_EVENT
+        if event_type == HistoryEventType.SPEND:
+            if event_subtype == HistoryEventSubType.FEE and counterparty == 'gas':
+                return GAS_TEMPLATE.format(amount=amount, symbol=symbol)
+            if event_subtype == HistoryEventSubType.NONE:
+                return _format_evm_transfer_note(
+                    event_type, event_subtype, counterparty, location,
+                    location_label, address, asset_id, symbol, amount,
+                )
+        elif event_type in (
+            HistoryEventType.RECEIVE,
+            HistoryEventType.TRANSFER,
+            HistoryEventType.DEPOSIT,
+            HistoryEventType.WITHDRAWAL,
+        ):
+            if event_subtype == PLAIN_TRANSFER_SUBTYPES[event_type]:
+                return _format_evm_transfer_note(
+                    event_type, event_subtype, counterparty, location,
+                    location_label, address, asset_id, symbol, amount,
+                )
+        elif (
+            event_type == HistoryEventType.FAIL and
+            event_subtype == HistoryEventSubType.FEE and
+            counterparty == 'gas'
+        ):
+            return FAILED_GAS_TEMPLATE.format(amount=amount, symbol=symbol)
+        elif (
+            event_type == HistoryEventType.INFORMATIONAL and
+            event_subtype == HistoryEventSubType.APPROVE and
+            counterparty is None and
+            location_label is not None and
+            address is not None
+        ):
+            if amount == 0:
+                return REVOKE_APPROVAL_TEMPLATE.format(
+                    symbol=symbol, owner=location_label, spender=address,
+                )
+            return APPROVE_TEMPLATE.format(
+                symbol=symbol, owner=location_label, spender=address, amount=amount,
+            )
+        elif event_type == HistoryEventType.DEPLOY and address is not None:
+            return DEPLOY_TEMPLATE.format(address=address)
+        elif (
+            event_type == HistoryEventType.TRANSACTION_TO_SELF and
+            event_subtype == HistoryEventSubType.NONE
+        ):
+            if amount == 0:
+                return NO_VALUE_SELF_TX_TEMPLATE.format()
+            return SELF_TX_TEMPLATE.format(amount=amount, symbol=symbol)
+        return None
+
+    if entry_type_value == 3:  # ETH_WITHDRAWAL_EVENT
+        if validator_index is None:
+            return None
+        if is_exit_or_blocknumber == 1:
+            return ETH_EXIT_TEMPLATE.format(validator_index=validator_index, amount=amount)
+        return ETH_WITHDRAWAL_TEMPLATE.format(validator_index=validator_index, amount=amount)
+
+    if entry_type_value == 4:  # ETH_BLOCK_EVENT
+        if validator_index is None or is_exit_or_blocknumber is None or location_label is None:
+            return None
+        template = (
+            ETH_MEV_TEMPLATE
+            if event_subtype == HistoryEventSubType.MEV_REWARD
+            else ETH_BLOCK_TEMPLATE
+        )
+        return template.format(
+            validator_index=validator_index,
+            block_number=is_exit_or_blocknumber,
+            amount=amount,
+            fee_recipient=location_label,
+        )
+
+    if entry_type_value == 5:  # ETH_DEPOSIT_EVENT
+        if validator_index == -1:
+            return ETH_DEPOSIT_UNKNOWN_VALIDATOR_TEMPLATE.format(amount=amount)
+        if validator_index is not None:
+            return ETH_DEPOSIT_TEMPLATE.format(amount=amount, validator_index=validator_index)
+        return None
+
+    if entry_type_value == 6:  # ASSET_MOVEMENT_EVENT
+        if event_type == HistoryEventType.EXCHANGE_TRANSFER:
+            loc_name = (
+                get_formatted_location_name(location)
+                if location in LOCATION_DETAILS
+                else str(location)
+            )
+            if event_subtype == HistoryEventSubType.FEE:
+                return MOVEMENT_FEE_TEMPLATE.format(
+                    amount=amount, symbol=symbol, location=loc_name,
+                    event_type=event_type.serialize(),
+                )
+            if event_subtype == HistoryEventSubType.RECEIVE:
+                return MOVEMENT_DEPOSIT_TEMPLATE.format(
+                    amount=amount, symbol=symbol, location=loc_name,
+                )
+            if event_subtype == HistoryEventSubType.SPEND:
+                return MOVEMENT_WITHDRAWAL_TEMPLATE.format(
+                    amount=amount, symbol=symbol, location=loc_name,
+                )
+        return None
+
+    if entry_type_value in (7, 8, 10):  # SWAP_EVENT, EVM_SWAP_EVENT, SOLANA_SWAP_EVENT
+        if event_type in (HistoryEventType.TRADE, HistoryEventType.MULTI_TRADE):
+            loc_name = (
+                get_formatted_location_name(location)
+                if location in LOCATION_DETAILS
+                else str(location)
+            )
+            if event_subtype == HistoryEventSubType.SPEND:
+                return SWAP_SPEND_TEMPLATE.format(amount=amount, symbol=symbol, location=loc_name)
+            if event_subtype == HistoryEventSubType.RECEIVE:
+                return SWAP_RECEIVE_TEMPLATE.format(
+                    amount=amount, symbol=symbol, location=loc_name,
+                )
+            if event_subtype == HistoryEventSubType.FEE:
+                return SWAP_FEE_TEMPLATE.format(amount=amount, symbol=symbol, location=loc_name)
+        return None
+
+    if entry_type_value == 9:  # SOLANA_EVENT
+        if (
+            event_type == HistoryEventType.SPEND and
+            event_subtype == HistoryEventSubType.FEE and
+            counterparty == 'gas'
+        ):
+            return SOLANA_FEE_TEMPLATE.format(amount=amount, symbol=symbol)
+        if (
+            event_type in TRANSFER_VERBS and
+            is_plain_transfer(event_type, event_subtype, counterparty)
+        ):
+            other = counterparty or address
+            preposition = ' to ' if event_type in OUTGOING_TRANSFER_TYPES else ' from '
+            suffix = f'{preposition}{other}' if other is not None else ''
+            return SOLANA_TRANSFER_TEMPLATE.format(
+                verb=TRANSFER_VERBS[event_type],
+                amount=amount,
+                symbol=symbol,
+                suffix=suffix,
+            )
+    return None

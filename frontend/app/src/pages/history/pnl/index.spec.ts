@@ -311,6 +311,7 @@ describe('history pnl report page', () => {
       name: '/history/events/',
       query: {
         fromTimestamp: '1735689600',
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: '1767225599',
       },

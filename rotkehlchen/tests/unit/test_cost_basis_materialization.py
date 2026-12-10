@@ -3336,7 +3336,8 @@ def test_query_realized_pnl_readiness_gate_and_unruled_events(database: DBHandle
     assert readiness['stale'] is False
     assert readiness['open_issues_count'] == 1
     assert readiness['open_issues_by_kind'] == {IssueKind.MISSING_COST_BASIS.value: 1}
-    assert readiness['evaluated_through_ts'] == _ts_ms(4)
+    # Second-precision to_ts covers the entire second up to .999 ms inclusive
+    assert readiness['evaluated_through_ts'] == _ts_ms(4) + 999
 
     # Window ending at t=1 (before the t=2 issue) is ready!
     early = query_realized_pnl(
@@ -3346,6 +3347,7 @@ def test_query_realized_pnl_readiness_gate_and_unruled_events(database: DBHandle
     )
     assert early['report_readiness']['ready'] is True
     assert early['report_readiness']['open_issues_count'] == 0
+    assert early['report_readiness']['evaluated_through_ts'] == _ts_ms(1) + 999
 
     # Confirming the t=2 issue manually makes [t=3, t=4] ready even with num_unruled_events=1.
     manager = DataIssuesManager(database)
@@ -3359,6 +3361,52 @@ def test_query_realized_pnl_readiness_gate_and_unruled_events(database: DBHandle
     assert after['num_unruled_events'] == 1
     assert after['report_readiness']['ready'] is True
     assert after['report_readiness']['open_issues_count'] == 0
+
+    # Sub-second boundary: an open issue at .999 of the ending second blocks readiness,
+    # whereas an issue at the very first ms (.000) of the next second does NOT.
+    manager.write_issue(
+        IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': 9901,
+            'group_identifier': 'subsec-in',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'spend',
+        },
+        ts_start=_ts_ms(4) + 999,
+        ts_end=_ts_ms(4) + 999,
+    )
+    manager.write_issue(
+        IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload={
+            'event_identifier': 9902,
+            'group_identifier': 'subsec-out',
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'spend',
+        },
+        ts_start=_ts_ms(5),
+        ts_end=_ts_ms(5),
+    )
+    boundary = query_realized_pnl(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=_ts(3), to_ts=_ts(4)),
+        group_by=None,
+    )
+    assert boundary['report_readiness']['ready'] is False
+    assert boundary['report_readiness']['open_issues_count'] == 1
+    assert boundary['report_readiness']['open_issues_by_kind'] == {
+        IssueKind.MISSING_PRICE.value: 1,
+    }
+    assert boundary['report_readiness']['evaluated_through_ts'] == _ts_ms(4) + 999
 
 
 @pytest.mark.usefixtures('queried_prices')

@@ -70,7 +70,7 @@ interface UseHistoryEventsApiReturn {
   addHistoryEvent: (event: AddHistoryEventPayload) => Promise<{ identifier: number }>;
   editHistoryEvent: (event: ModifyHistoryEventPayload) => Promise<boolean>;
   deleteHistoryEvent: (
-    filter: Omit<HistoryEventRequestPayload, 'aggregateByGroupIds' | 'limit' | 'offset'>,
+    filter: Omit<HistoryEventRequestPayload, 'aggregateByGroupIds' | 'inclusiveEndSecond' | 'limit' | 'offset'>,
     forceDelete?: boolean,
   ) => Promise<boolean>;
   getEventDetails: (identifier: number) => Promise<HistoryEventDetail>;

@@ -209,6 +209,7 @@ describe('pnlMonthlyChart', () => {
       query: {
         [HistoryEventFilterKeys.END]: String(Math.floor(Date.UTC(2025, 1, 1) / 1000) - 1),
         [HistoryEventFilterKeys.START]: String(clampedFrom),
+        inclusiveEndSecond: 'true',
         overlay: OverlayMode.COST_BASIS,
       },
     });
@@ -220,6 +221,7 @@ describe('pnlMonthlyChart', () => {
       query: {
         [HistoryEventFilterKeys.END]: String(clampedTo),
         [HistoryEventFilterKeys.START]: String(Math.floor(Date.UTC(2025, 1, 1) / 1000)),
+        inclusiveEndSecond: 'true',
         overlay: OverlayMode.COST_BASIS,
       },
     });

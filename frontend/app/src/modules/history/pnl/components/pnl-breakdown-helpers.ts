@@ -214,8 +214,10 @@ export function buildCostBasisEventsRoute({
 
   if (fromTimestamp !== undefined)
     query[HistoryEventFilterKeys.START] = String(fromTimestamp);
-  if (toTimestamp !== undefined)
+  if (toTimestamp !== undefined) {
     query[HistoryEventFilterKeys.END] = String(toTimestamp);
+    query.inclusiveEndSecond = 'true';
+  }
   if (asset !== undefined)
     query[HistoryEventFilterKeys.ASSET] = asset;
   if (location !== undefined)

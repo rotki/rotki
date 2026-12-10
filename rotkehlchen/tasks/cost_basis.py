@@ -27,11 +27,22 @@ from rotkehlchen.accounting.cost_basis.lots import (
     BASIS_DEPENDENCY_EVENT_IDS,
     BASIS_TRANSFER_IN_EVENT_ID,
     COUNTS_COST_BASIS,
+    COUNTS_ENTIRE_AMOUNT_SPEND,
+    ETH2_CLEANUP_AMOUNT,
+    ETH2_CLEANUP_BASIS,
+    ETH2_CLEANUP_LOT_IDS,
+    ETH2_PRINCIPAL_AMOUNT,
+    ETH2_PRINCIPAL_BASIS,
+    ETH2_PRINCIPAL_LOT_IDS,
+    ETH2_REWARD_BASIS_PER_UNIT,
     SWAP_OUT_EVENT_ID,
+    UNCOVERED_TAXABLE,
     BasisSource,
     BucketLots,
     ConsumedLot,
     CostBasisDirection,
+    Eth2ReceiveBreakdown,
+    Eth2TransferSlice,
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
     AssetMovementMatches,
@@ -315,7 +326,7 @@ class _CostBasisPass:
             settings: DBSettings,
             rules: _Rules,
             from_ts: TimestampMS | None,
-            stored_basis: dict[int, FVal],
+            stored_basis: dict[int, tuple[FVal, BasisSource]],
             tracked_eth_accounts: set[str] | None = None,
             validator_types: dict[int, ValidatorType] | None = None,
             ignored_asset_ids: set[str] | None = None,
@@ -711,30 +722,52 @@ class _CostBasisPass:
             acb_source_event_ids: Sequence[int] | None = None,
             swap_out_event_id: int | None = None,
             counts_cost_basis: bool | None = None,
+            counts_entire_amount_spend: bool | None = None,
             basis_transfer_in_event_id: int | None = None,
+            uncovered_taxable: bool | None = None,
+            eth2_principal: Eth2TransferSlice | None = None,
+            eth2_cleanup: Eth2TransferSlice | None = None,
+            eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None,
     ) -> None:
         assert event.identifier is not None
         lots_json: str | None
         if direction == CostBasisDirection.RECEIVE:
             assert lots_consumed is None
-            metadata: dict[str, int | Sequence[int]] = {}
+            metadata: dict[str, int | str | Sequence[int] | list[str]] = {}
             if swap_out_event_id is not None:
                 metadata[SWAP_OUT_EVENT_ID] = swap_out_event_id
             if basis_dependency_event_ids:
                 metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if acb_source_event_ids is not None and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
                 metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
+            if eth2_principal is not None:
+                metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal.amount)
+                metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal.basis)
+            if eth2_receive_breakdown is not None:
+                metadata.update(eth2_receive_breakdown.serialize())
             lots_json = json.dumps(metadata) if metadata else None
         elif lots_consumed is None:
             lots_json = None
         else:
-            spend_metadata: dict[str, int | bool | Sequence[int]] = {}
+            spend_metadata: dict[str, int | bool | str | Sequence[int] | Sequence[str]] = {}
             if swap_out_event_id is not None:
                 spend_metadata[SWAP_OUT_EVENT_ID] = swap_out_event_id
             if counts_cost_basis is not None:
                 spend_metadata[COUNTS_COST_BASIS] = counts_cost_basis
+            if counts_entire_amount_spend is not None:
+                spend_metadata[COUNTS_ENTIRE_AMOUNT_SPEND] = counts_entire_amount_spend
             if basis_transfer_in_event_id is not None:
                 spend_metadata[BASIS_TRANSFER_IN_EVENT_ID] = basis_transfer_in_event_id
+            if uncovered_taxable is not None:
+                spend_metadata[UNCOVERED_TAXABLE] = uncovered_taxable
+            if eth2_principal is not None:
+                spend_metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal.amount)
+                spend_metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal.basis)
+                spend_metadata[ETH2_PRINCIPAL_LOT_IDS] = list(eth2_principal.lot_ids)
+            if eth2_cleanup is not None:
+                spend_metadata[ETH2_CLEANUP_AMOUNT] = str(eth2_cleanup.amount)
+                spend_metadata[ETH2_CLEANUP_BASIS] = str(eth2_cleanup.basis)
+                spend_metadata[ETH2_CLEANUP_LOT_IDS] = list(eth2_cleanup.lot_ids)
             if basis_dependency_event_ids:
                 spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
@@ -808,6 +841,7 @@ class _CostBasisPass:
                 basis_per_unit=ZERO,
                 timestamp=ts_ms_to_sec(received.timestamp),
                 order=self.next_lot_order(),
+                basis_source=BasisSource.ZERO_COST,
             )
         basis = sum((entry.amount * entry.basis_per_unit for entry in moved), start=ZERO)
         return lot_ids, basis
@@ -931,17 +965,14 @@ class _CostBasisPass:
             timestamp: Timestamp,
             is_stale: bool,
             swap_basis: tuple[FVal, BasisSource] | None = None,
-            *,
-            use_stored_basis: bool = True,
     ) -> tuple[FVal, BasisSource]:
         """Resolve per-unit basis and source for an incoming lot."""
         assert event.identifier is not None
         if (
             not is_stale and
-            use_stored_basis and
             (stored := self.stored_basis.get(event.identifier)) is not None
         ):
-            return stored, BasisSource.PRICE_ORACLE
+            return stored
         if swap_basis is not None:
             return swap_basis
         if (price := self.get_price(asset=event.asset, timestamp=timestamp)) is not None:
@@ -1001,11 +1032,17 @@ class _CostBasisPass:
         """Compute `(proceeds, realized_pnl, taxfree_pnl)` for a spend event."""
         if rate is not None:
             proceeds = amount * rate
-            realized_pnl = -proceeds if count_entire_amount_spend else ZERO
             if counts_cost_basis and result is not None:
-                realized_pnl += result.taxable_amount * rate - result.taxable_basis
-                taxfree_pnl = (amount - result.taxable_amount) * rate - result.taxfree_basis
+                # Partition proceeds so taxable_proceeds + taxfree_proceeds == proceeds exactly,
+                # eliminating 1-ULP Decimal drift on mixed taxable/tax-free disposals.
+                taxfree_proceeds = (amount - result.taxable_amount) * rate
+                if count_entire_amount_spend:
+                    realized_pnl = -taxfree_proceeds - result.taxable_basis
+                else:
+                    realized_pnl = (proceeds - taxfree_proceeds) - result.taxable_basis
+                taxfree_pnl = taxfree_proceeds - result.taxfree_basis
             else:
+                realized_pnl = -proceeds if count_entire_amount_spend else ZERO
                 taxfree_pnl = ZERO
             return proceeds, realized_pnl, taxfree_pnl
 
@@ -1143,6 +1180,12 @@ class _CostBasisPass:
                 None if swap_proceeds is None else swap_proceeds.fee_paid_for_out_event_id
             ),
             counts_cost_basis=counts_cost_basis if is_taxable else None,
+            counts_entire_amount_spend=count_entire_amount_spend if is_taxable else None,
+            uncovered_taxable=(
+                False
+                if is_taxable and counts_cost_basis and result.is_uncovered_taxfree_dust
+                else None
+            ),
         )
 
     def _apply_fiat_event(
@@ -1204,6 +1247,7 @@ class _CostBasisPass:
                     None if swap_proceeds is None else swap_proceeds.fee_paid_for_out_event_id
                 ),
                 counts_cost_basis=False,
+                counts_entire_amount_spend=True,
             )
             return
 
@@ -1529,16 +1573,16 @@ class _CostBasisPass:
             self._skipped_event_ids.remove(event.identifier)
             return
 
+        is_stale = self.from_ts is None or event.timestamp >= self.from_ts
         if (
             event.asset.identifier not in self.ignored_asset_ids and
-            self.eth2.handle_informational_event(event)
+            self.eth2.handle_informational_event(event, is_stale=is_stale)
         ):
             return
 
         if event.amount == ZERO:
             return
 
-        is_stale = self.from_ts is None or event.timestamp >= self.from_ts
         if (
             pending_transfer := self._pending_basis_transfers.pop(event.identifier, None)
         ) is not None:
@@ -2670,20 +2714,31 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
 
             cost_basis_pass.from_ts = from_ts
 
-            cost_basis_pass.stored_basis = {
-                event_identifier: FVal(basis_per_unit)
-                for event_identifier, basis_per_unit in cursor.execute(
-                    'SELECT event_identifier, basis_per_unit FROM event_cost_basis '
-                    'WHERE direction = ? AND basis_source != ? AND timestamp >= ? '
-                    'AND timestamp < ?',
-                    (
-                        CostBasisDirection.RECEIVE.value,
-                        BasisSource.TRANSFER_IN.value,
-                        start_ts,
-                        from_ts,
-                    ),
-                )
-            }
+            stored_basis: dict[int, tuple[FVal, BasisSource]] = {}
+            for event_identifier, basis_per_unit, raw_basis_source, raw_lots_json in cursor.execute(  # noqa: E501
+                'SELECT event_identifier, basis_per_unit, basis_source, lots_consumed_json '
+                'FROM event_cost_basis '
+                'WHERE direction = ? AND basis_source != ? AND timestamp >= ? '
+                'AND timestamp < ?',
+                (
+                    CostBasisDirection.RECEIVE.value,
+                    BasisSource.TRANSFER_IN.value,
+                    start_ts,
+                    from_ts,
+                ),
+            ):
+                basis_source = BasisSource(raw_basis_source)
+                basis = FVal(basis_per_unit)
+                if (
+                    raw_lots_json and
+                    ETH2_REWARD_BASIS_PER_UNIT in raw_lots_json and
+                    isinstance(metadata := json.loads(raw_lots_json), dict) and
+                    isinstance(raw_reward_basis := metadata.get(ETH2_REWARD_BASIS_PER_UNIT), str) and  # noqa: E501
+                    raw_reward_basis != ''
+                ):
+                    basis = FVal(raw_reward_basis)
+                stored_basis[event_identifier] = (basis, basis_source)
+            cost_basis_pass.stored_basis = stored_basis
 
         events_db = DBHistoryEvents(database)
         event_filter = HistoryEventFilterQuery.make(

@@ -346,4 +346,29 @@ describe('useHistoryEventsFilters', () => {
       expect(params).not.toHaveProperty('highlightedNegativeBalanceEvent');
     });
   });
+
+  describe('inclusiveEndSecond', () => {
+    it('should omit inclusiveEndSecond by default and forward it when opted in from the route query', async () => {
+      const { options, toggles } = createDefaultOptions();
+      useHistoryEventsFilters(options, toggles);
+
+      expect(get(capturedRequestParams!).inclusiveEndSecond).toBeUndefined();
+      expect(get(capturedQueryParamsOnly!)).not.toHaveProperty('inclusiveEndSecond');
+
+      const router = useRouter();
+      await router.push({ query: { inclusiveEndSecond: 'true', toTimestamp: '1767225599' } });
+
+      const next = createDefaultOptions();
+      const { clearFilters } = useHistoryEventsFilters(next.options, next.toggles);
+
+      expect(get(capturedRequestParams!).inclusiveEndSecond).toBe(true);
+      expect(get(capturedQueryParamsOnly!).inclusiveEndSecond).toBe('true');
+
+      clearFilters();
+      await nextTick();
+
+      expect(get(capturedRequestParams!).inclusiveEndSecond).toBeUndefined();
+      expect(get(capturedQueryParamsOnly!)).not.toHaveProperty('inclusiveEndSecond');
+    });
+  });
 });

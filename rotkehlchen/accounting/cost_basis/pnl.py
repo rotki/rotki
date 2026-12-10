@@ -1,5 +1,7 @@
 """Reads of the cost basis that is materialized on history events."""
+import copy
 import json
+from dataclasses import replace
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final
 
@@ -49,13 +51,46 @@ SPECIAL_ENTRY_TYPES_WITHOUT_RULES: Final = frozenset(
 
 
 def evaluated_through_ts_ms(filter_query: HistoryBaseEntryFilterQuery) -> int | None:
-    """Return the upper timestamp bound of `filter_query` in milliseconds, or None if unbounded."""
+    """Return the inclusive last millisecond covered by `filter_query`, or None if unbounded.
+
+    For second-precision `to_ts` scaled to milliseconds (`scaling_factor = 1000`), this returns
+    `to_ts * 1000 + 999` — matching `with_pnl_timestamp_bounds`'s half-open `< (to_ts + 1) * 1000`
+    predicate so sub-second events and issues inside the ending second are included while the
+    first millisecond of the next second is excluded.
+    """
     ts_filter = filter_query.timestamp_filter
     if ts_filter.to_ts is None:
         return None
     if ts_filter.scaling_factor is not None:
-        return (ts_filter.to_ts * ts_filter.scaling_factor).to_int(exact=False)
+        return ((ts_filter.to_ts + 1) * ts_filter.scaling_factor).to_int(exact=False) - 1
     return int(ts_filter.to_ts)
+
+
+def with_pnl_timestamp_bounds(
+        filter_query: HistoryBaseEntryFilterQuery,
+) -> HistoryBaseEntryFilterQuery:
+    """Return a shallow copy of `filter_query` whose second-precision `to_ts` includes the
+    entire ending second (`< (to_ts + 1) * scaling_factor`).
+
+    Scoped to PnL queries so historical balance reads and other `DBTimestampFilter` callers keep
+    their existing `<= to_ts * scaling_factor` boundary.
+    """
+    ts_filter = filter_query.timestamp_filter
+    if (
+        ts_filter.to_ts is None or
+        ts_filter.scaling_factor is None or
+        ts_filter.inclusive_end_second
+    ):
+        return filter_query
+
+    pnl_ts_filter = replace(ts_filter, inclusive_end_second=True)
+    pnl_query = copy.copy(filter_query)
+    pnl_query.timestamp_filter = pnl_ts_filter
+    pnl_query.filters = [
+        pnl_ts_filter if f is ts_filter else f
+        for f in filter_query.filters
+    ]
+    return pnl_query
 
 
 def _open_issue_scope_clauses(
@@ -278,9 +313,12 @@ def query_realized_pnl(
     and it is in the profit currency and cost basis method that the pass ran with.
 
     The amounts are summed here and not in SQLite, where they would be summed as floats.
+    `report_readiness.evaluated_through_ts` reports the inclusive last millisecond evaluated
+    (i.e. `to_ts * 1000 + 999` when bounded by a second-precision `to_ts`, or `None` if unbounded).
     """
-    filters, bindings = filter_query.prepare(with_pagination=False, with_order=False)
-    evaluated_through_ts = evaluated_through_ts_ms(filter_query)
+    pnl_filter_query = with_pnl_timestamp_bounds(filter_query)
+    filters, bindings = pnl_filter_query.prepare(with_pagination=False, with_order=False)
+    evaluated_through_ts = evaluated_through_ts_ms(pnl_filter_query)
     groups: dict[str | None, tuple[FVal, FVal, FVal, set[int], set[int]]] = {}
     all_unpriced_events: set[int] = set()
     with database.conn.read_ctx() as cursor:

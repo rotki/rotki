@@ -15,6 +15,11 @@ from marshmallow.exceptions import ValidationError
 from werkzeug.datastructures import FileStorage
 
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy
+from rotkehlchen.accounting.cost_basis.report import (
+    DEFAULT_PNL_EXPORT_FILES,
+    PnlExportFile,
+    is_valid_csv_delimiter,
+)
 from rotkehlchen.accounting.structures.balance import BalanceType
 from rotkehlchen.accounting.types import SchemaEventType
 from rotkehlchen.assets.asset import (
@@ -679,6 +684,11 @@ class HistoryEventFilterSchema(
     # Withdrawals to an untracked address are not the user's, so they are kept out of every
     # user facing query. Deletion turns this off so such events remain deletable.
     EXCLUDE_UNTRACKED_WITHDRAWALS: ClassVar[bool] = True
+    # PnL schemas enable whole-second upper bounds unconditionally; History Events read/export/
+    # position/deletion schemas preserve `<= to_ts * 1000` by default and accept an explicit
+    # `inclusive_end_second` opt-in for PnL drill-downs.
+    INCLUSIVE_END_SECOND: ClassVar[bool] = False
+    _MAX_TIMESTAMP_MS_SECONDS: ClassVar[int] = ((1 << 63) - 1) // 1000
     exclude_ignored_assets = fields.Boolean(load_default=True)
     group_identifiers = DelimitedOrNormalList(EmptyAsNoneStringField(), load_default=None)
     location = LocationField(load_default=None)
@@ -713,6 +723,34 @@ class HistoryEventFilterSchema(
 
     # EthStakingEvent only
     validator_indices = DelimitedOrNormalList(fields.Integer(), load_default=None)
+
+    def _uses_inclusive_end_second(self, data: dict[str, Any]) -> bool:
+        return self.INCLUSIVE_END_SECOND or bool(data.get('inclusive_end_second'))
+
+    @validates_schema
+    def validate_timestamp_bounds(
+            self,
+            data: dict[str, Any],
+            **_kwargs: Any,
+    ) -> None:
+        if (
+            (from_ts := data.get('from_timestamp')) is not None and
+            from_ts > self._MAX_TIMESTAMP_MS_SECONDS
+        ):
+            raise ValidationError(
+                message=f'from_timestamp must be less than or equal to {self._MAX_TIMESTAMP_MS_SECONDS}',  # noqa: E501
+                field_name='from_timestamp',
+            )
+        max_to_ts = (
+            self._MAX_TIMESTAMP_MS_SECONDS - 1
+            if self._uses_inclusive_end_second(data)
+            else self._MAX_TIMESTAMP_MS_SECONDS
+        )
+        if (to_ts := data.get('to_timestamp')) is not None and to_ts > max_to_ts:
+            raise ValidationError(
+                message=f'to_timestamp must be less than or equal to {max_to_ts}',
+                field_name='to_timestamp',
+            )
 
     @validates_schema
     def validate_amount_range(
@@ -886,6 +924,9 @@ class HistoryEventFilterSchema(
         else:
             filter_query = HistoryEventFilterQuery.make(**common_arguments)
 
+        if self._uses_inclusive_end_second(data):
+            filter_query.timestamp_filter.inclusive_end_second = True
+
         return self.generate_fields_post_validation(data) | {
             'filter_query': filter_query,
         }
@@ -902,6 +943,7 @@ class HistoryEventFilterSchema(
 class EventGroupPositionSchema(HistoryEventFilterSchema):
     """Schema for finding the position of a group in the filtered event list."""
     group_identifier = fields.String(required=True)
+    inclusive_end_second = fields.Boolean(load_default=False)
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
         return {'group_identifier': data['group_identifier']}
@@ -909,10 +951,51 @@ class EventGroupPositionSchema(HistoryEventFilterSchema):
 
 class RealizedPnlSchema(HistoryEventFilterSchema):
     """Schema for querying what the history events matching a filter realized."""
+    INCLUSIVE_END_SECOND: ClassVar[bool] = True
     group_by = StrEnumField(enum_class=RealizedPnlGroupBy, load_default=None)
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
         return {'group_by': data['group_by']}
+
+
+class PnlReportSummarySchema(HistoryEventFilterSchema):
+    """Schema for querying the history-based PnL report summary."""
+    INCLUSIVE_END_SECOND: ClassVar[bool] = True
+
+
+class PnlReportExportSchema(HistoryEventFilterSchema):
+    """Schema for exporting normalized CSV/ZIP files for the history-based PnL report."""
+    INCLUSIVE_END_SECOND: ClassVar[bool] = True
+    from_timestamp = TimestampField(load_default=None)
+    to_timestamp = TimestampField(load_default=None)
+    files = fields.List(
+        StrEnumField(enum_class=PnlExportFile),
+        load_default=lambda: list(DEFAULT_PNL_EXPORT_FILES),
+        validate=validate.Length(min=1),
+    )
+    directory_path = DirectoryField(load_default=None)
+
+    @validates_schema
+    def validate_schema(
+            self,
+            data: dict[str, Any],
+            **_kwargs: Any,
+    ) -> None:
+        if (
+            data['from_timestamp'] is not None and
+            data['to_timestamp'] is not None and
+            data['from_timestamp'] > data['to_timestamp']
+        ):
+            raise ValidationError(
+                message='from_timestamp must be less than or equal to to_timestamp',
+                field_name='to_timestamp',
+            )
+
+    def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'files': set(data['files']),
+            'directory_path': data['directory_path'],
+        }
 
 
 class EventsCostBasisSchema(Schema):
@@ -931,6 +1014,7 @@ class HistoryEventSchema(
 ):
     """Schema for querying history events"""
     aggregate_by_group_ids = fields.Boolean(load_default=False)
+    inclusive_end_second = fields.Boolean(load_default=False)
 
     @validates_schema
     def validate_history_event_schema(
@@ -1801,6 +1885,13 @@ class DisabledChainQueriesField(fields.Field):
         return deserialized
 
 
+def _validate_csv_export_delimiter(value: str | None) -> None:
+    if value is not None and not is_valid_csv_delimiter(value):
+        raise ValidationError(
+            'CSV export delimiter must be a single character (not a quote or newline)',
+        )
+
+
 class ModifiableSettingsSchema(Schema):
     """This is the Schema for the settings that can be modified via the API"""
     premium_should_sync = fields.Bool(load_default=None)
@@ -1938,7 +2029,10 @@ class ModifiableSettingsSchema(Schema):
     use_asset_collections_in_cost_basis = fields.Boolean(load_default=None)
     ask_user_upon_size_discrepancy = fields.Boolean(load_default=None)
     auto_detect_tokens = fields.Boolean(load_default=None)
-    csv_export_delimiter = EmptyAsNoneStringField(load_default=None)
+    csv_export_delimiter = EmptyAsNoneStringField(
+        load_default=None,
+        validate=_validate_csv_export_delimiter,
+    )
     asset_movement_amount_tolerance = fields.Decimal(
         load_default=None,
         as_string=True,
@@ -3738,11 +3832,13 @@ class HistoryEventsDeletionSchema(HistoryEventFilterSchema):
     EXCLUDE_UNTRACKED_WITHDRAWALS: ClassVar[bool] = False  # we should be able to delete withdrawals of untracked addresses  # noqa: E501
     force_delete = fields.Boolean(load_default=False)
     exclude_ignored_assets = fields.Boolean(load_default=False)  # we should be able to delete events with ignored assets  # noqa: E501
+    inclusive_end_second = fields.Boolean(load_default=False)
 
     # Fields that are not considered filters for deletion validation
     _NON_FILTER_FIELDS: Final = frozenset((
         'force_delete',  # deletion flag, not a filter
         'exclude_ignored_assets',  # display preference, not a filter
+        'inclusive_end_second',  # only widens to_timestamp, not a filter by itself
         'location_scope',  # only widens the location filter, not a filter by itself
     ))
 
