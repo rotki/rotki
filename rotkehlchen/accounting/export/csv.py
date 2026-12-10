@@ -101,7 +101,7 @@ class CSVExporter(CustomizableDateMixin):
             SupportedBlockchain.GNOSIS: ETHERSCAN_EXPLORER_TX_URL.format(base_url='gnosisscan.io'),
             SupportedBlockchain.SCROLL: ETHERSCAN_EXPLORER_TX_URL.format(base_url='scrollscan.com'),  # noqa: E501
             SupportedBlockchain.BINANCE_SC: ETHERSCAN_EXPLORER_TX_URL.format(base_url='bscscan.com'),  # noqa: E501
-            SupportedBlockchain.HYPERLIQUID: 'https://www.hyperscan.com/tx/',
+            SupportedBlockchain.HYPERLIQUID: ETHERSCAN_EXPLORER_TX_URL.format(base_url='hyperevmscan.io'),  # noqa: E501
             SupportedBlockchain.MONAD: ETHERSCAN_EXPLORER_TX_URL.format(base_url='monadscan.com'),
             SupportedBlockchain.ZKSYNC_LITE: 'https://zkscan.io/explorer/transactions/',
         }

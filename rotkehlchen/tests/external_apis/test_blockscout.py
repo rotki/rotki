@@ -19,6 +19,7 @@ from rotkehlchen.db.filtering import EthWithdrawalFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import (
     BlockscoutIncompleteResponse,
+    ChainNotSupported,
     IndexerRangeNotCovered,
     RemoteError,
 )
@@ -248,38 +249,6 @@ def test_pre_bedrock_optimism_timestamp_is_not_resolved_by_blockscout(
             ts=OP_BEDROCK_UPGRADE,
         ) == OP_BEDROCK_BLOCK + 1
         query.assert_called_once()
-
-
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
-@pytest.mark.parametrize('include_blockscout_key', [True])
-def test_live_query_transactions_and_rpc(blockscout: Blockscout) -> None:
-    """Exercise real Blockscout API calls (v1 account txlist + json-rpc block number) for hyperEVM
-
-    This test intentionally does not patch network requests and validates that the
-    configured Blockscout API key flow works against production endpoints.
-    """
-    transactions = blockscout._query(
-        chain_id=ChainID.HYPERLIQUID,
-        module='account',
-        action='txlist',
-        options={
-            'address': string_to_evm_address('0xc37b40ABdB939635068d3c5f13E7faF686F03B65'),
-            'page': 1,
-            'offset': 5,
-            'sort': 'desc',
-        },
-    )
-    assert isinstance(transactions, list)
-    assert len(transactions) > 0
-    assert all('hash' in entry for entry in transactions)
-
-    block_number = blockscout._query_rpc_method(
-        chain_id=ChainID.HYPERLIQUID,
-        method='eth_blockNumber',
-    )
-    assert isinstance(block_number, str)
-    assert block_number.startswith('0x')
-    assert int(block_number, 16) > 0x1f6e0f7
 
 
 def test_missing_data_error(blockscout: Blockscout) -> None:
@@ -547,45 +516,18 @@ def test_pro_api_urls_for_v1_v2_and_rpc(blockscout: Blockscout) -> None:
                 },
             )
 
-        with patch.object(blockscout.session, 'request', return_value=MockResponse(
-            status_code=HTTPStatus.OK,
-            text='{"message":"OK","result":[],"status":"1"}',
-        )) as mock_request:
+        with pytest.raises(ChainNotSupported, match='Blockscout does not support HYPERLIQUID'):
             blockscout._query(
                 chain_id=ChainID.HYPERLIQUID,
                 module='account',
                 action='txlist',
                 options={'address': make_evm_address()},
             )
-            mock_request.assert_called_once_with(
-                method='get',
-                url='https://www.hyperscan.com/api',
-                timeout=ANY,
-                params={
-                    'module': 'account',
-                    'action': 'txlist',
-                    'address': ANY,
-                },
-            )
 
-        with patch.object(blockscout.session, 'request', return_value=MockResponse(
-            status_code=HTTPStatus.OK,
-            text='{"result":"0x1"}',
-        )) as mock_request:
-            assert blockscout._query_rpc_method(
+        with pytest.raises(ChainNotSupported, match='Blockscout does not support HYPERLIQUID'):
+            blockscout._query_rpc_method(
                 chain_id=ChainID.HYPERLIQUID,
                 method='eth_blockNumber',
-            ) == '0x1'
-            mock_request.assert_called_once_with(
-                method='post',
-                url='https://www.hyperscan.com/api/eth-rpc',
-                timeout=ANY,
-                json={
-                    'id': 0,
-                    'jsonrpc': '2.0',
-                    'method': 'eth_blockNumber',
-                    'params': [],
-                },
             )
 
 
@@ -721,8 +663,8 @@ def test_keyless_pro_query_is_skipped_without_a_request(blockscout: Blockscout) 
 
         request_mock.assert_not_called()
 
-    # the self-hosted instances need no key, so they must stay queryable
-    assert blockscout._get_url(chain_id=ChainID.HYPERLIQUID) == 'https://www.hyperscan.com/api'
+    with pytest.raises(ChainNotSupported, match='Blockscout does not support HYPERLIQUID'):
+        blockscout._get_url(chain_id=ChainID.HYPERLIQUID)
 
 
 def test_rejected_chain_is_skipped_for_a_while(blockscout: Blockscout) -> None:
@@ -881,8 +823,8 @@ def test_blockscout_internal_by_txhash_keeps_server_paging(blockscout: Blockscou
 
 @pytest.mark.parametrize('include_blockscout_key', [False, True])
 def test_needs_api_key_for_chain(blockscout: Blockscout, include_blockscout_key: bool) -> None:
-    """Only the PRO endpoints need a key. Hyperliquid's own instance and chains blockscout
-    does not serve can never be fixed by adding one."""
+    """Only the PRO endpoints need a key. Chains blockscout does not serve can never be fixed by
+    adding one."""
     assert blockscout.needs_api_key_for_chain(ChainID.BASE) is not include_blockscout_key
     assert blockscout.needs_api_key_for_chain(ChainID.HYPERLIQUID) is False
     assert blockscout.needs_api_key_for_chain(ChainID.BINANCE_SC) is False

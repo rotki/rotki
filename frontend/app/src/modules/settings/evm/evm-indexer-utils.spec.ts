@@ -55,11 +55,13 @@ describe('evm-indexer-utils', () => {
     });
 
     it('should restrict a chain that only one indexer serves', () => {
-      const available = getAvailableIndexersForChain('binance_sc');
+      for (const chainId of ['binance_sc', 'hyperliquid', 'monad']) {
+        const available = getAvailableIndexersForChain(chainId);
 
-      expect(available.itemDataForId(EvmIndexer.ETHERSCAN)).toBeDefined();
-      expect(available.itemDataForId(EvmIndexer.BLOCKSCOUT)).toBeUndefined();
-      expect(available.itemDataForId(EvmIndexer.ROUTESCAN)).toBeUndefined();
+        expect(available.itemDataForId(EvmIndexer.ETHERSCAN)).toBeDefined();
+        expect(available.itemDataForId(EvmIndexer.BLOCKSCOUT)).toBeUndefined();
+        expect(available.itemDataForId(EvmIndexer.ROUTESCAN)).toBeUndefined();
+      }
     });
   });
 
@@ -71,6 +73,8 @@ describe('evm-indexer-utils', () => {
 
     it('should drop the indexers a restricted chain cannot use', () => {
       expect(orderForChain('binance_sc', [EvmIndexer.BLOCKSCOUT, EvmIndexer.ETHERSCAN]))
+        .toEqual([EvmIndexer.ETHERSCAN]);
+      expect(orderForChain('hyperliquid', [EvmIndexer.BLOCKSCOUT, EvmIndexer.ETHERSCAN]))
         .toEqual([EvmIndexer.ETHERSCAN]);
     });
 
@@ -92,6 +96,8 @@ describe('evm-indexer-utils', () => {
 
     it('should fall back to the first supported indexer rather than start a chain with none', () => {
       expect(initialOrderForChain('binance_sc', [EvmIndexer.BLOCKSCOUT, EvmIndexer.ROUTESCAN]))
+        .toEqual([EvmIndexer.ETHERSCAN]);
+      expect(initialOrderForChain('hyperliquid', [EvmIndexer.BLOCKSCOUT, EvmIndexer.ROUTESCAN]))
         .toEqual([EvmIndexer.ETHERSCAN]);
       expect(initialOrderForChain('optimism', [])).toEqual([EvmIndexer.ETHERSCAN]);
       expect(initialOrderForChain('scroll', [EvmIndexer.ETHERSCAN])).toEqual([EvmIndexer.BLOCKSCOUT]);

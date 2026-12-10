@@ -97,10 +97,10 @@ export const explorerUrls: AssetExplorerUrls = {
     transaction: 'https://scrollscan.com/tx/',
   },
   [Blockchain.HYPERLIQUID]: {
-    address: 'https://www.hyperscan.com/address/',
-    block: 'https://www.hyperscan.com/block/',
-    token: 'https://www.hyperscan.com/token/',
-    transaction: 'https://www.hyperscan.com/tx/',
+    address: 'https://hyperevmscan.io/address/',
+    block: 'https://hyperevmscan.io/block/',
+    token: 'https://hyperevmscan.io/token/',
+    transaction: 'https://hyperevmscan.io/tx/',
   },
   [Blockchain.SOLANA]: {
     address: 'https://solscan.io/account/',

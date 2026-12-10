@@ -1174,3 +1174,58 @@ def test_migration_25(database: DBHandler, with_cryptocompare_api_key: bool) -> 
             HistoricalPriceOracle.MANUAL.serialize(),
             HistoricalPriceOracle.COINGECKO.serialize(),
         ]
+
+
+@pytest.mark.parametrize(('saved_orders', 'expected_orders'), [
+    (None, None),
+    ({'gnosis': ['blockscout', 'etherscan']}, {'gnosis': ['blockscout', 'etherscan']}),
+    ({'hyperliquid': ['etherscan']}, {'hyperliquid': ['etherscan']}),
+    ({'hyperliquid': []}, {'hyperliquid': []}),
+    (
+        {'hyperliquid': ['blockscout'], 'gnosis': ['blockscout', 'etherscan']},
+        {'hyperliquid': ['etherscan'], 'gnosis': ['blockscout', 'etherscan']},
+    ),
+    (
+        {'hyperliquid': ['blockscout', 'etherscan']},
+        {'hyperliquid': ['etherscan']},
+    ),
+    (
+        {'hyperliquid': ['etherscan', 'blockscout']},
+        {'hyperliquid': ['etherscan']},
+    ),
+])
+def test_migration_31(
+        database: DBHandler,
+        saved_orders: dict[str, list[str]] | None,
+        expected_orders: dict[str, list[str]] | None,
+) -> None:
+    """Test migration 31 replaces saved hyperliquid blockscout indexer orders with etherscan."""
+    rotki = MockRotkiForMigrations(database)
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)',
+            ('last_data_migration', '30'),
+        )
+        if saved_orders is not None:
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)',
+                ('evm_indexers_order', json.dumps(saved_orders)),
+            )
+
+    with patch(
+        'rotkehlchen.data_migrations.manager.MIGRATION_LIST',
+        new=[next(migration for migration in MIGRATION_LIST if migration.version == 31)],
+    ):
+        DataMigrationManager(rotki).maybe_migrate_data()
+
+    with database.conn.read_ctx() as cursor:
+        row = cursor.execute(
+            'SELECT value FROM settings WHERE name=?',
+            ('evm_indexers_order',),
+        ).fetchone()
+
+    if expected_orders is None:
+        assert row is None
+    else:
+        assert row is not None
+        assert json.loads(row[0]) == expected_orders

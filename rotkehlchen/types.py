@@ -322,7 +322,6 @@ BLOCKSCOUT_SUPPORTED_CHAINS: Final = (
     ChainID.POLYGON_POS,
     ChainID.ARBITRUM_ONE,
     ChainID.BASE,
-    ChainID.HYPERLIQUID,
     ChainID.GNOSIS,
     ChainID.SCROLL,
 )
