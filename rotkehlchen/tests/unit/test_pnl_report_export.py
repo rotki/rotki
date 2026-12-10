@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import patch
 
 import pytest
+from marshmallow.exceptions import ValidationError
 
 from rotkehlchen.accounting.cost_basis.export import (
     StaleCostBasisError,
@@ -24,7 +25,15 @@ from rotkehlchen.accounting.cost_basis.report import (
     query_pnl_report_summary,
 )
 from rotkehlchen.accounting.export.csv import CSVWriteError
-from rotkehlchen.api.v1.schemas import HistoryEventFilterSchema
+from rotkehlchen.api.v1.schemas import (
+    EventGroupPositionSchema,
+    HistoryEventFilterSchema,
+    HistoryEventSchema,
+    HistoryEventsDeletionSchema,
+    PnlReportExportSchema,
+    PnlReportSummarySchema,
+    RealizedPnlSchema,
+)
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
@@ -40,6 +49,7 @@ from rotkehlchen.db.filtering import (
     HistoricalBalancesFilterQuery,
     HistoryEventFilterQuery,
     HistoryEventWithTxRefFilterQuery,
+    SolanaEventFilterQuery,
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import InputError
@@ -482,8 +492,8 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
     # 5. acquisitions_and_transfers.csv
     acq_headers, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
     assert acq_headers == [
-        'event_id', 'group_id', 'timestamp_utc', 'date', 'event_type', 'event_subtype',
-        'counterparty', 'location', 'location_path', 'account_label', 'protocol',
+        'event_id', 'group_id', 'timestamp_utc', 'date', 'movement_type', 'event_type',
+        'event_subtype', 'counterparty', 'location', 'location_path', 'account_label', 'protocol',
         'asset_symbol', 'asset_id', 'direction', 'amount', 'basis_per_unit_usd',
         'total_basis_usd', 'basis_source', 'lot_ids', 'rule_applied',
         'data_issues', 'tx_hash', 'explorer_url', 'notes',
@@ -491,6 +501,7 @@ def test_export_all_five_csvs_columns_values_and_enrichment(
     assert len(acq_rows) == summary['export_counts']['acquisitions_and_transfers'] == 1
     _assert_subset(acq_rows[0], {
         'event_id': str(buy_id),
+        'movement_type': 'acquisition',
         'basis_per_unit_usd': '1000',
         'total_basis_usd': '2000',
         'basis_source': 'price_oracle',
@@ -2115,10 +2126,9 @@ def test_eth2_exit_uncovered_principal_preserves_per_lot_basis_source(
 
 
 def test_end_of_second_boundary_aligned_for_history_events_and_pnl() -> None:
-    """`DBTimestampFilter`, `HistoricalBalancesFilterQuery`, and direct `HistoryEventFilterQuery`
-    (used by `/balances/historical/asset`) keep `<= to_ts * 1000` by default, while
-    `HistoryEventFilterSchema` (History Events drill-down & PnL endpoints) and
-    `with_pnl_timestamp_bounds` opt in to `< (to_ts + 1) * 1000`."""
+    """`DBTimestampFilter`, `HistoricalBalancesFilterQuery`, `HistoryEventFilterQuery`, and
+    `HistoryEventsDeletionSchema` keep `<= to_ts * 1000`, while History Events read schemas,
+    PnL schemas, and `with_pnl_timestamp_bounds` opt in to `< (to_ts + 1) * 1000`."""
     ts_filter = DBTimestampFilter(and_op=True, to_ts=Timestamp(1), scaling_factor=FVal(1000))
     assert ts_filter.prepare() == (['timestamp <= ?'], [Timestamp(1000)])
 
@@ -2135,17 +2145,50 @@ def test_end_of_second_boundary_aligned_for_history_events_and_pnl() -> None:
     assert 'timestamp <= ?' in base_sql
     assert Timestamp(1000) in base_bindings
 
-    api_query = HistoryEventFilterSchema().load({'to_timestamp': 1})['filter_query']
-    assert api_query.timestamp_filter.inclusive_end_second is True
-    api_sql, api_bindings = api_query.prepare(with_pagination=False, with_order=False)
-    assert 'timestamp < ?' in api_sql
-    assert Timestamp(2000) in api_bindings
+    # Base filter schema and deletion schema keep exact <= to_ts * 1000 cutoff
+    base_schema_query = HistoryEventFilterSchema().load({'to_timestamp': 1})['filter_query']
+    assert base_schema_query.timestamp_filter.inclusive_end_second is False
+    del_query = HistoryEventsDeletionSchema().load({'to_timestamp': 1})['filter_query']
+    assert del_query.timestamp_filter.inclusive_end_second is False
+    del_sql, del_bindings = del_query.prepare(with_pagination=False, with_order=False)
+    assert 'timestamp <= ?' in del_sql
+    assert Timestamp(1000) in del_bindings
+
+    # History Events read and PnL schemas explicitly opt in to < (to_ts + 1) * 1000
+    for schema, payload in (
+        (HistoryEventSchema(), {'to_timestamp': 1}),
+        (EventGroupPositionSchema(), {'to_timestamp': 1, 'group_identifier': 'g1'}),
+        (RealizedPnlSchema(), {'to_timestamp': 1}),
+        (PnlReportSummarySchema(), {'to_timestamp': 1}),
+        (PnlReportExportSchema(), {'to_timestamp': 1}),
+    ):
+        api_query = schema.load(payload)['filter_query']
+        assert api_query.timestamp_filter.inclusive_end_second is True
+        api_sql, api_bindings = api_query.prepare(with_pagination=False, with_order=False)
+        assert 'timestamp < ?' in api_sql
+        assert Timestamp(2000) in api_bindings
 
     pnl_query = with_pnl_timestamp_bounds(base_query)
     assert pnl_query.timestamp_filter.inclusive_end_second is True
     pnl_sql, pnl_bindings = pnl_query.prepare(with_pagination=False, with_order=False)
     assert 'timestamp < ?' in pnl_sql
     assert Timestamp(2000) in pnl_bindings
+
+    # SQLite signed 64-bit millisecond bounds are enforced before building queries
+    max_sec = ((1 << 63) - 1) // 1000  # 9223372036854775
+    with pytest.raises(ValidationError) as exc_info:
+        PnlReportExportSchema().load({'to_timestamp': max_sec})
+    assert 'to_timestamp' in exc_info.value.messages
+    assert PnlReportExportSchema().load({'to_timestamp': max_sec - 1})['filter_query'].timestamp_filter.to_ts == Timestamp(max_sec - 1)  # noqa: E501
+
+    with pytest.raises(ValidationError) as exc_info:
+        PnlReportExportSchema().load({'from_timestamp': max_sec + 1})
+    assert 'from_timestamp' in exc_info.value.messages
+    # Deletion schema (non-inclusive end second) allows max_sec but rejects max_sec + 1
+    assert HistoryEventsDeletionSchema().load({'to_timestamp': max_sec})['filter_query'].timestamp_filter.to_ts == Timestamp(max_sec)  # noqa: E501
+    with pytest.raises(ValidationError) as exc_info:
+        HistoryEventsDeletionSchema().load({'to_timestamp': max_sec + 1})
+    assert 'to_timestamp' in exc_info.value.messages
 
 
 def test_filter_scope_records_tx_refs_and_nested_location_label_values(
@@ -2178,6 +2221,17 @@ def test_filter_scope_records_tx_refs_and_nested_location_label_values(
     assert scope_single == 'group_identifier=["one,two"]'
     assert scope_two == 'group_identifier=["one","two"]'
     assert scope_single != scope_two
+
+    # Solana signatures must be serialized as base58 (accepted by the API), not 128-char hex
+    sol_sig = Signature.from_bytes(bytes(range(1, 65)))
+    sol_sig_str = str(sol_sig)
+    fq_sol = SolanaEventFilterQuery.make(signatures=[sol_sig])
+    sol_scope = _format_filter_scope(fq_sol)
+    assert f'tx_ref={sol_sig_str}' in sol_scope
+    assert sol_sig.to_bytes().hex() not in sol_scope
+    # Round-tripping the recorded tx_ref back through PnlReportExportSchema succeeds
+    reloaded = PnlReportExportSchema().load({'tx_refs': [sol_sig_str]})['filter_query']
+    assert _format_filter_scope(reloaded) == sol_scope
 
     # End-to-end check in rules_and_settings.csv
     _run_usd_cost_basis(
@@ -2376,18 +2430,24 @@ def test_eth2_taxable_slashing_excludes_drained_lots_from_validator_spend(
     cleanup_spend = next(r for r in val_spends if r['amount'] == '1')
     wallet_recv = next(r for r in exit_acq if r['direction'] == 'receive')
     _assert_subset(val_spend, {
+        'movement_type': 'transfer',
+        'account_label': 'validator:88',
         'amount': '30',
         'basis_per_unit_usd': '1000',
         'total_basis_usd': '30000',
         'lot_ids': str(recv_id),
     })
     _assert_subset(cleanup_spend, {
+        'movement_type': 'validator_cleanup',
+        'account_label': 'validator:88',
         'amount': '1',
         'basis_per_unit_usd': '1000',
         'total_basis_usd': '1000',
         'lot_ids': str(recv_id),
     })
     _assert_subset(wallet_recv, {
+        'movement_type': 'transfer',
+        'account_label': TEST_ADDR1,
         'amount': '30',
         'basis_per_unit_usd': '1000',
         'total_basis_usd': '30000',
@@ -2460,6 +2520,8 @@ def test_eth2_nontaxable_slashing_splits_principal_transfer_and_loss(
     principal_spend = next(r for r in spend_rows if r['amount'] == '30')
     loss_spend = next(r for r in spend_rows if r['amount'] == '2')
     _assert_subset(principal_spend, {
+        'movement_type': 'transfer',
+        'account_label': 'validator:89',
         'amount': '30',
         'basis_per_unit_usd': '1000',
         'total_basis_usd': '30000',
@@ -2467,6 +2529,8 @@ def test_eth2_nontaxable_slashing_splits_principal_transfer_and_loss(
         'rule_applied': 'built_in',
     })
     _assert_subset(loss_spend, {
+        'movement_type': 'slashing_loss',
+        'account_label': 'validator:89',
         'amount': '2',
         'basis_per_unit_usd': '1000',
         'total_basis_usd': '2000',
@@ -2474,11 +2538,122 @@ def test_eth2_nontaxable_slashing_splits_principal_transfer_and_loss(
         'rule_applied': 'built_in',
     })
     _assert_subset(recv_rows[0], {
+        'movement_type': 'transfer',
+        'account_label': TEST_ADDR1,
         'amount': '30',
         'basis_per_unit_usd': '1000',
         'total_basis_usd': '30000',
         'basis_source': 'transfer_in',
         'lot_ids': str(recv_id),
+    })
+
+
+def test_eth2_validator_identity_and_equal_amount_cleanup_distinction(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Validator-side ETH2 rows export `validator:<index>` as `account_label` while wallet-side
+    rows retain the wallet address (even when deposit and exit use different wallets), and equal
+    principal-transfer and cleanup spends (62 ETH deposited, 30 ETH exit) remain distinct via
+    `movement_type`."""
+    _setup_eth2_validator(database, validator_index=91)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(address=TEST_ADDR2, chain=SupportedBlockchain.ETHEREUM),
+            ],
+        )
+    recv_id, dep_id, exit_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, amount='62'),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=91,
+                sequence_index=0,
+                timestamp=TimestampMS(JAN_10_2024 * 1000),
+                amount=FVal('62'),
+                depositor=TEST_ADDR1,
+            ),
+            EthWithdrawalEvent(
+                validator_index=91,
+                timestamp=TimestampMS(FEB_15_2024 * 1000),
+                amount=FVal('30'),
+                withdrawal_address=TEST_ADDR2,
+                is_exit=True,
+            ),
+        ],
+        price_map={
+            (A_ETH, Timestamp(JAN_10_2024 - 100)): '1000',
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, FEB_15_2024): '2000',
+        },
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+
+    parsed = _export_and_parse(
+        database,
+        tmp_path,
+        {
+            PnlExportFile.PNL_EVENTS,
+            PnlExportFile.LOT_DISPOSALS,
+            PnlExportFile.ACQUISITIONS_AND_TRANSFERS,
+        },
+    )
+    _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
+    _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
+    _, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+
+    # Taxable 2 ETH slashing loss uses validator identity in both pnl_events and lot_disposals
+    assert len(pnl_rows) == 1
+    _assert_subset(pnl_rows[0], {
+        'event_id': str(exit_id),
+        'account_label': 'validator:91',
+        'protocol': 'eth2',
+        'amount': '2',
+    })
+    assert len(lot_rows) == 1
+    _assert_subset(lot_rows[0], {
+        'disposal_event_id': str(exit_id),
+        'account_label': 'validator:91',
+        'protocol': 'eth2',
+        'amount_disposed': '2',
+    })
+
+    # Deposit spend retains depositor wallet; deposit receipt uses validator identity
+    dep_rows = [r for r in acq_rows if r['event_id'] == str(dep_id)]
+    dep_spend = next(r for r in dep_rows if r['direction'] == 'spend')
+    dep_recv = next(r for r in dep_rows if r['direction'] == 'receive')
+    assert dep_spend['account_label'] == TEST_ADDR1
+    assert dep_spend['movement_type'] == 'transfer'
+    assert dep_recv['account_label'] == 'validator:91'
+    assert dep_recv['movement_type'] == 'transfer'
+
+    # Exit: 30 ETH principal spend and 30 ETH cleanup spend are distinct rows with different
+    # movement_type, both carrying validator:91; wallet receipt retains TEST_ADDR2
+    exit_acq = [r for r in acq_rows if r['event_id'] == str(exit_id)]
+    assert len(exit_acq) == 3
+    exit_spends = [r for r in exit_acq if r['direction'] == 'spend']
+    assert len(exit_spends) == 2
+    assert {r['movement_type'] for r in exit_spends} == {'transfer', 'validator_cleanup'}
+    for spend_row in exit_spends:
+        _assert_subset(spend_row, {
+            'account_label': 'validator:91',
+            'amount': '30',
+            'basis_per_unit_usd': '1000',
+            'total_basis_usd': '30000',
+            'lot_ids': str(recv_id),
+        })
+    # Deduplicating full CSV rows must keep both 30 ETH rows distinct
+    assert len({tuple(sorted(r.items())) for r in exit_spends}) == 2
+
+    wallet_recv = next(r for r in exit_acq if r['direction'] == 'receive')
+    _assert_subset(wallet_recv, {
+        'movement_type': 'transfer',
+        'account_label': TEST_ADDR2,
+        'amount': '30',
+        'total_basis_usd': '30000',
     })
 
 

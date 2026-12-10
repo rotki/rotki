@@ -682,6 +682,10 @@ class HistoryEventFilterSchema(
     # Withdrawals to an untracked address are not the user's, so they are kept out of every
     # user facing query. Deletion turns this off so such events remain deletable.
     EXCLUDE_UNTRACKED_WITHDRAWALS: ClassVar[bool] = True
+    # Only read/PnL schemas opt into whole-second upper bounds so deletion retains its exact
+    # `<= to_ts * 1000` cutoff.
+    INCLUSIVE_END_SECOND: ClassVar[bool] = False
+    _MAX_TIMESTAMP_MS_SECONDS: ClassVar[int] = ((1 << 63) - 1) // 1000
     exclude_ignored_assets = fields.Boolean(load_default=True)
     group_identifiers = DelimitedOrNormalList(EmptyAsNoneStringField(), load_default=None)
     location = LocationField(load_default=None)
@@ -716,6 +720,31 @@ class HistoryEventFilterSchema(
 
     # EthStakingEvent only
     validator_indices = DelimitedOrNormalList(fields.Integer(), load_default=None)
+
+    @validates_schema
+    def validate_timestamp_bounds(
+            self,
+            data: dict[str, Any],
+            **_kwargs: Any,
+    ) -> None:
+        if (
+            (from_ts := data.get('from_timestamp')) is not None and
+            from_ts > self._MAX_TIMESTAMP_MS_SECONDS
+        ):
+            raise ValidationError(
+                message=f'from_timestamp must be less than or equal to {self._MAX_TIMESTAMP_MS_SECONDS}',  # noqa: E501
+                field_name='from_timestamp',
+            )
+        max_to_ts = (
+            self._MAX_TIMESTAMP_MS_SECONDS - 1
+            if self.INCLUSIVE_END_SECOND
+            else self._MAX_TIMESTAMP_MS_SECONDS
+        )
+        if (to_ts := data.get('to_timestamp')) is not None and to_ts > max_to_ts:
+            raise ValidationError(
+                message=f'to_timestamp must be less than or equal to {max_to_ts}',
+                field_name='to_timestamp',
+            )
 
     @validates_schema
     def validate_amount_range(
@@ -889,10 +918,8 @@ class HistoryEventFilterSchema(
         else:
             filter_query = HistoryEventFilterQuery.make(**common_arguments)
 
-        # Second-precision `to_timestamp` on history/PnL API queries includes the full ending
-        # second so History Events drill-downs match PnL report periods without altering internal
-        # historical balance queries.
-        filter_query.timestamp_filter.inclusive_end_second = True
+        if self.INCLUSIVE_END_SECOND:
+            filter_query.timestamp_filter.inclusive_end_second = True
 
         return self.generate_fields_post_validation(data) | {
             'filter_query': filter_query,
@@ -909,6 +936,7 @@ class HistoryEventFilterSchema(
 
 class EventGroupPositionSchema(HistoryEventFilterSchema):
     """Schema for finding the position of a group in the filtered event list."""
+    INCLUSIVE_END_SECOND: ClassVar[bool] = True
     group_identifier = fields.String(required=True)
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -917,14 +945,21 @@ class EventGroupPositionSchema(HistoryEventFilterSchema):
 
 class RealizedPnlSchema(HistoryEventFilterSchema):
     """Schema for querying what the history events matching a filter realized."""
+    INCLUSIVE_END_SECOND: ClassVar[bool] = True
     group_by = StrEnumField(enum_class=RealizedPnlGroupBy, load_default=None)
 
     def generate_fields_post_validation(self, data: dict[str, Any]) -> dict[str, Any]:
         return {'group_by': data['group_by']}
 
 
+class PnlReportSummarySchema(HistoryEventFilterSchema):
+    """Schema for querying the history-based PnL report summary."""
+    INCLUSIVE_END_SECOND: ClassVar[bool] = True
+
+
 class PnlReportExportSchema(HistoryEventFilterSchema):
     """Schema for exporting normalized CSV/ZIP files for the history-based PnL report."""
+    INCLUSIVE_END_SECOND: ClassVar[bool] = True
     from_timestamp = TimestampField(load_default=None)
     to_timestamp = TimestampField(load_default=None)
     files = fields.List(
@@ -972,6 +1007,7 @@ class HistoryEventSchema(
     DBOrderBySchema,
 ):
     """Schema for querying history events"""
+    INCLUSIVE_END_SECOND: ClassVar[bool] = True
     aggregate_by_group_ids = fields.Boolean(load_default=False)
 
     @validates_schema

@@ -99,6 +99,15 @@ class PnlExportFile(StrEnum):
     ACQUISITIONS_AND_TRANSFERS = 'acquisitions_and_transfers'
 
 
+class AcquisitionMovementType(StrEnum):
+    """Machine-readable classification of rows in `acquisitions_and_transfers.csv`."""
+    ACQUISITION = 'acquisition'
+    TRANSFER = 'transfer'
+    SLASHING_LOSS = 'slashing_loss'
+    VALIDATOR_CLEANUP = 'validator_cleanup'
+    NONTAXABLE_SPEND = 'nontaxable_spend'
+
+
 DEFAULT_PNL_EXPORT_FILES: Final[tuple[PnlExportFile, ...]] = (
     PnlExportFile.PNL_EVENTS,
     PnlExportFile.LOT_DISPOSALS,
@@ -170,7 +179,8 @@ _FULL_COST_BASIS_COLUMNS: Final = (
     'cost_basis.basis_per_unit, cost_basis.basis_source, cost_basis.lots_consumed_json, '
     'cost_basis.proceeds, cost_basis.realized_pnl, cost_basis.taxfree_pnl, '
     'cost_basis.basis_removed, cost_basis.is_taxable, cost_basis.method, '
-    f'chain_events_info.tx_ref, history_events.extra_data, {_RESOLVED_NOTES_SQL}, cost_basis.id'
+    f'chain_events_info.tx_ref, history_events.extra_data, {_RESOLVED_NOTES_SQL}, cost_basis.id, '
+    'eth_staking_events_info.validator_index'
 )
 _SUMMARY_COST_BASIS_COLUMNS: Final = (
     'cost_basis.event_identifier, cost_basis.location, '
@@ -235,6 +245,7 @@ class CostBasisEventRow(NamedTuple):
     eth2_cleanup_basis: FVal | None = None
     eth2_cleanup_lot_ids: tuple[str, ...] | None = None
     eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None
+    validator_index: int | None = None
 
 
 def _extract_int_field(entry: Mapping[str, Any], key: str) -> int | None:
@@ -391,6 +402,7 @@ def _build_cost_basis_rows_query(
         'FROM event_cost_basis AS cost_basis '
         'JOIN history_events ON history_events.identifier = cost_basis.event_identifier '
         'LEFT JOIN chain_events_info ON chain_events_info.identifier = cost_basis.event_identifier '  # noqa: E501
+        'LEFT JOIN eth_staking_events_info ON eth_staking_events_info.identifier = cost_basis.event_identifier '  # noqa: E501
         'WHERE cost_basis.event_identifier IN '
         '(SELECT history_events.identifier AS history_events_identifier '
         f'{ALL_EVENTS_DATA_JOIN} {filters}){extra_sql}{order_clause}'
@@ -515,6 +527,7 @@ def iter_cost_basis_event_rows(
             eth2_cleanup_basis=eth2_cleanup_basis,
             eth2_cleanup_lot_ids=eth2_cleanup_lot_ids,
             eth2_receive_breakdown=eth2_receive_breakdown,
+            validator_index=raw[27],
         )
 
 

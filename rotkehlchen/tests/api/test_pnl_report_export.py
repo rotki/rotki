@@ -9,6 +9,7 @@ import pytest
 import requests
 
 from rotkehlchen.accounting.export.csv import CSVWriteError
+from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -280,3 +281,48 @@ def test_pnl_export_unbounded_and_one_sided_period_ranges(
         ),
         status_code=HTTPStatus.BAD_REQUEST,
     )
+    # Out-of-range timestamps that would overflow SQLite's signed 64-bit ms integer return 400
+    assert_error_response(
+        response=_post_export(
+            rotkehlchen_api_server,
+            {'to_timestamp': 9223372036854775},
+        ),
+        status_code=HTTPStatus.BAD_REQUEST,
+        contained_in_msg='to_timestamp',
+    )
+    assert_error_response(
+        response=_post_export(
+            rotkehlchen_api_server,
+            {'from_timestamp': 9223372036854776},
+        ),
+        status_code=HTTPStatus.BAD_REQUEST,
+        contained_in_msg='from_timestamp',
+    )
+
+
+@pytest.mark.usefixtures('materialized_export_pnl')
+def test_pnl_export_preserves_solana_tx_ref_in_filter_scope(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Filtering by a base58 Solana signature records the same base58 signature in `filter_scope`
+    so submitting it back as `tx_refs` succeeds with HTTP 200."""
+    sol_sig_str = str(Signature.from_bytes(bytes(range(1, 65))))
+    resp = _post_export(
+        rotkehlchen_api_server,
+        {'files': ['rules_and_settings'], 'tx_refs': [sol_sig_str]},
+    )
+    assert resp.status_code == HTTPStatus.OK
+    rs_rows = list(csv.DictReader(io.StringIO(resp.text)))
+    metadata = {row['key']: row['value'] for row in rs_rows if row['section'] == 'metadata'}
+    assert f'tx_ref={sol_sig_str}' in metadata['filter_scope']
+
+    # Re-submitting the recorded tx_ref value must be accepted by the endpoint
+    tx_ref_part = next(
+        part for part in metadata['filter_scope'].split('; ') if part.startswith('tx_ref=')
+    )
+    recorded_ref = tx_ref_part.removeprefix('tx_ref=')
+    replay_resp = _post_export(
+        rotkehlchen_api_server,
+        {'files': ['rules_and_settings'], 'tx_refs': [recorded_ref]},
+    )
+    assert replay_resp.status_code == HTTPStatus.OK

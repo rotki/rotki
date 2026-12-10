@@ -47,6 +47,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     RULES_AND_SETTINGS_HEALTH_KEYS,
     RULES_AND_SETTINGS_METADATA_KEYS,
     UNKNOWN_MONTH_KEY,
+    AcquisitionMovementType,
     CostBasisEventRow,
     PnlEventCategory,
     PnlExportFile,
@@ -71,6 +72,7 @@ from rotkehlchen.accounting.export.explorers import (
     get_transaction_explorers,
 )
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2, UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
@@ -102,7 +104,7 @@ from rotkehlchen.errors.misc import AddressNotSupported, InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
-from rotkehlchen.history.events.structures.types import HistoryEventSubType
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.chains import location_to_chain
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.types import AddressbookEntry, CostBasisMethod, TimestampMS
@@ -244,6 +246,19 @@ def _format_period_slug(filter_query: HistoryBaseEntryFilterQuery) -> str:
 _MAX_SCOPED_ISSUE_EVENT_IDS: Final = 5_000
 
 
+_SOLANA_SIGNATURE_BYTE_LEN: Final = 64
+
+
+def _format_bytes_filter_value(column: str, value: bytes) -> str:
+    """Serialize a bytes filter binding in the format accepted by the API."""
+    if column == 'tx_ref' and len(value) == _SOLANA_SIGNATURE_BYTE_LEN:
+        try:
+            return str(Signature.from_bytes(value))
+        except ValueError:
+            return value.hex()
+    return value.hex()
+
+
 def _format_db_filter(db_filter: DBFilter) -> str | None:
     """Format a single `DBFilter` (recursing into nested filters) into a reproducible scope string."""  # noqa: E501
     if isinstance(
@@ -275,7 +290,9 @@ def _format_db_filter(db_filter: DBFilter) -> str | None:
         locs = ','.join(sorted(str(loc) for loc in db_filter.locations))
         return f'excluded_locations={locs} ({db_filter.scope.value})'
     if isinstance(db_filter, DBMultiBytesFilter):
-        vals = ','.join(sorted(v.hex() for v in db_filter.values))
+        vals = ','.join(sorted(
+            _format_bytes_filter_value(db_filter.column, v) for v in db_filter.values
+        ))
         op = '!=' if db_filter.operator.upper() == 'NOT IN' else '='
         return f'{db_filter.column}{op}{vals}'
     if isinstance(db_filter, DBMultiStringFilter):
@@ -306,7 +323,7 @@ def _format_db_filter(db_filter: DBFilter) -> str | None:
         if db_filter.column == 'ignored' and db_filter.value == 0:
             return None
         if isinstance(db_filter.value, bytes):
-            val = db_filter.value.hex()
+            val = _format_bytes_filter_value(db_filter.column, db_filter.value)
         elif isinstance(db_filter.value, str):
             val = json.dumps(db_filter.value)
         else:
@@ -479,6 +496,16 @@ class _ExportContext:
         self.account_label_cache[cache_key] = enriched
         return enriched
 
+    def resolve_account_label(self, row: CostBasisEventRow) -> str:
+        """Resolve display `account_label`, using validator ID on ETH2 validator-side rows."""
+        if (
+            row.protocol == CPT_ETH2 and
+            row.validator_index is not None and
+            row.validator_index != UNKNOWN_VALIDATOR_INDEX
+        ):
+            return f'validator:{row.validator_index}'
+        return self.enrich_account_label(row.location, row.location_label)
+
     def common_event_parts(
             self,
             row: CostBasisEventRow,
@@ -507,7 +534,7 @@ class _ExportContext:
             _sanitize_csv_text(row.counterparty or ''),
             _sanitize_csv_text(row.location),
             self.resolve_location_path(location_id),
-            self.enrich_account_label(row.location, row.location_label),
+            self.resolve_account_label(row),
             _sanitize_csv_text(row.protocol or ''),
             asset_symbol,
             _sanitize_csv_text(row.asset_id),
@@ -840,7 +867,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             disposal_date,
             category,
             _sanitize_csv_text(row.location),
-            ctx.enrich_account_label(row.location, row.location_label),
+            ctx.resolve_account_label(row),
             _sanitize_csv_text(row.protocol or ''),
             asset_symbol,
             _sanitize_csv_text(row.asset_id),
@@ -1115,6 +1142,7 @@ def _make_eth2_principal_receive_row(
     )
     return (
         *leading,
+        AcquisitionMovementType.TRANSFER.value,
         *middle,
         basis_unit_str,
         str(bd.principal_basis),
@@ -1151,6 +1179,7 @@ def _make_eth2_principal_spend_row(
     leading, middle, trailing = ctx.common_event_parts(row, amount=principal_amount)
     return (
         *leading,
+        AcquisitionMovementType.TRANSFER.value,
         *middle,
         basis_unit_str,
         str(total_basis),
@@ -1178,6 +1207,7 @@ def _make_eth2_nontaxable_loss_spend_row(
     leading, middle, trailing = ctx.common_event_parts(row, amount=loss_amount)
     return (
         *leading,
+        AcquisitionMovementType.SLASHING_LOSS.value,
         *middle,
         basis_unit_str,
         str(loss_basis),
@@ -1201,6 +1231,7 @@ def _make_eth2_cleanup_spend_row(
     leading, middle, trailing = ctx.common_event_parts(row, amount=cleanup_amount)
     return (
         *leading,
+        AcquisitionMovementType.VALIDATOR_CLEANUP.value,
         *middle,
         basis_unit_str,
         str(cleanup_basis),
@@ -1250,6 +1281,7 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             leading, middle, trailing = ctx.common_event_parts(row, amount=bd.reward_amount)
             yield (
                 *leading,
+                AcquisitionMovementType.ACQUISITION.value,
                 *middle,
                 str(bd.reward_basis_per_unit),
                 str(bd.reward_amount * bd.reward_basis_per_unit),
@@ -1303,6 +1335,11 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 total_basis_str = str(effective_amount * basis_unit)
             basis_source = row.basis_source or ''
             lot_ids = row.lot_created_id or ''
+            movement_type = (
+                AcquisitionMovementType.TRANSFER.value
+                if basis_source == BasisSource.TRANSFER_IN.value
+                else AcquisitionMovementType.ACQUISITION.value
+            )
         else:
             if row.basis_removed is None:
                 basis_unit_str = total_basis_str = ''
@@ -1314,10 +1351,27 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             lot_ids = ','.join(dict.fromkeys(
                 str(lot['lot_id']) for lot in row.lots_consumed if 'lot_id' in lot
             ))
+            movement_type = (
+                AcquisitionMovementType.TRANSFER.value
+                if (
+                    row.basis_transfer_in_event_id is not None or
+                    row.entry_type in {
+                        HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
+                        HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
+                    } or
+                    row.event_type in {
+                        HistoryEventType.TRANSFER,
+                        HistoryEventType.DEPOSIT,
+                        HistoryEventType.WITHDRAWAL,
+                    }
+                )
+                else AcquisitionMovementType.NONTAXABLE_SPEND.value
+            )
 
         rule_info = ctx.resolve_rule_info(row)
         yield (
             *leading,
+            movement_type,
             *middle,
             basis_unit_str,
             total_basis_str,
@@ -1376,7 +1430,7 @@ _CSV_SPEC: Final[dict[
     ),
     PnlExportFile.ACQUISITIONS_AND_TRANSFERS: (
         (
-            *_COMMON_PREFIX_HEADERS, *_COMMON_MIDDLE_HEADERS,
+            *_COMMON_PREFIX_HEADERS, 'movement_type', *_COMMON_MIDDLE_HEADERS,
             'basis_per_unit_{ccy}', 'total_basis_{ccy}', 'basis_source', 'lot_ids',
             'rule_applied',
             *_COMMON_SUFFIX_HEADERS,
