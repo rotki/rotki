@@ -81,9 +81,7 @@ KEY_REJECTED_SKIP_SECONDS: Final = 600
 BLOCKSCOUT_INCOMPLETE_RANGE_COOLDOWN: Final = HOUR_IN_SECONDS
 # Backstop on how many failed ranges are remembered per chain. The oldest are dropped first.
 BLOCKSCOUT_INCOMPLETE_RANGES_PER_CHAIN: Final = 50
-AUTOSCOUT_INSTANCES: Final[dict[ChainID, str]] = {  # self launched instances by chains. Not in the PRO apis  # noqa: E501
-    ChainID.HYPERLIQUID: 'https://www.hyperscan.com',
-}
+AUTOSCOUT_INSTANCES: Final[dict[ChainID, str]] = {}  # self launched instances by chains. Not in the PRO apis  # noqa: E501
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
