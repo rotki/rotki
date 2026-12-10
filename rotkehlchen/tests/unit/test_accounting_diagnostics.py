@@ -12,7 +12,11 @@ from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_EUR, A_USDC
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
+from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
+    HistoryEventLinkType,
+    HistoryMappingState,
+)
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -46,12 +50,20 @@ from rotkehlchen.history.data_issues.remediation.plans import (
 )
 from rotkehlchen.history.data_issues.transaction_diagnostics import (
     explain_bridge_match,
+    explain_exchange_transfer_match,
     inspect_transaction,
 )
+from rotkehlchen.history.data_issues.types import UnmatchedExchangeTransferIssuePayload
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN, LOCATION_OPTIMISM
+from rotkehlchen.locations.constants import (
+    LOCATION_ETHEREUM,
+    LOCATION_HYPERLIQUID,
+    LOCATION_KRAKEN,
+    LOCATION_OPTIMISM,
+)
 from rotkehlchen.tasks.historical_balances import (
     Bucket,
     BucketEffectRule,
@@ -63,7 +75,10 @@ from rotkehlchen.types import SPAM_PROTOCOL, ChainID, EvmTransaction, Timestamp,
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
 
@@ -101,7 +116,11 @@ def _event(
     )
 
 
-def _add(database: DBHandler, events: list[EvmEvent], customized: bool = False) -> list[int]:
+def _add(
+        database: DBHandler,
+        events: Sequence[HistoryBaseEntry],
+        customized: bool = False,
+) -> list[int]:
     with database.user_write() as write_cursor:
         return [DBHistoryEvents(database).add_history_event(  # type: ignore[misc]
             write_cursor=write_cursor,
@@ -1282,3 +1301,228 @@ def test_upgrade_invalidation_clears_preexisting_dust_stop_and_split_brain(
         assert trace_bucket(database=database, bucket=bucket, offset=0)['summary']['derived_balances_stale'] is False  # noqa: E501
     finally:
         CachedSettings().reset()
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
+def test_explain_data_issue_next_actions_gating_and_arguments(database: DBHandler) -> None:
+    """EVM stops include preview_remediation(kind='redecode') and receipt copy; non-EVM stops
+    omit redecode and receipt copy; unmatched_exchange_transfer points to
+    explain_exchange_transfer_match."""
+    evm_spend = _event(1_000, HistoryEventType.SPEND, '1')
+    non_evm_spend = HistoryEvent(
+        group_identifier='hl_trade_1',
+        sequence_index=0,
+        timestamp=TimestampMS(2_000),
+        location=LOCATION_HYPERLIQUID,
+        location_label='hl_acct',
+        event_type=HistoryEventType.TRADE,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_ETH,
+        amount=FVal('1'),
+    )
+    exchange_deposit = AssetMovement(
+        group_identifier='kraken_dep_1',
+        timestamp=TimestampMS(3_000),
+        location=LOCATION_KRAKEN,
+        location_label='kraken_main',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal('0.5'),
+    )
+    _evm_id, _non_evm_id, deposit_id = _add(database, [evm_spend, non_evm_spend, exchange_deposit])
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+
+    issues_manager = DataIssuesManager(database)
+    unmatched_issue_id = issues_manager.write_issue(
+        kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
+        location=LOCATION_KRAKEN,
+        location_label='kraken_main',
+        protocol=None,
+        asset=A_ETH.identifier,
+        payload=UnmatchedExchangeTransferIssuePayload(
+            event_identifier=deposit_id,
+            group_identifier='kraken_dep_1',
+            subtype='receive',
+            amount='0.5',
+        ),
+        ts_start=3_000,
+        ts_end=3_000,
+    )
+
+    nb_issues = issues_manager.list_issues(
+        DataIssuesFilterQuery.make(kinds=[IssueKind.NEGATIVE_BALANCE]),
+    )
+    by_location = {issue.location: issue.id for issue in nb_issues}
+
+    evm_explanation = explain_data_issue(database, by_location[LOCATION_ETHEREUM])
+    evm_actions = {action['tool']: action for action in evm_explanation['next_actions']}
+    assert list(evm_actions) == ['trace_bucket', 'inspect_transaction', 'preview_remediation']
+    assert 'receipt' in evm_actions['inspect_transaction']['why'].lower()
+    assert evm_actions['preview_remediation']['arguments'] == {
+        'kind': 'redecode',
+        'group_identifiers': [evm_spend.group_identifier],
+    }
+
+    non_evm_explanation = explain_data_issue(database, by_location[LOCATION_HYPERLIQUID])
+    non_evm_actions = {action['tool']: action for action in non_evm_explanation['next_actions']}
+    assert list(non_evm_actions) == ['trace_bucket', 'inspect_transaction']
+    assert 'receipt' not in non_evm_actions['inspect_transaction']['why'].lower()
+    assert non_evm_actions['inspect_transaction']['arguments'] == {
+        'group_identifier': 'hl_trade_1',
+    }
+
+    transfer_explanation = explain_data_issue(database, unmatched_issue_id)
+    assert transfer_explanation['next_actions'] == [{
+        'tool': 'explain_exchange_transfer_match',
+        'arguments': {'event_identifier': deposit_id},
+        'why': 'See every candidate counterpart and why it was rejected',
+    }]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
+def test_explain_exchange_transfer_match_reports_candidates_and_rejections(
+        database: DBHandler,
+) -> None:
+    anchor_ts = 1_700_000_000_000
+    movement_tx_hash = make_evm_tx_hash()
+    deposit = AssetMovement(
+        group_identifier='kraken_dep_match',
+        timestamp=TimestampMS(anchor_ts),
+        location=LOCATION_KRAKEN,
+        location_label='kraken_main',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal('1'),
+        extra_data={'transaction_id': str(movement_tx_hash), 'address': TEST_ADDR1},
+    )
+    fee = AssetMovement(
+        group_identifier='kraken_dep_match',
+        timestamp=TimestampMS(anchor_ts),
+        location=LOCATION_KRAKEN,
+        location_label='kraken_main',
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_ETH,
+        amount=FVal('0.01'),
+    )
+    eligible_spend = _event(
+        anchor_ts - 60_000,
+        HistoryEventType.SPEND,
+        '1.01',
+        tx_hash=movement_tx_hash,
+    )
+    same_exchange = AssetMovement(
+        group_identifier='kraken_other',
+        timestamp=TimestampMS(anchor_ts - 30_000),
+        location=LOCATION_KRAKEN,
+        location_label='kraken_other',
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_ETH,
+        amount=FVal('1'),
+    )
+    wrong_amount = _event(anchor_ts - 50_000, HistoryEventType.SPEND, '0.4')
+    wrong_direction = _event(anchor_ts - 40_000, HistoryEventType.RECEIVE, '1')
+    protocol_event = _event(
+        anchor_ts - 45_000,
+        HistoryEventType.SPEND,
+        '1',
+        counterparty='uniswap-v3',
+    )
+    gas_fee = _event(
+        anchor_ts - 60_000,
+        HistoryEventType.SPEND,
+        '0.001',
+        event_subtype=HistoryEventSubType.FEE,
+        counterparty=CPT_GAS,
+    )
+    outside_window = _event(anchor_ts - 25 * 3600 * 1000, HistoryEventType.SPEND, '1')
+    already_linked_event = _event(anchor_ts - 70_000, HistoryEventType.SPEND, '1')
+    other_movement = AssetMovement(
+        group_identifier='other_linked_mov',
+        timestamp=TimestampMS(anchor_ts - 70_000),
+        location=LOCATION_KRAKEN,
+        location_label='kraken_main',
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal('1'),
+    )
+    (
+        deposit_id,
+        fee_id,
+        eligible_id,
+        same_exchange_id,
+        wrong_amount_id,
+        wrong_direction_id,
+        protocol_id,
+        gas_fee_id,
+        outside_window_id,
+        already_linked_id,
+        other_movement_id,
+    ) = _add(database, [
+        deposit,
+        fee,
+        eligible_spend,
+        same_exchange,
+        wrong_amount,
+        wrong_direction,
+        protocol_event,
+        gas_fee,
+        outside_window,
+        already_linked_event,
+        other_movement,
+    ])
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO history_event_links (left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (
+                other_movement_id,
+                already_linked_id,
+                HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+            ),
+        )
+
+    result = explain_exchange_transfer_match(database, deposit_id)
+    assert result is not None
+    assert result['direction'] == 'deposit'
+    assert result['fee'] == {'asset': A_ETH.identifier, 'amount': '0.01'}
+    assert result['metadata'] == {'tx_ref': str(movement_tx_hash), 'address': TEST_ADDR1}
+    assert result['search']['expected_amounts'] == ['1', '1.01']
+    assert result['conclusion'] == 'unique_eligible_candidate'
+    assert result['eligible_count'] == 1
+    assert result['auto_match_candidate_ids'] == [eligible_id]
+
+    by_id = {entry['event_identifier']: entry for entry in result['candidates']}
+    assert gas_fee_id not in by_id  # noisy gas fees are omitted from candidates
+    assert result['rejection_counts']['gas_fee'] == 1
+    assert by_id[eligible_id]['rejection'] is None
+    assert by_id[eligible_id]['eligible_for_auto_match'] is True
+    assert by_id[eligible_id]['amount_difference'] == '0'
+    assert by_id[same_exchange_id]['rejection'] == 'same_location'
+    assert by_id[wrong_amount_id]['rejection'] == 'amount_mismatch'
+    assert by_id[wrong_direction_id]['rejection'] == 'wrong_direction'
+    assert by_id[protocol_id]['rejection'] == 'protocol_counterparty'
+    assert by_id[outside_window_id]['rejection'] == 'outside_time_window'
+    assert by_id[already_linked_id]['rejection'] == 'already_linked'
+
+    # Non-anchor events return None (onchain event or fee movement).
+    assert explain_exchange_transfer_match(database, eligible_id) is None
+    assert explain_exchange_transfer_match(database, fee_id) is None
+
+    # Linked movement reports already_linked.
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO history_event_links (left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (
+                deposit_id,
+                eligible_id,
+                HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+            ),
+        )
+    linked_result = explain_exchange_transfer_match(database, deposit_id)
+    assert linked_result is not None
+    assert linked_result['conclusion'] == 'already_linked'
+    assert linked_result['link_state'] == {
+        'linked_event_identifiers': [eligible_id],
+        'ignored': False,
+    }

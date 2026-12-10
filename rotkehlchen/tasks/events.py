@@ -1,6 +1,7 @@
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
+from enum import StrEnum
 from operator import itemgetter
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -75,7 +76,7 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import is_valid_ethereum_tx_hash, ts_ms_to_sec, ts_now, ts_sec_to_ms
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
     from rotkehlchen.chain.accounts import BlockchainAccounts
     from rotkehlchen.chain.aggregator import ChainsAggregator
@@ -1505,44 +1506,59 @@ def resolve_asset_movement_external(
     return True
 
 
-def should_exclude_possible_match(
+class MovementCandidateRejection(StrEnum):
+    """Why a candidate event cannot match an exchange asset movement."""
+    AUTO_IGNORED_MOVEMENT = 'auto_ignored_movement'
+    KRAK_TRANSFER_LOCATION_MISMATCH = 'krak_transfer_location_mismatch'
+    SAME_LOCATION = 'same_location'
+    GAS_FEE = 'gas_fee'
+    PROTOCOL_COUNTERPARTY = 'protocol_counterparty'
+    CONFLICTING_EXCHANGE_EVENT = 'conflicting_exchange_event'
+    APPROVAL_EVENT = 'approval_event'
+    INTERNAL_TRANSFER = 'internal_transfer'
+    WRONG_DIRECTION = 'wrong_direction'
+    ALREADY_LINKED = 'already_linked'
+    AMOUNT_MISMATCH = 'amount_mismatch'
+
+
+def get_movement_candidate_exclusion_reason(
         asset_movement: AssetMovement,
         event: HistoryBaseEntry,
         blockchain_accounts: BlockchainAccounts,
         already_matched_event_ids: set[int],
         exclude_protocol_counterparty: bool = True,
         exclude_unexpected_direction: bool = False,
-) -> bool:
-    """Check if the given event should be excluded from being a possible match.
-    Returns True in the following cases:
-    - Event is from the same exchange as the asset movement
+) -> MovementCandidateRejection | None:
+    """Return the first reason ``event`` is excluded as a possible match, or None if eligible.
+
+    Checks in order:
+    - Event is an auto-ignored asset movement
+    - Krak transfer location requirement is not met
+    - Event is from the same location/exchange as the asset movement
+    - Onchain gas fee event
+    - Onchain event has a non-exchange protocol counterparty (when exclude_protocol_counterparty)
+    - Onchain exchange event with conflicting side
     - Event is an INFORMATIONAL/APPROVE event
-    - Event is a TRANSFER/NONE between tracked accounts.
-    - Onchain event has a non-exchange counterparty (when exclude_protocol_counterparty=True)
+    - Event is a TRANSFER/NONE between tracked blockchain accounts
     - exclude_unexpected_direction is True and the event direction opposes the expected direction
-       for the movement type. Used for close matches only (allows manually matching edge cases).
-       Uses accounting direction instead of balance tracking direction, since the onchain match
-       for a withdrawal could have been customized to also be a withdrawal for instance (NEUTRAL
-       accounting direction vs OUT balance tracking direction). But if there are multiple close
-       matches, the match will be narrowed by the balance tracking direction later.
-    - Event identifier is in the list of already matched ids.
-    - Gas events
+      for the movement type (uses accounting direction; tie-breaking narrows by balance direction)
+    - Event identifier is already participating in an asset movement match
     """
     if isinstance(event, AssetMovement) and _should_auto_ignore_movement(asset_movement=event):
-        return True
+        return MovementCandidateRejection.AUTO_IGNORED_MOVEMENT
 
     if is_krak_transfer(asset_movement) and event.location != LOCATION_KRAKEN:
-        return True
+        return MovementCandidateRejection.KRAK_TRANSFER_LOCATION_MISMATCH
 
     if (
         isinstance(event, AssetMovement) and
         is_krak_transfer(event) and
         asset_movement.location != LOCATION_KRAKEN
     ):
-        return True
+        return MovementCandidateRejection.KRAK_TRANSFER_LOCATION_MISMATCH
 
     if event.location == asset_movement.location:
-        return True  # only allow exchange-to-exchange between different exchanges
+        return MovementCandidateRejection.SAME_LOCATION
 
     is_deposit = asset_movement.event_subtype == HistoryEventSubType.RECEIVE
     if isinstance(event, OnchainEvent):
@@ -1551,7 +1567,7 @@ def should_exclude_possible_match(
             event.event_subtype == HistoryEventSubType.FEE and
             getattr(event, 'counterparty', None) == CPT_GAS
         ):
-            return True
+            return MovementCandidateRejection.GAS_FEE
 
         if exclude_protocol_counterparty and (  # Protocol counterparties should not auto-match exchange movements.  # noqa: E501
             event.counterparty is not None and
@@ -1562,7 +1578,7 @@ def should_exclude_possible_match(
                 event.event_subtype == HistoryEventSubType.BRIDGE
             )
         ):
-            return True
+            return MovementCandidateRejection.PROTOCOL_COUNTERPARTY
 
         if event.counterparty in EXCHANGES_CPT and (
             event.extra_data is None or
@@ -1592,13 +1608,13 @@ def should_exclude_possible_match(
                 )
             )
         ):
-            return True
+            return MovementCandidateRejection.CONFLICTING_EXCHANGE_EVENT
 
     if (
         event.event_type == HistoryEventType.INFORMATIONAL and
         event.event_subtype == HistoryEventSubType.APPROVE
     ):
-        return True
+        return MovementCandidateRejection.APPROVAL_EVENT
 
     if (
         event.event_type == HistoryEventType.TRANSFER and
@@ -1612,7 +1628,7 @@ def should_exclude_possible_match(
             event.location in (LOCATION_BITCOIN, LOCATION_BITCOIN_CASH)
         ) or addr in chain_accounts)
     ):
-        return True
+        return MovementCandidateRejection.INTERNAL_TRANSFER
 
     if exclude_unexpected_direction:
         expected_direction = (
@@ -1621,9 +1637,68 @@ def should_exclude_possible_match(
             else EventDirection.IN
         )
         if event.maybe_get_direction() not in {EventDirection.NEUTRAL, expected_direction}:
-            return True
+            return MovementCandidateRejection.WRONG_DIRECTION
 
-    return event.identifier in already_matched_event_ids
+    if event.identifier in already_matched_event_ids:
+        return MovementCandidateRejection.ALREADY_LINKED
+
+    return None
+
+
+def classify_movement_candidate(
+        asset_movement: AssetMovement,
+        candidate: HistoryBaseEntry,
+        expected_amounts: Sequence[FVal],
+        tolerance: FVal,
+        blockchain_accounts: BlockchainAccounts,
+        already_matched_event_ids: set[int],
+        exclude_protocol_counterparty: bool = True,
+) -> MovementCandidateRejection | None:
+    """Classify a candidate counterpart for an exchange asset movement.
+
+    Returns ``None`` if the candidate passes all exclusion and amount checks, or the first
+    failing ``MovementCandidateRejection`` reason.
+    """
+    if (reason := get_movement_candidate_exclusion_reason(
+        asset_movement=asset_movement,
+        event=candidate,
+        blockchain_accounts=blockchain_accounts,
+        already_matched_event_ids=already_matched_event_ids,
+        exclude_protocol_counterparty=exclude_protocol_counterparty,
+        exclude_unexpected_direction=True,
+    )) is not None:
+        return reason
+
+    if not any(
+        _match_amount(
+            movement_amount=expected_amount,
+            event_amount=candidate.amount,
+            tolerance=tolerance,
+        )
+        for expected_amount in expected_amounts
+    ):
+        return MovementCandidateRejection.AMOUNT_MISMATCH
+
+    return None
+
+
+def should_exclude_possible_match(
+        asset_movement: AssetMovement,
+        event: HistoryBaseEntry,
+        blockchain_accounts: BlockchainAccounts,
+        already_matched_event_ids: set[int],
+        exclude_protocol_counterparty: bool = True,
+        exclude_unexpected_direction: bool = False,
+) -> bool:
+    """Check if the given event should be excluded from being a possible match."""
+    return get_movement_candidate_exclusion_reason(
+        asset_movement=asset_movement,
+        event=event,
+        blockchain_accounts=blockchain_accounts,
+        already_matched_event_ids=already_matched_event_ids,
+        exclude_protocol_counterparty=exclude_protocol_counterparty,
+        exclude_unexpected_direction=exclude_unexpected_direction,
+    ) is not None
 
 
 def _match_amount(

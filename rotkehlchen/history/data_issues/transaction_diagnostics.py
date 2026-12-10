@@ -37,7 +37,9 @@ from rotkehlchen.history.data_issues.diagnostics import (
     serialize_effects,
     serialize_event_summary,
 )
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
+from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
     HistoryEventSubType,
@@ -54,7 +56,18 @@ from rotkehlchen.tasks.bridges import (
     get_event_bridge_data,
     is_zksync_lite_exit,
 )
-from rotkehlchen.tasks.events import get_already_matched_event_ids
+from rotkehlchen.tasks.events import (
+    MovementCandidateRejection,
+    _get_assets_in_collection,
+    _get_expected_amounts,
+    _get_movement_match_window,
+    _get_movement_timestamp_range_ms,
+    _query_asset_movement_candidates,
+    _should_auto_ignore_movement,
+    classify_movement_candidate,
+    find_asset_movement_matches,
+    get_already_matched_event_ids,
+)
 from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.utils.misc import bytes_to_address
 
@@ -511,5 +524,245 @@ def explain_bridge_match(database: DBHandler, event_identifier: int) -> dict[str
             'Zero eligible candidates means none of the saved events qualifies, not that no '
             'counterpart exists: it may be on an untracked account, not yet pulled or '
             'decoded, or settled outside the searched range'
+        ) if conclusion == 'zero_eligible_candidates' else None,
+    }
+
+
+def _movement_link_state(database: DBHandler, event_identifier: int) -> dict[str, Any]:
+    link_type = HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()
+    with database.conn.read_ctx() as cursor:
+        linked_ids = sorted({
+            int(right_id if left_id == event_identifier else left_id)
+            for left_id, right_id in cursor.execute(
+                'SELECT left_event_id, right_event_id FROM history_event_links '
+                'WHERE link_type = ? AND (left_event_id = ? OR right_event_id = ?)',
+                (link_type, event_identifier, event_identifier),
+            )
+        })
+        ignored = cursor.execute(
+            'SELECT 1 FROM history_event_link_ignores WHERE event_id = ? AND link_type = ?',
+            (event_identifier, link_type),
+        ).fetchone() is not None
+    return {
+        'linked_event_identifiers': linked_ids,
+        'ignored': ignored,
+    }
+
+
+def is_exchange_transfer_anchor(event: HistoryBaseEntry) -> bool:
+    """Whether the event is an exchange deposit/withdrawal movement the matcher pairs."""
+    return isinstance(event, AssetMovement) and event.event_subtype in (
+        HistoryEventSubType.RECEIVE,
+        HistoryEventSubType.SPEND,
+    )
+
+
+def _serialize_movement_candidate(
+        movement: AssetMovement,
+        candidate: HistoryBaseEntry,
+        expected_amounts: list[FVal],
+        eligible_for_auto_match: bool,
+        within_window: bool,
+        rejection: str | None,
+) -> dict[str, Any]:
+    closest_expected = min(expected_amounts, key=lambda expected: abs(candidate.amount - expected))
+    return {
+        'event_identifier': candidate.identifier,
+        'group_identifier': candidate.group_identifier,
+        'location': candidate.location,
+        'location_label': candidate.location_label,
+        'candidate_kind': 'exchange' if isinstance(candidate, AssetMovement) else 'onchain',
+        'event_type': candidate.event_type.serialize(),
+        'event_subtype': candidate.event_subtype.serialize(),
+        'asset': candidate.asset.identifier,
+        'amount': str(candidate.amount),
+        'amount_difference': str(candidate.amount - closest_expected),
+        'counterparty': getattr(candidate, 'counterparty', None),
+        'tx_ref': str(candidate.tx_ref) if isinstance(candidate, OnchainEvent) else None,
+        'timestamp_ms': candidate.timestamp,
+        'seconds_from_anchor': (candidate.timestamp - movement.timestamp) // 1000,
+        'within_window': within_window,
+        'eligible_for_auto_match': eligible_for_auto_match,
+        'rejection': rejection,
+    }
+
+
+def explain_exchange_transfer_match(
+        database: DBHandler,
+        event_identifier: int,
+) -> dict[str, Any] | None:
+    """Every candidate counterpart of an exchange transfer, and why each was or wasn't eligible.
+
+    Runs the asset-movement matcher's own classification rules and reports eligible and
+    near-miss candidates (up to ``NEAR_MISS_WINDOW_FACTOR`` match windows away). Gas fee
+    events are counted in ``rejection_counts`` but omitted from ``candidates`` to avoid noise.
+
+    Returns None when the event does not exist or is not an exchange deposit/withdrawal movement.
+    """
+    events_db = DBHistoryEvents(database)
+    with database.conn.read_ctx() as cursor:
+        found = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(identifiers=[event_identifier]),
+        )
+    if len(found) != 1 or not is_exchange_transfer_anchor(found[0]):
+        return None
+
+    movement = found[0]
+    assert isinstance(movement, AssetMovement)
+    settings = CachedSettings().get_settings()
+    is_deposit = movement.event_subtype == HistoryEventSubType.RECEIVE
+    fee_event = next(
+        (
+            event for event in get_group_events(database, movement.group_identifier)
+            if isinstance(event, AssetMovement) and event.event_subtype == HistoryEventSubType.FEE
+        ),
+        None,
+    )
+    window = _get_movement_match_window(
+        asset_movement=movement,
+        default_match_window=settings.asset_movement_time_range,
+    )
+    in_from, in_to = _get_movement_timestamp_range_ms(
+        asset_movement=movement,
+        time_range_seconds=window,
+    )
+    near_from, near_to = _get_movement_timestamp_range_ms(
+        asset_movement=movement,
+        time_range_seconds=window * NEAR_MISS_WINDOW_FACTOR,
+    )
+    assets_in_collection = _get_assets_in_collection(
+        asset_movement=movement,
+        assets_in_collection_cache={},
+    )
+    expected_amounts = _get_expected_amounts(
+        asset_movement=movement,
+        is_deposit=is_deposit,
+        fee_event=fee_event,
+    )
+    link_state = _movement_link_state(database=database, event_identifier=event_identifier)
+    with database.conn.read_ctx() as cursor:
+        excluded_ids = get_already_matched_event_ids(
+            cursor=cursor,
+            link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+        )
+        excluded_ids.discard(event_identifier)
+        blockchain_accounts = database.get_blockchain_accounts(cursor)
+        pool = _query_asset_movement_candidates(
+            events_db=events_db,
+            cursor=cursor,
+            asset_timestamp_ranges=[(assets_in_collection, near_from, near_to)],
+        )
+        in_window_pool = [
+            candidate for candidate in pool
+            if candidate.identifier != event_identifier and in_from <= candidate.timestamp <= in_to
+        ]
+        matched = find_asset_movement_matches(
+            events_db=events_db,
+            asset_movement=movement,
+            is_deposit=is_deposit,
+            fee_event=fee_event,
+            match_window=window,
+            cursor=cursor,
+            assets_in_collection=assets_in_collection,
+            blockchain_accounts=blockchain_accounts,
+            already_matched_event_ids=excluded_ids,
+            tolerance=settings.asset_movement_amount_tolerance,
+            preloaded_possible_matches=in_window_pool,
+        )
+        processing_state = get_processing_state(cursor=cursor, database=database)
+
+    matched_ids = {event.identifier for event in matched if event.identifier is not None}
+    candidates: list[dict[str, Any]] = []
+    rejection_counts: defaultdict[str, int] = defaultdict(int)
+    eligible_count = 0
+    for candidate in pool:
+        if candidate.identifier == event_identifier:
+            continue
+        rejection = classify_movement_candidate(
+            asset_movement=movement,
+            candidate=candidate,
+            expected_amounts=expected_amounts,
+            tolerance=settings.asset_movement_amount_tolerance,
+            blockchain_accounts=blockchain_accounts,
+            already_matched_event_ids=excluded_ids,
+        )
+        in_window = in_from <= candidate.timestamp <= in_to
+        reason = rejection.value if rejection is not None else (
+            None if in_window else 'outside_time_window'
+        )
+        if reason is not None:
+            rejection_counts[reason] += 1
+            if rejection == MovementCandidateRejection.GAS_FEE:
+                continue
+        else:
+            eligible_count += 1
+        candidates.append(_serialize_movement_candidate(
+            movement=movement,
+            candidate=candidate,
+            expected_amounts=expected_amounts,
+            eligible_for_auto_match=reason is None and candidate.identifier in matched_ids,
+            within_window=in_window,
+            rejection=reason,
+        ))
+
+    if len(link_state['linked_event_identifiers']) != 0:
+        conclusion = 'already_linked'
+    elif link_state['ignored']:
+        conclusion = 'ignored'
+    elif _should_auto_ignore_movement(asset_movement=movement):
+        conclusion = 'auto_ignored'
+    elif len(matched) == 1:
+        conclusion = 'unique_eligible_candidate'
+    elif len(matched) > 1:
+        conclusion = 'ambiguous'
+    else:
+        conclusion = 'zero_eligible_candidates'
+
+    candidates.sort(key=lambda x: (
+        x['rejection'] is not None,
+        not x['eligible_for_auto_match'],
+        not x['within_window'],
+        abs(x['seconds_from_anchor']),
+    ))
+    extra_data = movement.extra_data or {}
+    return {
+        'movement_event': serialize_event_summary(movement),
+        'direction': 'deposit' if is_deposit else 'withdrawal',
+        'fee': None if fee_event is None else {
+            'asset': fee_event.asset.identifier,
+            'amount': str(fee_event.amount),
+        },
+        'metadata': {
+            'tx_ref': extra_data.get('transaction_id'),
+            'address': extra_data.get('address'),
+        },
+        'processing': processing_state,
+        'link_state': link_state,
+        'conclusion': conclusion,
+        'search': {
+            'window_s': window,
+            'searched_from_ts_ms': near_from,
+            'searched_to_ts_ms': near_to,
+            'window_from_ts_ms': in_from,
+            'window_to_ts_ms': in_to,
+            'amount_tolerance': str(settings.asset_movement_amount_tolerance),
+            'expected_amounts': [str(amount) for amount in expected_amounts],
+            'assets_considered': [asset.identifier for asset in assets_in_collection],
+        },
+        'eligible_count': eligible_count,
+        'auto_match_candidate_ids': [x.identifier for x in matched if x.identifier is not None],
+        'rejection_counts': dict(sorted(rejection_counts.items())),
+        'candidates': candidates[:MAX_LISTED_CANDIDATES],
+        'asset_signals': asset_signals([
+            movement.asset.identifier,
+            *(x['asset'] for x in candidates[:MAX_LISTED_CANDIDATES]),
+        ]),
+        'candidates_truncated': len(candidates) > MAX_LISTED_CANDIDATES,
+        'interpretation': (
+            'Zero eligible candidates means none of the saved events qualifies, not that no '
+            'counterpart exists: the on-chain leg may be on an untracked account, not yet '
+            'pulled or decoded, settled outside the searched range, or belong to an external '
+            'party'
         ) if conclusion == 'zero_eligible_candidates' else None,
     }

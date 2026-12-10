@@ -119,6 +119,7 @@ from rotkehlchen.api.v1.schemas import (
     ExchangesDataResourceSchema,
     ExchangesResourceAddSchema,
     ExchangesResourceEditSchema,
+    ExchangeTransferMatchDiagnosisSchema,
     ExportHistoryDownloadSchema,
     ExportHistoryEventSchema,
     ExternalServicesResourceAddSchema,
@@ -4164,6 +4165,16 @@ class BridgeMatchDiagnosisResource(BaseMethodView):
     @use_kwargs(post_schema, location='json')
     def post(self, event_identifier: int) -> Response:
         return self.rest_api.explain_bridge_match(event_identifier=event_identifier)
+
+
+class ExchangeTransferMatchDiagnosisResource(BaseMethodView):
+
+    post_schema = ExchangeTransferMatchDiagnosisSchema()
+
+    @require_loggedin_user()
+    @use_kwargs(post_schema, location='json')
+    def post(self, event_identifier: int) -> Response:
+        return self.rest_api.explain_exchange_transfer_match(event_identifier=event_identifier)
 
 
 class RemediationPlansResource(BaseMethodView):

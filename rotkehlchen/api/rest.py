@@ -219,6 +219,7 @@ from rotkehlchen.history.data_issues.remediation.plans import (
 )
 from rotkehlchen.history.data_issues.transaction_diagnostics import (
     explain_bridge_match,
+    explain_exchange_transfer_match,
     inspect_transaction,
 )
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -4357,6 +4358,20 @@ class RestAPI:
         )) is None:
             return api_response(FailResult(
                 f'Event {event_identifier} does not exist or is not a bridge leg',
+                HTTPStatus.NOT_FOUND,
+                FailureCause.NOT_FOUND,
+            ))
+
+        return api_response(OkResult(result))
+
+    @accounting_update_required('Data issues are disabled', response=True)
+    def explain_exchange_transfer_match(self, event_identifier: int) -> Response:
+        if (result := explain_exchange_transfer_match(
+            database=self.rotkehlchen.data.db,
+            event_identifier=event_identifier,
+        )) is None:
+            return api_response(FailResult(
+                f'Event {event_identifier} does not exist or is not an exchange transfer',
                 HTTPStatus.NOT_FOUND,
                 FailureCause.NOT_FOUND,
             ))
