@@ -875,4 +875,18 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
             identifiers,
         )
 
+    @progress_step(description='Add persistent sync IDs to calendar entries.')
+    def _add_calendar_sync_ids(write_cursor: DBCursor) -> None:
+        write_cursor.execute('ALTER TABLE calendar ADD COLUMN sync_id TEXT')
+        calendar_ids = [
+            row[0] for row in write_cursor.execute('SELECT identifier FROM calendar')
+        ]
+        write_cursor.executemany(
+            'UPDATE calendar SET sync_id=? WHERE identifier=?',
+            [(uuid.uuid4().hex, identifier) for identifier in calendar_ids],
+        )
+        write_cursor.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_sync_id ON calendar(sync_id)',
+        )
+
     perform_userdb_upgrade_steps(db=db, progress_handler=progress_handler, should_vacuum=True)

@@ -1,3 +1,4 @@
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -22,6 +23,8 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from rotkehlchen.db.dbhandler import DBHandler
 
 
@@ -248,9 +251,10 @@ class DBCalendar:
             try:
                 write_cursor.execute(
                     'INSERT OR IGNORE INTO calendar(name, timestamp, description, counterparty, '
-                    'address, blockchain, color, auto_delete) VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
+                    'address, blockchain, color, auto_delete, sync_id) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
                     'RETURNING identifier',
-                    calendar.serialize_for_db()[:-1],  # exclude the default identifier since we need to create it  # noqa: E501
+                    (*calendar.serialize_for_db()[:-1], uuid.uuid4().hex),  # exclude the default identifier since we need to create it  # noqa: E501
                 )
             except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
                 raise InputError(f'Could not add calendar entry due to {e}') from e
@@ -370,6 +374,53 @@ class DBCalendar:
                 (event_id,),
             )
             return {'entries': [ReminderEntry.deserialize_from_db(row) for row in cursor]}
+
+    def get_or_create_sync_ids(self, identifiers: Sequence[int]) -> dict[int, str]:
+        """Return persistent per-entry sync IDs for the given calendar identifiers.
+
+        Backfills a fresh UUID for any existing row whose ``sync_id`` is missing.
+        """
+        unique_ids = list(dict.fromkeys(i for i in identifiers if i > 0))
+        if len(unique_ids) == 0:
+            return {}
+
+        batch_size = 500
+        sync_ids: dict[int, str] = {}
+        missing_ids: list[int] = []
+        with self.db.conn.read_ctx() as cursor:
+            for offset in range(0, len(unique_ids), batch_size):
+                batch = unique_ids[offset:offset + batch_size]
+                placeholders = ','.join('?' * len(batch))
+                for row_id, sync_id in cursor.execute(
+                    f'SELECT identifier, sync_id FROM calendar WHERE identifier IN ({placeholders})',  # noqa: E501
+                    batch,
+                ):
+                    if isinstance(sync_id, str) and sync_id:
+                        sync_ids[row_id] = sync_id
+                    else:
+                        missing_ids.append(row_id)
+
+        if missing_ids:
+            with self.db.user_write() as write_cursor:
+                for row_id in missing_ids:
+                    write_cursor.execute(
+                        "UPDATE calendar SET sync_id=? WHERE identifier=? AND (sync_id IS NULL OR sync_id='')",  # noqa: E501
+                        (uuid.uuid4().hex, row_id),
+                    )
+            with self.db.conn.read_ctx() as cursor:
+                for offset in range(0, len(missing_ids), batch_size):
+                    batch = missing_ids[offset:offset + batch_size]
+                    missing_placeholders = ','.join('?' * len(batch))
+                    sync_ids.update(
+                        (row_id, sync_id)
+                        for row_id, sync_id in cursor.execute(
+                            f'SELECT identifier, sync_id FROM calendar WHERE identifier IN ({missing_placeholders})',  # noqa: E501
+                            batch,
+                        )
+                        if isinstance(sync_id, str) and sync_id
+                    )
+
+        return sync_ids
 
     def count_reminder_entries(self, event_id: int) -> int:
         """Count the existing reminders using the id of the linked event"""

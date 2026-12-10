@@ -5171,6 +5171,14 @@ def test_upgrade_db_53_to_54(
             'bond_current, bond_required, bond_claimable, total_deposited_validators, '
             "rewards_pending, updated_ts) VALUES (1, 2, '23.1', '23.0', '0.1', 22, '0.17', 1)",
         )
+        write_cursor.execute(
+            'INSERT INTO calendar(name, timestamp, auto_delete) VALUES (?, ?, ?)',
+            ('Pre-upgrade Event 1', 1700000000, 0),
+        )
+        write_cursor.execute(
+            'INSERT INTO calendar(name, timestamp, auto_delete) VALUES (?, ?, ?)',
+            ('Pre-upgrade Event 2', 1700003600, 0),
+        )
 
     db_v53.logout()
     db = _init_db_with_target_version(
@@ -5280,6 +5288,14 @@ def test_upgrade_db_53_to_54(
             'VALUES (5, 1, ?)',
             (csm_operator_address,),
         )
+        assert column_exists(cursor, 'calendar', 'sync_id')
+        assert index_exists(cursor=cursor, name='idx_calendar_sync_id')
+        calendar_sync_ids = [
+            row[0] for row in cursor.execute('SELECT sync_id FROM calendar')
+        ]
+        assert len(calendar_sync_ids) == 2
+        assert all(isinstance(sync_id, str) and len(sync_id) > 0 for sync_id in calendar_sync_ids)
+        assert len(set(calendar_sync_ids)) == 2
         assert db.get_setting(cursor, 'version') == 54
 
     db.logout()
