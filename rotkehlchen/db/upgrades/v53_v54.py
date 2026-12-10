@@ -4,10 +4,14 @@ import re
 import uuid
 from typing import TYPE_CHECKING, Final
 
+from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.locations import DBLocations
 from rotkehlchen.errors.misc import DBUpgradeError
+from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.locations.constants import LOCATION_HYPERLIQUID
 from rotkehlchen.locations.legacy_chars import (
     V53_LEGACY_LOCATION_CHARS,
     V53_LOCATION_CHAR_TO_IDENTIFIER,
@@ -24,6 +28,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+_HYPERLIQUID_ARB_USDC: Final = 'eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'
+_HYPERLIQUID_PERP_NOTES_PREFIX: Final = 'Hyperliquid perp trade - '
 
 _OBSOLETE_ADJUSTMENT_CONFLICTS: Final = tuple(
     {
@@ -873,6 +880,160 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
         write_cursor.executemany(
             'DELETE FROM unresolved_remote_conflicts WHERE identifier=?',
             identifiers,
+        )
+
+    @progress_step(description='Convert Hyperliquid perp trade events to margin events.')
+    def _convert_hyperliquid_perp_trades_to_margin(write_cursor: DBCursor) -> None:
+        """Hyperliquid perpetual fills used to be saved as synthetic spot `trade` spend/receive
+        pairs of the underlying contract asset, causing negative balances on shorts and skewed
+        spot balances on longs. Convert uncustomized perp fill groups in-place to collateral-
+        settled `margin` events using the `closed_pnl` already stored in `extra_data`, and reset
+        the Hyperliquid Core history query ranges so any previously skipped perp fills are
+        backfilled on the next sync.
+        """
+        customized_state = HistoryMappingState.CUSTOMIZED.serialize_for_db()
+        perp_groups = [
+            row[0]
+            for row in write_cursor.execute(
+                'SELECT DISTINCT h.group_identifier FROM history_events h '
+                'WHERE h.location=? AND h.type=? AND h.notes LIKE ? '
+                'AND NOT EXISTS ('
+                '    SELECT 1 FROM history_events h2 '
+                '    INNER JOIN history_events_mappings m ON m.parent_identifier=h2.identifier '
+                '    WHERE h2.group_identifier=h.group_identifier AND h2.location=h.location '
+                '    AND m.name=? AND m.value=?'
+                ')',
+                (
+                    LOCATION_HYPERLIQUID,
+                    'trade',
+                    f'{_HYPERLIQUID_PERP_NOTES_PREFIX}%',
+                    HISTORY_MAPPING_KEY_STATE,
+                    customized_state,
+                ),
+            )
+        ]
+
+        for group_identifier in perp_groups:
+            rows = write_cursor.execute(
+                'SELECT identifier, entry_type, sequence_index, timestamp, location_label, '
+                'asset, amount, notes, type, subtype, extra_data, ignored '
+                'FROM history_events '
+                'WHERE group_identifier=? AND location=? '
+                'ORDER BY sequence_index ASC',
+                (group_identifier, LOCATION_HYPERLIQUID),
+            ).fetchall()
+            trade_legs = [
+                row for row in rows
+                if row[8] == 'trade'
+                and row[9] in {'spend', 'receive'}
+                and (row[7] or '').startswith(_HYPERLIQUID_PERP_NOTES_PREFIX)
+            ]
+            if not trade_legs:
+                continue
+
+            fee_or_rebate_rows = [
+                row for row in rows
+                if (row[8] == 'trade' and row[9] == 'fee')
+                or (row[8] == 'receive' and row[9] == 'cashback')
+            ]
+
+            first_leg = trade_legs[0]
+            _, entry_type, _, timestamp, location_label, _, _, notes, _, _, raw_extra, ignored = first_leg  # noqa: E501
+            extra_data: dict[str, object] = {}
+            if raw_extra:
+                try:
+                    parsed_extra = json.loads(raw_extra)
+                except json.JSONDecodeError:
+                    parsed_extra = {}
+                if isinstance(parsed_extra, dict):
+                    extra_data = parsed_extra
+
+            closed_pnl = ZERO
+            if (raw_closed_pnl := extra_data.get('closed_pnl')) is not None:
+                try:
+                    closed_pnl = FVal(str(raw_closed_pnl))
+                except ValueError:
+                    closed_pnl = ZERO
+
+            market = extra_data.get('market')
+            direction = extra_data.get('direction')
+            if not isinstance(direction, str) or not direction:
+                direction = (notes or '').removeprefix(_HYPERLIQUID_PERP_NOTES_PREFIX)
+
+            settlement_asset: str | None = None
+            for leg in trade_legs:
+                if leg[5] == _HYPERLIQUID_ARB_USDC:
+                    settlement_asset = leg[5]
+                    break
+            if settlement_asset is None:
+                # Fall back to the quote leg when a custom/test USDC identifier was used.
+                quote_subtype = 'spend' if extra_data.get('side') == 'B' else 'receive'
+                for leg in trade_legs:
+                    if leg[9] == quote_subtype:
+                        settlement_asset = leg[5]
+                        break
+            if settlement_asset is None:
+                settlement_asset = first_leg[5]
+
+            write_cursor.executemany(
+                'DELETE FROM history_events WHERE identifier=?',
+                [(leg[0],) for leg in trade_legs],
+            )
+
+            next_seq = 0
+            if closed_pnl != ZERO:
+                pnl_subtype = 'profit' if closed_pnl > ZERO else 'loss'
+                pnl_notes = (
+                    f'Hyperliquid perp realized PnL for {market} ({direction})'
+                    if isinstance(market, str) and market
+                    else f'Hyperliquid perp realized PnL ({direction})'
+                )
+                write_cursor.execute(
+                    'INSERT INTO history_events('
+                    'entry_type, group_identifier, sequence_index, timestamp, location, '
+                    'location_label, asset, amount, notes, type, subtype, extra_data, ignored'
+                    ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        entry_type,
+                        group_identifier,
+                        next_seq,
+                        timestamp,
+                        LOCATION_HYPERLIQUID,
+                        location_label,
+                        settlement_asset,
+                        str(abs(closed_pnl)),
+                        pnl_notes,
+                        'margin',
+                        pnl_subtype,
+                        raw_extra,
+                        ignored,
+                    ),
+                )
+                next_seq += 1
+
+            for row in fee_or_rebate_rows:
+                row_id, row_type, row_subtype = row[0], row[8], row[9]
+                if row_type == 'trade' and row_subtype == 'fee':
+                    fee_notes = (
+                        f'Hyperliquid perp fee for {market} ({direction})'
+                        if isinstance(market, str) and market
+                        else 'Hyperliquid perp fee'
+                    )
+                    write_cursor.execute(
+                        'UPDATE history_events SET sequence_index=?, type=?, subtype=?, notes=? '
+                        'WHERE identifier=?',
+                        (next_seq, 'spend', 'fee', fee_notes, row_id),
+                    )
+                else:
+                    write_cursor.execute(
+                        'UPDATE history_events SET sequence_index=? WHERE identifier=?',
+                        (next_seq, row_id),
+                    )
+                next_seq += 1
+
+        write_cursor.execute(
+            'DELETE FROM used_query_ranges WHERE name LIKE ? ESCAPE ?',
+            ('hyperliquid\\_core\\_history\\_%', '\\'),
         )
 
     perform_userdb_upgrade_steps(db=db, progress_handler=progress_handler, should_vacuum=True)

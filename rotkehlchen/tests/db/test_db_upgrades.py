@@ -5555,3 +5555,123 @@ def test_upgrade_db_53_to_54_unknown_location_restores_backup(user_data_dir, mes
             "SELECT COUNT(*) FROM history_events WHERE group_identifier='loc_group_1'",
         ).fetchone()[0] == 1
     db.logout()
+
+
+def test_upgrade_db_53_to_54_converts_hyperliquid_perp_trades(user_data_dir, messages_aggregator):
+    """v53 -> v54 converts uncustomized Hyperliquid perp TRADE legs into collateral-settled
+    MARGIN events, preserves customized perp groups and spot swaps, and resets Hyperliquid Core
+    history query ranges.
+    """
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db_v53 = _init_db_with_target_version(
+        target_version=53,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    arb_usdc = 'eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'
+    nvda = 'NVDA'
+    addr = '0x3Ba6eB0e4327B96aDe6D4f3b578724208a590CEF'
+    insert_event = (
+        'INSERT INTO history_events('
+        'entry_type, group_identifier, sequence_index, timestamp, location, location_label, '
+        'asset, amount, notes, type, subtype, extra_data, ignored'
+        ') VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+    )
+    with db_v53.conn.write_ctx() as write_cursor:
+        write_cursor.executemany(
+            'INSERT OR IGNORE INTO assets(identifier) VALUES (?)',
+            [(arb_usdc,), (nvda,)],
+        )
+        # 1. Open Short with zero closedPnl and a positive fee -> only margin/fee remains.
+        open_fee_extra = json.dumps({
+            'market': 'xyz:NVDA', 'side': 'A', 'direction': 'Open Short', 'closed_pnl': '0',
+        })
+        write_cursor.executemany(insert_event, [
+            ('hl_open_fee', 0, 1700000000000, 'y', addr, nvda, '0.092', 'Hyperliquid perp trade - Open Short', 'trade', 'spend', open_fee_extra),  # noqa: E501
+            ('hl_open_fee', 1, 1700000000000, 'y', addr, arb_usdc, '15.29', 'Hyperliquid perp trade - Open Short', 'trade', 'receive', open_fee_extra),  # noqa: E501
+            ('hl_open_fee', 2, 1700000000000, 'y', addr, arb_usdc, '0.005', 'Hyperliquid trade fee', 'trade', 'fee', open_fee_extra),  # noqa: E501
+        ])
+        # 2. Open Short with zero closedPnl and no fee -> removed completely.
+        write_cursor.executemany(insert_event, [
+            ('hl_open_zero', 0, 1700000001000, 'y', addr, nvda, '0.092', 'Hyperliquid perp trade - Open Short', 'trade', 'spend', open_fee_extra),  # noqa: E501
+            ('hl_open_zero', 1, 1700000001000, 'y', addr, arb_usdc, '15.29', 'Hyperliquid perp trade - Open Short', 'trade', 'receive', open_fee_extra),  # noqa: E501
+        ])
+        # 3. Close Short with loss (-0.01) and fee -> margin/loss + margin/fee.
+        close_loss_extra = json.dumps({
+            'market': 'xyz:NVDA', 'side': 'B', 'direction': 'Close Short', 'closed_pnl': '-0.01',
+        })
+        write_cursor.executemany(insert_event, [
+            ('hl_close_loss', 0, 1700000002000, 'y', addr, arb_usdc, '15.30', 'Hyperliquid perp trade - Close Short', 'trade', 'spend', close_loss_extra),  # noqa: E501
+            ('hl_close_loss', 1, 1700000002000, 'y', addr, nvda, '0.092', 'Hyperliquid perp trade - Close Short', 'trade', 'receive', close_loss_extra),  # noqa: E501
+            ('hl_close_loss', 2, 1700000002000, 'y', addr, arb_usdc, '0.005', 'Hyperliquid trade fee', 'trade', 'fee', close_loss_extra),  # noqa: E501
+        ])
+        # 4. Close Long with profit (4.25) and maker rebate -> margin/profit + receive/cashback.
+        close_profit_extra = json.dumps({
+            'market': 'BTC', 'side': 'A', 'direction': 'Close Long', 'closed_pnl': '4.25',
+        })
+        write_cursor.executemany(insert_event, [
+            ('hl_close_profit', 0, 1700000003000, 'y', addr, nvda, '0.01', 'Hyperliquid perp trade - Close Long', 'trade', 'spend', close_profit_extra),  # noqa: E501
+            ('hl_close_profit', 1, 1700000003000, 'y', addr, arb_usdc, '500', 'Hyperliquid perp trade - Close Long', 'trade', 'receive', close_profit_extra),  # noqa: E501
+            ('hl_close_profit', 2, 1700000003000, 'y', addr, arb_usdc, '0.1', 'Hyperliquid maker rebate', 'receive', 'cashback', close_profit_extra),  # noqa: E501
+        ])
+        # 5. Customized perp group -> untouched.
+        write_cursor.execute(
+            insert_event,
+            ('hl_custom', 0, 1700000004000, 'y', addr, nvda, '0.092', 'Hyperliquid perp trade - Open Short', 'trade', 'spend', open_fee_extra),  # noqa: E501
+        )
+        custom_id = write_cursor.lastrowid
+        write_cursor.execute(
+            insert_event,
+            ('hl_custom', 1, 1700000004000, 'y', addr, arb_usdc, '15.29', 'Hyperliquid perp trade - Open Short', 'trade', 'receive', open_fee_extra),  # noqa: E501
+        )
+        write_cursor.execute(
+            'INSERT INTO history_events_mappings(parent_identifier, name, value) VALUES (?, ?, ?)',
+            (custom_id, HISTORY_MAPPING_KEY_STATE, HistoryMappingState.CUSTOMIZED.serialize_for_db()),  # noqa: E501
+        )
+        # 6. Hyperliquid spot swap -> untouched.
+        write_cursor.executemany(insert_event, [
+            ('hl_spot', 0, 1700000005000, 'y', addr, arb_usdc, '10', 'Swap 10 USDC for 1 NVDA', 'trade', 'spend', None),  # noqa: E501
+            ('hl_spot', 1, 1700000005000, 'y', addr, nvda, '1', 'Swap 10 USDC for 1 NVDA', 'trade', 'receive', None),  # noqa: E501
+        ])
+        # 7. Query ranges: Hyperliquid Core range cleared, unrelated range kept.
+        write_cursor.executemany(
+            'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES (?, ?, ?)',
+            [
+                (f'hyperliquid_core_history_{addr}', 1000, 2000),
+                ('kraken_trades', 1000, 2000),
+            ],
+        )
+    db_v53.logout()
+
+    db = _init_db_with_target_version(
+        target_version=54,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    with db.conn.read_ctx() as cursor:
+        rows = cursor.execute(
+            'SELECT group_identifier, sequence_index, type, subtype, asset, amount '
+            'FROM history_events '
+            "WHERE group_identifier LIKE 'hl_%' "
+            'ORDER BY group_identifier, sequence_index',
+        ).fetchall()
+        assert rows == [
+            ('hl_close_loss', 0, 'margin', 'loss', arb_usdc, '0.01'),
+            ('hl_close_loss', 1, 'spend', 'fee', arb_usdc, '0.005'),
+            ('hl_close_profit', 0, 'margin', 'profit', arb_usdc, '4.25'),
+            ('hl_close_profit', 1, 'receive', 'cashback', arb_usdc, '0.1'),
+            ('hl_custom', 0, 'trade', 'spend', nvda, '0.092'),
+            ('hl_custom', 1, 'trade', 'receive', arb_usdc, '15.29'),
+            ('hl_open_fee', 0, 'spend', 'fee', arb_usdc, '0.005'),
+            ('hl_spot', 0, 'trade', 'spend', arb_usdc, '10'),
+            ('hl_spot', 1, 'trade', 'receive', nvda, '1'),
+        ]
+        ranges = cursor.execute(
+            'SELECT name FROM used_query_ranges '
+            "WHERE name IN (?, 'kraken_trades') ORDER BY name",
+            (f'hyperliquid_core_history_{addr}',),
+        ).fetchall()
+        assert ranges == [('kraken_trades',)]
+    db.logout()
