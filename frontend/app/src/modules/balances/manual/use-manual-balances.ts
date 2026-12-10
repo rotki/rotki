@@ -50,14 +50,15 @@ export function useManualBalances(): UseManualBalancesReturn {
       id: manualBalancesFetchActivity.id(),
       kind: manualBalancesFetchActivity.kind,
       rerunnable: true,
-      run: async ({ runTask }): Promise<Result<void, TaskError>> => mapResult(
-        await runTask<ManualBalances>(
+      run: async ({ runTask }): Promise<Result<void, TaskError>> => {
+        const result = await runTask<ManualBalances>(
           async () => queryManualBalances(threshold),
-        ),
-        (result) => {
-          updateBalances(ManualBalances.parse(result).balances);
-        },
-      ),
+        );
+        if (!isErr(result)) {
+          await updateBalances(ManualBalances.parse(result.value).balances);
+        }
+        return mapResult(result, () => {});
+      },
       subtitle: activityLabelFor(msg.$t('task_center.activity.manual_balances.fetch')),
       title: t('task_center.group.manual_balances'),
     });
@@ -81,12 +82,13 @@ export function useManualBalances(): UseManualBalancesReturn {
       id: activity.id,
       kind: activity.kind,
       rerunnable: false,
-      run: async ({ runTask }): Promise<Result<void, TaskError>> => mapResult(
-        await runTask<ManualBalances>(apiCall),
-        (result) => {
-          updateBalances(ManualBalances.parse(result).balances);
-        },
-      ),
+      run: async ({ runTask }): Promise<Result<void, TaskError>> => {
+        const result = await runTask<ManualBalances>(apiCall);
+        if (!isErr(result)) {
+          await updateBalances(ManualBalances.parse(result.value).balances);
+        }
+        return mapResult(result, () => {});
+      },
       subtitle: activityLabelFor(msg.$t('task_center.activity.manual_balances.save'), { label: balance.label }),
       title: t('task_center.group.manual_balances'),
     });
@@ -134,7 +136,7 @@ export function useManualBalances(): UseManualBalancesReturn {
   const deleteManualBalance = async (id: number): Promise<boolean> => {
     try {
       const { balances } = await deleteManualBalances([id]);
-      updateBalances(balances);
+      await updateBalances(balances);
       return true;
     }
     catch (error: unknown) {

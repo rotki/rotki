@@ -17,7 +17,7 @@ vi.mock('@/modules/assets/use-resolve-asset-identifier', () => ({
 }));
 
 /** The delay the composable batches over, so a test can let one batch go out. */
-const BATCH_DELAY = 1600;
+const BATCH_DELAY = 250;
 
 function mapping(assets: Record<string, string | undefined>, collections: Record<string, string> = {}): AssetMap {
   return {
@@ -246,6 +246,82 @@ describe('useCollectionInfo', () => {
       await vi.advanceTimersByTimeAsync(BATCH_DELAY);
 
       expect(get(mainAsset)).toBe('ETH');
+    });
+  });
+
+  describe('ensureCollectionInfo', () => {
+    const WETH = 'eip155:1/erc20:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2';
+
+    it('should resolve collection mappings immediately without waiting for debounce', async () => {
+      assetMapping.mockResolvedValueOnce(mapping(
+        { ETH: '38', [WETH]: '38' },
+        { 38: 'ETH' },
+      ));
+      const { useCollectionInfo } = await importFresh();
+      const { ensureCollectionInfo, getCollectionId, getCollectionMainAsset } = useCollectionInfo();
+
+      await ensureCollectionInfo(['ETH', WETH]);
+
+      expect(assetMapping).toHaveBeenCalledTimes(1);
+      expect(assetMapping).toHaveBeenCalledWith(['ETH', WETH]);
+      expect(getCollectionId('ETH')).toBe('38');
+      expect(getCollectionId(WETH)).toBe('38');
+      expect(getCollectionMainAsset('38')).toBe('ETH');
+    });
+
+    it('should skip API calls when every identifier is already cached', async () => {
+      assetMapping.mockResolvedValueOnce(mapping({ ETH: '38' }, { 38: 'ETH' }));
+      const { useCollectionInfo } = await importFresh();
+      const { ensureCollectionInfo } = useCollectionInfo();
+
+      await ensureCollectionInfo(['ETH', 'USDC']);
+      assetMapping.mockClear();
+
+      await ensureCollectionInfo(['ETH', 'USDC']);
+
+      expect(assetMapping).not.toHaveBeenCalled();
+    });
+
+    it('should deduplicate and await concurrent ensureCollectionInfo calls for the same asset', async () => {
+      let answer: (map: AssetMap) => void = () => {};
+      assetMapping.mockImplementationOnce(async () => new Promise<AssetMap>((resolve) => {
+        answer = resolve;
+      }));
+      const { useCollectionInfo } = await importFresh();
+      const { ensureCollectionInfo, getCollectionId } = useCollectionInfo();
+
+      let secondResolved = false;
+      const first = ensureCollectionInfo([WETH]);
+      const second = ensureCollectionInfo([WETH]).then(() => {
+        secondResolved = true;
+      });
+
+      await Promise.resolve();
+      expect(assetMapping).toHaveBeenCalledTimes(1);
+      expect(secondResolved).toBe(false);
+
+      answer(mapping({ [WETH]: '38' }, { 38: 'ETH' }));
+      await Promise.all([first, second]);
+
+      expect(secondResolved).toBe(true);
+      expect(getCollectionId(WETH)).toBe('38');
+    });
+
+    it('should resolve cleanly on API failure without poisoning the cache', async () => {
+      assetMapping.mockRejectedValueOnce(new Error('colibri unavailable'));
+      const { useCollectionInfo } = await importFresh();
+      const { ensureCollectionInfo, getCollectionId } = useCollectionInfo();
+
+      await expect(ensureCollectionInfo(['UNKNOWN_TOKEN'])).resolves.toBeUndefined();
+
+      assetMapping.mockResolvedValueOnce(mapping({}));
+      await ensureCollectionInfo(['UNKNOWN_TOKEN']);
+
+      expect(assetMapping).toHaveBeenCalledTimes(2);
+      expect(getCollectionId('UNKNOWN_TOKEN')).toBeNull();
+
+      await ensureCollectionInfo(['UNKNOWN_TOKEN']);
+      expect(assetMapping).toHaveBeenCalledTimes(2);
     });
   });
 });

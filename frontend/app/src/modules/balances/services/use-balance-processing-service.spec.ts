@@ -1,5 +1,5 @@
 import type { BlockchainBalances } from '@/modules/balances/types/blockchain-balances';
-import { Blockchain } from '@rotki/common';
+import { bigNumberify, Blockchain } from '@rotki/common';
 import { get } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { err, isErr, isOk, ok, type Result } from 'plainfp/result';
@@ -47,6 +47,13 @@ vi.mock('@/modules/core/common/use-supported-chains', async () => {
 
 const mockQueryBlockchainBalances = vi.fn();
 const mockRefreshBlockchainBalances = vi.fn();
+const mockEnsureCollectionInfo = vi.fn<(identifiers: Iterable<string>) => Promise<void>>();
+
+vi.mock('@/modules/assets/use-collection-info', () => ({
+  useCollectionInfo: vi.fn(() => ({
+    ensureCollectionInfo: async (identifiers: Iterable<string>): Promise<void> => mockEnsureCollectionInfo(identifiers),
+  })),
+}));
 
 vi.mock('@/modules/balances/api/use-blockchain-balances-api', () => ({
   useBlockchainBalancesApi: vi.fn().mockReturnValue({
@@ -103,6 +110,8 @@ describe('useBalanceProcessingService', () => {
     nextTaskId = 1;
     mockQueryBlockchainBalances.mockReset();
     mockRefreshBlockchainBalances.mockReset();
+    mockEnsureCollectionInfo.mockReset();
+    mockEnsureCollectionInfo.mockResolvedValue(undefined);
 
     const { updateAccounts } = useBlockchainAccountsStore();
     updateAccounts(Blockchain.ETH, [
@@ -573,5 +582,83 @@ describe('useBalanceProcessingService', () => {
     await refreshPromise;
 
     expect(get(isEthRefreshing)).toBe(false);
+  });
+
+  describe('collection metadata ordering', () => {
+    const WETH = 'eip155:1/erc20:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2';
+
+    function ethPayload(lastRefreshTs: number, assetIds: string[]): BlockchainBalances {
+      const assets = Object.fromEntries(
+        assetIds.map(id => [id, { address: { amount: bigNumberify(1), value: bigNumberify(1000) } }]),
+      );
+      return {
+        lastRefreshTs: { [Blockchain.ETH]: lastRefreshTs },
+        perAccount: {
+          [Blockchain.ETH]: {
+            '0x1': { assets, liabilities: {} },
+          },
+        },
+        totals: { assets, liabilities: {} },
+      };
+    }
+
+    it('should resolve collection info before committing balances to the store', async () => {
+      const { updateBalances } = useBalancesStore();
+      vi.mocked(updateBalances).mockClear();
+
+      const collectionPending = deferred<void>();
+      mockEnsureCollectionInfo.mockReturnValueOnce(collectionPending.promise);
+      mockQueryBlockchainBalances.mockResolvedValueOnce(ethPayload(5000, ['ETH', WETH]));
+
+      const service = useBalanceProcessingService();
+      const fetchPromise = service.handleCachedFetch(
+        { addresses: undefined, blockchain: Blockchain.ETH, isXpub: false },
+      );
+
+      await vi.waitFor(() => {
+        expect(mockEnsureCollectionInfo).toHaveBeenCalledWith(['ETH', WETH]);
+      });
+      // Balances must not land in the store while collection mappings are still resolving.
+      expect(updateBalances).not.toHaveBeenCalled();
+
+      collectionPending.resolve();
+      await fetchPromise;
+
+      expect(updateBalances).toHaveBeenCalledTimes(1);
+    });
+
+    it('should drop an older payload if a newer one lands while collection info is in flight', async () => {
+      const { updateBalances } = useBalancesStore();
+      vi.mocked(updateBalances).mockClear();
+
+      const olderCollection = deferred<void>();
+      mockEnsureCollectionInfo
+        .mockReturnValueOnce(olderCollection.promise)
+        .mockResolvedValueOnce(undefined);
+
+      const service = useBalanceProcessingService();
+
+      mockQueryBlockchainBalances.mockResolvedValueOnce(ethPayload(4000, ['ETH']));
+      const olderPromise = service.handleCachedFetch(
+        { addresses: undefined, blockchain: Blockchain.ETH, isXpub: false },
+      );
+
+      await vi.waitFor(() => {
+        expect(mockEnsureCollectionInfo).toHaveBeenCalledTimes(1);
+      });
+
+      // Newer payload resolves while the older one is still awaiting collection metadata.
+      mockQueryBlockchainBalances.mockResolvedValueOnce(ethPayload(6000, ['ETH', WETH]));
+      await service.handleCachedFetch(
+        { addresses: undefined, blockchain: Blockchain.ETH, isXpub: false },
+      );
+      expect(updateBalances).toHaveBeenCalledTimes(1);
+
+      vi.mocked(updateBalances).mockClear();
+      olderCollection.resolve();
+      await olderPromise;
+
+      expect(updateBalances).not.toHaveBeenCalled();
+    });
   });
 });

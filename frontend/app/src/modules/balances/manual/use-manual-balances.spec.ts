@@ -20,6 +20,7 @@ const notifyError = vi.fn();
 const runTaskResult = vi.fn();
 const cancelActivity = vi.fn();
 const statusOf = vi.fn();
+const ensureCollectionInfo = vi.fn<(identifiers: Iterable<string>) => Promise<void>>();
 
 /** Runs the submitted spec inline so assertions see the real `run` body. */
 const submitTask = vi.fn(runSpecWith(runTaskResult));
@@ -37,6 +38,12 @@ vi.mock('@/modules/balances/use-balances-store', () => ({
 
 vi.mock('@/modules/core/notifications/use-notifications', () => ({
   useNotifications: vi.fn(() => ({ notifyError })),
+}));
+
+vi.mock('@/modules/assets/use-collection-info', () => ({
+  useCollectionInfo: vi.fn(() => ({
+    ensureCollectionInfo: async (identifiers: Iterable<string>): Promise<void> => ensureCollectionInfo(identifiers),
+  })),
 }));
 
 vi.mock('@/modules/task-center/use-native-task', () => ({
@@ -117,6 +124,7 @@ describe('useManualBalances', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    ensureCollectionInfo.mockResolvedValue(undefined);
     set(manualBalances, []);
     set(manualLiabilities, []);
     set(valueThreshold, '0');

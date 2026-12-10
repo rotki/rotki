@@ -1,4 +1,5 @@
 import type { AssetMap } from '@/modules/assets/types';
+import { startPromise } from '@shared/utils';
 import { createSharedComposable } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { chunk } from 'es-toolkit';
@@ -12,19 +13,29 @@ import { logger } from '@/modules/core/common/logging/logging';
 
 interface CollectionInfo {
   assetToCollection: Record<string, string | null>;
-  collectionMainAsset: Record<string, string | null>;
+  collectionMainAsset: Record<string, string>;
 }
 
 interface UseCollectionInfoReturn {
+  /**
+   * Ensures collection mappings are resolved for all given identifiers before returning.
+   *
+   * Resolves immediately when every identifier is already cached, shares any in-flight
+   * request for overlapping identifiers, and degrades gracefully if the mapping request fails.
+   */
+  ensureCollectionInfo: (identifiers: Iterable<string>) => Promise<void>;
   getCollectionId: (assetId: string) => string | undefined;
   getCollectionMainAsset: (collectionId: string) => string | undefined;
   useCollectionId: (assetId: MaybeRef<string>) => ComputedRef<string | undefined>;
   useCollectionMainAsset: (collectionId: MaybeRef<string>) => ComputedRef<string | undefined>;
 }
 
+const BATCH_DEBOUNCE_MS = 200;
+const ASSET_MAPPING_CHUNK_SIZE = 50;
+
 export const useCollectionInfo = createSharedComposable((): UseCollectionInfoReturn => {
   const queuedAssets: Set<string> = new Set();
-  const pendingAssets: Set<string> = new Set();
+  const inflightByAsset = new Map<string, Promise<void>>();
 
   const { assetToCollection, collectionMainAsset } = storeToRefs(useCollectionMappingStore());
   const resolveAssetIdentifier = useResolveAssetIdentifier();
@@ -40,82 +51,155 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
     }
   }
 
-  async function retrieveCollectionId(identifiers: string[]): Promise<CollectionInfo> {
-    const assetToCollection: Record<string, string | null> = {};
-    const collectionMainAsset: Record<string, string | null> = {};
-    const ids = identifiers.map(id => resolveAssetIdentifier(id));
-    for (const batch of chunk(ids, 50)) {
-      const mappings = await getAssetMapping(batch);
-      if (mappings === undefined) {
-        continue;
-      }
-      const { assetCollections, assets } = mappings;
+  function applyAssetMappings(
+    mappings: AssetMap,
+    batch: string[],
+    result: CollectionInfo,
+  ): void {
+    const { assetCollections, assets } = mappings;
 
-      for (const asset in assets) {
-        assetToCollection[asset] = assets[asset].collectionId ?? null;
-      }
+    for (const [asset, info] of Object.entries(assets)) {
+      result.assetToCollection[asset] = info.collectionId ?? null;
+    }
 
-      for (const collection in assetCollections) {
-        collectionMainAsset[collection] = assetCollections[collection].mainAsset ?? null;
-      }
-
-      const foundIdentifiers = Object.keys(assets);
-      const identifiers = [...batch];
-      const missingIdentifiers = identifiers.filter(id => !foundIdentifiers.includes(id));
-
-      for (const identifier of missingIdentifiers) {
-        if (assetToCollection[identifier] === undefined) {
-          assetToCollection[identifier] = null;
-        }
+    for (const [collection, info] of Object.entries(assetCollections)) {
+      if (info.mainAsset) {
+        result.collectionMainAsset[collection] = info.mainAsset;
       }
     }
-    return { assetToCollection, collectionMainAsset };
+
+    for (const identifier of batch) {
+      if (!(identifier in assets) && result.assetToCollection[identifier] === undefined) {
+        result.assetToCollection[identifier] = null;
+      }
+    }
   }
 
-  const processBatch = useDebounceFn(async () => {
-    try {
-      if (queuedAssets.size === 0) {
-        return;
+  async function retrieveCollectionId(resolvedIds: string[]): Promise<CollectionInfo> {
+    const result: CollectionInfo = {
+      assetToCollection: {},
+      collectionMainAsset: {},
+    };
+    for (const batch of chunk(resolvedIds, ASSET_MAPPING_CHUNK_SIZE)) {
+      const mappings = await getAssetMapping(batch);
+      if (mappings !== undefined) {
+        applyAssetMappings(mappings, batch, result);
       }
+    }
+    return result;
+  }
 
-      const assetsToProcess = Array.from(queuedAssets);
-      queuedAssets.forEach(asset => pendingAssets.add(asset));
-      queuedAssets.clear();
+  async function fetchAndStore(resolvedIds: string[]): Promise<void> {
+    try {
+      logger.debug(`Processing batch of ${resolvedIds.length} asset requests`);
 
-      logger.debug(`Processing batch of ${assetsToProcess.length} asset requests`);
-
-      const collectionInfo = await retrieveCollectionId(assetsToProcess);
-      set(assetToCollection, {
-        ...get(assetToCollection),
-        ...collectionInfo.assetToCollection,
-      });
-      set(collectionMainAsset, {
-        ...get(collectionMainAsset),
-        ...collectionInfo.collectionMainAsset,
-      });
-
-      pendingAssets.clear();
+      const collectionInfo = await retrieveCollectionId(resolvedIds);
+      if (Object.keys(collectionInfo.assetToCollection).length > 0) {
+        set(assetToCollection, {
+          ...get(assetToCollection),
+          ...collectionInfo.assetToCollection,
+        });
+      }
+      if (Object.keys(collectionInfo.collectionMainAsset).length > 0) {
+        set(collectionMainAsset, {
+          ...get(collectionMainAsset),
+          ...collectionInfo.collectionMainAsset,
+        });
+      }
     }
     catch (error: unknown) {
       logger.error('Error processing asset collection batch', error);
     }
-  }, 1500);
+    finally {
+      for (const id of resolvedIds) {
+        inflightByAsset.delete(id);
+      }
+    }
+  }
 
-  function getCollectionInformation(assetId: string): void {
-    const mapping = get(assetToCollection);
-    if (mapping[assetId] !== undefined || queuedAssets.has(assetId) || pendingAssets.has(assetId)) {
+  async function trackFetch(resolvedIds: string[]): Promise<void> {
+    const request = fetchAndStore(resolvedIds);
+    for (const id of resolvedIds) {
+      inflightByAsset.set(id, request);
+    }
+    await request;
+  }
+
+  const processBatch = useDebounceFn(async (): Promise<void> => {
+    if (queuedAssets.size === 0) {
       return;
     }
 
-    queuedAssets.add(assetId);
-    processBatch()
-      .then()
-      .catch(error => logger.error(error));
+    const mapping = get(assetToCollection);
+    const assetsToProcess: string[] = [];
+    for (const id of queuedAssets) {
+      if (mapping[id] === undefined && !inflightByAsset.has(id)) {
+        assetsToProcess.push(id);
+      }
+    }
+    queuedAssets.clear();
+
+    if (assetsToProcess.length === 0) {
+      return;
+    }
+
+    await trackFetch(assetsToProcess);
+  }, BATCH_DEBOUNCE_MS);
+
+  async function ensureCollectionInfo(identifiers: Iterable<string>): Promise<void> {
+    const mapping = get(assetToCollection);
+    const toFetch: string[] = [];
+    const seen = new Set<string>();
+    const inflight = new Set<Promise<void>>();
+
+    for (const rawId of identifiers) {
+      if (!rawId) {
+        continue;
+      }
+
+      const resolvedId = resolveAssetIdentifier(rawId);
+      if (seen.has(resolvedId)) {
+        continue;
+      }
+      seen.add(resolvedId);
+
+      if (mapping[resolvedId] !== undefined) {
+        continue;
+      }
+
+      const running = inflightByAsset.get(resolvedId);
+      if (running) {
+        inflight.add(running);
+        continue;
+      }
+
+      queuedAssets.delete(resolvedId);
+      toFetch.push(resolvedId);
+    }
+
+    if (toFetch.length > 0) {
+      inflight.add(trackFetch(toFetch));
+    }
+
+    if (inflight.size > 0) {
+      await Promise.all(inflight);
+    }
+  }
+
+  function getCollectionInformation(resolvedId: string): void {
+    const mapping = get(assetToCollection);
+    if (mapping[resolvedId] !== undefined || queuedAssets.has(resolvedId) || inflightByAsset.has(resolvedId)) {
+      return;
+    }
+
+    queuedAssets.add(resolvedId);
+    startPromise(processBatch());
   }
 
   function getCollectionId(assetId: string): string | undefined {
-    getCollectionInformation(assetId);
-    return get(assetToCollection)[assetId];
+    const resolvedId = resolveAssetIdentifier(assetId);
+    getCollectionInformation(resolvedId);
+    return get(assetToCollection)[resolvedId];
   }
 
   function getCollectionMainAsset(collectionId: string): string | undefined {
@@ -131,6 +215,7 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
   }
 
   return {
+    ensureCollectionInfo,
     getCollectionId,
     getCollectionMainAsset,
     useCollectionId,

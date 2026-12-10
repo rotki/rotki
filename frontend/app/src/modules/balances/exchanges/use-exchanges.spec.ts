@@ -20,6 +20,13 @@ const notifyError = vi.fn();
 const queryExchangeBalances = vi.fn();
 const callSetupExchange = vi.fn<(payload: ExchangeFormData) => Promise<string>>();
 const queryRemoveExchange = vi.fn<(exchange: Exchange) => Promise<boolean>>();
+const ensureCollectionInfo = vi.fn<(identifiers: Iterable<string>) => Promise<void>>();
+
+vi.mock('@/modules/assets/use-collection-info', () => ({
+  useCollectionInfo: vi.fn(() => ({
+    ensureCollectionInfo: async (identifiers: Iterable<string>): Promise<void> => ensureCollectionInfo(identifiers),
+  })),
+}));
 
 vi.mock('@/modules/core/tasks/use-task-handler', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
@@ -60,6 +67,7 @@ describe('useExchanges', () => {
     store = useBalancesStore();
     exchanges = useExchanges();
     vi.clearAllMocks();
+    ensureCollectionInfo.mockResolvedValue(undefined);
     queryExchangeBalances.mockResolvedValue({ taskId: 1 });
   });
 
@@ -79,6 +87,7 @@ describe('useExchanges', () => {
       await exchanges.fetchExchangeBalances({ ignoreCache: false, location: 'kraken' });
 
       expect(queryExchangeBalances).toHaveBeenCalledWith('kraken', false, undefined);
+      expect(ensureCollectionInfo).toHaveBeenCalledWith(new Set(['BTC']));
       const { exchangeBalances } = storeToRefs(store);
       expect(get(exchangeBalances).kraken).toMatchObject({
         BTC: { amount: bigNumberify(3), value: bigNumberify(150000) },
