@@ -2,13 +2,10 @@
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.accounting.cost_basis.lots import (
-    ETH2_PRINCIPAL_AMOUNT,
-    ETH2_PRINCIPAL_BASIS,
-    ETH2_PRINCIPAL_LOT_IDS,
-    ETH2_REWARD_AMOUNT,
-    ETH2_REWARD_BASIS_PER_UNIT,
     BasisSource,
     CostBasisDirection,
+    Eth2ReceiveBreakdown,
+    Eth2TransferSlice,
 )
 from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     CPT_ETH2,
@@ -28,7 +25,7 @@ from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from typing import Protocol
 
     from rotkehlchen.accounting.cost_basis.lots import BucketLots, ConsumedLot, SpendResult
@@ -86,13 +83,9 @@ if TYPE_CHECKING:
                 counts_cost_basis: bool | None = None,
                 counts_entire_amount_spend: bool | None = None,
                 uncovered_taxable: bool | None = None,
-                eth2_principal_amount: FVal | None = None,
-                eth2_principal_basis: FVal | None = None,
-                eth2_principal_lot_ids: Sequence[str] | None = None,
-                eth2_cleanup_amount: FVal | None = None,
-                eth2_cleanup_basis: FVal | None = None,
-                eth2_cleanup_lot_ids: Sequence[str] | None = None,
-                eth2_receive_breakdown: Mapping[str, str | list[str]] | None = None,
+                eth2_principal: Eth2TransferSlice | None = None,
+                eth2_cleanup: Eth2TransferSlice | None = None,
+                eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None,
         ) -> None: ...
 
         def move_lots(
@@ -346,7 +339,12 @@ class Eth2StakingCostBasis:
                 (entry.amount * entry.basis_per_unit for entry in moved),
                 start=ZERO,
             )
-            transferred_lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
+            transferred_lot_ids = tuple(dict.fromkeys(entry.lot.lot_id for entry in moved))
+            principal_slice = Eth2TransferSlice(
+                amount=lot_amount,
+                basis=transferred_basis,
+                lot_ids=transferred_lot_ids,
+            )
             self._host.add_row(
                 event=event,
                 bucket=source_bucket,
@@ -357,9 +355,7 @@ class Eth2StakingCostBasis:
                 post_spend_basis_remaining=self._host.lots.basis_remaining(source_bucket),
                 is_taxable=False,
                 acb_source_event_ids=acb_sources,
-                eth2_principal_amount=lot_amount,
-                eth2_principal_basis=transferred_basis,
-                eth2_principal_lot_ids=transferred_lot_ids,
+                eth2_principal=principal_slice,
             )
             self._host.add_row(
                 event=event,
@@ -370,8 +366,7 @@ class Eth2StakingCostBasis:
                 basis_source=BasisSource.TRANSFER_IN,
                 is_taxable=False,
                 acb_source_event_ids=acb_sources,
-                eth2_principal_amount=lot_amount,
-                eth2_principal_basis=transferred_basis,
+                eth2_principal=Eth2TransferSlice(amount=lot_amount, basis=transferred_basis),
             )
 
     def apply_deposit(
@@ -543,14 +538,19 @@ class Eth2StakingCostBasis:
             else:
                 serialized_lots = [entry.serialize() for entry in moved_and_drained]
 
-            transferred_lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
+            transferred_lot_ids = tuple(dict.fromkeys(entry.lot.lot_id for entry in moved))
             drained_amount = (
                 sum((entry.amount for entry in drained.consumed), start=ZERO)
                 if drained is not None else ZERO
             )
-            drained_lot_ids = (
-                list(dict.fromkeys(entry.lot.lot_id for entry in drained.consumed))
-                if drained is not None else []
+            eth2_cleanup = (
+                Eth2TransferSlice(
+                    amount=drained_amount,
+                    basis=drained.basis_removed,
+                    lot_ids=tuple(dict.fromkeys(entry.lot.lot_id for entry in drained.consumed)),
+                )
+                if drained is not None and drained_amount > ZERO
+                else None
             )
             self._host.add_row(
                 event=event,
@@ -568,28 +568,22 @@ class Eth2StakingCostBasis:
                 counts_entire_amount_spend=True if taxable_loss else None,
                 uncovered_taxable=(
                     False
-                    if (
-                        taxable_loss and
-                        loss_result is not None and
-                        loss_result.uncovered_amount > ZERO and
-                        loss_result.taxable_amount == ZERO and
-                        any(not entry.taxable for entry in loss_result.consumed)
-                    )
+                    if taxable_loss and loss_result is not None and loss_result.is_uncovered_taxfree_dust  # noqa: E501
                     else None
                 ),
-                eth2_principal_amount=move_amount if move_amount > ZERO else None,
-                eth2_principal_basis=transferred_basis if move_amount > ZERO else None,
-                eth2_principal_lot_ids=transferred_lot_ids if move_amount > ZERO else None,
-                eth2_cleanup_amount=drained_amount if drained_amount > ZERO else None,
-                eth2_cleanup_basis=(
-                    drained.basis_removed
-                    if drained is not None and drained_amount > ZERO else None
+                eth2_principal=(
+                    Eth2TransferSlice(
+                        amount=move_amount,
+                        basis=transferred_basis,
+                        lot_ids=transferred_lot_ids,
+                    )
+                    if move_amount > ZERO else None
                 ),
-                eth2_cleanup_lot_ids=drained_lot_ids if drained_amount > ZERO else None,
+                eth2_cleanup=eth2_cleanup,
             )
 
         if event.amount > ZERO:
-            eth2_receive_breakdown: dict[str, str | list[str]] | None = None
+            eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None
             if excess_eth > ZERO:
                 is_taxable = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
                 if excess_basis_source == BasisSource.ZERO_COST:
@@ -611,13 +605,13 @@ class Eth2StakingCostBasis:
                 )
                 recv_basis_source = excess_basis_source
                 if move_amount > ZERO:
-                    eth2_receive_breakdown = {
-                        ETH2_PRINCIPAL_AMOUNT: str(move_amount),
-                        ETH2_PRINCIPAL_BASIS: str(transferred_basis),
-                        ETH2_PRINCIPAL_LOT_IDS: principal_lot_ids,
-                        ETH2_REWARD_AMOUNT: str(excess_eth),
-                        ETH2_REWARD_BASIS_PER_UNIT: str(excess_basis),
-                    }
+                    eth2_receive_breakdown = Eth2ReceiveBreakdown(
+                        principal_amount=move_amount,
+                        principal_basis=transferred_basis,
+                        principal_lot_ids=tuple(principal_lot_ids),
+                        reward_amount=excess_eth,
+                        reward_basis_per_unit=excess_basis,
+                    )
             else:
                 is_taxable = False
                 recv_realized_pnl = recv_taxfree_pnl = None

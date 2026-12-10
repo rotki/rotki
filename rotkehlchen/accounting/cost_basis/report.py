@@ -23,10 +23,13 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ETH2_PRINCIPAL_LOT_IDS,
     ETH2_REWARD_AMOUNT,
     ETH2_REWARD_BASIS_PER_UNIT,
+    SPEND_METADATA_KEYS,
     SWAP_OUT_EVENT_ID,
     UNCOVERED_TAXABLE,
     BasisSource,
     CostBasisDirection,
+    Eth2ReceiveBreakdown,
+    Eth2TransferSlice,
 )
 from rotkehlchen.accounting.cost_basis.pnl import (
     BUILTIN_RULE_FREE_ENTRY_TYPES,
@@ -186,13 +189,12 @@ _SUMMARY_COST_BASIS_COLUMNS: Final = (
 )
 
 
-class Eth2ReceiveBreakdown(NamedTuple):
-    """Persisted principal/reward split for a mixed ETH2 exit/withdrawal receive row."""
-    principal_amount: FVal
-    principal_basis: FVal
-    principal_lot_ids: tuple[str, ...]
-    reward_amount: FVal
-    reward_basis_per_unit: FVal
+_INVALID_CSV_DELIMITERS: Final = ('\r', '\n', '"')
+
+
+def is_valid_csv_delimiter(value: object) -> bool:
+    """Return whether `value` is a single safe character usable as a CSV delimiter."""
+    return isinstance(value, str) and len(value) == 1 and value not in _INVALID_CSV_DELIMITERS
 
 
 class CostBasisEventRow(NamedTuple):
@@ -231,12 +233,8 @@ class CostBasisEventRow(NamedTuple):
     acb_source_event_ids: tuple[int, ...] | None = None
     basis_transfer_in_event_id: int | None = None
     uncovered_taxable: bool | None = None
-    eth2_principal_amount: FVal | None = None
-    eth2_principal_basis: FVal | None = None
-    eth2_principal_lot_ids: tuple[str, ...] | None = None
-    eth2_cleanup_amount: FVal | None = None
-    eth2_cleanup_basis: FVal | None = None
-    eth2_cleanup_lot_ids: tuple[str, ...] | None = None
+    eth2_principal: Eth2TransferSlice | None = None
+    eth2_cleanup: Eth2TransferSlice | None = None
     eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None
     validator_index: int | None = None
     address: str | None = None
@@ -262,7 +260,27 @@ def _extract_fval_field(entry: Mapping[str, Any], key: str) -> FVal | None:
     return FVal(raw) if isinstance(raw, str) and raw != '' else None
 
 
+def _extract_eth2_transfer_slice(
+        entry: Mapping[str, Any],
+        amount_key: str,
+        basis_key: str,
+        lot_ids_key: str | None = None,
+) -> Eth2TransferSlice | None:
+    if amount_key not in entry:
+        return None
+    if (
+        (amount := _extract_fval_field(entry, amount_key)) is None or
+        (basis := _extract_fval_field(entry, basis_key)) is None
+    ):
+        return None
+    raw_lot_ids = entry.get(lot_ids_key) if lot_ids_key is not None else None
+    lot_ids = tuple(str(lid) for lid in raw_lot_ids) if isinstance(raw_lot_ids, list) else ()
+    return Eth2TransferSlice(amount=amount, basis=basis, lot_ids=lot_ids)
+
+
 def _extract_eth2_receive_breakdown(metadata: Mapping[str, Any]) -> Eth2ReceiveBreakdown | None:
+    if ETH2_REWARD_AMOUNT not in metadata:
+        return None
     if (
         (principal_amount := _extract_fval_field(metadata, ETH2_PRINCIPAL_AMOUNT)) is None or
         (principal_basis := _extract_fval_field(metadata, ETH2_PRINCIPAL_BASIS)) is None or
@@ -285,86 +303,52 @@ def _extract_eth2_receive_breakdown(metadata: Mapping[str, Any]) -> Eth2ReceiveB
 
 class _SpendMetadata(NamedTuple):
     lots: list[dict[str, Any]]
-    swap_out_event_id: int | None
-    basis_dependency_event_ids: tuple[int, ...]
-    counts_cost_basis: bool | None
-    counts_entire_amount_spend: bool | None
-    basis_transfer_in_event_id: int | None
-    uncovered_taxable: bool | None
-    eth2_principal_amount: FVal | None
-    eth2_principal_basis: FVal | None
-    eth2_principal_lot_ids: tuple[str, ...] | None
-    eth2_cleanup_amount: FVal | None
-    eth2_cleanup_basis: FVal | None
-    eth2_cleanup_lot_ids: tuple[str, ...] | None
+    swap_out_event_id: int | None = None
+    basis_dependency_event_ids: tuple[int, ...] = ()
+    counts_cost_basis: bool | None = None
+    counts_entire_amount_spend: bool | None = None
+    basis_transfer_in_event_id: int | None = None
+    uncovered_taxable: bool | None = None
+    eth2_principal: Eth2TransferSlice | None = None
+    eth2_cleanup: Eth2TransferSlice | None = None
 
 
 def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
     if not raw_json or not (lots := json.loads(raw_json)):
-        return _SpendMetadata(
-            [], None, (), None, None, None, None, None, None, None, None, None, None,
-        )
+        return _SpendMetadata([])
 
     first = lots[0]
-    swap_out_event_id = _extract_int_field(first, SWAP_OUT_EVENT_ID)
-    dependency_event_ids = tuple(first.get(BASIS_DEPENDENCY_EVENT_IDS, ()))
-    counts_cost_basis = _extract_bool_field(first, COUNTS_COST_BASIS)
-    counts_entire_amount_spend = _extract_bool_field(first, COUNTS_ENTIRE_AMOUNT_SPEND)
-    basis_transfer_in_event_id = _extract_int_field(first, BASIS_TRANSFER_IN_EVENT_ID)
-    uncovered_taxable = _extract_bool_field(first, UNCOVERED_TAXABLE)
-    eth2_principal_amount = _extract_fval_field(first, ETH2_PRINCIPAL_AMOUNT)
-    eth2_principal_basis = _extract_fval_field(first, ETH2_PRINCIPAL_BASIS)
-    raw_eth2_lot_ids = first.get(ETH2_PRINCIPAL_LOT_IDS)
-    eth2_principal_lot_ids = (
-        tuple(str(lid) for lid in raw_eth2_lot_ids)
-        if isinstance(raw_eth2_lot_ids, list) else None
+    eth2_principal = _extract_eth2_transfer_slice(
+        first, ETH2_PRINCIPAL_AMOUNT, ETH2_PRINCIPAL_BASIS, ETH2_PRINCIPAL_LOT_IDS,
     )
-    eth2_cleanup_amount = _extract_fval_field(first, ETH2_CLEANUP_AMOUNT)
-    eth2_cleanup_basis = _extract_fval_field(first, ETH2_CLEANUP_BASIS)
-    raw_eth2_cleanup_lot_ids = first.get(ETH2_CLEANUP_LOT_IDS)
-    eth2_cleanup_lot_ids = (
-        tuple(str(lid) for lid in raw_eth2_cleanup_lot_ids)
-        if isinstance(raw_eth2_cleanup_lot_ids, list) else None
+    eth2_cleanup = _extract_eth2_transfer_slice(
+        first, ETH2_CLEANUP_AMOUNT, ETH2_CLEANUP_BASIS, ETH2_CLEANUP_LOT_IDS,
     )
-    if 'lot_id' not in first and 'uncovered_amount' not in first and (
-        swap_out_event_id is not None or
-        BASIS_DEPENDENCY_EVENT_IDS in first or
-        counts_cost_basis is not None or
-        counts_entire_amount_spend is not None or
-        basis_transfer_in_event_id is not None or
-        uncovered_taxable is not None or
-        eth2_principal_amount is not None or
-        eth2_principal_basis is not None or
-        eth2_principal_lot_ids is not None or
-        eth2_cleanup_amount is not None or
-        eth2_cleanup_basis is not None or
-        eth2_cleanup_lot_ids is not None
+    if (
+        'lot_id' not in first and
+        'uncovered_amount' not in first and
+        any(key in first for key in SPEND_METADATA_KEYS)
     ):
         lots = lots[1:]
     return _SpendMetadata(
-        lots,
-        swap_out_event_id,
-        dependency_event_ids,
-        counts_cost_basis,
-        counts_entire_amount_spend,
-        basis_transfer_in_event_id,
-        uncovered_taxable,
-        eth2_principal_amount,
-        eth2_principal_basis,
-        eth2_principal_lot_ids,
-        eth2_cleanup_amount,
-        eth2_cleanup_basis,
-        eth2_cleanup_lot_ids,
+        lots=lots,
+        swap_out_event_id=_extract_int_field(first, SWAP_OUT_EVENT_ID),
+        basis_dependency_event_ids=tuple(first.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
+        counts_cost_basis=_extract_bool_field(first, COUNTS_COST_BASIS),
+        counts_entire_amount_spend=_extract_bool_field(first, COUNTS_ENTIRE_AMOUNT_SPEND),
+        basis_transfer_in_event_id=_extract_int_field(first, BASIS_TRANSFER_IN_EVENT_ID),
+        uncovered_taxable=_extract_bool_field(first, UNCOVERED_TAXABLE),
+        eth2_principal=eth2_principal,
+        eth2_cleanup=eth2_cleanup,
     )
 
 
 class _ReceiveMetadata(NamedTuple):
-    basis_dependency_event_ids: tuple[int, ...]
-    swap_out_event_id: int | None
-    acb_source_event_ids: tuple[int, ...] | None
-    eth2_receive_breakdown: Eth2ReceiveBreakdown | None
-    eth2_principal_amount: FVal | None
-    eth2_principal_basis: FVal | None
+    basis_dependency_event_ids: tuple[int, ...] = ()
+    swap_out_event_id: int | None = None
+    acb_source_event_ids: tuple[int, ...] | None = None
+    eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None
+    eth2_principal: Eth2TransferSlice | None = None
 
 
 def _parse_receive_metadata(raw_json: str | None) -> dict[str, Any]:
@@ -375,14 +359,17 @@ def _parse_receive_metadata(raw_json: str | None) -> dict[str, Any]:
 
 def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
     metadata = _parse_receive_metadata(raw_json)
+    if not metadata:
+        return _ReceiveMetadata()
     raw_acb_sources = metadata.get(ACB_SOURCE_EVENT_IDS)
     return _ReceiveMetadata(
         basis_dependency_event_ids=tuple(metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
         swap_out_event_id=_extract_int_field(metadata, SWAP_OUT_EVENT_ID),
         acb_source_event_ids=None if raw_acb_sources is None else tuple(raw_acb_sources),
         eth2_receive_breakdown=_extract_eth2_receive_breakdown(metadata),
-        eth2_principal_amount=_extract_fval_field(metadata, ETH2_PRINCIPAL_AMOUNT),
-        eth2_principal_basis=_extract_fval_field(metadata, ETH2_PRINCIPAL_BASIS),
+        eth2_principal=_extract_eth2_transfer_slice(
+            metadata, ETH2_PRINCIPAL_AMOUNT, ETH2_PRINCIPAL_BASIS,
+        ),
     )
 
 
@@ -392,10 +379,16 @@ def _build_cost_basis_rows_query(
         *,
         ordered: bool,
         extra_clauses: Sequence[str] = (),
+        include_eth_staking_info: bool = True,
 ) -> str:
     order_clause = (
         ' ORDER BY cost_basis.timestamp ASC, cost_basis.sequence_index ASC, cost_basis.id ASC'
         if ordered else ''
+    )
+    eth_staking_join = (
+        'LEFT JOIN eth_staking_events_info '
+        'ON eth_staking_events_info.identifier = cost_basis.event_identifier '
+        if include_eth_staking_info else ''
     )
     extra_sql = ''.join(f' AND {clause}' for clause in extra_clauses)
     return (
@@ -403,7 +396,7 @@ def _build_cost_basis_rows_query(
         'FROM event_cost_basis AS cost_basis '
         'JOIN history_events ON history_events.identifier = cost_basis.event_identifier '
         'LEFT JOIN chain_events_info ON chain_events_info.identifier = cost_basis.event_identifier '  # noqa: E501
-        'LEFT JOIN eth_staking_events_info ON eth_staking_events_info.identifier = cost_basis.event_identifier '  # noqa: E501
+        f'{eth_staking_join}'
         'WHERE cost_basis.event_identifier IN '
         '(SELECT history_events.identifier AS history_events_identifier '
         f'{ALL_EVENTS_DATA_JOIN} {filters}){extra_sql}{order_clause}'
@@ -445,47 +438,35 @@ def iter_cost_basis_event_rows(
         filters=filters,
         ordered=True,
         extra_clauses=extra_clauses,
+        include_eth_staking_info=True,
     )
     bindings = [*base_bindings, *extra_bindings]
     for raw in cursor.execute(query_sql, bindings):
         if raw[12] == CostBasisDirection.SPEND.value:
-            (
-                lots_consumed,
-                swap_out_event_id,
-                basis_dependency_event_ids,
-                counts_cost_basis,
-                counts_entire_amount_spend,
-                basis_transfer_in_event_id,
-                uncovered_taxable,
-                eth2_principal_amount,
-                eth2_principal_basis,
-                eth2_principal_lot_ids,
-                eth2_cleanup_amount,
-                eth2_cleanup_basis,
-                eth2_cleanup_lot_ids,
-            ) = _parse_spend_lots(raw[16])
+            spend_meta = _parse_spend_lots(raw[16])
+            lots_consumed = spend_meta.lots
+            swap_out_event_id = spend_meta.swap_out_event_id
+            basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
+            counts_cost_basis = spend_meta.counts_cost_basis
+            counts_entire_amount_spend = spend_meta.counts_entire_amount_spend
+            basis_transfer_in_event_id = spend_meta.basis_transfer_in_event_id
+            uncovered_taxable = spend_meta.uncovered_taxable
+            eth2_principal = spend_meta.eth2_principal
+            eth2_cleanup = spend_meta.eth2_cleanup
             acb_source_event_ids = None
             eth2_receive_breakdown = None
         else:
-            (
-                lots_consumed,
-                counts_cost_basis,
-                counts_entire_amount_spend,
-                basis_transfer_in_event_id,
-                uncovered_taxable,
-                eth2_principal_lot_ids,
-                eth2_cleanup_amount,
-                eth2_cleanup_basis,
-                eth2_cleanup_lot_ids,
-            ) = [], None, None, None, None, None, None, None, None
-            (
-                basis_dependency_event_ids,
-                swap_out_event_id,
-                acb_source_event_ids,
-                eth2_receive_breakdown,
-                eth2_principal_amount,
-                eth2_principal_basis,
-            ) = _parse_receive_fields(raw[16])
+            recv_meta = _parse_receive_fields(raw[16])
+            lots_consumed = []
+            counts_cost_basis = counts_entire_amount_spend = None
+            basis_transfer_in_event_id = None
+            uncovered_taxable = None
+            eth2_cleanup = None
+            basis_dependency_event_ids = recv_meta.basis_dependency_event_ids
+            swap_out_event_id = recv_meta.swap_out_event_id
+            acb_source_event_ids = recv_meta.acb_source_event_ids
+            eth2_receive_breakdown = recv_meta.eth2_receive_breakdown
+            eth2_principal = recv_meta.eth2_principal
         yield CostBasisEventRow(
             event_identifier=raw[0],
             group_identifier=raw[1],
@@ -521,12 +502,8 @@ def iter_cost_basis_event_rows(
             acb_source_event_ids=acb_source_event_ids,
             basis_transfer_in_event_id=basis_transfer_in_event_id,
             uncovered_taxable=uncovered_taxable,
-            eth2_principal_amount=eth2_principal_amount,
-            eth2_principal_basis=eth2_principal_basis,
-            eth2_principal_lot_ids=eth2_principal_lot_ids,
-            eth2_cleanup_amount=eth2_cleanup_amount,
-            eth2_cleanup_basis=eth2_cleanup_basis,
-            eth2_cleanup_lot_ids=eth2_cleanup_lot_ids,
+            eth2_principal=eth2_principal,
+            eth2_cleanup=eth2_cleanup,
             eth2_receive_breakdown=eth2_receive_breakdown,
             validator_index=raw[27],
             address=raw[28],
@@ -1042,8 +1019,8 @@ def _iter_summary_rows(
                 r.counterparty, r.basis_dependency_event_ids, r.row_id, r.swap_out_event_id,
                 r.counts_cost_basis, r.acb_source_event_ids, r.basis_transfer_in_event_id,
                 r.eth2_receive_breakdown is not None,
-                r.eth2_principal_basis is not None,
-                r.eth2_cleanup_amount is not None and r.eth2_cleanup_amount > ZERO,
+                r.eth2_principal is not None,
+                r.eth2_cleanup is not None and r.eth2_cleanup.amount > ZERO,
             )
         return
 
@@ -1051,6 +1028,7 @@ def _iter_summary_rows(
         columns=_SUMMARY_COST_BASIS_COLUMNS,
         filters=filters,
         ordered=False,
+        include_eth_staking_info=False,
     )
     for raw in read_cursor.execute(query_sql, bindings):
         yield _SummaryRow(
@@ -1123,9 +1101,66 @@ def _is_builtin_cost_basis_event(row: _SummaryRow) -> bool:
     )
 
 
+def count_acquisitions_rows(
+        *,
+        entry_type: HistoryBaseEntryType,
+        direction: str,
+        is_taxable: int,
+        amount: FVal,
+        lots_consumed: Sequence[Mapping[str, Any]],
+        has_eth2_principal_receive: bool,
+        has_eth2_principal_spend: bool,
+        has_eth2_cleanup_spend: bool,
+) -> int:
+    """Return the exact number of `acquisitions_and_transfers.csv` rows emitted for a row.
+
+    Mirrors `_iter_acquisitions_rows` so `export_counts['acquisitions_and_transfers']` stays in
+    exact parity across mixed ETH2 exits, slashing losses, and validator cleanups.
+    """
+    if not is_acquisition_or_transfer_row(is_taxable):
+        if direction == CostBasisDirection.RECEIVE.value and has_eth2_principal_receive:
+            return 1
+        if (
+            entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
+            direction == CostBasisDirection.SPEND.value
+        ):
+            return (
+                int(has_eth2_slashing_principal_spend(
+                    entry_type=entry_type,
+                    direction=direction,
+                    is_taxable=is_taxable,
+                    amount=amount,
+                )) +
+                int(has_eth2_cleanup_spend)
+            )
+        return 0
+
+    if direction == CostBasisDirection.RECEIVE.value and has_eth2_principal_receive:
+        return 2
+
+    if (
+        entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
+        direction == CostBasisDirection.SPEND.value
+    ):
+        _, loss_amount = get_eth2_nontaxable_slashing_loss(
+            entry_type=entry_type,
+            direction=direction,
+            is_taxable=is_taxable,
+            lots_consumed=lots_consumed,
+        )
+        if loss_amount > ZERO:
+            return int(amount > ZERO) + 1 + int(has_eth2_cleanup_spend)
+        if has_eth2_principal_spend or has_eth2_cleanup_spend:
+            return int(has_eth2_principal_spend) + int(has_eth2_cleanup_spend)
+
+    return 1
+
+
 def resolve_effective_rule_label(
         row: CostBasisEventRow,
         rule_info: RuleInformation | None,
+        *,
+        rule_ignored: bool | None = None,
 ) -> str:
     """Return rule label, `'built_in'` for engine-handled rows, or `'none'` when unruled.
 
@@ -1152,14 +1187,16 @@ def resolve_effective_rule_label(
         ):
             return BUILTIN_RULE_LABEL
 
-    if row.swap_out_event_id is not None or ignores_accounting_rule(
-        entry_type=row.entry_type,
-        direction=row.direction,
-        location=row.location,
-        event_type=row.event_type,
-        event_subtype=row.event_subtype,
-        asset_id=row.asset_id,
-    ):
+    if rule_ignored is None:
+        rule_ignored = row.swap_out_event_id is not None or ignores_accounting_rule(
+            entry_type=row.entry_type,
+            direction=row.direction,
+            location=row.location,
+            event_type=row.event_type,
+            event_subtype=row.event_subtype,
+            asset_id=row.asset_id,
+        )
+    if rule_ignored:
         return BUILTIN_RULE_LABEL
     if rule_info is not None:
         return format_rule_label(rule_info)
@@ -1651,33 +1688,16 @@ class _SummaryAggregator:
             if isinstance(row.lots_consumed_or_json, list):
                 consumed_lots = row.lots_consumed_or_json
                 basis_dependency_event_ids = row.basis_dependency_event_ids
-                if swap_out_event_id is None and consumed_lots:
-                    swap_out_event_id = _extract_int_field(consumed_lots[0], SWAP_OUT_EVENT_ID)
-                if counts_cost_basis is None and consumed_lots:
-                    counts_cost_basis = _extract_bool_field(consumed_lots[0], COUNTS_COST_BASIS)
-                if basis_transfer_in_event_id is None and consumed_lots:
-                    basis_transfer_in_event_id = _extract_int_field(
-                        consumed_lots[0], BASIS_TRANSFER_IN_EVENT_ID,
-                    )
             elif row.lots_consumed_or_json:
-                (
-                    consumed_lots,
-                    swap_out_event_id,
-                    basis_dependency_event_ids,
-                    counts_cost_basis,
-                    _counts_entire_amount_spend,
-                    basis_transfer_in_event_id,
-                    _uncovered_taxable,
-                    _eth2_principal_amount,
-                    eth2_principal_basis,
-                    _eth2_principal_lot_ids,
-                    eth2_cleanup_amount,
-                    _eth2_cleanup_basis,
-                    _eth2_cleanup_lot_ids,
-                ) = _parse_spend_lots(row.lots_consumed_or_json)
-                has_eth2_principal_spend = eth2_principal_basis is not None
+                spend_meta = _parse_spend_lots(row.lots_consumed_or_json)
+                consumed_lots = spend_meta.lots
+                swap_out_event_id = spend_meta.swap_out_event_id
+                basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
+                counts_cost_basis = spend_meta.counts_cost_basis
+                basis_transfer_in_event_id = spend_meta.basis_transfer_in_event_id
+                has_eth2_principal_spend = spend_meta.eth2_principal is not None
                 has_eth2_cleanup_spend = (
-                    eth2_cleanup_amount is not None and eth2_cleanup_amount > ZERO
+                    spend_meta.eth2_cleanup is not None and spend_meta.eth2_cleanup.amount > ZERO
                 )
             if basis_dependency_event_ids:
                 self.issue_scope.pricing_dependency_event_ids.update(basis_dependency_event_ids)
@@ -1691,15 +1711,11 @@ class _SummaryAggregator:
                     self.issue_scope.acb_spends[bucket].add(row.row_id)
         else:
             if isinstance(row.lots_consumed_or_json, str):
-                (
-                    basis_dependency_event_ids,
-                    swap_out_event_id,
-                    acb_source_event_ids,
-                    eth2_receive_breakdown,
-                    _eth2_principal_amount,
-                    _eth2_principal_basis,
-                ) = _parse_receive_fields(row.lots_consumed_or_json)
-                has_eth2_principal_receive = eth2_receive_breakdown is not None
+                recv_meta = _parse_receive_fields(row.lots_consumed_or_json)
+                basis_dependency_event_ids = recv_meta.basis_dependency_event_ids
+                swap_out_event_id = recv_meta.swap_out_event_id
+                acb_source_event_ids = recv_meta.acb_source_event_ids
+                has_eth2_principal_receive = recv_meta.eth2_receive_breakdown is not None
             else:
                 basis_dependency_event_ids = row.basis_dependency_event_ids
                 acb_source_event_ids = row.acb_source_event_ids
@@ -1747,34 +1763,24 @@ class _SummaryAggregator:
             )
         )
 
+        self.acquisitions_and_transfers_count += count_acquisitions_rows(
+            entry_type=row.entry_type,
+            direction=row.direction,
+            is_taxable=row.is_taxable,
+            amount=_to_fval(row.amount_or_raw),
+            lots_consumed=consumed_lots,
+            has_eth2_principal_receive=has_eth2_principal_receive,
+            has_eth2_principal_spend=has_eth2_principal_spend,
+            has_eth2_cleanup_spend=has_eth2_cleanup_spend,
+        )
+
         if is_acquisition_or_transfer_row(row.is_taxable):
-            _, nontaxable_slash_loss = get_eth2_nontaxable_slashing_loss(
-                entry_type=row.entry_type,
-                direction=row.direction,
-                is_taxable=row.is_taxable,
-                lots_consumed=consumed_lots,
-            )
-            has_eth2_nontaxable_slashing_split = (
-                nontaxable_slash_loss > ZERO and _to_fval(row.amount_or_raw) > ZERO
-            )
-            has_eth2_cleanup_extra = (
-                row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
-                row.direction == CostBasisDirection.SPEND.value and
-                has_eth2_cleanup_spend and
-                (nontaxable_slash_loss > ZERO or has_eth2_principal_spend)
-            )
-            extra_eth2_rows = (
-                int(has_eth2_principal_receive) +
-                int(has_eth2_nontaxable_slashing_split) +
-                int(has_eth2_cleanup_extra)
-            )
             self._process_non_taxable_row(
                 row=row,
                 rule_info=rule_info,
                 is_paired_swap_receive=is_paired_swap_receive,
                 is_paired_swap_fee=is_paired_swap_fee,
                 is_paired_basis_transfer_spend=is_paired_basis_transfer_spend,
-                extra_eth2_rows=extra_eth2_rows,
             )
             return
 
@@ -1784,8 +1790,6 @@ class _SummaryAggregator:
             consumed_lots=consumed_lots,
             paired_swap_out_event_id=swap_out_event_id if is_paired_swap_fee else None,
             counts_cost_basis=counts_cost_basis,
-            has_eth2_principal_receive=has_eth2_principal_receive,
-            has_eth2_cleanup_spend=has_eth2_cleanup_spend,
         )
 
     def _can_attribute_rule(self, row: _SummaryRow) -> bool:
@@ -1799,9 +1803,7 @@ class _SummaryAggregator:
             is_paired_swap_receive: bool,
             is_paired_swap_fee: bool,
             is_paired_basis_transfer_spend: bool,
-            extra_eth2_rows: int = 0,
     ) -> None:
-        self.acquisitions_and_transfers_count += 1 + extra_eth2_rows
         if not self._can_attribute_rule(row):
             return
 
@@ -1909,23 +1911,8 @@ class _SummaryAggregator:
             *,
             paired_swap_out_event_id: int | None,
             counts_cost_basis: bool | None,
-            has_eth2_principal_receive: bool = False,
-            has_eth2_cleanup_spend: bool = False,
     ) -> None:
         self.pnl_events_count += 1
-        if has_eth2_principal_receive or has_eth2_slashing_principal_spend(
-            entry_type=row.entry_type,
-            direction=row.direction,
-            is_taxable=row.is_taxable,
-            amount=_to_fval(row.amount_or_raw),
-        ):
-            self.acquisitions_and_transfers_count += 1
-        if (
-            row.entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT and
-            row.direction == CostBasisDirection.SPEND.value and
-            has_eth2_cleanup_spend
-        ):
-            self.acquisitions_and_transfers_count += 1
         is_unpriced = row.realized_pnl_raw is None
         if row.realized_pnl_raw is None:
             row_realized_pnl = ZERO

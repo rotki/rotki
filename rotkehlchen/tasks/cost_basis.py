@@ -41,6 +41,8 @@ from rotkehlchen.accounting.cost_basis.lots import (
     BucketLots,
     ConsumedLot,
     CostBasisDirection,
+    Eth2ReceiveBreakdown,
+    Eth2TransferSlice,
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import (
     AssetMovementMatches,
@@ -723,13 +725,9 @@ class _CostBasisPass:
             counts_entire_amount_spend: bool | None = None,
             basis_transfer_in_event_id: int | None = None,
             uncovered_taxable: bool | None = None,
-            eth2_principal_amount: FVal | None = None,
-            eth2_principal_basis: FVal | None = None,
-            eth2_principal_lot_ids: Sequence[str] | None = None,
-            eth2_cleanup_amount: FVal | None = None,
-            eth2_cleanup_basis: FVal | None = None,
-            eth2_cleanup_lot_ids: Sequence[str] | None = None,
-            eth2_receive_breakdown: Mapping[str, str | list[str]] | None = None,
+            eth2_principal: Eth2TransferSlice | None = None,
+            eth2_cleanup: Eth2TransferSlice | None = None,
+            eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None,
     ) -> None:
         assert event.identifier is not None
         lots_json: str | None
@@ -742,12 +740,11 @@ class _CostBasisPass:
                 metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if acb_source_event_ids is not None and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
                 metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
-            if eth2_principal_amount is not None:
-                metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal_amount)
-            if eth2_principal_basis is not None:
-                metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal_basis)
-            if eth2_receive_breakdown:
-                metadata.update(eth2_receive_breakdown)
+            if eth2_principal is not None:
+                metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal.amount)
+                metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal.basis)
+            if eth2_receive_breakdown is not None:
+                metadata.update(eth2_receive_breakdown.serialize())
             lots_json = json.dumps(metadata) if metadata else None
         elif lots_consumed is None:
             lots_json = None
@@ -763,18 +760,14 @@ class _CostBasisPass:
                 spend_metadata[BASIS_TRANSFER_IN_EVENT_ID] = basis_transfer_in_event_id
             if uncovered_taxable is not None:
                 spend_metadata[UNCOVERED_TAXABLE] = uncovered_taxable
-            if eth2_principal_amount is not None:
-                spend_metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal_amount)
-            if eth2_principal_basis is not None:
-                spend_metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal_basis)
-            if eth2_principal_lot_ids is not None:
-                spend_metadata[ETH2_PRINCIPAL_LOT_IDS] = list(eth2_principal_lot_ids)
-            if eth2_cleanup_amount is not None:
-                spend_metadata[ETH2_CLEANUP_AMOUNT] = str(eth2_cleanup_amount)
-            if eth2_cleanup_basis is not None:
-                spend_metadata[ETH2_CLEANUP_BASIS] = str(eth2_cleanup_basis)
-            if eth2_cleanup_lot_ids is not None:
-                spend_metadata[ETH2_CLEANUP_LOT_IDS] = list(eth2_cleanup_lot_ids)
+            if eth2_principal is not None:
+                spend_metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal.amount)
+                spend_metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal.basis)
+                spend_metadata[ETH2_PRINCIPAL_LOT_IDS] = list(eth2_principal.lot_ids)
+            if eth2_cleanup is not None:
+                spend_metadata[ETH2_CLEANUP_AMOUNT] = str(eth2_cleanup.amount)
+                spend_metadata[ETH2_CLEANUP_BASIS] = str(eth2_cleanup.basis)
+                spend_metadata[ETH2_CLEANUP_LOT_IDS] = list(eth2_cleanup.lot_ids)
             if basis_dependency_event_ids:
                 spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
@@ -1190,13 +1183,7 @@ class _CostBasisPass:
             counts_entire_amount_spend=count_entire_amount_spend if is_taxable else None,
             uncovered_taxable=(
                 False
-                if (
-                    is_taxable and
-                    counts_cost_basis and
-                    result.uncovered_amount > ZERO and
-                    result.taxable_amount == ZERO and
-                    any(not entry.taxable for entry in result.consumed)
-                )
+                if is_taxable and counts_cost_basis and result.is_uncovered_taxfree_dust
                 else None
             ),
         )
@@ -2744,6 +2731,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 basis = FVal(basis_per_unit)
                 if (
                     raw_lots_json and
+                    ETH2_REWARD_BASIS_PER_UNIT in raw_lots_json and
                     isinstance(metadata := json.loads(raw_lots_json), dict) and
                     isinstance(raw_reward_basis := metadata.get(ETH2_REWARD_BASIS_PER_UNIT), str) and  # noqa: E501
                     raw_reward_basis != ''

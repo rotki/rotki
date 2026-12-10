@@ -470,13 +470,13 @@ def resolve_auto_notes(
             return ETH_DEPOSIT_TEMPLATE.format(amount=amount, validator_index=validator_index)
         return None
 
-    loc_name = (
-        get_formatted_location_name(location)
-        if location in LOCATION_DETAILS
-        else str(location)
-    )
     if entry_type_value == 6:  # ASSET_MOVEMENT_EVENT
         if event_type == HistoryEventType.EXCHANGE_TRANSFER:
+            loc_name = (
+                get_formatted_location_name(location)
+                if location in LOCATION_DETAILS
+                else str(location)
+            )
             if event_subtype == HistoryEventSubType.FEE:
                 return MOVEMENT_FEE_TEMPLATE.format(
                     amount=amount, symbol=symbol, location=loc_name,
@@ -494,6 +494,11 @@ def resolve_auto_notes(
 
     if entry_type_value in (7, 8, 10):  # SWAP_EVENT, EVM_SWAP_EVENT, SOLANA_SWAP_EVENT
         if event_type in (HistoryEventType.TRADE, HistoryEventType.MULTI_TRADE):
+            loc_name = (
+                get_formatted_location_name(location)
+                if location in LOCATION_DETAILS
+                else str(location)
+            )
             if event_subtype == HistoryEventSubType.SPEND:
                 return SWAP_SPEND_TEMPLATE.format(amount=amount, symbol=symbol, location=loc_name)
             if event_subtype == HistoryEventSubType.RECEIVE:

@@ -15,7 +15,11 @@ from marshmallow.exceptions import ValidationError
 from werkzeug.datastructures import FileStorage
 
 from rotkehlchen.accounting.cost_basis.pnl import RealizedPnlGroupBy
-from rotkehlchen.accounting.cost_basis.report import DEFAULT_PNL_EXPORT_FILES, PnlExportFile
+from rotkehlchen.accounting.cost_basis.report import (
+    DEFAULT_PNL_EXPORT_FILES,
+    PnlExportFile,
+    is_valid_csv_delimiter,
+)
 from rotkehlchen.accounting.structures.balance import BalanceType
 from rotkehlchen.accounting.types import SchemaEventType
 from rotkehlchen.assets.asset import (
@@ -1880,9 +1884,7 @@ class DisabledChainQueriesField(fields.Field):
 
 
 def _validate_csv_export_delimiter(value: str | None) -> None:
-    if value is None:
-        return
-    if len(value) != 1 or value in ('\r', '\n', '"'):
+    if value is not None and not is_valid_csv_delimiter(value):
         raise ValidationError(
             'CSV export delimiter must be a single character (not a quote or newline)',
         )

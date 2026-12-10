@@ -64,6 +64,45 @@ ETH2_CLEANUP_BASIS: Final = 'eth2_cleanup_basis'
 ETH2_CLEANUP_LOT_IDS: Final = 'eth2_cleanup_lot_ids'
 ETH2_REWARD_AMOUNT: Final = 'eth2_reward_amount'
 ETH2_REWARD_BASIS_PER_UNIT: Final = 'eth2_reward_basis_per_unit'
+SPEND_METADATA_KEYS: Final = frozenset({
+    SWAP_OUT_EVENT_ID,
+    BASIS_DEPENDENCY_EVENT_IDS,
+    COUNTS_COST_BASIS,
+    COUNTS_ENTIRE_AMOUNT_SPEND,
+    BASIS_TRANSFER_IN_EVENT_ID,
+    UNCOVERED_TAXABLE,
+    ETH2_PRINCIPAL_AMOUNT,
+    ETH2_PRINCIPAL_BASIS,
+    ETH2_PRINCIPAL_LOT_IDS,
+    ETH2_CLEANUP_AMOUNT,
+    ETH2_CLEANUP_BASIS,
+    ETH2_CLEANUP_LOT_IDS,
+})
+
+
+class Eth2TransferSlice(NamedTuple):
+    """Persisted amount, basis, and lot IDs for an ETH2 principal or cleanup movement."""
+    amount: FVal
+    basis: FVal
+    lot_ids: tuple[str, ...] = ()
+
+
+class Eth2ReceiveBreakdown(NamedTuple):
+    """Persisted principal/reward split for a mixed ETH2 exit/withdrawal receive row."""
+    principal_amount: FVal
+    principal_basis: FVal
+    principal_lot_ids: tuple[str, ...]
+    reward_amount: FVal
+    reward_basis_per_unit: FVal
+
+    def serialize(self) -> dict[str, str | list[str]]:
+        return {
+            ETH2_PRINCIPAL_AMOUNT: str(self.principal_amount),
+            ETH2_PRINCIPAL_BASIS: str(self.principal_basis),
+            ETH2_PRINCIPAL_LOT_IDS: list(self.principal_lot_ids),
+            ETH2_REWARD_AMOUNT: str(self.reward_amount),
+            ETH2_REWARD_BASIS_PER_UNIT: str(self.reward_basis_per_unit),
+        }
 
 
 class BasisSource(StrEnum):
@@ -154,6 +193,15 @@ class SpendResult(NamedTuple):
     @property
     def basis_removed(self) -> FVal:
         return self.taxable_basis + self.taxfree_basis
+
+    @property
+    def is_uncovered_taxfree_dust(self) -> bool:
+        """Whether an uncovered dust shortfall was treated as tax-free alongside tax-free lots."""
+        return (
+            self.uncovered_amount > ZERO and
+            self.taxable_amount == ZERO and
+            any(not entry.taxable for entry in self.consumed)
+        )
 
 
 class BucketLots[K: Hashable]:
