@@ -887,11 +887,26 @@ def _explain_bucket_stop_issue(
     ):
         facts['last_redecode_comparison'] = last_result
 
+    is_evm_event = isinstance(trigger, EvmEvent) and trigger.location in EVM_LOCATIONS
     explanation['next_actions'].extend([
         _action('trace_bucket', 'See every effect on the bucket up to and after the stop', bucket=serialize_bucket(bucket)),  # noqa: E501
-        _action('inspect_transaction', 'Compare the decoded effects with the receipt transfers', group_identifier=trigger.group_identifier),  # noqa: E501
-        _action('preview_remediation', 'See what the current decoders would change', group_identifiers=[trigger.group_identifier]),  # noqa: E501
+        _action(
+            'inspect_transaction',
+            (
+                'Compare the decoded effects with the receipt transfers'
+                if is_evm_event
+                else 'Inspect all events in this group and their net effects per bucket'
+            ),
+            group_identifier=trigger.group_identifier,
+        ),
     ])
+    if is_evm_event:
+        explanation['next_actions'].append(_action(
+            'preview_remediation',
+            'See what the current decoders would change',
+            kind='redecode',
+            group_identifiers=[trigger.group_identifier],
+        ))
     return trigger, rows
 
 
@@ -1107,6 +1122,12 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
             'tx_ref': payload.get('tx_ref'),
             'address': payload.get('address'),
         }
+        if (event_identifier := payload.get('event_identifier')) is not None:
+            explanation['next_actions'].append(_action(
+                'explain_exchange_transfer_match',
+                'See every candidate counterpart and why it was rejected',
+                event_identifier=event_identifier,
+            ))
 
     explanation['suggested_actions'] = build_suggested_actions(issue)
 

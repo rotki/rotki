@@ -204,6 +204,26 @@ async def explain_bridge_match(event_identifier: int) -> dict[str, Any]:
     )
 
 
+@register_tool(name='explain_exchange_transfer_match')
+async def explain_exchange_transfer_match(event_identifier: int) -> dict[str, Any]:
+    """Explain why an exchange deposit or withdrawal is or isn't matched with an on-chain or
+    other-exchange counterpart.
+
+    Lists candidate events considered by the asset-movement matcher, with each candidate's
+    ``rejection`` reason (``amount_mismatch``, ``wrong_direction``, ``same_location``,
+    ``protocol_counterparty``, ``conflicting_exchange_event``, ``internal_transfer``,
+    ``already_linked``, ``outside_time_window`` …), the searched window and expected amounts
+    (including fee adjustments), ``rejection_counts`` (including omitted gas fees) and a
+    ``conclusion``. ``zero_eligible_candidates`` does not prove no counterpart exists: it may
+    be on an untracked account, not pulled or decoded yet, outside the searched range, or an
+    external transfer.
+    """
+    return await asyncio.to_thread(
+        accounting.explain_exchange_transfer_match,
+        event_identifier=event_identifier,
+    )
+
+
 @register_tool(name='preview_remediation')
 async def preview_remediation(
         kind: Literal['redecode', 'bridge_link'],

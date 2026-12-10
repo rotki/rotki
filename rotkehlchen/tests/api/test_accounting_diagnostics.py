@@ -7,9 +7,10 @@ import requests
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_OPTIMISM
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN, LOCATION_OPTIMISM
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_response,
@@ -57,6 +58,10 @@ def test_diagnosis_endpoints(rotkehlchen_api_server: APIServer) -> None:
             api_url_for(rotkehlchen_api_server, 'bridgematchdiagnosisresource'),
             json={'event_identifier': 99},
         ),
+        requests.post(
+            api_url_for(rotkehlchen_api_server, 'exchangetransfermatchdiagnosisresource'),
+            json={'event_identifier': 99},
+        ),
         requests.get(api_url_for(
             rotkehlchen_api_server,
             'remediationplanresource',
@@ -64,6 +69,28 @@ def test_diagnosis_endpoints(rotkehlchen_api_server: APIServer) -> None:
         )),
     ):
         assert_error_response(response, status_code=HTTPStatus.NOT_FOUND)
+
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    with database.user_write() as write_cursor:
+        deposit_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='kraken_api_dep',
+                timestamp=TimestampMS(1_000_000),
+                location=LOCATION_KRAKEN,
+                location_label='kraken_main',
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+    transfer_match = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'exchangetransfermatchdiagnosisresource'),
+        json={'event_identifier': deposit_id},
+    ))
+    assert transfer_match['direction'] == 'deposit'
+    assert transfer_match['conclusion'] == 'zero_eligible_candidates'
+    assert transfer_match['movement_event']['event_identifier'] == deposit_id
 
 
 def test_remediation_plan_endpoints(rotkehlchen_api_server: APIServer) -> None:

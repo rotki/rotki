@@ -5015,6 +5015,10 @@ class BridgeMatchDiagnosisSchema(Schema):
     event_identifier = fields.Integer(required=True, validate=validate.Range(min=1))
 
 
+class ExchangeTransferMatchDiagnosisSchema(Schema):
+    event_identifier = fields.Integer(required=True, validate=validate.Range(min=1))
+
+
 class RemediationPlanCreateSchema(AsyncQueryArgumentSchema):
     kind = StrEnumField(enum_class=PlanKind, required=True)
     group_identifiers = fields.List(NonEmptyStringField(), load_default=None)

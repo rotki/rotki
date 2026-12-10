@@ -481,3 +481,175 @@ def test_mcp_list_data_issues_manual_only_and_get_realized_pnl(
     by_account = accounting.get_realized_pnl(group_by='location_label')
     assert by_account['result']['breakdown'][0]['group_key'] == account_ref
     assert TEST_ADDR1 not in str(by_account)
+
+
+@pytest.mark.parametrize('privacy_mode', ['balanced', 'raw'])
+def test_explain_data_issue_next_actions_match_registered_mcp_tool_schemas(
+        monkeypatch: pytest.MonkeyPatch,
+        privacy_mode: PrivacyMode,
+) -> None:
+    """Every next_action emitted by explain_data_issue validates against the real FastMCP tool
+    input schema and resolves references cleanly in both balanced and raw modes."""
+    explanations: dict[int, dict[str, Any]] = {
+        1: {
+            'issue': {'id': 1, 'kind': 'negative_balance', 'state': 'open'},
+            'next_actions': [
+                {
+                    'tool': 'trace_bucket',
+                    'arguments': {'bucket': DIAGNOSIS['bucket']},
+                    'why': 'See every effect on the bucket up to and after the stop',
+                },
+                {
+                    'tool': 'inspect_transaction',
+                    'arguments': {'group_identifier': f'1{TX_HASH}'},
+                    'why': 'Compare the decoded effects with the receipt transfers',
+                },
+                {
+                    'tool': 'preview_remediation',
+                    'arguments': {'kind': 'redecode', 'group_identifiers': [f'1{TX_HASH}']},
+                    'why': 'See what the current decoders would change',
+                },
+            ],
+        },
+        2: {
+            'issue': {'id': 2, 'kind': 'unmatched_bridge', 'state': 'open'},
+            'next_actions': [{
+                'tool': 'explain_bridge_match',
+                'arguments': {'event_identifier': 11},
+                'why': 'See every candidate counterpart and why it was rejected',
+            }],
+        },
+        3: {
+            'issue': {'id': 3, 'kind': 'unmatched_exchange_transfer', 'state': 'open'},
+            'next_actions': [{
+                'tool': 'explain_exchange_transfer_match',
+                'arguments': {'event_identifier': 22},
+                'why': 'See every candidate counterpart and why it was rejected',
+            }],
+        },
+    }
+
+    def query_backend(endpoint: str, **_kwargs: Any) -> BackendOutcome:
+        if endpoint.startswith('data_issues/') and endpoint.endswith('/explanation'):
+            issue_id = int(endpoint.split('/')[1])
+            return BackendOutcome(
+                ok=True,
+                result=explanations[issue_id],
+                message='',
+                status_code=HTTPStatus.OK,
+            )
+        return BackendOutcome(
+            ok=True,
+            result={'ok': True},
+            message='',
+            status_code=HTTPStatus.OK,
+        )
+
+    monkeypatch.setattr(accounting, 'query_backend', query_backend)
+    monkeypatch.setattr(
+        accounting,
+        'run_backend_task',
+        lambda **_kwargs: BackendOutcome(
+            ok=True,
+            result={'plan_id': PLAN_ID, 'state': 'pending'},
+            message='',
+            status_code=HTTPStatus.OK,
+        ),
+    )
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: privacy_mode)
+    monkeypatch.setattr(server, 'premium_gate', lambda: None)
+
+    async def exercise() -> None:
+        mcp_server = server.setup_server(
+            backend_url='http://backend/api/1',
+            timeout=3,
+            log_level='ERROR',
+            privacy_mode=privacy_mode,
+        )
+        async with create_connected_server_and_client_session(mcp_server) as session:
+            tools_by_name = {
+                tool.name: tool for tool in (await session.list_tools()).tools
+            }
+            registry = get_reference_registry()
+
+            for issue_id in explanations:
+                response = accounting.explain_data_issue(issue_id=issue_id)
+                actions = response['result']['next_actions']
+                for action in actions:
+                    tool_name = action['tool']
+                    arguments = action['arguments']
+                    assert tool_name in tools_by_name
+                    schema = tools_by_name[tool_name].inputSchema
+                    required = set(schema.get('required', ()))
+                    properties = set(schema.get('properties', ()))
+                    assert required <= arguments.keys()
+                    assert arguments.keys() <= properties
+
+                    # Invoking the real registered FastMCP tool succeeds with zero schema error.
+                    call_result = await session.call_tool(tool_name, arguments)
+                    assert call_result.isError is False
+
+                    if tool_name == 'trace_bucket':
+                        assert 'bucket' not in arguments
+                        assert registry.resolve_bucket(arguments['bucket_ref']) == DIAGNOSIS['bucket']  # noqa: E501
+                    elif tool_name == 'preview_remediation':
+                        assert arguments['kind'] == 'redecode'
+                        group_token = arguments['group_identifiers'][0]
+                        if privacy_mode == 'balanced':
+                            assert group_token.startswith('anon_')
+                            assert TX_HASH[2:] not in group_token
+                        assert registry.resolve(group_token, privacy_mode) == f'1{TX_HASH}'
+
+    _run(exercise())
+
+
+def test_explain_exchange_transfer_match_sanitizes_metadata_and_candidates(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def query_backend(**kwargs: Any) -> BackendOutcome:
+        calls.append(kwargs)
+        return BackendOutcome(
+            ok=True,
+            result={
+                'movement_event': {
+                    'event_identifier': 22,
+                    'group_identifier': 'kraken_dep_1',
+                    'location': 'kraken',
+                    'location_label': 'yabirg',
+                    'asset': USDC,
+                },
+                'direction': 'deposit',
+                'fee': {'asset': USDC, 'amount': '0.5'},
+                'metadata': {'tx_ref': TX_HASH, 'address': TEST_ADDR1},
+                'candidates': [{
+                    'event_identifier': 33,
+                    'group_identifier': f'1{TX_HASH}',
+                    'location': 'ethereum',
+                    'location_label': TEST_ADDR1,
+                    'asset': USDC,
+                    'tx_ref': TX_HASH,
+                    'rejection': None,
+                }],
+                'conclusion': 'unique_eligible_candidate',
+            },
+            message='',
+            status_code=HTTPStatus.OK,
+        )
+
+    monkeypatch.setattr(accounting, 'query_backend', query_backend)
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'balanced')
+
+    response = accounting.explain_exchange_transfer_match(event_identifier=22)
+    assert calls[0]['endpoint'] == 'data_issues/diagnostics/exchange_transfer_match'
+    assert calls[0]['json_data'] == {'event_identifier': 22}
+    result = response['result']
+    assert TEST_ADDR1 not in str(result)
+    assert TX_HASH[2:] not in str(result)
+    assert result['fee'] == {'asset': USDC, 'amount': '0.5'}
+    assert result['metadata']['tx_ref'].startswith('anon_')
+    assert result['metadata']['address'].startswith('anon_')
+    assert result['candidates'][0]['asset'] == USDC
+    assert result['candidates'][0]['tx_ref'].startswith('anon_')
+    assert get_reference_registry().resolve(result['metadata']['tx_ref'], 'balanced') == TX_HASH

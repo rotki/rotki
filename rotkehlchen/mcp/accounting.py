@@ -228,6 +228,15 @@ def explain_bridge_match(event_identifier: int) -> dict[str, Any]:
     ), privacy_mode))
 
 
+def explain_exchange_transfer_match(event_identifier: int) -> dict[str, Any]:
+    return _call(lambda privacy_mode: _outcome(query_backend(
+        endpoint='data_issues/diagnostics/exchange_transfer_match',
+        method='POST',
+        json_data={'event_identifier': event_identifier},
+        timeout=DIAGNOSIS_TIMEOUT_SECONDS,
+    ), privacy_mode))
+
+
 def preview_remediation(
         kind: Literal['redecode', 'bridge_link'],
         group_identifiers: list[str] | None,

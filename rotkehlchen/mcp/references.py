@@ -46,7 +46,13 @@ ACCOUNT_KEYS: Final = frozenset({
     'to_address',
     'user_address',
 })
-TRANSACTION_KEYS: Final = frozenset({'group_identifier', 'tx_hash', 'tx_ref', 'transfer_id'})
+TRANSACTION_KEYS: Final = frozenset({
+    'group_identifier',
+    'group_identifiers',
+    'tx_hash',
+    'tx_ref',
+    'transfer_id',
+})
 # Values passed through untouched: asset identifiers embed public token contract addresses
 # that the scrubber would otherwise mistake for an account.
 PASSTHROUGH_KEYS: Final = frozenset({
@@ -175,7 +181,18 @@ def sanitize(value: Any, privacy_mode: PrivacyMode, key: str | None = None) -> A
         }
         if value.keys() >= BUCKET_KEYS:
             sanitized['bucket_ref'] = _registry.bucket_reference(value)
-        if key != 'params':
+        if (
+            key == 'next_actions' and
+            sanitized.get('tool') == 'trace_bucket' and
+            isinstance(arguments := sanitized.get('arguments'), dict) and
+            isinstance(bucket := arguments.get('bucket'), dict) and
+            isinstance(bucket_ref := bucket.get('bucket_ref'), str)
+        ):
+            sanitized['arguments'] = {
+                **{k: v for k, v in arguments.items() if k != 'bucket'},
+                'bucket_ref': bucket_ref,
+            }
+        if key not in ('params', 'arguments'):
             if privacy_mode == 'raw' and isinstance(group := value.get('group_identifier'), str):
                 sanitized['ui_route'] = HISTORY_EVENTS_ROUTE + quote(group, safe='')
             if isinstance(issue_id := _issue_id(value), int):
