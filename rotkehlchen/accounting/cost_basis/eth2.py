@@ -329,7 +329,7 @@ class Eth2StakingCostBasis:
             (lot_amount := self._host.lots.amount_remaining(source_bucket)) > ZERO
         ):
             acb_sources = self._host.lots.acb_sources(source_bucket)
-            self._host.lots.transfer(
+            moved = self._host.lots.transfer(
                 source=source_bucket,
                 destination=target_bucket,
                 asset=A_ETH,
@@ -337,6 +337,37 @@ class Eth2StakingCostBasis:
                 event=event,
             )
             self._host.lots.add_acb_sources(target_bucket, acb_sources)
+            transferred_basis = sum(
+                (entry.amount * entry.basis_per_unit for entry in moved),
+                start=ZERO,
+            )
+            transferred_lot_ids = list(dict.fromkeys(entry.lot.lot_id for entry in moved))
+            self._host.add_row(
+                event=event,
+                bucket=source_bucket,
+                direction=CostBasisDirection.SPEND,
+                lots_consumed=[entry.serialize() for entry in moved],
+                realized_pnl=ZERO,
+                basis_removed=transferred_basis,
+                post_spend_basis_remaining=self._host.lots.basis_remaining(source_bucket),
+                is_taxable=False,
+                acb_source_event_ids=acb_sources,
+                eth2_principal_amount=lot_amount,
+                eth2_principal_basis=transferred_basis,
+                eth2_principal_lot_ids=transferred_lot_ids,
+            )
+            self._host.add_row(
+                event=event,
+                bucket=target_bucket,
+                direction=CostBasisDirection.RECEIVE,
+                lot_created_id=','.join(transferred_lot_ids),
+                basis_per_unit=transferred_basis / lot_amount,
+                basis_source=BasisSource.TRANSFER_IN,
+                is_taxable=False,
+                acb_source_event_ids=acb_sources,
+                eth2_principal_amount=lot_amount,
+                eth2_principal_basis=transferred_basis,
+            )
 
     def apply_deposit(
             self,

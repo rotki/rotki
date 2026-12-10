@@ -21,12 +21,15 @@ from rotkehlchen.accounting.cost_basis.export import (
 )
 from rotkehlchen.accounting.cost_basis.pnl import with_pnl_timestamp_bounds
 from rotkehlchen.accounting.cost_basis.report import (
+    _FULL_COST_BASIS_COLUMNS,
     PnlExportFile,
+    _build_cost_basis_rows_query,
     query_pnl_report_summary,
 )
 from rotkehlchen.accounting.export.csv import CSVWriteError
 from rotkehlchen.api.v1.schemas import (
     EventGroupPositionSchema,
+    ExportHistoryEventSchema,
     HistoryEventFilterSchema,
     HistoryEventSchema,
     HistoryEventsDeletionSchema,
@@ -35,9 +38,11 @@ from rotkehlchen.api.v1.schemas import (
     RealizedPnlSchema,
 )
 from rotkehlchen.chain.accounts import BlockchainAccountData
+from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.solana.rpc import Signature
+from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_EUR, A_KFEE, A_USD
 from rotkehlchen.constants.timing import DAY_IN_SECONDS as DAY
 from rotkehlchen.db.addressbook import DBAddressbook
@@ -55,11 +60,14 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueSeverity, IssueState
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthDepositEvent, EthWithdrawalEvent
+from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN
 from rotkehlchen.tasks.cost_basis import process_cost_basis
+from rotkehlchen.tasks.events import update_asset_movement_matched_event
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
     make_evm_event,
@@ -2225,13 +2233,24 @@ def test_filter_scope_records_tx_refs_and_nested_location_label_values(
     # Solana signatures must be serialized as base58 (accepted by the API), not 128-char hex
     sol_sig = Signature.from_bytes(bytes(range(1, 65)))
     sol_sig_str = str(sol_sig)
-    fq_sol = SolanaEventFilterQuery.make(signatures=[sol_sig])
+    fq_sol = SolanaEventFilterQuery.make(signatures=[sol_sig], exclude_ignored_assets=True)
     sol_scope = _format_filter_scope(fq_sol)
     assert f'tx_ref={sol_sig_str}' in sol_scope
     assert sol_sig.to_bytes().hex() not in sol_scope
     # Round-tripping the recorded tx_ref back through PnlReportExportSchema succeeds
     reloaded = PnlReportExportSchema().load({'tx_refs': [sol_sig_str]})['filter_query']
     assert _format_filter_scope(reloaded) == sol_scope
+
+    # exclude_ignored_assets=True vs False must emit distinct filter_scope values
+    scope_excl = _format_filter_scope(
+        PnlReportExportSchema().load({'exclude_ignored_assets': True})['filter_query'],
+    )
+    scope_incl = _format_filter_scope(
+        PnlReportExportSchema().load({'exclude_ignored_assets': False})['filter_query'],
+    )
+    assert scope_excl == 'exclude_ignored_assets=true'
+    assert scope_incl == 'all_events'
+    assert scope_excl != scope_incl
 
     # End-to-end check in rules_and_settings.csv
     _run_usd_cost_basis(
@@ -2855,3 +2874,266 @@ def test_eth2_replay_reuses_persisted_unpriced_reward_basis_and_source(
         'cost_basis_usd': '0',
         'acquired_basis_source': 'zero_cost',
     })
+
+
+def test_eth2_validator_consolidation_exports_both_transfer_legs(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """ETH2 validator consolidations export both the outgoing (`validator:10`) and incoming
+    (`validator:20`) transfer legs in `acquisitions_and_transfers.csv` matching `export_counts`."""
+    _setup_eth2_validator(database, validator_index=10)
+    with database.user_write() as write_cursor:
+        DBEth2(database).add_or_update_validators(
+            write_cursor=write_cursor,
+            validators=[ValidatorDetails(
+                validator_index=20,
+                public_key=Eth2PubKey(f'0x{20:096x}'),
+                validator_type=ValidatorType.ACCUMULATING,
+                ownership_proportion=FVal(1),
+                withdrawal_address=TEST_ADDR1,
+                activation_timestamp=Timestamp(JAN_01_2024 - 10_000),
+            )],
+        )
+    recv_id, _dep_id, consol_id, _exit_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(JAN_10_2024 - 100), HistoryEventType.RECEIVE, amount='32'),
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=10,
+                sequence_index=0,
+                timestamp=TimestampMS(JAN_10_2024 * 1000),
+                amount=FVal('32'),
+                depositor=TEST_ADDR1,
+            ),
+            EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS((JAN_10_2024 + DAY) * 1000),
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+                event_type=HistoryEventType.INFORMATIONAL,
+                event_subtype=HistoryEventSubType.CONSOLIDATE,
+                asset=A_ETH,
+                amount=ZERO,
+                counterparty=CPT_ETH2,
+                extra_data={'source_validator_index': 10, 'target_validator_index': 20},
+            ),
+            EthWithdrawalEvent(
+                validator_index=20,
+                timestamp=TimestampMS(FEB_15_2024 * 1000),
+                amount=FVal('33'),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=True,
+            ),
+        ],
+        price_map={
+            (A_ETH, Timestamp(JAN_10_2024 - 100)): '1000',
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, FEB_15_2024): '2000',
+        },
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+
+    fq = HistoryEventFilterQuery.make()
+    summary = query_pnl_report_summary(database=database, filter_query=fq)
+    parsed = _export_and_parse(
+        database,
+        tmp_path,
+        {PnlExportFile.ACQUISITIONS_AND_TRANSFERS, PnlExportFile.PNL_EVENTS},
+        filter_query=fq,
+    )
+    _, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+    assert len(acq_rows) == summary['export_counts']['acquisitions_and_transfers']
+
+    consol_rows = [r for r in acq_rows if r['event_id'] == str(consol_id)]
+    assert len(consol_rows) == 2
+    spend_leg = next(r for r in consol_rows if r['direction'] == 'spend')
+    recv_leg = next(r for r in consol_rows if r['direction'] == 'receive')
+    _assert_subset(spend_leg, {
+        'movement_type': 'transfer',
+        'account_label': 'validator:10',
+        'protocol': CPT_ETH2,
+        'amount': '32',
+        'basis_per_unit_usd': '1000',
+        'total_basis_usd': '32000',
+        'lot_ids': str(recv_id),
+        'rule_applied': 'built_in',
+    })
+    _assert_subset(recv_leg, {
+        'movement_type': 'transfer',
+        'account_label': 'validator:20',
+        'protocol': CPT_ETH2,
+        'amount': '32',
+        'basis_per_unit_usd': '1000',
+        'total_basis_usd': '32000',
+        'basis_source': 'transfer_in',
+        'lot_ids': str(recv_id),
+        'rule_applied': 'built_in',
+    })
+
+    # Per-validator net quantity & basis reconcile to 0 across deposit -> consolidation -> exit
+    for validator in ('validator:10', 'validator:20'):
+        v_rows = [r for r in acq_rows if r['account_label'] == validator]
+        net_qty = sum(
+            (
+                FVal(r['amount']) if r['direction'] == 'receive' else -FVal(r['amount'])
+                for r in v_rows
+            ),
+            start=ZERO,
+        )
+        net_basis = sum(
+            (
+                FVal(r['total_basis_usd']) if r['direction'] == 'receive'
+                else -FVal(r['total_basis_usd'])
+                for r in v_rows
+            ),
+            start=ZERO,
+        )
+        assert net_qty == ZERO
+        assert net_basis == ZERO
+
+
+def test_matched_exchange_transfer_outflows_export_as_transfer(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Matched Kraken-to-wallet and wallet-to-Kraken transfer outflows export as `transfer`
+    rather than `nontaxable_spend`, matching their paired receipts."""
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[BlockchainAccountData(
+                chain=SupportedBlockchain.ETHEREUM,
+                address=TEST_ADDR1,
+            )],
+        )
+    dbevents = DBHistoryEvents(database)
+    kraken_buy = HistoryEvent(
+        group_identifier='kbuy',
+        sequence_index=0,
+        timestamp=TimestampMS(JAN_10_2024 * 1000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=FVal('2'),
+        location_label=None,
+        notes=None,
+    )
+    kraken_wd = AssetMovement(
+        group_identifier='kwd',
+        timestamp=TimestampMS((JAN_10_2024 + DAY) * 1000),
+        location=LOCATION_KRAKEN,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=A_ETH,
+        amount=FVal('2'),
+        location_label='kraken',
+    )
+    wallet_in = make_evm_event(
+        Timestamp(JAN_10_2024 + DAY + 10), HistoryEventType.RECEIVE, amount='2',
+    )
+    wallet_out = make_evm_event(Timestamp(FEB_15_2024), HistoryEventType.SPEND, amount='1')
+    kraken_dep = AssetMovement(
+        group_identifier='kdep',
+        timestamp=TimestampMS((FEB_15_2024 + 10) * 1000),
+        location=LOCATION_KRAKEN,
+        event_subtype=HistoryEventSubType.RECEIVE,
+        asset=A_ETH,
+        amount=FVal('1'),
+        location_label='kraken',
+    )
+    with database.user_write() as write_cursor:
+        for ev in (kraken_buy, kraken_wd, wallet_in, wallet_out, kraken_dep):
+            ev.identifier = dbevents.add_history_event(write_cursor=write_cursor, event=ev)
+    update_asset_movement_matched_event(
+        events_db=dbevents, asset_movement=kraken_wd, fee_event=None,
+        matched_event=wallet_in, is_deposit=False,
+    )
+    update_asset_movement_matched_event(
+        events_db=dbevents, asset_movement=kraken_dep, fee_event=None,
+        matched_event=wallet_out, is_deposit=True,
+    )
+
+    run_cost_basis(
+        database=database,
+        events=[],
+        price_map={(A_ETH, JAN_10_2024): '1000', (A_ETH, FEB_15_2024): '1500'},
+        main_currency=A_USD,
+    )
+    parsed = _export_and_parse(database, tmp_path, {PnlExportFile.ACQUISITIONS_AND_TRANSFERS})
+    _, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+    by_id = {int(r['event_id']): r for r in acq_rows}
+    assert kraken_wd.identifier is not None
+    assert wallet_in.identifier is not None
+    assert wallet_out.identifier is not None
+    assert kraken_dep.identifier is not None
+    assert by_id[kraken_wd.identifier]['movement_type'] == 'transfer'
+    assert by_id[wallet_in.identifier]['movement_type'] == 'transfer'
+    assert by_id[wallet_out.identifier]['movement_type'] == 'transfer'
+    assert by_id[kraken_dep.identifier]['movement_type'] == 'transfer'
+
+
+def test_export_history_event_schema_keeps_exact_to_timestamp_cutoff(tmp_path: Path) -> None:
+    """`ExportHistoryEventSchema` keeps the legacy `<= to_ts * 1000` cutoff instead of inheriting
+    whole-second expansion from `HistoryEventSchema`."""
+    read_fq = HistoryEventSchema().load({'to_timestamp': 1})['filter_query']
+    export_fq = ExportHistoryEventSchema().load({
+        'to_timestamp': 1,
+        'directory_path': str(tmp_path),
+    })['filter_query']
+    assert read_fq.timestamp_filter.inclusive_end_second is True
+    assert export_fq.timestamp_filter.inclusive_end_second is False
+    read_sql, read_bindings = read_fq.timestamp_filter.prepare()
+    export_sql, export_bindings = export_fq.timestamp_filter.prepare()
+    assert read_sql == ['timestamp >= ?', 'timestamp < ?'] and read_bindings == [0, 2000]
+    assert export_sql == ['timestamp >= ?', 'timestamp <= ?'] and export_bindings == [0, 1000]
+
+
+def test_auto_notes_include_asset_symbol_and_avoid_correlated_sql_subqueries(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """Auto-generated notes in exported CSVs include the asset symbol (matching `ev.auto_notes()`)
+    and `_build_cost_basis_rows_query` runs without correlated scalar subqueries."""
+    add_accounting_rule(database, HistoryEventType.SPEND, HistoryEventSubType.FEE)
+    gas_event = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=TimestampMS(FEB_15_2024 * 1000),
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_ETH,
+        amount=FVal('0.005'),
+        counterparty='gas',
+        notes=None,
+    )
+    _buy_id, gas_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='1'),
+            gas_event,
+        ],
+        price_map={(A_ETH, JAN_10_2024): '1000', (A_ETH, FEB_15_2024): '2000'},
+    )
+
+    parsed = _export_and_parse(database, tmp_path, {PnlExportFile.PNL_EVENTS})
+    _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
+    gas_row = next(r for r in pnl_rows if r['event_id'] == str(gas_id))
+    assert gas_row['notes'] == gas_event.auto_notes() == 'Burn 0.005 ETH for gas'
+
+    fq = with_pnl_timestamp_bounds(
+        HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024),
+    )
+    filters, bindings = fq.prepare(with_pagination=False, with_order=False)
+    sql = _build_cost_basis_rows_query(
+        columns=_FULL_COST_BASIS_COLUMNS,
+        filters=filters,
+        ordered=True,
+    )
+    with database.conn.read_ctx() as cursor:
+        plan_lines = [str(row[3]) for row in cursor.execute(f'EXPLAIN QUERY PLAN {sql}', bindings)]
+    assert not any('CORRELATED SCALAR SUBQUERY' in line for line in plan_lines)

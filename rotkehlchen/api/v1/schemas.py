@@ -4675,6 +4675,9 @@ class SkippedExternalEventsExportSchema(Schema):
 
 class ExportHistoryEventSchema(HistoryEventSchema, AsyncQueryArgumentSchema):
     """Schema for querying history events"""
+    # Keep the existing `/history/events/export` `<= to_ts * 1000` cutoff instead of inheriting
+    # whole-second expansion from `HistoryEventSchema`.
+    INCLUSIVE_END_SECOND: ClassVar[bool] = False
     directory_path = DirectoryField(required=True)
     match_exact_events = fields.Boolean(load_default=False)
 

@@ -50,7 +50,6 @@ from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
-from rotkehlchen.history.events.structures.auto_notes import AUTO_NOTES_SQL
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
@@ -162,14 +161,6 @@ _PRICING_DEPENDENCY_ISSUE_KINDS: Final = frozenset((
     IssueKind.INVALID_EVENT_AMOUNT.value,
 ))
 
-_RESOLVED_NOTES_SQL: Final = (
-    'COALESCE(history_events.notes, ('
-    f'SELECT {AUTO_NOTES_SQL} '
-    'FROM (SELECT history_events.*, history_events.identifier AS history_events_identifier '
-    'FROM history_events) AS auto_notes_src '
-    'WHERE auto_notes_src.identifier = cost_basis.event_identifier'
-    '))'
-)
 _FULL_COST_BASIS_COLUMNS: Final = (
     'cost_basis.event_identifier, history_events.group_identifier, '
     'cost_basis.timestamp, history_events.entry_type, history_events.type, '
@@ -179,8 +170,9 @@ _FULL_COST_BASIS_COLUMNS: Final = (
     'cost_basis.basis_per_unit, cost_basis.basis_source, cost_basis.lots_consumed_json, '
     'cost_basis.proceeds, cost_basis.realized_pnl, cost_basis.taxfree_pnl, '
     'cost_basis.basis_removed, cost_basis.is_taxable, cost_basis.method, '
-    f'chain_events_info.tx_ref, history_events.extra_data, {_RESOLVED_NOTES_SQL}, cost_basis.id, '
-    'eth_staking_events_info.validator_index'
+    'chain_events_info.tx_ref, history_events.extra_data, history_events.notes, cost_basis.id, '
+    'eth_staking_events_info.validator_index, chain_events_info.address, '
+    'eth_staking_events_info.is_exit_or_blocknumber'
 )
 _SUMMARY_COST_BASIS_COLUMNS: Final = (
     'cost_basis.event_identifier, cost_basis.location, '
@@ -246,6 +238,8 @@ class CostBasisEventRow(NamedTuple):
     eth2_cleanup_lot_ids: tuple[str, ...] | None = None
     eth2_receive_breakdown: Eth2ReceiveBreakdown | None = None
     validator_index: int | None = None
+    address: str | None = None
+    is_exit_or_blocknumber: int | None = None
 
 
 def _extract_int_field(entry: Mapping[str, Any], key: str) -> int | None:
@@ -366,6 +360,8 @@ class _ReceiveMetadata(NamedTuple):
     swap_out_event_id: int | None
     acb_source_event_ids: tuple[int, ...] | None
     eth2_receive_breakdown: Eth2ReceiveBreakdown | None
+    eth2_principal_amount: FVal | None
+    eth2_principal_basis: FVal | None
 
 
 def _parse_receive_metadata(raw_json: str | None) -> dict[str, Any]:
@@ -382,6 +378,8 @@ def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
         swap_out_event_id=_extract_int_field(metadata, SWAP_OUT_EVENT_ID),
         acb_source_event_ids=None if raw_acb_sources is None else tuple(raw_acb_sources),
         eth2_receive_breakdown=_extract_eth2_receive_breakdown(metadata),
+        eth2_principal_amount=_extract_fval_field(metadata, ETH2_PRINCIPAL_AMOUNT),
+        eth2_principal_basis=_extract_fval_field(metadata, ETH2_PRINCIPAL_BASIS),
     )
 
 
@@ -472,18 +470,18 @@ def iter_cost_basis_event_rows(
                 counts_entire_amount_spend,
                 basis_transfer_in_event_id,
                 uncovered_taxable,
-                eth2_principal_amount,
-                eth2_principal_basis,
                 eth2_principal_lot_ids,
                 eth2_cleanup_amount,
                 eth2_cleanup_basis,
                 eth2_cleanup_lot_ids,
-            ) = [], None, None, None, None, None, None, None, None, None, None
+            ) = [], None, None, None, None, None, None, None, None
             (
                 basis_dependency_event_ids,
                 swap_out_event_id,
                 acb_source_event_ids,
                 eth2_receive_breakdown,
+                eth2_principal_amount,
+                eth2_principal_basis,
             ) = _parse_receive_fields(raw[16])
         yield CostBasisEventRow(
             event_identifier=raw[0],
@@ -528,6 +526,8 @@ def iter_cost_basis_event_rows(
             eth2_cleanup_lot_ids=eth2_cleanup_lot_ids,
             eth2_receive_breakdown=eth2_receive_breakdown,
             validator_index=raw[27],
+            address=raw[28],
+            is_exit_or_blocknumber=raw[29],
         )
 
 
@@ -1691,6 +1691,8 @@ class _SummaryAggregator:
                     swap_out_event_id,
                     acb_source_event_ids,
                     eth2_receive_breakdown,
+                    _eth2_principal_amount,
+                    _eth2_principal_basis,
                 ) = _parse_receive_fields(row.lots_consumed_or_json)
                 has_eth2_principal_receive = eth2_receive_breakdown is not None
             else:

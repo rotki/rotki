@@ -742,6 +742,10 @@ class _CostBasisPass:
                 metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if acb_source_event_ids is not None and self.settings.cost_basis_method == CostBasisMethod.ACB:  # noqa: E501
                 metadata[ACB_SOURCE_EVENT_IDS] = acb_source_event_ids
+            if eth2_principal_amount is not None:
+                metadata[ETH2_PRINCIPAL_AMOUNT] = str(eth2_principal_amount)
+            if eth2_principal_basis is not None:
+                metadata[ETH2_PRINCIPAL_BASIS] = str(eth2_principal_basis)
             if eth2_receive_breakdown:
                 metadata.update(eth2_receive_breakdown)
             lots_json = json.dumps(metadata) if metadata else None

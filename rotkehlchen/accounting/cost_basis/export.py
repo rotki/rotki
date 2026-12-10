@@ -60,6 +60,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     ignores_accounting_rule,
     includes_lot_disposals,
     is_acquisition_or_transfer_row,
+    is_internal_transfer_spend,
     load_cost_basis_event_rows,
     parse_incomplete_swap_leg_ids,
     query_pnl_report_summary,
@@ -103,8 +104,9 @@ from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import AddressNotSupported, InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind
+from rotkehlchen.history.events.structures.auto_notes import resolve_auto_notes
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
-from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.history.events.structures.types import HistoryEventSubType
 from rotkehlchen.locations.chains import location_to_chain
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.types import AddressbookEntry, CostBasisMethod, TimestampMS
@@ -243,9 +245,6 @@ def _format_period_slug(filter_query: HistoryBaseEntryFilterQuery) -> str:
     return 'all_time'
 
 
-_MAX_SCOPED_ISSUE_EVENT_IDS: Final = 5_000
-
-
 _SOLANA_SIGNATURE_BYTE_LEN: Final = 64
 
 
@@ -321,7 +320,7 @@ def _format_db_filter(db_filter: DBFilter) -> str | None:
         return f'{field_name}~{json.dumps(db_filter.search_string)}'
     if isinstance(db_filter, DBEqualsFilter):
         if db_filter.column == 'ignored' and db_filter.value == 0:
-            return None
+            return 'exclude_ignored_assets=true'
         if isinstance(db_filter.value, bytes):
             val = _format_bytes_filter_value(db_filter.column, db_filter.value)
         elif isinstance(db_filter.value, str):
@@ -541,11 +540,27 @@ class _ExportContext:
             row.direction,
             str(row.amount if amount is None else amount),
         )
+        notes = row.notes
+        if notes is None:
+            notes = resolve_auto_notes(
+                entry_type_value=row.entry_type.serialize_for_db(),
+                event_type=row.event_type,
+                event_subtype=row.event_subtype,
+                counterparty=row.counterparty,
+                location=location_id,
+                location_label=row.location_label,
+                address=row.address,
+                asset_id=row.asset_id,
+                symbol=asset_symbol,
+                amount=row.amount,
+                validator_index=row.validator_index,
+                is_exit_or_blocknumber=row.is_exit_or_blocknumber,
+            )
         trailing = (
             self.open_event_issues.get(row.event_identifier, ''),
             _sanitize_csv_text(tx_hash),
             _sanitize_csv_text(explorer_url),
-            _sanitize_csv_text(row.notes or ''),
+            _sanitize_csv_text(notes or ''),
         )
         return leading, middle, trailing
 
@@ -1322,7 +1337,7 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
 
         effective_amount = (
             row.eth2_principal_amount
-            if row.direction == CostBasisDirection.SPEND.value and row.eth2_principal_amount is not None  # noqa: E501
+            if row.eth2_principal_amount is not None
             else row.amount
         )
         leading, middle, trailing = ctx.common_event_parts(row, amount=effective_amount)
@@ -1332,7 +1347,11 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             else:
                 basis_unit = FVal(row.basis_per_unit)
                 basis_unit_str = str(basis_unit)
-                total_basis_str = str(effective_amount * basis_unit)
+                total_basis_str = (
+                    str(row.eth2_principal_basis)
+                    if row.eth2_principal_basis is not None
+                    else str(effective_amount * basis_unit)
+                )
             basis_source = row.basis_source or ''
             lot_ids = row.lot_created_id or ''
             movement_type = (
@@ -1353,17 +1372,11 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             ))
             movement_type = (
                 AcquisitionMovementType.TRANSFER.value
-                if (
-                    row.basis_transfer_in_event_id is not None or
-                    row.entry_type in {
-                        HistoryBaseEntryType.ETH_DEPOSIT_EVENT,
-                        HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT,
-                    } or
-                    row.event_type in {
-                        HistoryEventType.TRANSFER,
-                        HistoryEventType.DEPOSIT,
-                        HistoryEventType.WITHDRAWAL,
-                    }
+                if is_internal_transfer_spend(
+                    direction=row.direction,
+                    is_taxable=row.is_taxable,
+                    proceeds=row.proceeds,
+                    taxfree_pnl=row.taxfree_pnl,
                 )
                 else AcquisitionMovementType.NONTAXABLE_SPEND.value
             )
@@ -1474,8 +1487,9 @@ def _load_open_event_data_issues(
 ) -> dict[int, str]:
     """Load open event-scoped data issues, including incomplete-swap leg matches.
 
-    When `event_ids` is provided and small enough for chunked `IN` predicates, filters directly in
-    SQLite so narrow exports avoid streaming unrelated open issues into Python.
+    Executes a single indexed pass over `idx_data_issues_state` and filters against `event_ids`
+    in O(1) Python set lookups (since `data_issues` has no leading index on `event_identifier`,
+    chunked `IN (...)` predicates would re-scan `idx_data_issues_state` once per chunk).
     """
     event_id_set = None if event_ids is None else set(event_ids)
     if event_id_set is not None and len(event_id_set) == 0:
@@ -1485,39 +1499,19 @@ def _load_open_event_data_issues(
     incomplete_swap_kind = IssueKind.INCOMPLETE_SWAP.value
     issues_by_event: defaultdict[int, set[str]] = defaultdict(set)
 
-    if event_id_set is not None and len(event_id_set) <= _MAX_SCOPED_ISSUE_EVENT_IDS:
-        for chunk, id_placeholders in get_query_chunks(data=sorted(event_id_set)):
-            for kind, event_id in cursor.execute(
-                'SELECT kind, event_identifier FROM data_issues '
-                f'WHERE state IN ({state_placeholders}) '
-                f'AND event_identifier IN ({id_placeholders})',
-                [*OPEN_ISSUE_STATES, *chunk],
-            ):
-                issues_by_event[event_id].add(kind)
-
-        for (payload_json,) in cursor.execute(
-            'SELECT payload_json FROM data_issues '
-            f'WHERE kind = ? AND state IN ({state_placeholders})',
-            [incomplete_swap_kind, *OPEN_ISSUE_STATES],
-        ):
-            if payload_json:
-                for leg_id in parse_incomplete_swap_leg_ids(payload_json):
-                    if leg_id in event_id_set:
-                        issues_by_event[leg_id].add(incomplete_swap_kind)
-    else:
-        for kind, event_id, payload_json in cursor.execute(
-            'SELECT kind, event_identifier, '
-            'CASE WHEN kind = ? THEN payload_json END '
-            f'FROM data_issues WHERE state IN ({state_placeholders}) '
-            'AND (event_identifier IS NOT NULL OR kind = ?)',
-            [incomplete_swap_kind, *OPEN_ISSUE_STATES, incomplete_swap_kind],
-        ):
-            if event_id is not None and (event_id_set is None or event_id in event_id_set):
-                issues_by_event[event_id].add(kind)
-            if payload_json:
-                for leg_id in parse_incomplete_swap_leg_ids(payload_json):
-                    if event_id_set is None or leg_id in event_id_set:
-                        issues_by_event[leg_id].add(incomplete_swap_kind)
+    for kind, event_id, payload_json in cursor.execute(
+        'SELECT kind, event_identifier, '
+        'CASE WHEN kind = ? THEN payload_json END '
+        f'FROM data_issues WHERE state IN ({state_placeholders}) '
+        'AND (event_identifier IS NOT NULL OR kind = ?)',
+        [incomplete_swap_kind, *OPEN_ISSUE_STATES, incomplete_swap_kind],
+    ):
+        if event_id is not None and (event_id_set is None or event_id in event_id_set):
+            issues_by_event[event_id].add(kind)
+        if payload_json:
+            for leg_id in parse_incomplete_swap_leg_ids(payload_json):
+                if event_id_set is None or leg_id in event_id_set:
+                    issues_by_event[leg_id].add(incomplete_swap_kind)
 
     return {
         eid: ','.join(sorted(kinds))
@@ -1699,19 +1693,9 @@ def export_pnl_report(
         else:
             lot_acquisitions = {}
         if need_common_parts and len(rows) > 0:
-            tf = filter_query.timestamp_filter
-            is_filtered = (
-                tf.from_ts is not None or
-                tf.to_ts is not None or
-                _format_filter_scope(filter_query) != 'all_events'
-            )
-            issue_event_ids = (
-                {row.event_identifier for row in rows}
-                if is_filtered or len(rows) <= _MAX_SCOPED_ISSUE_EVENT_IDS else None
-            )
             open_event_issues = _load_open_event_data_issues(
                 cursor=cursor,
-                event_ids=issue_event_ids,
+                event_ids={row.event_identifier for row in rows},
             )
         else:
             open_event_issues = {}
