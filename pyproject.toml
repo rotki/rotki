@@ -553,8 +553,6 @@ build-constraint-dependencies = ["setuptools==84.2.1"]
 exclude-dependencies = [
     # Rotki only uses HTTP/WebSocket providers. Windows IPC is the only Web3 path using pywin32.
     { package = { name = "web3", version = "8.0.0" }, dependencies = ["pywin32"] },
-    # Rotki runs an MCP server. Only MCP's Windows stdio client uses pywin32.
-    { package = { name = "mcp", version = "2.3.0" }, dependencies = ["pywin32"] },
 ]
 
 [tool.uv.sources]
