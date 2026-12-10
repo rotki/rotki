@@ -31,7 +31,12 @@ frontend/logs
 .venv
 .pnpm-debug.log
 /target
-**/.claude/
+**/.claude/*
+# shared agent skills live in .agents/skills; each one is linked here for Claude Code. Re-include
+# them one by one so skills a contributor installs locally stay untracked.
+!/.claude/skills/
+/.claude/skills/*
+!/.claude/skills/rotki-ui-polish
 out
 .codexbox-out/
 # benchmark harness outputs

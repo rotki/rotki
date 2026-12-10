@@ -99,6 +99,8 @@ rules resolve paths relative to the workspace. Add a workspace script if one is 
 ### Checking frontend work in the running app
 
 Unit tests and gates do not prove a UI change. Check behavior, layout and failure paths in the app.
+For a polish or UI review pass, follow `.agents/skills/rotki-ui-polish/SKILL.md` (linked from
+`.claude/skills/`; on a Windows checkout without symlinks, read it from `.agents/` directly).
 
 - Start with `pnpm run dev:web --instance <name> --no-seed` and read the ports from its log.
   Without `--instance` it uses the shared default data dir, which holds real profiles. Tear down
