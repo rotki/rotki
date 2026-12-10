@@ -31,5 +31,4 @@ runs:
           # pyyaml builds from source and would link Homebrew's libyaml, built for the runner's macOS
           echo "PYYAML_FORCE_LIBYAML=0"
           echo "CMAKE_OSX_ARCHITECTURES=${ARCH}"
-          echo "NODE_OPTIONS=--max-old-space-size=4096"
         } >> "$GITHUB_ENV"
