@@ -55,6 +55,7 @@ export function useHistoryEventsGroupsTable(options: UseHistoryEventsGroupsTable
         highlightedGroupIdentifier: 'never',
         highlightedNegativeBalanceEvent: 'never',
         highlightedPotentialMatch: 'never',
+        inclusiveEndSecond: 'never',
         missingAcquisitionIdentifier: 'never',
         // Keep the overlay out of the remembered filter so it never persists across sessions.
         overlay: 'never',

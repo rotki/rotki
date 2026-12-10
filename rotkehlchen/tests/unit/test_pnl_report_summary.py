@@ -4666,7 +4666,7 @@ def test_summary_unpaired_spend_under_expense_swap_rule_excludes_lot_disposals(
     report_filter = HistoryEventFilterQuery.make(from_ts=TS_2025_FEB)
     summary = query_pnl_report_summary(database, report_filter)
     assert_preloaded_parity(database, report_filter, summary)
-    assert summary['totals']['proceeds'] == '100'
+    assert summary['totals']['proceeds'] == '0'
     assert summary['totals']['taxable_pnl'] == '-100'
     assert summary['export_counts']['lot_disposals'] == 0
 

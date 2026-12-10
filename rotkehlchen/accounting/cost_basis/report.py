@@ -1866,7 +1866,7 @@ class _SummaryAggregator:
             is_unpriced: bool,
             is_paired_swap_fee: bool,
             counts_cost_basis: bool | None,
-    ) -> FVal:
+    ) -> tuple[FVal, FVal]:
         event_amount = _to_fval(row.amount_or_raw)
         disposal_lots, disposal_amount = get_disposal_lots_and_amount(
             entry_type=row.entry_type,
@@ -1887,21 +1887,28 @@ class _SummaryAggregator:
         self.taxfree_lots_count += sum(
             1 for lot in disposal_lots if not lot.get('taxable', True)
         )
-        if not is_unpriced and row.proceeds_raw is not None and includes_lot_disposals(
-            rule=rule,
-            proceeds=row_proceeds,
-            realized_pnl=row_realized_pnl,
-            is_swap_fee_override=is_paired_swap_fee,
-            counts_cost_basis=counts_cost_basis,
-        ):
+        recognizes_disposal = (
+            not is_unpriced and
+            row.proceeds_raw is not None and
+            includes_lot_disposals(
+                rule=rule,
+                proceeds=row_proceeds,
+                realized_pnl=row_realized_pnl,
+                is_swap_fee_override=is_paired_swap_fee,
+                counts_cost_basis=counts_cost_basis,
+            )
+        )
+        if recognizes_disposal:
             self.lot_disposals_count += self._count_event_disposal_rows(
                 row=row,
                 rule=rule,
                 event_amount=disposal_amount,
                 disposal_lots=disposal_lots,
             )
+        else:
+            row_proceeds = ZERO
 
-        return row_basis_removed
+        return row_proceeds, row_basis_removed
 
     def _process_taxable_row(
             self,
@@ -1934,7 +1941,7 @@ class _SummaryAggregator:
 
         rule = None if rule_info is None else rule_info.rule
         if row.direction == CostBasisDirection.SPEND.value:
-            row_basis_removed = self._process_taxable_spend(
+            row_proceeds, row_basis_removed = self._process_taxable_spend(
                 row=row,
                 rule=rule,
                 consumed_lots=consumed_lots,

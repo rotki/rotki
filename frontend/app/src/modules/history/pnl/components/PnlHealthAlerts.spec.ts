@@ -263,6 +263,7 @@ describe('pnl health alerts', () => {
       name: '/history/events/',
       query: {
         fromTimestamp: '1735689600',
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: '1767225599',
       },

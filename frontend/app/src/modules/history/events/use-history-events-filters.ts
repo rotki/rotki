@@ -1,7 +1,6 @@
 import type { WritableRef } from '@/modules/core/common/common-types';
 import type { FieldDef } from '@/modules/core/table/pill/core/types';
 import type { HistoryEventsToggles } from '@/modules/history/events/dialog-types';
-import type { Filters } from '@/modules/history/events/history-event-filter-keys';
 import type { HistoryEventRequestPayload } from '@/modules/history/events/request-types';
 import { get, set } from '@vueuse/shared';
 import { isEqual } from 'es-toolkit';
@@ -10,6 +9,7 @@ import { useRoute } from 'vue-router';
 import { useRefWithDebounce } from '@/modules/core/common/use-ref-debounce';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { DuplicateHandlingStatus, type HighlightType } from '@/modules/history/events/action-types';
+import { type Filters, HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
 import { buildHistoryEventSources } from '@/modules/history/events/history-event-query';
 import { type HistoryEventsRestrictions, toRestrictionGetters } from '@/modules/history/events/history-events-restrictions';
 import { useHistoryEventHighlights, useHistoryEventNavigation } from '@/modules/history/events/use-history-event-navigation';
@@ -158,6 +158,7 @@ export function useHistoryEventsFilters(
    * and expanded into the request by the source that already owns the two event-type keys.
    */
   const action = ref<string>();
+  const inclusiveEndSecond = ref<boolean>(get(route).query.inclusiveEndSecond === 'true');
 
   const sources = buildHistoryEventSources({
     action,
@@ -166,6 +167,7 @@ export function useHistoryEventsFilters(
     entryTypes,
     eventTypes,
     groupIdentifiersFromQuery,
+    inclusiveEndSecond,
     location,
     locationLabels,
     missingAcquisitionFromQuery,
@@ -213,6 +215,7 @@ export function useHistoryEventsFilters(
     setFilter({});
     onLocationLabelsChanged([]);
     onActionChanged(undefined);
+    set(inclusiveEndSecond, false);
     set(toggles, { ...getDefaultToggles() });
   }
 
@@ -263,6 +266,12 @@ export function useHistoryEventsFilters(
   watch(() => get(route).query, (query, oldQuery) => {
     if (highlightKeys.some(key => query[key] && query[key] !== oldQuery?.[key]))
       set(shouldPreserveHighlights, true);
+  });
+
+  /** Drop the PnL whole-second cutoff once the user removes the end-time filter. */
+  watch(() => get(filters)[HistoryEventFilterKeys.END], (end, oldEnd) => {
+    if (end === undefined && oldEnd !== undefined)
+      set(inclusiveEndSecond, false);
   });
 
   return {

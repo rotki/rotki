@@ -126,6 +126,21 @@ describe('useHistoryEventsExport', () => {
       );
     });
 
+    it('should preserve inclusiveEndSecond from the table filters', async () => {
+      await useHistoryEventsExport(
+        () => ({ ...filters, inclusiveEndSecond: true, toTimestamp: 1767225599 }),
+        () => false,
+      ).exportCSV();
+      await runSubmittedTask(ok(true));
+
+      expect(exportHistoryEventsCSV).toHaveBeenCalledWith({
+        inclusiveEndSecond: true,
+        location: 'ethereum',
+        matchExactEvents: false,
+        toTimestamp: 1767225599,
+      }, undefined);
+    });
+
     it('should send the directory the app session chose', async () => {
       interop.appSession = true;
 

@@ -100,6 +100,7 @@ describe('useHistoryEventsDeletion', () => {
       const context = setup({
         aggregateByGroupIds: true,
         ascending: [true],
+        inclusiveEndSecond: true,
         limit: 10,
         notesSubstring: 'needle',
         offset: 0,

@@ -14,6 +14,7 @@ import type {
 export interface HistoryEventRequestPayload extends PaginationRequestPayload<{ timestamp: number }> {
   readonly fromTimestamp?: string | number;
   readonly toTimestamp?: string | number;
+  readonly inclusiveEndSecond?: boolean;
   readonly aggregateByGroupIds: boolean;
   readonly groupIdentifiers?: string | string[];
   readonly eventTypes?: string | string[];

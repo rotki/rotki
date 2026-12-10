@@ -10,6 +10,7 @@ import pytest
 from marshmallow.exceptions import ValidationError
 
 from rotkehlchen.accounting.cost_basis.export import (
+    _NARROW_ISSUE_EVENT_ID_LIMIT,
     StaleCostBasisError,
     _decode_tx_hash,
     _format_filter_scope,
@@ -1462,9 +1463,10 @@ def test_expense_only_crypto_spend_excluded_from_lot_disposals_and_taxable(
         database: DBHandler,
         tmp_path: Path,
 ) -> None:
-    """Expense-only crypto spends (`count_cost_basis_pnl=False`) — both partial-lot and
-    long-term tax-free lots — realize 100% taxable expense PnL (`tax_status=taxable`, not
-    `mixed`) and emit zero rows in `lot_disposals.csv`, matching `export_counts`."""
+    """Expense-only crypto spends (`count_cost_basis_pnl=False`) and fiat fees recognize $0
+    disposal proceeds (keeping valuation in `unit_price` and `expense`) across both
+    `pnl_events.csv` and `summary.csv`, satisfy `proceeds - cost_basis - expense == total_pnl`,
+    and emit zero rows in `lot_disposals.csv`."""
     add_accounting_rule(
         database,
         HistoryEventType.SPEND,
@@ -1473,18 +1475,39 @@ def test_expense_only_crypto_spend_excluded_from_lot_disposals_and_taxable(
         count_cost_basis_pnl=False,
         count_entire_amount_spend=True,
     )
+    add_accounting_rule(
+        database,
+        HistoryEventType.SPEND,
+        HistoryEventSubType.FEE,
+        taxable=True,
+        count_cost_basis_pnl=False,
+        count_entire_amount_spend=True,
+    )
     t_old = Timestamp(JAN_01_2024 - 400 * DAY)
+    fiat_fee_ts = Timestamp(FEB_15_2024 + DAY)
+    fiat_fee = HistoryEvent(
+        group_identifier='fiat-fee',
+        sequence_index=0,
+        timestamp=TimestampMS(fiat_fee_ts * 1000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_USD,
+        amount=FVal('50'),
+    )
     _run_usd_cost_basis(
         database=database,
         events=[
             make_evm_event(t_old, HistoryEventType.RECEIVE, amount='1.5'),
             make_evm_event(JAN_10_2024, HistoryEventType.SPEND, amount='1', event_subtype=HistoryEventSubType.PAYMENT),  # noqa: E501
             make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1', event_subtype=HistoryEventSubType.PAYMENT),  # noqa: E501
+            fiat_fee,
         ],
         price_map={
             (A_ETH, t_old): '1000',
             (A_ETH, JAN_10_2024): '2000',
             (A_ETH, FEB_15_2024): '2500',
+            (A_USD, fiat_fee_ts): '1',
         },
         taxfree_after_period=365 * DAY,
     )
@@ -1492,16 +1515,19 @@ def test_expense_only_crypto_spend_excluded_from_lot_disposals_and_taxable(
     fq = HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024)
     summary = query_pnl_report_summary(database=database, filter_query=fq)
     parsed = _export_and_parse(
-        database, tmp_path, {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS},
+        database, tmp_path,
+        {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.SUMMARY},
         filter_query=fq,
     )
     _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
     _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
+    _, summary_rows = parsed[PnlExportFile.SUMMARY]
 
-    assert len(pnl_rows) == 2
+    assert len(pnl_rows) == 3
     _assert_subset(pnl_rows[0], {
         'tax_status': 'taxable',
-        'proceeds_usd': '2000',
+        'unit_price_usd': '2000',
+        'proceeds_usd': '0',
         'basis_consumed_usd': '1000',
         'cost_basis_usd': '0',
         'expense_usd': '2000',
@@ -1511,7 +1537,8 @@ def test_expense_only_crypto_spend_excluded_from_lot_disposals_and_taxable(
     })
     _assert_subset(pnl_rows[1], {
         'tax_status': 'taxable',
-        'proceeds_usd': '2500',
+        'unit_price_usd': '2500',
+        'proceeds_usd': '0',
         'basis_consumed_usd': '500',
         'cost_basis_usd': '0',
         'expense_usd': '2500',
@@ -1519,6 +1546,30 @@ def test_expense_only_crypto_spend_excluded_from_lot_disposals_and_taxable(
         'taxfree_pnl_usd': '0',
         'total_pnl_usd': '-2500',
     })
+    _assert_subset(pnl_rows[2], {
+        'category': 'fee',
+        'asset_symbol': 'USD',
+        'tax_status': 'taxable',
+        'unit_price_usd': '1',
+        'proceeds_usd': '0',
+        'basis_consumed_usd': '0',
+        'cost_basis_usd': '0',
+        'expense_usd': '50',
+        'taxable_pnl_usd': '-50',
+        'taxfree_pnl_usd': '0',
+        'total_pnl_usd': '-50',
+    })
+    for row in pnl_rows:
+        assert (
+            FVal(row['proceeds_usd']) - FVal(row['cost_basis_usd']) - FVal(row['expense_usd']) ==
+            FVal(row['total_pnl_usd'])
+        )
+    grand_total = next(r for r in summary_rows if r['section'] == 'grand_total')
+    assert grand_total['proceeds_usd'] == '0'
+    assert grand_total['basis_consumed_usd'] == '1500'
+    assert grand_total['total_pnl_usd'] == '-4550'
+    assert all(r['proceeds_usd'] == '0' for r in summary_rows)
+    assert summary['totals']['proceeds'] == '0'
     assert lot_rows == []
     assert summary['export_counts']['lot_disposals'] == 0
 
@@ -1562,7 +1613,8 @@ def test_year_end_subsecond_timestamps_included_in_period_and_excluded_from_next
         tmp_path: Path,
 ) -> None:
     """Events at 23:59:59.000/.500/.999 belong to the ending year in both summary and export,
-    while 00:00:00.000 of the next year belongs exclusively to the next year."""
+    preserve stored milliseconds in UTC timestamp columns while keeping `YYYY-MM-DD` date columns,
+    and 00:00:00.000 of the next year belongs exclusively to the next year."""
     add_accounting_rule(database, HistoryEventType.SPEND)
     next_year_start = Timestamp(DEC_31_2024 + 1)  # 2025-01-01T00:00:00Z
     dec31_ms_000 = TimestampMS(DEC_31_2024 * 1000)
@@ -1571,6 +1623,7 @@ def test_year_end_subsecond_timestamps_included_in_period_and_excluded_from_next
     jan01_next_ms_000 = TimestampMS(next_year_start * 1000)
 
     ev_buy = make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='10')
+    ev_buy.timestamp = TimestampMS(JAN_10_2024 * 1000 + 5)
     ev_000 = make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='1', sequence_index=0)
     ev_500 = make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='1', sequence_index=1)
     ev_999 = make_evm_event(DEC_31_2024, HistoryEventType.SPEND, amount='1', sequence_index=2)
@@ -1594,15 +1647,34 @@ def test_year_end_subsecond_timestamps_included_in_period_and_excluded_from_next
     fq_2025 = HistoryEventFilterQuery.make(from_ts=next_year_start)
     summary_2024 = query_pnl_report_summary(database=database, filter_query=fq_2024)
     summary_2025 = query_pnl_report_summary(database=database, filter_query=fq_2025)
-    parsed_2024 = _export_and_parse(database, tmp_path / '2024', {PnlExportFile.PNL_EVENTS}, filter_query=fq_2024)  # noqa: E501
+    parsed_2024 = _export_and_parse(
+        database,
+        tmp_path / '2024',
+        {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.ACQUISITIONS_AND_TRANSFERS},  # noqa: E501
+        filter_query=fq_2024,
+    )
     parsed_2025 = _export_and_parse(database, tmp_path / '2025', {PnlExportFile.PNL_EVENTS}, filter_query=fq_2025)  # noqa: E501
 
-    assert [r['event_id'] for r in parsed_2024[PnlExportFile.PNL_EVENTS][1]] == [
-        str(id_000), str(id_500), str(id_999),
+    pnl_2024 = parsed_2024[PnlExportFile.PNL_EVENTS][1]
+    lots_2024 = parsed_2024[PnlExportFile.LOT_DISPOSALS][1]
+    acq_2024 = parsed_2024[PnlExportFile.ACQUISITIONS_AND_TRANSFERS][1]
+
+    assert [r['event_id'] for r in pnl_2024] == [str(id_000), str(id_500), str(id_999)]
+    expected_dec31_ts = [
+        '2024-12-31T23:59:59Z',
+        '2024-12-31T23:59:59.500Z',
+        '2024-12-31T23:59:59.999Z',
     ]
+    assert [r['timestamp_utc'] for r in pnl_2024] == expected_dec31_ts
+    assert [r['date'] for r in pnl_2024] == ['2024-12-31', '2024-12-31', '2024-12-31']
+    assert [r['disposal_timestamp_utc'] for r in lots_2024] == expected_dec31_ts
+    assert [r['disposal_date'] for r in lots_2024] == ['2024-12-31', '2024-12-31', '2024-12-31']
+    assert acq_2024[0]['timestamp_utc'] == '2024-01-10T00:00:00.005Z'
+    assert acq_2024[0]['date'] == '2024-01-10'
     assert summary_2024['export_counts']['pnl_events'] == 3
     assert summary_2024['totals']['total_pnl'] == '3000'
     assert [r['event_id'] for r in parsed_2025[PnlExportFile.PNL_EVENTS][1]] == [str(id_next)]
+    assert parsed_2025[PnlExportFile.PNL_EVENTS][1][0]['timestamp_utc'] == '2025-01-01T00:00:00Z'
     assert summary_2025['export_counts']['pnl_events'] == 1
     assert summary_2025['totals']['total_pnl'] == '2000'
 
@@ -1770,9 +1842,41 @@ def test_partial_export_pushes_predicates_to_sql_and_scopes_data_issues(
             ],
         )
 
+    class _CountingCursor:
+        """Proxy counting rows returned from SQLite per executed query."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.queries: list[tuple[str, int]] = []
+
+        def execute(self, sql: str, params: Any = ()) -> list[Any]:
+            rows = list(self._inner.execute(sql, params))
+            self.queries.append((sql, len(rows)))
+            return rows
+
     with database.conn.read_ctx() as read_cursor:
-        assert _load_open_event_data_issues(cursor=read_cursor, event_ids={sell_id}) == {
+        narrow_cursor: Any = _CountingCursor(read_cursor)
+        assert _load_open_event_data_issues(cursor=narrow_cursor, event_ids={sell_id}) == {
             sell_id: f'{IssueKind.INCOMPLETE_SWAP.value},{IssueKind.MISSING_PRICE.value}',
+        }
+        # Narrow path filters event_identifier in SQL (returning only 1 event-scoped row,
+        # not the unrelated 999_999 issue) and resolves incomplete swaps via a separate lookup.
+        assert len(narrow_cursor.queries) == 2
+        assert 'json_each' in narrow_cursor.queries[0][0]
+        assert narrow_cursor.queries[0][1] == 1
+        assert narrow_cursor.queries[1][1] == 1
+
+        # Broad path (> threshold) and unfiltered path (None) keep a single scan with parity
+        broad_ids = {sell_id, *range(10_000, 10_000 + _NARROW_ISSUE_EVENT_ID_LIMIT)}
+        broad_cursor: Any = _CountingCursor(read_cursor)
+        assert _load_open_event_data_issues(cursor=broad_cursor, event_ids=broad_ids) == {
+            sell_id: f'{IssueKind.INCOMPLETE_SWAP.value},{IssueKind.MISSING_PRICE.value}',
+        }
+        assert len(broad_cursor.queries) == 1
+        assert 'json_each' not in broad_cursor.queries[0][0]
+        assert _load_open_event_data_issues(cursor=read_cursor, event_ids=None) == {
+            sell_id: f'{IssueKind.INCOMPLETE_SWAP.value},{IssueKind.MISSING_PRICE.value}',
+            999_999: IssueKind.MISSING_COST_BASIS.value,
         }
 
     loaded_counts: list[int] = []
@@ -1955,9 +2059,9 @@ def test_eth2_exit_uncovered_principal_preserves_per_lot_basis_source(
 
 def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Path) -> None:
     """`DBTimestampFilter`, `HistoricalBalancesFilterQuery`, `HistoryEventFilterQuery`,
-    `HistoryEventsDeletionSchema`, and `ExportHistoryEventSchema` keep `<= to_ts * 1000`, while
-    History Events read schemas, PnL schemas, and `with_pnl_timestamp_bounds` opt in to
-    `< (to_ts + 1) * 1000`."""
+    `HistoryEventsDeletionSchema`, and History Events schemas default to `<= to_ts * 1000`.
+    History Events read/export/position schemas accept an explicit `inclusive_end_second=True`
+    opt-in, while PnL schemas and `with_pnl_timestamp_bounds` use `< (to_ts + 1) * 1000`."""
     ts_filter = DBTimestampFilter(and_op=True, to_ts=Timestamp(1), scaling_factor=FVal(1000))
     assert ts_filter.prepare() == (['timestamp <= ?'], [Timestamp(1000)])
 
@@ -1974,10 +2078,12 @@ def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Pat
     assert 'timestamp <= ?' in base_sql
     assert Timestamp(1000) in base_bindings
 
-    # Base filter, deletion, and legacy history export schemas keep exact <= to_ts * 1000 cutoff
+    # Existing API schemas preserve exact <= to_ts * 1000 cutoff by default
     for schema, payload in (
         (HistoryEventFilterSchema(), {'to_timestamp': 1}),
         (HistoryEventsDeletionSchema(), {'to_timestamp': 1}),
+        (HistoryEventSchema(), {'to_timestamp': 1}),
+        (EventGroupPositionSchema(), {'to_timestamp': 1, 'group_identifier': 'g1'}),
         (ExportHistoryEventSchema(), {'to_timestamp': 1, 'directory_path': str(tmp_path)}),
     ):
         exact_query = schema.load(payload)['filter_query']
@@ -1986,10 +2092,17 @@ def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Pat
         assert 'timestamp <= ?' in exact_sql
         assert Timestamp(1000) in exact_bindings
 
-    # History Events read and PnL schemas explicitly opt in to < (to_ts + 1) * 1000
+    # Explicit opt-in aligns History Events table, export, and group position with PnL schemas
     for schema, payload in (
-        (HistoryEventSchema(), {'to_timestamp': 1}),
-        (EventGroupPositionSchema(), {'to_timestamp': 1, 'group_identifier': 'g1'}),
+        (HistoryEventSchema(), {'to_timestamp': 1, 'inclusive_end_second': True}),
+        (
+            EventGroupPositionSchema(),
+            {'to_timestamp': 1, 'group_identifier': 'g1', 'inclusive_end_second': True},
+        ),
+        (
+            ExportHistoryEventSchema(),
+            {'to_timestamp': 1, 'directory_path': str(tmp_path), 'inclusive_end_second': True},
+        ),
         (RealizedPnlSchema(), {'to_timestamp': 1}),
         (PnlReportSummarySchema(), {'to_timestamp': 1}),
         (PnlReportExportSchema(), {'to_timestamp': 1}),
@@ -2000,6 +2113,11 @@ def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Pat
         assert 'timestamp < ?' in api_sql
         assert Timestamp(2000) in api_bindings
 
+    # Deletion schema does not accept inclusive_end_second
+    with pytest.raises(ValidationError) as del_exc:
+        HistoryEventsDeletionSchema().load({'to_timestamp': 1, 'inclusive_end_second': True})
+    assert 'inclusive_end_second' in del_exc.value.messages
+
     pnl_query = with_pnl_timestamp_bounds(base_query)
     assert pnl_query.timestamp_filter.inclusive_end_second is True
     pnl_sql, pnl_bindings = pnl_query.prepare(with_pagination=False, with_order=False)
@@ -2008,19 +2126,28 @@ def test_end_of_second_boundary_aligned_for_history_events_and_pnl(tmp_path: Pat
 
     # SQLite signed 64-bit millisecond bounds are enforced before building queries
     max_sec = ((1 << 63) - 1) // 1000  # 9223372036854775
-    with pytest.raises(ValidationError) as exc_info:
-        PnlReportExportSchema().load({'to_timestamp': max_sec})
-    assert 'to_timestamp' in exc_info.value.messages
+    for schema, payload in (
+        (PnlReportExportSchema(), {'to_timestamp': max_sec}),
+        (HistoryEventSchema(), {'to_timestamp': max_sec, 'inclusive_end_second': True}),
+        (
+            ExportHistoryEventSchema(),
+            {'to_timestamp': max_sec, 'directory_path': str(tmp_path), 'inclusive_end_second': True},  # noqa: E501
+        ),
+    ):
+        with pytest.raises(ValidationError) as exc_info:
+            schema.load(payload)
+        assert 'to_timestamp' in exc_info.value.messages
     assert PnlReportExportSchema().load({'to_timestamp': max_sec - 1})['filter_query'].timestamp_filter.to_ts == Timestamp(max_sec - 1)  # noqa: E501
 
     with pytest.raises(ValidationError) as exc_info:
         PnlReportExportSchema().load({'from_timestamp': max_sec + 1})
     assert 'from_timestamp' in exc_info.value.messages
-    # Deletion schema (non-inclusive end second) allows max_sec but rejects max_sec + 1
-    assert HistoryEventsDeletionSchema().load({'to_timestamp': max_sec})['filter_query'].timestamp_filter.to_ts == Timestamp(max_sec)  # noqa: E501
-    with pytest.raises(ValidationError) as exc_info:
-        HistoryEventsDeletionSchema().load({'to_timestamp': max_sec + 1})
-    assert 'to_timestamp' in exc_info.value.messages
+    # Non-inclusive end second allows max_sec but rejects max_sec + 1
+    for schema in (HistoryEventsDeletionSchema(), HistoryEventSchema()):
+        assert schema.load({'to_timestamp': max_sec})['filter_query'].timestamp_filter.to_ts == Timestamp(max_sec)  # noqa: E501
+        with pytest.raises(ValidationError) as exc_info:
+            schema.load({'to_timestamp': max_sec + 1})
+        assert 'to_timestamp' in exc_info.value.messages
 
 
 def test_filter_scope_records_tx_refs_and_nested_location_label_values(
@@ -2889,3 +3016,95 @@ def test_auto_notes_and_query_plan_invariants(
         summary_plan = [str(row[3]) for row in cursor.execute(f'EXPLAIN QUERY PLAN {summary_sql}', bindings)]  # noqa: E501
     assert not any('CORRELATED SCALAR SUBQUERY' in line for line in full_plan)
     assert not any('eth_staking_events_info' in line for line in summary_plan)
+
+
+def test_eth2_unfunded_deposit_lot_provenance_uses_validator_account_label(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """An unfunded ETH2 deposit creates a zero-basis lot in `validator:<index>`. Selling that
+    withdrawn principal must report `acquired_account_label='validator:<index>'` in
+    `lot_disposals.csv` (matching `acquisitions_and_transfers.csv`), while a wallet-side reward
+    lot from the exit retains the withdrawal wallet address."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[
+                BlockchainAccountData(address=TEST_ADDR1, chain=SupportedBlockchain.ETHEREUM),
+                BlockchainAccountData(address=TEST_ADDR2, chain=SupportedBlockchain.ETHEREUM),
+            ],
+        )
+        DBEth2(database).add_or_update_validators(
+            write_cursor=write_cursor,
+            validators=[ValidatorDetails(
+                validator_index=77,
+                public_key=Eth2PubKey(f'0x{77:096x}'),
+                validator_type=ValidatorType.DISTRIBUTING,
+                ownership_proportion=FVal(1),
+            )],
+        )
+
+    deposit_ts = JAN_10_2024
+    exit_ts = FEB_15_2024
+    sale_ts = MAR_20_2024
+    dep_id, exit_id, sale_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            EthDepositEvent(
+                tx_ref=make_evm_tx_hash(),
+                validator_index=77,
+                sequence_index=0,
+                timestamp=TimestampMS(deposit_ts * 1000),
+                amount=FVal('32'),
+                depositor=TEST_ADDR1,
+            ),
+            EthWithdrawalEvent(
+                validator_index=77,
+                timestamp=TimestampMS(exit_ts * 1000),
+                amount=FVal('33'),
+                withdrawal_address=TEST_ADDR2,
+                is_exit=True,
+            ),
+            make_evm_event(
+                sale_ts,
+                HistoryEventType.SPEND,
+                amount='33',
+                location_label=TEST_ADDR2,
+            ),
+        ],
+        price_map={
+            (A_ETH, deposit_ts): '1000',
+            (A_ETH, exit_ts): '2000',
+            (A_ETH, sale_ts): '2500',
+        },
+        eth_staking_taxable_after_withdrawal_enabled=True,
+    )
+
+    parsed = _export_and_parse(
+        database,
+        tmp_path,
+        {PnlExportFile.ACQUISITIONS_AND_TRANSFERS, PnlExportFile.LOT_DISPOSALS},
+    )
+    _, acq_rows = parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS]
+    _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
+
+    dep_receive = next(
+        r for r in acq_rows
+        if r['event_id'] == str(dep_id) and r['direction'] == 'receive'
+    )
+    assert dep_receive['account_label'] == 'validator:77'
+
+    sale_lots = [r for r in lot_rows if r['disposal_event_id'] == str(sale_id)]
+    assert len(sale_lots) == 2
+    by_acquired_id = {r['acquired_event_id']: r for r in sale_lots}
+    _assert_subset(by_acquired_id[str(dep_id)], {
+        'amount_disposed': '32',
+        'acquired_account_label': 'validator:77',
+        'acquired_basis_source': 'zero_cost',
+    })
+    _assert_subset(by_acquired_id[str(exit_id)], {
+        'amount_disposed': '1',
+        'acquired_account_label': TEST_ADDR2,
+        'acquired_basis_source': 'price_oracle',
+    })

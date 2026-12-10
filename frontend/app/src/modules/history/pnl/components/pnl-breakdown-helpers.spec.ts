@@ -73,6 +73,7 @@ describe('pnl-breakdown-helpers', () => {
     })).toEqual({
       name: '/history/events/',
       query: {
+        inclusiveEndSecond: 'true',
         location: 'kraken',
         overlay: 'cost_basis',
         toTimestamp: '1700086400',
@@ -97,6 +98,7 @@ describe('pnl-breakdown-helpers', () => {
       name: '/history/events/',
       query: {
         fromTimestamp: String(midStart),
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: String(midEnd),
       },
@@ -107,6 +109,7 @@ describe('pnl-breakdown-helpers', () => {
       name: '/history/events/',
       query: {
         fromTimestamp: String(febStart),
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: String(febEnd),
       },
@@ -150,6 +153,7 @@ describe('pnl-breakdown-helpers', () => {
       name: '/history/events/',
       query: {
         fromTimestamp: '100',
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: '200',
       },
@@ -167,6 +171,7 @@ describe('pnl-breakdown-helpers', () => {
       query: {
         asset: 'ETH',
         fromTimestamp: '10',
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: '20',
       },

@@ -138,6 +138,7 @@ export function useHistoryEventsDeletion(
       'aggregateByGroupIds',
       'ascending',
       'ignoreCache',
+      'inclusiveEndSecond',
       'limit',
       'offset',
       'onlyCache',

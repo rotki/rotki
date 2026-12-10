@@ -18,6 +18,7 @@ interface HistoryEventSourceDeps {
   entryTypes: MaybeRefOrGetter<HistoryEventEntryType[] | undefined>;
   eventTypes: MaybeRefOrGetter<string[]>;
   groupIdentifiersFromQuery: ComputedRef<string[] | undefined>;
+  inclusiveEndSecond: Ref<boolean>;
   location: MaybeRefOrGetter<string | undefined>;
   /**
    * The selected action verb, written back from the route. It is not a wire filter itself: the
@@ -55,6 +56,7 @@ export function buildHistoryEventSources({
   entryTypes,
   eventTypes,
   groupIdentifiersFromQuery,
+  inclusiveEndSecond,
   location,
   locationLabels,
   missingAcquisitionFromQuery,
@@ -152,17 +154,20 @@ export function buildHistoryEventSources({
           params.toTimestamp = toTimestamp;
         }
 
+        if (get(inclusiveEndSecond))
+          params.inclusiveEndSecond = true;
+
         const validatorsVal = toValue(validators);
-        if (validatorsVal !== undefined && validatorsVal)
-          params.validatorIndices = validatorsVal.map(v => v.toString()) || [];
+        if (validatorsVal)
+          params.validatorIndices = validatorsVal.map(v => v.toString());
 
         return params;
       }),
     },
     {
-      /** Reads back what the sources above write: location labels, state markers, overlay mode. */
+      /** Reads back what the sources above write: location labels, state markers, overlay mode, whole-second cutoff. */
       fromQuery(query): void {
-        applyHistoryEventRouteQuery(query, { action, locationLabels, overlayMode, toggles });
+        applyHistoryEventRouteQuery(query, { action, inclusiveEndSecond, locationLabels, overlayMode, toggles });
       },
       // Preserved in the URL but never sent to the API.
       to: 'url',
@@ -192,6 +197,7 @@ export function buildHistoryEventSources({
                 highlightedPotentialMatch,
               }
             : {}),
+          ...(get(inclusiveEndSecond) ? { inclusiveEndSecond: 'true' } : {}),
           locationLabels: get(usedLocationLabels),
           missingAcquisitionIdentifier: get(missingAcquisitionFromQuery)?.join(','),
           // 'none' never lands in the URL, where it would be stripped as an empty value anyway.
@@ -213,6 +219,7 @@ function applyHistoryEventRouteQuery(
   query: LocationQuery,
   target: {
     action: Ref<string | undefined>;
+    inclusiveEndSecond: Ref<boolean>;
     locationLabels: Ref<string[]>;
     overlayMode: Ref<OverlayMode>;
     toggles: Ref<HistoryEventsToggles>;
@@ -220,6 +227,8 @@ function applyHistoryEventRouteQuery(
 ): void {
   const actionParam = query.action;
   set(target.action, typeof actionParam === 'string' && actionParam.length > 0 ? actionParam : undefined);
+
+  set(target.inclusiveEndSecond, query.inclusiveEndSecond === 'true');
 
   const { locationLabels: parsed } = RouterLocationLabelsSchema.parse(query);
   set(target.locationLabels, !parsed || parsed.length === 0 ? [] : parsed);

@@ -70,7 +70,7 @@ interface UseHistoryEventsApiReturn {
   addHistoryEvent: (event: AddHistoryEventPayload) => Promise<{ identifier: number }>;
   editHistoryEvent: (event: ModifyHistoryEventPayload) => Promise<boolean>;
   deleteHistoryEvent: (
-    filter: Omit<HistoryEventRequestPayload, 'aggregateByGroupIds' | 'limit' | 'offset'>,
+    filter: Omit<HistoryEventRequestPayload, 'aggregateByGroupIds' | 'inclusiveEndSecond' | 'limit' | 'offset'>,
     forceDelete?: boolean,
   ) => Promise<boolean>;
   getEventDetails: (identifier: number) => Promise<HistoryEventDetail>;
@@ -166,7 +166,7 @@ export function useHistoryEventsApi(): UseHistoryEventsApiReturn {
   const editHistoryEvent = async (event: ModifyHistoryEventPayload): Promise<boolean> => api.patch<boolean>('/history/events', event);
 
   const deleteHistoryEvent = async (
-    filter: Omit<HistoryEventRequestPayload, 'aggregateByGroupIds' | 'limit' | 'offset'>,
+    filter: Omit<HistoryEventRequestPayload, 'aggregateByGroupIds' | 'inclusiveEndSecond' | 'limit' | 'offset'>,
     forceDelete = false,
   ): Promise<boolean> => api.delete<boolean>('/history/events', {
     body: { forceDelete, ...withLocationScope(filter) },

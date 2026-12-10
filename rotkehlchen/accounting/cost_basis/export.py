@@ -9,10 +9,14 @@ CSV contract:
   `lot_disposals.acquired_event_id` references the origin acquisition `event_id` (or
   `'missing_lot'` when no acquisition lot covered that portion).
 - Reconciliation policy:
-  - In `pnl_events.csv`, `basis_consumed_{ccy}` is the inventory lot basis removed (matching
-    `summary.csv` `basis_consumed_{ccy}`), `cost_basis_{ccy}` is the portion actually deducted in
-    PnL (`'0'` for expense-only spends where `count_cost_basis_pnl=False`, matching
-    `lot_disposals.csv` `cost_basis_{ccy}`), and `expense_{ccy}` is the full-spend deduction.
+  - In `pnl_events.csv`, `proceeds_{ccy}` reports recognized proceeds (`'0'` for expense-only
+    spends and fiat fees where `count_cost_basis_pnl=False`, while `unit_price_{ccy}` and
+    `expense_{ccy}` retain the market valuation), matching `summary.csv` `proceeds_{ccy}`.
+  - `basis_consumed_{ccy}` is the inventory lot basis removed (matching `summary.csv`
+    `basis_consumed_{ccy}`), `cost_basis_{ccy}` is the portion actually deducted in PnL (`'0'`
+    for expense-only spends and fiat fees, matching `lot_disposals.csv` `cost_basis_{ccy}`), and
+    `expense_{ccy}` is the full-spend deduction. Every priced row satisfies
+    `proceeds - cost_basis - expense == total_pnl`.
   - Across `lot_disposals.csv` rows for a disposal, column sums equal the materialized
     `pnl_events.csv` row identically (`==`) for `amount_disposed`, `proceeds_{ccy}`,
     `cost_basis_{ccy}`, `expense_{ccy}`, `taxable_pnl_{ccy}`, and `taxfree_pnl_{ccy}`, and every
@@ -153,6 +157,7 @@ _FORMULA_PREFIXES: Final = ('=', '+', '-', '@', '\t', '\r', '\n')
 _FORMULA_TRIGGER_CHARS: Final = ('=', '+', '-', '@')
 _SAFE_FILENAME_RE: Final = re.compile(r'[^a-z0-9_-]+')
 _ACB_METHOD: Final = CostBasisMethod.ACB.serialize()
+_NARROW_ISSUE_EVENT_ID_LIMIT: Final = 500
 _CATEGORY_LABELS: Final[dict[str, str]] = {
     PnlEventCategory.DISPOSAL.value: 'Disposal',
     PnlEventCategory.STAKING_REWARD.value: 'Staking Reward',
@@ -205,11 +210,12 @@ def _safe_utc_datetime(ts_sec: int) -> datetime | None:
         return None
 
 
-def _format_utc_ts_and_date(ts_sec: int) -> tuple[str, str]:
+def _format_utc_ts_and_date(ts_sec: int, ms: int = 0) -> tuple[str, str]:
     if (dt := _safe_utc_datetime(ts_sec)) is None:
-        return str(ts_sec), ''
+        return (f'{ts_sec}.{ms:03d}' if ms else str(ts_sec)), ''
     date_str = f'{dt.year:04d}-{dt.month:02d}-{dt.day:02d}'
-    return f'{date_str}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}Z', date_str
+    frac = f'.{ms:03d}' if ms else ''
+    return f'{date_str}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}{frac}Z', date_str
 
 
 def _format_utc_timestamp(ts_sec: int) -> str:
@@ -397,7 +403,9 @@ class _LotAcquisitionInfo(NamedTuple):
     """Acquisition metadata for a consumed lot used in `lot_disposals.csv`."""
     location: str
     location_label: str | None
+    protocol: str | None
     basis_source: str
+    validator_index: int | None
 
 
 class _DisposalLotEntry(NamedTuple):
@@ -427,6 +435,7 @@ class _ExportContext:
     account_label_cache: dict[tuple[str, str], str] = field(default_factory=dict)
     location_path_cache: dict[LocationIdentifier, str] = field(default_factory=dict)
     ts_cache: dict[int, tuple[str, str]] = field(default_factory=dict)
+    ts_ms_cache: dict[int, tuple[str, str]] = field(default_factory=dict)
     sanitized_cache: dict[str, str] = field(default_factory=dict)
     rule_cache: dict[int, tuple[RuleInformation | None, bool]] = field(default_factory=dict)
 
@@ -435,6 +444,17 @@ class _ExportContext:
             return cached
         formatted = _format_utc_ts_and_date(ts_sec)
         self.ts_cache[ts_sec] = formatted
+        return formatted
+
+    def format_ts_ms_and_date(self, ts_ms: int) -> tuple[str, str]:
+        if (cached := self.ts_ms_cache.get(ts_ms)) is not None:
+            return cached
+        ts_sec, ms = divmod(ts_ms, 1000)
+        formatted = (
+            self.format_ts_and_date(ts_sec) if ms == 0
+            else _format_utc_ts_and_date(ts_sec, ms)
+        )
+        self.ts_ms_cache[ts_ms] = formatted
         return formatted
 
     def sanitize_cached(self, value: str) -> str:
@@ -534,15 +554,30 @@ class _ExportContext:
         self.account_label_cache[cache_key] = enriched
         return enriched
 
+    def resolve_bucket_account_label(
+            self,
+            location: str,
+            location_label: str | None,
+            protocol: str | None,
+            validator_index: int | None,
+    ) -> str:
+        """Resolve display `account_label`, using validator ID on ETH2 validator-side buckets."""
+        if (
+            protocol == CPT_ETH2 and
+            validator_index is not None and
+            validator_index != UNKNOWN_VALIDATOR_INDEX
+        ):
+            return f'validator:{validator_index}'
+        return self.enrich_account_label(location, location_label)
+
     def resolve_account_label(self, row: CostBasisEventRow) -> str:
         """Resolve display `account_label`, using validator ID on ETH2 validator-side rows."""
-        if (
-            row.protocol == CPT_ETH2 and
-            row.validator_index is not None and
-            row.validator_index != UNKNOWN_VALIDATOR_INDEX
-        ):
-            return f'validator:{row.validator_index}'
-        return self.enrich_account_label(row.location, row.location_label)
+        return self.resolve_bucket_account_label(
+            location=row.location,
+            location_label=row.location_label,
+            protocol=row.protocol,
+            validator_index=row.validator_index,
+        )
 
     def common_event_parts(
             self,
@@ -551,7 +586,7 @@ class _ExportContext:
             amount: FVal | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
         """Build shared `(leading, middle, trailing)` sanitized CSV cells for an event row."""
-        ts_utc, date_str = self.format_ts_and_date(ts_ms_to_sec(TimestampMS(row.timestamp_ms)))
+        ts_utc, date_str = self.format_ts_ms_and_date(row.timestamp_ms)
         asset_symbol = self.resolve_asset_symbol(row.asset_id)
         tx_hash = _decode_tx_hash(row.entry_type, row.tx_ref, row.extra_data)
         location_id = LocationIdentifier(row.location)
@@ -734,6 +769,20 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             disposal_lots, disposal_amount = _get_disposal_lots_and_amount(row)
         leading, middle, trailing = ctx.common_event_parts(row, amount=disposal_amount)
 
+        counts_basis = True
+        if not is_receive:
+            counts_basis = (
+                includes_lot_disposals(
+                    rule=rule,
+                    proceeds=row.proceeds,
+                    realized_pnl=row.realized_pnl,
+                    is_swap_fee_override=row.swap_out_event_id is not None,
+                    counts_cost_basis=row.counts_cost_basis,
+                )
+                if row.realized_pnl is not None
+                else (row.counts_cost_basis is not False)
+            )
+
         realized_val: FVal | None
         if row.realized_pnl is None:
             realized_val = None
@@ -753,10 +802,10 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 proceeds_str = taxable_pnl_str
                 expense_str = '0'
             elif row.proceeds is not None:
-                proceeds_val = FVal(row.proceeds)
-                proceeds_str = str(proceeds_val)
-                unit_price_str = str(proceeds_val / disposal_amount) if disposal_amount > ZERO else ''  # noqa: E501
-                expense_str = str(proceeds_val) if row.counts_entire_amount_spend else '0'
+                valuation = FVal(row.proceeds)
+                proceeds_str = str(valuation) if counts_basis else '0'
+                unit_price_str = str(valuation / disposal_amount) if disposal_amount > ZERO else ''
+                expense_str = str(valuation) if row.counts_entire_amount_spend else '0'
             else:
                 proceeds_str = unit_price_str = expense_str = ''
 
@@ -777,17 +826,6 @@ def _iter_pnl_events_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 basis_consumed_str = (
                     '0' if row.basis_removed is None else str(FVal(row.basis_removed))
                 )
-            counts_basis = (
-                includes_lot_disposals(
-                    rule=rule,
-                    proceeds=row.proceeds,
-                    realized_pnl=row.realized_pnl,
-                    is_swap_fee_override=row.swap_out_event_id is not None,
-                    counts_cost_basis=row.counts_cost_basis,
-                )
-                if realized_val is not None
-                else (row.counts_cost_basis is not False)
-            )
             cost_basis_str = basis_consumed_str if counts_basis else '0'
             lots_count_str, basis_source_str = str(len(disposal_lots)), ''
             tax_status = (
@@ -867,7 +905,7 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
             entry_type=row.entry_type,
         ).value
         disposal_ts_sec = ts_ms_to_sec(TimestampMS(row.timestamp_ms))
-        disposal_ts_utc, disposal_date = ctx.format_ts_and_date(disposal_ts_sec)
+        disposal_ts_utc, disposal_date = ctx.format_ts_ms_and_date(row.timestamp_ms)
         prefix = (
             str(row.event_identifier),
             _sanitize_csv_text(row.group_identifier),
@@ -951,7 +989,12 @@ def _iter_lot_disposals_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 else:
                     acq_loc = LocationIdentifier(acq.location)
                     acq_location = ctx.sanitize_cached(acq_loc)
-                    acq_label = ctx.enrich_account_label(acq_loc, acq.location_label)
+                    acq_label = ctx.resolve_bucket_account_label(
+                        location=acq_loc,
+                        location_label=acq.location_label,
+                        protocol=acq.protocol,
+                        validator_index=acq.validator_index,
+                    )
                     acq_basis_source = (
                         lot_basis_source if isinstance(lot_basis_source, str) else acq.basis_source
                     )
@@ -1437,26 +1480,35 @@ def _load_lot_acquisition_info(
         cursor: DBCursor,
         lot_ids: Collection[str],
 ) -> dict[str, _LotAcquisitionInfo]:
-    """Batch-load acquisition location, account label, and basis source for numeric `lot_id`s."""
+    """Batch-load acquisition bucket provenance and basis source for numeric `lot_id`s."""
     numeric_ids = sorted({
         int(lot_id) for lot_id in lot_ids if lot_id.isascii() and lot_id.isdigit()
     })
     info: dict[str, _LotAcquisitionInfo] = {}
     for chunk, placeholders in get_query_chunks(data=numeric_ids):
-        for event_id, location, location_label, basis_source in cursor.execute(
-            'SELECT he.identifier, he.location, he.location_label, ecb.basis_source '
+        for (
+            event_id, location, location_label, protocol, basis_source, validator_index,
+        ) in cursor.execute(
+            'SELECT he.identifier, '
+            'CASE WHEN ecb.event_identifier IS NOT NULL THEN ecb.location ELSE he.location END, '
+            'CASE WHEN ecb.event_identifier IS NOT NULL THEN ecb.location_label '
+            'ELSE he.location_label END, '
+            'ecb.protocol, ecb.basis_source, esei.validator_index '
             'FROM history_events AS he '
             'LEFT JOIN event_cost_basis AS ecb '
             'ON ecb.event_identifier = he.identifier '
             "AND ecb.direction = 'receive' "
-            'AND ecb.basis_source IS NOT NULL '
+            'LEFT JOIN eth_staking_events_info AS esei '
+            'ON esei.identifier = he.identifier '
             f'WHERE he.identifier IN ({placeholders})',
             chunk,
         ):
             info[str(event_id)] = _LotAcquisitionInfo(
                 location=location,
                 location_label=location_label,
+                protocol=protocol,
                 basis_source=basis_source or '',
+                validator_index=validator_index,
             )
     return info
 
@@ -1467,9 +1519,11 @@ def _load_open_event_data_issues(
 ) -> dict[int, str]:
     """Load open event-scoped data issues, including incomplete-swap leg matches.
 
-    Executes a single indexed pass over `idx_data_issues_state` and filters against `event_ids`
-    in O(1) Python set lookups (since `data_issues` has no leading index on `event_identifier`,
-    chunked `IN (...)` predicates would re-scan `idx_data_issues_state` once per chunk).
+    For narrow exports (`len(event_ids) <= _NARROW_ISSUE_EVENT_ID_LIMIT`), filters
+    `event_identifier` in SQL via `json_each` on `idx_data_issues_state` and resolves
+    `incomplete_swap` payloads separately via `idx_data_issues_kind_state` so SQLite does
+    not stream unrelated open issues to Python. For broad or unfiltered exports, executes a
+    single scan over `idx_data_issues_state`.
     """
     event_id_set = None if event_ids is None else set(event_ids)
     if event_id_set is not None and len(event_id_set) == 0:
@@ -1479,19 +1533,37 @@ def _load_open_event_data_issues(
     incomplete_swap_kind = IssueKind.INCOMPLETE_SWAP.value
     issues_by_event: defaultdict[int, set[str]] = defaultdict(set)
 
-    for kind, event_id, payload_json in cursor.execute(
-        'SELECT kind, event_identifier, '
-        'CASE WHEN kind = ? THEN payload_json END '
-        f'FROM data_issues WHERE state IN ({state_placeholders}) '
-        'AND (event_identifier IS NOT NULL OR kind = ?)',
-        [incomplete_swap_kind, *OPEN_ISSUE_STATES, incomplete_swap_kind],
-    ):
-        if event_id is not None and (event_id_set is None or event_id in event_id_set):
+    if event_id_set is not None and len(event_id_set) <= _NARROW_ISSUE_EVENT_ID_LIMIT:
+        for kind, event_id in cursor.execute(
+            'SELECT kind, event_identifier '
+            f'FROM data_issues WHERE state IN ({state_placeholders}) '
+            'AND event_identifier IN (SELECT value FROM json_each(?))',
+            [*OPEN_ISSUE_STATES, json.dumps(sorted(event_id_set))],
+        ):
             issues_by_event[event_id].add(kind)
-        if payload_json:
+
+        for (payload_json,) in cursor.execute(
+            'SELECT payload_json FROM data_issues '
+            f'WHERE kind = ? AND state IN ({state_placeholders})',
+            [incomplete_swap_kind, *OPEN_ISSUE_STATES],
+        ):
             for leg_id in parse_incomplete_swap_leg_ids(payload_json):
-                if event_id_set is None or leg_id in event_id_set:
+                if leg_id in event_id_set:
                     issues_by_event[leg_id].add(incomplete_swap_kind)
+    else:
+        for kind, event_id, payload_json in cursor.execute(
+            'SELECT kind, event_identifier, '
+            'CASE WHEN kind = ? THEN payload_json END '
+            f'FROM data_issues WHERE state IN ({state_placeholders}) '
+            'AND (event_identifier IS NOT NULL OR kind = ?)',
+            [incomplete_swap_kind, *OPEN_ISSUE_STATES, incomplete_swap_kind],
+        ):
+            if event_id is not None and (event_id_set is None or event_id in event_id_set):
+                issues_by_event[event_id].add(kind)
+            if payload_json:
+                for leg_id in parse_incomplete_swap_leg_ids(payload_json):
+                    if event_id_set is None or leg_id in event_id_set:
+                        issues_by_event[leg_id].add(incomplete_swap_kind)
 
     return {
         eid: ','.join(sorted(kinds))

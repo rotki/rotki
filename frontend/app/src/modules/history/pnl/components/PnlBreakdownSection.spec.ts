@@ -201,6 +201,7 @@ describe('pnlBreakdownSection', () => {
       name: '/history/events/',
       query: {
         fromTimestamp: '1735689600',
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: '1767225599',
       },
@@ -224,6 +225,7 @@ describe('pnlBreakdownSection', () => {
       query: {
         asset: 'ETH',
         fromTimestamp: '1735689600',
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: '1767225599',
       },
@@ -235,6 +237,7 @@ describe('pnlBreakdownSection', () => {
       name: '/history/events/',
       query: {
         fromTimestamp: '1735689600',
+        inclusiveEndSecond: 'true',
         location: 'kraken',
         overlay: 'cost_basis',
         toTimestamp: '1767225599',
@@ -251,6 +254,7 @@ describe('pnlBreakdownSection', () => {
       name: '/history/events/',
       query: {
         fromTimestamp: String(Math.floor(Date.UTC(2025, 1, 1) / 1000)),
+        inclusiveEndSecond: 'true',
         overlay: 'cost_basis',
         toTimestamp: String(Math.floor(Date.UTC(2025, 2, 1) / 1000) - 1),
       },
