@@ -6,7 +6,11 @@ from functools import wraps
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, cast
 
 from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
-from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind, WSMessageType
+from rotkehlchen.api.websockets.typedefs import (
+    BackgroundTaskKind,
+    UserMessageEntry,
+    WSMessageType,
+)
 from rotkehlchen.chain.bitcoin.xpub import XpubManager
 from rotkehlchen.chain.ethereum.modules.makerdao.cache import (
     query_ilk_registry_and_maybe_update_cache,
@@ -90,6 +94,7 @@ from rotkehlchen.types import (
     Timestamp,
     TimestampMS,
 )
+from rotkehlchen.user_messages import LocalDbProblem
 from rotkehlchen.utils.misc import ts_now
 
 from .events import process_eth2_events
@@ -1444,6 +1449,16 @@ class TaskManager:
 
         # Sync to Google Calendar (reads fresh DB snapshot under the profile lock)
         result = google_calendar.sync_events()
+        unresolved = result.get('unresolved_legacy_events')
+        if isinstance(unresolved, list) and len(unresolved) > 0:
+            count = len(unresolved)
+            noun = 'event' if count == 1 else 'events'
+            self.msg_aggregator.add_warning(
+                f'Google Calendar sync skipped {count} existing calendar {noun} that require '
+                'confirmation before linking. Open Google Calendar settings and run a manual '
+                'sync to review and confirm them.',
+                classification=LocalDbProblem(entry=UserMessageEntry.CALENDAR_EVENT),
+            )
         log.debug(f'Google Calendar sync completed: {result}')
 
     def _maybe_query_graph_delegated_tokens(self) -> list[Task] | None:

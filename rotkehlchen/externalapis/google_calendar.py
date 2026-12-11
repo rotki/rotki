@@ -1558,6 +1558,11 @@ class GoogleCalendarAPI:
                         )
                         log.error(error_msg)
                         errors.append(error_msg)
+                        if adopted_legacy:
+                            if isinstance(existing_event_id, str):
+                                claimed_google_event_ids.discard(existing_event_id)
+                            stopped_on_conflict = True
+                            break
 
                 if not restarted:
                     if not stopped_on_conflict:

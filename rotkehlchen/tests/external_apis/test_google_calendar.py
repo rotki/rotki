@@ -4048,3 +4048,75 @@ def test_sync_events_stops_writes_after_legacy_link_412_conflict(
     stored = google_calendar_api._load_external_credentials()
     assert stored is not None
     assert 'tagged_events_only' not in stored
+
+
+@pytest.mark.parametrize(
+    ('status_code', 'reason'),
+    [(429, 'Too Many Requests'), (500, 'Server Error')],
+)
+def test_sync_events_stops_writes_after_legacy_link_failure(
+        google_calendar_api,
+        database,
+        status_code,
+        reason,
+):
+    """When a legacy link PATCH fails (e.g. 429), end the pass so a sibling entry cannot POST a duplicate."""  # noqa: E501
+    _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    ts = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    event_dt = datetime.datetime.fromtimestamp(ts, tz=datetime.UTC)
+    end_dt = event_dt + datetime.timedelta(hours=1)
+    first_entry = _calendar_entry(1, 'ENS Renewal', ts, description='Wallet A')
+    second_entry = _calendar_entry(2, 'ENS Renewal', ts, description='Wallet B')
+    first_sync_id = _fallback_rotki_event_id(first_entry, event_dt.isoformat())
+    second_sync_id = _fallback_rotki_event_id(second_entry, event_dt.isoformat())
+
+    legacy_v1 = {
+        'id': 'legacy_ev_shared',
+        'etag': '"etag-v1"',
+        'summary': 'ENS Renewal',
+        'description': 'Wallet A',
+        'start': {'dateTime': event_dt.isoformat().replace('+00:00', 'Z')},
+        'end': {'dateTime': end_dt.isoformat().replace('+00:00', 'Z')},
+        'reminders': {
+            'useDefault': False,
+            'overrides': [
+                {'method': 'popup', 'minutes': 60},
+                {'method': 'popup', 'minutes': 24 * 60},
+            ],
+        },
+    }
+    routes = {
+        ('GET', _events_url('rotki_cal')): _calendar_response(json_data={'items': [legacy_v1]}),
+        ('PATCH', f'{_events_url("rotki_cal")}/legacy_ev_shared'): _calendar_response(
+            status_code=status_code,
+            text=reason,
+        ),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request(routes),
+        ) as req_mock,
+    ):
+        result = google_calendar_api.sync_events(
+            [first_entry, second_entry],
+            expected_calendar_id='rotki_cal',
+            adopted_events={
+                first_sync_id: {'google_event_id': 'legacy_ev_shared', 'etag': '"etag-v1"'},
+                second_sync_id: {'google_event_id': 'legacy_ev_other', 'etag': '"etag-v2"'},
+            },
+        )
+
+    assert result['events_processed'] == 1
+    assert result['events_created'] == 0
+    assert result['events_updated'] == 0
+    assert len(result['errors']) == 1
+    assert f'{status_code} {reason}' in result['errors'][0]
+    assert [c for c in req_mock.call_args_list if c.kwargs['method'] == 'POST'] == []
+    stored = google_calendar_api._load_external_credentials()
+    assert stored is not None
+    assert 'tagged_events_only' not in stored

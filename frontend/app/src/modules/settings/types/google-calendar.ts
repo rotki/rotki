@@ -45,7 +45,7 @@ export const GoogleCalendarSyncResultSchema = z.object({
 
 export type GoogleCalendarSyncResult = z.infer<typeof GoogleCalendarSyncResultSchema>;
 
-export interface GoogleCalendarAdoptedLegacyEvent {
+interface GoogleCalendarAdoptedLegacyEvent {
   googleEventId: string;
   etag: string;
 }

@@ -1807,6 +1807,7 @@
       "asset_update": "Asset update",
       "balance_snapshot": "Balance snapshot",
       "blockchain_account": "Blockchain account",
+      "calendar_event": "Calendar event",
       "db_upgrade": "Database upgrade",
       "exchange_credentials": "Exchange credentials",
       "history_event": "History event",
