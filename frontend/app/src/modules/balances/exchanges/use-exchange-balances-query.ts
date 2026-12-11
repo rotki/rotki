@@ -14,7 +14,7 @@ import { ExchangeBalancesResponse } from '@/modules/balances/types/balances';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
 import { FailureCause, isRetryableCause, parseFailureCause } from '@/modules/core/api/failure-cause';
 import { captureSession } from '@/modules/core/session/session-lifecycle';
-import { type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
+import { Cancelled, type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
 import { BalanceSource } from '@/modules/settings/types/frontend-settings';
 import { activityLabelFor } from '@/modules/task-center/activity-labels';
 import { useNativeTask } from '@/modules/task-center/use-native-task';
@@ -113,7 +113,7 @@ export function useExchangeBalancesQuery(): UseExchangeBalancesQueryReturn {
       kind: exchangeBalancesActivity.kind,
       lane: exchangeBalancesActivity.laneOf?.({ location }),
       rerunnable: true,
-      run: async ({ rerun, runTask }): Promise<Result<void, TaskError>> => {
+      run: async ({ cancelled, rerun, runTask }): Promise<Result<void, TaskError>> => {
         const outcome = await runTask<ExchangeBalancesResponse>(
           async () => queryExchangeBalances(location, rerun || ignoreCache === true, threshold),
         );
@@ -128,6 +128,9 @@ export function useExchangeBalancesQuery(): UseExchangeBalancesQueryReturn {
           if (!isSameSession())
             return ok(undefined);
         }
+
+        if (cancelled())
+          return err(Cancelled({ message: '' }));
 
         return applyExchangeBalances(location, parsed);
       },

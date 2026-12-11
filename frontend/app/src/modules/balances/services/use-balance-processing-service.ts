@@ -28,7 +28,11 @@ interface UseBalanceProcessingServiceReturn {
   /** Empties a chain's balances and marks it loaded. No backend task, so no activity involved. */
   clearChainBalances: (blockchain: string) => void;
   handleCachedFetch: (payload: FetchBlockchainBalancePayload) => Promise<Result<void, TaskError>>;
-  handleRefresh: (runTask: RunBackendTask, payload: FetchBlockchainBalancePayload) => Promise<Result<void, TaskError>>;
+  handleRefresh: (
+    runTask: RunBackendTask,
+    payload: FetchBlockchainBalancePayload,
+    cancelled?: () => boolean,
+  ) => Promise<Result<void, TaskError>>;
   hasAccounts: (blockchain: string) => boolean;
   /** Whether the chain has anything to query: `hasAccounts`, except eth2. */
   shouldQuery: (blockchain: string) => boolean;
@@ -127,6 +131,7 @@ export function useBalanceProcessingService(): UseBalanceProcessingServiceReturn
     blockchain: string,
     apiCall: () => Promise<{ taskId: number }>,
     isTargeted: boolean,
+    cancelled?: () => boolean,
   ): Promise<Result<void, TaskError>> => {
     const skipped = skipUnlessQueryable(blockchain);
     if (skipped)
@@ -139,7 +144,7 @@ export function useBalanceProcessingService(): UseBalanceProcessingServiceReturn
         parseBalances(response),
         (error): TaskError => TaskFailed({ cause: error, message: getErrorMessage(error) }),
       )),
-      { isTargeted, onApplied: () => refreshState.markNetworkResultApplied(blockchain) },
+      { cancelled, isTargeted, onApplied: () => refreshState.markNetworkResultApplied(blockchain) },
     );
   };
 
@@ -175,6 +180,7 @@ export function useBalanceProcessingService(): UseBalanceProcessingServiceReturn
   const handleRefresh = async (
     runTask: RunBackendTask,
     payload: FetchBlockchainBalancePayload,
+    cancelled?: () => boolean,
   ): Promise<Result<void, TaskError>> => {
     const { blockchain, isXpub } = payload;
     refreshState.start(blockchain);
@@ -184,6 +190,7 @@ export function useBalanceProcessingService(): UseBalanceProcessingServiceReturn
         blockchain,
         async () => !isXpub ? refreshBlockchainBalances(payload) : queryXpubBalances(payload),
         Boolean(payload.addresses?.length),
+        cancelled,
       );
     }
     finally {
