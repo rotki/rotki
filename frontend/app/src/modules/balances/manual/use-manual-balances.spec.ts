@@ -1,6 +1,6 @@
 import type { ManualBalanceWithValue, RawManualBalance } from '@/modules/balances/types/manual-balances';
 import { bigNumberify } from '@rotki/common';
-import { runSpecWith } from '@test/utils/mocks/native-task';
+import { runSpecWith, type SubmittedSpec } from '@test/utils/mocks/native-task';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { err, ok } from 'plainfp/result';
@@ -196,6 +196,57 @@ describe('useManualBalances', () => {
       await useManualBalances().fetchManualBalances();
 
       expect(queryManualBalances).toHaveBeenCalledWith('5');
+    });
+
+    it('should skip writing balances when cancelled while awaiting collection info', async () => {
+      let resolveMappings: () => void = () => {};
+      ensureCollectionInfo.mockReturnValueOnce(new Promise<void>((resolve) => {
+        resolveMappings = resolve;
+      }));
+
+      let isCancelled = false;
+      submitTask.mockImplementationOnce(async (spec: SubmittedSpec) =>
+        spec.run({ cancelled: () => isCancelled, report: () => {}, rerun: false, runTask: runTaskResult }),
+      );
+      runTaskResult.mockResolvedValueOnce(ok({
+        balances: [makeBalanceJson({ asset: 'WETH', identifier: 9 })],
+      }));
+
+      const fetchPromise = useManualBalances().fetchManualBalances();
+      await vi.waitFor(() => {
+        expect(ensureCollectionInfo).toHaveBeenCalledWith(['WETH']);
+      });
+
+      isCancelled = true;
+      resolveMappings();
+      await fetchPromise;
+
+      expect(get(manualBalances)).toEqual([]);
+    });
+
+    it('should drop an older write parked on collection info when a newer delete lands first', async () => {
+      let resolveFetchMappings: () => void = () => {};
+      ensureCollectionInfo.mockReturnValueOnce(new Promise<void>((resolve) => {
+        resolveFetchMappings = resolve;
+      }));
+      runTaskResult.mockResolvedValueOnce(ok({
+        balances: [makeBalanceJson({ asset: 'WETH', identifier: 1, label: 'stale' })],
+      }));
+
+      const manual = useManualBalances();
+      const fetchPromise = manual.fetchManualBalances();
+      await vi.waitFor(() => {
+        expect(ensureCollectionInfo).toHaveBeenCalledWith(['WETH']);
+      });
+
+      deleteManualBalances.mockResolvedValueOnce({ balances: [] });
+      await expect(manual.deleteManualBalance(1)).resolves.toBe(true);
+      expect(get(manualBalances)).toEqual([]);
+
+      resolveFetchMappings();
+      await fetchPromise;
+
+      expect(get(manualBalances)).toEqual([]);
     });
   });
 

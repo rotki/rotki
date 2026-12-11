@@ -176,7 +176,7 @@ export function useBlockchainBalances(): UseBlockchainBalancesReturn {
           if (cancelled())
             return err(Cancelled({ message: t('actions.balances.blockchain.cancelled') }));
 
-          return handleRefresh(runTask, chainPayload);
+          return handleRefresh(runTask, chainPayload, cancelled);
         },
         // Stage-neutral: fixed at submit time, while this job has two stages.
         subtitle: activityLabelFor(msg.$t('task_center.activity.blockchain_balances.chain'), { chain: getChainName(chain) }),

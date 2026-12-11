@@ -1,7 +1,7 @@
 import type { ActionStatus } from '@/modules/core/common/action';
 import type { ActivityId, ActivityKind } from '@/modules/task-center/core/types';
 import { get } from '@vueuse/shared';
-import { isErr, map as mapResult, type Result } from 'plainfp/result';
+import { err, isErr, ok, type Result } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
 import { msg } from '@/message-key';
 import { useValueThreshold } from '@/modules/assets/amount-display/use-usd-value-threshold';
@@ -16,7 +16,7 @@ import { type ManualBalance, ManualBalances, type RawManualBalance } from '@/mod
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { ApiValidationError, type ValidationErrors } from '@/modules/core/api/types/errors';
 import { logger } from '@/modules/core/common/logging/logging';
-import { isActionable, onActionableError, type TaskError } from '@/modules/core/tasks/task-result';
+import { Cancelled, isActionable, onActionableError, type TaskError } from '@/modules/core/tasks/task-result';
 import { BalanceSource } from '@/modules/settings/types/frontend-settings';
 import { activityLabelFor } from '@/modules/task-center/activity-labels';
 import { shouldSkipFetch } from '@/modules/task-center/core/status';
@@ -50,14 +50,17 @@ export function useManualBalances(): UseManualBalancesReturn {
       id: manualBalancesFetchActivity.id(),
       kind: manualBalancesFetchActivity.kind,
       rerunnable: true,
-      run: async ({ runTask }): Promise<Result<void, TaskError>> => {
+      run: async ({ cancelled, runTask }): Promise<Result<void, TaskError>> => {
         const result = await runTask<ManualBalances>(
           async () => queryManualBalances(threshold),
         );
-        if (!isErr(result)) {
-          await updateBalances(ManualBalances.parse(result.value).balances);
-        }
-        return mapResult(result, () => {});
+        if (isErr(result))
+          return result;
+
+        await updateBalances(ManualBalances.parse(result.value).balances, { cancelled });
+        if (cancelled())
+          return err(Cancelled({ message: '' }));
+        return ok(undefined);
       },
       subtitle: activityLabelFor(msg.$t('task_center.activity.manual_balances.fetch')),
       title: t('task_center.group.manual_balances'),
@@ -82,12 +85,15 @@ export function useManualBalances(): UseManualBalancesReturn {
       id: activity.id,
       kind: activity.kind,
       rerunnable: false,
-      run: async ({ runTask }): Promise<Result<void, TaskError>> => {
+      run: async ({ cancelled, runTask }): Promise<Result<void, TaskError>> => {
         const result = await runTask<ManualBalances>(apiCall);
-        if (!isErr(result)) {
-          await updateBalances(ManualBalances.parse(result.value).balances);
-        }
-        return mapResult(result, () => {});
+        if (isErr(result))
+          return result;
+
+        await updateBalances(ManualBalances.parse(result.value).balances, { cancelled });
+        if (cancelled())
+          return err(Cancelled({ message: '' }));
+        return ok(undefined);
       },
       subtitle: activityLabelFor(msg.$t('task_center.activity.manual_balances.save'), { label: balance.label }),
       title: t('task_center.group.manual_balances'),

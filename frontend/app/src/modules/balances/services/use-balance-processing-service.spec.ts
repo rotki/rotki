@@ -660,5 +660,53 @@ describe('useBalanceProcessingService', () => {
 
       expect(updateBalances).not.toHaveBeenCalled();
     });
+
+    it('should write nothing and skip onApplied when cancelled while waiting on mappings', async () => {
+      const { updateBalances } = useBalancesStore();
+      vi.mocked(updateBalances).mockClear();
+
+      const collectionPending = deferred<void>();
+      mockEnsureCollectionInfo.mockReturnValueOnce(collectionPending.promise);
+      mockRefreshBlockchainBalances.mockResolvedValueOnce({ taskId: nextTaskId++ });
+
+      const service = useBalanceProcessingService();
+      const refreshState = useBalanceRefreshState();
+      const { invalidate, statusOf } = useTaskOrchestrator();
+      invalidate(ActivityKind.BLOCKCHAIN_BALANCES, Blockchain.ETH);
+      const appliedBefore = refreshState.networkResultCount(Blockchain.ETH);
+
+      let isCancelled = false;
+      const refreshPromise = service.handleRefresh(
+        runTask,
+        { addresses: undefined, blockchain: Blockchain.ETH, isXpub: false },
+        () => isCancelled,
+      );
+
+      await vi.waitFor(() => {
+        expect(pendingTasks.size).toBe(1);
+      });
+      const rawAssets = Object.fromEntries(
+        ['ETH', WETH].map(id => [id, { address: { amount: '1', value: '1000' } }]),
+      );
+      pendingTasks.get(1)!.resolve(ok({
+        lastRefreshTs: { [Blockchain.ETH]: 5000 },
+        perAccount: { [Blockchain.ETH]: { '0x1': { assets: rawAssets, liabilities: {} } } },
+        totals: { assets: rawAssets, liabilities: {} },
+      }));
+
+      await vi.waitFor(() => {
+        expect(mockEnsureCollectionInfo).toHaveBeenCalledWith(['ETH', WETH]);
+      });
+
+      isCancelled = true;
+      collectionPending.resolve();
+      const outcome = await refreshPromise;
+
+      assert(isErr(outcome));
+      expect(hasTag(outcome.error, 'Cancelled')).toBe(true);
+      expect(updateBalances).not.toHaveBeenCalled();
+      expect(refreshState.networkResultCount(Blockchain.ETH)).toBe(appliedBefore);
+      expect(statusOf(ActivityKind.BLOCKCHAIN_BALANCES, Blockchain.ETH).everCompleted).toBe(false);
+    });
   });
 });

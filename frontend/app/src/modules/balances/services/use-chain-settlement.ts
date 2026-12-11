@@ -1,5 +1,6 @@
 import type { BlockchainBalances, BtcBalances } from '@/modules/balances/types/blockchain-balances';
 import { err, isErr, ok, type Result } from 'plainfp/result';
+import { useI18n } from 'vue-i18n';
 import { convertBtcBalances } from '@/modules/accounts/core/bitcoin-accounts';
 import { useCollectionInfo } from '@/modules/assets/use-collection-info';
 import { chainBalancesActivity } from '@/modules/balances/balances.activity';
@@ -9,10 +10,12 @@ import { useBlockchainRefreshTimestampsStore } from '@/modules/balances/use-bloc
 import { byChainKey } from '@/modules/core/common/chains';
 import { logger } from '@/modules/core/common/logging/logging';
 import { captureSession } from '@/modules/core/session/session-lifecycle';
-import { isActionable, type TaskError } from '@/modules/core/tasks/task-result';
+import { Cancelled, isActionable, type TaskError } from '@/modules/core/tasks/task-result';
 import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
 
 interface ChainSettlementOptions {
+  /** The enclosing activity was cancelled while waiting on collection metadata. */
+  readonly cancelled?: () => boolean;
   /** The result covers only some of the chain's addresses. */
   readonly isTargeted?: boolean;
   /** Runs when the balances were written, as opposed to refused or dropped. */
@@ -60,6 +63,7 @@ function collectBalanceAssetIds(balances: BlockchainBalances): string[] {
  * difference reaches the bookkeeping.
  */
 export function useChainSettlement(): UseChainSettlementReturn {
+  const { t } = useI18n({ useScope: 'global' });
   const { ensureCollectionInfo } = useCollectionInfo();
   const { updateBalances } = useBalancesStore();
   const { isStale, updateTimestamps } = useBlockchainRefreshTimestampsStore();
@@ -103,11 +107,31 @@ export function useChainSettlement(): UseChainSettlementReturn {
     return ok(undefined);
   };
 
+  const warmCollectionInfo = async (
+    balances: BlockchainBalances,
+    cancelled?: () => boolean,
+  ): Promise<'cancelled' | 'ready' | 'stale-session'> => {
+    if (cancelled?.())
+      return 'cancelled';
+
+    const assetIds = collectBalanceAssetIds(balances);
+    if (assetIds.length === 0)
+      return 'ready';
+
+    const isSameSession = captureSession();
+    await ensureCollectionInfo(assetIds);
+
+    if (!isSameSession())
+      return 'stale-session';
+
+    return cancelled?.() ? 'cancelled' : 'ready';
+  };
+
   /** @returns `ok` for an overtaken result, so a failure cannot trigger a hydration retry. */
   const settleChain = async (
     blockchain: string,
     result: Result<BlockchainBalances, TaskError>,
-    { isTargeted = false, onApplied, overtaken = false }: ChainSettlementOptions = {},
+    { cancelled, isTargeted = false, onApplied, overtaken = false }: ChainSettlementOptions = {},
   ): Promise<Result<void, TaskError>> => {
     const evaluateDecision = (): ChainResultDecision => decideChainResult({
       failed: isErr(result),
@@ -127,20 +151,17 @@ export function useChainSettlement(): UseChainSettlementReturn {
       return settleFailure(blockchain, result.error, decision);
 
     if (decision === ChainResultDecision.APPLY) {
-      const assetIds = collectBalanceAssetIds(result.value);
       // Warm collection mappings before writing so grouped rows render collapsed on the first frame.
-      if (assetIds.length > 0) {
-        const isSameSession = captureSession();
-        await ensureCollectionInfo(assetIds);
+      const warmState = await warmCollectionInfo(result.value, cancelled);
+      if (warmState === 'stale-session')
+        return ok(undefined);
+      if (warmState === 'cancelled')
+        return err(Cancelled({ message: t('actions.balances.blockchain.cancelled') }));
 
-        if (!isSameSession())
-          return ok(undefined);
-
-        decision = evaluateDecision();
-        if (decision === ChainResultDecision.DROP_OVERTAKEN) {
-          logger.debug(`dropped a balance result for ${blockchain}: a network result overtook it`);
-          return ok(undefined);
-        }
+      decision = evaluateDecision();
+      if (decision === ChainResultDecision.DROP_OVERTAKEN) {
+        logger.debug(`dropped a balance result for ${blockchain}: a network result overtook it`);
+        return ok(undefined);
       }
     }
 

@@ -33,6 +33,7 @@ vi.mock('@/modules/core/tasks/use-task-handler', async (importOriginal) => {
   return {
     ...actual,
     useTaskHandler: vi.fn(() => ({
+      cancelTaskById: vi.fn(async () => undefined),
       runTask: async (taskFn: () => Promise<unknown>, ...rest: unknown[]): Promise<unknown> => {
         await taskFn();
         return runTaskMock(taskFn, ...rest);
@@ -224,6 +225,38 @@ describe('useExchanges', () => {
       await exchanges.fetchExchangeBalances({ ignoreCache: true, location: 'kraken' });
 
       expect(notifyError).not.toHaveBeenCalled();
+    });
+
+    it('should not write balances or record completion when cancelled while awaiting collection info', async () => {
+      let resolveMappings: () => void = () => {};
+      ensureCollectionInfo.mockReturnValueOnce(new Promise<void>((resolve) => {
+        resolveMappings = resolve;
+      }));
+      runTaskMock.mockResolvedValueOnce(ok({
+        perAccount: { kraken: { 'key-main': { BTC: { amount: '1', value: '50000' } } } },
+        totals: { kraken: { BTC: { amount: '1', value: '50000' } } },
+      }));
+
+      const orchestrator = useTaskOrchestrator();
+      const parts = exchangeBalancesActivity.partsOf({ location: 'kraken' });
+      orchestrator.invalidate(exchangeBalancesActivity.kind, ...parts);
+      const id = exchangeBalancesActivity.id({ location: 'kraken' });
+      const fetchPromise = exchanges.fetchExchangeBalances({ ignoreCache: true, location: 'kraken' });
+
+      await vi.waitFor(() => {
+        expect(ensureCollectionInfo).toHaveBeenCalledWith(new Set(['BTC']));
+      });
+
+      orchestrator.cancel(id);
+      resolveMappings();
+      await fetchPromise;
+      await flushPromises();
+
+      expect(get(storeToRefs(store).exchangeBalances).kraken).toBeUndefined();
+      expect(store.exchangeAccountBalances.kraken).toBeUndefined();
+      const activity = get(orchestrator.activities).find(({ id: activityId }) => activityId === id);
+      expect(activity?.status).toBe(ActivityStatus.CANCELLED);
+      expect(orchestrator.statusOf(exchangeBalancesActivity.kind, ...parts).everCompleted).toBe(false);
     });
   });
 
