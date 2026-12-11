@@ -6,6 +6,7 @@ import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { type ComputedRef, type Ref, shallowRef, watch, type WritableComputedRef } from 'vue';
 import { type IgnoredAssetsHandlingType, isIgnoredAssetsHandling } from '@/modules/assets/types';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { useNftBalances } from '@/modules/balances/nft/use-nft-balances';
 import { useNftColumns } from '@/modules/balances/non-fungible/use-nft-columns';
 import { calculatePercentage } from '@/modules/core/common/data/calculation';
@@ -51,6 +52,7 @@ export function useNftData(options: UseNftDataOptions = {}): UseNftDataReturn {
   const { dashboard = false } = options;
 
   const { fetchNonFungibleBalances, refreshNonFungibleBalances } = useNftBalances();
+  const { valuationExcludedNfts } = storeToRefs(useAssetsStore());
   const currencySymbol = useSetting('currencySymbol');
 
   const modelIgnoredAssetsHandling = shallowRef<IgnoredAssetsHandlingType>('exclude');
@@ -105,6 +107,8 @@ export function useNftData(options: UseNftDataOptions = {}): UseNftDataReturn {
   }
 
   const cols = useNftColumns(dashboard);
+
+  watch(valuationExcludedNfts, fetchData);
 
   useRememberTableSorting<NonFungibleBalance>(TableId.NON_FUNGIBLE_BALANCES, sort, cols);
 

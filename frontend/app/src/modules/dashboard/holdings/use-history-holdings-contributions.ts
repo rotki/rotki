@@ -1,11 +1,9 @@
 import type { HistoricalBalanceEntry } from '@/modules/history/balances/types';
-import { type BigNumber, NoPrice, Zero } from '@rotki/common';
+import { type BigNumber, Zero } from '@rotki/common';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef } from 'vue';
-import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
-import { useAssetsStore } from '@/modules/assets/use-assets-store';
-import { useResolveAssetIdentifier } from '@/modules/assets/use-resolve-asset-identifier';
+import { isListedAsset } from '@/modules/balances/aggregation/core/merge';
 import { useAggregationContext } from '@/modules/balances/aggregation/use-aggregation-context';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
 import { useHistoricalBalanceSource } from '@/modules/balances/use-historical-balance-source';
@@ -21,14 +19,12 @@ import { type HoldingsInputs, useHoldingsContributions } from '@/modules/dashboa
 
 /** Chain and exchange contributions from the visible history buckets, one per chain or exchange location. */
 function useDerivedContributions(): ComputedRef<SourceContribution[]> {
-  const { visibleEntries: entries } = useHistoricalBalanceSource(useAggregationContext());
-  const { isAssetExcludedFromValuation, isAssetHiddenFromBalances } = useAssetsStore();
-  const { getAssetPrice } = usePriceUtils();
-  const resolveIdentifier = useResolveAssetIdentifier();
+  const context = useAggregationContext();
+  const { visibleEntries: entries } = useHistoricalBalanceSource(context);
   const { matchChain } = useSupportedChains();
 
   function valueOf(entry: HistoricalBalanceEntry): BigNumber {
-    const price = getAssetPrice(resolveIdentifier(entry.asset), NoPrice);
+    const price = context.priceOf(context.resolveIdentifier(entry.asset));
     return price.gt(0) ? entry.amount.multipliedBy(price) : Zero;
   }
 
@@ -36,7 +32,7 @@ function useDerivedContributions(): ComputedRef<SourceContribution[]> {
     const byChain = new Map<string, BigNumber>();
     const byLocation = new Map<string, BigNumber>();
     for (const entry of get(entries)) {
-      if (isAssetExcludedFromValuation(entry.asset) || isAssetHiddenFromBalances(resolveIdentifier(entry.asset)))
+      if (!isListedAsset(entry.asset, context))
         continue;
 
       const chain = matchChain(entry.location) ?? (entry.location === TRADE_LOCATION_BLOCKCHAIN ? TRADE_LOCATION_BLOCKCHAIN : undefined);

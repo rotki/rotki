@@ -48,7 +48,7 @@ export function useBlockchainAccountData(): UseBlockchainAccountDataReturn {
   const { getAddressName } = useAddressNameResolution();
   const { getChainAccountType, getNativeAsset } = useSupportedChains();
   const { isAssetExcludedFromValuation: isAssetExcluded, isAssetHiddenFromBalances: isAssetHidden } = useAssetsStore();
-  const resolveIdentifier = useResolveAssetIdentifier();
+  const resolveIdentifier = useResolveAssetIdentifier(asset => !isAssetExcluded(asset));
 
   const assetPorts: AccountAssetPorts = { isAssetExcluded, isAssetHidden, resolveIdentifier };
   const groupPorts: AccountGroupPorts = { accountType: getChainAccountType, isAssetHidden, nativeAssetOf: getNativeAsset };

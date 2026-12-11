@@ -30,8 +30,11 @@ export function mergeSources(
 
   for (const source of sources) {
     for (const [asset, protocols] of Object.entries(source)) {
+      if (context.isAssetExcluded(asset))
+        continue;
+
       const identifier = context.resolveIdentifier(asset);
-      if (hideIgnored && (context.isAssetExcluded(asset) || context.isAssetHidden(identifier)))
+      if (hideIgnored && context.isAssetHidden(identifier))
         continue;
 
       const assetEntries = merged[identifier] ??= {};

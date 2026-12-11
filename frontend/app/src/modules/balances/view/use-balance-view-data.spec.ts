@@ -1,9 +1,12 @@
 import { bigNumberify, Zero } from '@rotki/common';
 import { createTestManualBalance } from '@test/utils/create-data';
-import { get } from '@vueuse/core';
-import { createPinia, setActivePinia } from 'pinia';
+import { withSetup } from '@test/utils/with-setup';
+import { get, set } from '@vueuse/shared';
+import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, type Ref, ref } from 'vue';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
+import { useCollectionMappingStore } from '@/modules/assets/use-collection-mapping-store';
 import { BalanceType } from '@/modules/balances/types/balances';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
 import { useHistoricalSnapshotStore } from '@/modules/balances/use-historical-snapshot-store';
@@ -28,12 +31,6 @@ vi.mock('@/modules/assets/use-asset-info-cache', () => ({
 vi.mock('@/modules/assets/prices/use-price-utils', () => ({
   usePriceUtils: (): object => ({ getAssetPrice: (asset: string) => (asset === 'ETH' ? bigNumberify('2000') : bigNumberify('1')) }),
 }));
-vi.mock('@/modules/assets/use-assets-store', () => ({
-  useAssetsStore: (): object => ({ assetCollections: ref({}), assets: ref({}), ignoredAssets: ref([]), isAssetIgnored: (): boolean => false }),
-}));
-vi.mock('@/modules/assets/use-resolve-asset-identifier', () => ({
-  useResolveAssetIdentifier: () => (asset: string): string => asset,
-}));
 vi.mock('@/modules/assets/amount-display/use-usd-value-threshold', () => ({
   useValueThreshold: (): Ref<string | undefined> => h.threshold,
 }));
@@ -41,7 +38,7 @@ vi.mock('@/modules/core/common/use-supported-chains', () => ({
   useSupportedChains: (): object => ({ matchChain: (location: string): string | undefined => (location === 'ethereum' ? 'eth' : undefined) }),
 }));
 vi.mock('@/modules/settings/use-setting', () => ({
-  useSetting: (): Ref<boolean> => ref<boolean>(false),
+  useSetting: (setting: string): Ref<boolean> => ref<boolean>(setting === 'treatEth2AsEth'),
 }));
 vi.mock('@/modules/statistics/use-statistics-store', () => ({
   useStatisticsStore: (): object => ({ nftValue: ref(Zero), totalNetWorth: ref(bigNumberify('10000')) }),
@@ -86,7 +83,7 @@ function seedPortfolio(historyDebtAmount = '22060.97'): void {
 }
 
 function viewData(history: boolean): ReturnType<typeof useBalanceViewData> {
-  return useBalanceViewData(computed<boolean>(() => history));
+  return withSetup(() => useBalanceViewData(computed<boolean>(() => history))).result;
 }
 
 describe('useBalanceViewData debt token liability routing', () => {
@@ -174,5 +171,29 @@ describe('useBalanceViewData debt token liability routing', () => {
     expect(daiComparison?.history.toFixed(2)).toBe('1000.00');
     expect(daiComparison?.delta.isZero()).toBe(true);
     expect(get(data.netWorth).toFixed(2)).toBe('31000.00');
+  });
+
+  it('should keep history-derived ETH2 visible and valued when only ETH is excluded', () => {
+    setSnapshot([
+      { amount: '2', asset: 'ETH', isLiability: false },
+      { amount: '5', asset: 'ETH2', isLiability: false },
+    ]);
+    set(storeToRefs(useAssetsStore()).valuationExcludedAssets, ['ETH']);
+
+    const data = viewData(true);
+    expect(get(data.balances).map(({ asset, value }) => [asset, value.toFixed()])).toEqual([['ETH2', '5']]);
+    expect(get(data.netWorth).toFixed()).toBe('5');
+  });
+
+  it('should show the held collection members when the main asset is excluded', () => {
+    const { assetToCollection, collectionMainAsset } = storeToRefs(useCollectionMappingStore());
+    set(assetToCollection, { ETH: '1', WETH: '1' });
+    set(collectionMainAsset, { 1: 'ETH' });
+    setSnapshot([{ amount: '2', asset: 'WETH', isLiability: false }]);
+    const data = viewData(true);
+
+    expect(get(data.balances).map(({ asset }) => asset)).toEqual(['ETH']);
+    set(storeToRefs(useAssetsStore()).valuationExcludedAssets, ['ETH']);
+    expect(get(data.balances).map(({ asset }) => asset)).toEqual(['WETH']);
   });
 });

@@ -195,7 +195,7 @@ class BitcoinCommonManager(ChainManagerWithTransactions[BTCAddress]):
         May raise RemoteError if the query fails.
         """
         balances = {}
-        btc_price = Inquirer.find_main_currency_price(self.asset)
+        btc_price = Inquirer.find_holding_price(self.asset)
         for account, balance in self._query(
                 action=BtcQueryAction.BALANCES,
                 accounts=addresses,

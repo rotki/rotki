@@ -30,8 +30,8 @@ describe('mergeSources', () => {
     expect(mergeSources([onChain], context, false)).toHaveProperty('SPAM');
   });
 
-  it('should leave out a held identifier excluded from valuation before merging it into another', () => {
-    const merged = mergeSources([onChain, exchange], { ...context, isAssetExcluded: identifier => identifier === 'ETH2' }, true);
+  it('should leave out a valuation exclusion before merging aliases even when ignored assets are shown', () => {
+    const merged = mergeSources([onChain, exchange], { ...context, isAssetExcluded: identifier => identifier === 'ETH2' }, false);
     expect(merged.ETH['eth2-staking'].amount.toFixed()).toBe('3');
     expect(merged.ETH.kraken.amount.toFixed()).toBe('2');
   });

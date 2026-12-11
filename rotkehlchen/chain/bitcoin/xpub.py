@@ -263,7 +263,7 @@ class XpubManager:
         # only mutate the shared balances/totals under it: sibling chain balance
         # query tasks iterate them concurrently during a full refresh
         is_btc = xpub_data.blockchain == SupportedBlockchain.BITCOIN
-        asset_price = Inquirer.find_main_currency_price(A_BTC if is_btc else A_BCH)
+        asset_price = Inquirer.find_holding_price(A_BTC if is_btc else A_BCH)
         with self.chains_aggregator.balances_lock:
             balances = self.chains_aggregator.balances.btc if is_btc else self.chains_aggregator.balances.bch  # noqa: E501
             for entry in derived_addresses_data:

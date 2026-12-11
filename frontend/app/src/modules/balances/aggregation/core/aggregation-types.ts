@@ -36,7 +36,7 @@ export interface AggregationContext {
 }
 
 export interface SummaryOptions {
-  /** Leave the hidden assets out, see {@link AggregationContext.isAssetHidden}. Defaults to true. */
+  /** Leave ignored assets out. Defaults to true. Valuation exclusions always apply. */
   readonly hideIgnored?: boolean;
   /** Fold the members of a collection into one row. Defaults to true. */
   readonly groupCollections?: boolean;

@@ -197,7 +197,7 @@ class ProtocolWithBalance(abc.ABC):
         if len(amounts) == 0:
             return
 
-        prices = Inquirer.find_main_currency_prices(list({asset for _, asset, _ in amounts}))
+        prices = Inquirer.find_holding_prices(list({asset for _, asset, _ in amounts}))
         for address, asset, amount in amounts:
             sheet = balances[address].assets if category == 'assets' else balances[address].liabilities  # noqa: E501
             sheet[asset][self.counterparty] += Balance(

@@ -20,7 +20,6 @@ from rotkehlchen.chain.manager import (
 )
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ZERO
 from rotkehlchen.db.history_events import DBHistoryEvents
-from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.misc import EthSyncError, InputError, RemoteError
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.history.data_issues.observations import (
@@ -223,10 +222,7 @@ class EvmManager(
                         source=ObservationSource.BALANCE_QUERY,
                     )
 
-        native_token_price = Inquirer.find_price(
-            from_asset=native_token,
-            to_asset=CachedSettings().main_currency,
-        )
+        native_token_price = Inquirer.find_holding_price(native_token)
         for account, balance in native_balances.items():
             if balance != ZERO:  # accounts (e.g. multisigs) can have zero balances
                 chain_balances[account].assets[native_token][DEFAULT_BALANCE_LABEL] = Balance(

@@ -102,7 +102,7 @@ class AvalancheManager(ChainManager[ChecksumEvmAddress], ChainWithEoA):
         May raise RemoteError if no nodes are available or the balances request fails.
         """
         balances: dict[ChecksumEvmAddress, BalanceSheet] = {}
-        avax_price = Inquirer.find_main_currency_price(A_AVAX)
+        avax_price = Inquirer.find_holding_price(A_AVAX)
         for account in addresses:
             balances[account] = BalanceSheet()
             balances[account].assets[A_AVAX][DEFAULT_BALANCE_LABEL] = Balance(

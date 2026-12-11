@@ -3,11 +3,12 @@ import { get } from '@vueuse/shared';
 import { CUSTOM_ASSET } from '@/modules/assets/types';
 import { useSetting } from '@/modules/settings/use-setting';
 
-export function useResolveAssetIdentifier(): (identifier: string) => string {
+/** Resolves an asset alias when the destination is available to the caller. */
+export function useResolveAssetIdentifier(canResolveTo: (identifier: string) => boolean = () => true): (identifier: string) => string {
   const treatEth2AsEth = useSetting('treatEth2AsEth');
 
   return (identifier: string): string => {
-    if (get(treatEth2AsEth) && identifier === 'ETH2')
+    if (identifier === 'ETH2' && get(treatEth2AsEth) && canResolveTo('ETH'))
       return 'ETH';
 
     return identifier;

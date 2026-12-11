@@ -262,7 +262,7 @@ class Gate(ExchangeInterface, ExchangeWithRegion, SignatureGeneratorMixin):
                 continue
 
             try:
-                price = Inquirer.find_main_currency_price(asset)
+                price = Inquirer.find_holding_price(asset)
             except RemoteError as e:
                 self.add_classified_error(
                     f'Error processing Gate balance entry due to inability to '

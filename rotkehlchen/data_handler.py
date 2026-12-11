@@ -6,6 +6,7 @@ import tempfile
 import zlib
 from compression import zstd
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from threading import Lock
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 from sqlcipher3 import dbapi2 as sqlcipher  # pylint: disable=no-name-in-module
@@ -74,6 +75,7 @@ class DataHandler:
         self.username = 'no_user'
         self.msg_aggregator = msg_aggregator
         self.sql_vm_instructions_cb = sql_vm_instructions_cb
+        self._valuation_exclusions_lock = Lock()
 
     def _get_user_data_dir(self, username: str) -> Path:
         """Return the user's directory after ensuring the name is one safe path component.
@@ -274,7 +276,7 @@ class DataHandler:
 
     def load_valuation_excluded_assets(self) -> None:
         """Makes the Inquirer skip current prices of the assets the user excluded from valuation"""
-        with self.db.conn.read_ctx() as cursor:
+        with self._valuation_exclusions_lock, self.db.conn.read_ctx() as cursor:
             Inquirer.valuation_excluded_ids = frozenset(self.db.get_valuation_excluded_asset_ids(cursor))  # noqa: E501
 
     def modify_valuation_excluded_assets(
@@ -285,22 +287,27 @@ class DataHandler:
         """Excludes the given assets from current valuation or includes them again.
 
         Identifiers rather than assets, so that an exclusion of a since deleted asset can still be
-        removed. Their cached current prices are dropped either way, so a newly included asset is
-        priced afresh. Returns the identifiers that changed and the ones already in the requested
-        state.
+        removed. Returns the identifiers that changed and the ones already in the requested state.
         """
-        with self.db.conn.read_ctx() as cursor:
-            excluded_ids = self.db.get_valuation_excluded_asset_ids(cursor)
-        if len(changed := {x for x in asset_ids if (x in excluded_ids) is not exclude}) != 0:
-            with self.db.user_write() as write_cursor:
-                if exclude:
-                    self.db.add_valuation_excluded_assets(write_cursor, changed)
-                else:
-                    self.db.remove_valuation_excluded_assets(write_cursor, changed)
-            self.load_valuation_excluded_assets()
-            Inquirer.remove_cache_prices_for_asset(assets_to_invalidate={Asset(x) for x in changed})  # noqa: E501
+        with self._valuation_exclusions_lock:
+            with self.db.conn.read_ctx() as cursor:
+                excluded_ids = self.db.get_valuation_excluded_asset_ids(cursor)
 
-        return changed, set(asset_ids) - changed
+            requested = set(asset_ids)
+            changed = requested - excluded_ids if exclude else requested & excluded_ids
+            if changed:
+                with self.db.user_write() as write_cursor:
+                    if exclude:
+                        self.db.add_valuation_excluded_assets(write_cursor, changed)
+                    else:
+                        self.db.remove_valuation_excluded_assets(write_cursor, changed)
+                if not exclude:
+                    Inquirer.remove_cache_prices_for_asset(assets_to_invalidate={Asset(x) for x in changed})  # noqa: E501
+                Inquirer.valuation_excluded_ids = frozenset(
+                    excluded_ids | changed if exclude else excluded_ids - changed,
+                )
+
+        return changed, requested - changed
 
     def get_users(self) -> dict[str, str]:
         """Returns a dict with all users in the system.

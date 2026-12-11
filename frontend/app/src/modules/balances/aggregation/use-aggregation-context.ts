@@ -16,13 +16,16 @@ export function useAggregationContext(): AggregationContext {
   const { isAssetExcludedFromValuation, isAssetHiddenFromBalances } = useAssetsStore();
   const { getAssetPrice } = usePriceUtils();
   const { getCollectionId, getCollectionMainAsset } = useCollectionInfo();
-  const resolveIdentifier = useResolveAssetIdentifier();
+  const resolveIdentifier = useResolveAssetIdentifier(asset => !isAssetExcludedFromValuation(asset));
 
   return {
     collectionOf: getCollectionId,
     isAssetExcluded: isAssetExcludedFromValuation,
     isAssetHidden: isAssetHiddenFromBalances,
-    mainAssetOf: getCollectionMainAsset,
+    mainAssetOf: (collection): string | undefined => {
+      const mainAsset = getCollectionMainAsset(collection);
+      return mainAsset !== undefined && !isAssetExcludedFromValuation(mainAsset) ? mainAsset : undefined;
+    },
     priceOf: asset => getAssetPrice(asset, NoPrice),
     resolveIdentifier,
   };

@@ -600,6 +600,45 @@ def test_query_all_balances_warms_price_cache(rotkehlchen_api_server: APIServer)
     assert set(price_mock.call_args_list[0].args[0]) == {A_ETH, A_LUSD}
 
 
+def test_query_all_balances_applies_exclusion_to_cached_balances(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    exchange = create_test_coinbase(database=rotki.data.db, msg_aggregator=rotki.msg_aggregator)
+    rotki.exchange_manager.connected_exchanges[LOCATION_COINBASE].append(exchange)
+    eth = A_ETH.resolve_to_asset_with_oracles()
+    cached = {eth: Balance(amount=FVal(2), value=FVal(20))}
+    assert_proper_response(requests.put(
+        api_url_for(rotkehlchen_api_server, 'valuationexcludedassetsresource'),
+        json={'assets': [A_ETH.identifier]},
+    ))
+    with rotki.data.db.user_write() as cursor:
+        cursor.execute('INSERT OR IGNORE INTO assets(identifier) VALUES (?)', (A_ETH.identifier,))
+        cursor.execute(
+            'INSERT INTO timed_balances(category, timestamp, currency, amount, usd_value) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (BalanceType.ASSET.serialize_for_db(), 1, A_ETH.identifier, '2', '20'),
+        )
+
+    with (
+        patch.object(exchange, 'query_balances', return_value=ExchangeQueryBalances(cached, '')),
+        patch.object(Inquirer, 'find_main_currency_prices') as price_mock,
+    ):
+        result = rotki.query_balances(requested_save_data=True, timestamp=Timestamp(2))
+
+    price_mock.assert_not_called()
+    assert result['assets'][A_ETH]['amount'] == FVal(2)
+    assert result['assets'][A_ETH]['value'] == ZERO
+    assert result['location'][str(LOCATION_COINBASE)]['value'] == ZERO
+    assert result['net_value'] == ZERO
+    assert cached[eth].value == FVal(20)
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT timestamp, usd_value FROM timed_balances WHERE currency=? ORDER BY timestamp',
+            (A_ETH.identifier,),
+        ).fetchall() == [(1, '20'), (2, '0')]
+
+
 @pytest.mark.parametrize('should_mock_price_queries', [False])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 def test_query_all_balances_saves_snapshot_when_fiat_apis_are_down(

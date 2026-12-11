@@ -119,7 +119,7 @@ class JupiterLendBalances:
         if len(token_assets) == 0:
             return {}
 
-        token_prices = Inquirer.find_main_currency_prices(list(token_assets.values()))
+        token_prices = Inquirer.find_holding_prices(list(token_assets.values()))
         for address, reserve_data in address_positions.items():
             for token_address, collateral_amount, debt_amount in reserve_data:
                 if (token := token_assets.get(token_address)) is None:

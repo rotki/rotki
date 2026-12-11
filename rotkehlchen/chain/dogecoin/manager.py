@@ -107,7 +107,7 @@ class DogecoinManager(ChainManager[BTCAddress]):
         May raise:
         - RemoteError if no API could answer for all of the addresses.
         """
-        price = Inquirer.find_main_currency_price(self.asset)
+        price = Inquirer.find_holding_price(self.asset)
         balances: dict[BTCAddress, BalanceSheet] = {}
         for address, amount in self._query_amounts(addresses).items():
             balances[address] = BalanceSheet()

@@ -161,6 +161,15 @@ def test_sorting_nfts(blockchain: ChainsAggregator):
     assert balances[0]['id'] == '_nft_0xfd9d8036f899ed5a9fd8cac7968e5f24d3db2a64_1_0xc37b40ABdB939635068d3c5f13E7faF686F03B65'  # gashawk with higher price first # noqa: E501
     assert balances[1]['id'] == '_nft_0x57f1887a8bf19b14fc0df6fd9b2acc9af147ea85_26612040215479394739615825115912800930061094786769410446114278812336794170041'  # noqa: E501
 
+    with blockchain.database.user_write() as write_cursor:
+        blockchain.database.add_valuation_excluded_assets(write_cursor, [balances[0]['id']])
+
+    assert nft_module is not None
+    result = nft_module.get_db_nft_balances(filter_query=NFTFilterQuery.make(limit=1))
+    assert [entry['id'] for entry in result['entries']] == [balances[1]['id']]
+    assert result['entries_found'] == 1
+    assert result['total_value'] == balances[1]['price']
+
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('ethereum_accounts', [['0xA2a6D337e042009EbAC0f0c398Fef08Dc1074f19']])

@@ -2,6 +2,7 @@ import { get, set } from '@vueuse/shared';
 import { acceptHMRUpdate, defineStore } from 'pinia';
 import { computed, type ComputedRef, type MaybeRefOrGetter, ref, shallowRef, toValue, watch } from 'vue';
 import { useAssetIconApi } from '@/modules/assets/api/use-asset-icon-api';
+import { isNft } from '@/modules/assets/nft-utils';
 import { isBlockchain } from '@/modules/core/common/chains';
 
 interface CachedAssetResult {
@@ -33,6 +34,10 @@ export const useAssetsStore = defineStore('assets', () => {
 
   /** The assets excluded from current valuation as a set, for the same reason as {@link ignoredAssetSet}. */
   const valuationExcludedAssetSet = computed<Set<string>>(() => new Set(get(valuationExcludedAssets)));
+  const valuationExcludedNfts = computed<string[]>((previous) => {
+    const nfts = get(valuationExcludedAssets).filter(isNft);
+    return previous?.length === nfts.length && nfts.every((asset, index) => previous[index] === asset) ? previous : nfts;
+  });
 
   function isAssetIgnored(asset: string): boolean {
     return get(ignoredAssetSet).has(asset);
@@ -105,6 +110,7 @@ export const useAssetsStore = defineStore('assets', () => {
     useIsAssetIgnored,
     useIsAssetWhitelisted,
     valuationExcludedAssets,
+    valuationExcludedNfts,
     whitelistedAssets,
   };
 });

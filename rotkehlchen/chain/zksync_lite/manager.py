@@ -852,7 +852,7 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
                     all_claimed = False
                     asset, amount = entries[idx][1], entries[idx][2]
                     try:
-                        price = Inquirer.find_main_currency_price(asset)
+                        price = Inquirer.find_holding_price(asset)
                     except RemoteError as e:
                         log.error(
                             'Error processing zksync lite balance entry due to inability to '
