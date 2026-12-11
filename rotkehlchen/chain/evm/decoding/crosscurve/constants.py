@@ -23,3 +23,10 @@ CROSSCURVE_RELAYER: Final = string_to_evm_address('0xEce9CF6A8F2768A3b8b65060925
 CROSSCHAIN_SWAP_INITIATED: Final = b'\xbfj\xfb\xaf\xfb;\x95[\xeb\xbfCC\x0b\xbf\x8e\xec\xb8\xd3O\xf8o)?Y"\x03\xab^\xd7\x9cRh'  # noqa: E501
 # Emitted by CROSSCURVE_RELAYER on the destination chain when a bridge swap is completed.
 CROSSCHAIN_SWAP_COMPLETED: Final = b'K[/\xd6\xaa&s\x9a-\xeaR\xc4\x1dR\xe1\xbf\xd7J2\x88\xc6\x04\xa27\xc5\x1b\xdf\xbd\xd3y\x90\x06'  # noqa: E501
+
+# UnifiedRouterV2.start(string[],bytes[],(uint256,uint256,uint8,bytes32,bytes32))
+CROSSCURVE_START_SELECTOR: Final = b'\xbag}\xb7'
+# Operations whose ABI-encoded params follow SynthParams (word 4 is uint64 chainIdTo)
+CROSSCURVE_CROSSCHAIN_OPS: Final = frozenset(('LM', 'BU', 'BM'))
+# Operations whose ABI-encoded params carry the recipient address `to` at word 3
+CROSSCURVE_DELIVERY_OPS: Final = frozenset(('S', 'A', 'R', 'W', 'Uw', 'LM', 'BU', 'BM'))

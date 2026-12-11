@@ -90,7 +90,12 @@ def test_crosscurve_bridge_send(
             notes=f'Bridge {bridge_amount} USDC via CrossCurve',
             counterparty=CPT_CROSSCURVE,
             address=string_to_evm_address('0x0ECD8bfdABd6005c9F325f222E1f6427E4db39e1'),
-            extra_data={'bridge': {'from_chain': 10, 'from_address': user_address}},
+            extra_data={'bridge': {
+                'from_chain': 10,
+                'to_chain': 100,
+                'from_address': user_address,
+                'to_address': user_address,
+            }},
         ),
     ]
 
@@ -138,7 +143,12 @@ def test_crosscurve_bridge_send_arbitrum(arbitrum_one_inquirer: ArbitrumOneInqui
             notes=f'Bridge {bridge_amount} USDC via CrossCurve',
             counterparty=CPT_CROSSCURVE,
             address=string_to_evm_address('0xaB54E380B074E537e2E965BF816d00EcB22F5133'),
-            extra_data={'bridge': {'from_chain': 42161, 'from_address': user_address}},
+            extra_data={'bridge': {
+                'from_chain': 42161,
+                'to_chain': 100,
+                'from_address': user_address,
+                'to_address': user_address,
+            }},
         ),
     ]
 
