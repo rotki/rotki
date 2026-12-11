@@ -1,3 +1,4 @@
+import type { GoogleCalendarUnresolvedLegacyEvent } from '@/modules/settings/types/google-calendar';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,12 +24,14 @@ vi.mock('@/modules/shell/app/use-backend-messages', () => ({
 const handleOAuthCallback = vi.fn();
 
 const calendarApi = {
+  adoptLegacyEvent: vi.fn(async () => Promise.resolve()),
   cancelAuthorization: vi.fn(),
   cancelTokenInput: vi.fn(),
   checkStatus: vi.fn(async () => Promise.resolve()),
   connect: vi.fn(async () => Promise.resolve()),
   connectedUserEmail: ref<string>(''),
   disconnect: vi.fn(async () => Promise.resolve()),
+  dismissLegacyEvent: vi.fn(async () => Promise.resolve()),
   failure: ref<string>(),
   handleOAuthCallback,
   isAuthorizing: ref<boolean>(false),
@@ -39,6 +42,7 @@ const calendarApi = {
   showTokenInput: ref<boolean>(false),
   submitManualToken: vi.fn(async () => Promise.resolve()),
   sync: vi.fn(async () => Promise.resolve()),
+  unresolvedLegacyEvents: ref<GoogleCalendarUnresolvedLegacyEvent[]>([]),
 };
 
 vi.mock('@/modules/calendar/use-google-calendar-integration', () => ({
@@ -59,6 +63,7 @@ describe('googleCalendarIntegration', () => {
     set(calendarApi.modelManualToken, '');
     set(calendarApi.modelManualRefreshToken, '');
     set(calendarApi.failure, undefined);
+    set(calendarApi.unresolvedLegacyEvents, []);
     wrapper = mount(GoogleCalendarIntegration);
   });
 
@@ -172,6 +177,31 @@ describe('googleCalendarIntegration', () => {
       await nextTick();
 
       expect(wrapper.find('[data-testid=google-calendar-sync]').attributes('disabled')).toBeDefined();
+    });
+
+    it('should render pending legacy matches and forward adopt and dismiss actions', async () => {
+      set(calendarApi.unresolvedLegacyEvents, [{
+        candidates: [{
+          description: 'Old synced notes',
+          etag: '"etag-g-1"',
+          googleEventId: 'legacy_g_1',
+          location: 'Room A',
+          start: '2026-04-15T12:00:00+00:00',
+          summary: 'ENS Renewal',
+        }],
+        entryDescription: 'Updated local notes',
+        entryName: 'ENS Renewal',
+        start: '2026-04-15T12:00:00+00:00',
+        syncId: 'sync_1',
+      }]);
+      await nextTick();
+
+      expect(wrapper.find('[data-testid=google-calendar-legacy-matches]').exists()).toBe(true);
+      await wrapper.find('[data-testid=google-calendar-adopt-legacy]').trigger('click');
+      await wrapper.find('[data-testid=google-calendar-dismiss-legacy]').trigger('click');
+
+      expect(calendarApi.adoptLegacyEvent).toHaveBeenCalledWith('sync_1', 'legacy_g_1', '"etag-g-1"');
+      expect(calendarApi.dismissLegacyEvent).toHaveBeenCalledWith('sync_1');
     });
   });
 

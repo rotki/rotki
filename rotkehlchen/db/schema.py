@@ -700,6 +700,7 @@ CREATE TABLE IF NOT EXISTS calendar (
     blockchain TEXT,
     color TEXT,
     auto_delete INTEGER NOT NULL CHECK (auto_delete IN (0, 1)),
+    sync_id TEXT,
     FOREIGN KEY(blockchain, address) REFERENCES blockchain_accounts(blockchain, account) ON DELETE CASCADE,
     UNIQUE(name, address, blockchain)
 );
@@ -1178,6 +1179,7 @@ CREATE INDEX IF NOT EXISTS idx_data_issues_kind_state ON data_issues(kind, state
 CREATE INDEX IF NOT EXISTS idx_data_issues_location_label_asset ON data_issues(location, location_label, asset);
 CREATE UNIQUE INDEX IF NOT EXISTS unique_data_issues_event_scope ON data_issues(kind, location, location_label, protocol, asset, event_identifier) WHERE event_identifier IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS unique_data_issues_bucket_scope ON data_issues(kind, location, location_label, protocol, asset) WHERE event_identifier IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_sync_id ON calendar(sync_id);
 """  # noqa: E501
 
 DB_SCRIPT_CREATE_TABLES = f"""

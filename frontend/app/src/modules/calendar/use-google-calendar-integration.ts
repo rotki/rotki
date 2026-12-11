@@ -1,7 +1,12 @@
 import type { OAuthResult } from '@shared/ipc';
+import type {
+  GoogleCalendarSyncOptions,
+  GoogleCalendarSyncResult,
+  GoogleCalendarUnresolvedLegacyEvent,
+} from '@/modules/settings/types/google-calendar';
 import { NotificationKind, Severity } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
-import { readonly, type Ref, shallowRef } from 'vue';
+import { computed, readonly, type Ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useFailureMessage } from '@/modules/core/api/use-failure-message';
 import { logger } from '@/modules/core/common/logging/logging';
@@ -25,6 +30,8 @@ interface UseGoogleCalendarIntegrationReturn {
    * field while the token form is open, otherwise in the card. Cleared when the next one starts.
    */
   failure: Readonly<Ref<string | undefined>>;
+  /** Legacy Google Calendar events matching rotki entries that require user confirmation. */
+  unresolvedLegacyEvents: Readonly<Ref<readonly GoogleCalendarUnresolvedLegacyEvent[]>>;
   checkStatus: () => Promise<void>;
   connect: () => Promise<void>;
   cancelAuthorization: () => void;
@@ -33,6 +40,8 @@ interface UseGoogleCalendarIntegrationReturn {
   submitManualToken: () => Promise<void>;
   cancelTokenInput: () => void;
   sync: () => Promise<void>;
+  adoptLegacyEvent: (syncId: string, googleEventId: string, etag: string) => Promise<void>;
+  dismissLegacyEvent: (syncId: string) => Promise<void>;
   disconnect: () => Promise<void>;
 }
 
@@ -60,6 +69,8 @@ export function useGoogleCalendarIntegration(): UseGoogleCalendarIntegrationRetu
   const modelManualToken = shallowRef<string>('');
   const modelManualRefreshToken = shallowRef<string>('');
   const failure = shallowRef<string>();
+  const unresolvedLegacyEvents = shallowRef<GoogleCalendarUnresolvedLegacyEvent[]>([]);
+  const pendingCalendarId = shallowRef<string>('');
   const failureMessage = useFailureMessage();
 
   /** Keeps why an action failed, for the card to name, and logs it. */
@@ -178,24 +189,49 @@ export function useGoogleCalendarIntegration(): UseGoogleCalendarIntegrationRetu
     set(showTokenInput, false);
   }
 
-  async function sync(): Promise<void> {
+  function reportSyncOutcome(result: GoogleCalendarSyncResult): void {
+    const pending = result.unresolvedLegacyEvents ?? [];
+    set(unresolvedLegacyEvents, pending);
+    set(pendingCalendarId, pending.length > 0 ? result.calendarId : '');
+
+    if (result.errors?.length)
+      set(failure, result.errors.join('\n'));
+
+    if (pending.length > 0) {
+      notify({
+        message: t('external_services.google_calendar.legacy_matches_pending', {
+          count: pending.length,
+        }),
+        kind: NotificationKind.RESULT,
+        severity: Severity.WARNING,
+        title: t('external_services.google_calendar.legacy_matches_title'),
+      });
+      return;
+    }
+
+    if (result.errors?.length)
+      return;
+
+    notify({
+      message: result.eventsProcessed === 0
+        ? t('external_services.google_calendar.no_events_to_sync')
+        : t('external_services.google_calendar.sync_complete', {
+            created: result.eventsCreated,
+            total: result.eventsProcessed,
+            updated: result.eventsUpdated,
+          }),
+      kind: NotificationKind.RESULT,
+      severity: Severity.INFO,
+      title: t('external_services.google_calendar.success'),
+    });
+  }
+
+  async function runSync(options?: GoogleCalendarSyncOptions): Promise<void> {
     set(isSyncing, true);
     set(failure, undefined);
     try {
-      const result = await syncCalendar();
-
-      notify({
-        message: result.eventsProcessed === 0
-          ? t('external_services.google_calendar.no_events_to_sync')
-          : t('external_services.google_calendar.sync_complete', {
-              created: result.eventsCreated || 0,
-              total: result.eventsProcessed || 0,
-              updated: result.eventsUpdated || 0,
-            }),
-        kind: NotificationKind.RESULT,
-        severity: Severity.INFO,
-        title: t('external_services.google_calendar.success'),
-      });
+      const result = await syncCalendar(options);
+      reportSyncOutcome(result);
     }
     catch (error: unknown) {
       fail(error, t('external_services.google_calendar.sync_failed'));
@@ -205,12 +241,34 @@ export function useGoogleCalendarIntegration(): UseGoogleCalendarIntegrationRetu
     }
   }
 
+  async function sync(): Promise<void> {
+    await runSync();
+  }
+
+  async function adoptLegacyEvent(syncId: string, googleEventId: string, etag: string): Promise<void> {
+    const calendarId = get(pendingCalendarId);
+    await runSync({
+      adoptedEvents: { [syncId]: { etag, googleEventId } },
+      ...(calendarId ? { calendarId } : {}),
+    });
+  }
+
+  async function dismissLegacyEvent(syncId: string): Promise<void> {
+    const calendarId = get(pendingCalendarId);
+    await runSync({
+      dismissedSyncIds: [syncId],
+      ...(calendarId ? { calendarId } : {}),
+    });
+  }
+
   async function disconnect(): Promise<void> {
     set(failure, undefined);
     try {
       await disconnectApi();
       set(isConnected, false);
       set(connectedUserEmail, '');
+      set(unresolvedLegacyEvents, []);
+      set(pendingCalendarId, '');
     }
     catch (error: unknown) {
       fail(error, t('external_services.google_calendar.disconnect_failed'));
@@ -218,12 +276,14 @@ export function useGoogleCalendarIntegration(): UseGoogleCalendarIntegrationRetu
   }
 
   return {
+    adoptLegacyEvent,
     cancelAuthorization,
     cancelTokenInput,
     checkStatus,
     connect,
     connectedUserEmail: readonly(connectedUserEmail),
     disconnect,
+    dismissLegacyEvent,
     failure: readonly(failure),
     handleOAuthCallback,
     isAuthorizing: readonly(isAuthorizing),
@@ -234,5 +294,6 @@ export function useGoogleCalendarIntegration(): UseGoogleCalendarIntegrationRetu
     showTokenInput: readonly(showTokenInput),
     submitManualToken,
     sync,
+    unresolvedLegacyEvents: computed<readonly GoogleCalendarUnresolvedLegacyEvent[]>(() => get(unresolvedLegacyEvents)),
   };
 }

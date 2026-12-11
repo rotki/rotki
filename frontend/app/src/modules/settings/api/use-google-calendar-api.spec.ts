@@ -144,6 +144,66 @@ describe('composables/api/settings/google-calendar', () => {
       expect(result.eventsUpdated).toBe(10);
     });
 
+    it('should forward legacy confirmation options and parse unresolved legacy matches', async () => {
+      let capturedBody: DefaultBodyType = null;
+
+      server.use(
+        http.post(`${backendUrl}/api/1/calendar/google`, async ({ request }) => {
+          capturedBody = await request.json();
+          return HttpResponse.json({
+            result: {
+              calendar_id: 'rotki_cal',
+              events_processed: 1,
+              events_created: 0,
+              events_updated: 0,
+              unresolved_legacy_events: [{
+                entry_name: 'ENS Renewal',
+                entry_description: 'Updated local description',
+                sync_id: 'sync_1',
+                start: '2026-04-15T12:00:00+00:00',
+                candidates: [{
+                  google_event_id: 'legacy_g_1',
+                  etag: '"etag-1"',
+                  summary: 'ENS Renewal',
+                  description: 'Old description',
+                  start: '2026-04-15T12:00:00+00:00',
+                  location: 'Home',
+                }],
+              }],
+            },
+            message: '',
+          });
+        }),
+      );
+
+      const { syncCalendar } = useGoogleCalendarApi();
+      const result = await syncCalendar({
+        adoptedEvents: { sync_1: { etag: '"etag-1"', googleEventId: 'legacy_g_1' } },
+        calendarId: 'rotki_cal',
+        dismissedSyncIds: ['sync_2'],
+      });
+
+      expect(capturedBody).toEqual({
+        adopted_events: { sync_1: { etag: '"etag-1"', google_event_id: 'legacy_g_1' } },
+        calendar_id: 'rotki_cal',
+        dismissed_sync_ids: ['sync_2'],
+      });
+      expect(result.unresolvedLegacyEvents).toEqual([{
+        candidates: [{
+          description: 'Old description',
+          etag: '"etag-1"',
+          googleEventId: 'legacy_g_1',
+          location: 'Home',
+          start: '2026-04-15T12:00:00+00:00',
+          summary: 'ENS Renewal',
+        }],
+        entryDescription: 'Updated local description',
+        entryName: 'ENS Renewal',
+        start: '2026-04-15T12:00:00+00:00',
+        syncId: 'sync_1',
+      }]);
+    });
+
     it('should throw error on sync failure', async () => {
       server.use(
         http.post(`${backendUrl}/api/1/calendar/google`, () =>

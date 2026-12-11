@@ -4150,8 +4150,17 @@ class RestAPI:
         response_data = self.integrations_service.get_google_calendar_status()
         return api_response(response_data)
 
-    def sync_google_calendar(self) -> Response:
-        response_data = self.integrations_service.sync_google_calendar()
+    def sync_google_calendar(
+            self,
+            calendar_id: str | None = None,
+            adopted_events: dict[str, dict[str, str]] | None = None,
+            dismissed_sync_ids: list[str] | None = None,
+    ) -> Response:
+        response_data = self.integrations_service.sync_google_calendar(
+            calendar_id=calendar_id,
+            adopted_events=adopted_events,
+            dismissed_sync_ids=dismissed_sync_ids,
+        )
         return api_response(response_data)
 
     def disconnect_google_calendar(self) -> Response:

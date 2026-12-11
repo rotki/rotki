@@ -10,7 +10,7 @@ from freezegun import freeze_time
 
 from rotkehlchen.accounting.cost_basis.lots import BasisSource
 from rotkehlchen.accounting.cost_basis.pnl import query_events_cost_basis
-from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind
+from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind, UserMessageEntry
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.bitcoin.hdkey import HDKey
@@ -138,6 +138,7 @@ from rotkehlchen.types import (
     TokenKind,
     deserialize_evm_tx_hash,
 )
+from rotkehlchen.user_messages import LocalDbProblem
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -3057,3 +3058,50 @@ def test_scheduler_reprocesses_cost_basis_when_global_collection_changes(
                     'INSERT OR IGNORE INTO multiasset_mappings(collection_id, asset) VALUES (?, ?)',  # noqa: E501
                     [*saved_weth_mappings, *saved_btc_mappings],
                 )
+
+
+def test_sync_google_calendar_task_warns_on_unresolved_legacy_events(
+        task_manager: TaskManager,
+) -> None:
+    """Background calendar sync warns the user when legacy events require manual confirmation."""
+    with (
+        patch('rotkehlchen.tasks.manager.GoogleCalendarAPI') as mock_api_cls,
+        patch.object(task_manager.msg_aggregator, 'add_warning') as add_warning,
+    ):
+        mock_api_cls.return_value.sync_events.return_value = {
+            'events_processed': 2,
+            'events_created': 0,
+            'events_updated': 0,
+            'calendar_id': 'rotki_cal',
+            'unresolved_legacy_events': [{'sync_id': 'sync-1'}],
+        }
+        task_manager._sync_google_calendar_task()
+        add_warning.assert_called_once()
+        warning_msg = add_warning.call_args.args[0]
+        assert '1 existing calendar event' in warning_msg
+        assert 'Google Calendar settings' in warning_msg
+        assert add_warning.call_args.kwargs['classification'] == LocalDbProblem(
+            entry=UserMessageEntry.CALENDAR_EVENT,
+        )
+
+        add_warning.reset_mock()
+        mock_api_cls.return_value.sync_events.return_value = {
+            'events_processed': 2,
+            'events_created': 0,
+            'events_updated': 0,
+            'calendar_id': 'rotki_cal',
+            'unresolved_legacy_events': [{'sync_id': 'sync-1'}, {'sync_id': 'sync-2'}],
+        }
+        task_manager._sync_google_calendar_task()
+        add_warning.assert_called_once()
+        assert '2 existing calendar events' in add_warning.call_args.args[0]
+
+        add_warning.reset_mock()
+        mock_api_cls.return_value.sync_events.return_value = {
+            'events_processed': 1,
+            'events_created': 1,
+            'events_updated': 0,
+            'calendar_id': 'rotki_cal',
+        }
+        task_manager._sync_google_calendar_task()
+        add_warning.assert_not_called()

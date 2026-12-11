@@ -15,7 +15,10 @@ from rotkehlchen.externalapis.gnosispay import (
     init_gnosis_pay,
     verify_gnosis_pay_siwe_signature as external_verify_gnosis_pay_siwe_signature,
 )
-from rotkehlchen.externalapis.google_calendar import GoogleCalendarAPI
+from rotkehlchen.externalapis.google_calendar import (
+    GoogleCalendarAPI,
+    GoogleCalendarSyncInProgressError,
+)
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.premium.premium import (
     ASSET_MOVEMENT_MATCHING_CAPABILITY,
@@ -25,6 +28,8 @@ from rotkehlchen.tasks.bridges import process_bridge_transactions
 from rotkehlchen.types import ApiKey, ExternalService, ExternalServiceApiCredentials
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping
+
     from rotkehlchen.rotkehlchen import Rotkehlchen
 
 logger = logging.getLogger(__name__)
@@ -127,15 +132,40 @@ class IntegrationsService:
             'user_email': user_email,
         })
 
-    def sync_google_calendar(self) -> ApiResult:
+    def sync_google_calendar(
+            self,
+            calendar_id: str | None = None,
+            adopted_events: Mapping[str, Mapping[str, str]] | None = None,
+            dismissed_sync_ids: Collection[str] | None = None,
+    ) -> ApiResult:
+        if (adopted_events or dismissed_sync_ids) and not (
+            isinstance(calendar_id, str) and calendar_id.strip()
+        ):
+            return FailResult(
+                'calendar_id is required when confirming or dismissing legacy calendar events',
+                HTTPStatus.BAD_REQUEST,
+                FailureCause.INVALID_INPUT,
+            )
         try:
             google_calendar = GoogleCalendarAPI(self.rotkehlchen.data.db)
-            db_calendar = DBCalendar(self.rotkehlchen.data.db)
-            calendar_result = db_calendar.query_calendar_entry(
-                CalendarFilterQuery.make(),
+            result = google_calendar.sync_events(
+                wait_for_lock=False,
+                expected_calendar_id=calendar_id,
+                adopted_events=adopted_events,
+                dismissed_legacy_sync_ids=dismissed_sync_ids,
             )
-            calendar_entries = calendar_result['entries']
-            result = google_calendar.sync_events(calendar_entries)
+        except InputError as e:
+            return FailResult(
+                str(e),
+                HTTPStatus.BAD_REQUEST,
+                FailureCause.INVALID_INPUT,
+            )
+        except GoogleCalendarSyncInProgressError as e:
+            return FailResult(
+                str(e),
+                HTTPStatus.CONFLICT,
+                FailureCause.CONFLICT,
+            )
         except Exception as e:
             return FailResult(
                 str(e),
