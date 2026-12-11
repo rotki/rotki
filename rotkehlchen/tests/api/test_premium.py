@@ -15,7 +15,7 @@ from rotkehlchen.accounting.constants import FREE_PNL_EVENTS_LIMIT, FREE_REPORTS
 from rotkehlchen.constants.limits import FREE_HISTORY_EVENTS_LIMIT
 from rotkehlchen.data_handler import RemoteBackup
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.errors.misc import RemoteBackupDowngrade
+from rotkehlchen.errors.misc import RemoteBackupDowngrade, RemoteError
 from rotkehlchen.premium.premium import get_free_capabilities
 from rotkehlchen.premium.sync import (
     PASSWORD_CHANGE_SIZE_TOLERANCE_BYTES,
@@ -31,7 +31,11 @@ from rotkehlchen.tests.utils.api import (
     wait_for_async_task,
 )
 from rotkehlchen.tests.utils.mock import MockResponse
-from rotkehlchen.tests.utils.premium import create_patched_requests_get_for_premium
+from rotkehlchen.tests.utils.premium import (
+    VALID_PREMIUM_KEY,
+    VALID_PREMIUM_SECRET,
+    create_patched_requests_get_for_premium,
+)
 from rotkehlchen.types import Timestamp
 from rotkehlchen.utils.misc import ts_now
 
@@ -895,3 +899,50 @@ def test_free_capabilities_expose_every_unlock() -> None:
             'enabled': False,
             'minimum_tier': minimum_tier,
         }, f'free capability {name} missing or not matching its unlock tier'
+
+
+def test_set_premium_credentials_rejected_key(rotkehlchen_api_server: APIServer) -> None:
+    """A key the rotki server rejects with a 401 says so, instead of reading like a
+    network problem."""
+    rejected = MockResponse(
+        HTTPStatus.UNAUTHORIZED,
+        '{"error":"API key not found or user not allowed to use premium"}',
+    )
+    with patch('requests.Session.post', return_value=rejected):
+        response = requests.patch(
+            api_url_for(
+                rotkehlchen_api_server,
+                'usersbynameresource',
+                name=rotkehlchen_api_server.rest_api.rotkehlchen.data.username,
+            ),
+            json={
+                'premium_api_key': VALID_PREMIUM_KEY,
+                'premium_api_secret': VALID_PREMIUM_SECRET,
+            },
+        )
+
+    assert_error_response(
+        response=response,
+        contained_in_msg=(
+            'The rotki server rejected the premium API key: '
+            'API key not found or user not allowed to use premium'
+        ),
+        status_code=HTTPStatus.FORBIDDEN,
+    )
+    assert 'Failed to contact rotki server' not in response.json()['message']
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_register_device_rejected_key(rotkehlchen_api_server: APIServer) -> None:
+    """A 401 at device registration also gives the server's reason"""
+    premium = rotkehlchen_api_server.rest_api.rotkehlchen.premium
+    assert premium is not None
+    with (
+        patch.object(premium.session, 'post', return_value=MockResponse(HTTPStatus.NOT_FOUND, '{}')),  # noqa: E501
+        patch.object(premium.session, 'put', return_value=MockResponse(
+            HTTPStatus.UNAUTHORIZED,
+            '{"error":"API key not found or user not allowed to use premium"}',
+        )),
+        pytest.raises(RemoteError, match='rejected the premium API key: API key not found'),
+    ):
+        premium.authenticate_device()
