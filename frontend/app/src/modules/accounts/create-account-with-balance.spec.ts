@@ -21,7 +21,7 @@ const chainBalances: BlockchainAssetBalances = {
 };
 
 const ports: AccountBalancePorts = {
-  isAssetIgnored: () => false,
+  isAssetHidden: () => false,
   nativeAssetOf: () => 'ETH',
 };
 

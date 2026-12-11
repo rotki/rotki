@@ -7,7 +7,7 @@ import { summarizeBalances } from './summarize';
 function createContext(overrides: Partial<AggregationContext> = {}): AggregationContext {
   return {
     collectionOf: (): string | undefined => undefined,
-    isAssetIgnored: (): boolean => false,
+    isAssetHidden: (): boolean => false,
     mainAssetOf: (): string | undefined => undefined,
     priceOf: () => bigNumberify(100),
     resolveIdentifier: (id: string): string => id,
@@ -101,7 +101,7 @@ describe('summarizeBalances invariants', () => {
   const context = createContext({
     collectionOf: (asset: string): string | undefined =>
       Object.keys(collections).find(id => collections[id].members.includes(asset)),
-    isAssetIgnored: (id: string): boolean => id === 'SPAM',
+    isAssetHidden: (id: string): boolean => id === 'SPAM',
     mainAssetOf: (id: string): string | undefined => collections[id]?.main,
     priceOf: () => bigNumberify(1),
   });

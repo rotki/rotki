@@ -707,6 +707,7 @@ class Rotkehlchen:
             uniswap_v3=uniswap_v3_oracle,
         )
         Inquirer().set_oracles_order(settings.current_price_oracles)
+        self.data.load_valuation_excluded_assets()
 
         self.history_processing_coordinator = HistoryProcessingCoordinator()
         self.accountant = Accountant(

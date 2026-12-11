@@ -24,6 +24,7 @@ from rotkehlchen.errors.misc import (
     RemoteBackupError,
     SystemPermissionError,
 )
+from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.premium.backup_container import (
     MALFORMED_BACKUP_MSG,
@@ -270,6 +271,36 @@ class DataHandler:
                 self.db.remove_from_ignored_assets(write_cursor=write_cursor, asset=asset)
 
         return to_unignore, not_ignored
+
+    def load_valuation_excluded_assets(self) -> None:
+        """Makes the Inquirer skip current prices of the assets the user excluded from valuation"""
+        with self.db.conn.read_ctx() as cursor:
+            Inquirer.valuation_excluded_ids = frozenset(self.db.get_valuation_excluded_asset_ids(cursor))  # noqa: E501
+
+    def modify_valuation_excluded_assets(
+            self,
+            assets: Sequence[Asset],
+            exclude: bool,
+    ) -> tuple[set[Asset], set[Asset]]:
+        """Excludes the given assets from current valuation or includes them again.
+
+        Their cached current prices are dropped either way, so a newly included asset is priced
+        afresh. Returns the assets that changed and the ones already in the requested state.
+        """
+        with self.db.conn.read_ctx() as cursor:
+            excluded_ids = self.db.get_valuation_excluded_asset_ids(cursor)
+        changed = {asset for asset in assets if (asset.identifier in excluded_ids) is not exclude}
+        if len(changed) != 0:
+            changed_ids = [asset.identifier for asset in changed]
+            with self.db.user_write() as write_cursor:
+                if exclude:
+                    self.db.add_valuation_excluded_assets(write_cursor, changed_ids)
+                else:
+                    self.db.remove_valuation_excluded_assets(write_cursor, changed_ids)
+            self.load_valuation_excluded_assets()
+            Inquirer.remove_cache_prices_for_asset(assets_to_invalidate=changed)
+
+        return changed, set(assets) - changed
 
     def get_users(self) -> dict[str, str]:
         """Returns a dict with all users in the system.

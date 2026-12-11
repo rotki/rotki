@@ -7,7 +7,7 @@ import { getAccountAddress } from '@/modules/accounts/account-utils';
 import { assetSum } from '@/modules/core/common/data/calculation';
 
 export interface AccountBalancePorts {
-  readonly isAssetIgnored: (identifier: string) => boolean;
+  readonly isAssetHidden: (identifier: string) => boolean;
   /** The asset a chain's balances are counted in, such as `ETH` on ethereum. */
   readonly nativeAssetOf: (chain: string) => string;
 }
@@ -33,7 +33,7 @@ export function getAccountBalance(
   const accountBalances = chainBalances?.[address] ?? {};
   const assets = accountBalances?.assets;
   const nativeAsset = ports.nativeAssetOf(account.chain);
-  const valueSum = assets ? assetSum(assets, ports.isAssetIgnored) : Zero;
+  const valueSum = assets ? assetSum(assets, ports.isAssetHidden) : Zero;
   const balance = assets
     ? {
         amount: assets[nativeAsset] && !isEmpty(assets[nativeAsset])

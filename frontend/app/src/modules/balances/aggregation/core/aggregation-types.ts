@@ -17,7 +17,8 @@ export type AssetBalanceEntries = Record<string, ProtocolBalanceEntries>;
 export interface AggregationContext {
   /** Maps an identifier to the one it is treated as, such as `ETH2` to `ETH` when they are merged. */
   readonly resolveIdentifier: (identifier: string) => string;
-  readonly isAssetIgnored: (identifier: string) => boolean;
+  /** Whether the asset is left out of the balances and their totals: ignored, or excluded from valuation. */
+  readonly isAssetHidden: (identifier: string) => boolean;
   /** The asset's price, or the no-price sentinel when none is known yet. */
   readonly priceOf: (asset: string) => BigNumber;
   /** The collection an asset belongs to, if any. */
@@ -27,7 +28,7 @@ export interface AggregationContext {
 }
 
 export interface SummaryOptions {
-  /** Leave ignored assets out. Defaults to true. */
+  /** Leave the hidden assets out, see {@link AggregationContext.isAssetHidden}. Defaults to true. */
   readonly hideIgnored?: boolean;
   /** Fold the members of a collection into one row. Defaults to true. */
   readonly groupCollections?: boolean;

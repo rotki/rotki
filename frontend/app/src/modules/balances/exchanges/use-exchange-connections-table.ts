@@ -27,7 +27,7 @@ interface UseExchangeConnectionsTableReturn {
 export function useExchangeConnectionsTable(): UseExchangeConnectionsTableReturn {
   const { t } = useI18n({ useScope: 'global' });
   const { exchangeAccountBalances } = storeToRefs(useBalancesStore());
-  const { isAssetIgnored } = useAssetsStore();
+  const { isAssetHiddenFromBalances } = useAssetsStore();
 
   const modelSort = ref<DataTableSortColumn<Exchange>>({
     column: 'name',
@@ -69,7 +69,7 @@ export function useExchangeConnectionsTable(): UseExchangeConnectionsTableReturn
       location,
       Object.fromEntries(Object.entries(accounts).map(([identifier, balances]) => [
         identifier,
-        exchangeAssetSum(balances, isAssetIgnored),
+        exchangeAssetSum(balances, isAssetHiddenFromBalances),
       ])),
     ]),
   ));

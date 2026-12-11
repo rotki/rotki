@@ -234,6 +234,7 @@ from rotkehlchen.api.v1.schemas import (
     UserNotesPutSchema,
     UserPasswordChangeSchema,
     UserPremiumSyncSchema,
+    ValuationExcludedAssetsSchema,
     WatchersAddSchema,
     WatchersDeleteSchema,
     WatchersEditSchema,
@@ -2354,6 +2355,25 @@ class IgnoredAssetsResource(BaseMethodView):
     @use_kwargs(modify_schema, location='json')
     def delete(self, assets: list[Asset]) -> Response:
         return self.rest_api.remove_ignored_assets(assets=assets)
+
+
+class ValuationExcludedAssetsResource(BaseMethodView):
+
+    modify_schema = ValuationExcludedAssetsSchema()
+
+    @require_loggedin_user()
+    def get(self) -> Response:
+        return self.rest_api.get_valuation_excluded_assets()
+
+    @require_loggedin_user()
+    @use_kwargs(modify_schema, location='json')
+    def put(self, assets: list[Asset]) -> Response:
+        return self.rest_api.modify_valuation_excluded_assets(assets=assets, exclude=True)
+
+    @require_loggedin_user()
+    @use_kwargs(modify_schema, location='json')
+    def delete(self, assets: list[Asset]) -> Response:
+        return self.rest_api.modify_valuation_excluded_assets(assets=assets, exclude=False)
 
 
 class IgnoredActionsResource(BaseMethodView):

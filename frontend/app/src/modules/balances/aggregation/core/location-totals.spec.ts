@@ -19,7 +19,7 @@ const balances: Balances = {
   polygon: { '0x1': { assets: { SPAM: { address: createTestBalance(1, 3) } }, liabilities: {} } },
 };
 
-const isAssetIgnored = (identifier: string): boolean => identifier === 'SPAM';
+const isAssetHidden = (identifier: string): boolean => identifier === 'SPAM';
 
 function plain(totals: Record<string, { toFixed: () => string }>): Record<string, string> {
   return Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, value.toFixed()]));
@@ -27,13 +27,13 @@ function plain(totals: Record<string, { toFixed: () => string }>): Record<string
 
 describe('blockchainValue', () => {
   it('should sum every protocol of every account on every chain, leaving ignored assets and liabilities out', () => {
-    expect(blockchainValue(balances, isAssetIgnored).toFixed()).toBe('257');
+    expect(blockchainValue(balances, isAssetHidden).toFixed()).toBe('257');
   });
 
   it('should count an account that arrived without assets as nothing', () => {
     const partial: Balances = { eth: { '0x1': { assets: {}, liabilities: {} } } };
     Reflect.deleteProperty(partial.eth['0x1'], 'assets');
-    expect(blockchainValue(partial, isAssetIgnored).toFixed()).toBe('0');
+    expect(blockchainValue(partial, isAssetHidden).toFixed()).toBe('0');
   });
 });
 
@@ -56,7 +56,7 @@ describe('totalsByChainLocation', () => {
       balances,
       ['ethereum', 'optimism', 'polygon_pos', 'kraken'],
       location => chainOf[location],
-      isAssetIgnored,
+      isAssetHidden,
     );
     expect(plain(totals)).toEqual({ ethereum: '250', optimism: '7' });
   });

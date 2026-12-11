@@ -123,6 +123,16 @@ describe('useHoldingsContributions', () => {
     ]);
   });
 
+  it('should leave an asset excluded from current valuation out of every contribution, and still add up', () => {
+    set(storeToRefs(useAssetsStore()).valuationExcludedAssets, ['DAI']);
+    useSettingsRepo().updateFrontend({ nftsInNetValue: true });
+    const { contributions, liabilities, nfts } = useHoldingsContributions();
+
+    expect(get(contributions).map(contribution => contribution.value.toFixed())).toEqual(['6000', '96000', '20000']);
+    const summary = summarizeSources(get(contributions), { liabilities: get(liabilities), nfts: get(nfts) });
+    expect(summary.gross.minus(summary.liabilities).toFixed()).toBe(get(storeToRefs(useStatisticsStore()).totalNetWorth).toFixed());
+  });
+
   it('should exclude chain NFTs when they do not count toward net worth', () => {
     const { balances } = storeToRefs(useBalancesStore());
     const seeded = get(balances);

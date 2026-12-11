@@ -3186,6 +3186,19 @@ class IgnoredAssetsSchema(Schema):
     assets = fields.List(AssetField(expected_type=Asset), required=True)
 
 
+class ValuationExcludedAssetsSchema(Schema):
+    assets = fields.List(AssetField(expected_type=Asset), required=True)
+
+    @validates_schema
+    def validate_schema(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        """Fiat assets price every other asset, so they can't be excluded from valuation"""
+        if len(fiat := [asset.identifier for asset in data['assets'] if asset.is_fiat()]) != 0:
+            raise ValidationError(
+                message=f'Fiat assets can not be excluded from current valuation: {", ".join(fiat)}',  # noqa: E501
+                field_name='assets',
+            )
+
+
 class IgnoredActionsModifySchema(Schema):
     data = DelimitedOrNormalList(NonEmptyStringField(required=True), required=True)
 

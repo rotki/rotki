@@ -114,7 +114,7 @@ function addressGroup(
     label: first ? getAccountLabel(first) : undefined,
     tags: tags.length > 0 ? tags : undefined,
     type: 'group',
-    value: addressBalances.reduce((total, balance) => total.plus(assetSum(balance.assets, context.isAssetIgnored)), Zero),
+    value: addressBalances.reduce((total, balance) => total.plus(assetSum(balance.assets, context.isAssetHidden)), Zero),
   };
 }
 

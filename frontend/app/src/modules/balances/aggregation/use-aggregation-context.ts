@@ -10,17 +10,17 @@ import { useResolveAssetIdentifier } from '@/modules/assets/use-resolve-asset-id
  *
  * @remarks
  * Every member reads reactive state when called, so a `computed` that calls into the core with this
- * context tracks prices, ignored assets and collections without the core knowing about reactivity.
+ * context tracks prices, hidden assets and collections without the core knowing about reactivity.
  */
 export function useAggregationContext(): AggregationContext {
-  const { isAssetIgnored } = useAssetsStore();
+  const { isAssetHiddenFromBalances } = useAssetsStore();
   const { getAssetPrice } = usePriceUtils();
   const { getCollectionId, getCollectionMainAsset } = useCollectionInfo();
   const resolveIdentifier = useResolveAssetIdentifier();
 
   return {
     collectionOf: getCollectionId,
-    isAssetIgnored,
+    isAssetHidden: isAssetHiddenFromBalances,
     mainAssetOf: getCollectionMainAsset,
     priceOf: asset => getAssetPrice(asset, NoPrice),
     resolveIdentifier,

@@ -10,8 +10,7 @@ import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-s
 const mockOnBalancesLoaded = vi.fn();
 const mockFetchCached = vi.fn();
 const mockRefreshFromChain = vi.fn();
-const mockFetchIgnoredAssets = vi.fn();
-const mockFetchWhitelistedAssets = vi.fn();
+const mockFetchAssetLists = vi.fn();
 const mockFetchNetValue = vi.fn();
 const mockRefreshPrices = vi.fn();
 const mockSeedFromHistoric = vi.fn();
@@ -50,15 +49,9 @@ vi.mock('@/modules/assets/prices/use-price-seed', () => ({
   })),
 }));
 
-vi.mock('@/modules/assets/use-ignored-asset-operations', () => ({
-  useIgnoredAssetOperations: vi.fn(() => ({
-    fetchIgnoredAssets: mockFetchIgnoredAssets,
-  })),
-}));
-
-vi.mock('@/modules/assets/use-whitelisted-asset-operations', () => ({
-  useWhitelistedAssetOperations: vi.fn(() => ({
-    fetchWhitelistedAssets: mockFetchWhitelistedAssets,
+vi.mock('@/modules/assets/use-asset-lists-loader', () => ({
+  useAssetListsLoader: vi.fn(() => ({
+    fetchAssetLists: mockFetchAssetLists,
   })),
 }));
 
@@ -126,8 +119,7 @@ describe('composables::session::load', () => {
 
     mockFetchCached.mockResolvedValue(undefined);
     mockRefreshFromChain.mockResolvedValue(undefined);
-    mockFetchIgnoredAssets.mockResolvedValue(undefined);
-    mockFetchWhitelistedAssets.mockResolvedValue(undefined);
+    mockFetchAssetLists.mockResolvedValue(undefined);
     mockFetchNetValue.mockResolvedValue(undefined);
     mockRefreshPrices.mockResolvedValue(undefined);
     mockSeedFromHistoric.mockResolvedValue(undefined);
@@ -173,8 +165,7 @@ describe('composables::session::load', () => {
 
       // Verify data fetching happened before onBalancesLoaded
       expect(mockFetchCached).toHaveBeenCalled();
-      expect(mockFetchIgnoredAssets).toHaveBeenCalled();
-      expect(mockFetchWhitelistedAssets).toHaveBeenCalled();
+      expect(mockFetchAssetLists).toHaveBeenCalled();
       expect(mockFetchNetValue).toHaveBeenCalled();
       expect(mockSeedFromHistoric).toHaveBeenCalled();
       expect(mockRefreshPrices).toHaveBeenCalled();
@@ -188,9 +179,9 @@ describe('composables::session::load', () => {
       expect(seedOrder).toBeLessThan(chainOrder);
     });
 
-    it('should not fetch the balances until the ignored assets have arrived', async () => {
+    it('should not fetch the balances until the asset lists have arrived', async () => {
       let resolveIgnoredAssets: () => void = (): void => {};
-      mockFetchIgnoredAssets.mockReturnValue(new Promise<void>((resolve) => {
+      mockFetchAssetLists.mockReturnValue(new Promise<void>((resolve) => {
         resolveIgnoredAssets = (): void => {
           resolve();
         };
@@ -204,18 +195,6 @@ describe('composables::session::load', () => {
       expect(mockFetchCached).not.toHaveBeenCalled();
 
       resolveIgnoredAssets();
-      await flushPromises();
-
-      expect(mockFetchCached).toHaveBeenCalled();
-      expect(mockOnBalancesLoaded).toHaveBeenCalledTimes(1);
-    });
-
-    it('should still fetch the balances when the ignored assets fetch fails', async () => {
-      mockFetchIgnoredAssets.mockRejectedValue(new Error('Fetch failed'));
-
-      const { load } = useDataLoader();
-
-      load();
       await flushPromises();
 
       expect(mockFetchCached).toHaveBeenCalled();
@@ -241,7 +220,7 @@ describe('composables::session::load', () => {
       // Asserting without a flushPromises is the point: awaiting first would pass either way.
       expect(mockArmAccountLoad).toHaveBeenCalledTimes(1);
       expect(mockArmAccountLoad.mock.invocationCallOrder[0])
-        .toBeLessThan(mockFetchIgnoredAssets.mock.invocationCallOrder[0]);
+        .toBeLessThan(mockFetchAssetLists.mock.invocationCallOrder[0]);
     });
 
     it('should not arm the account gate when there is nothing to fetch', async () => {

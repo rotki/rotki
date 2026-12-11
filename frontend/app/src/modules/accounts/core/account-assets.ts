@@ -6,7 +6,7 @@ import { sortDesc } from '@/modules/core/common/data/bignumbers';
 import { balanceSum } from '@/modules/core/common/data/calculation';
 
 export interface AccountAssetPorts {
-  readonly isAssetIgnored: (identifier: string) => boolean;
+  readonly isAssetHidden: (identifier: string) => boolean;
   readonly resolveIdentifier: (identifier: string) => string;
 }
 
@@ -21,7 +21,7 @@ export function accountAssetBalances(balances: Record<string, ProtocolBalances>,
   const byAsset = new Map<string, Balance>();
   for (const [asset, protocols] of Object.entries(balances)) {
     const identifier = ports.resolveIdentifier(asset);
-    if (ports.isAssetIgnored(identifier))
+    if (ports.isAssetHidden(identifier))
       continue;
 
     for (const balance of Object.values(protocols)) {

@@ -26,7 +26,7 @@ describe('hasTokens', () => {
 describe('getAccountBalance', () => {
   const acc: AddressAccount = { address: '0xabc', chain: 'eth', kind: 'address' };
   const ports: AccountBalancePorts = {
-    isAssetIgnored: () => false,
+    isAssetHidden: () => false,
     nativeAssetOf: chain => (chain === 'eth' ? 'ETH' : chain.toUpperCase()),
   };
 
@@ -73,7 +73,7 @@ describe('getAccountBalance', () => {
         liabilities: {},
       },
     };
-    const result = getAccountBalance(acc, chainBalances, { ...ports, isAssetIgnored: asset => asset === 'DAI' });
+    const result = getAccountBalance(acc, chainBalances, { ...ports, isAssetHidden: asset => asset === 'DAI' });
     expect(result.balance.value.toNumber()).toBe(4000);
   });
 });

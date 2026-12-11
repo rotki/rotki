@@ -2117,6 +2117,15 @@ class RestAPI:
         response_data = self.accounts_service.remove_ignored_assets(assets)
         return api_response(response_data)
 
+    def get_valuation_excluded_assets(self) -> Response:
+        return api_response(self.accounts_service.get_valuation_excluded_assets())
+
+    def modify_valuation_excluded_assets(self, assets: list[Asset], exclude: bool) -> Response:
+        return api_response(self.accounts_service.modify_valuation_excluded_assets(
+            assets=assets,
+            exclude=exclude,
+        ))
+
     def add_ignored_action_ids(self, action_ids: list[str]) -> Response:
         response_data = self.user_data_service.add_ignored_action_ids(action_ids)
         return api_response(response_data)

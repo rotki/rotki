@@ -84,6 +84,18 @@ describe('useMissingPrices', () => {
     expect(assetsHadOraclePrice).not.toHaveBeenCalled();
   });
 
+  it('should drop an asset once it is excluded from current valuation, keeping the others', async () => {
+    useBalancePricesStore().prices = { BTC: missing(), ETH: missing() };
+
+    const { missingPriceIdentifiers } = missingPrices();
+    await flushPromises();
+    expect(get(missingPriceIdentifiers)).toEqual(['BTC', 'ETH']);
+
+    useAssetsStore().valuationExcludedAssets = ['ETH'];
+
+    expect(get(missingPriceIdentifiers)).toEqual(['BTC']);
+  });
+
   it('should ask about each asset once, and only about the newly seen ones', async () => {
     const store = useBalancePricesStore();
     store.prices = { ETH: missing() };

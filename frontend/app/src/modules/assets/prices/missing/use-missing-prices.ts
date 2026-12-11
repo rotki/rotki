@@ -19,8 +19,8 @@ interface UseMissingPricesReturn {
  *
  * @remarks
  * An asset the oracles never supported is unsupported, not missing, so a standing zero for it is not
- * flagged; one that had an oracle price and now reports none is a genuine failure. Ignored assets are
- * hidden from the balances, so they do not count either. Whether an oracle ever priced an asset rarely
+ * flagged; one that had an oracle price and now reports none is a genuine failure. Ignored assets and
+ * those excluded from current valuation are hidden from the balances, so they do not count either. Whether an oracle ever priced an asset rarely
  * changes, so each asset is asked about once per session; a failed request is forgotten, letting a
  * later price tick ask again (colibri may still be starting). Shared, so the row and the dialog read
  * one cache.
@@ -32,7 +32,7 @@ interface UseMissingPricesReturn {
 export const useMissingPrices = createSharedComposable((): UseMissingPricesReturn => {
   const { prices } = storeToRefs(useBalancePricesStore());
   const { firstLoadSettled } = storeToRefs(useBalanceRefreshState());
-  const { isAssetIgnored } = useAssetsStore();
+  const { isAssetHiddenFromBalances } = useAssetsStore();
   const { assetsHadOraclePrice } = useAssetPricesApi();
 
   const oraclePriced = ref<Record<string, boolean>>({});
@@ -43,7 +43,7 @@ export const useMissingPrices = createSharedComposable((): UseMissingPricesRetur
       return [];
 
     return Object.entries(get(prices))
-      .filter(([asset, price]) => price.priceMissing && !isAssetIgnored(asset))
+      .filter(([asset, price]) => price.priceMissing && !isAssetHiddenFromBalances(asset))
       .map(([asset]) => asset);
   });
 

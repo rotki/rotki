@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { mergeSources } from './merge';
 
 const context = {
-  isAssetIgnored: (identifier: string): boolean => identifier === 'SPAM',
+  isAssetHidden: (identifier: string): boolean => identifier === 'SPAM',
   resolveIdentifier: (identifier: string): string => (identifier === 'ETH2' ? 'ETH' : identifier),
 };
 

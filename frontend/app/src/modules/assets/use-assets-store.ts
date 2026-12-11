@@ -12,6 +12,7 @@ interface CachedAssetResult {
 export const useAssetsStore = defineStore('assets', () => {
   const ignoredAssets = shallowRef<string[]>([]);
   const whitelistedAssets = shallowRef<string[]>([]);
+  const valuationExcludedAssets = shallowRef<string[]>([]);
   const lastRefreshedAssetIcon = ref<number>(0);
   const assetExistsCache = shallowRef<Map<string, CachedAssetResult>>(new Map());
   const pendingIconRequests = shallowRef<Map<string, Promise<boolean>>>(new Map());
@@ -30,8 +31,27 @@ export const useAssetsStore = defineStore('assets', () => {
   /** The whitelisted assets as a set, for the same reason as {@link ignoredAssetSet}. */
   const whitelistedAssetSet = computed<Set<string>>(() => new Set(get(whitelistedAssets)));
 
+  /** The assets excluded from current valuation as a set, for the same reason as {@link ignoredAssetSet}. */
+  const valuationExcludedAssetSet = computed<Set<string>>(() => new Set(get(valuationExcludedAssets)));
+
   function isAssetIgnored(asset: string): boolean {
     return get(ignoredAssetSet).has(asset);
+  }
+
+  function isAssetExcludedFromValuation(asset: string): boolean {
+    return get(valuationExcludedAssetSet).has(asset);
+  }
+
+  /**
+   * Whether the current balances leave the asset out: it is ignored, or excluded from valuation.
+   *
+   * @remarks
+   * Current balances include those derived from history, since they are valued at current prices.
+   * Past balances, history events and accounting keep an excluded asset, so they read
+   * {@link isAssetIgnored} alone.
+   */
+  function isAssetHiddenFromBalances(asset: string): boolean {
+    return isAssetIgnored(asset) || isAssetExcludedFromValuation(asset);
   }
 
   function addIgnoredAsset(asset: string): void {
@@ -75,6 +95,8 @@ export const useAssetsStore = defineStore('assets', () => {
     clearIconCache,
     getAssetIconUrl,
     ignoredAssets,
+    isAssetExcludedFromValuation,
+    isAssetHiddenFromBalances,
     isAssetIgnored,
     isAssetWhitelisted,
     lastRefreshedAssetIcon,
@@ -82,6 +104,7 @@ export const useAssetsStore = defineStore('assets', () => {
     setLastRefreshedAssetIcon,
     useIsAssetIgnored,
     useIsAssetWhitelisted,
+    valuationExcludedAssets,
     whitelistedAssets,
   };
 });

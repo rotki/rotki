@@ -7,7 +7,7 @@ import { type AccountGroupPorts, accountGroups, groupAddresses } from './account
 
 const ports: AccountGroupPorts = {
   accountType: chain => (chain === 'btc' ? 'bitcoin' : 'evm'),
-  isAssetIgnored: identifier => identifier === 'SPAM',
+  isAssetHidden: identifier => identifier === 'SPAM',
   nativeAssetOf: chain => (chain === 'btc' ? 'BTC' : 'ETH'),
 };
 

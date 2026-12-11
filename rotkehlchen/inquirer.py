@@ -414,6 +414,9 @@ class InflightPrice:
 # that a price handler is pricing a component asset, and such a nested call must never wait on
 # another call. `generation` is the Inquirer._inflight_generation the outermost query started at.
 _inflight_queries = local()
+# `depth` is the number of _find_prices calls the current thread is running. Nonzero means a price
+# handler is pricing a component of the asset asked for, which is valued even if excluded.
+_price_lookups = local()
 
 
 class CachedPriceEntry(NamedTuple):
@@ -460,6 +463,8 @@ class Inquirer:
     special_tokens: set[str]
     # asset identifiers in the EURe collection (collection_id=240), pegged to EUR
     eur_pegged_assets: set[str]
+    # identifiers of the assets the logged-in user excluded from current valuation
+    valuation_excluded_ids: frozenset[str] = frozenset()
     weth: EvmToken
     usd: FiatAsset
 
@@ -1218,7 +1223,38 @@ class Inquirer:
         and any errors will be logged in the logs.
 
         Concurrent calls pricing the same asset share one query (see _query_coalesced_prices).
+
+        An asset the user excluded from current valuation is not queried and gets ZERO_PRICE,
+        unless it is priced as a component of another asset, such as a pool token's underlying.
         """
+        excluded_prices: dict[Asset, tuple[Price, CurrentPriceOracle]] = {}
+        if (depth := getattr(_price_lookups, 'depth', 0)) == 0 and len(Inquirer.valuation_excluded_ids) != 0:  # noqa: E501
+            excluded_prices = {
+                asset: (ZERO_PRICE, CurrentPriceOracle.BLOCKCHAIN) for asset in from_assets
+                if asset.identifier in Inquirer.valuation_excluded_ids and asset != to_asset
+            }
+            if len(from_assets := [x for x in from_assets if x not in excluded_prices]) == 0:
+                return excluded_prices
+
+        _price_lookups.depth = depth + 1
+        try:
+            return excluded_prices | Inquirer._find_valued_prices(
+                from_assets=from_assets,
+                to_asset=to_asset,
+                ignore_cache=ignore_cache,
+                skip_onchain=skip_onchain,
+            )
+        finally:
+            _price_lookups.depth = depth
+
+    @staticmethod
+    def _find_valued_prices(
+            from_assets: Sequence[Asset],
+            to_asset: Asset,
+            ignore_cache: bool,
+            skip_onchain: bool,
+    ) -> dict[Asset, tuple[Price, CurrentPriceOracle]]:
+        """The body of _find_prices once the excluded assets are left out"""
         found_prices, replaced_assets, unpriced_assets = Inquirer._preprocess_assets_to_query(
             from_assets=from_assets,
             to_asset=to_asset,
@@ -1991,6 +2027,7 @@ class Inquirer:
         inquirer._uniswapv2 = None
         inquirer._uniswapv3 = None
         inquirer._oracle_state = None
+        Inquirer.valuation_excluded_ids = frozenset()
         # Calls of the old session may outlive the logout. Wake their waiters and drop their
         # entries so that no call of the next session waits on or consumes their results.
         with Inquirer._inflight_prices_lock:

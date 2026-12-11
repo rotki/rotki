@@ -83,6 +83,7 @@ from rotkehlchen.db.constants import (
     KRAKEN_FUTURES_API_SECRET_KEY,
     SQL_VARIABLE_CHUNK_SIZE,
     USER_CREDENTIAL_MAPPING_KEYS,
+    VALUATION_EXCLUDED_ASSET_SETTING,
     HistoryMappingState,
 )
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
@@ -2241,6 +2242,31 @@ class DBHandler:
         if self._may_cache_ignored_assets(flush_generation):
             self._ignored_asset_ids_cache[only_nfts] = result
         return set(result)
+
+    @staticmethod
+    def get_valuation_excluded_asset_ids(cursor: DBCursor) -> set[str]:
+        """Gets the ids of the assets the user excluded from current valuation"""
+        return {row[0] for row in cursor.execute(
+            'SELECT value FROM multisettings WHERE name=?',
+            (VALUATION_EXCLUDED_ASSET_SETTING,),
+        )}
+
+    @staticmethod
+    def add_valuation_excluded_assets(write_cursor: DBCursor, asset_ids: Iterable[str]) -> None:
+        write_cursor.executemany(
+            'INSERT OR IGNORE INTO multisettings(name, value) VALUES(?, ?)',
+            [(VALUATION_EXCLUDED_ASSET_SETTING, asset_id) for asset_id in asset_ids],
+        )
+
+    @staticmethod
+    def remove_valuation_excluded_assets(
+            write_cursor: DBCursor,
+            asset_ids: Iterable[str],
+    ) -> None:
+        write_cursor.executemany(
+            'DELETE FROM multisettings WHERE name=? AND value=?',
+            [(VALUATION_EXCLUDED_ASSET_SETTING, asset_id) for asset_id in asset_ids],
+        )
 
     def add_to_ignored_action_ids(
             self,

@@ -47,7 +47,7 @@ export function useBankConnectionsTable(
 ): UseBankConnectionsTableReturn {
   const { t } = useI18n({ useScope: 'global' });
   const { bankBalances } = storeToRefs(useBalancesStore());
-  const { isAssetIgnored } = useAssetsStore();
+  const { isAssetHiddenFromBalances } = useAssetsStore();
 
   const modelSort = ref<DataTableSortColumn<BankConnection>>({
     column: 'name',
@@ -84,7 +84,7 @@ export function useBankConnectionsTable(
 
   const totals = computed<Map<string, BigNumber>>(() => new Map(get(bankBalances).map(entry => [
     connectionKey(entry),
-    exchangeAssetSum(entry.balances, isAssetIgnored),
+    exchangeAssetSum(entry.balances, isAssetHiddenFromBalances),
   ])));
 
   const balanceOf = (connection: BankConnectionIdentity): BigNumber => get(totals).get(connectionKey(connection)) ?? Zero;

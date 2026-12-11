@@ -5,8 +5,7 @@ import { storeToRefs } from 'pinia';
 import { useAccountLoadState } from '@/modules/accounts/use-account-load-state';
 import { usePriceRefresh } from '@/modules/assets/prices/use-price-refresh';
 import { usePriceSeed } from '@/modules/assets/prices/use-price-seed';
-import { useIgnoredAssetOperations } from '@/modules/assets/use-ignored-asset-operations';
-import { useWhitelistedAssetOperations } from '@/modules/assets/use-whitelisted-asset-operations';
+import { useAssetListsLoader } from '@/modules/assets/use-asset-lists-loader';
 import { useSessionAuthStore } from '@/modules/auth/use-session-auth-store';
 import { chainBalancesActivity } from '@/modules/balances/balances.activity';
 import { useBalanceFetching } from '@/modules/balances/use-balance-fetching';
@@ -26,8 +25,7 @@ interface UseDataLoaderReturn { load: () => void }
 export function useDataLoader(): UseDataLoaderReturn {
   const { shouldFetchData } = storeToRefs(useSessionAuthStore());
   const { fetchTags } = useTagOperations();
-  const { fetchIgnoredAssets } = useIgnoredAssetOperations();
-  const { fetchWhitelistedAssets } = useWhitelistedAssetOperations();
+  const { fetchAssetLists } = useAssetListsLoader();
   const { fetchNetValue } = useStatisticsDataFetching();
   const { loadLocations } = useLocationDataLoader();
   const { fetchCached, refreshFromChain } = useBalanceFetching();
@@ -60,10 +58,7 @@ export function useDataLoader(): UseDataLoaderReturn {
   const refreshData = async (): Promise<void> => {
     logger.info('Refreshing data');
 
-    await Promise.allSettled([
-      fetchIgnoredAssets(),
-      fetchWhitelistedAssets(),
-    ]);
+    await fetchAssetLists();
     let cacheComplete = false;
     try {
       const [cached] = await Promise.allSettled([

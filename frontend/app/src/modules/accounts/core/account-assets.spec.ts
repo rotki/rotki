@@ -19,7 +19,7 @@ function account(address: string, groupId?: AccountGroupId): BlockchainAccountWi
 
 describe('accountAssetBalances', () => {
   const ports = {
-    isAssetIgnored: (identifier: string): boolean => identifier === 'SPAM',
+    isAssetHidden: (identifier: string): boolean => identifier === 'SPAM',
     resolveIdentifier: (identifier: string): string => (identifier === 'ETH2' ? 'ETH' : identifier),
   };
 
