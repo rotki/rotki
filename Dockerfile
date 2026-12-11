@@ -72,6 +72,7 @@ WORKDIR /app
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    --mount=type=bind,source=.python-version,target=.python-version \
     uv sync --frozen --no-dev --no-install-workspace
 
 COPY . /app
@@ -108,7 +109,7 @@ COPY --from=frontend-build-stage /app/app/dist /opt/rotki/frontend
 #   - PyInstaller onedir resolves `_internal` relative to the executable it was
 #     actually started as, so the binary must stay next to its own bundle.
 # Getting this wrong fails at runtime, not build time, with
-# "Failed to load Python shared library .../_internal/libpython3.14.so.1.0".
+# "Failed to load Python shared library .../_internal/libpython3.14t.so.1.0".
 #
 # Also clear any setuid/setgid bit on the payload we are about to ship. The
 # distroless base has none of its own, so this covers only what we add.
@@ -169,6 +170,8 @@ ENV ROTKI_VERSION=$ROTKI_VERSION
 COPY --from=layout-stage /rootfs/ /
 COPY --from=backend-build-stage /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=layout-stage /opt/rotki /opt/rotki
+
+RUN ["/opt/rotki/rotki-core/rotki", "version"]
 
 VOLUME ["/data", "/logs", "/config"]
 

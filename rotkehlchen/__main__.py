@@ -27,6 +27,14 @@ def main() -> None:
     from rotkehlchen.logging import RotkehlchenLogsAdapter
     from rotkehlchen.server import RotkehlchenServer
 
+    if sys._is_gil_enabled():
+        sys.exit(
+            'Rotki requires free-threaded Python 3.14 with the GIL disabled. For a source '
+            'checkout, run `uv sync --python 3.14t` and use the resulting environment. '
+            'Check for a GIL override or an incompatible native extension if the GIL is '
+            'still enabled.',
+        )
+
     log = RotkehlchenLogsAdapter(logging.getLogger(__name__))
     try:
         rotkehlchen_server = RotkehlchenServer()
