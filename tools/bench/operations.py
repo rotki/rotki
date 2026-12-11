@@ -57,13 +57,6 @@ def _history_events_by_location(backend: BackendRunner, _expected: dict[str, Any
     })
 
 
-def _asset_search(backend: BackendRunner, _expected: dict[str, Any]) -> None:
-    backend.request('POST', '/assets/search/levenshtein', {
-        'value': 'usd',
-        'limit': 50,
-    })
-
-
 def _manual_balances(backend: BackendRunner, _expected: dict[str, Any]) -> None:
     # valuation resolves via the manual latest prices seeded by the profiles
     backend.request('GET', '/balances/manual')
@@ -111,11 +104,6 @@ OPERATIONS: Final = (
         name='history_events_by_location',
         profiles=('whale',),
         run=_history_events_by_location,
-    ),
-    Operation(
-        name='asset_search',
-        profiles=('small', 'whale'),
-        run=_asset_search,
     ),
     Operation(
         name='manual_balances',

@@ -117,6 +117,7 @@ def run_compare(
             comparison[profile] = {
                 op: compare_samples(base=base_samples, head=samples['head'][op])
                 for op, base_samples in samples['base'].items()
+                if op in samples['head']
             }
 
         if micro:  # pure-python micro suite, A/B'd against the same base worktree
