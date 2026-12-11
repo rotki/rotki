@@ -6,7 +6,8 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAmountDisplaySettings } from '@/modules/assets/amount-display';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
-import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
+import { NO_COLLECTION_RESOLVE, useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
+import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import PnlMonthlyChart from '@/modules/history/pnl/components/PnlMonthlyChart.vue';
 import { computeTaxableSplit, type TaxableSplit } from '@/modules/history/pnl/pnl-chart';
 
@@ -42,30 +43,56 @@ const EMPTY_PLACEHOLDER = '-';
 
 const { t } = useI18n({ useScope: 'global' });
 const { getAssetInfo } = useAssetInfoRetrieval();
+const { getChainName } = useSupportedChains();
 const { shouldShowAmount } = useAmountDisplaySettings();
 
 const taxableSplit = computed<TaxableSplit | null>(() => computeTaxableSplit(totals.taxablePnl, totals.taxfreePnl));
 
 function resolveAssetSymbol(assetId: string): string {
-  return getAssetInfo(assetId)?.symbol || assetId;
+  return getAssetInfo(assetId, NO_COLLECTION_RESOLVE)?.symbol || assetId;
 }
 
-const assetHighlights = computed<AssetHighlightRow[]>(() => [
-  {
-    chipColor: 'success',
-    label: t('history.pnl.insights.top_gainer'),
-    symbol: insights.topGainer ? resolveAssetSymbol(insights.topGainer.asset) : null,
-    testId: 'pnl-insight-top-gainer',
-    totalPnl: insights.topGainer?.totalPnl ?? null,
-  },
-  {
-    chipColor: 'error',
-    label: t('history.pnl.insights.largest_loss'),
-    symbol: insights.largestLoss ? resolveAssetSymbol(insights.largestLoss.asset) : null,
-    testId: 'pnl-insight-largest-loss',
-    totalPnl: insights.largestLoss?.totalPnl ?? null,
-  },
-]);
+function resolveAssetLabel(assetId: string, disambiguate: boolean): string {
+  const info = getAssetInfo(assetId, NO_COLLECTION_RESOLVE);
+  const symbol = info?.symbol || assetId;
+  if (!disambiguate || !info?.symbol)
+    return symbol;
+
+  if (info.evmChain) {
+    const chainName = getChainName(info.evmChain);
+    if (chainName)
+      return `${symbol} (${chainName})`;
+  }
+
+  return assetId;
+}
+
+function highlightsShareSymbol(): boolean {
+  const { largestLoss, topGainer } = insights;
+  if (!topGainer || !largestLoss || topGainer.asset === largestLoss.asset)
+    return false;
+  return resolveAssetSymbol(topGainer.asset) === resolveAssetSymbol(largestLoss.asset);
+}
+
+const assetHighlights = computed<AssetHighlightRow[]>(() => {
+  const disambiguate = highlightsShareSymbol();
+  return [
+    {
+      chipColor: 'success',
+      label: t('history.pnl.insights.top_gainer'),
+      symbol: insights.topGainer ? resolveAssetLabel(insights.topGainer.asset, disambiguate) : null,
+      testId: 'pnl-insight-top-gainer',
+      totalPnl: insights.topGainer?.totalPnl ?? null,
+    },
+    {
+      chipColor: 'error',
+      label: t('history.pnl.insights.largest_loss'),
+      symbol: insights.largestLoss ? resolveAssetLabel(insights.largestLoss.asset, disambiguate) : null,
+      testId: 'pnl-insight-largest-loss',
+      totalPnl: insights.largestLoss?.totalPnl ?? null,
+    },
+  ];
+});
 </script>
 
 <template>

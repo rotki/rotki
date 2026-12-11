@@ -20,8 +20,33 @@ vi.mock('@/modules/assets/amount-display', () => ({
 }));
 
 vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
-  useAssetInfoRetrieval: (): { getAssetInfo: (id: string) => { symbol: string } | undefined } => ({
-    getAssetInfo: (id: string) => (id === 'eip155:1/erc20:0xA0b8' ? { symbol: 'USDC' } : undefined),
+  NO_COLLECTION_RESOLVE: { collectionParent: false },
+  useAssetInfoRetrieval: (): {
+    getAssetInfo: (id: string, options?: { collectionParent?: boolean }) => { evmChain?: string; symbol: string } | undefined;
+  } => ({
+    getAssetInfo: (id: string, options?: { collectionParent?: boolean }): { evmChain?: string; symbol: string } | undefined => {
+      if (id === 'eip155:1/erc20:0xA0b8')
+        return { evmChain: 'ethereum', symbol: 'USDC' };
+      if (id === 'eip155:42161/erc20:0xaf88')
+        return { evmChain: 'arbitrum_one', symbol: 'USDC' };
+      if (id === 'eip155:1/erc20:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2')
+        return { evmChain: 'ethereum', symbol: options?.collectionParent === false ? 'WETH' : 'ETH' };
+      if (id === 'ETH')
+        return { symbol: 'ETH' };
+      return undefined;
+    },
+  }),
+}));
+
+vi.mock('@/modules/core/common/use-supported-chains', () => ({
+  useSupportedChains: (): { getChainName: (chain: string) => string } => ({
+    getChainName: (chain: string): string => {
+      if (chain === 'ethereum')
+        return 'Ethereum';
+      if (chain === 'arbitrum_one')
+        return 'Arbitrum One';
+      return chain;
+    },
   }),
 }));
 
@@ -109,6 +134,36 @@ describe('pnl insights row', () => {
     expect(wrapper.get('[data-testid="pnl-insight-largest-loss"]').text()).toContain('-100');
     expect(wrapper.get('[data-testid="pnl-insight-net-fee-pnl"]').text()).toContain('-10');
     expect(wrapper.find('[data-testid="pnl-insight-tax-split"]').exists()).toBe(true);
+  });
+
+  it('should render exact token symbol instead of collection parent when WETH and ETH are both highlights', () => {
+    const wrapper = mountRow({
+      insights: {
+        largestLoss: { asset: 'ETH', totalPnl: BigNumber('-5703.48') },
+        netFeePnl: Zero,
+        topGainer: { asset: 'eip155:1/erc20:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2', totalPnl: BigNumber('1541.76') },
+      },
+    });
+
+    const gainerChip = wrapper.get('[data-testid="pnl-insight-top-gainer"] [data-testid="pnl-insight-asset-chip"]');
+    const lossChip = wrapper.get('[data-testid="pnl-insight-largest-loss"] [data-testid="pnl-insight-asset-chip"]');
+    expect(gainerChip.text()).toBe('WETH');
+    expect(lossChip.text()).toBe('ETH');
+  });
+
+  it('should disambiguate distinct assets that share the same token symbol with their chain names', () => {
+    const wrapper = mountRow({
+      insights: {
+        largestLoss: { asset: 'eip155:42161/erc20:0xaf88', totalPnl: BigNumber('-50') },
+        netFeePnl: Zero,
+        topGainer: { asset: 'eip155:1/erc20:0xA0b8', totalPnl: BigNumber('120') },
+      },
+    });
+
+    const gainerChip = wrapper.get('[data-testid="pnl-insight-top-gainer"] [data-testid="pnl-insight-asset-chip"]');
+    const lossChip = wrapper.get('[data-testid="pnl-insight-largest-loss"] [data-testid="pnl-insight-asset-chip"]');
+    expect(gainerChip.text()).toBe('USDC (Ethereum)');
+    expect(lossChip.text()).toBe('USDC (Arbitrum One)');
   });
 
   it('should preserve full unresolved asset identifier as chip title tooltip', () => {

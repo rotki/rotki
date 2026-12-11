@@ -31,10 +31,18 @@ vi.mock('vue-i18n', () => ({
 }));
 
 vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
-  useAssetInfoRetrieval: (): { getAssetInfo: (id: string) => { name?: string; symbol?: string } | undefined } => ({
-    getAssetInfo: (id: string): { name?: string; symbol?: string } | undefined => {
+  NO_COLLECTION_RESOLVE: { collectionParent: false },
+  useAssetInfoRetrieval: (): {
+    getAssetInfo: (id: string, options?: { collectionParent?: boolean }) => { name?: string; symbol?: string } | undefined;
+  } => ({
+    getAssetInfo: (id: string, options?: { collectionParent?: boolean }): { name?: string; symbol?: string } | undefined => {
       if (id === 'eip155:1/erc20:0xA0b8')
         return { name: 'USD Coin', symbol: 'USDC' };
+      if (id === 'eip155:1/erc20:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2') {
+        return options?.collectionParent === false
+          ? { name: 'Wrapped Ether', symbol: 'WETH' }
+          : { name: 'Ethereum', symbol: 'ETH' };
+      }
       return undefined;
     },
   }),
@@ -395,6 +403,22 @@ describe('pnlBreakdownSection', () => {
     assert(searchInput.element instanceof HTMLInputElement);
     expect(searchInput.element.value).toBe('NEXT_02');
     expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual(['NEXT_02']);
+  });
+
+  it('should match wrapped tokens by their own symbol instead of collection parent when searching By Asset', async () => {
+    const wethId = 'eip155:1/erc20:0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2';
+    const wrapper = mountSection({
+      breakdowns: makeBreakdowns({
+        byAsset: [
+          makePnlBreakdownRow({ key: 'ETH', numEvents: 2 }),
+          makePnlBreakdownRow({ key: wethId, numEvents: 3 }),
+        ],
+      }),
+    });
+
+    await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
+    await wrapper.get('[data-testid="pnl-breakdown-asset-search"] input').setValue('WETH');
+    expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual([wethId]);
   });
 
   it('should omit the total footer row when the active breakdown has no rows', () => {

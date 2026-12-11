@@ -18,7 +18,7 @@ import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
-import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
+import { NO_COLLECTION_RESOLVE, useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { useLocations } from '@/modules/core/common/use-locations';
 import { onePage } from '@/modules/core/table/pagination-filter-utils';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
@@ -83,7 +83,7 @@ const displayedRows = computed<readonly DisplayBreakdownRow[]>(() => {
   const rows = get(activeRows);
   const filtered = get(activeTab) === PnlBreakdownTab.ASSET
     ? filterAssetBreakdownRows(rows, get(assetSearch), (assetId) => {
-        const info = getAssetInfo(assetId);
+        const info = getAssetInfo(assetId, NO_COLLECTION_RESOLVE);
         return info ? { name: info.name, symbol: info.symbol } : null;
       })
     : rows;
@@ -168,7 +168,7 @@ function monthLabel(rowKey: string): string {
 function resolveSortLabel(rowKey: string): string {
   switch (get(activeTab)) {
     case PnlBreakdownTab.ASSET:
-      return getAssetInfo(rowKey)?.symbol || rowKey;
+      return getAssetInfo(rowKey, NO_COLLECTION_RESOLVE)?.symbol || rowKey;
     case PnlBreakdownTab.CATEGORY:
       return categoryTitle(rowKey);
     case PnlBreakdownTab.LOCATION:
