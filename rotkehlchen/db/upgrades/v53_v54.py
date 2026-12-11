@@ -896,11 +896,11 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
             row[0]
             for row in write_cursor.execute(
                 'SELECT DISTINCT h.group_identifier FROM history_events h '
-                'WHERE h.location=? AND h.type=? AND h.notes LIKE ? '
+                'WHERE h.location=? AND +h.type=? AND h.notes LIKE ? '
                 'AND NOT EXISTS ('
                 '    SELECT 1 FROM history_events h2 '
                 '    INNER JOIN history_events_mappings m ON m.parent_identifier=h2.identifier '
-                '    WHERE h2.group_identifier=h.group_identifier AND h2.location=h.location '
+                '    WHERE h2.group_identifier=h.group_identifier '
                 '    AND m.name=? AND m.value=?'
                 ')',
                 (
@@ -938,7 +938,7 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
             ]
 
             first_leg = trade_legs[0]
-            _, entry_type, _, timestamp, location_label, _, _, notes, _, _, raw_extra, ignored = first_leg  # noqa: E501
+            _, entry_type, _, timestamp, location_label, _, _, notes, _, _, raw_extra, _ = first_leg  # noqa: E501
             extra_data: dict[str, object] = {}
             if raw_extra:
                 try:
@@ -960,20 +960,23 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
             if not isinstance(direction, str) or not direction:
                 direction = (notes or '').removeprefix(_HYPERLIQUID_PERP_NOTES_PREFIX)
 
-            settlement_asset: str | None = None
-            for leg in trade_legs:
-                if leg[5] == _HYPERLIQUID_ARB_USDC:
-                    settlement_asset = leg[5]
-                    break
-            if settlement_asset is None:
+            settlement_row = fee_or_rebate_rows[0] if fee_or_rebate_rows else None
+            if settlement_row is None:
+                for leg in trade_legs:
+                    if leg[5] == _HYPERLIQUID_ARB_USDC:
+                        settlement_row = leg
+                        break
+            if settlement_row is None:
                 # Fall back to the quote leg when a custom/test USDC identifier was used.
                 quote_subtype = 'spend' if extra_data.get('side') == 'B' else 'receive'
                 for leg in trade_legs:
                     if leg[9] == quote_subtype:
-                        settlement_asset = leg[5]
+                        settlement_row = leg
                         break
-            if settlement_asset is None:
-                settlement_asset = first_leg[5]
+            if settlement_row is None:
+                settlement_row = first_leg
+            settlement_asset = settlement_row[5]
+            ignored = settlement_row[11]
 
             write_cursor.executemany(
                 'DELETE FROM history_events WHERE identifier=?',
@@ -1031,6 +1034,8 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
                     )
                 next_seq += 1
 
+        # Historical balances have not been computed in any v53 DB yet, so we do not need
+        # to invalidate or clear them after rewriting these events.
         write_cursor.execute(
             'DELETE FROM used_query_ranges WHERE name LIKE ? ESCAPE ?',
             ('hyperliquid\\_core\\_history\\_%', '\\'),
