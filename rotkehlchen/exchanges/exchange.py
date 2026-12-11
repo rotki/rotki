@@ -365,7 +365,7 @@ class ExchangeWithoutApiSecret(CacheableMixIn, LockableQueryMixIn):
         oracle in a single request. Assets for which no price could be found get a zero
         value (price errors are logged by the inquirer).
         """
-        prices = Inquirer.find_main_currency_prices(list(amounts))
+        prices = Inquirer.find_holding_prices(list(amounts))
         balances: defaultdict[AssetWithOracles, Balance] = defaultdict(Balance)
         for asset, amount in amounts.items():
             balances[asset] = Balance(

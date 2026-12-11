@@ -1,18 +1,18 @@
 import type { ProtocolBalances } from '@/modules/balances/types/blockchain-balances';
 import { type Balance, type BigNumber, Zero } from '@rotki/common';
 
-export function assetSum(balances: Record<string, ProtocolBalances>, isAssetIgnored: (asset: string) => boolean): BigNumber {
+export function assetSum(balances: Record<string, ProtocolBalances>, isAssetHidden: (asset: string) => boolean): BigNumber {
   return Object.entries(balances).reduce((sum, [asset, protocols]) => {
-    if (isAssetIgnored(asset))
+    if (isAssetHidden(asset))
       return sum;
 
     return sum.plus(Object.entries(protocols).reduce((previousValue, [_protocol, balance]) => previousValue.plus(balance.value), Zero));
   }, Zero);
 }
 
-export function exchangeAssetSum(balances: Record<string, Balance>, isAssetIgnored: (asset: string) => boolean): BigNumber {
+export function exchangeAssetSum(balances: Record<string, Balance>, isAssetHidden: (asset: string) => boolean): BigNumber {
   return Object.entries(balances).reduce((sum, [asset, balance]) => {
-    if (isAssetIgnored(asset))
+    if (isAssetHidden(asset))
       return sum;
 
     return sum.plus(balance.value);

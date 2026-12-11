@@ -6,8 +6,8 @@ import { isDefined } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import LatestPriceFormDialog from '@/modules/assets/prices/latest/LatestPriceFormDialog.vue';
+import MissingPriceRow from '@/modules/assets/prices/missing/MissingPriceRow.vue';
 import { usePriceRefresh } from '@/modules/assets/prices/use-price-refresh';
 import { useSetting } from '@/modules/settings/use-setting';
 
@@ -75,34 +75,12 @@ async function onAdded(asset: string): Promise<void> {
         class="border border-rui-grey-300 dark:border-rui-grey-800 rounded-sm overflow-hidden divide-y divide-rui-grey-200 dark:divide-rui-grey-800 max-h-90 overflow-y-auto"
         data-testid="missing-prices-list"
       >
-        <div
+        <MissingPriceRow
           v-for="asset in identifiers"
           :key="asset"
-          class="flex items-center justify-between gap-4 px-4 py-2"
-        >
-          <AssetDetails
-            :asset="asset"
-            :display="{ dense: true }"
-            :actions="{ hideMenu: true }"
-            class="min-w-0 max-w-70"
-          />
-          <RuiButton
-            size="sm"
-            color="primary"
-            variant="outlined"
-            class="shrink-0"
-            data-testid="missing-price-add"
-            @click="addPrice(asset)"
-          >
-            <template #prepend>
-              <RuiIcon
-                name="lu-plus"
-                size="16"
-              />
-            </template>
-            {{ t('missing_prices_dialog.add_price') }}
-          </RuiButton>
-        </div>
+          :asset="asset"
+          @add-price="addPrice($event)"
+        />
       </div>
 
       <div

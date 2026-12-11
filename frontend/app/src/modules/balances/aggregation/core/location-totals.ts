@@ -11,12 +11,12 @@ import { TRADE_LOCATION_BLOCKCHAIN } from '@/modules/core/common/defaults';
  * @remarks
  * An account whose balances arrived without an `assets` map contributes nothing rather than failing.
  */
-export function blockchainValue(balances: Balances, isAssetIgnored: (identifier: string) => boolean): BigNumber {
+export function blockchainValue(balances: Balances, isAssetHidden: (identifier: string) => boolean): BigNumber {
   let total = Zero;
   for (const accounts of Object.values(balances)) {
     for (const { assets } of Object.values(accounts)) {
       if (assets)
-        total = total.plus(assetSum(assets, isAssetIgnored));
+        total = total.plus(assetSum(assets, isAssetHidden));
     }
   }
   return total;
@@ -25,9 +25,9 @@ export function blockchainValue(balances: Balances, isAssetIgnored: (identifier:
 /** Each location's total in a location map such as the exchanges', ignored assets left out. */
 export function locationMapTotals(
   balances: ExchangeData,
-  isAssetIgnored: (identifier: string) => boolean,
+  isAssetHidden: (identifier: string) => boolean,
 ): { location: string; total: BigNumber }[] {
-  return Object.entries(balances).map(([location, assets]) => ({ location, total: exchangeAssetSum(assets, isAssetIgnored) }));
+  return Object.entries(balances).map(([location, assets]) => ({ location, total: exchangeAssetSum(assets, isAssetHidden) }));
 }
 
 function addTo(totals: Record<string, BigNumber>, location: string, value: BigNumber): void {
@@ -62,7 +62,7 @@ export function totalsByChainLocation(
   balances: Balances,
   locations: readonly string[],
   matchChain: (location: string) => string | undefined,
-  isAssetIgnored: (identifier: string) => boolean,
+  isAssetHidden: (identifier: string) => boolean,
 ): Record<string, BigNumber> {
   const totals: Record<string, BigNumber> = {};
   for (const location of locations) {
@@ -70,7 +70,7 @@ export function totalsByChainLocation(
     if (!chain || !balances[chain])
       continue;
 
-    const total = blockchainValue({ [chain]: balances[chain] }, isAssetIgnored);
+    const total = blockchainValue({ [chain]: balances[chain] }, isAssetHidden);
     if (!total.isZero())
       totals[location] = total;
   }

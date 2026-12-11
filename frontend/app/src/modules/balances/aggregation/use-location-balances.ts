@@ -32,7 +32,7 @@ export interface UseLocationBalancesReturn {
 /** The balances and totals per trade location, on-chain, exchange, bank and manual alike. */
 export function useLocationBalances(options: UseLocationBalancesOptions): UseLocationBalancesReturn {
   const { blockchainBalances, context, locationBalances, manualBalances } = options;
-  const { isAssetIgnored } = context;
+  const { isAssetHidden } = context;
   const { manualBalanceByLocation } = useManualBalanceData();
   const { tradeLocations } = useLocations();
   const { matchChain } = useSupportedChains();
@@ -49,8 +49,8 @@ export function useLocationBalances(options: UseLocationBalancesOptions): UseLoc
     });
 
   const balancesByLocation = computed<Record<string, BigNumber>>(() => totalsByLocation(
-    blockchainValue(toValue(blockchainBalances), isAssetIgnored),
-    locationMapTotals(toValue(locationBalances), isAssetIgnored),
+    blockchainValue(toValue(blockchainBalances), isAssetHidden),
+    locationMapTotals(toValue(locationBalances), isAssetHidden),
     get(manualBalanceByLocation),
   ));
 
@@ -66,7 +66,7 @@ export function useLocationBalances(options: UseLocationBalancesOptions): UseLoc
     toValue(blockchainBalances),
     get(tradeLocations).map(location => location.identifier),
     matchChain,
-    isAssetIgnored,
+    isAssetHidden,
   ));
 
   return {

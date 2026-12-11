@@ -674,6 +674,9 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
             manual_current_prices: dict[str, tuple[Asset, Price]],
             only_cache: bool = False,
     ) -> FVal:
+        if asset.identifier in Inquirer.valuation_excluded_ids:
+            return ZERO
+
         cache_key = (asset.identifier, timestamp)
         if cache_key in price_cache:
             return price_cache[cache_key]

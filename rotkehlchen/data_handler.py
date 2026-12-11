@@ -6,11 +6,13 @@ import tempfile
 import zlib
 from compression import zstd
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from threading import Lock
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 from sqlcipher3 import dbapi2 as sqlcipher  # pylint: disable=no-name-in-module
 
 from rotkehlchen.api.websockets.typedefs import DBUploadStatusStep, WSMessageType
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants.misc import AUTO_BACKUP_DIR_PREFIX, USERDB_NAME, USERSDIR_NAME
 from rotkehlchen.crypto import decrypt_backup, decrypt_legacy, encrypt_backup, is_backup_format
 from rotkehlchen.db.dbhandler import DBHandler
@@ -24,6 +26,7 @@ from rotkehlchen.errors.misc import (
     RemoteBackupError,
     SystemPermissionError,
 )
+from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.premium.backup_container import (
     MALFORMED_BACKUP_MSG,
@@ -37,7 +40,6 @@ from rotkehlchen.utils.misc import timestamp_to_date, ts_now
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import ModifiableDBSettings
     from rotkehlchen.types import Timestamp
     from rotkehlchen.user_messages import MessagesAggregator
@@ -73,6 +75,7 @@ class DataHandler:
         self.username = 'no_user'
         self.msg_aggregator = msg_aggregator
         self.sql_vm_instructions_cb = sql_vm_instructions_cb
+        self._valuation_exclusions_lock = Lock()
 
     def _get_user_data_dir(self, username: str) -> Path:
         """Return the user's directory after ensuring the name is one safe path component.
@@ -270,6 +273,41 @@ class DataHandler:
                 self.db.remove_from_ignored_assets(write_cursor=write_cursor, asset=asset)
 
         return to_unignore, not_ignored
+
+    def load_valuation_excluded_assets(self) -> None:
+        """Makes the Inquirer skip current prices of the assets the user excluded from valuation"""
+        with self._valuation_exclusions_lock, self.db.conn.read_ctx() as cursor:
+            Inquirer.valuation_excluded_ids = frozenset(self.db.get_valuation_excluded_asset_ids(cursor))  # noqa: E501
+
+    def modify_valuation_excluded_assets(
+            self,
+            asset_ids: Sequence[str],
+            exclude: bool,
+    ) -> tuple[set[str], set[str]]:
+        """Excludes the given assets from current valuation or includes them again.
+
+        Identifiers rather than assets, so that an exclusion of a since deleted asset can still be
+        removed. Returns the identifiers that changed and the ones already in the requested state.
+        """
+        with self._valuation_exclusions_lock:
+            with self.db.conn.read_ctx() as cursor:
+                excluded_ids = self.db.get_valuation_excluded_asset_ids(cursor)
+
+            requested = set(asset_ids)
+            changed = requested - excluded_ids if exclude else requested & excluded_ids
+            if changed:
+                with self.db.user_write() as write_cursor:
+                    if exclude:
+                        self.db.add_valuation_excluded_assets(write_cursor, changed)
+                    else:
+                        self.db.remove_valuation_excluded_assets(write_cursor, changed)
+                if not exclude:
+                    Inquirer.remove_cache_prices_for_asset(assets_to_invalidate={Asset(x) for x in changed})  # noqa: E501
+                Inquirer.valuation_excluded_ids = frozenset(
+                    excluded_ids | changed if exclude else excluded_ids - changed,
+                )
+
+        return changed, requested - changed
 
     def get_users(self) -> dict[str, str]:
         """Returns a dict with all users in the system.

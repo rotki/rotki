@@ -358,6 +358,17 @@ class AccountsService:
         result = {'successful': list(succeeded), 'no_action': list(no_action)}
         return OkResult(result)
 
+    def get_valuation_excluded_assets(self) -> ApiResult:
+        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            return OkResult(list(self.rotkehlchen.data.db.get_valuation_excluded_asset_ids(cursor)))  # noqa: E501
+
+    def modify_valuation_excluded_assets(self, asset_ids: list[str], exclude: bool) -> ApiResult:
+        succeeded, no_action = self.rotkehlchen.data.modify_valuation_excluded_assets(
+            asset_ids=asset_ids,
+            exclude=exclude,
+        )
+        return OkResult({'successful': list(succeeded), 'no_action': list(no_action)})
+
     def get_xpub_balances(self, xpub_data: XpubData, ignore_cache: bool) -> ApiResult:
         try:
             if ignore_cache:

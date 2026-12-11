@@ -20,7 +20,7 @@ export function useExchangeData(): UseExchangeDataReturn {
   const { exchangeBalances } = storeToRefs(useBalancesStore());
   const { connectedExchanges } = storeToRefs(useConnectedExchangesStore());
   const nonSyncingExchanges = useSetting('nonSyncingExchanges');
-  const { isAssetIgnored } = useAssetsStore();
+  const { isAssetHiddenFromBalances } = useAssetsStore();
 
   const exchanges = computed<ExchangeInfo[]>(() => {
     const balances = get(exchangeBalances);
@@ -28,7 +28,7 @@ export function useExchangeData(): UseExchangeDataReturn {
       .map(value => ({
         balances: balances[value],
         location: value,
-        total: exchangeAssetSum(balances[value], isAssetIgnored),
+        total: exchangeAssetSum(balances[value], isAssetHiddenFromBalances),
       }))
       .sort((a, b) => sortDesc(a.total, b.total));
   });

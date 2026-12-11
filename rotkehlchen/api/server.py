@@ -238,6 +238,7 @@ from rotkehlchen.api.v1.resources import (
     UserPremiumSyncResource,
     UsersByNameResource,
     UsersResource,
+    ValuationExcludedAssetsResource,
     WatchersResource,
     create_blueprint,
 )
@@ -427,6 +428,7 @@ URLS_V1: URLS = [
     ('/assets/prices/historical', HistoricalAssetsPriceResource),
     ('/assets/ignored', IgnoredAssetsResource),
     ('/assets/ignored/whitelist', FalsePositiveSpamTokenResource),
+    ('/assets/valuation_excluded', ValuationExcludedAssetsResource),
     ('/assets/spam', SpamTokenResource),
     ('/assets/updates', AssetUpdatesResource),
     ('/assets/user', UserAssetsResource),

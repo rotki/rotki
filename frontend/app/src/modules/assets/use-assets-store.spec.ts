@@ -51,6 +51,20 @@ describe('useAssetsStore', () => {
     });
   });
 
+  describe('isAssetHiddenFromBalances', () => {
+    it('should hide ignored assets and assets excluded from valuation, which are not ignored', () => {
+      const store = useAssetsStore();
+      store.ignoredAssets = ['SPAM'];
+      store.valuationExcludedAssets = ['NOTE'];
+
+      expect(store.isAssetHiddenFromBalances('SPAM')).toBe(true);
+      expect(store.isAssetHiddenFromBalances('NOTE')).toBe(true);
+      expect(store.isAssetHiddenFromBalances('ETH')).toBe(false);
+      expect(store.isAssetExcludedFromValuation('NOTE')).toBe(true);
+      expect(store.isAssetIgnored('NOTE')).toBe(false);
+    });
+  });
+
   describe('isAssetWhitelisted', () => {
     it('should tell a whitelisted asset from one that is not, following the list', () => {
       const store = useAssetsStore();

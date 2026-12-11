@@ -6007,8 +6007,19 @@
   },
   "missing_prices_dialog": {
     "add_price": "Add price",
-    "description": "These assets had an oracle price before but currently report none. Add a manual price to restore their value.",
+    "description": "These assets had an oracle price before but currently report none. Add a manual price to restore their value, exclude an asset you no longer value, or ignore an unwanted one.",
     "empty": "All prices resolved",
+    "exclude": {
+      "confirm_message": "rotki stops looking up its price and leaves it out of your current balances and totals. Its history, past prices and profit and loss reports stay as they are.\nYou can include it again from the note under the dashboard assets.",
+      "confirm_title": "Exclude {symbol} from current valuation?",
+      "error": "Could not exclude the asset: {message}",
+      "label": "Exclude from current valuation"
+    },
+    "ignore": {
+      "confirm_message": "Ignoring hides the asset everywhere, including its history events, and leaves it out of accounting, so profit and loss reports change, also past ones.\nYou can unignore it later in Asset Management.",
+      "confirm_title": "Ignore {symbol}?",
+      "label": "Ignore asset"
+    },
     "open_manager": "Open price manager",
     "title": "Missing prices"
   },
@@ -8676,6 +8687,18 @@
   },
   "validator_filter_input": {
     "label": "Select validator"
+  },
+  "valuation_exclusion": {
+    "description": "rotki does not look up current prices for these assets and leaves them out of your current balances and totals. Their history, past prices and profit and loss reports are unchanged.",
+    "include": "Include",
+    "include_error": "Could not include the asset again: {message}",
+    "load_error": {
+      "message": "Failed to retrieve the assets excluded from current valuation: {error}",
+      "title": "Couldn't load excluded assets"
+    },
+    "manage": "Manage",
+    "note": "{count} asset is excluded from current valuation and not shown or counted here. | {count} assets are excluded from current valuation and not shown or counted here.",
+    "title": "Excluded from current valuation"
   },
   "wallet_connect_qr": {
     "copied": "Copied!",

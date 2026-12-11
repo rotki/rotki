@@ -848,12 +848,16 @@ class EvmTokens(ABC):  # noqa: B024
                         source=ObservationSource.BALANCE_QUERY,
                     )
 
-        token_price = cast('dict[EvmToken, Price]', Inquirer.find_main_currency_prices(list(tokens_with_balance)))  # noqa: E501
+        token_price = cast('dict[EvmToken, Price]', Inquirer.find_holding_prices(list(tokens_with_balance)))  # noqa: E501
         # the NFT's manual price only fills in for a token without a price of its own, so that
         # a manual price set for the token after disabling the module is respected
         unpriced_nft_tokens = [
             token for token in tokens_with_balance
-            if token.identifier in nft_manual_prices and token_price.get(token, ZERO) == ZERO
+            if (
+                token.identifier in nft_manual_prices and
+                token.identifier not in Inquirer.valuation_excluded_ids and
+                token_price.get(token, ZERO) == ZERO
+            )
         ]
         if len(unpriced_nft_tokens) != 0:
             price_asset_prices = Inquirer.find_main_currency_prices(list({

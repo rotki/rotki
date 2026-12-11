@@ -6,7 +6,9 @@ import { sortDesc } from '@/modules/core/common/data/bignumbers';
 import { balanceSum } from '@/modules/core/common/data/calculation';
 
 export interface AccountAssetPorts {
-  readonly isAssetIgnored: (identifier: string) => boolean;
+  readonly isAssetHidden: (identifier: string) => boolean;
+  /** Asked with the identifier as held, see `AggregationContext.isAssetExcluded`. */
+  readonly isAssetExcluded: (identifier: string) => boolean;
   readonly resolveIdentifier: (identifier: string) => string;
 }
 
@@ -15,13 +17,14 @@ export interface AccountAssetPorts {
  * protocol entries left out.
  *
  * @remarks
- * Identifiers that resolve to the same asset are merged, and the ignore check runs on the resolved one.
+ * Identifiers that resolve to the same asset are merged. The hidden check runs on the resolved one,
+ * and the valuation exclusion on the one as held, which is what it is stored under.
  */
 export function accountAssetBalances(balances: Record<string, ProtocolBalances>, ports: AccountAssetPorts): AssetBalance[] {
   const byAsset = new Map<string, Balance>();
   for (const [asset, protocols] of Object.entries(balances)) {
     const identifier = ports.resolveIdentifier(asset);
-    if (ports.isAssetIgnored(identifier))
+    if (ports.isAssetExcluded(asset) || ports.isAssetHidden(identifier))
       continue;
 
     for (const balance of Object.values(protocols)) {

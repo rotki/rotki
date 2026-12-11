@@ -160,6 +160,14 @@ export const IgnoredAssetResponse = z.object({
 
 export type IgnoredAssetResponse = z.infer<typeof IgnoredAssetResponse>;
 
+/** The assets a valuation exclusion change applied to, and those already in the asked state. */
+export const ValuationExclusionResponse = z.object({
+  noAction: z.array(z.string()),
+  successful: z.array(z.string()),
+});
+
+export type ValuationExclusionResponse = z.infer<typeof ValuationExclusionResponse>;
+
 const EvmNativeToken = ['ETH'];
 
 export function isEvmNativeToken(asset: string): boolean {

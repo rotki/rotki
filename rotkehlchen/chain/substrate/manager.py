@@ -19,7 +19,6 @@ from rotkehlchen.chain.manager import ChainManager
 from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL
 from rotkehlchen.constants.assets import A_DOT, A_KSM
-from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
@@ -572,10 +571,8 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
             self,
             addresses: Sequence[SubstrateAddress],
     ) -> dict[SubstrateAddress, BalanceSheet]:
-        price = Inquirer.find_price(
-            from_asset=(asset := A_DOT if self.chain == SupportedBlockchain.POLKADOT else A_KSM),
-            to_asset=CachedSettings().main_currency,
-        )
+        asset = A_DOT if self.chain == SupportedBlockchain.POLKADOT else A_KSM
+        price = Inquirer.find_holding_price(asset)
 
         wait_until_a_node_is_available(
             substrate_manager=self,

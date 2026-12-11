@@ -40,7 +40,7 @@ export interface HoldingsInputs {
 export function useHoldingsContributions(): HoldingsInputs {
   const { manualBalances, visibleBalances: balances } = storeToRefs(useBalancesStore());
   const { nftValue } = storeToRefs(useStatisticsStore());
-  const { isAssetIgnored } = useAssetsStore();
+  const { isAssetHiddenFromBalances } = useAssetsStore();
   const { isPricePending } = usePriceUtils();
   const { useLiabilities } = useAggregatedBalances();
   const { exchanges } = useExchangeData();
@@ -62,11 +62,11 @@ export function useHoldingsContributions(): HoldingsInputs {
 
   function isChainPricePending(accounts: Balances[string]): boolean {
     return Object.values(accounts).some(({ assets }) => Object.keys(assets ?? {})
-      .some(asset => !isAssetIgnored(asset) && isPricePending(asset)));
+      .some(asset => !isAssetHiddenFromBalances(asset) && isPricePending(asset)));
   }
 
   function isEffectivelyIgnored(asset: string): boolean {
-    return isAssetIgnored(asset) || (!get(nftsInNetValue) && isErc721OrSolanaNft(asset));
+    return isAssetHiddenFromBalances(asset) || (!get(nftsInNetValue) && isErc721OrSolanaNft(asset));
   }
 
   function chainContribution(chain: string, accounts: Balances[string]): SourceContribution {
@@ -85,7 +85,7 @@ export function useHoldingsContributions(): HoldingsInputs {
       ? []
       : [{ kind: SourceKind.BANK, loading: false, location: 'banks', value: get(bankTotal) } satisfies SourceContribution]),
     ...get(manualBalances)
-      .filter(({ asset }) => !isAssetIgnored(asset))
+      .filter(({ asset }) => !isAssetHiddenFromBalances(asset))
       .map(({ location, value }): SourceContribution => ({ kind: SourceKind.MANUAL, loading: false, location, value })),
   ]);
 

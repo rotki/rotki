@@ -523,9 +523,12 @@ class AssetsService:
             ignore_cache: bool,
     ) -> ApiResult:
         assets_price: dict[Asset, list[Price | (int | None)]] = {}
+        excluded_ids = Inquirer.valuation_excluded_ids
         non_nft_assets = []
         for asset in assets:
-            if asset.asset_type == AssetType.NFT:
+            if asset.identifier in excluded_ids and asset != target_asset:
+                assets_price[asset] = [ZERO_PRICE, CurrentPriceOracle.BLOCKCHAIN.value]
+            elif asset.asset_type == AssetType.NFT:
                 if isinstance(nft_query := self._eth_module_query(
                     module_name='nfts',
                     method='get_nfts_with_price',

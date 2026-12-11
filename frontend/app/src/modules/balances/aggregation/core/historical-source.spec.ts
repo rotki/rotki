@@ -41,7 +41,8 @@ function fullContext(overrides: Partial<AggregationContext & HistoricalSourceCon
   return {
     ...createContext(),
     collectionOf: (): string | undefined => undefined,
-    isAssetIgnored: (): boolean => false,
+    isAssetExcluded: (): boolean => false,
+    isAssetHidden: (): boolean => false,
     mainAssetOf: (): string | undefined => undefined,
     ...overrides,
   };
@@ -148,7 +149,7 @@ describe('fromHistoricalEntries with summarizeBalances', () => {
       entry({ asset: 'SPAM', amount: bigNumberify('9'), location: 'kraken', protocol: null }),
     ];
     const context = fullContext({
-      isAssetIgnored: (asset: string): boolean => asset === 'SPAM',
+      isAssetHidden: (asset: string): boolean => asset === 'SPAM',
       resolveIdentifier: (id: string): string => (id === 'ETH2' ? 'ETH' : id),
     });
     const rows = summarizeBalances(

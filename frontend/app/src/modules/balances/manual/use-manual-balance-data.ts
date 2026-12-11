@@ -16,7 +16,7 @@ interface UseManualBalanceDataReturn {
 
 export function useManualBalanceData(): UseManualBalanceDataReturn {
   const { manualBalances, manualLiabilities } = storeToRefs(useBalancesStore());
-  const { isAssetIgnored } = useAssetsStore();
+  const { isAssetHiddenFromBalances } = useAssetsStore();
 
   const manualLabels = computed<string[]>(() => {
     const labels: string[] = [];
@@ -59,7 +59,7 @@ export function useManualBalanceData(): UseManualBalanceDataReturn {
   });
 
   const manualBalanceByLocation = computed<LocationBalance[]>(() => {
-    const balances = get(manualBalances).filter(({ asset }) => !isAssetIgnored(asset));
+    const balances = get(manualBalances).filter(({ asset }) => !isAssetHiddenFromBalances(asset));
 
     const aggregateManualBalancesByLocation: BalanceByLocation = balances.reduce(
       (result: BalanceByLocation, manualBalance: LocationBalance) => {

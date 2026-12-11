@@ -178,7 +178,7 @@ class SolanaManager(ChainManagerWithTransactions[SolanaAddress], ChainManagerWit
         May raise RemoteError if there is a problem with querying the external service.
         """
         chain_balances: defaultdict[SolanaAddress, BalanceSheet] = defaultdict(BalanceSheet)
-        native_token_price = Inquirer.find_main_currency_price(A_SOL)
+        native_token_price = Inquirer.find_holding_price(A_SOL)
         for account, balance in self.get_multi_balance(addresses).items():
             if balance != ZERO:
                 chain_balances[account].assets[A_SOL][DEFAULT_BALANCE_LABEL] = Balance(
@@ -188,7 +188,7 @@ class SolanaManager(ChainManagerWithTransactions[SolanaAddress], ChainManagerWit
 
         for account in addresses:
             token_balances = self.get_token_balances(account)
-            token_prices = Inquirer.find_main_currency_prices(list(token_balances))
+            token_prices = Inquirer.find_holding_prices(list(token_balances))
             for token, balance in token_balances.items():
                 chain_balances[account].assets[token][DEFAULT_BALANCE_LABEL] = Balance(
                     amount=balance,

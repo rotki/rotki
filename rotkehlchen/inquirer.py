@@ -460,6 +460,9 @@ class Inquirer:
     special_tokens: set[str]
     # asset identifiers in the EURe collection (collection_id=240), pegged to EUR
     eur_pegged_assets: set[str]
+    # identifiers of the assets the logged-in user excluded from current valuation, which
+    # find_holding_prices does not price. Every other lookup prices them as usual.
+    valuation_excluded_ids: frozenset[str] = frozenset()
     weth: EvmToken
     usd: FiatAsset
 
@@ -1312,6 +1315,34 @@ class Inquirer:
         )
 
     @staticmethod
+    def find_holding_price(asset: Asset) -> Price:
+        """Value a directly held asset in the user's main currency."""
+        if asset.identifier in Inquirer.valuation_excluded_ids:
+            return ZERO_PRICE
+
+        return Inquirer.find_main_currency_price(asset)
+
+    @staticmethod
+    def find_holding_prices(assets: Sequence[Asset]) -> dict[Asset, Price]:
+        """Find the main currency prices of held assets, to value the user's balances.
+
+        An asset the user excluded from current valuation gets ZERO_PRICE without a query. Use
+        find_main_currency_prices for any other lookup, such as converting a price quoted in an
+        excluded asset, which must still value it.
+        """
+        exclusions = Inquirer.valuation_excluded_ids
+        prices, to_query = {}, []
+        for asset in assets:
+            if asset.identifier in exclusions:
+                prices[asset] = ZERO_PRICE
+            else:
+                to_query.append(asset)
+
+        if len(to_query) != 0:
+            prices.update(Inquirer.find_main_currency_prices(to_query))
+        return prices
+
+    @staticmethod
     def find_main_currency_prices(
             from_assets: Sequence[Asset],
             ignore_cache: bool = False,
@@ -1991,6 +2022,7 @@ class Inquirer:
         inquirer._uniswapv2 = None
         inquirer._uniswapv3 = None
         inquirer._oracle_state = None
+        Inquirer.valuation_excluded_ids = frozenset()
         # Calls of the old session may outlive the logout. Wake their waiters and drop their
         # entries so that no call of the next session waits on or consumes their results.
         with Inquirer._inflight_prices_lock:

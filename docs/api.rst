@@ -11715,6 +11715,110 @@ Dealing with ignored assets
    :statuscode 500: Internal rotki error
 
 
+Excluding assets from current valuation
+=======================================
+
+An asset excluded from current valuation keeps its balances, history events, historical prices and accounting, but rotki stops looking up its current price. Current price queries return a zero price for it, attributed to the blockchain oracle, so it adds nothing to the current portfolio value. Only valuing the asset as a holding is skipped: a price quoted in an excluded asset, such as an NFT priced in it, or a pool token holding it, is still worked out normally.
+
+.. http:get:: /api/(version)/assets/valuation_excluded
+
+   Doing a GET on this endpoint returns the identifiers of the assets excluded from current valuation.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/assets/valuation_excluded HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": ["eip155:1/erc20:0xCFEAead4947f0705A14ec42aC3D44129E1Ef3eD5"],
+          "message": ""
+      }
+
+   :resjson list result: The identifiers of the assets excluded from current valuation.
+   :statuscode 200: Assets successfully queried
+   :statuscode 401: User is not logged in.
+   :statuscode 500: Internal rotki error
+
+.. http:put:: /api/(version)/assets/valuation_excluded
+
+   Doing a PUT on this endpoint excludes the given assets from current valuation. Fiat assets can not be excluded.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      PUT /api/1/assets/valuation_excluded HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"assets": ["eip155:1/erc20:0xCFEAead4947f0705A14ec42aC3D44129E1Ef3eD5"]}
+
+   :reqjson list assets: The identifiers of the assets to exclude from current valuation.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {"successful": ["eip155:1/erc20:0xCFEAead4947f0705A14ec42aC3D44129E1Ef3eD5"], "no_action": []},
+          "message": ""
+      }
+
+   :resjson list successful: The assets that were excluded from current valuation.
+   :resjson list no_action: The assets that were already excluded, on which no action was taken.
+   :statuscode 200: Assets successfully excluded
+   :statuscode 400: Provided JSON or data is in some way malformed, an asset is unknown or an asset is fiat.
+   :statuscode 401: User is not logged in.
+   :statuscode 500: Internal rotki error
+
+.. http:delete:: /api/(version)/assets/valuation_excluded
+
+   Doing a DELETE on this endpoint includes the given assets in current valuation again. Their cached current prices are dropped, so they are priced afresh. The identifiers are not checked against the asset database, so the exclusion of a since deleted asset can still be removed.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      DELETE /api/1/assets/valuation_excluded HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"assets": ["eip155:1/erc20:0xCFEAead4947f0705A14ec42aC3D44129E1Ef3eD5"]}
+
+   :reqjson list assets: The identifiers of the assets to include in current valuation again.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {"successful": ["eip155:1/erc20:0xCFEAead4947f0705A14ec42aC3D44129E1Ef3eD5"], "no_action": []},
+          "message": ""
+      }
+
+   :resjson list successful: The assets that are included in current valuation again.
+   :resjson list no_action: The assets that were not excluded, on which no action was taken.
+   :statuscode 200: Assets successfully included again
+   :statuscode 400: Provided JSON or data is in some way malformed.
+   :statuscode 401: User is not logged in.
+   :statuscode 500: Internal rotki error
+
+
 False positive in spam assets
 ==============================
 

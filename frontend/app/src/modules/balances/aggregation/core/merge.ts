@@ -1,16 +1,17 @@
 import type { AggregationContext, AssetBalanceEntries } from '@/modules/balances/aggregation/core/aggregation-types';
 import { addBalanceEntry } from '@/modules/balances/aggregation/core/balance-entry';
 
-type ListingContext = Pick<AggregationContext, 'isAssetIgnored' | 'resolveIdentifier'>;
+type ListingContext = Pick<AggregationContext, 'isAssetExcluded' | 'isAssetHidden' | 'resolveIdentifier'>;
 
 /**
- * Whether an asset shows in the balance tables: under its resolved identifier, it is not ignored.
+ * Whether an asset shows in the balance tables: it is not hidden under its resolved identifier, nor
+ * excluded from valuation under the one it is held as.
  *
  * @remarks
  * The rule {@link mergeSources} applies, which inlines it to resolve each identifier only once.
  */
 export function isListedAsset(asset: string, context: ListingContext): boolean {
-  return !context.isAssetIgnored(context.resolveIdentifier(asset));
+  return !context.isAssetExcluded(asset) && !context.isAssetHidden(context.resolveIdentifier(asset));
 }
 
 /**
@@ -29,8 +30,11 @@ export function mergeSources(
 
   for (const source of sources) {
     for (const [asset, protocols] of Object.entries(source)) {
+      if (context.isAssetExcluded(asset))
+        continue;
+
       const identifier = context.resolveIdentifier(asset);
-      if (hideIgnored && context.isAssetIgnored(identifier))
+      if (hideIgnored && context.isAssetHidden(identifier))
         continue;
 
       const assetEntries = merged[identifier] ??= {};

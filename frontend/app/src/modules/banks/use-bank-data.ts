@@ -39,7 +39,7 @@ interface UseBankDataReturn {
 export function useBankData(): UseBankDataReturn {
   const { connections } = storeToRefs(useBankConnectionsStore());
   const { bankBalances } = storeToRefs(useBalancesStore());
-  const { isAssetIgnored } = useAssetsStore();
+  const { isAssetHiddenFromBalances } = useAssetsStore();
   const context = useAggregationContext();
 
   const summarize = (entries: readonly BankConnectionBalances[]): AssetBalanceWithPriceAndChains[] =>
@@ -51,10 +51,10 @@ export function useBankData(): UseBankDataReturn {
       return {
         ...connection,
         accounts: (entry?.accounts ?? [])
-          .filter(account => !isAssetIgnored(account.asset))
+          .filter(account => !isAssetHiddenFromBalances(account.asset))
           .sort((a, b) => sortDesc(a.value, b.value)),
         balances: entry ? summarize([entry]) : [],
-        total: entry ? exchangeAssetSum(entry.balances, isAssetIgnored) : Zero,
+        total: entry ? exchangeAssetSum(entry.balances, isAssetHiddenFromBalances) : Zero,
       };
     })
     .sort((a, b) => sortDesc(a.total, b.total)));

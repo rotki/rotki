@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest';
 import { mergeSources } from './merge';
 
 const context = {
-  isAssetIgnored: (identifier: string): boolean => identifier === 'SPAM',
+  isAssetExcluded: (): boolean => false,
+  isAssetHidden: (identifier: string): boolean => identifier === 'SPAM',
   resolveIdentifier: (identifier: string): string => (identifier === 'ETH2' ? 'ETH' : identifier),
 };
 
@@ -27,6 +28,12 @@ describe('mergeSources', () => {
   it('should leave ignored assets out only when asked to', () => {
     expect(mergeSources([onChain], context, true)).not.toHaveProperty('SPAM');
     expect(mergeSources([onChain], context, false)).toHaveProperty('SPAM');
+  });
+
+  it('should leave out a valuation exclusion before merging aliases even when ignored assets are shown', () => {
+    const merged = mergeSources([onChain, exchange], { ...context, isAssetExcluded: identifier => identifier === 'ETH2' }, false);
+    expect(merged.ETH['eth2-staking'].amount.toFixed()).toBe('3');
+    expect(merged.ETH.kraken.amount.toFixed()).toBe('2');
   });
 
   it('should not modify the sources it reads', () => {

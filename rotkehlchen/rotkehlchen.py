@@ -707,6 +707,7 @@ class Rotkehlchen:
             uniswap_v3=uniswap_v3_oracle,
         )
         Inquirer().set_oracles_order(settings.current_price_oracles)
+        self.data.load_valuation_excluded_assets()
 
         self.history_processing_coordinator = HistoryProcessingCoordinator()
         self.accountant = Accountant(
@@ -1336,7 +1337,7 @@ class Rotkehlchen:
             )]
         if len(snapshot_assets) != 0:
             try:
-                Inquirer.find_main_currency_prices(snapshot_assets)
+                Inquirer.find_holding_prices(snapshot_assets)
             except RemoteError as e:
                 log.warning(
                     'Price cache warm-up failed during balance query',
@@ -1382,6 +1383,7 @@ class Rotkehlchen:
                     )
 
         liabilities: dict[Asset, Balance]
+        excluded_ids = Inquirer.valuation_excluded_ids
         liabilities_value_per_location: defaultdict[str, FVal] = defaultdict(FVal)
         try:
             # copies below since if cache is used we end up modifying the balance sheet object
@@ -1402,10 +1404,11 @@ class Rotkehlchen:
                         chain_balances = balances.setdefault(chain_location, {})
                         chain_balances[asset] = chain_balances.get(asset, Balance()) + total_balance  # noqa: E501
 
-                for asset_balances in chain_totals.liabilities.values():
-                    liabilities_value_per_location[chain_location] += sum(
-                        (balance.value for balance in asset_balances.values()), start=ZERO,
-                    )
+                for asset, asset_balances in chain_totals.liabilities.items():
+                    if asset.identifier not in excluded_ids:
+                        liabilities_value_per_location[chain_location] += sum(
+                            (balance.value for balance in asset_balances.values()), start=ZERO,
+                        )
 
             liabilities = {}
             for asset, asset_balances in blockchain_result.totals.liabilities.items():
@@ -1431,7 +1434,8 @@ class Rotkehlchen:
         manual_liabilities_as_dict: defaultdict[Asset, Balance] = defaultdict(Balance)
         for manual_liability in manually_tracked_liabilities:
             manual_liabilities_as_dict[manual_liability.asset] += manual_liability.value
-            liabilities_value_per_location[str(manual_liability.location)] += manual_liability.value.value  # noqa: E501
+            if manual_liability.asset.identifier not in excluded_ids:
+                liabilities_value_per_location[str(manual_liability.location)] += manual_liability.value.value  # noqa: E501
 
         liabilities = combine_dicts(liabilities, manual_liabilities_as_dict)
         # retrieve nft balances if module is activated
@@ -1471,6 +1475,13 @@ class Rotkehlchen:
                             )
 
         balances = account_for_manually_tracked_asset_balances(db=self.data.db, balances=balances)
+        if excluded_ids:
+            # Some sources supply cached or exchange-reported values. Keep the amounts for
+            # snapshots while applying the current exclusions to their valuation.
+            liabilities = {
+                asset: Balance(amount=balance.amount) if asset.identifier in excluded_ids else balance  # noqa: E501
+                for asset, balance in liabilities.items()
+            }
 
         # Calculate value totals (in main currency)
         assets_total_balance: defaultdict[Asset, Balance] = defaultdict(Balance)
@@ -1479,7 +1490,11 @@ class Rotkehlchen:
         total_value_per_location: defaultdict[str, FVal] = defaultdict(FVal)
         for location, asset_balance in balances.items():
             total_value_per_location[location] = ZERO
-            for asset, balance in asset_balance.items():
+            for asset, tracked_balance in asset_balance.items():
+                balance = (
+                    Balance(amount=tracked_balance.amount)
+                    if asset.identifier in excluded_ids else tracked_balance
+                )
                 assets_total_balance[asset] += balance
                 total_value_per_location[location] += balance.value
         for location, liabilities_value in liabilities_value_per_location.items():

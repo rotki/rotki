@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`13864` The Missing prices dialog can now exclude an asset from current valuation, such as a leftover balance of a retired protocol. rotki stops looking up its current price and leaves it out of the current balances and totals, while its history, past prices and profit and loss reports stay unchanged. A note under the dashboard assets says how many assets are excluded, and lets you include them again. Each row also offers to ignore the asset, explaining that ignoring changes accounting.
 * :feature:`-` Swaps settled through CoW Swap on Solana are now decoded in transaction history.
 * :bug:`-` Premium database backups no longer fail when one part of the upload is cut off by a slow or unstable connection. rotki now waits a few seconds and sends that part again, in smaller pieces if the connection is too slow to send it in time, continuing from what the rotki server already received, instead of failing the backup and starting over from the beginning on the next sync.
 * :bug:`-` The range slider under the dashboard net worth graph no longer collapses into a single handle in the middle when the selected period has no balance snapshots. It is hidden until the graph has two points to choose between.

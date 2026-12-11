@@ -301,7 +301,10 @@ class Bit2me(ExchangeInterface, SignatureGeneratorMixin):
                     continue
 
                 try:
-                    usd_price = Inquirer.find_usd_price(asset)
+                    usd_price = (
+                        ZERO if asset.identifier in Inquirer.valuation_excluded_ids
+                        else Inquirer.find_usd_price(asset)
+                    )
                 except RemoteError as e:
                     self.add_classified_error(
                         f'Error processing Bit2me balance entry for {asset_symbol} due to '

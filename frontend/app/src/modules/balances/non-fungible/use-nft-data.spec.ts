@@ -4,8 +4,10 @@ import type { useServerTable } from '@/modules/core/table/use-server-table';
 import { bigNumberify } from '@rotki/common';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
+import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, h, ref } from 'vue';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { TableColumn } from '@/modules/core/table/table-column';
 import { TableId } from '@/modules/core/table/use-remember-table-sorting';
 import { DashboardTableType } from '@/modules/settings/types/frontend-settings';
@@ -19,6 +21,7 @@ const {
   currencySymbol,
   dashboardTablesVisibleColumns,
   fetchNonFungibleBalances,
+  refetch,
   refreshNonFungibleBalances,
   sectionActive,
   setPage,
@@ -33,6 +36,7 @@ const {
     currencySymbol: ref<string>('USD'),
     dashboardTablesVisibleColumns: ref<Record<string, string[]>>({}),
     fetchNonFungibleBalances: vi.fn(),
+    refetch: vi.fn<() => Promise<void>>(),
     refreshNonFungibleBalances: vi.fn(),
     sectionActive: ref<boolean>(false),
     setPage: vi.fn(),
@@ -60,7 +64,7 @@ vi.mock('@/modules/core/table/use-server-table', async importOriginal => ({
       collection,
       isLoading: ref(false),
       pagination: computed(() => ({ limit: 10, page: 1, total: 0 })),
-      refetch: vi.fn(),
+      refetch,
       setPage,
       sort: computed(() => []),
     };
@@ -113,6 +117,7 @@ function columnKeys(dashboard = false): string[] {
 
 describe('modules/balances/non-fungible/useNftData', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     vi.clearAllMocks();
     useIsActive.mockReturnValue(sectionActive);
     set(collection, emptyCollection());
@@ -126,6 +131,23 @@ describe('modules/balances/non-fungible/useNftData', () => {
   afterEach(() => {
     while (wrappers.length > 0)
       wrappers.pop()?.unmount();
+  });
+
+  it('should refetch cached balances when an NFT is excluded or included again', async () => {
+    mountNftData(true);
+    const { valuationExcludedAssets } = storeToRefs(useAssetsStore());
+    const nft = '_nft_0x5A0b54D5dc17e0AadC383d2db43B0a0D3E029c4c_1';
+    set(valuationExcludedAssets, ['ETH']);
+    await flushPromises();
+    expect(refetch).not.toHaveBeenCalled();
+
+    set(valuationExcludedAssets, ['ETH', nft]);
+    await flushPromises();
+    expect(refetch).toHaveBeenCalledTimes(1);
+
+    set(valuationExcludedAssets, ['ETH']);
+    await flushPromises();
+    expect(refetch).toHaveBeenCalledTimes(2);
   });
 
   describe('the share of net worth', () => {

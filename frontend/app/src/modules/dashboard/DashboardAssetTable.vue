@@ -5,6 +5,7 @@ import { RuiDataTable, RuiIcon, RuiTableRowExpander, RuiTooltip } from '@rotki/u
 import { useI18n } from 'vue-i18n';
 import { AssetValueDisplay, FiatDisplay, ValueDisplay } from '@/modules/assets/amount-display/components';
 import { useAssetSpamEstimates } from '@/modules/assets/spam/use-asset-spam-estimate';
+import ValuationExcludedNote from '@/modules/assets/valuation-exclusion/ValuationExcludedNote.vue';
 import BalanceTopProtocols from '@/modules/balances/protocols/BalanceTopProtocols.vue';
 import AssetRowDetails from '@/modules/balances/protocols/components/AssetRowDetails.vue';
 import TableSearchField from '@/modules/core/table/TableSearchField.vue';
@@ -232,5 +233,9 @@ const { mark } = useAssetSpamEstimates(() => balances.map(({ asset }) => asset))
         />
       </template>
     </RuiDataTable>
+    <ValuationExcludedNote
+      v-if="tableType === DashboardTableType.ASSETS"
+      class="mt-2"
+    />
   </DashboardExpandableTable>
 </template>

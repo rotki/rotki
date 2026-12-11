@@ -1,4 +1,5 @@
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -6,7 +7,8 @@ from sqlcipher3 import dbapi2 as sqlcipher
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_USD
-from rotkehlchen.db.filtering import NFTFilterQuery
+from rotkehlchen.db.constants import VALUATION_EXCLUDED_ASSET_SETTING
+from rotkehlchen.db.filtering import DBSubtableSelectFilter, NFTFilterQuery
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import InputError, RemoteError
@@ -170,6 +172,15 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
     def get_db_nft_balances(self, filter_query: NFTFilterQuery) -> dict[str, Any]:
         """Filters (with `filter_query`) and returns cached nft balances in the nfts table"""
+        valuation_filter = DBSubtableSelectFilter(
+            and_op=True,
+            asset_key='identifier',
+            operator='NOT IN',
+            select_value='value',
+            select_table='multisettings',
+            select_condition=f"name='{VALUATION_EXCLUDED_ASSET_SETTING}'",
+        )
+        filter_query = replace(filter_query, filters=[*filter_query.filters, valuation_filter])
         total_usd_value = ZERO
         query, bindings = filter_query.prepare(with_pagination=False)
         usd_to_main_currency_rate = ONE if CachedSettings().main_currency == A_USD else Inquirer.find_main_currency_price(A_USD)  # noqa: E501
@@ -205,9 +216,10 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             )
             entries = []
             for x in cursor:
-                entry_dict = _deserialize_nft_from_db(entry=x, price_tuple=usd_price_tuples[x[0]])
-                entry_dict['price'] = entry_dict.pop('usd_price') * usd_to_main_currency_rate
-                entries.append(entry_dict)
+                if (price_tuple := usd_price_tuples.get(x[0])) is not None:
+                    entry_dict = _deserialize_nft_from_db(entry=x, price_tuple=price_tuple)
+                    entry_dict['price'] = entry_dict.pop('usd_price') * usd_to_main_currency_rate
+                    entries.append(entry_dict)
 
         return {
             'entries': entries,

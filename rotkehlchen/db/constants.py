@@ -14,6 +14,9 @@ KRAKEN_ACCOUNT_TYPE_KEY: Final = 'kraken_account_type'
 KRAKEN_FUTURES_API_KEY_KEY: Final = 'kraken_futures_api_key'
 KRAKEN_FUTURES_API_SECRET_KEY: Final = 'kraken_futures_api_secret'
 OKX_LOCATION_KEY: Final = 'okx_location'
+# multisettings name of the assets excluded from current valuation, max 24 chars by the schema
+VALUATION_EXCLUDED_ASSET_SETTING: Final = 'valuation_excluded_asset'
+
 USER_CREDENTIAL_MAPPING_KEYS: Final = (BINANCE_HISTORY_START_TS_KEY, BINANCE_MARKETS_KEY, BYBIT_REGION_KEY, GATE_LOCATION_KEY, KRAKEN_ACCOUNT_TYPE_KEY, KRAKEN_FUTURES_API_KEY_KEY, KRAKEN_FUTURES_API_SECRET_KEY, OKX_LOCATION_KEY)  # noqa: E501
 
 
