@@ -10,7 +10,41 @@ PYWSGI_RE = re.compile(r'\[(.*)\] ')
 
 TRACE = logging.DEBUG - 5
 
-SENSITIVE_KEYS: Final = frozenset(('password', 'new_password', 'old_password'))
+# Keys whose values are secrets in API request bodies and responses: user passwords,
+# premium credentials, exchange keys, external service keys and Monerium OAuth tokens.
+SENSITIVE_KEYS: Final = frozenset((
+    'password',
+    'new_password',
+    'old_password',
+    'current_password',
+    'premium_api_key',
+    'premium_api_secret',
+    'api_key',
+    'api_secret',
+    'passphrase',
+    'kraken_futures_api_key',
+    'kraken_futures_api_secret',
+    'access_token',
+    'refresh_token',
+))
+# The log kwargs that carry API request bodies and responses
+REDACTED_KWARGS: Final = ('json_data', 'result')
+REDACTED_VALUE: Final = '[REDACTED]'
+
+
+def redact_sensitive(data: Any) -> Any:
+    """Return a copy of data with the value of every key in SENSITIVE_KEYS replaced, at
+    any depth. The input is not modified."""
+    if isinstance(data, dict):
+        return {
+            key: REDACTED_VALUE if key in SENSITIVE_KEYS else redact_sensitive(value)
+            for key, value in data.items()
+        }
+
+    if isinstance(data, list | tuple):
+        return type(data)(redact_sensitive(item) for item in data)
+
+    return data
 
 
 def add_logging_level(
@@ -94,16 +128,9 @@ class RotkehlchenLogsAdapter(logging.LoggerAdapter):
         - prepends the current task's thread name to the log message
         """
         msg = str(given_msg)
-        if (
-                'json_data' in kwargs and
-                isinstance((data := kwargs['json_data']), dict) and
-                len(sensitive_found := SENSITIVE_KEYS & data.keys()) > 0
-        ):
-            sanitized_data = kwargs['json_data'].copy()
-            for key in sensitive_found:
-                sanitized_data[key] = '[REDACTED]'
-
-            kwargs['json_data'] = sanitized_data
+        for kwarg in REDACTED_KWARGS:
+            if kwarg in kwargs:
+                kwargs[kwarg] = redact_sensitive(kwargs[kwarg])
 
         msg = threading.current_thread().name + ': ' + msg + ','.join(f' {k}={v}' for k, v in kwargs.items())  # noqa: E501
         return msg, {}
