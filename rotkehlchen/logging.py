@@ -33,24 +33,16 @@ REDACTED_VALUE: Final = '[REDACTED]'
 
 
 def redact_sensitive(data: Any) -> Any:
-    """Return data with the value of every key in SENSITIVE_KEYS replaced, at any depth.
-
-    Containers that hold nothing sensitive are returned as they are, so logging a large
-    response does not copy it.
-    """
+    """Return a copy of data with the value of every key in SENSITIVE_KEYS replaced, at
+    any depth. The input is not modified."""
     if isinstance(data, dict):
-        redacted = {
+        return {
             key: REDACTED_VALUE if key in SENSITIVE_KEYS else redact_sensitive(value)
             for key, value in data.items()
         }
-        changed = any(redacted[key] is not value for key, value in data.items())
-        return redacted if changed else data
 
     if isinstance(data, list | tuple):
-        redacted_items = [redact_sensitive(item) for item in data]
-        if all(new is old for new, old in zip(redacted_items, data, strict=True)):
-            return data
-        return type(data)(redacted_items)
+        return type(data)(redact_sensitive(item) for item in data)
 
     return data
 
