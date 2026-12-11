@@ -79,6 +79,7 @@ from rotkehlchen.tests.utils.factories import (
 )
 from rotkehlchen.tests.utils.mock import MockResponse, mock_evm_chains_with_transactions
 from rotkehlchen.types import (
+    EVM_TX_RANGE_TYPES,
     ApiKey,
     ChainID,
     ChecksumEvmAddress,
@@ -313,7 +314,7 @@ def _write_transactions_to_db(
         dbevmtx.add_transactions(cursor, extra_transactions, relevant_address=ethereum_accounts[1])
         # Also make sure to update query ranges so as not to query etherscan at all
         for address in ethereum_accounts:
-            for prefix in (SupportedBlockchain.ETHEREUM.to_range_prefix('txs'), SupportedBlockchain.ETHEREUM.to_range_prefix('internaltxs'), SupportedBlockchain.ETHEREUM.to_range_prefix('tokentxs')):  # noqa: E501
+            for prefix in (SupportedBlockchain.ETHEREUM.to_range_prefix(x) for x in EVM_TX_RANGE_TYPES):  # noqa: E501
                 DBQueryRanges(db).update_used_query_range(
                     write_cursor=cursor,
                     location_string=f'{prefix}_{address}',
@@ -548,7 +549,7 @@ def test_query_over_10k_transactions(rotkehlchen_api_server: APIServer) -> None:
                 params = _args[0]
             if params is not None:
                 action = params.get('action')
-                if action in {'txlistinternal', 'tokentx'}:
+                if action in {'txlistinternal', 'tokentx', 'tokennfttx'}:
                     payload = '{"status":"1","message":"OK","result":[]}'
                     return MockResponse(200, payload)
                 if action in {'getblocknobytime', 'txlist', 'eth_getBlockByNumber'}:
@@ -557,7 +558,7 @@ def test_query_over_10k_transactions(rotkehlchen_api_server: APIServer) -> None:
                     f'Unexpected etherscan query {params} at test mock',
                 )
 
-            if '=txlistinternal&' in url or '=tokentx&' in url:
+            if '=txlistinternal&' in url or '=tokentx&' in url or '=tokennfttx&' in url:
                 # don't return any internal or token transactions
                 payload = '{"status":"1","message":"OK","result":[]}'
             elif (
@@ -726,7 +727,7 @@ def test_transaction_same_hash_same_nonce_two_tracked_accounts(
 
             addr1_tx = f"""{{"blockNumber":"1","timeStamp":"1","hash":"0x9c81f44c29ff0226f835cd0a8a2f2a7eca6db52a711f8211b566fd15d3e0e8d4","nonce":"0","blockHash":"0xd3cabad6adab0b52ea632c386ea19403680571e682c62cb589b5abcd76de2159","transactionIndex":"0","from":"{eth_accounts[0]}","to":"{eth_accounts[1]}","value":"1","gas":"2000000","gasPrice":"10000000000000","isError":"0","txreceipt_status":"","input":"0x","contractAddress":"","cumulativeGasUsed":"1436963","gasUsed":"1436963","confirmations":"1"}}"""  # noqa: E501
             addr2_txs = f"""{addr1_tx}, {{"blockNumber":"2","timeStamp":"2","hash":"0x1c81f54c29ff0226f835cd0a2a2f2a7eca6db52a711f8211b566fd15d3e0e8d4","nonce":"1","blockHash":"0xd1cabad2adab0b56ea632c386ea19403680571e682c62cb589b5abcd76de2159","transactionIndex":"0","from":"{eth_accounts[1]}","to":"{make_evm_address()}","value":"1","gas":"2000000","gasPrice":"10000000000000","isError":"0","txreceipt_status":"","input":"0x","contractAddress":"","cumulativeGasUsed":"1436963","gasUsed":"1436963","confirmations":"1"}}"""  # noqa: E501
-            if (action := params.get('action')) in ('txlistinternal', 'tokentx'):
+            if (action := params.get('action')) in ('txlistinternal', 'tokentx', 'tokennfttx'):
                 # don't return any internal or token transactions
                 payload = '{"status":"1","message":"OK","result":[]}'
             elif action == 'txlist':
@@ -1081,7 +1082,7 @@ def test_query_transactions_check_decoded_events(
 @pytest.mark.parametrize('default_mock_price_value', [ONE])
 @patch.object(EthereumTransactions, '_get_transactions_for_range', lambda *args, **kargs: RangeQueryOutcome.QUERIED)  # noqa: E501
 @patch.object(EthereumTransactions, '_get_internal_transactions_for_ranges', lambda *args, **kargs: RangeQueryOutcome.QUERIED)  # noqa: E501
-@patch.object(EthereumTransactions, '_get_erc20_transfers_for_ranges', lambda *args, **kargs: RangeQueryOutcome.QUERIED)  # noqa: E501
+@patch.object(EthereumTransactions, '_get_token_transfers_for_ranges', lambda *args, **kargs: RangeQueryOutcome.QUERIED)  # noqa: E501
 @pytest.mark.parametrize('start_with_valid_premium', [True])  # TODO: Test for whichever filters we allow in free  # noqa: E501
 def test_events_filter_params(
         rotkehlchen_api_server: APIServer,
@@ -1304,7 +1305,7 @@ def test_ignored_assets(
 @pytest.mark.parametrize('have_decoders', [True])
 @pytest.mark.parametrize('ethereum_accounts', [['0x59ABf3837Fa962d6853b4Cc0a19513AA031fd32b']])
 @patch.object(EthereumTransactions, '_get_internal_transactions_for_ranges', lambda *args, **kargs: RangeQueryOutcome.QUERIED)  # noqa: E501
-@patch.object(EthereumTransactions, '_get_erc20_transfers_for_ranges', lambda *args, **kargs: RangeQueryOutcome.QUERIED)  # noqa: E501
+@patch.object(EthereumTransactions, '_get_token_transfers_for_ranges', lambda *args, **kargs: RangeQueryOutcome.QUERIED)  # noqa: E501
 @pytest.mark.parametrize('should_mock_price_queries', [True])
 @pytest.mark.parametrize('default_mock_price_value', [FVal(1.5)])
 def test_no_value_eth_transfer(rotkehlchen_api_server: APIServer) -> None:

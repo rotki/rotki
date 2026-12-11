@@ -465,6 +465,11 @@ class ChainType(SerializableEnumNameMixin):
         raise InputError(f'Invalid chain type {self} when removing accounts')
 
 
+# What an EVM chain's used_query_ranges track per address: normal, internal, ERC20 and ERC721
+EvmTxRangeType = Literal['txs', 'internaltxs', 'tokentxs', 'nfttxs']
+EVM_TX_RANGE_TYPES: Final[tuple[EvmTxRangeType, ...]] = get_args(EvmTxRangeType)
+
+
 class SupportedBlockchain(SerializableEnumValueMixin):
     """
     These are the currently supported chains in any capacity in rotki
@@ -607,7 +612,7 @@ class SupportedBlockchain(SerializableEnumValueMixin):
         """Warning: Caller has to make sure this is an evm blockchain"""
         return SUPPORTED_BLOCKCHAIN_TO_CHAINID[self]  # type: ignore
 
-    def to_range_prefix(self, range_type: Literal['txs', 'internaltxs', 'tokentxs']) -> str:
+    def to_range_prefix(self, range_type: EvmTxRangeType) -> str:
         """Provide the appropriate range prefix for the DB for this chain"""
         return f'{self.value}{range_type}'
 

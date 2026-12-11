@@ -56,6 +56,9 @@ from rotkehlchen.utils.misc import convert_to_int, hexstr_to_int, set_user_agent
 from rotkehlchen.utils.network import create_session, redact_params, redact_secret
 from rotkehlchen.utils.serialization import jsonloads_dict
 
+# Indexer actions listing an account's token transfers: ERC20 and ERC721 respectively
+TokenTransferAction = Literal['tokentx', 'tokennfttx']
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -271,6 +274,7 @@ class EtherscanLikeApi(ABC):
                 'txlist',
                 'txlistinternal',
                 'tokentx',
+                'tokennfttx',
                 'getLogs',
                 'getminedblocks',
                 'txsBeaconWithdrawal',
@@ -781,12 +785,14 @@ class EtherscanLikeApi(ABC):
             account: ChecksumEvmAddress,
             from_block: int | None = None,
             to_block: int | None = None,
+            action: TokenTransferAction = 'tokentx',
     ) -> Iterator[list[EVMTxHash]]:
         for tx_data_batch in self.get_token_transaction_data(
             chain_id=chain_id,
             account=account,
             from_block=from_block,
             to_block=to_block,
+            action=action,
         ):
             yield [tx_hash for tx_hash, _, _ in tx_data_batch]
 
@@ -796,15 +802,18 @@ class EtherscanLikeApi(ABC):
             account: ChecksumEvmAddress,
             from_block: int | None = None,
             to_block: int | None = None,
+            action: TokenTransferAction = 'tokentx',
     ) -> Iterator[list[tuple[EVMTxHash, Timestamp, int]]]:
         """Return token tx data batches as ``(tx_hash, timestamp, block_number)``.
+
+        ``action`` picks the transfers: ``tokentx`` for ERC20 and ``tokennfttx`` for ERC721.
 
         A set is used to deduplicate results across paginated responses, so we sort each yielded
         batch by tuple index ``1`` (timestamp) to keep chronological ordering.
         """
         options = {'address': str(account), 'sort': 'asc'}
         if (pagination_options := self._get_account_pagination_options(
-            action='tokentx',
+            action=action,
             options=options,
         )) is not None:
             options.update(pagination_options)
@@ -818,7 +827,7 @@ class EtherscanLikeApi(ABC):
             result = self._query(
                 chain_id=chain_id,
                 module='account',
-                action='tokentx',
+                action=action,
                 options=options,
             )
             last_ts = deserialize_timestamp(result[0]['timeStamp']) if (result and len(result) != 0) else None  # noqa: E501

@@ -31,6 +31,7 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.types import (
+    EVM_TX_RANGE_TYPES,
     BlockchainAddress,
     EventMetricKey,
     SupportedBlockchain,
@@ -198,7 +199,7 @@ def add_complete_sync(
         synced_from: int = 0,
         blockchain: SupportedBlockchain = SupportedBlockchain.ETHEREUM,
 ) -> None:
-    """Mark the normal, internal and token transaction ranges of an address as complete."""
+    """Mark the normal, internal, token and NFT transaction ranges of an address as complete."""
     with database.user_write() as write_cursor:
         write_cursor.executemany(
             'INSERT OR REPLACE INTO used_query_ranges(name, start_ts, end_ts) VALUES (?, ?, ?)',
@@ -206,7 +207,7 @@ def add_complete_sync(
                 f'{blockchain.to_range_prefix(prefix)}_{address}',
                 synced_from,
                 synced_to,
-            ) for prefix in ('txs', 'internaltxs', 'tokentxs')],
+            ) for prefix in EVM_TX_RANGE_TYPES],
         )
 
 

@@ -54,6 +54,7 @@ from rotkehlchen.types import (
     EvmInternalTransaction,
     EvmTransaction,
     EVMTxHash,
+    EvmTxRangeType,
     Timestamp,
     TokenKind,
     deserialize_evm_tx_hash,
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.evm.structures import EvmTxReceipt
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.externalapis.etherscan_like import TokenTransferAction
 
 
 logger = logging.getLogger(__name__)
@@ -85,6 +87,12 @@ RECENT_RANGE_MARGIN: Final = 2 * DAY_IN_SECONDS
 # Seconds the end of a transaction sync is kept behind now. The newest blocks may not be
 # indexed yet, and a range reaching into them would get them recorded as queried.
 CHAIN_TOP_LAG: Final = 15
+# Range of each token transfer listing. ERC721 transfers get their own range so adding them
+# neither resets nor depends on the ERC20 one.
+TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
+    'tokentx': 'tokentxs',
+    'tokennfttx': 'nfttxs',
+}
 
 
 class RangeQueryOutcome(IntEnum):
@@ -357,7 +365,7 @@ class EvmTransactions(ABC):  # noqa: B024
         if query_end.timestamp < start_ts:
             return True  # the whole range is too recent to be indexed yet
 
-        return RangeQueryOutcome.FAILED not in [  # a list, so every kind is queried
+        outcomes = [  # a list, so every kind is queried
             self._get_transactions_for_range(
                 address=address,
                 start_ts=start_ts,
@@ -370,13 +378,25 @@ class EvmTransactions(ABC):  # noqa: B024
                 end_ts=query_end.timestamp,
                 query_end=query_end,
             ),
-            self._get_erc20_transfers_for_ranges(
+            self._get_token_transfers_for_ranges(
                 address=address,
                 start_ts=start_ts,
                 end_ts=query_end.timestamp,
                 query_end=query_end,
+                action='tokentx',
             ),
         ]
+        # ERC721 transfers only add NFTs received in transactions the address did not send.
+        # A failure leaves their range unrecorded for the next sync to retry, so it is not
+        # reported as a failed query of the address's transaction history.
+        self._get_token_transfers_for_ranges(
+            address=address,
+            start_ts=start_ts,
+            end_ts=query_end.timestamp,
+            query_end=query_end,
+            action='tokennfttx',
+        )
+        return RangeQueryOutcome.FAILED not in outcomes
 
     def _resolve_query_end(self, end_ts: Timestamp) -> QueryEnd:
         """Return where a sync asked to end at end_ts stops.
@@ -1279,18 +1299,20 @@ class EvmTransactions(ABC):  # noqa: B024
             )
         return RangeQueryOutcome.QUERIED
 
-    def _get_erc20_transfers_for_ranges(
+    def _get_token_transfers_for_ranges(
             self,
             address: ChecksumEvmAddress,
             start_ts: Timestamp,
             end_ts: Timestamp,
             query_end: QueryEnd | None = None,
+            action: TokenTransferAction = 'tokentx',
     ) -> RangeQueryOutcome:
-        """Queries etherscan for all erc20 transfers of address in the given ranges.
+        """Queries the indexers for the token transfers of address in the given ranges.
 
-        If any transfers are found, they are added in the DB.
+        ``action`` picks ERC20 (``tokentx``) or ERC721 (``tokennfttx``) transfers, each
+        tracked in its own query range. If any transfers are found, they are added in the DB.
         """
-        location_string = f'{self.evm_inquirer.blockchain.to_range_prefix("tokentxs")}_{address}'
+        location_string = f'{self.evm_inquirer.blockchain.to_range_prefix(TOKEN_TRANSFER_RANGES[action])}_{address}'  # noqa: E501
         with self.database.conn.read_ctx() as cursor:
             ranges_to_query = self.dbranges.get_location_query_ranges(
                 cursor=cursor,
@@ -1302,10 +1324,10 @@ class EvmTransactions(ABC):  # noqa: B024
         not_covered = False
         covered_ranges: list[tuple[Timestamp, Timestamp]] = []
         for query_start_ts, query_end_ts in ranges_to_query:
-            log.debug(f'Querying {self.evm_inquirer.chain_name} ERC20 Transfers for {address} -> {query_start_ts} - {query_end_ts}')  # noqa: E501
+            log.debug('Querying %s %s transfers for %s -> %s - %s', self.evm_inquirer.chain_name, action, address, query_start_ts, query_end_ts)  # noqa: E501
             try:
                 self._query_range_in_splittable_chunks(
-                    query=lambda chunk_start, chunk_end, progress_start: self._query_and_save_erc20_transfers_for_range(  # noqa: E501
+                    query=lambda chunk_start, chunk_end, progress_start: self._query_and_save_token_transfers_for_range(  # noqa: E501
                         address=address,
                         period=TimestampOrBlockRange(
                             range_type='timestamps',
@@ -1315,6 +1337,7 @@ class EvmTransactions(ABC):  # noqa: B024
                         location_string=location_string,
                         progress_start_ts=progress_start,
                         query_end=query_end,
+                        action=action,
                     ),
                     start_ts=query_start_ts,
                     end_ts=query_end_ts,
@@ -1353,7 +1376,7 @@ class EvmTransactions(ABC):  # noqa: B024
             )
             return RangeQueryOutcome.NOT_COVERED
 
-        log.debug('%s ERC20 Transfers done for address %s', self.evm_inquirer.chain_name, address)
+        log.debug('%s %s transfers done for address %s', self.evm_inquirer.chain_name, action, address)  # noqa: E501
         self._mark_range_as_queried(
             location_string=location_string,
             start_ts=start_ts,
@@ -1363,7 +1386,7 @@ class EvmTransactions(ABC):  # noqa: B024
         return RangeQueryOutcome.QUERIED
 
     @overload
-    def _query_and_save_erc20_transfers_for_range(
+    def _query_and_save_token_transfers_for_range(
             self,
             address: ChecksumEvmAddress,
             period: TimestampOrBlockRange,
@@ -1372,11 +1395,12 @@ class EvmTransactions(ABC):  # noqa: B024
             progress_start_ts: Timestamp | None = None,
             query_end: QueryEnd | None = None,
             return_queried_hashes: Literal[True] = True,
+            action: TokenTransferAction = 'tokentx',
     ) -> list[EVMTxHash]:
         ...
 
     @overload
-    def _query_and_save_erc20_transfers_for_range(
+    def _query_and_save_token_transfers_for_range(
             self,
             address: ChecksumEvmAddress,
             period: TimestampOrBlockRange,
@@ -1385,11 +1409,12 @@ class EvmTransactions(ABC):  # noqa: B024
             progress_start_ts: Timestamp | None = None,
             query_end: QueryEnd | None = None,
             return_queried_hashes: Literal[False] = False,
+            action: TokenTransferAction = 'tokentx',
     ) -> None:
         ...
 
     @overload
-    def _query_and_save_erc20_transfers_for_range(
+    def _query_and_save_token_transfers_for_range(
             self,
             address: ChecksumEvmAddress,
             period: TimestampOrBlockRange,
@@ -1398,10 +1423,11 @@ class EvmTransactions(ABC):  # noqa: B024
             progress_start_ts: Timestamp | None = None,
             query_end: QueryEnd | None = None,
             return_queried_hashes: bool = False,
+            action: TokenTransferAction = 'tokentx',
     ) -> list[EVMTxHash] | None:
         ...
 
-    def _query_and_save_erc20_transfers_for_range(
+    def _query_and_save_token_transfers_for_range(
             self,
             address: ChecksumEvmAddress,
             period: TimestampOrBlockRange,
@@ -1410,8 +1436,12 @@ class EvmTransactions(ABC):  # noqa: B024
             progress_start_ts: Timestamp | None = None,
             query_end: QueryEnd | None = None,
             return_queried_hashes: bool = False,
+            action: TokenTransferAction = 'tokentx',
     ) -> list[EVMTxHash] | None:
-        """Helper function to abstract ERC20 transfer querying functionality for different range types
+        """Helper function to abstract token transfer querying functionality for different range types
+
+        ``action`` picks ERC20 (``tokentx``) or ERC721 (``tokennfttx``) transfers. Transfers whose
+        transaction is already stored with its receipt cost only a DB read.
 
         If update_ranges is True, updates the database tracking for this query range.
         Otherwise, data is fetched without updating the query range.
@@ -1422,21 +1452,22 @@ class EvmTransactions(ABC):  # noqa: B024
         ) as blocks:
             from_block, to_block = blocks.from_value, blocks.to_value
 
-            log.debug('Querying erc20 transfers of %s from %s to %s in %s', address, period.from_value, period.to_value, self.evm_inquirer.chain_name)  # noqa: E501
+            log.debug('Querying %s transfers of %s from %s to %s in %s', action, address, period.from_value, period.to_value, self.evm_inquirer.chain_name)  # noqa: E501
             queried_hashes: list[EVMTxHash] | None = [] if return_queried_hashes else None
             # Include a completed earlier split in the first saved batch of this one.
             queried_from_ts = progress_start_ts if progress_start_ts is not None else Timestamp(period.from_value)  # noqa: E501
-            for erc20_tx_hashes in self.evm_inquirer.get_token_transaction_hashes(
+            for token_tx_hashes in self.evm_inquirer.get_token_transaction_hashes(
                 account=address,
                 from_block=from_block,
                 to_block=to_block,
+                action=action,
             ):
                 checkpoint()  # cancellation checkpoint at each pagination boundary
-                if not erc20_tx_hashes:
+                if not token_tx_hashes:
                     continue
 
                 batch_timestamps, new_hashes = self._batch_ensure_evm_txns_in_db(
-                    tx_hashes=erc20_tx_hashes,
+                    tx_hashes=token_tx_hashes,
                     relevant_address=address,
                 )
                 if queried_hashes is not None:
@@ -1446,7 +1477,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     continue
 
                 queried_to_ts = Timestamp(max(queried_from_ts, *batch_timestamps.values()))
-                log.debug('%s ERC20 Transfers for %s -> update range %s - %s', self.evm_inquirer.chain_name, address, queried_from_ts, queried_to_ts)  # noqa: E501
+                log.debug('%s %s transfers for %s -> update range %s - %s', self.evm_inquirer.chain_name, action, address, queried_from_ts, queried_to_ts)  # noqa: E501
                 self.msg_aggregator.add_message(
                     message_type=WSMessageType.TRANSACTION_STATUS,
                     data={
@@ -1964,7 +1995,7 @@ class EvmTransactions(ABC):  # noqa: B024
         """Force refetch transactions for an address within a time range.
 
        Directly queries for transactions, internal transactions, and ERC20
-       transfers without updating query ranges, allowing recovery of
+       and ERC721 transfers without updating query ranges, allowing recovery of
        potentially missed transactions.
 
        May raise:
@@ -1992,15 +2023,20 @@ class EvmTransactions(ABC):  # noqa: B024
             update_ranges=False,
             return_queried_hashes=return_queried_hashes,
         )
-        erc20_hashes = self._query_and_save_erc20_transfers_for_range(
-            address=address,
-            period=period,
-            location_string=location_string,
-            update_ranges=False,
-            return_queried_hashes=return_queried_hashes,
-        )
+        token_hashes = [
+            tx_hash
+            for action in TOKEN_TRANSFER_RANGES
+            for tx_hash in self._query_and_save_token_transfers_for_range(
+                address=address,
+                period=period,
+                location_string=location_string,
+                update_ranges=False,
+                return_queried_hashes=return_queried_hashes,
+                action=action,
+            ) or []
+        ]
         if not return_queried_hashes:
             return None
 
-        assert new_tx_hashes is not None and internal_hashes is not None and erc20_hashes is not None  # mypy doesn't detect the condition based on the if properly  # noqa: E501
-        return new_tx_hashes + internal_hashes + erc20_hashes
+        assert new_tx_hashes is not None and internal_hashes is not None  # mypy doesn't detect the condition based on the if properly  # noqa: E501
+        return new_tx_hashes + internal_hashes + token_hashes
