@@ -5,7 +5,7 @@ import { get, set } from '@vueuse/shared';
 import { chunk } from 'es-toolkit';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, type MaybeRef } from 'vue';
-import { useAssetInfoApi } from '@/modules/assets/api/use-asset-info-api';
+import { type AssetMappingOptions, useAssetInfoApi } from '@/modules/assets/api/use-asset-info-api';
 import { useCollectionMappingStore } from '@/modules/assets/use-collection-mapping-store';
 import { useResolveAssetIdentifier } from '@/modules/assets/use-resolve-asset-identifier';
 import { useDebounceFn } from '@/modules/core/common/async/scoped-timers';
@@ -16,12 +16,19 @@ interface CollectionInfo {
   collectionMainAsset: Record<string, string>;
 }
 
+interface InflightFetch {
+  bounded: boolean;
+  promise: Promise<void>;
+}
+
 interface UseCollectionInfoReturn {
   /**
    * Ensures collection mappings are resolved for all given identifiers before returning.
    *
    * Resolves immediately when every identifier is already cached, shares any in-flight
-   * request for overlapping identifiers, and degrades gracefully if the mapping request fails.
+   * request for overlapping identifiers, and uses a short no-retry timeout so a hung
+   * colibri instance cannot stall balance writes. Any unresolved assets fall back to
+   * the debounced lazy path.
    */
   ensureCollectionInfo: (identifiers: Iterable<string>) => Promise<void>;
   getCollectionId: (assetId: string) => string | undefined;
@@ -32,18 +39,41 @@ interface UseCollectionInfoReturn {
 
 const BATCH_DEBOUNCE_MS = 200;
 const ASSET_MAPPING_CHUNK_SIZE = 50;
+const ENSURE_MAPPING_TIMEOUT_MS = 3_000;
+const ENSURE_MAPPING_OPTIONS: AssetMappingOptions = {
+  retry: false,
+  timeout: ENSURE_MAPPING_TIMEOUT_MS,
+};
+
+async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  }
+  finally {
+    clearTimeout(timer);
+  }
+}
 
 export const useCollectionInfo = createSharedComposable((): UseCollectionInfoReturn => {
   const queuedAssets: Set<string> = new Set();
-  const inflightByAsset = new Map<string, Promise<void>>();
+  const inflightByAsset = new Map<string, InflightFetch>();
 
   const { assetToCollection, collectionMainAsset } = storeToRefs(useCollectionMappingStore());
   const resolveAssetIdentifier = useResolveAssetIdentifier();
   const { assetMapping } = useAssetInfoApi();
 
-  async function getAssetMapping(identifiers: string[]): Promise<AssetMap | undefined> {
+  async function getAssetMapping(
+    identifiers: string[],
+    options?: AssetMappingOptions,
+  ): Promise<AssetMap | undefined> {
     try {
-      return await assetMapping(identifiers);
+      return options ? await assetMapping(identifiers, options) : await assetMapping(identifiers);
     }
     catch (error: unknown) {
       logger.error(error);
@@ -75,25 +105,35 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
     }
   }
 
-  async function retrieveCollectionId(resolvedIds: string[]): Promise<CollectionInfo> {
+  async function retrieveCollectionId(
+    resolvedIds: string[],
+    options?: AssetMappingOptions,
+  ): Promise<CollectionInfo> {
     const result: CollectionInfo = {
       assetToCollection: {},
       collectionMainAsset: {},
     };
+    const stopOnFailure = options?.retry === false;
     for (const batch of chunk(resolvedIds, ASSET_MAPPING_CHUNK_SIZE)) {
-      const mappings = await getAssetMapping(batch);
+      const mappings = await getAssetMapping(batch, options);
       if (mappings !== undefined) {
         applyAssetMappings(mappings, batch, result);
+      }
+      else if (stopOnFailure) {
+        break;
       }
     }
     return result;
   }
 
-  async function fetchAndStore(resolvedIds: string[]): Promise<void> {
+  async function fetchAndStore(
+    resolvedIds: string[],
+    options?: AssetMappingOptions,
+  ): Promise<void> {
     try {
       logger.debug(`Processing batch of ${resolvedIds.length} asset requests`);
 
-      const collectionInfo = await retrieveCollectionId(resolvedIds);
+      const collectionInfo = await retrieveCollectionId(resolvedIds, options);
       if (Object.keys(collectionInfo.assetToCollection).length > 0) {
         set(assetToCollection, {
           ...get(assetToCollection),
@@ -117,10 +157,17 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
     }
   }
 
-  async function trackFetch(resolvedIds: string[]): Promise<void> {
-    const request = fetchAndStore(resolvedIds);
+  async function trackFetch(
+    resolvedIds: string[],
+    options?: AssetMappingOptions,
+  ): Promise<void> {
+    const request = fetchAndStore(resolvedIds, options);
+    const entry: InflightFetch = {
+      bounded: options?.retry === false && options.timeout !== undefined,
+      promise: request,
+    };
     for (const id of resolvedIds) {
-      inflightByAsset.set(id, request);
+      inflightByAsset.set(id, entry);
     }
     await request;
   }
@@ -146,30 +193,31 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
     await trackFetch(assetsToProcess);
   }, BATCH_DEBOUNCE_MS);
 
+  function resolveUniqueIds(identifiers: Iterable<string>): string[] {
+    const unique = new Set<string>();
+    for (const rawId of identifiers) {
+      if (rawId) {
+        unique.add(resolveAssetIdentifier(rawId));
+      }
+    }
+    return [...unique];
+  }
+
   async function ensureCollectionInfo(identifiers: Iterable<string>): Promise<void> {
     const mapping = get(assetToCollection);
     const toFetch: string[] = [];
-    const seen = new Set<string>();
     const inflight = new Set<Promise<void>>();
+    let hasUnboundedInflight = false;
 
-    for (const rawId of identifiers) {
-      if (!rawId) {
-        continue;
-      }
-
-      const resolvedId = resolveAssetIdentifier(rawId);
-      if (seen.has(resolvedId)) {
-        continue;
-      }
-      seen.add(resolvedId);
-
+    for (const resolvedId of resolveUniqueIds(identifiers)) {
       if (mapping[resolvedId] !== undefined) {
         continue;
       }
 
       const running = inflightByAsset.get(resolvedId);
       if (running) {
-        inflight.add(running);
+        inflight.add(running.promise);
+        hasUnboundedInflight ||= !running.bounded;
         continue;
       }
 
@@ -178,11 +226,19 @@ export const useCollectionInfo = createSharedComposable((): UseCollectionInfoRet
     }
 
     if (toFetch.length > 0) {
-      inflight.add(trackFetch(toFetch));
+      inflight.add(trackFetch(toFetch, ENSURE_MAPPING_OPTIONS));
     }
 
-    if (inflight.size > 0) {
-      await Promise.all(inflight);
+    if (inflight.size === 0) {
+      return;
+    }
+
+    const allInflight = Promise.all(inflight);
+    if (hasUnboundedInflight) {
+      await raceWithTimeout(allInflight, ENSURE_MAPPING_TIMEOUT_MS);
+    }
+    else {
+      await allInflight;
     }
   }
 

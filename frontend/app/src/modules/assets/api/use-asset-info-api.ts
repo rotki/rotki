@@ -16,20 +16,29 @@ export interface AssetSearchParams {
   signal?: AbortSignal;
 }
 
+export interface AssetMappingOptions {
+  retry?: boolean;
+  timeout?: number;
+}
+
 interface UseAssetInfoApiReturn {
-  assetMapping: (identifiers: string[]) => Promise<AssetMap>;
+  assetMapping: (identifiers: string[], options?: AssetMappingOptions) => Promise<AssetMap>;
   assetSearch: (params: AssetSearchParams) => Promise<AssetsWithId>;
   erc20details: (payload: EvmChainAddress) => Promise<PendingTask>;
 }
 
 export function useAssetInfoApi(): UseAssetInfoApiReturn {
-  const assetMapping = async (identifiers: string[]): Promise<AssetMap> => {
+  const assetMapping = async (
+    identifiers: string[],
+    options?: AssetMappingOptions,
+  ): Promise<AssetMap> => {
     const response = await api.post<AssetMap>(
       '/assets/mappings',
       { identifiers },
       {
         target: RequestTarget.COLIBRI,
-        retry: true,
+        retry: options?.retry ?? true,
+        ...(options?.timeout !== undefined && { timeout: options.timeout }),
       },
     );
     return AssetMap.parse(response);
