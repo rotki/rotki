@@ -68,6 +68,8 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.rotkehlchen import Rotkehlchen
 from rotkehlchen.tasks.cost_basis import (
+    COST_BASIS_PROCESSING_RETRY,
+    COST_BASIS_RATE_LIMIT_RETRY,
     _CostBasisPass,
     _Rules,
     get_cost_basis_stalled_info,
@@ -2360,7 +2362,11 @@ def test_transient_oracle_failure_keeps_pass_stale_until_recovery(
         assert stalled_since is not None
         assert stalled_since > 0
         stalled = get_cost_basis_stalled_info(cursor=cursor, database=database)
-        assert stalled == {'reason': FailureCause.NETWORK.value, 'since': stalled_since}
+        assert stalled == {
+            'reason': FailureCause.NETWORK.value,
+            'since': stalled_since,
+            'retry_at': stalled_since + COST_BASIS_PROCESSING_RETRY,
+        }
 
     # After oracle recovery, the next pass materializes the real price instead of zero_cost.
     assert process_cost_basis(database, database.msg_aggregator) is True
@@ -2444,6 +2450,7 @@ def test_rate_limit_persists_stalled_info_and_clears_on_wipe(
         assert get_cost_basis_stalled_info(cursor=cursor, database=database) == {
             'reason': FailureCause.RATE_LIMITED.value,
             'since': stalled_since,
+            'retry_at': stalled_since + COST_BASIS_RATE_LIMIT_RETRY,
         }
 
     # Wiping cost basis clears both persisted stall keys.
@@ -2498,6 +2505,7 @@ def test_cost_basis_stalled_since_preserved_across_retries_and_reset_on_recovery
         assert get_cost_basis_stalled_info(cursor=cursor, database=database) == {
             'reason': FailureCause.RATE_LIMITED.value,
             'since': first_stall_ts,
+            'retry_at': first_stall_ts + COST_BASIS_RATE_LIMIT_RETRY,
         }
 
     # A second stalled pass updates LAST_COST_BASIS_PROCESSING_TS and reason, but preserves since.
@@ -2520,6 +2528,7 @@ def test_cost_basis_stalled_since_preserved_across_retries_and_reset_on_recovery
         assert get_cost_basis_stalled_info(cursor=cursor, database=database) == {
             'reason': FailureCause.NETWORK.value,
             'since': first_stall_ts,
+            'retry_at': retry_stall_ts + COST_BASIS_PROCESSING_RETRY,
         }
 
     # Recovery clears the stall state; a subsequent stall starts with a fresh since timestamp.
@@ -2545,6 +2554,7 @@ def test_cost_basis_stalled_since_preserved_across_retries_and_reset_on_recovery
         assert get_cost_basis_stalled_info(cursor=cursor, database=database) == {
             'reason': FailureCause.RATE_LIMITED.value,
             'since': second_stall_ts,
+            'retry_at': second_stall_ts + COST_BASIS_RATE_LIMIT_RETRY,
         }
 
 

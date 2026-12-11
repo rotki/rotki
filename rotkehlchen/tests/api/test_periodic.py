@@ -10,6 +10,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_BINANCE,
     LOCATION_POLONIEX,
 )
+from rotkehlchen.tasks.cost_basis import COST_BASIS_RATE_LIMIT_RETRY
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_proper_response,
@@ -93,4 +94,8 @@ def test_query_periodic(rotkehlchen_api_server_with_exchanges: APIServer) -> Non
 
     response = requests.get(periodic_url)
     result = assert_proper_sync_response_with_result(response)
-    assert result['cost_basis_stalled'] == {'reason': 'rate_limited', 'since': stalled_since}
+    assert result['cost_basis_stalled'] == {
+        'reason': 'rate_limited',
+        'since': stalled_since,
+        'retry_at': start_ts + COST_BASIS_RATE_LIMIT_RETRY,
+    }

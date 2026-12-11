@@ -83,10 +83,12 @@ export type BackgroundTaskStatusData = z.infer<typeof BackgroundTaskStatusData>;
  * @remarks
  * `reason` is a backend `FailureCause` string (`rate_limited` or `network`); `since` is the
  * timestamp (unix seconds) when the current stall began, persisted once across retries so
- * dismissing the row stays dismissed until recovery or a new stall.
+ * dismissing the row stays dismissed until recovery or a new stall; `retryAt` is the timestamp
+ * (unix seconds) when the backend will next attempt to resume processing.
  */
 export const CostBasisStalled = z.object({
   reason: z.string(),
+  retryAt: z.number().optional(),
   since: z.number(),
 });
 

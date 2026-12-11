@@ -1,9 +1,20 @@
 import time
-from unittest.mock import patch
+from http import HTTPStatus
+from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from rotkehlchen.concurrency import spawn, wait
+from rotkehlchen.externalapis.coingecko import (
+    COINGECKO_MIN_RATE_LIMIT_RPS,
+    COINGECKO_PUBLIC_RATE_LIMIT_BURST,
+    COINGECKO_PUBLIC_RATE_LIMIT_RPS,
+    COINGECKO_RATE_LIMIT_BURST,
+    COINGECKO_RATE_LIMIT_RPS,
+    Coingecko,
+)
+from rotkehlchen.types import ApiKey
 from rotkehlchen.utils.rate_limiter import TokenBucket
 
 
@@ -95,6 +106,18 @@ def test_shrink_after_429_has_floor() -> None:
     assert bucket.rps >= 0.5
 
 
+def test_shrink_after_429_never_raises_rps_below_floor() -> None:
+    bucket = TokenBucket(rps=0.2, capacity=2)  # rps starts below default minimum_rps=0.5
+    bucket.shrink_after_429()
+    assert bucket.rps == 0.2
+
+    low_floor_bucket = TokenBucket(rps=0.15, capacity=2, minimum_rps=0.05)
+    low_floor_bucket.shrink_after_429()
+    assert low_floor_bucket.rps == pytest.approx(0.075)
+    low_floor_bucket.shrink_after_429()
+    assert low_floor_bucket.rps == pytest.approx(0.05)
+
+
 def test_reset_can_shrink_or_grow() -> None:
     bucket = TokenBucket(rps=20, capacity=20)
     bucket.reset(rps=4, capacity=8)
@@ -128,3 +151,75 @@ def test_charge_goes_into_debt_that_the_next_acquire_waits_for() -> None:
         bucket.acquire()
 
     assert sleep_mock.call_args.args[0] > 0.5  # (1 - (-5)) / 10 minus a little refill
+
+
+def test_note_success_recovers_rps_after_quiet_window() -> None:
+    now = 1000.0
+    with patch('rotkehlchen.utils.rate_limiter.time.monotonic', side_effect=lambda: now):
+        bucket = TokenBucket(rps=0.15, capacity=2, minimum_rps=0.05)
+        bucket.shrink_after_429()
+        bucket.shrink_after_429()
+        assert bucket.rps == pytest.approx(0.05)
+
+        # Within the quiet window: no recovery yet
+        now += 30.0
+        bucket.note_success(recovery_interval_s=60.0)
+        assert bucket.rps == pytest.approx(0.05)
+
+        # After one quiet window: steps up by 1.5x, not straight to target
+        now += 30.0
+        bucket.note_success(recovery_interval_s=60.0)
+        assert bucket.rps == pytest.approx(0.075)
+
+        # Second call immediately after does not double-step
+        bucket.note_success(recovery_interval_s=60.0)
+        assert bucket.rps == pytest.approx(0.075)
+
+        # Subsequent quiet windows restore target_rps and cap there
+        now += 60.0
+        bucket.note_success(recovery_interval_s=60.0)
+        assert bucket.rps == pytest.approx(0.1125)
+        now += 60.0
+        bucket.note_success(recovery_interval_s=60.0)
+        assert bucket.rps == pytest.approx(0.15)
+        now += 60.0
+        bucket.note_success(recovery_interval_s=60.0)
+        assert bucket.rps == pytest.approx(0.15)
+
+
+def test_coingecko_rate_limiter_public_defaults_and_shrink() -> None:
+    cg = Coingecko(database=None)
+    assert cg._rate_limiter.rps == COINGECKO_PUBLIC_RATE_LIMIT_RPS
+    assert cg._rate_limiter.capacity == COINGECKO_PUBLIC_RATE_LIMIT_BURST
+    assert cg._rate_limiter.minimum_rps == COINGECKO_MIN_RATE_LIMIT_RPS
+
+    cg._rate_limiter.shrink_after_429()
+    assert cg._rate_limiter.rps == pytest.approx(COINGECKO_PUBLIC_RATE_LIMIT_RPS / 2)
+    cg._rate_limiter.shrink_after_429()
+    assert cg._rate_limiter.rps == pytest.approx(COINGECKO_MIN_RATE_LIMIT_RPS)
+
+    # Reset restores public defaults and low floor
+    cg.on_api_key_changed()
+    assert cg._rate_limiter.rps == COINGECKO_PUBLIC_RATE_LIMIT_RPS
+    assert cg._rate_limiter.capacity == COINGECKO_PUBLIC_RATE_LIMIT_BURST
+    assert cg._rate_limiter.minimum_rps == COINGECKO_MIN_RATE_LIMIT_RPS
+
+    # Demo API key (Pro probe returns 401) widens to Demo tier
+    mock_response = MagicMock(status_code=HTTPStatus.UNAUTHORIZED)
+    with (
+        patch.object(cg, '_get_api_key', return_value=ApiKey('demo-key')),
+        patch.object(cg.session, 'get', return_value=mock_response),
+    ):
+        cg._maybe_probe()
+    assert cg._rate_limiter.rps == COINGECKO_RATE_LIMIT_RPS
+    assert cg._rate_limiter.capacity == COINGECKO_RATE_LIMIT_BURST
+
+    # A key holder whose Pro probe fails at the network layer still gets Demo-tier pacing
+    cg.on_api_key_changed()
+    with (
+        patch.object(cg, '_get_api_key', return_value=ApiKey('pro-or-demo-key')),
+        patch.object(cg.session, 'get', side_effect=requests.exceptions.ConnectionError('down')),
+    ):
+        cg._maybe_probe()
+    assert cg._rate_limiter.rps == COINGECKO_RATE_LIMIT_RPS
+    assert cg._rate_limiter.capacity == COINGECKO_RATE_LIMIT_BURST

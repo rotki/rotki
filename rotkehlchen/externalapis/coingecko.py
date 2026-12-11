@@ -35,10 +35,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
-# CoinGecko demo (free) tier: 30 calls/minute = 0.5 rps. Pro tiers go higher but
-# share this single client instance — users with a pro key can lift this via
-# settings overrides in a follow-up. Burst lets brief multi-asset bulk fetches
-# (price lookups) finish without artificial pacing.
+# CoinGecko unauthenticated/public tier has a much tighter dynamic limit (~5-15 calls/min)
+# than the Demo API-key tier (30 calls/min = 0.5 rps). Start at public pacing and widen
+# in `_maybe_probe()` once a Demo or Pro key is confirmed.
+COINGECKO_PUBLIC_RATE_LIMIT_RPS: Final = 0.15
+COINGECKO_PUBLIC_RATE_LIMIT_BURST: Final = 2
+COINGECKO_MIN_RATE_LIMIT_RPS: Final = 0.05
+# CoinGecko Demo (free API key) tier: 30 calls/minute = 0.5 rps.
 COINGECKO_RATE_LIMIT_RPS: Final = 0.45
 COINGECKO_RATE_LIMIT_BURST: Final = 5
 
@@ -547,26 +550,28 @@ class Coingecko(
         set_user_agent(self.session)
         self.db: DBHandler | None  # type: ignore  # "solve" the self.db discrepancy
         self._rate_limiter = TokenBucket(
-            rps=COINGECKO_RATE_LIMIT_RPS,
-            capacity=COINGECKO_RATE_LIMIT_BURST,
+            rps=COINGECKO_PUBLIC_RATE_LIMIT_RPS,
+            capacity=COINGECKO_PUBLIC_RATE_LIMIT_BURST,
+            minimum_rps=COINGECKO_MIN_RATE_LIMIT_RPS,
         )
         self._probed = False
 
     def _maybe_probe(self) -> None:
-        """One-shot Pro tier probe. Demo keys (or missing keys) just stay at defaults.
+        """One-shot tier probe. Without an API key we stay at conservative public pacing.
 
-        Best-effort: any failure (network, HTTP, JSON) leaves _probed=True so we
-        don't fire a probe + a query on every call. If the probe fails or misses
-        the real tier the bucket stays at defaults; 429-driven shrink in _query()
-        can only narrow it further (there is no widening fallback), so paid users
-        whose probe permanently fails will run at demo-tier pacing until rotki
-        restarts or the key is re-saved.
+        Any configured API key grants at least the Demo tier (30 calls/min), so we widen to
+        Demo pacing before probing the Pro endpoint — that way a transient probe failure
+        leaves key holders at Demo pacing rather than public pacing.
         """
         if self._probed:
             return
         self._probed = True
         if (api_key := self._get_api_key()) is None:
-            return  # demo tier, nothing to probe
+            return  # unauthenticated public tier, nothing to probe
+        self._rate_limiter.widen(
+            observed_rps=COINGECKO_RATE_LIMIT_RPS,
+            observed_capacity=COINGECKO_RATE_LIMIT_BURST,
+        )
         try:
             response = self.session.get(
                 url='https://pro-api.coingecko.com/api/v3/key',
@@ -578,7 +583,7 @@ class Coingecko(
             return
 
         if response.status_code == HTTPStatus.UNAUTHORIZED:
-            log.debug('Coingecko Pro probe returned 401; treating as demo/free tier')
+            log.debug('Coingecko Pro probe returned 401; treating as demo key tier')
             return
         if response.status_code != HTTPStatus.OK:
             log.debug('Coingecko tier probe got HTTP %s; ignoring', response.status_code)
@@ -599,8 +604,9 @@ class Coingecko(
     def on_api_key_changed(self) -> None:
         """Called from the External Services save/delete hook on key change."""
         self._rate_limiter.reset(
-            rps=COINGECKO_RATE_LIMIT_RPS,
-            capacity=COINGECKO_RATE_LIMIT_BURST,
+            rps=COINGECKO_PUBLIC_RATE_LIMIT_RPS,
+            capacity=COINGECKO_PUBLIC_RATE_LIMIT_BURST,
+            minimum_rps=COINGECKO_MIN_RATE_LIMIT_RPS,
         )
         self._probed = False
 
@@ -693,6 +699,8 @@ class Coingecko(
                 f'code: {response.status_code}'
             )
             raise RemoteError(msg, cause=cause_for_status(response.status_code))
+
+        self._rate_limiter.note_success()
 
         try:
             decoded_json = json.loads(response.text)

@@ -74,6 +74,7 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAcc
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
+from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -168,6 +169,11 @@ COST_BASIS_BATCH_SIZE: Final = 500
 # Events walked between two checkpoints of the lots. Each one stores all lots still held, so
 # this trades the space they take for how many events a pass replays before what is stale.
 COST_BASIS_CHECKPOINT_INTERVAL: Final = 10_000
+# How long to wait before retrying a cost basis pass that stopped early, which is what a stale
+# cost basis that nothing changed since its last pass means. Rate-limit windows on price oracles
+# (e.g. CoinGecko's 60s window) clear quickly, so rate-limited stalls retry much sooner.
+COST_BASIS_PROCESSING_RETRY: Final = HOUR_IN_SECONDS
+COST_BASIS_RATE_LIMIT_RETRY: Final = 60
 COST_BASIS_ISSUE_KINDS: Final = (
     IssueKind.INVALID_EVENT_AMOUNT,
     IssueKind.MISSING_PRICE,
@@ -2353,12 +2359,19 @@ def _interruption_reason(error: NoPriceForGivenTimestamp | RemoteError) -> Failu
     return error.cause
 
 
+def cost_basis_retry_delay(stalled_reason: Timestamp | str | None) -> int:
+    """Return the retry cooldown in seconds for a stalled cost basis pass."""
+    if stalled_reason == FailureCause.RATE_LIMITED.value:
+        return COST_BASIS_RATE_LIMIT_RETRY
+    return COST_BASIS_PROCESSING_RETRY
+
+
 def get_cost_basis_stalled_info(
         cursor: DBCursor,
         database: DBHandler,
 ) -> dict[str, Any] | None:
-    """Return the persisted stall reason and timestamp when cost basis processing is paused
-    waiting to retry after a transient price-oracle failure, or None otherwise."""
+    """Return the persisted stall reason, start timestamp, and next retry timestamp when cost
+    basis processing is paused waiting to retry after a transient price-oracle failure, or None."""
     stale_from_ts, stalled_reason, stalled_since, last_processing_ts = database.get_static_caches(
         cursor=cursor,
         names=(
@@ -2370,9 +2383,12 @@ def get_cost_basis_stalled_info(
     )
     if stale_from_ts is None or stalled_reason is None:
         return None
+    since = int(stalled_since if stalled_since is not None else (last_processing_ts or 0))
+    last_attempt_ts = int(last_processing_ts) if last_processing_ts is not None else since
     return {
         'reason': stalled_reason,
-        'since': int(stalled_since if stalled_since is not None else (last_processing_ts or 0)),
+        'since': since,
+        'retry_at': last_attempt_ts + cost_basis_retry_delay(stalled_reason),
     }
 
 

@@ -1,5 +1,6 @@
 import { startPromise } from '@shared/utils';
 import { createSharedComposable } from '@vueuse/core';
+import dayjs from 'dayjs';
 import { err, ok, type Result } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
 import { type MessageKey, msg } from '@/message-key';
@@ -85,9 +86,11 @@ export const useBackgroundTasks = createSharedComposable((): UseBackgroundTasksR
 
   const mirrors = new Map<number, Mirror>();
   let lastStalled: CostBasisStalled | undefined;
+  let lastStalledMessage: string | undefined;
 
   onSessionCleared('background-tasks-stalled', () => {
     lastStalled = undefined;
+    lastStalledMessage = undefined;
   });
 
   function mirror(task: BackgroundTask, settled?: MirrorOutcome): void {
@@ -178,9 +181,40 @@ export const useBackgroundTasks = createSharedComposable((): UseBackgroundTasksR
     }
   }
 
-  function stalledMessage(reason: string): string {
-    const cause = parseFailureCause(reason);
-    return t(STALLED_REASON_KEYS[cause] ?? msg.$t('task_center.cost_basis_stalled.unknown'));
+  function formatWaitDuration(seconds: number): string {
+    const totalMinutes = Math.ceil(seconds / 60);
+    if (totalMinutes < 60)
+      return t(msg.$t('task_center.cost_basis_stalled.duration_minutes'), { minutes: totalMinutes });
+
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return minutes === 0
+      ? t(msg.$t('task_center.cost_basis_stalled.duration_hours'), { hours })
+      : t(msg.$t('task_center.cost_basis_stalled.duration_hours_minutes'), { hours, minutes });
+  }
+
+  function stalledMessage(stalled: CostBasisStalled): string {
+    const cause = parseFailureCause(stalled.reason);
+    const reason = t(STALLED_REASON_KEYS[cause] ?? msg.$t('task_center.cost_basis_stalled.unknown'));
+    if (stalled.retryAt === undefined)
+      return t(msg.$t('task_center.cost_basis_stalled.resumes_automatically'), { reason });
+
+    const remainingSeconds = stalled.retryAt - Math.floor(Date.now() / 1000);
+    if (remainingSeconds <= 0)
+      return t(msg.$t('task_center.cost_basis_stalled.resuming_shortly'), { reason });
+
+    if (remainingSeconds < 60) {
+      return t(msg.$t('task_center.cost_basis_stalled.resumes_at'), {
+        reason,
+        time: dayjs(stalled.retryAt * 1000).format('HH:mm:ss'),
+      });
+    }
+
+    return t(msg.$t('task_center.cost_basis_stalled.resumes_in'), {
+      duration: formatWaitDuration(remainingSeconds),
+      reason,
+      time: dayjs(stalled.retryAt * 1000).format('HH:mm'),
+    });
   }
 
   function syncCostBasisStalled(stalled: CostBasisStalled | undefined): void {
@@ -188,23 +222,26 @@ export const useBackgroundTasks = createSharedComposable((): UseBackgroundTasksR
       if (lastStalled !== undefined) {
         forget(costBasisStalledActivity.id(lastStalled.since));
         lastStalled = undefined;
+        lastStalledMessage = undefined;
       }
       return;
     }
 
     const id = costBasisStalledActivity.id(stalled.since);
-    const message = stalledMessage(stalled.reason);
+    const message = stalledMessage(stalled);
 
     if (lastStalled?.since === stalled.since) {
-      if (lastStalled.reason === stalled.reason)
+      if (lastStalledMessage === message)
         return;
       lastStalled = stalled;
+      lastStalledMessage = message;
       updateReason(id, message);
       return;
     }
 
     lastStalled = stalled;
-    const submittedReason = stalled.reason;
+    lastStalledMessage = message;
+    const submittedMessage = message;
     startPromise((async (): Promise<void> => {
       await submitTask({
         forgetUnlessFailed: true,
@@ -219,8 +256,8 @@ export const useBackgroundTasks = createSharedComposable((): UseBackgroundTasksR
       });
       if (lastStalled === undefined || costBasisStalledActivity.id(lastStalled.since) !== id)
         forget(id);
-      else if (lastStalled.reason !== submittedReason)
-        updateReason(id, stalledMessage(lastStalled.reason));
+      else if (lastStalledMessage !== undefined && lastStalledMessage !== submittedMessage)
+        updateReason(id, lastStalledMessage);
     })());
   }
 

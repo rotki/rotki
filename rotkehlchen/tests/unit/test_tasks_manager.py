@@ -87,14 +87,17 @@ from rotkehlchen.tasks.assets import (
     maybe_detect_new_tokens,
 )
 from rotkehlchen.tasks.bridges import process_bridge_transactions
-from rotkehlchen.tasks.cost_basis import process_cost_basis
+from rotkehlchen.tasks.cost_basis import (
+    COST_BASIS_PROCESSING_RETRY,
+    COST_BASIS_RATE_LIMIT_RETRY,
+    process_cost_basis,
+)
 from rotkehlchen.tasks.data_issues import (
     retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
 from rotkehlchen.tasks.events import process_asset_movements
 from rotkehlchen.tasks.manager import (
-    COST_BASIS_PROCESSING_RETRY,
     CURRENT_BALANCE_DETECTION_TASK_NAME,
     CURRENT_BALANCE_DETECTION_TIME_BUDGET,
     DATA_ISSUE_REMEDIATION_TASK_NAME,
@@ -313,6 +316,70 @@ def test_cost_basis_failure_applies_retry_cooldown(task_manager: TaskManager) ->
             )
         assert task_manager._maybe_process_historical_balances() == spawn.return_value
         spawn.assert_called_once_with(from_ts=None, skip_balances=True)
+
+
+def test_cost_basis_rate_limit_stall_retries_sooner(task_manager: TaskManager) -> None:
+    """A rate-limited cost basis stall retries after COST_BASIS_RATE_LIMIT_RETRY instead of
+    waiting the full COST_BASIS_PROCESSING_RETRY cooldown."""
+    now = ts_now()
+    with task_manager.database.user_write() as write_cursor:
+        task_manager.database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+            value=now,
+        )
+        task_manager.database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            value='1000',
+        )
+        task_manager.database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
+            value='0',
+        )
+        task_manager.database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
+            value=now,
+        )
+        task_manager.database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.COST_BASIS_STALLED_REASON,
+            value='rate_limited',
+        )
+
+    with (
+        patch.object(
+            task_manager.history_processing_coordinator,
+            'is_history_fetching',
+            return_value=False,
+        ),
+        patch.object(task_manager.task_supervisor, 'has_task', return_value=False),
+        patch.object(task_manager, '_spawn_historical_balance_processing') as spawn,
+    ):
+        assert task_manager._maybe_process_historical_balances() is None
+        spawn.assert_not_called()
+
+        with task_manager.database.user_write() as write_cursor:
+            task_manager.database.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
+                value=Timestamp(now - COST_BASIS_RATE_LIMIT_RETRY),
+            )
+        assert task_manager._maybe_process_historical_balances() == spawn.return_value
+        spawn.assert_called_once_with(from_ts=None, skip_balances=True)
+        spawn.reset_mock()
+
+        # Non-rate-limited stalls still wait for COST_BASIS_PROCESSING_RETRY
+        with task_manager.database.user_write() as write_cursor:
+            task_manager.database.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.COST_BASIS_STALLED_REASON,
+                value='network',
+            )
+        assert task_manager._maybe_process_historical_balances() is None
+        spawn.assert_not_called()
 
 
 def test_trigger_historical_balance_processing_reports_whether_it_runs(
