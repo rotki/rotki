@@ -21,7 +21,6 @@ import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { useLocations } from '@/modules/core/common/use-locations';
 import { onePage } from '@/modules/core/table/pagination-filter-utils';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import TableSearchField from '@/modules/core/table/TableSearchField.vue';
 import {
   BREAKDOWN_PAGINATION_THRESHOLD,
@@ -206,7 +205,18 @@ watch(() => breakdowns, resetPaginationPage);
     class="flex flex-col gap-3"
     data-testid="pnl-breakdown-section"
   >
-    <TableFrame>
+    <RuiDataTable
+      v-model:pagination="tablePagination"
+      v-model:sort="sort"
+      :cols="cols"
+      :rows="displayedRows"
+      :global-items-per-page="false"
+      row-attr="key"
+      dense
+      outlined
+      :hide-pagination="!isPaginated"
+      data-testid="pnl-breakdown-table"
+    >
       <template #toolbar>
         <div class="flex flex-1 min-w-0 flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-3">
@@ -271,163 +281,150 @@ watch(() => breakdowns, resetPaginationPage);
           </div>
         </div>
       </template>
-
-      <RuiDataTable
-        v-model:pagination="tablePagination"
-        v-model:sort="sort"
-        :cols="cols"
-        :rows="displayedRows"
-        :global-items-per-page="false"
-        row-attr="key"
-        dense
-        :hide-pagination="!isPaginated"
-        data-testid="pnl-breakdown-table"
-      >
-        <template #item.sortLabel="{ row }">
-          <div class="flex flex-wrap items-center gap-2 min-w-0 py-0.5">
-            <div
-              v-if="activeTab === PnlBreakdownTab.CATEGORY"
-              class="flex flex-col min-w-0"
-            >
-              <span class="text-sm font-medium text-rui-text">
-                {{ categoryTitle(row.key) }}
-              </span>
-              <span
-                v-if="isPnlEventCategory(row.key)"
-                class="text-xs text-rui-text-secondary"
-              >
-                {{ t(CATEGORY_META[row.key].descriptionKey) }}
-              </span>
-            </div>
-
-            <AssetDetails
-              v-else-if="activeTab === PnlBreakdownTab.ASSET"
-              :asset="row.key"
-            />
-
-            <LocationIcon
-              v-else-if="activeTab === PnlBreakdownTab.LOCATION"
-              :item="row.key"
-              horizontal
-              size="20px"
-            />
-
-            <div
-              v-else
-              class="flex flex-col min-w-0"
-            >
-              <span class="text-sm font-medium text-rui-text">
-                {{ monthLabel(row.key) }}
-              </span>
-              <span
-                v-if="monthLabel(row.key) !== row.key"
-                class="text-xs text-rui-text-secondary tabular-nums"
-                data-testid="pnl-breakdown-month-raw-key"
-              >
-                {{ row.key }}
-              </span>
-            </div>
-
-            <RuiChip
-              v-if="row.numUnpricedEvents > 0"
-              size="xs"
-              variant="tonal"
-              color="warning"
-              class="shrink-0"
-              data-testid="pnl-breakdown-unpriced-chip"
-            >
-              {{ t('history.pnl.kpi.unpriced_count', { count: row.numUnpricedEvents }) }}
-            </RuiChip>
-          </div>
-        </template>
-
-        <template #item.numEvents="{ row }">
-          <span class="tabular-nums text-rui-text">
-            {{ row.numEvents }}
-          </span>
-        </template>
-
-        <template
-          v-for="column in MONEY_COLUMNS"
-          :key="column.rowKey"
-          #[`item.${column.rowKey}`]="{ row }"
-        >
-          <FiatDisplay
-            :value="row[column.rowKey]"
-            :currency="profitCurrency"
-            :pnl="column.pnl"
-            class="tabular-nums"
-            :class="{ 'font-medium': column.bold }"
-          />
-        </template>
-
-        <template #item.inspect="{ row }">
-          <RouterLink
-            :to="inspectRoute(row.key)"
-            class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
-            data-testid="pnl-breakdown-inspect-link"
-          >
-            {{ t('common.events') }}
-            <RuiIcon
-              name="lu-arrow-up-right"
-              size="14"
-            />
-          </RouterLink>
-        </template>
-
-        <template #no-data>
+      <template #item.sortLabel="{ row }">
+        <div class="flex flex-wrap items-center gap-2 min-w-0 py-0.5">
           <div
-            class="py-4 text-sm text-rui-text-secondary"
-            data-testid="pnl-breakdown-empty"
+            v-if="activeTab === PnlBreakdownTab.CATEGORY"
+            class="flex flex-col min-w-0"
           >
-            {{ isAssetSearchActive ? t('history.pnl.breakdown.empty_search') : t('history.pnl.breakdown.empty') }}
+            <span class="text-sm font-medium text-rui-text">
+              {{ categoryTitle(row.key) }}
+            </span>
+            <span
+              v-if="isPnlEventCategory(row.key)"
+              class="text-xs text-rui-text-secondary"
+            >
+              {{ t(CATEGORY_META[row.key].descriptionKey) }}
+            </span>
           </div>
-        </template>
 
-        <template
-          v-if="displayedRows.length > 0"
-          #tfoot
-        >
-          <tr
-            class="sticky bottom-0 border-t border-rui-divider bg-rui-grey-50 dark:bg-rui-grey-900 font-semibold"
-            data-testid="pnl-breakdown-total-row"
+          <AssetDetails
+            v-else-if="activeTab === PnlBreakdownTab.ASSET"
+            :asset="row.key"
+          />
+
+          <LocationIcon
+            v-else-if="activeTab === PnlBreakdownTab.LOCATION"
+            :item="row.key"
+            horizontal
+            size="20px"
+          />
+
+          <div
+            v-else
+            class="flex flex-col min-w-0"
           >
-            <td
-              class="text-rui-text"
-              :class="LABEL_COL_PADDING"
-              data-testid="pnl-breakdown-total-label"
+            <span class="text-sm font-medium text-rui-text">
+              {{ monthLabel(row.key) }}
+            </span>
+            <span
+              v-if="monthLabel(row.key) !== row.key"
+              class="text-xs text-rui-text-secondary tabular-nums"
+              data-testid="pnl-breakdown-month-raw-key"
             >
-              {{ isPartialView ? t('history.pnl.breakdown.period_total') : t('common.total') }}
-            </td>
-            <td
-              class="text-right tabular-nums whitespace-nowrap text-rui-text"
-              :class="DATA_COL_PADDING"
-              data-testid="pnl-breakdown-total-events"
-            >
-              {{ totals.numEvents }}
-            </td>
-            <td
-              v-for="column in MONEY_COLUMNS"
-              :key="column.rowKey"
-              class="text-right whitespace-nowrap"
-              :class="DATA_COL_PADDING"
-              :data-testid="column.footerTestId"
-            >
-              <FiatDisplay
-                :value="totals[column.totalKey]"
-                :currency="profitCurrency"
-                :pnl="column.pnl"
-                class="tabular-nums"
-                :class="{ 'font-medium': column.bold }"
-              />
-            </td>
-            <td
-              v-if="showInspectColumn"
-              :class="DATA_COL_PADDING"
+              {{ row.key }}
+            </span>
+          </div>
+
+          <RuiChip
+            v-if="row.numUnpricedEvents > 0"
+            size="xs"
+            variant="tonal"
+            color="warning"
+            class="shrink-0"
+            data-testid="pnl-breakdown-unpriced-chip"
+          >
+            {{ t('history.pnl.kpi.unpriced_count', { count: row.numUnpricedEvents }) }}
+          </RuiChip>
+        </div>
+      </template>
+
+      <template #item.numEvents="{ row }">
+        <span class="tabular-nums text-rui-text">
+          {{ row.numEvents }}
+        </span>
+      </template>
+
+      <template
+        v-for="column in MONEY_COLUMNS"
+        :key="column.rowKey"
+        #[`item.${column.rowKey}`]="{ row }"
+      >
+        <FiatDisplay
+          :value="row[column.rowKey]"
+          :currency="profitCurrency"
+          :pnl="column.pnl"
+          class="tabular-nums"
+          :class="{ 'font-medium': column.bold }"
+        />
+      </template>
+
+      <template #item.inspect="{ row }">
+        <RouterLink
+          :to="inspectRoute(row.key)"
+          class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+          data-testid="pnl-breakdown-inspect-link"
+        >
+          {{ t('common.events') }}
+          <RuiIcon
+            name="lu-arrow-up-right"
+            size="14"
+          />
+        </RouterLink>
+      </template>
+
+      <template #no-data>
+        <div
+          class="py-4 text-sm text-rui-text-secondary"
+          data-testid="pnl-breakdown-empty"
+        >
+          {{ isAssetSearchActive ? t('history.pnl.breakdown.empty_search') : t('history.pnl.breakdown.empty') }}
+        </div>
+      </template>
+
+      <template
+        v-if="displayedRows.length > 0"
+        #tfoot
+      >
+        <tr
+          class="sticky bottom-0 border-t border-rui-divider bg-rui-grey-50 dark:bg-rui-grey-900 font-semibold"
+          data-testid="pnl-breakdown-total-row"
+        >
+          <td
+            class="text-rui-text"
+            :class="LABEL_COL_PADDING"
+            data-testid="pnl-breakdown-total-label"
+          >
+            {{ isPartialView ? t('history.pnl.breakdown.period_total') : t('common.total') }}
+          </td>
+          <td
+            class="text-right tabular-nums whitespace-nowrap text-rui-text"
+            :class="DATA_COL_PADDING"
+            data-testid="pnl-breakdown-total-events"
+          >
+            {{ totals.numEvents }}
+          </td>
+          <td
+            v-for="column in MONEY_COLUMNS"
+            :key="column.rowKey"
+            class="text-right whitespace-nowrap"
+            :class="DATA_COL_PADDING"
+            :data-testid="column.footerTestId"
+          >
+            <FiatDisplay
+              :value="totals[column.totalKey]"
+              :currency="profitCurrency"
+              :pnl="column.pnl"
+              class="tabular-nums"
+              :class="{ 'font-medium': column.bold }"
             />
-          </tr>
-        </template>
-      </RuiDataTable>
-    </TableFrame>
+          </td>
+          <td
+            v-if="showInspectColumn"
+            :class="DATA_COL_PADDING"
+          />
+        </tr>
+      </template>
+    </RuiDataTable>
   </section>
 </template>

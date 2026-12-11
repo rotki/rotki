@@ -17,6 +17,11 @@ const { filtered = false, loading = false, rows } = defineProps<{
   filtered?: boolean;
 }>();
 
+defineSlots<{
+  /** Controls in the table's toolbar, above the rows. */
+  toolbar?: () => any;
+}>();
+
 /** A collection row is headed by its main asset, so it is named as the collection. */
 const COLLECTION_RESOLUTION: AssetIdentifierResolution = { isCollectionParent: true };
 
@@ -57,8 +62,12 @@ function toggle(row: HistoricalBalanceRow): void {
     row-attr="asset"
     single-expand
     dense
+    outlined
     data-testid="historical-balances-table"
   >
+    <template #toolbar>
+      <slot name="toolbar" />
+    </template>
     <template #item.asset="{ row }">
       <AssetDetails
         :asset="row.asset"

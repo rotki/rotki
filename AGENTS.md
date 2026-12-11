@@ -166,8 +166,10 @@ For a polish or UI review pass, follow `.agents/skills/rotki-ui-polish/SKILL.md`
   or local patches to compensate. The package is in `minimumReleaseAgeExclude`, so a same-day bump
   works. If you cannot publish, open the library PR and stop until a maintainer releases it.
 - Keep the visible focus ring (it is the outline, so no `outline-0` or `outline-hidden`). A button
-  with a hidden label needs an `aria-label`. Put tables in `modules/core/table/TableFrame.vue`, not
-  a `RuiCard`. Fonts and assets are self-hosted because the app must work offline.
+  with a hidden label needs an `aria-label`. A table is an `outlined` `RuiDataTable`, not one in a
+  `RuiCard`; its controls go in the `toolbar` slot and an alert or failure strip in `status`.
+  `modules/core/table/TableFrame.vue` is only for framed content that is not one `RuiDataTable`.
+  Fonts and assets are self-hosted because the app must work offline.
 - The premium bundle lives in another repo and uses app components (for example `AssetSelect`) and
   `en.json` keys, and no typecheck covers that boundary. When renaming a prop it uses, let the old
   attribute fall through `$attrs`. A new key the bundle reads needs an `i18n.te()` fallback.

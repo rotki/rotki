@@ -9,7 +9,6 @@ import { useCustomAssetTable } from '@/modules/assets/admin/custom/use-custom-as
 import AssetDetailsBase from '@/modules/assets/AssetDetailsBase.vue';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { TableId, useRememberTableSorting } from '@/modules/core/table/use-remember-table-sorting';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import CopyButton from '@/modules/shell/components/CopyButton.vue';
@@ -52,7 +51,22 @@ const deleteAsset = (asset: CustomAsset): void => emit('delete-asset', asset);
 </script>
 
 <template>
-  <TableFrame>
+  <RuiDataTable
+    v-model:pagination.external="paginationModel"
+    v-model:sort.external="sortModel"
+    :rows="assets"
+    :empty="emptyState"
+    :loading="loading"
+    :cols="cols"
+    :expanded="expanded"
+    row-attr="identifier"
+    data-testid="custom-assets-table"
+    single-expand
+    sticky-header
+    dense
+    outlined
+    class="custom-assets-table"
+  >
     <template #toolbar>
       <HintMenuIcon>
         {{ t('asset_table.custom.subtitle') }}
@@ -64,68 +78,52 @@ const deleteAsset = (asset: CustomAsset): void => emit('delete-asset', asset);
         :labels="pillLabels"
       />
     </template>
-    <RuiDataTable
-      v-model:pagination.external="paginationModel"
-      v-model:sort.external="sortModel"
-      :rows="assets"
-      :empty="emptyState"
-      :loading="loading"
-      :cols="cols"
-      :expanded="expanded"
-      row-attr="identifier"
-      data-testid="custom-assets-table"
-      single-expand
-      sticky-header
-      dense
-      class="custom-assets-table"
-    >
-      <template #item.name="{ row }">
-        <AssetDetailsBase :asset="getAsset(row)" />
-      </template>
-      <template #item.custom_asset_type="{ row }">
-        <RuiChip
-          size="sm"
-          variant="tonal"
-          color="primary"
-        >
-          {{ row.customAssetType }}
-        </RuiChip>
-      </template>
-      <template #item.actions="{ row }">
-        <RowActions
-          align="end"
-          :edit-tooltip="t('asset_table.edit_tooltip')"
-          :delete-tooltip="t('asset_table.delete_tooltip')"
-          :delete-confirm="deleteConfirm(row)"
-          @edit-click="edit(row)"
-          @delete-click="deleteAsset(row)"
-        >
-          <CopyButton
-            :tooltip="t('asset_table.copy_identifier.tooltip')"
-            :value="row.identifier"
-          />
-        </RowActions>
-      </template>
-      <template #expanded-item="{ row }">
-        <div
-          class="pl-12 flex flex-col gap-0.5 max-w-prose"
-          data-testid="custom-asset-notes"
-        >
-          <span class="text-caption font-medium text-rui-text-secondary">
-            {{ t('common.notes') }}
-          </span>
-          <p class="m-0 text-body-2 text-rui-text whitespace-pre-line">
-            {{ row.notes }}
-          </p>
-        </div>
-      </template>
-      <template #item.expand="{ row }">
-        <RuiTableRowExpander
-          v-if="row.notes"
-          :expanded="isExpanded(row.identifier)"
-          @click="expand(row)"
+    <template #item.name="{ row }">
+      <AssetDetailsBase :asset="getAsset(row)" />
+    </template>
+    <template #item.custom_asset_type="{ row }">
+      <RuiChip
+        size="sm"
+        variant="tonal"
+        color="primary"
+      >
+        {{ row.customAssetType }}
+      </RuiChip>
+    </template>
+    <template #item.actions="{ row }">
+      <RowActions
+        align="end"
+        :edit-tooltip="t('asset_table.edit_tooltip')"
+        :delete-tooltip="t('asset_table.delete_tooltip')"
+        :delete-confirm="deleteConfirm(row)"
+        @edit-click="edit(row)"
+        @delete-click="deleteAsset(row)"
+      >
+        <CopyButton
+          :tooltip="t('asset_table.copy_identifier.tooltip')"
+          :value="row.identifier"
         />
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+      </RowActions>
+    </template>
+    <template #expanded-item="{ row }">
+      <div
+        class="pl-12 flex flex-col gap-0.5 max-w-prose"
+        data-testid="custom-asset-notes"
+      >
+        <span class="text-caption font-medium text-rui-text-secondary">
+          {{ t('common.notes') }}
+        </span>
+        <p class="m-0 text-body-2 text-rui-text whitespace-pre-line">
+          {{ row.notes }}
+        </p>
+      </div>
+    </template>
+    <template #item.expand="{ row }">
+      <RuiTableRowExpander
+        v-if="row.notes"
+        :expanded="isExpanded(row.identifier)"
+        @click="expand(row)"
+      />
+    </template>
+  </RuiDataTable>
 </template>

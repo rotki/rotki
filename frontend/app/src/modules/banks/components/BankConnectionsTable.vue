@@ -10,7 +10,6 @@ import BankConnectorIcon from '@/modules/banks/components/BankConnectorIcon.vue'
 import BankSyncStatus from '@/modules/banks/components/BankSyncStatus.vue';
 import { useFailureMessage } from '@/modules/core/api/use-failure-message';
 import TableFailureDescription from '@/modules/core/table/TableFailureDescription.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
 const sort = defineModel<DataTableSortColumn<BankConnection>>('sort', { required: true });
@@ -46,85 +45,84 @@ function removeConfirm(row: BankConnection): RowDeleteQuestion {
 </script>
 
 <template>
-  <TableFrame>
+  <RuiDataTable
+    v-model:sort="sort"
+    outlined
+    row-attr="identifier"
+    data-testid="bank-table"
+    :rows="rows"
+    :cols="cols"
+    :item-class="rowClass"
+    :empty="{ label: t('data_table.fetch_failed') }"
+  >
     <template #toolbar>
       <p class="text-sm text-rui-text-secondary m-0">
         {{ t('bank_settings.subtitle') }}
       </p>
     </template>
-    <RuiDataTable
-      v-model:sort="sort"
-      row-attr="identifier"
-      data-testid="bank-table"
-      :rows="rows"
-      :cols="cols"
-      :item-class="rowClass"
-      :empty="{ label: t('data_table.fetch_failed') }"
+    <template
+      v-if="error"
+      #empty-description
     >
-      <template
-        v-if="error"
-        #empty-description
-      >
-        <TableFailureDescription
-          :message="failureMessage(error)"
-          :failure="error"
-          @retry="emit('retry')"
-        />
-      </template>
-      <template
-        v-if="error && rows.length > 0"
-        #body.prepend
-      >
-        <tr>
-          <td :colspan="cols.length">
-            <FailureStrip
-              in-table
-              :title="t('bank_settings.connections_failed')"
-              :failure="error"
-              data-testid="bank-connections-error"
-              @retry="emit('retry')"
-            />
-          </td>
-        </tr>
-      </template>
-      <template #item.connector="{ row }">
-        <div class="flex items-center gap-2">
-          <BankConnectorIcon
-            :connector="row.connector"
-            :bank-code="row.bankCode"
+      <TableFailureDescription
+        :message="failureMessage(error)"
+        :failure="error"
+        @retry="emit('retry')"
+      />
+    </template>
+    <template
+      v-if="error && rows.length > 0"
+      #body.prepend
+    >
+      <tr>
+        <td :colspan="cols.length">
+          <FailureStrip
+            in-table
+            :title="t('bank_settings.connections_failed')"
+            :failure="error"
+            data-testid="bank-connections-error"
+            @retry="emit('retry')"
           />
-          <span>{{ row.displayName }}</span>
-        </div>
-      </template>
-      <template #item.name="{ row }">
-        <span
-          class="font-medium"
-          data-testid="bank-connection-name"
-        >
-          {{ row.name }}
-        </span>
-      </template>
-      <template #item.syncStatus="{ row }">
-        <BankSyncStatus :status="row.syncStatus" />
-      </template>
-      <template #item.balance="{ row }">
-        <FiatDisplay
-          :value="balanceOf(row)"
-          class="font-medium tabular-nums"
-          data-testid="bank-balance"
+        </td>
+      </tr>
+    </template>
+    <template #item.connector="{ row }">
+      <div class="flex items-center gap-2">
+        <BankConnectorIcon
+          :connector="row.connector"
+          :bank-code="row.bankCode"
         />
-      </template>
-      <template #item.actions="{ row }">
-        <BankConnectionActions
-          :authentication-required="!!row.syncStatus.authChallenge"
-          :syncing="isSyncing(row)"
-          :delete-confirm="removeConfirm(row)"
-          @authenticate="emit('authenticate', row)"
-          @sync="emit('sync', row)"
-          @edit="emit('edit', row)"
-          @delete="emit('delete', row)"
-        />
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+        <span>{{ row.displayName }}</span>
+      </div>
+    </template>
+    <template #item.name="{ row }">
+      <span
+        class="font-medium"
+        data-testid="bank-connection-name"
+      >
+        {{ row.name }}
+      </span>
+    </template>
+    <template #item.syncStatus="{ row }">
+      <BankSyncStatus :status="row.syncStatus" />
+    </template>
+    <template #item.balance="{ row }">
+      <FiatDisplay
+        :value="balanceOf(row)"
+        class="font-medium tabular-nums"
+        data-testid="bank-balance"
+      />
+    </template>
+    <template #item.actions="{ row }">
+      <BankConnectionActions
+        :authentication-required="!!row.syncStatus.authChallenge"
+        :syncing="isSyncing(row)"
+        :delete-confirm="removeConfirm(row)"
+        @authenticate="emit('authenticate', row)"
+        @sync="emit('sync', row)"
+        @edit="emit('edit', row)"
+        @delete="emit('delete', row)"
+      />
+    </template>
+  </RuiDataTable>
 </template>

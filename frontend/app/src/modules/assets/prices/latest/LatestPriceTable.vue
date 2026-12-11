@@ -30,6 +30,11 @@ const emit = defineEmits<{
   edit: [item: ManualPriceWithUsd];
 }>();
 
+defineSlots<{
+  /** Controls in the table's toolbar, above the rows. */
+  toolbar?: () => any;
+}>();
+
 const { t } = useI18n({ useScope: 'global' });
 
 const currencySymbol = useSetting('currencySymbol');
@@ -80,8 +85,12 @@ const deleteConfirm = computed<RowDeleteQuestion>(() => ({
     :rows="rows"
     :empty="emptyState"
     row-attr="id"
+    outlined
     data-testid="latest-price-table"
   >
+    <template #toolbar>
+      <slot name="toolbar" />
+    </template>
     <template #item.fromAsset="{ row }">
       <NftDetails
         v-if="isNft(row.fromAsset)"

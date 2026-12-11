@@ -33,6 +33,11 @@ const emit = defineEmits<{
   delete: [timestamp: number];
 }>();
 
+defineSlots<{
+  /** Controls in the table's toolbar, above the rows. */
+  toolbar?: () => any;
+}>();
+
 const { t } = useI18n({ useScope: 'global' });
 const toDeleteQuestion = useDeleteQuestion();
 
@@ -88,6 +93,9 @@ const cols = computed<DataTableColumn<SnapshotListRow>[]>(() => [
     outlined
     data-testid="snapshot-list-table"
   >
+    <template #toolbar>
+      <slot name="toolbar" />
+    </template>
     <template #item.timestamp="{ row }">
       <span
         data-testid="snapshot-list-row"

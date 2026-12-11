@@ -10,7 +10,6 @@ import { useOraclePriceFields } from '@/modules/assets/prices/use-oracle-price-f
 import { useOraclePrices } from '@/modules/assets/prices/use-oracle-prices';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useServerTable } from '@/modules/core/table/use-server-table';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import HintMenuIcon from '@/modules/shell/components/HintMenuIcon.vue';
@@ -75,7 +74,15 @@ defineExpose({
 
 <template>
   <div class="flex flex-col gap-4">
-    <TableFrame>
+    <OraclePriceTable
+      v-model:pagination="pagination"
+      :rows="collection.data"
+      :loading="loading"
+      :disabled="loading"
+      :empty-state="emptyState"
+      @delete="deleteRow($event)"
+      @edit="startEdit($event)"
+    >
       <template #toolbar>
         <slot name="tabs" />
         <HintMenuIcon>
@@ -88,17 +95,7 @@ defineExpose({
           :labels="pillLabels"
         />
       </template>
-
-      <OraclePriceTable
-        v-model:pagination="pagination"
-        :rows="collection.data"
-        :loading="loading"
-        :disabled="loading"
-        :empty-state="emptyState"
-        @delete="deleteRow($event)"
-        @edit="startEdit($event)"
-      />
-    </TableFrame>
+    </OraclePriceTable>
 
     <OraclePriceEditDialog
       v-model="editingItem"

@@ -53,7 +53,7 @@ const HINT = '[data-testid=exchange-setup-hint]';
 /** Renders every cell slot of each row. */
 const RuiDataTable = defineComponent({
   props: ['rows', 'cols', 'sort', 'itemClass', 'rowAttr'],
-  template: `<div><div v-for="row in rows" :key="row.location + '#' + row.identifier"><div v-for="col in cols" :key="col.key"><slot :name="'item.' + col.key" :row="row">{{ row[col.key] }}</slot></div></div></div>`,
+  template: `<div><slot name="toolbar" /><div v-for="row in rows" :key="row.location + '#' + row.identifier"><div v-for="col in cols" :key="col.key"><slot :name="'item.' + col.key" :row="row">{{ row[col.key] }}</slot></div></div></div>`,
 });
 
 describe('exchanges page', () => {

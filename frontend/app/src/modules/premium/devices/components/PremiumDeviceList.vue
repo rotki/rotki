@@ -6,7 +6,6 @@ import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, onMounted, ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useTableRowDeletion } from '@/modules/core/table/use-table-row-deletion';
 import PremiumDeviceFormDialog from '@/modules/premium/devices/components/PremiumDeviceFormDialog.vue';
 import { usePremiumDevicesApi } from '@/modules/premium/devices/devices';
@@ -90,7 +89,15 @@ onMounted(async () => {
 </script>
 
 <template>
-  <TableFrame data-testid="premium-devices">
+  <RuiDataTable
+    :cols="cols"
+    :rows="devices"
+    :loading="loading"
+    row-attr="deviceIdentifier"
+    dense
+    outlined
+    data-testid="premium-devices"
+  >
     <template #toolbar>
       <div class="flex flex-col gap-1 grow min-w-0">
         <div class="flex flex-wrap items-center gap-2">
@@ -129,68 +136,61 @@ onMounted(async () => {
         {{ t('premium_devices.refresh') }}
       </RuiTooltip>
     </template>
-
-    <FailureStrip
-      v-if="fetchError"
-      class="m-3"
-      :title="t('premium_devices.fetch.error.title')"
-      :failure="fetchError"
-      data-testid="premium-devices-fetch-error"
-      @retry="fetchDevices()"
-    />
-    <FailureStrip
-      v-if="deleteFailure"
-      class="m-3"
-      :title="deleteFailure.title"
-      :failure="deleteFailure.failure"
-      data-testid="premium-devices-delete-error"
-    />
-    <RuiDataTable
-      :cols="cols"
-      :rows="devices"
-      :loading="loading"
-      row-attr="deviceIdentifier"
-      dense
-    >
-      <template #item.deviceName="{ row }">
-        <div class="flex flex-col gap-0.5 py-1 min-w-0">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-medium text-rui-text">{{ row.deviceName }}</span>
-            <RuiChip
-              v-if="row.deviceIdentifier === currentDeviceId"
-              size="sm"
-              variant="tonal"
-              color="primary"
-              data-testid="premium-device-current"
-            >
-              {{ t('premium_devices.table.current_device') }}
-            </RuiChip>
-          </div>
-          <span class="text-sm text-rui-text-secondary">
-            {{ t('premium_devices.table.user_platform', { platform: row.platform, user: row.user }) }}
-          </span>
+    <template #status>
+      <FailureStrip
+        v-if="fetchError"
+        class="m-3"
+        :title="t('premium_devices.fetch.error.title')"
+        :failure="fetchError"
+        data-testid="premium-devices-fetch-error"
+        @retry="fetchDevices()"
+      />
+      <FailureStrip
+        v-if="deleteFailure"
+        class="m-3"
+        :title="deleteFailure.title"
+        :failure="deleteFailure.failure"
+        data-testid="premium-devices-delete-error"
+      />
+    </template>
+    <template #item.deviceName="{ row }">
+      <div class="flex flex-col gap-0.5 py-1 min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-medium text-rui-text">{{ row.deviceName }}</span>
+          <RuiChip
+            v-if="row.deviceIdentifier === currentDeviceId"
+            size="sm"
+            variant="tonal"
+            color="primary"
+            data-testid="premium-device-current"
+          >
+            {{ t('premium_devices.table.current_device') }}
+          </RuiChip>
         </div>
-      </template>
-      <template #item.lastSeenAt="{ row }">
-        <TimeAgoDisplay :timestamp="row.lastSeenAt" />
-      </template>
-      <template #item.actions="{ row }">
-        <RowActions
-          align="end"
-          :disabled="loading"
-          :delete-disabled="row.deviceIdentifier === currentDeviceId"
-          :delete-tooltip="row.deviceIdentifier === currentDeviceId ? t('premium_devices.table.actions.delete_current_tooltip') : t('premium_devices.table.actions.delete_tooltip')"
-          :edit-tooltip="t('premium_devices.table.actions.edit_tooltip')"
-          :delete-confirm="deleteConfirm(row)"
-          @delete-click="deleteRow(row)"
-          @edit-click="edit(row)"
-        />
-      </template>
-    </RuiDataTable>
+        <span class="text-sm text-rui-text-secondary">
+          {{ t('premium_devices.table.user_platform', { platform: row.platform, user: row.user }) }}
+        </span>
+      </div>
+    </template>
+    <template #item.lastSeenAt="{ row }">
+      <TimeAgoDisplay :timestamp="row.lastSeenAt" />
+    </template>
+    <template #item.actions="{ row }">
+      <RowActions
+        align="end"
+        :disabled="loading"
+        :delete-disabled="row.deviceIdentifier === currentDeviceId"
+        :delete-tooltip="row.deviceIdentifier === currentDeviceId ? t('premium_devices.table.actions.delete_current_tooltip') : t('premium_devices.table.actions.delete_tooltip')"
+        :edit-tooltip="t('premium_devices.table.actions.edit_tooltip')"
+        :delete-confirm="deleteConfirm(row)"
+        @delete-click="deleteRow(row)"
+        @edit-click="edit(row)"
+      />
+    </template>
+  </RuiDataTable>
 
-    <PremiumDeviceFormDialog
-      v-model="editingDevice"
-      @refresh="fetchDevices()"
-    />
-  </TableFrame>
+  <PremiumDeviceFormDialog
+    v-model="editingDevice"
+    @refresh="fetchDevices()"
+  />
 </template>

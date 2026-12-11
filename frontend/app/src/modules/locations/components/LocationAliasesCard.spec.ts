@@ -43,7 +43,7 @@ describe('locationAliasesCard', () => {
           RuiDataTable: {
             name: 'RuiDataTable',
             props: ['rows', 'empty'],
-            template: '<div><slot name="body.prepend" /><div v-for="row in rows" :key="row.alias" data-testid="alias-row"><slot name="item.locationIdentifier" :row="row" /><slot name="item.actions" :row="row" /></div></div>',
+            template: '<div><slot name="toolbar" /><slot name="body.prepend" /><div v-for="row in rows" :key="row.alias" data-testid="alias-row"><slot name="item.locationIdentifier" :row="row" /><slot name="item.actions" :row="row" /></div></div>',
           },
         },
       },

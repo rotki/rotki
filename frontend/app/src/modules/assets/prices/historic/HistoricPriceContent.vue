@@ -12,7 +12,6 @@ import { useHistoricPrices } from '@/modules/assets/prices/use-historic-price-ma
 import { type PriceAddLink, usePriceAddLink } from '@/modules/assets/prices/use-price-add-link';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { PriceOracle } from '@/modules/settings/types/price-oracle';
 import HintMenuIcon from '@/modules/shell/components/HintMenuIcon.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
@@ -120,7 +119,14 @@ onMounted(async () => {
         {{ t('price_management.dialog.add_title') }}
       </RuiButton>
     </template>
-    <TableFrame>
+    <HistoricPriceTable
+      :rows="items"
+      :loading="loading"
+      :disabled="loading"
+      :empty-state="emptyState"
+      @delete="deletePrice($event)"
+      @edit="edit($event)"
+    >
       <template #toolbar>
         <HintMenuIcon>
           {{ t('price_management.historic.hint') }}
@@ -132,15 +138,7 @@ onMounted(async () => {
           :labels="pillLabels"
         />
       </template>
-      <HistoricPriceTable
-        :rows="items"
-        :loading="loading"
-        :disabled="loading"
-        :empty-state="emptyState"
-        @delete="deletePrice($event)"
-        @edit="edit($event)"
-      />
-    </TableFrame>
+    </HistoricPriceTable>
 
     <HistoricPriceFormDialog
       v-model="modelValue"

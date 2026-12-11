@@ -12,7 +12,6 @@ import { useAssetLocationFields } from '@/modules/assets/use-asset-location-fiel
 import { type AssetLocation, useAssetLocationsData } from '@/modules/assets/use-asset-locations-data';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { TableId, useRememberTableSorting } from '@/modules/core/table/use-remember-table-sorting';
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import LabeledAddressDisplay from '@/modules/shell/components/display/LabeledAddressDisplay.vue';
@@ -162,7 +161,21 @@ watch([onlyTags, locationFilter, addresses], () => {
     <h2 class="text-base font-semibold text-rui-text">
       {{ t('asset_locations.title') }}
     </h2>
-    <TableFrame>
+    <RuiDataTable
+      v-model:sort="sort"
+      :pagination="{
+        page: pagination.page,
+        limit: pagination.itemsPerPage,
+        total: visibleAssetLocations.length,
+      }"
+      :cols="headers"
+      :rows="visibleAssetLocations"
+      dense
+      outlined
+      row-attr="location"
+      :loading="detailsLoading"
+      @update:pagination="setTablePagination($event)"
+    >
       <template #toolbar>
         <PillFilterBar
           v-model:params="pillParams"
@@ -171,69 +184,54 @@ watch([onlyTags, locationFilter, addresses], () => {
           :labels="pillLabels"
         />
       </template>
-      <RuiDataTable
-        v-model:sort="sort"
-        :pagination="{
-          page: pagination.page,
-          limit: pagination.itemsPerPage,
-          total: visibleAssetLocations.length,
-        }"
-        :cols="headers"
-        :rows="visibleAssetLocations"
-        dense
-        row-attr="location"
-        :loading="detailsLoading"
-        @update:pagination="setTablePagination($event)"
-      >
-        <template #item.location="{ row }">
-          <LocationDisplay
-            :identifier="row.location"
-            :detail-path="row.detailPath"
-            horizontal
-            size="20px"
+      <template #item.location="{ row }">
+        <LocationDisplay
+          :identifier="row.location"
+          :detail-path="row.detailPath"
+          horizontal
+          size="20px"
+        />
+      </template>
+      <template #item.label="{ row }">
+        <div class="flex flex-wrap items-center gap-2 py-2">
+          <LabeledAddressDisplay
+            v-if="row.account"
+            :account="row.account"
           />
-        </template>
-        <template #item.label="{ row }">
-          <div class="flex flex-wrap items-center gap-2 py-2">
-            <LabeledAddressDisplay
-              v-if="row.account"
-              :account="row.account"
-            />
-            <TagDisplay
-              v-if="row.tags"
-              :tags="row.tags"
-              small
-            />
-          </div>
-        </template>
-        <template #item.amount="{ row }">
-          <ValueDisplay :value="row.amount" />
-          <i18n-t
-            v-if="row.awaitingClaim"
-            keypath="claims.account_awaiting"
-            scope="global"
-            tag="div"
-            class="flex items-center justify-end gap-1 text-xs text-rui-text-secondary"
-            data-testid="asset-location-awaiting-claim"
-          >
-            <template #amount>
-              <ValueDisplay :value="row.awaitingClaim" />
-            </template>
-          </i18n-t>
-        </template>
-        <template #item.value="{ row }">
-          <FiatDisplay
-            :value="row.value"
-            :loading="valuePending"
+          <TagDisplay
+            v-if="row.tags"
+            :tags="row.tags"
+            small
           />
-        </template>
-        <template #item.percentage="{ row }">
-          <PercentageDisplay
-            :value="getPercentage(row.value)"
-            :asset-padding="0.1"
-          />
-        </template>
-      </RuiDataTable>
-    </TableFrame>
+        </div>
+      </template>
+      <template #item.amount="{ row }">
+        <ValueDisplay :value="row.amount" />
+        <i18n-t
+          v-if="row.awaitingClaim"
+          keypath="claims.account_awaiting"
+          scope="global"
+          tag="div"
+          class="flex items-center justify-end gap-1 text-xs text-rui-text-secondary"
+          data-testid="asset-location-awaiting-claim"
+        >
+          <template #amount>
+            <ValueDisplay :value="row.awaitingClaim" />
+          </template>
+        </i18n-t>
+      </template>
+      <template #item.value="{ row }">
+        <FiatDisplay
+          :value="row.value"
+          :loading="valuePending"
+        />
+      </template>
+      <template #item.percentage="{ row }">
+        <PercentageDisplay
+          :value="getPercentage(row.value)"
+          :asset-padding="0.1"
+        />
+      </template>
+    </RuiDataTable>
   </section>
 </template>

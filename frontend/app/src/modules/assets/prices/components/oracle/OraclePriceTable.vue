@@ -31,6 +31,11 @@ const emit = defineEmits<{
   edit: [item: OraclePriceEntry];
 }>();
 
+defineSlots<{
+  /** Controls in the table's toolbar, above the rows. */
+  toolbar?: () => any;
+}>();
+
 const { t } = useI18n({ useScope: 'global' });
 
 const headers = computed<DataTableColumn<OraclePriceEntry>[]>(() => [
@@ -104,8 +109,12 @@ const deleteConfirm = computed<RowDeleteQuestion>(() => ({
     :loading="loading"
     :rows="rows"
     row-attr="fromAsset"
+    outlined
     data-testid="oracle-price-table"
   >
+    <template #toolbar>
+      <slot name="toolbar" />
+    </template>
     <template #item.fromAsset="{ row }">
       <AssetDetails :asset="row.fromAsset" />
     </template>

@@ -34,7 +34,7 @@ const ListTableStub = defineComponent({
     pagination: { default: undefined, type: Object },
     rows: { default: () => [], type: Array },
   },
-  template: '<div data-testid="snapshot-list" />',
+  template: '<div data-testid="snapshot-list"><slot name="toolbar" /></div>',
 });
 
 vi.mock('@/pages/statistics/snapshots/use-snapshots-page', async () => {

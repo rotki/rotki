@@ -10,7 +10,6 @@ import { useManualBalanceTableActions } from '@/modules/accounts/manual-balances
 import { AssetValueDisplay, FiatDisplay, ValueDisplay } from '@/modules/assets/amount-display';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import TableEmptyNotice from '@/modules/core/table/TableEmptyNotice.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { TableId, useRememberTableSorting } from '@/modules/core/table/use-remember-table-sorting';
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
@@ -120,7 +119,19 @@ useRememberTableSorting<ManualBalanceWithPrice>(TableId.MANUAL_BALANCES, sort, c
 </script>
 
 <template>
-  <TableFrame>
+  <RuiDataTable
+    v-model:sort.external="sort"
+    v-model:pagination.external="pagination"
+    dense
+    outlined
+    :loading="loading"
+    :cols="cols"
+    :empty="emptyState"
+    row-attr="label"
+    :rows="state.data"
+    data-testid="manual-balances"
+    class="bg-rui-surface"
+  >
     <template #toolbar>
       <slot name="toolbar" />
       <PillFilterBar
@@ -131,142 +142,131 @@ useRememberTableSorting<ManualBalanceWithPrice>(TableId.MANUAL_BALANCES, sort, c
         :labels="pillLabels"
       />
     </template>
-    <FailureStrip
-      v-if="deleteFailure"
-      class="m-3"
-      :title="deleteFailure.title"
-      :failure="deleteFailure.failure"
-      data-testid="manual-balances-delete-error"
-    />
-    <RuiDataTable
-      v-model:sort.external="sort"
-      v-model:pagination.external="pagination"
-      dense
-      :loading="loading"
-      :cols="cols"
-      :empty="emptyState"
-      row-attr="label"
-      :rows="state.data"
-      data-testid="manual-balances"
-      class="bg-rui-surface"
+    <template #status>
+      <FailureStrip
+        v-if="deleteFailure"
+        class="m-3"
+        :title="deleteFailure.title"
+        :failure="deleteFailure.failure"
+        data-testid="manual-balances-delete-error"
+      />
+    </template>
+    <template #item.label="{ row }">
+      <div
+        class="font-medium truncate min-w-32 max-w-112"
+        :title="row.label"
+        data-testid="label"
+      >
+        {{ row.label }}
+      </div>
+      <div v-if="row.tags">
+        <TagDisplay
+          :tags="row.tags"
+          small
+          clickable
+          @select="filterByTag($event)"
+        />
+      </div>
+    </template>
+    <template #item.asset="{ row }">
+      <ManualBalanceAssetCell
+        :asset="row.asset"
+        :asset-is-missing="row.assetIsMissing"
+      />
+    </template>
+    <template #item.price="{ row }">
+      <FiatDisplay
+        v-if="!row.assetIsMissing"
+        :loading="!row.price || row.price.lt(0)"
+        :value="row.price"
+        :price-asset="row.asset"
+      />
+      <template v-else>
+        -
+      </template>
+    </template>
+    <template #item.amount="{ row }">
+      <ValueDisplay
+        data-testid="manual-balance-amount"
+        :value="row.amount"
+      />
+    </template>
+    <template #item.value="{ row }">
+      <AssetValueDisplay
+        v-if="!row.assetIsMissing"
+        :asset="row.asset"
+        :value="row.value"
+      />
+      <template v-else>
+        -
+      </template>
+    </template>
+    <template #item.location="{ row }">
+      <LocationDisplay
+        :identifier="row.location"
+        horizontal
+        size="20px"
+        data-testid="manual-balance-location"
+      />
+    </template>
+    <template #item.actions="{ row }">
+      <RowActions
+        align="end"
+        :edit-tooltip="t('manual_balances_table.edit_tooltip')"
+        :delete-tooltip="t('manual_balances_table.delete_tooltip')"
+        :delete-confirm="deleteConfirm"
+        @edit-click="edit(row)"
+        @delete-click="deleteRow(row.identifier)"
+      />
+    </template>
+    <template
+      v-if="state.data.length > 0"
+      #body.append
     >
-      <template #item.label="{ row }">
-        <div
-          class="font-medium truncate min-w-32 max-w-112"
-          :title="row.label"
-          data-testid="label"
-        >
-          {{ row.label }}
-        </div>
-        <div v-if="row.tags">
-          <TagDisplay
-            :tags="row.tags"
-            small
-            clickable
-            @select="filterByTag($event)"
-          />
-        </div>
-      </template>
-      <template #item.asset="{ row }">
-        <ManualBalanceAssetCell
-          :asset="row.asset"
-          :asset-is-missing="row.assetIsMissing"
-        />
-      </template>
-      <template #item.price="{ row }">
+      <RowAppend
+        :label-colspan="5"
+        :label="t('common.total')"
+        :right-patch-colspan="1"
+      >
         <FiatDisplay
-          v-if="!row.assetIsMissing"
-          :loading="!row.price || row.price.lt(0)"
-          :value="row.price"
-          :price-asset="row.asset"
+          v-if="state.totalValue"
+          class="font-bold"
+          data-testid="manual-balance-total"
+          :value="state.totalValue"
         />
-        <template v-else>
-          -
-        </template>
-      </template>
-      <template #item.amount="{ row }">
-        <ValueDisplay
-          data-testid="manual-balance-amount"
-          :value="row.amount"
-        />
-      </template>
-      <template #item.value="{ row }">
-        <AssetValueDisplay
-          v-if="!row.assetIsMissing"
-          :asset="row.asset"
-          :value="row.value"
-        />
-        <template v-else>
-          -
-        </template>
-      </template>
-      <template #item.location="{ row }">
-        <LocationDisplay
-          :identifier="row.location"
-          horizontal
-          size="20px"
-          data-testid="manual-balance-location"
-        />
-      </template>
-      <template #item.actions="{ row }">
-        <RowActions
-          align="end"
-          :edit-tooltip="t('manual_balances_table.edit_tooltip')"
-          :delete-tooltip="t('manual_balances_table.delete_tooltip')"
-          :delete-confirm="deleteConfirm"
-          @edit-click="edit(row)"
-          @delete-click="deleteRow(row.identifier)"
-        />
-      </template>
-      <template
-        v-if="state.data.length > 0"
-        #body.append
+      </RowAppend>
+    </template>
+    <template
+      v-if="!error"
+      #no-data
+    >
+      <TableEmptyNotice
+        :icon="emptyNotice.icon"
+        :title="emptyNotice.title"
+        :description="emptyNotice.description"
+        :data-testid="filtered ? 'manual-balances-empty-filtered' : 'manual-balances-empty'"
       >
-        <RowAppend
-          :label-colspan="5"
-          :label="t('common.total')"
-          :right-patch-colspan="1"
+        <RuiButton
+          v-if="filtered"
+          variant="outlined"
+          color="primary"
+          data-testid="manual-balances-empty-clear-filters"
+          @click="clearFilters()"
         >
-          <FiatDisplay
-            v-if="state.totalValue"
-            class="font-bold"
-            data-testid="manual-balance-total"
-            :value="state.totalValue"
-          />
-        </RowAppend>
-      </template>
-      <template
-        v-if="!error"
-        #no-data
-      >
-        <TableEmptyNotice
-          :icon="emptyNotice.icon"
-          :title="emptyNotice.title"
-          :description="emptyNotice.description"
-          :data-testid="filtered ? 'manual-balances-empty-filtered' : 'manual-balances-empty'"
+          {{ t('manual_balances_table.empty.clear_filters') }}
+        </RuiButton>
+        <RuiButton
+          v-else
+          color="primary"
+          data-testid="manual-balances-empty-add"
+          @click="emit('add')"
         >
-          <RuiButton
-            v-if="filtered"
-            variant="outlined"
-            color="primary"
-            data-testid="manual-balances-empty-clear-filters"
-            @click="clearFilters()"
-          >
-            {{ t('manual_balances_table.empty.clear_filters') }}
-          </RuiButton>
-          <RuiButton
-            v-else
-            color="primary"
-            data-testid="manual-balances-empty-add"
-            @click="emit('add')"
-          >
-            <template #prepend>
-              <RuiIcon name="lu-plus" />
-            </template>
-            {{ type === 'liabilities' ? t('manual_balances_table.empty.add_liability') : t('manual_balances.add_manual_balance') }}
-          </RuiButton>
-        </TableEmptyNotice>
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+          <template #prepend>
+            <RuiIcon name="lu-plus" />
+          </template>
+          {{ type === 'liabilities' ? t('manual_balances_table.empty.add_liability') : t('manual_balances.add_manual_balance') }}
+        </RuiButton>
+      </TableEmptyNotice>
+    </template>
+  </RuiDataTable>
 </template>

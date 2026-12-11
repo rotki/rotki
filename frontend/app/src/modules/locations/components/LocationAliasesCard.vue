@@ -10,7 +10,6 @@ import { stringParam, toPillParams } from '@/modules/core/table/param-refs';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import TableFailureDescription from '@/modules/core/table/TableFailureDescription.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import LocationAliasFormDialog from '@/modules/locations/components/LocationAliasFormDialog.vue';
 import { toLocationAliasFields } from '@/modules/locations/location-manager-fields';
 import { useLocationAliases } from '@/modules/locations/use-location-aliases';
@@ -92,7 +91,19 @@ onMounted(load);
 </script>
 
 <template>
-  <TableFrame data-testid="location-aliases">
+  <RuiDataTable
+    dense
+    outlined
+    :rows="rows"
+    :cols="cols"
+    :loading="loading"
+    :pagination="allAliases"
+    :global-items-per-page="false"
+    :empty="empty"
+    hide-pagination
+    row-attr="alias"
+    data-testid="location-aliases-table"
+  >
     <template #toolbar>
       <PillFilterBar
         v-model:params="filterParams"
@@ -101,110 +112,97 @@ onMounted(load);
         :labels="pillLabels"
       />
     </template>
-    <RuiDataTable
-      dense
-      :rows="rows"
-      :cols="cols"
-      :loading="loading"
-      :pagination="allAliases"
-      :global-items-per-page="false"
-      :empty="empty"
-      hide-pagination
-      row-attr="alias"
-      data-testid="location-aliases-table"
+    <template
+      v-if="loadFailure"
+      #empty-description
     >
-      <template
-        v-if="loadFailure"
-        #empty-description
-      >
-        <TableFailureDescription
-          :message="loadFailure"
-          :failure="loadFailure"
-          @retry="load()"
-        />
-      </template>
-      <template
-        v-if="actionFailure || (loadFailure && aliases.length > 0)"
-        #body.prepend
-      >
-        <tr v-if="actionFailure">
-          <td :colspan="cols.length">
-            <FailureStrip
-              in-table
-              :title="t('location_manager.aliases.error')"
-              :failure="actionFailure"
-              data-testid="location-aliases-action-error"
-            />
-          </td>
-        </tr>
-        <tr v-if="loadFailure && aliases.length > 0">
-          <td :colspan="cols.length">
-            <FailureStrip
-              in-table
-              :title="t('location_manager.aliases.load_error')"
-              :failure="loadFailure"
-              data-testid="location-aliases-load-error"
-              @retry="load()"
-            />
-          </td>
-        </tr>
-      </template>
-      <template #item.locationIdentifier="{ row }">
-        <div class="flex items-center gap-2 min-w-0">
-          <LocationIcon
-            class="shrink-0"
-            :item="row.locationIdentifier"
-            icon
-            size="20px"
+      <TableFailureDescription
+        :message="loadFailure"
+        :failure="loadFailure"
+        @retry="load()"
+      />
+    </template>
+    <template
+      v-if="actionFailure || (loadFailure && aliases.length > 0)"
+      #body.prepend
+    >
+      <tr v-if="actionFailure">
+        <td :colspan="cols.length">
+          <FailureStrip
+            in-table
+            :title="t('location_manager.aliases.error')"
+            :failure="actionFailure"
+            data-testid="location-aliases-action-error"
           />
-          <span class="truncate">{{ pathLabelOf(row.locationIdentifier) }}</span>
-        </div>
-      </template>
-      <template #item.actions="{ row }">
-        <div
-          v-if="confirmingDelete === row.alias"
-          class="flex items-center gap-1"
-          data-testid="location-alias-confirm"
-        >
-          <RuiButton
-            size="sm"
-            color="error"
-            data-testid="location-alias-confirm-delete"
-            @click="remove(row)"
-          >
-            {{ t('common.actions.delete') }}
-          </RuiButton>
-          <RuiButton
-            size="sm"
-            variant="text"
-            data-testid="location-alias-cancel-delete"
-            @click="confirmingDelete = undefined"
-          >
-            {{ t('common.actions.cancel') }}
-          </RuiButton>
-        </div>
-        <RuiButton
-          v-else
-          variant="text"
+        </td>
+      </tr>
+      <tr v-if="loadFailure && aliases.length > 0">
+        <td :colspan="cols.length">
+          <FailureStrip
+            in-table
+            :title="t('location_manager.aliases.load_error')"
+            :failure="loadFailure"
+            data-testid="location-aliases-load-error"
+            @retry="load()"
+          />
+        </td>
+      </tr>
+    </template>
+    <template #item.locationIdentifier="{ row }">
+      <div class="flex items-center gap-2 min-w-0">
+        <LocationIcon
+          class="shrink-0"
+          :item="row.locationIdentifier"
           icon
+          size="20px"
+        />
+        <span class="truncate">{{ pathLabelOf(row.locationIdentifier) }}</span>
+      </div>
+    </template>
+    <template #item.actions="{ row }">
+      <div
+        v-if="confirmingDelete === row.alias"
+        class="flex items-center gap-1"
+        data-testid="location-alias-confirm"
+      >
+        <RuiButton
           size="sm"
           color="error"
-          :title="t('common.actions.delete')"
-          :aria-label="t('common.actions.delete')"
-          data-testid="location-alias-delete"
-          @click="confirmingDelete = row.alias"
+          data-testid="location-alias-confirm-delete"
+          @click="remove(row)"
         >
-          <RuiIcon
-            name="lu-trash-2"
-            size="16"
-          />
+          {{ t('common.actions.delete') }}
         </RuiButton>
-      </template>
-    </RuiDataTable>
-    <LocationAliasFormDialog
-      v-model="adding"
-      :aliases="aliases"
-      :save="saveAlias"
-    />
-  </TableFrame>
+        <RuiButton
+          size="sm"
+          variant="text"
+          data-testid="location-alias-cancel-delete"
+          @click="confirmingDelete = undefined"
+        >
+          {{ t('common.actions.cancel') }}
+        </RuiButton>
+      </div>
+      <RuiButton
+        v-else
+        variant="text"
+        icon
+        size="sm"
+        color="error"
+        :title="t('common.actions.delete')"
+        :aria-label="t('common.actions.delete')"
+        data-testid="location-alias-delete"
+        @click="confirmingDelete = row.alias"
+      >
+        <RuiIcon
+          name="lu-trash-2"
+          size="16"
+        />
+      </RuiButton>
+    </template>
+  </RuiDataTable>
+  <LocationAliasFormDialog
+    v-model="adding"
+    :aliases="aliases"
+    :save="saveAlias"
+  />
 </template>

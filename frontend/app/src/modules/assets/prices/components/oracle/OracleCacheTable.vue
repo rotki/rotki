@@ -25,6 +25,11 @@ const emit = defineEmits<{
   delete: [entry: CacheRow];
 }>();
 
+defineSlots<{
+  /** Controls in the table's toolbar, above the rows. */
+  toolbar?: () => any;
+}>();
+
 const { t } = useI18n({ useScope: 'global' });
 
 const emptyState = useTableEmptyState({
@@ -69,8 +74,12 @@ const columns = computed<DataTableColumn<CacheRow>[]>(() => [
     :rows="rows"
     row-attr="id"
     :empty="emptyState"
+    outlined
     data-testid="oracle-cache-table"
   >
+    <template #toolbar>
+      <slot name="toolbar" />
+    </template>
     <template #item.fromAsset="{ row }">
       <div class="max-w-56">
         <AssetDetails :asset="row.fromAsset" />

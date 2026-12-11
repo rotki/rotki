@@ -111,6 +111,8 @@ describe('newlyDetectedAssetTable', () => {
           RuiDataTable: {
             props: ['rows'],
             template: `<div>
+              <slot name="toolbar" />
+              <slot name="status" />
               <div v-for="row in rows" :key="row.tokenIdentifier">
                 <slot name="item.address" :row="row" />
                 <slot name="item.price" :row="row" />

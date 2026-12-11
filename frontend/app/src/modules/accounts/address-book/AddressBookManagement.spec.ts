@@ -51,7 +51,7 @@ vi.mock('@/modules/core/table/use-server-table', async () => {
 const TableStub = defineComponent({
   emits: ['edit', 'refresh'],
   props: ['collection', 'location', 'loading', 'blockchain', 'sort', 'pagination'],
-  template: '<div />',
+  template: '<div><slot name="toolbar" /></div>',
 });
 
 const DialogStub = defineComponent({

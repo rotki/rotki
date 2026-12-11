@@ -28,6 +28,8 @@ vi.mock('@/modules/core/table/use-remember-table-sorting', async importOriginal 
 const TableStub = defineComponent({
   props: ['rows'],
   template: `<div>
+    <slot name="toolbar" />
+    <slot name="status" />
     <template v-for="row in rows" :key="row.name">
       <slot name="item.action" :row="row" />
     </template>
@@ -48,7 +50,6 @@ function createWrapper(): VueWrapper<any> {
       stubs: {
         RowActions: RowActionsStub,
         RuiDataTable: TableStub,
-        TableFrame: { template: '<div><slot /></div>' },
         TablePageLayout: { template: '<div><slot /></div>' },
         TagFormDialog: true,
       },
