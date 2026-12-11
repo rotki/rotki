@@ -86,7 +86,7 @@ COST_BASIS_CALCULATION_VERSION: Final = 3
 # Bumped whenever a change to historical balance processing makes stored metrics or stops
 # computed before wrong, so that profiles holding such state compute all of them again, see
 # `invalidate_outdated_historical_balances`.
-HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 1
+HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 2
 LINKABLE_ACCOUNTING_PROPERTIES = Literal[
     'taxable',
     'count_entire_amount_spend',

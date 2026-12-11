@@ -46,12 +46,12 @@ from rotkehlchen.history.events.structures.types import EventDirection
 from rotkehlchen.locations.chains import EVM_LOCATIONS, location_to_chain_id
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
 from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -184,9 +184,14 @@ def serialize_event_summary(
 def serialize_effects(
         event: HistoryBaseEntry,
         treat_eth2_as_eth: bool,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """The rule deciding the event's balance effects and the signed effect on each bucket."""
-    rule, effects = Bucket.effects_with_rule(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+    rule, effects = Bucket.effects_with_rule(
+        event=event,
+        treat_eth2_as_eth=treat_eth2_as_eth,
+        single_exchange_labels=single_exchange_labels,
+    )
     return {
         'rule': rule.value,
         'effects': [{
@@ -484,6 +489,7 @@ def _trace_rows(
         exclude_untracked_withdrawals=True,
     )
     with database.conn.read_ctx() as cursor:
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         events = DBHistoryEvents(database).get_history_events_internal(
             cursor=cursor,
             filter_query=event_filter,
@@ -503,7 +509,11 @@ def _trace_rows(
     balance_metric = EventMetricKey.BALANCE.serialize()
     rebase_metric = EventMetricKey.REBASE_YIELD.serialize()
     for event in events:
-        rule, effects = Bucket.effects_with_rule(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+        rule, effects = Bucket.effects_with_rule(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            single_exchange_labels=single_exchange_labels,
+        )
         for effect_bucket, direction in effects:
             if effect_bucket != bucket:
                 continue
@@ -807,11 +817,16 @@ def _explain_bucket_stop_issue(
     facts, hypotheses = explanation['facts'], explanation['hypotheses']
     group_events = get_group_events(database, trigger.group_identifier)
     with database.conn.read_ctx() as cursor:
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         mapping_states = get_mapping_states(cursor=cursor, events=group_events)
     explanation['trigger_event'] = serialize_event_summary(
         event=trigger,
         mapping_states=mapping_states.get(event_identifier, ()),
-    ) | serialize_effects(event=trigger, treat_eth2_as_eth=treat_eth2_as_eth)
+    ) | serialize_effects(
+        event=trigger,
+        treat_eth2_as_eth=treat_eth2_as_eth,
+        single_exchange_labels=single_exchange_labels,
+    )
     explanation['same_transaction_effects_on_bucket'] = [
         {
             'event_identifier': event.identifier,
@@ -822,7 +837,11 @@ def _explain_bucket_stop_issue(
             'signed_amount': str(event.amount if direction == EventDirection.IN else -event.amount),  # noqa: E501
         }
         for event in group_events
-        for rule, effects in (Bucket.effects_with_rule(event, treat_eth2_as_eth),)
+        for rule, effects in (Bucket.effects_with_rule(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            single_exchange_labels=single_exchange_labels,
+        ),)
         for effect_bucket, direction in effects
         if effect_bucket == bucket
     ]

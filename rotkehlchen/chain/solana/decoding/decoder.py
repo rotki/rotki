@@ -565,6 +565,16 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                 ata_address, owner_address, mint_address = account_initialization_result
                 token_accounts_with_owners[ata_address] = (owner_address, mint_address)
             else:
+                if (
+                    instruction.program_id == SPL_TOKEN_PROGRAM and
+                    len(instruction.accounts) > 0 and (
+                        instruction.data == SPL_TOKEN_SYNC_NATIVE_DISCRIMINATOR or (
+                            instruction.data == SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR and
+                            len(instruction.accounts) >= 3
+                        )
+                    )
+                ):
+                    token_account_list.append(instruction.accounts[0])
                 undecoded_instructions.append(instruction)
 
         try:
@@ -720,7 +730,8 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                 sync_native_atas.add(ata_address)
             elif (
                 instruction.data == SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR and
-                len(instruction.accounts) >= 3
+                len(instruction.accounts) >= 3 and
+                instruction.accounts[1] == owner_mint[0]
             ):
                 closed_wsol_atas.add(ata_address)
 
@@ -755,37 +766,40 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                     elif event.event_type == HistoryEventType.RECEIVE:
                         wsol_receives.append(event)
 
-            if len(wsol_spends) > 0 or (wsol_ata in closed_wsol_atas and len(wsol_receives) > 0):
-                for event in wsol_spends:
+            def _rewrite_to_sol(wsol_events: list[SolanaEvent]) -> None:
+                for event in wsol_events:
                     event.asset = A_SOL
                     if event.notes is not None:
                         event.notes = event.notes.replace(' WSOL', ' SOL')
-                if wsol_ata in closed_wsol_atas:
-                    for event in wsol_receives:
-                        event.asset = A_SOL
-                        if event.notes is not None:
-                            event.notes = event.notes.replace(' WSOL', ' SOL')
+
+            is_closed = wsol_ata in closed_wsol_atas
+            if is_closed and len(wsol_receives) > 0:
+                _rewrite_to_sol(wsol_receives)
+
+            if wsol_ata in sync_native_atas and len(sol_fundings) > 0:
+                total_funded = sum((event.amount for _, event in sol_fundings), start=ZERO)
+                total_spent = sum((event.amount for event in wsol_spends), start=ZERO)
+                if len(wsol_spends) > 0 and (is_closed or total_funded == total_spent):
+                    _rewrite_to_sol(wsol_spends)
+                    events_to_drop.update(idx for idx, _ in sol_fundings)
+                elif not is_closed:
+                    for _, event in sol_fundings:
+                        event.event_type = HistoryEventType.DEPOSIT
+                        event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+                        event.notes = f'Wrap {event.amount} SOL into WSOL'
+                        extra_events.append(self.base.make_event_next_index(
+                            tx_ref=transaction.signature,
+                            timestamp=transaction.block_time,
+                            event_type=HistoryEventType.RECEIVE,
+                            event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                            asset=A_WSOL,
+                            amount=event.amount,
+                            location_label=owner,
+                            address=wsol_ata,
+                            notes=f'Receive {event.amount} WSOL from wrapping SOL',
+                        ))
+            elif is_closed and len(wsol_receives) > 0 and len(sol_fundings) > 0:
                 events_to_drop.update(idx for idx, _ in sol_fundings)
-            elif (
-                wsol_ata in sync_native_atas and
-                wsol_ata not in closed_wsol_atas and
-                len(sol_fundings) > 0
-            ):
-                for _, event in sol_fundings:
-                    event.event_type = HistoryEventType.DEPOSIT
-                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
-                    event.notes = f'Wrap {event.amount} SOL into WSOL'
-                    extra_events.append(self.base.make_event_next_index(
-                        tx_ref=transaction.signature,
-                        timestamp=transaction.block_time,
-                        event_type=HistoryEventType.RECEIVE,
-                        event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
-                        asset=A_WSOL,
-                        amount=event.amount,
-                        location_label=owner,
-                        address=wsol_ata,
-                        notes=f'Receive {event.amount} WSOL from wrapping SOL',
-                    ))
 
         if len(events_to_drop) == 0 and len(extra_events) == 0:
             return events

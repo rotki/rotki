@@ -1115,6 +1115,136 @@ def test_single_exchange_null_location_label_merges_into_single_bucket(
         ('Bybit 1', '94.842675'),
     ]
 
+    # Cross-surface parity: trace_bucket must include the NULL-labeled trade in 'Bybit 1'
+    from rotkehlchen.history.data_issues.diagnostics import trace_bucket
+    trace = trace_bucket(
+        database=database,
+        bucket=Bucket(
+            location=LOCATION_BYBIT,
+            location_label='Bybit 1',
+            protocol=None,
+            asset=A_USDC.identifier,
+        ),
+        offset=0,
+    )
+    assert trace['summary']['final_balance'] == '94.842675'
+    assert trace['summary']['stored_balance_mismatches'] == 0
+    assert trace['summary']['effects_total'] == 2
+
+
+def test_single_exchange_null_location_label_incremental_matches_cold_rebuild(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Incremental runs must rebuild cleanly when an exchange transitions from 0 -> 1 label
+    or 1 -> 2 labels, matching a cold rebuild without stale NULL buckets or double-counting.
+    """
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000000000),
+                    asset=A_USDC,
+                    amount=FVal('100'),
+                    unique_id='bybit-inc-legacy-1',
+                    location_label=None,
+                ),
+            ],
+        )
+    process_historical_balances(database, messages_aggregator)
+
+    # Transition 0 -> 1 label with incremental from_ts
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700001000000),
+                    asset=A_USDC,
+                    amount=FVal('50'),
+                    unique_id='bybit-inc-labeled-1',
+                    location_label='Bybit 1',
+                ),
+            ],
+        )
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700001000000))
+
+    # Subsequent incremental run with unchanged single_exchange_labels must not double-count
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700002000000),
+                    asset=A_USDC,
+                    amount=FVal('10'),
+                    unique_id='bybit-inc-labeled-2',
+                    location_label='Bybit 1',
+                ),
+            ],
+        )
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700002000000))
+
+    with database.conn.read_ctx() as cursor:
+        after_single = cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND asset = ? '
+            'ORDER BY timestamp',
+            (EventMetricKey.BALANCE.serialize(), LOCATION_BYBIT, A_USDC.identifier),
+        ).fetchall()
+    assert after_single == [
+        ('Bybit 1', '100'),
+        ('Bybit 1', '150'),
+        ('Bybit 1', '160'),
+    ]
+
+    # Transition 1 -> 2 labels with incremental from_ts must match a cold rebuild
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700003000000),
+                    asset=A_USDC,
+                    amount=FVal('25'),
+                    unique_id='bybit-inc-labeled-acc2',
+                    location_label='Bybit 2',
+                ),
+            ],
+        )
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700003000000))
+    with database.conn.read_ctx() as cursor:
+        after_multi_incremental = cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND asset = ? '
+            'ORDER BY timestamp',
+            (EventMetricKey.BALANCE.serialize(), LOCATION_BYBIT, A_USDC.identifier),
+        ).fetchall()
+
+    process_historical_balances(database, messages_aggregator)
+    with database.conn.read_ctx() as cursor:
+        after_multi_cold = cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND asset = ? '
+            'ORDER BY timestamp',
+            (EventMetricKey.BALANCE.serialize(), LOCATION_BYBIT, A_USDC.identifier),
+        ).fetchall()
+    assert after_multi_incremental == after_multi_cold == [
+        (None, '100'),
+        ('Bybit 1', '50'),
+        ('Bybit 1', '60'),
+        ('Bybit 2', '25'),
+    ]
+
 
 def test_multi_exchange_null_location_label_is_not_merged(
         database: DBHandler,

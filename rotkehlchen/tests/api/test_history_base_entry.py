@@ -874,6 +874,28 @@ def test_get_hyperliquid_core_events_with_location_labels_filter(
         'hl-trade-filter-test',
     }
 
+    # Verify DBChainEventAddressExistsFilter works with both grouped queries and asset-only queries
+    grouped_response = requests.post(
+        api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+        json={
+            'location': LOCATION_HYPERLIQUID,
+            'location_labels': [address],
+            'aggregate_by_group_ids': True,
+        },
+    )
+    grouped_result = assert_proper_sync_response_with_result(grouped_response)
+    assert grouped_result['entries_found'] == 2
+
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assets = DBHistoryEvents(rotki.data.db).get_entries_assets_history_events(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(
+                location=LOCATION_HYPERLIQUID,
+                location_labels=[address],
+            ),
+        )
+    assert assets == [arb_usdc]
+
 
 @pytest.mark.parametrize('added_exchanges', [(LOCATION_KRAKEN,)])
 def test_query_new_events(rotkehlchen_api_server_with_exchanges: APIServer) -> None:

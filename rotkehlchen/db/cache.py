@@ -57,6 +57,10 @@ class DBCacheStatic(Enum):
     # The `HISTORICAL_BALANCES_CALCULATION_VERSION` that stored historical balances were
     # computed with
     HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 'historical_balances_calculation_version'
+    # Serialized `single_exchange_labels` map used during the last historical balance pass.
+    # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
+    # stay equivalent to a cold rebuild.
+    HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS: Final = 'historical_balance_single_exchange_labels'
     # Cost basis counterparts of the three balance markers above. They are separate so that
     # a cost basis method change only invalidates cost basis and not balances.
     STALE_COST_BASIS_FROM_TS: Final = 'stale_cost_basis_from_ts'

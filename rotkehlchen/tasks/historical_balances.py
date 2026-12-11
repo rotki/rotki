@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from collections import defaultdict
@@ -347,11 +348,31 @@ class Bucket(NamedTuple):
             return BucketEffectRule.IGNORED_EXCHANGE_INTERNAL_STAKING, []
 
         if (
-            event.event_type == HistoryEventType.TRANSFER and (
-                event.location in ALL_SUPPORTED_EXCHANGES or
-                wallet_protocol == HYPERCORE_BUCKET_PROTOCOL
-            )
+            event.event_type == HistoryEventType.TRANSFER and
+            event.location in ALL_SUPPORTED_EXCHANGES
         ):
+            return BucketEffectRule.IGNORED_EXCHANGE_TRANSFER, []
+
+        if (
+            event.event_type == HistoryEventType.TRANSFER and
+            wallet_protocol == HYPERCORE_BUCKET_PROTOCOL
+        ):
+            transfer_direction = (event.extra_data or {}).get('transfer_direction')
+            if transfer_direction is None and event.notes is not None:
+                if event.notes.startswith('Hyperliquid spot send from '):
+                    transfer_direction = 'in'
+                elif (
+                    event.notes.startswith('Hyperliquid spot send to ') and
+                    event.notes != f'Hyperliquid spot send to {location_label}'
+                ):
+                    transfer_direction = 'out'
+            if transfer_direction in ('in', 'out'):
+                return BucketEffectRule.WALLET, [(cls(
+                    location=location,
+                    location_label=location_label,
+                    protocol=wallet_protocol,
+                    asset=asset,
+                ), EventDirection.IN if transfer_direction == 'in' else EventDirection.OUT)]
             return BucketEffectRule.IGNORED_EXCHANGE_TRANSFER, []
 
         if (  # Depositing/withdrawing to protocols affects both wallet and protocol buckets
@@ -430,7 +451,6 @@ type RebasingReconciliationPoints = dict[tuple[int, Bucket], int | None]
 def _load_bucket_balances_before_ts(
         database: DBHandler,
         from_ts: TimestampMS,
-        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> dict[Bucket, FVal]:
     """Load the latest balance per bucket before from_ts.
 
@@ -454,14 +474,7 @@ def _load_bucket_balances_before_ts(
                 A_ETH.identifier if treat_eth2_as_eth is True and row[3] == A_ETH2.identifier else
                 row[3]
             )
-            location_label = row[1]
-            if (
-                location_label is None and
-                single_exchange_labels is not None and
-                row[0] in ALL_SUPPORTED_EXCHANGES
-            ):
-                location_label = single_exchange_labels.get(row[0])
-            bucket = Bucket.from_db((row[0], location_label, row[2], asset))
+            bucket = Bucket.from_db((row[0], row[1], row[2], asset))
             bucket_balances[bucket] = bucket_balances.get(bucket, ZERO) + FVal(row[4])
 
     log.debug('Loaded %s bucket balances before ts=%s', len(bucket_balances), from_ts)
@@ -681,6 +694,17 @@ def process_historical_balances(
     bucket_balances: dict[Bucket, FVal] = {}
     with database.conn.read_ctx() as cursor:
         single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
+        serialized_single_exchange_labels = json.dumps(sorted(single_exchange_labels.items()))
+        if from_ts is not None:
+            previous_single_exchange_labels = database.get_static_cache(
+                cursor=cursor,
+                name=DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
+            )
+            if (
+                previous_single_exchange_labels is not None and
+                previous_single_exchange_labels != serialized_single_exchange_labels
+            ):
+                from_ts = None
         last_run_ts = database.get_static_cache(
             cursor=cursor,
             name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
@@ -717,18 +741,14 @@ def process_historical_balances(
         bucket_balances = _load_bucket_balances_before_ts(
             database=database,
             from_ts=from_ts,
-            single_exchange_labels=single_exchange_labels,
         )
         with database.conn.read_ctx() as cursor:
             retained_stops = get_retained_stops(cursor=cursor, from_ts=from_ts)
         for (location, label, protocol, asset), stop in retained_stops.items():
             # a bucket stopped before from_ts must not resume from the balance before its break
-            resolved_label = label or None
-            if resolved_label is None and location in ALL_SUPPORTED_EXCHANGES:
-                resolved_label = single_exchange_labels.get(location)
             bucket_balances[Bucket(
                 location=location,
-                location_label=resolved_label,
+                location_label=label or None,
                 protocol=protocol or None,
                 asset=A_ETH.identifier if treat_eth2_as_eth and asset == A_ETH2 else asset,
             )] = stop.negative_amount
@@ -757,6 +777,7 @@ def process_historical_balances(
             modification_ts_at_start=modification_ts_at_start,
             from_ts=from_ts,
             stopped_buckets={},
+            serialized_single_exchange_labels=serialized_single_exchange_labels,
         )
         if notify_completion:
             msg_aggregator.add_message(
@@ -894,6 +915,7 @@ def process_historical_balances(
         modification_ts_at_start=modification_ts_at_start,
         from_ts=from_ts,
         stopped_buckets=run_state.stops,
+        serialized_single_exchange_labels=serialized_single_exchange_labels,
     )
     if notify_completion:
         msg_aggregator.add_message(
@@ -1037,6 +1059,7 @@ def _finalize_processing(
         modification_ts_at_start: int | None,
         from_ts: TimestampMS | None,
         stopped_buckets: Mapping[BucketKey, BucketStop],
+        serialized_single_exchange_labels: str,
 ) -> None:
     """Update cache timestamps. Only clears stale marker if no modifications during processing.
 
@@ -1056,6 +1079,11 @@ def _finalize_processing(
             write_cursor=write_cursor,
             name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
             value=ts_now(),
+        )
+        database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
+            value=serialized_single_exchange_labels,
         )
         pending_from_ts = write_cursor.execute(
             'SELECT value FROM key_value_cache WHERE name = ?',
