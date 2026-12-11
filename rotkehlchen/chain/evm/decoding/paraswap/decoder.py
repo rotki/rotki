@@ -99,7 +99,7 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         for event in receive_events:  # a receive of the spent asset is a partial refund of it
-            if event.asset == out_event.asset:
+            if event.asset == out_event.asset and event.amount < out_event.amount:
                 out_event.amount -= event.amount
                 context.decoded_events.remove(event)
 

@@ -1,10 +1,15 @@
 from typing import TYPE_CHECKING
 
 import pytest
+from eth_abi import encode
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.evm.decoding.crosscurve.constants import CPT_CROSSCURVE
+from rotkehlchen.chain.evm.decoding.crosscurve.constants import (
+    CPT_CROSSCURVE,
+    CROSSCURVE_START_SELECTOR,
+)
+from rotkehlchen.chain.evm.decoding.crosscurve.decoder import CrossCurveCommonDecoder
 from rotkehlchen.chain.evm.types import (
     EvmIndexer,
     SerializableChainIndexerOrder,
@@ -90,7 +95,12 @@ def test_crosscurve_bridge_send(
             notes=f'Bridge {bridge_amount} USDC via CrossCurve',
             counterparty=CPT_CROSSCURVE,
             address=string_to_evm_address('0x0ECD8bfdABd6005c9F325f222E1f6427E4db39e1'),
-            extra_data={'bridge': {'from_chain': 10, 'from_address': user_address}},
+            extra_data={'bridge': {
+                'from_chain': 10,
+                'to_chain': 100,
+                'from_address': user_address,
+                'to_address': user_address,
+            }},
         ),
     ]
 
@@ -138,7 +148,12 @@ def test_crosscurve_bridge_send_arbitrum(arbitrum_one_inquirer: ArbitrumOneInqui
             notes=f'Bridge {bridge_amount} USDC via CrossCurve',
             counterparty=CPT_CROSSCURVE,
             address=string_to_evm_address('0xaB54E380B074E537e2E965BF816d00EcB22F5133'),
-            extra_data={'bridge': {'from_chain': 42161, 'from_address': user_address}},
+            extra_data={'bridge': {
+                'from_chain': 42161,
+                'to_chain': 100,
+                'from_address': user_address,
+                'to_address': user_address,
+            }},
         ),
     ]
 
@@ -192,3 +207,14 @@ def test_crosscurve_bridge_receive(gnosis_inquirer: GnosisInquirer, gnosis_accou
             extra_data={'bridge': {'to_chain': 100, 'to_address': gnosis_accounts[0]}},
         ),
     ]
+
+
+def test_extract_start_destination_rejects_non_address_word() -> None:
+    """Word 3 of the final delivery op must have 12 leading zero bytes to be decoded as to_address."""  # noqa: E501
+    non_address_word = b'\x01' + b'\x00' * 11 + b'\xab' * 20
+    param = b'\x00' * 96 + non_address_word + (100).to_bytes(32, 'big')
+    calldata = CROSSCURVE_START_SELECTOR + encode(
+        ['string[]', 'bytes[]', '(uint256,uint256,uint8,bytes32,bytes32)'],
+        [['LM'], [param], (0, 0, 0, b'\x00' * 32, b'\x00' * 32)],
+    )
+    assert CrossCurveCommonDecoder._extract_start_destination(calldata) == (100, None)

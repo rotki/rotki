@@ -45,6 +45,7 @@ from rotkehlchen.chain.ethereum.modules.zksync.constants import (
 )
 from rotkehlchen.chain.evm.constants import ETH_SPECIAL_ADDRESS, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.constants import CPT_BASE
+from rotkehlchen.chain.evm.decoding.crosscurve.constants import CPT_CROSSCURVE
 from rotkehlchen.chain.evm.decoding.lifi.constants import CPT_LIFI
 from rotkehlchen.chain.evm.decoding.polygon.constants import CPT_POLYGON
 from rotkehlchen.chain.evm.decoding.relay.constants import CPT_RELAY
@@ -314,6 +315,38 @@ def _is_socket_bridge_pair(
     )
 
 
+def can_match_crosscurve_cross_asset(
+        deposit: HistoryBaseEntry,
+        withdrawal: HistoryBaseEntry,
+) -> bool:
+    """Return whether two decoded CrossCurve bridge legs may match across assets.
+
+    CrossCurve performs cross-chain swaps via a hub chain, so source and destination
+    assets/amounts can differ and no end-to-end transfer id is shared on-chain. Allow
+    cross-asset matching only between two decoded CrossCurve bridge legs when destination
+    chain and recipient metadata are present (checked for conflicts separately) or both
+    legs belong to the same tracked address.
+    """
+    if not (
+        getattr(deposit, 'counterparty', None) == CPT_CROSSCURVE and
+        getattr(withdrawal, 'counterparty', None) == CPT_CROSSCURVE and
+        deposit.event_type == HistoryEventType.DEPOSIT and
+        deposit.event_subtype == HistoryEventSubType.BRIDGE and
+        withdrawal.event_type == HistoryEventType.WITHDRAWAL and
+        withdrawal.event_subtype == HistoryEventSubType.BRIDGE
+    ):
+        return False
+
+    bridge_data = get_event_bridge_data(deposit)
+    if bridge_data.get('to_chain') is not None and bridge_data.get('to_address') is not None:
+        return True
+
+    return (
+        deposit.location_label is not None and
+        deposit.location_label == withdrawal.location_label
+    )
+
+
 def _get_bridge_target_asset(event: HistoryBaseEntry) -> Asset | None:
     """Resolve the target asset recorded on a source-side LI.FI bridge event."""
     if (
@@ -394,10 +427,15 @@ def classify_bridge_candidate(
         _have_exact_transfer_id_match(bridge_event, candidate)
     )
     is_cross_asset_route = (
-        anchor_is_withdrawal is False and
-        _get_bridge_target_asset(bridge_event) is not None and
-        bridge_event.asset not in assets_in_collection and
-        candidate.asset in assets_in_collection
+        (
+            anchor_is_withdrawal is False and
+            _get_bridge_target_asset(bridge_event) is not None and
+            bridge_event.asset not in assets_in_collection and
+            candidate.asset in assets_in_collection
+        ) or (
+            candidate.asset not in assets_in_collection and
+            can_match_crosscurve_cross_asset(deposit=deposit_side, withdrawal=withdrawal_side)
+        )
     )
     if candidate.identifier in excluded_ids:
         return None, BridgeCandidateRejection.ALREADY_LINKED_OR_IGNORED
@@ -530,6 +568,51 @@ def _narrow_bridge_candidates(
     return candidates
 
 
+def query_bridge_candidates(
+        events_db: DBHistoryEvents,
+        bridge_event: HistoryBaseEntry,
+        cursor: DBCursor,
+        assets_in_collection: tuple[Asset, ...],
+        from_ts_ms: TimestampMS,
+        to_ts_ms: TimestampMS,
+) -> list[HistoryBaseEntry]:
+    """Query candidate counterpart events for a bridge leg within ``[from_ts_ms, to_ts_ms]``."""
+    possible_matches = events_db.get_history_events_internal(
+        cursor=cursor,
+        filter_query=AssetMovementMatchFilterQuery.make(
+            asset_timestamp_ranges=[(assets_in_collection, from_ts_ms, to_ts_ms)],
+            entry_types_to_exclude=ENTRY_TYPES_TO_EXCLUDE_FROM_BRIDGE_MATCHING,
+        ),
+    )
+    if getattr(bridge_event, 'counterparty', None) == CPT_CROSSCURVE:
+        is_withdrawal = _is_bridge_withdrawal(bridge_event)
+        seen_ids = {event.identifier for event in possible_matches}
+        crosscurve_candidates = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(
+                from_ts=Timestamp(from_ts_ms // 1000),
+                to_ts=Timestamp((to_ts_ms + 999) // 1000),
+                type_and_subtype_combinations=[(
+                    HistoryEventType.DEPOSIT if is_withdrawal else HistoryEventType.WITHDRAWAL,
+                    HistoryEventSubType.BRIDGE,
+                )],
+            ),
+        )
+        possible_matches.extend(
+            candidate for candidate in crosscurve_candidates
+            if (
+                getattr(candidate, 'counterparty', None) == CPT_CROSSCURVE and
+                from_ts_ms <= candidate.timestamp <= to_ts_ms and
+                candidate.identifier not in seen_ids and
+                can_match_crosscurve_cross_asset(
+                    deposit=candidate if is_withdrawal else bridge_event,
+                    withdrawal=bridge_event if is_withdrawal else candidate,
+                )
+            )
+        )
+    return possible_matches
+
+
 def find_bridge_transaction_matches(
         events_db: DBHistoryEvents,
         bridge_event: HistoryBaseEntry,
@@ -552,12 +635,13 @@ def find_bridge_transaction_matches(
             bridge_event=bridge_event,
             match_window=match_window,
         )
-        possible_matches = events_db.get_history_events_internal(
+        possible_matches = query_bridge_candidates(
+            events_db=events_db,
+            bridge_event=bridge_event,
             cursor=cursor,
-            filter_query=AssetMovementMatchFilterQuery.make(
-                asset_timestamp_ranges=[(assets_in_collection, from_ts_ms, to_ts_ms)],
-                entry_types_to_exclude=ENTRY_TYPES_TO_EXCLUDE_FROM_BRIDGE_MATCHING,
-            ),
+            assets_in_collection=assets_in_collection,
+            from_ts_ms=from_ts_ms,
+            to_ts_ms=to_ts_ms,
         )
     else:
         possible_matches = preloaded_possible_matches
