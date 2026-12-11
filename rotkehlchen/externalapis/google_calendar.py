@@ -1202,6 +1202,7 @@ class GoogleCalendarAPI:
                 errors: list[str] = []
                 unresolved_legacy_events: list[dict[str, Any]] = []
                 restarted = False
+                stopped_on_conflict = False
 
                 for entry, resolved_sync_id in resolved_entries:
                     events_processed += 1
@@ -1493,17 +1494,6 @@ class GoogleCalendarAPI:
                                 and _untagged_event_key(refreshed_event) == candidate_key
                             ):
                                 refreshed_candidates.append(refreshed_event)
-                        if candidate_key in untagged_by_key:
-                            updated_bucket: list[dict[str, Any]] = []
-                            for candidate in untagged_by_key[candidate_key]:
-                                if candidate['id'] != existing_event_id:
-                                    updated_bucket.append(candidate)
-                                elif (
-                                    refreshed_event is not None
-                                    and _untagged_event_key(refreshed_event) == candidate_key
-                                ):
-                                    updated_bucket.append(refreshed_event)
-                            untagged_by_key[candidate_key] = updated_bucket
                         if refreshed_candidates:
                             unresolved_legacy_events.append({
                                 'entry_name': entry.name,
@@ -1519,7 +1509,8 @@ class GoogleCalendarAPI:
                             f'Google Calendar event "{existing_event_id}" changed since '
                             f'preview for "{entry.name}"; please review and confirm again',
                         )
-                        continue
+                        stopped_on_conflict = True
+                        break
 
                     if response.status_code == 404:
                         if self._confirm_calendar_deleted(calendar_id, sync_connection):
@@ -1569,12 +1560,13 @@ class GoogleCalendarAPI:
                         errors.append(error_msg)
 
                 if not restarted:
-                    errors.extend(
-                        f'Confirmed calendar event "{stale_sync_id}" was not found '
-                        'in local calendar entries'
-                        for stale_sync_id in adopted_map
-                        if stale_sync_id not in visited_adopted_sync_ids
-                    )
+                    if not stopped_on_conflict:
+                        errors.extend(
+                            f'Confirmed calendar event "{stale_sync_id}" was not found '
+                            'in local calendar entries'
+                            for stale_sync_id in adopted_map
+                            if stale_sync_id not in visited_adopted_sync_ids
+                        )
                     if (
                         allow_legacy_adoption
                         and len(errors) == 0
