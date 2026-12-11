@@ -68,6 +68,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_ARBITRUM_ONE,
     LOCATION_BITCOIN,
     LOCATION_ETHEREUM,
+    LOCATION_GNOSIS,
     LOCATION_HYPERLIQUID,
     LOCATION_KRAKEN,
 )
@@ -2668,14 +2669,12 @@ def test_retry_rebasing_issue_finishes_remediation_state(
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
-@pytest.mark.parametrize('remedy', ['track_exchange', 'receive_payment'])
-def test_untracked_kraken_withdrawal_negative_balance(
+def test_untracked_kraken_withdrawal_credits_wallet_balance(
         database: DBHandler,
         messages_aggregator: MessagesAggregator,
         ethereum_transaction_decoder: EthereumTransactionDecoder,
-        remedy: str,
 ) -> None:
-    """A decoded Kraken withdrawal needs exchange history or a received-payment classification."""
+    """An on-chain Kraken withdrawal credits the receiving wallet and matches once tracked."""
     transaction = EvmTransaction(
         tx_hash=make_evm_tx_hash(),
         chain_id=ChainID.ETHEREUM,
@@ -2720,77 +2719,190 @@ def test_untracked_kraken_withdrawal_negative_balance(
 
     process_historical_balances(database, messages_aggregator)
     issues_manager = DataIssuesManager(database)
-    issues = issues_manager.list_issues()
-    assert len(issues) == 1
-    assert issues[0].kind == IssueKind.NEGATIVE_BALANCE
-    assert issues[0].payload == {
-        'event_identifier': withdrawal.identifier,
-        'in_memory_negative_amount': '-1',
-        'derived_balance_before_event': '0',
-        'reason': 'untracked_exchange',
-    }
-    with database.conn.read_ctx() as cursor:
-        assert cursor.execute('SELECT COUNT(*) FROM event_metrics').fetchone()[0] == 0
-
-    events_db = DBHistoryEvents(database)
-    if remedy == 'track_exchange':
-        database.add_exchange(
-            name='Kraken', connector=LOCATION_KRAKEN, api_key=ApiKey('test'), api_secret=None,
-        )
-        process_historical_balances(database, messages_aggregator)
-        assert 'reason' not in issues_manager.get_issue(issues[0].id).payload
-        with database.user_write() as write_cursor:
-            events_db.add_history_events(write_cursor, [HistoryEvent(
-                group_identifier='kraken-funding',
-                sequence_index=0,
-                timestamp=TimestampMS(withdrawal.timestamp - 2000),
-                location=LOCATION_KRAKEN,
-                location_label='Kraken',
-                event_type=HistoryEventType.RECEIVE,
-                event_subtype=HistoryEventSubType.NONE,
-                asset=A_ETH,
-                amount=ONE,
-            ), AssetMovement(
-                unique_id='kraken-withdrawal',
-                timestamp=TimestampMS(withdrawal.timestamp - 1000),
-                location=LOCATION_KRAKEN,
-                location_label='Kraken',
-                event_subtype=HistoryEventSubType.SPEND,
-                asset=A_ETH,
-                amount=ONE,
-                extra_data={'transaction_id': transaction.tx_hash.hex(), 'address': TEST_ADDR1},
-            )])
-        match_asset_movements(database)
-        with database.conn.read_ctx() as cursor:
-            assert cursor.execute(
-                'SELECT type, subtype FROM history_events WHERE identifier=?',
-                (withdrawal.identifier,),
-            ).fetchone() == ('exchange transfer', 'receive')
-    else:
-        withdrawal.event_type = HistoryEventType.RECEIVE
-        withdrawal.event_subtype = HistoryEventSubType.PAYMENT
-        with database.user_write() as write_cursor:
-            events_db.edit_history_event(
-                write_cursor, withdrawal, mapping_state=HistoryMappingState.CUSTOMIZED,
-            )
-
-    issues_manager.resolve_manually(issues[0].id)
-    with patch.object(database.msg_aggregator, 'add_message') as msg_mock:
-        process_historical_balances(database, messages_aggregator)
-    assert WSMessageType.NEGATIVE_BALANCE_DETECTED not in [
-        call.kwargs['message_type'] for call in msg_mock.call_args_list
-    ]
-    assert issues_manager.get_issue(issues[0].id).state == IssueState.RESOLVED
+    assert issues_manager.list_issues() == []
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(
             'SELECT metric_value FROM event_metrics WHERE event_identifier=? AND metric_key=?',
             (withdrawal.identifier, EventMetricKey.BALANCE.serialize()),
         ).fetchall() == [('1',)]
-        if remedy == 'track_exchange':
-            assert cursor.execute(
-                'SELECT metric_value FROM event_metrics WHERE location=? ORDER BY timestamp',
-                (LOCATION_KRAKEN,),
-            ).fetchall() == [('1',), ('0',)]
+
+    events_db = DBHistoryEvents(database)
+    database.add_exchange(
+        name='Kraken', connector=LOCATION_KRAKEN, api_key=ApiKey('test'), api_secret=None,
+    )
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor, [HistoryEvent(
+            group_identifier='kraken-funding',
+            sequence_index=0,
+            timestamp=TimestampMS(withdrawal.timestamp - 2000),
+            location=LOCATION_KRAKEN,
+            location_label='Kraken',
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_ETH,
+            amount=ONE,
+        ), AssetMovement(
+            unique_id='kraken-withdrawal',
+            timestamp=TimestampMS(withdrawal.timestamp - 1000),
+            location=LOCATION_KRAKEN,
+            location_label='Kraken',
+            event_subtype=HistoryEventSubType.SPEND,
+            asset=A_ETH,
+            amount=ONE,
+            extra_data={'transaction_id': transaction.tx_hash.hex(), 'address': TEST_ADDR1},
+        )])
+    match_asset_movements(database)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT type, subtype FROM history_events WHERE identifier=?',
+            (withdrawal.identifier,),
+        ).fetchone() == ('exchange transfer', 'receive')
+
+    process_historical_balances(database, messages_aggregator)
+    assert issues_manager.list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE event_identifier=? AND metric_key=?',
+            (withdrawal.identifier, EventMetricKey.BALANCE.serialize()),
+        ).fetchall() == [('1',)]
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE location=? ORDER BY timestamp',
+            (LOCATION_KRAKEN,),
+        ).fetchall() == [('1',), ('0',)]
+
+
+def test_onchain_deposit_asset_and_remove_asset_directions(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """On-chain DEPOSIT/DEPOSIT_ASSET debits wallet (and credits protocol if non-exchange),
+    while on-chain WITHDRAWAL/REMOVE_ASSET credits wallet; exchanges keep IN/OUT semantics."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(
+            write_cursor,
+            [
+                # 1. Liquity collateral deposit (DEPOSIT/DEPOSIT_ASSET) + protocol withdrawal
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('5'),
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+                    asset=A_ETH,
+                    amount=FVal('5'),
+                    counterparty='liquity',
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(3000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+                    asset=A_ETH,
+                    amount=FVal('4'),
+                    counterparty='liquity',
+                ),
+                # 2. On-chain DEPOSIT/DEPOSIT_ASSET without protocol or to an exchange counterparty
+                #    debits wallet only (no phantom protocol bucket).
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(4000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+                    asset=A_ETH,
+                    amount=FVal('1'),
+                    counterparty=None,
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(5000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+                    asset=A_ETH,
+                    amount=FVal('1'),
+                    counterparty=CPT_KRAKEN,
+                ),
+                # 3. On-chain WITHDRAWAL/REMOVE_ASSET (e.g. GnosisDAO treasury redemption)
+                #    credits wallet without going negative.
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(6000),
+                    location=LOCATION_GNOSIS,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.REMOVE_ASSET,
+                    asset=A_ETH,
+                    amount=FVal('2'),
+                    counterparty='gnosisdao',
+                ),
+                # 4. Exchange DEPOSIT/DEPOSIT_ASSET increases balance; WITHDRAWAL/REMOVE_ASSET decreases it.
+                HistoryEvent(
+                    group_identifier='kraken-dep',
+                    sequence_index=0,
+                    timestamp=TimestampMS(7000),
+                    location=LOCATION_KRAKEN,
+                    location_label='Kraken',
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+                    asset=A_ETH,
+                    amount=FVal('3'),
+                ),
+                HistoryEvent(
+                    group_identifier='kraken-wd',
+                    sequence_index=0,
+                    timestamp=TimestampMS(8000),
+                    location=LOCATION_KRAKEN,
+                    location_label='Kraken',
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.REMOVE_ASSET,
+                    asset=A_ETH,
+                    amount=FVal('1'),
+                ),
+            ],
+        )
+
+    process_historical_balances(database, messages_aggregator)
+
+    assert DataIssuesManager(database).list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT timestamp, location, protocol, metric_value FROM event_metrics '
+            'ORDER BY timestamp, protocol',
+        ).fetchall() == [
+            (1000, LOCATION_ETHEREUM, None, '5'),
+            (2000, LOCATION_ETHEREUM, None, '0'),
+            (2000, LOCATION_ETHEREUM, 'liquity', '5'),
+            (3000, LOCATION_ETHEREUM, None, '4'),
+            (3000, LOCATION_ETHEREUM, 'liquity', '1'),
+            (4000, LOCATION_ETHEREUM, None, '3'),
+            (5000, LOCATION_ETHEREUM, None, '2'),
+            (6000, LOCATION_GNOSIS, None, '2'),
+            (7000, LOCATION_KRAKEN, None, '3'),
+            (8000, LOCATION_KRAKEN, None, '2'),
+        ]
 
 
 def test_negative_balance_writes_data_issue(

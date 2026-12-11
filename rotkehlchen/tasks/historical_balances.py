@@ -59,6 +59,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventType,
 )
 from rotkehlchen.locations.chains import (
+    BLOCKCHAIN_LOCATIONS,
     location_to_chain_id,
 )
 from rotkehlchen.locations.constants import (
@@ -310,8 +311,13 @@ class Bucket(NamedTuple):
         ):
             return BucketEffectRule.IGNORED_EXCHANGE_TRANSFER, []
 
+        is_protocol_deposit_asset = (
+            event_key == (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_ASSET) and
+            event.location in BLOCKCHAIN_LOCATIONS and
+            counterparty not in ALL_SUPPORTED_EXCHANGES
+        )
         if (  # Depositing/withdrawing to protocols affects both wallet and protocol buckets
-            event_key in DUAL_BUCKET_PROTOCOL_EVENTS and
+            (event_key in DUAL_BUCKET_PROTOCOL_EVENTS or is_protocol_deposit_asset) and
             (event.extra_data or {}).get('liquidity_pool') is not True and
             counterparty not in (None, '') and
             (wallet_direction := event.maybe_get_direction(for_balance_tracking=True)) is not None

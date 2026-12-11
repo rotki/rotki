@@ -21,6 +21,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
+from rotkehlchen.locations.chains import BLOCKCHAIN_LOCATIONS
 from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
 )
@@ -67,8 +68,8 @@ def get_event_direction(
 
     for_balance_tracking special cases:
     - EXCHANGE_ADJUSTMENT/SPEND & EXCHANGE_ADJUSTMENT/RECEIVE -> NEUTRAL
-    - DEPOSIT/DEPOSIT_ASSET -> IN
-    - WITHDRAWAL/REMOVE_ASSET -> OUT
+    - DEPOSIT/DEPOSIT_ASSET -> OUT for blockchain locations, IN otherwise
+    - WITHDRAWAL/REMOVE_ASSET -> IN for blockchain locations, OUT otherwise
     - DEPOSIT/DEPOSIT_TO_PROTOCOL -> OUT
     - WITHDRAWAL/WITHDRAW_FROM_PROTOCOL -> IN
     - TRANSFER/NONE -> OUT
@@ -105,10 +106,11 @@ def get_event_direction(
             return EventDirection.NEUTRAL
 
         if direction == EventDirection.NEUTRAL:
+            is_blockchain = location is not None and location in BLOCKCHAIN_LOCATIONS
             if (event_type, event_subtype) == (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_ASSET):  # noqa: E501
-                return EventDirection.OUT if for_movement_matching else EventDirection.IN
+                return EventDirection.OUT if for_movement_matching or is_blockchain else EventDirection.IN  # noqa: E501
             if (event_type, event_subtype) == (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REMOVE_ASSET):  # noqa: E501
-                return EventDirection.IN if for_movement_matching else EventDirection.OUT
+                return EventDirection.IN if for_movement_matching or is_blockchain else EventDirection.OUT  # noqa: E501
             if (event_type, event_subtype) == (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL):  # noqa: E501
                 return EventDirection.OUT
             if (event_type, event_subtype) == (HistoryEventType.WITHDRAWAL, HistoryEventSubType.WITHDRAW_FROM_PROTOCOL):  # noqa: E501
