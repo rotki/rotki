@@ -15,7 +15,16 @@ from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
+from rotkehlchen.chain.evm.decoding.quickswap.constants import (
+    CPT_QUICKSWAP_V3,
+    CPT_QUICKSWAP_V4,
+)
+from rotkehlchen.chain.evm.decoding.uniswap.constants import (
+    CPT_UNISWAP_V3,
+    CPT_UNISWAP_V4,
+)
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.hyperliquid.modules.project_x.constants import CPT_PROJECT_X
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_ETH2
@@ -114,6 +123,17 @@ type MetricRow = tuple[
 # Counterparties whose liquidations seize collateral that was booked as a deposit to the
 # protocol, so the liquidation loss has to leave the protocol bucket instead of the wallet.
 PROTOCOL_BUCKET_LIQUIDATION_COUNTERPARTIES: Final = {CPT_COMPOUND_V3}
+
+# Concentrated-liquidity AMM counterparties whose DEPOSIT_TO_PROTOCOL / WITHDRAW_FROM_PROTOCOL
+# events are always liquidity-pool movements (impermanent-loss rebalancing prevents per-asset
+# protocol buckets). Handling them here covers legacy decoded events without extra_data.
+LIQUIDITY_POOL_ONLY_COUNTERPARTIES: Final = {
+    CPT_PROJECT_X,
+    CPT_QUICKSWAP_V3,
+    CPT_QUICKSWAP_V4,
+    CPT_UNISWAP_V3,
+    CPT_UNISWAP_V4,
+}
 
 # Protocol withdrawals that can trigger synthetic interest events when withdrawal exceeds deposit.
 PROTOCOL_WITHDRAWAL_EVENTS: Final[EventTypeSubtypePairs] = {
@@ -311,6 +331,16 @@ class Bucket(NamedTuple):
         ):
             return BucketEffectRule.IGNORED_EXCHANGE_TRANSFER, []
 
+        is_liquidity_pool = (
+            (event.extra_data or {}).get('liquidity_pool') is True or
+            (
+                event_key in (
+                    (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL),
+                    (HistoryEventType.WITHDRAWAL, HistoryEventSubType.WITHDRAW_FROM_PROTOCOL),
+                ) and
+                counterparty in LIQUIDITY_POOL_ONLY_COUNTERPARTIES
+            )
+        )
         is_protocol_deposit_asset = (
             event_key == (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_ASSET) and
             event.location in BLOCKCHAIN_LOCATIONS and
@@ -318,7 +348,7 @@ class Bucket(NamedTuple):
         )
         if (  # Depositing/withdrawing to protocols affects both wallet and protocol buckets
             (event_key in DUAL_BUCKET_PROTOCOL_EVENTS or is_protocol_deposit_asset) and
-            (event.extra_data or {}).get('liquidity_pool') is not True and
+            not is_liquidity_pool and
             counterparty not in (None, '') and
             (wallet_direction := event.maybe_get_direction(for_balance_tracking=True)) is not None
         ):

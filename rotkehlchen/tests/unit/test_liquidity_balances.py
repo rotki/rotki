@@ -229,3 +229,40 @@ def test_project_x_burned_position_uses_receipt_pool_without_archive_state(
     assert not result.events
     assert [call.kwargs['method_name'] for call in calls.call_args_list] == ['token0', 'token1']
     assert all('block_identifier' not in call.kwargs for call in calls.call_args_list)
+
+
+@pytest.mark.parametrize('counterparty', [
+    'uniswap-v3', 'uniswap-v4', 'project-x', 'quickswap-v3', 'quickswap-v4',
+])
+def test_legacy_amm_lp_removal_without_extra_data_credits_wallet(
+        database: DBHandler,
+        counterparty: str,
+) -> None:
+    """Legacy AMM LP removals decoded without extra_data={'liquidity_pool': True} must credit
+    the wallet bucket without debiting an empty per-asset protocol bucket."""
+    events = [
+        _make_event(1, A_DAI, '140', HistoryEventType.RECEIVE),
+        _make_event(
+            2, A_DAI, '140', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            counterparty=counterparty, liquidity_pool=False,
+        ),
+        _make_event(
+            3, A_DAI, '139.999999', HistoryEventType.WITHDRAWAL,
+            HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+            counterparty=counterparty, liquidity_pool=False,
+        ),
+    ]
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, events)
+
+    assert process_historical_balances(database, database.msg_aggregator)
+    assert HistoricalBalancesManager(database).get_balances(
+        HistoricalBalancesFilterQuery.make(timestamp=Timestamp(3)),
+    ) == (False, {A_DAI: FVal('139.999999')})
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT COUNT(*) FROM data_issues WHERE kind='negative_balance'",
+        ).fetchone()[0] == 0
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM event_metrics WHERE protocol IS NOT NULL',
+        ).fetchone()[0] == 0
