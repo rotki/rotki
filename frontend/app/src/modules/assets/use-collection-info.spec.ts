@@ -1,10 +1,11 @@
+import type { AssetMappingOptions } from '@/modules/assets/api/use-asset-info-api';
 import type { AssetMap } from '@/modules/assets/types';
 import { get } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { assetMapping, resolveAssetIdentifier } = vi.hoisted(() => ({
-  assetMapping: vi.fn<(identifiers: string[]) => Promise<AssetMap>>(),
+  assetMapping: vi.fn<(identifiers: string[], options?: AssetMappingOptions) => Promise<AssetMap>>(),
   resolveAssetIdentifier: vi.fn<(identifier: string) => string>(identifier => identifier),
 }));
 
@@ -263,7 +264,7 @@ describe('useCollectionInfo', () => {
       await ensureCollectionInfo(['ETH', WETH]);
 
       expect(assetMapping).toHaveBeenCalledTimes(1);
-      expect(assetMapping).toHaveBeenCalledWith(['ETH', WETH]);
+      expect(assetMapping).toHaveBeenCalledWith(['ETH', WETH], { retry: false, timeout: 3_000 });
       expect(getCollectionId('ETH')).toBe('38');
       expect(getCollectionId(WETH)).toBe('38');
       expect(getCollectionMainAsset('38')).toBe('ETH');
@@ -322,6 +323,42 @@ describe('useCollectionInfo', () => {
 
       await ensureCollectionInfo(['UNKNOWN_TOKEN']);
       expect(assetMapping).toHaveBeenCalledTimes(2);
+    });
+
+    it('should stop after the first failed chunk so a hung colibri does not stall across chunks', async () => {
+      assetMapping
+        .mockRejectedValueOnce(new Error('timeout'))
+        .mockResolvedValueOnce(mapping({ 'asset-60': 'late-collection' }));
+      const { useCollectionInfo } = await importFresh();
+      const { ensureCollectionInfo } = useCollectionInfo();
+
+      const ids = Array.from({ length: 70 }, (_, i) => `asset-${i}`);
+      await ensureCollectionInfo(ids);
+
+      expect(assetMapping).toHaveBeenCalledTimes(1);
+      expect(assetMapping).toHaveBeenCalledWith(ids.slice(0, 50), { retry: false, timeout: 3_000 });
+    });
+
+    it('should not wait indefinitely when joining an in-flight lazy batch', async () => {
+      assetMapping.mockImplementationOnce(async () => new Promise<AssetMap>(() => {}));
+      const { useCollectionInfo } = await importFresh();
+      const { ensureCollectionInfo, getCollectionId } = useCollectionInfo();
+
+      getCollectionId(WETH);
+      await vi.advanceTimersByTimeAsync(BATCH_DELAY);
+      expect(assetMapping).toHaveBeenCalledTimes(1);
+
+      let resolved = false;
+      const ensured = ensureCollectionInfo([WETH]).then(() => {
+        resolved = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(resolved).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await ensured;
+      expect(resolved).toBe(true);
     });
   });
 });
