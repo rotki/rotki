@@ -6,7 +6,9 @@ import * as util from 'node:util';
 import { isLogLevelActive } from '@electron/main/log-level-severity';
 import { LogManager } from '@electron/main/log-manager';
 import { type LogRotationConfig, RotationTiming } from '@electron/main/log-rotation-config';
+import { logLayout } from '@shared/develop-build';
 import { LogLevel } from '@shared/log-level';
+import { pruneSessionLogs } from '@shared/session-log-name';
 
 const ELECTRON_LOG_FILENAME = 'rotki_electron.log';
 const CORE_LOG_FILENAME = 'rotkehlchen.log';
@@ -46,6 +48,8 @@ function colorizeSource(rest: string): string {
 
 export class LogService {
   readonly defaultLogDirectory: string;
+  /** `rotki_electron.log`, or for a develop build this session's `<stamp>_rotki_electron.log`. */
+  private readonly electronLogFile: string;
   private _logDirectory: string = this.getLogDirectory();
   private readonly logManager: LogManager;
   private currentLogLevel: LogLevel = LogLevel.INFO;
@@ -68,7 +72,7 @@ export class LogService {
   }
 
   get electronLogPath(): string {
-    return path.join(this.logDirectory, ELECTRON_LOG_FILENAME);
+    return path.join(this.logDirectory, this.electronLogFile);
   }
 
   get coreProcessLogPath(): string {
@@ -79,11 +83,22 @@ export class LogService {
     return path.join(this.logDirectory, COLIBRI_LOG_FILENAME);
   }
 
-  constructor(app: App) {
-    app.setAppLogsPath(path.join(app.getPath('appData'), 'rotki', LOG_DIR));
+  /**
+   * Picks the log folder and file name for the build, and drops a develop build's oldest sessions.
+   *
+   * @remarks
+   * `develop` is core's production rule (see `isDevelopBuild`), so a nightly's Electron and core
+   * logs land in the same place.
+   */
+  constructor(app: App, develop: boolean) {
+    const layout = logLayout(develop, ELECTRON_LOG_FILENAME);
+    this.electronLogFile = layout.filename;
+    app.setAppLogsPath(path.join(app.getPath('appData'), 'rotki', layout.directoryName));
     this.defaultLogDirectory = app.getPath('logs');
-    this.logManager = new LogManager(this.logDirectory, ELECTRON_LOG_FILENAME, this.rotationConfig);
+    this.logManager = new LogManager(this.logDirectory, this.electronLogFile, this.rotationConfig);
     this.updateLogDirectory();
+    if (develop)
+      pruneSessionLogs(this.logDirectory, ELECTRON_LOG_FILENAME);
     this.logManager.initializeRotationTimer();
   }
 

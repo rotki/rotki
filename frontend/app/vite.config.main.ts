@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -6,8 +7,24 @@ import { defineConfig } from 'vite';
 const PACKAGE_ROOT = import.meta.dirname;
 const isDevelopment = process.env.NODE_ENV === 'development';
 
+/**
+ * The version packaging builds for, resolved the same way as the renderer's in vite.config.ts:
+ * `ROTKI_VERSION` (a nightly's `1.44.4.dev12+gabc1234`, a release's `1.44.4`), else the manifest.
+ * Main reads it to tell a nightly from a release, which `app.getVersion()` cannot: that is the
+ * manifest version, and the manifest only changes on release.
+ */
+function resolveAppVersion(): string {
+  const fromEnv = process.env.ROTKI_VERSION?.replace(/^v/, '');
+  if (fromEnv)
+    return fromEnv;
+  return JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).version;
+}
+
 export default defineConfig({
   root: PACKAGE_ROOT,
+  define: {
+    __APP_VERSION__: JSON.stringify(resolveAppVersion()),
+  },
   envDir: process.cwd(),
   resolve: {
     alias: {

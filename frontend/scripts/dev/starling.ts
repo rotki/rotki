@@ -1,13 +1,19 @@
 import path from 'node:path';
 import process from 'node:process';
+import { appendDevWebLogSync } from '../../app/shared/dev-log-file';
+import { LogLevel } from '../../app/shared/log-level';
 import { selectPort } from '../../app/shared/port-utils';
 import { buildStarlingInvocation, SHUTDOWN_GRACE_SECS, type StarlingBackendOptions } from '../../app/shared/starling/starling-args';
 import { requestStarlingStart, spawnStarling, stopStarling } from '../../app/shared/starling/starling-launch';
+import { parseStarlingLine } from '../../app/shared/starling/starling-log-line';
 import { StarlingRpc } from '../../app/shared/starling/starling-rpc';
 import { createDevLogger, formatDevLine } from './logger';
 import { registerShutdownHook } from './process-pool';
 
 const logger = createDevLogger('dev:starling');
+
+/** The level web dev runs the backend services at, the default Electron dev runs at too. */
+const DEV_LOG_LEVEL = LogLevel.DEBUG;
 
 /**
  * Reports a starling event, raising only a crash to an error.
@@ -31,6 +37,8 @@ const STOP_REQUEST_TIMEOUT_MS = SHUTDOWN_GRACE_SECS * 1000;
 
 export interface StarlingDevOptions {
   logDir: string;
+  /** This session's `rotki_web.log`, which keeps starling's stderr beside the backend's logs. */
+  webLogFile: string;
   dataDir?: string;
   /** Port core binds, or starts probing from when `strictPorts` is false. */
   corePort: number;
@@ -132,8 +140,14 @@ export async function startStarlingSupervisor(
   const { child, exited } = spawnStarling({
     invocation,
     rpc,
-    // starling's stderr also carries core's and colibri's, their only outlet in web dev.
-    onStderr: line => process.stdout.write(`${formatDevLine('starling', line)}\n`),
+    /* starling's stderr also carries core's and colibri's startup output. The terminal shows it,
+       and `rotki_web.log` keeps it beside their log files, as `rotki_electron.log` does. */
+    onStderr: (line) => {
+      process.stdout.write(`${formatDevLine('starling', line)}\n`);
+      // A line with no level of its own takes the run's, as Electron writes it at its current one.
+      const { level, message } = parseStarlingLine(line);
+      appendDevWebLogSync(options.webLogFile, { level: level ?? DEV_LOG_LEVEL, message });
+    },
   });
 
   child.on('error', error => logger.error(`failed to spawn starling: ${error.message}`));
@@ -160,7 +174,7 @@ export async function startStarlingSupervisor(
   }).catch(() => undefined);
 
   try {
-    await requestStarlingStart(rpc, backendOptions, 'debug');
+    await requestStarlingStart(rpc, backendOptions, DEV_LOG_LEVEL);
   }
   catch (error) {
     child.kill('SIGKILL');

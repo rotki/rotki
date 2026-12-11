@@ -13,6 +13,8 @@ import VueRouter from 'vue-router/vite';
 import { backendIcons } from './backend-icons.generated.ts';
 import { sharedHelperModules, vendorGroupEntries } from './scripts/chunk-groups.ts';
 import { backendIconsCachePlugin } from './scripts/extract-backend-icons.ts';
+import { appendDevWebLog, DEV_WEB_LOG_FILE_ENV } from './shared/dev-log-file.ts';
+import { DEV_WEB_LOG_EVENT, isDevWebLogEntry } from './shared/dev-web-log.ts';
 
 /*
  * The relative imports above keep `.ts` on purpose: vite 8 loads this config natively and warns
@@ -136,6 +138,28 @@ function hmrLocaleMessages(): Plugin {
   };
 }
 
+/**
+ * Dev web only: writes the renderer's log lines, sent over the HMR socket, to this session's
+ * `rotki_web.log` in the backend's log folder. `pnpm dev:web` names that file; any other serve
+ * leaves it unset and the plugin does nothing. Electron runs keep using `rotki_electron.log` over
+ * IPC instead.
+ */
+function devWebLogFile(): Plugin {
+  return {
+    name: 'rotki:dev-web-log-file',
+    apply: 'serve',
+    configureServer(server) {
+      const file = process.env[DEV_WEB_LOG_FILE_ENV];
+      if (!file)
+        return;
+      server.ws.on(DEV_WEB_LOG_EVENT, (data: unknown) => {
+        if (isDevWebLogEntry(data))
+          appendDevWebLog(file, data);
+      });
+    },
+  };
+}
+
 if (isTest)
   console.log('Running in test mode. Enabling Coverage');
 
@@ -251,6 +275,7 @@ export default defineConfig({
       include: [resolve(PACKAGE_ROOT, './src/locales/**')],
     }),
     hmrLocaleMessages(),
+    devWebLogFile(),
     /*
      * Opt-in, and deliberately not tied to ENABLE_DEV_TOOLS, which only opens Electron's Chrome
      * DevTools: vite-plugin-vue-devtools breaks Vue SFC hot reload, so every .vue edit needs a
