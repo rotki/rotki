@@ -119,7 +119,7 @@ host those files will no longer be owned by your own user, so removing or editin
 them directly needs `sudo`, or a throwaway container:
 
 ```bash
-docker run --rm -v ~/.rotki/data:/data debian:12-slim rm -rf /data/some-file
+docker run --rm -v ~/.rotki/data:/data debian:13-slim rm -rf /data/some-file
 ```
 
 Two things make that drop stick, neither of which depends on you passing a flag:

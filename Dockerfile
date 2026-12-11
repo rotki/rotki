@@ -1,5 +1,5 @@
 # build stage
-FROM --platform=$BUILDPLATFORM node:24.20.0-bookworm AS frontend-build-stage
+FROM --platform=$BUILDPLATFORM node:24.20.0-trixie AS frontend-build-stage
 
 ARG BUILDARCH
 ENV CYPRESS_INSTALL_BINARY=0
@@ -26,7 +26,7 @@ RUN pnpm run docker:build
 
 # The base image only provides rustup; the version comes from rust-toolchain.toml,
 # installed here and made the default so cargo outside /app uses it as well.
-FROM rust:1-bookworm AS rust-toolchain
+FROM rust:1-trixie AS rust-toolchain
 
 WORKDIR /app
 COPY rust-toolchain.toml ./
@@ -50,7 +50,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cp /tmp/cargo-target/release/colibri /tmp/dist/colibri/release/colibri && \
     cp /tmp/cargo-target/release/starling /tmp/dist/starling/release/starling
 
-FROM python:3.14-bookworm AS backend-build-stage
+FROM python:3.14-trixie AS backend-build-stage
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
@@ -94,7 +94,7 @@ RUN sed "s/fallback_version.*/fallback_version = \"$PACKAGE_FALLBACK_VERSION\"/"
 # Layout stage: assemble everything the runtime needs, while a shell still
 # exists. The final stage is distroless and has none, so nothing can be computed
 # there -- the version-stamped core binary has to be resolved here instead.
-FROM debian:12-slim AS layout-stage
+FROM debian:13-slim AS layout-stage
 
 COPY --from=backend-build-stage /tmp/dist /opt/rotki
 COPY --from=rust-build-stage /tmp/dist/colibri/release/colibri /opt/rotki/colibri
@@ -118,47 +118,52 @@ RUN APP=$(find "/opt/rotki" -name "rotki-core-*-linux" | head -n 1) && \
     mv "${APP}" /opt/rotki/rotki-core/rotki && \
     find /opt/rotki -perm /6000 -type f -exec chmod a-s {} + || true
 
-# Stage libz into a rootfs tree at its real multiarch path, so the runtime can
-# pull it with a single arch-agnostic COPY. Hardcoding /usr/lib/x86_64-linux-gnu
-# breaks the arm64 build, where zlib lives under aarch64-linux-gnu; the exact
-# patch version in the SONAME symlink target also varies. Resolve the real
-# directory here (a shell exists) and copy the SONAME plus its target,
-# preserving the symlink with `cp -a`.
+# Stage the two shared libraries the runtime base lacks into a rootfs tree at
+# their real multiarch path, so the runtime can pull them with a single
+# arch-agnostic COPY. Hardcoding /usr/lib/x86_64-linux-gnu breaks the arm64
+# build, where they live under aarch64-linux-gnu; the exact patch version in the
+# SONAME symlink target also varies. Resolve the real directory here (a shell
+# exists) and copy each SONAME plus its target, preserving the symlink with
+# `cp -a`. This stage is on the same Debian release as the runtime base, so the
+# copies match its glibc.
 RUN set -eux; \
-    libz=$(find /usr/lib /lib -name 'libz.so.1' 2>/dev/null | head -n 1); \
-    libdir=$(dirname "${libz}"); \
-    mkdir -p "/rootfs${libdir}"; \
-    cp -a "${libdir}"/libz.so.1* "/rootfs${libdir}/"
+    for soname in libz.so.1 libgcc_s.so.1; do \
+      lib=$(find /usr/lib /lib -name "${soname}" 2>/dev/null | head -n 1); \
+      test -n "${lib}"; \
+      libdir=$(dirname "${lib}"); \
+      mkdir -p "/rootfs${libdir}"; \
+      cp -a "${libdir}/${soname}"* "/rootfs${libdir}/"; \
+    done
 
 # Runtime. nginx is gone, starling is the only externally-bound listener and
 # serves the SPA + proxies to the loopback backends. This drops the entire nginx
 # userland, python3 (entrypoint.py), and curl (the old healthcheck).
 #
-# distroless/cc rather than debian:12-slim: it carries glibc plus libgcc_s,
-# libm, libdl and libpthread, which is everything the two Rust binaries need,
-# along with /tmp and a CA trust store. What it does not carry is a shell, apt,
-# dpkg, coreutils, or a single setuid binary -- so the whole escalation class the
-# previous base needed stripping simply does not exist here. Nothing in the image
-# needs a shell at runtime: CMD and HEALTHCHECK are exec-form, and
+# distroless/base-nossl rather than debian:13-slim: it carries glibc, /tmp and
+# a CA trust store, and no shell, apt, dpkg, coreutils, or a single setuid
+# binary -- so the whole escalation class the previous base needed stripping
+# simply does not exist here. Nothing in the image needs a shell at runtime: CMD
+# and HEALTHCHECK are exec-form, and
 # `docker exec <container> /opt/rotki/starling ctl status` execs the binary
 # directly. For interactive debugging, use the `:debug` variant, which adds
 # busybox.
 #
-# distroless/base is one rung too far: it omits libgcc_s.so.1, which both colibri
-# and starling link, and is only 2.6 MB smaller. Copying libs in to reach it
-# would be fragility for nothing.
+# The system libraries the image loads are glibc for all three binaries,
+# libgcc_s for colibri and starling, and libz for the PyInstaller core
+# bootloader. Nothing loads the system OpenSSL or libstdc++: colibri and starling
+# use rustls plus a statically vendored OpenSSL in rusqlite, and the core carries
+# its own libssl, libcrypto and libstdc++ inside the PyInstaller bundle --
+# confirmed by reading the running process's memory maps, which resolve to
+# _internal/, never /usr/lib. distroless/cc would add libssl3, libstdc++6 and
+# libgomp1 on top, which nothing loads but which make up most of the base image's
+# CVE findings, so the image uses base-nossl and copies in the two libraries it
+# lacks instead (libz.so.1 and libgcc_s.so.1, staged above).
 #
-# Two things do have to be brought in:
-#   - libz.so.1, which the PyInstaller core bootloader links and distroless does
-#     not ship;
-#   - the CA trust store. Installing `ca-certificates` with apt would drag
-#     openssl (and so libssl3) in as a dependency, and nothing here links the
-#     system OpenSSL: colibri and starling use rustls plus a statically vendored
-#     OpenSSL in rusqlite, and the core carries its own libssl/libcrypto inside
-#     the PyInstaller bundle -- confirmed by reading the running process's memory
-#     maps, which resolve to _internal/, never /usr/lib. Copying the bundle keeps
-#     TLS working without shipping a CVE-tracked library nothing loads.
-FROM gcr.io/distroless/cc-debian12:latest@sha256:e8e7ee4b8b106d4c5fde9e422a321b2b8a2d5cca546c97adcce927f3e1d36e36 AS runtime
+# The CA trust store is copied from the backend build stage, whose
+# ca-certificates follows Debian's updates more closely than distroless does.
+# Installing `ca-certificates` with apt here would drag openssl, and so libssl3,
+# back in.
+FROM gcr.io/distroless/base-nossl-debian13:latest@sha256:aab9cf53da97798026be648b5437aedac7ea65ef03cdc43b2a5f362e07f4f603 AS runtime
 
 LABEL maintainer="Rotki Solutions GmbH <info@rotki.com>"
 
