@@ -5,6 +5,10 @@
  * would be the scroll box the table's sticky pagination bar binds to. `overflow-clip` rounds the
  * table's corners without creating one.
  *
+ * Only for content that is not one `RuiDataTable`, such as a calendar, a skeleton swap or a table
+ * that collapses away under its toolbar. A lone `RuiDataTable` is `outlined` and takes the same
+ * controls in its own `toolbar` and `status` slots.
+ *
  * The frame rounds and outlines, so the table directly inside is square and borderless; nested
  * tables keep theirs.
  */

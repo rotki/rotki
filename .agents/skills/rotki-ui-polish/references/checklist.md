@@ -114,19 +114,21 @@ everywhere.
   reserve the slot or overlay it.
 - Scrollbars appearing must not shift the page horizontally (`scrollbar-gutter: stable` where a
   container's height changes).
-- Tables use `modules/core/table/TableFrame.vue`, not a `RuiCard`, so sticky headers and
+- Tables are an `outlined` `RuiDataTable`, not one in a `RuiCard`, so sticky headers and
   pagination bind to the right scroll box. That includes tables inside settings sections; a
-  selection bar or toolbar goes in its `toolbar` slot.
+  selection bar or toolbar goes in the table's `toolbar` slot and an alert or failure strip in its
+  `status` slot. `modules/core/table/TableFrame.vue` frames content that is not one
+  `RuiDataTable` (a calendar, a skeleton swap, a table that collapses away).
 - A section matches its siblings' chrome (on settings pages: `SettingCategory`, the
   `pt-5 border-t border-default` separator, the header rule). When the shared component cannot
   express what the section needs (for example header actions), extend the shared component
   instead of hand-copying its markup. Shared components such as `SettingCategoryHeader` are the
   reference for their own pages: a mismatch with the type scale there is one finding against the
   shared component, not one per page.
-- `RuiDataTable outlined` on its own is the legacy table shape; wrap it in `TableFrame` instead.
-  A section component that is already the table's frame (a collapsible card such as the
-  dashboard's `DashboardExpandableTable`) is fine when it does what `TableFrame` exists for: no
-  scroll box of its own, so sticky headers and pagination bind to the page. The empty, filtered
+- A toolbar or alert placed above an `outlined` `RuiDataTable`, outside its outline, is a finding:
+  move it into the `toolbar` or `status` slot. A section component that is already the table's
+  frame (a collapsible card such as the dashboard's `DashboardExpandableTable`) is fine when it has
+  no scroll box of its own, so sticky headers and pagination bind to the page. The empty, filtered
   and failed states still go through `TableEmptyNotice`.
 - Summary rows (totals, counts) render only when there is something to sum; "Total 0 B" under an
   empty state is a finding.

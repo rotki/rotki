@@ -19,7 +19,6 @@ import { useAddressBookFields } from '@/modules/accounts/address-book/use-addres
 import { useAddressBookOperations } from '@/modules/accounts/address-book/use-address-book-operations';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useCommonTableProps } from '@/modules/core/table/use-common-table-props';
 import { useServerTable } from '@/modules/core/table/use-server-table';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
@@ -105,7 +104,16 @@ watchImmediate(location, async () => {
       </RuiButton>
     </template>
 
-    <TableFrame>
+    <AddressBookTable
+      v-model:sort="sort"
+      v-model:pagination="pagination"
+      :collection="state"
+      :filtered="filtered"
+      :location="location"
+      :loading="isLoading"
+      @edit="edit($event)"
+      @refresh="fetchData()"
+    >
       <template #toolbar>
         <RuiTabs
           v-model="location"
@@ -133,18 +141,7 @@ watchImmediate(location, async () => {
           :labels="pillLabels"
         />
       </template>
-
-      <AddressBookTable
-        v-model:sort="sort"
-        v-model:pagination="pagination"
-        :collection="state"
-        :filtered="filtered"
-        :location="location"
-        :loading="isLoading"
-        @edit="edit($event)"
-        @refresh="fetchData()"
-      />
-    </TableFrame>
+    </AddressBookTable>
 
     <AddressBookFormDialog
       v-model:open="openDialog"

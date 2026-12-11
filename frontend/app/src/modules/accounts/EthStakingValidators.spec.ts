@@ -106,6 +106,8 @@ const ViewsMenuStub = defineComponent({
 const TableStub = defineComponent({
   props: ['cols', 'rows', 'loading', 'sort', 'pagination', 'modelValue'],
   template: `<div>
+    <slot name="toolbar" />
+    <slot name="status" />
     <template v-for="row in rows" :key="row.index">
       <slot name="item.actions" :row="row" />
     </template>

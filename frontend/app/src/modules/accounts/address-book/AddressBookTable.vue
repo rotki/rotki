@@ -27,6 +27,11 @@ const emit = defineEmits<{
   refresh: [];
 }>();
 
+defineSlots<{
+  /** Controls in the table's toolbar, above the rows. */
+  toolbar?: () => any;
+}>();
+
 const { t } = useI18n({ useScope: 'global' });
 
 // says why there are no rows: nothing matches the filter, or the private book has nothing in it yet
@@ -85,8 +90,12 @@ const { deleteConfirm, deleteEntry } = useAddressBookDeletion(toRef(() => locati
     :loading="loading"
     row-attr="address"
     dense
+    outlined
     data-testid="address-book-table"
   >
+    <template #toolbar>
+      <slot name="toolbar" />
+    </template>
     <template #item.address="{ row }">
       <AccountDisplay
         :account="{

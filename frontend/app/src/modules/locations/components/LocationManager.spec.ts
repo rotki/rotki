@@ -51,7 +51,7 @@ describe('locationManager', () => {
           RuiDataTable: {
             name: 'RuiDataTable',
             props: ['rows', 'pagination', 'globalItemsPerPage', 'itemClass'],
-            template: '<div><slot name="body.prepend" /><div v-for="row in rows" :key="row.path" data-testid="table-row" :class="itemClass?.(row)"><slot name="item.name" :row="row" /><slot name="item.actions" :row="row" /></div></div>',
+            template: '<div><slot name="toolbar" /><slot name="body.prepend" /><div v-for="row in rows" :key="row.path" data-testid="table-row" :class="itemClass?.(row)"><slot name="item.name" :row="row" /><slot name="item.actions" :row="row" /></div></div>',
           },
           RuiDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' },
           TablePageLayout: { template: '<div><slot name="buttons" /><slot name="tabs" /><slot /></div>' },

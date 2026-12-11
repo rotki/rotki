@@ -10,7 +10,6 @@ import { useI18n } from 'vue-i18n';
 import { ValueDisplay } from '@/modules/assets/amount-display/components';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { TableId, useRememberTableSorting } from '@/modules/core/table/use-remember-table-sorting';
 import SnapshotBalanceAssetCell from '@/modules/dashboard/snapshots/components/SnapshotBalanceAssetCell.vue';
 import SnapshotBalanceEditDialogs from '@/modules/dashboard/snapshots/components/SnapshotBalanceEditDialogs.vue';
@@ -214,7 +213,15 @@ function bulkDeleteZeroValue(): void {
       {{ t('dashboard.snapshot.detail.balances.locked') }}
     </RuiAlert>
 
-    <TableFrame>
+    <RuiDataTable
+      v-model:sort="sort"
+      :cols="tableHeaders"
+      :rows="filteredData"
+      :empty="{ description: emptyDescription }"
+      row-attr="assetIdentifier"
+      dense
+      outlined
+    >
       <template #toolbar>
         <PillFilterBar
           v-model:matches="filters"
@@ -223,86 +230,76 @@ function bulkDeleteZeroValue(): void {
           :labels="pillLabels"
         />
       </template>
+      <template #item.categoryLabel="{ row }">
+        <RuiChip
+          size="sm"
+          variant="tonal"
+          :color="categoryChipColor(row)"
+        >
+          {{ toSentenceCase(row.categoryLabel) }}
+        </RuiChip>
+      </template>
 
-      <RuiDataTable
-        v-model:sort="sort"
-        :cols="tableHeaders"
-        :rows="filteredData"
-        :empty="{ description: emptyDescription }"
-        row-attr="assetIdentifier"
-        dense
-      >
-        <template #item.categoryLabel="{ row }">
-          <RuiChip
-            size="sm"
-            variant="tonal"
-            :color="categoryChipColor(row)"
+      <template #item.assetIdentifier="{ row }">
+        <SnapshotBalanceAssetCell
+          :row="row"
+          :warnings="warningsByIndex.get(row.index)"
+          :is-nft="isNftRow(row)"
+          :describe-warning="describeWarning"
+        />
+      </template>
+
+      <template #item.amount="{ row }">
+        <ValueDisplay :value="row.amount" />
+      </template>
+
+      <template #item.usdValue="{ row }">
+        <SnapshotFiatDisplay
+          :value="row.usdValue"
+          :timestamp="timestamp"
+          :class="{ 'text-rui-error': isLiability(row) }"
+        />
+      </template>
+
+      <template #item.share="{ row }">
+        <span
+          v-if="sharePercent(row)"
+          class="text-body-2"
+          :class="isLiability(row) ? 'text-rui-error' : 'text-rui-text-secondary'"
+        >
+          {{ t('dashboard.snapshot.detail.balances.share_percent', { percent: sharePercent(row) }) }}
+        </span>
+      </template>
+
+      <template #item.action="{ row }">
+        <RowActions
+          :disabled="locked"
+          :edit-tooltip="t('dashboard.snapshot.edit.dialog.actions.edit_item')"
+          :delete-tooltip="t('dashboard.snapshot.edit.dialog.actions.delete_item')"
+          @edit-click="editClick(row)"
+          @delete-click="deleteClick(row)"
+        />
+      </template>
+
+      <template #tfoot>
+        <tr>
+          <td
+            colspan="3"
+            class="font-medium"
           >
-            {{ toSentenceCase(row.categoryLabel) }}
-          </RuiChip>
-        </template>
-
-        <template #item.assetIdentifier="{ row }">
-          <SnapshotBalanceAssetCell
-            :row="row"
-            :warnings="warningsByIndex.get(row.index)"
-            :is-nft="isNftRow(row)"
-            :describe-warning="describeWarning"
-          />
-        </template>
-
-        <template #item.amount="{ row }">
-          <ValueDisplay :value="row.amount" />
-        </template>
-
-        <template #item.usdValue="{ row }">
-          <SnapshotFiatDisplay
-            :value="row.usdValue"
-            :timestamp="timestamp"
-            :class="{ 'text-rui-error': isLiability(row) }"
-          />
-        </template>
-
-        <template #item.share="{ row }">
-          <span
-            v-if="sharePercent(row)"
-            class="text-body-2"
-            :class="isLiability(row) ? 'text-rui-error' : 'text-rui-text-secondary'"
-          >
-            {{ t('dashboard.snapshot.detail.balances.share_percent', { percent: sharePercent(row) }) }}
-          </span>
-        </template>
-
-        <template #item.action="{ row }">
-          <RowActions
-            :disabled="locked"
-            :edit-tooltip="t('dashboard.snapshot.edit.dialog.actions.edit_item')"
-            :delete-tooltip="t('dashboard.snapshot.edit.dialog.actions.delete_item')"
-            @edit-click="editClick(row)"
-            @delete-click="deleteClick(row)"
-          />
-        </template>
-
-        <template #tfoot>
-          <tr>
-            <td
-              colspan="3"
-              class="font-medium"
-            >
-              {{ t('dashboard.snapshot.detail.balances.total_with_hidden', { count: hiddenCount }, hiddenCount) }}
-            </td>
-            <td class="text-right font-bold">
-              <SnapshotFiatDisplay
-                :value="total"
-                :timestamp="timestamp"
-              />
-            </td>
-            <td />
-            <td />
-          </tr>
-        </template>
-      </RuiDataTable>
-    </TableFrame>
+            {{ t('dashboard.snapshot.detail.balances.total_with_hidden', { count: hiddenCount }, hiddenCount) }}
+          </td>
+          <td class="text-right font-bold">
+            <SnapshotFiatDisplay
+              :value="total"
+              :timestamp="timestamp"
+            />
+          </td>
+          <td />
+          <td />
+        </tr>
+      </template>
+    </RuiDataTable>
 
     <SnapshotBalanceEditDialogs
       ref="editDialogs"

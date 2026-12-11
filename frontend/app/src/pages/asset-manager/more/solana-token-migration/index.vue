@@ -13,7 +13,6 @@ import MergeDialog from '@/modules/assets/admin/MergeDialog.vue';
 import SolanaTokenMigrationDialog from '@/modules/assets/admin/solana-token-migration/SolanaTokenMigrationDialog.vue';
 import { useSolanaTokenMigrationStore } from '@/modules/assets/admin/solana-token-migration/use-solana-token-migration-store';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 
 definePage({
@@ -99,60 +98,59 @@ function handleMergeCompleted({ sourceIdentifier }: { sourceIdentifier: string; 
     <template #title>
       <AssetManagerMoreTitle />
     </template>
-    <TableFrame>
-      <RuiDataTable
-        dense
-        :rows="rows"
-        :cols="cols"
-        :pagination="{
-          limit: 10,
-          page: 1,
-          total: rows.length,
-        }"
-        row-attr="id"
-      >
-        <template #item.identifier="{ row }">
-          <AssetDetails
-            :asset="row.identifier"
-            :display="{ dense: true }"
-          />
-        </template>
-        <template #item.actions="{ row }">
-          <div class="flex items-center justify-end gap-2">
-            <RuiButton
-              size="sm"
-              variant="text"
-              color="primary"
-              data-testid="solana-token-merge"
-              @click="openMergeDialog(row.identifier)"
-            >
-              <template #prepend>
-                <RuiIcon
-                  name="lu-combine"
-                  size="16"
-                />
-              </template>
-              {{ t('asset_management.merge_assets') }}
-            </RuiButton>
-            <RuiButton
-              size="sm"
-              variant="outlined"
-              color="primary"
-              data-testid="solana-token-migrate"
-              @click="openMigrationDialog(row.identifier)"
-            >
-              {{ t('asset_management.solana_token_migration.migrate_button') }}
-              <template #append>
-                <RuiIcon
-                  name="lu-arrow-right"
-                  size="16"
-                />
-              </template>
-            </RuiButton>
-          </div>
-        </template>
-      </RuiDataTable>
-    </TableFrame>
+    <RuiDataTable
+      dense
+      outlined
+      :rows="rows"
+      :cols="cols"
+      :pagination="{
+        limit: 10,
+        page: 1,
+        total: rows.length,
+      }"
+      row-attr="id"
+    >
+      <template #item.identifier="{ row }">
+        <AssetDetails
+          :asset="row.identifier"
+          :display="{ dense: true }"
+        />
+      </template>
+      <template #item.actions="{ row }">
+        <div class="flex items-center justify-end gap-2">
+          <RuiButton
+            size="sm"
+            variant="text"
+            color="primary"
+            data-testid="solana-token-merge"
+            @click="openMergeDialog(row.identifier)"
+          >
+            <template #prepend>
+              <RuiIcon
+                name="lu-combine"
+                size="16"
+              />
+            </template>
+            {{ t('asset_management.merge_assets') }}
+          </RuiButton>
+          <RuiButton
+            size="sm"
+            variant="outlined"
+            color="primary"
+            data-testid="solana-token-migrate"
+            @click="openMigrationDialog(row.identifier)"
+          >
+            {{ t('asset_management.solana_token_migration.migrate_button') }}
+            <template #append>
+              <RuiIcon
+                name="lu-arrow-right"
+                size="16"
+              />
+            </template>
+          </RuiButton>
+        </div>
+      </template>
+    </RuiDataTable>
 
     <SolanaTokenMigrationDialog
       v-model="migrationData"

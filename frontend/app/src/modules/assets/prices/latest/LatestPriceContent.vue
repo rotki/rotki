@@ -9,7 +9,6 @@ import LatestPriceFormDialog from '@/modules/assets/prices/latest/LatestPriceFor
 import LatestPriceTable from '@/modules/assets/prices/latest/LatestPriceTable.vue';
 import { useLatestPrices } from '@/modules/assets/prices/use-latest-price-manager';
 import { type PriceAddLink, usePriceAddLink } from '@/modules/assets/prices/use-price-add-link';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useCommonTableProps } from '@/modules/core/table/use-common-table-props';
 import HintMenuIcon from '@/modules/shell/components/HintMenuIcon.vue';
 import AssetSelect from '@/modules/shell/components/inputs/AssetSelect.vue';
@@ -80,7 +79,14 @@ onMounted(async () => {
       </RuiButton>
     </template>
 
-    <TableFrame>
+    <LatestPriceTable
+      :rows="items"
+      :loading="loading || refreshing"
+      :disabled="loading"
+      :empty-state="emptyState"
+      @delete="deletePrice($event)"
+      @edit="edit($event)"
+    >
       <template #toolbar>
         <HintMenuIcon>
           {{ t('price_management.latest.hint') }}
@@ -98,15 +104,7 @@ onMounted(async () => {
           data-testid="latest-price-filter-from"
         />
       </template>
-      <LatestPriceTable
-        :rows="items"
-        :loading="loading || refreshing"
-        :disabled="loading"
-        :empty-state="emptyState"
-        @delete="deletePrice($event)"
-        @edit="edit($event)"
-      />
-    </TableFrame>
+    </LatestPriceTable>
 
     <LatestPriceFormDialog
       v-model:open="openDialog"

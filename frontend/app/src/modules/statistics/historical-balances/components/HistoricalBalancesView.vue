@@ -4,7 +4,6 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 import HistoricalBalancesAsOf from '@/modules/statistics/historical-balances/components/HistoricalBalancesAsOf.vue';
@@ -209,7 +208,12 @@ async function reload(): Promise<void> {
         </div>
       </div>
 
-      <TableFrame v-if="!error">
+      <HistoricalBalancesTable
+        v-if="!error"
+        :rows="rows"
+        :loading="loading"
+        :filtered="filtered"
+      >
         <template #toolbar>
           <HistoricalBalancesFilters
             v-model:locations="modelLocations"
@@ -221,12 +225,7 @@ async function reload(): Promise<void> {
             :account-options="accounts"
           />
         </template>
-        <HistoricalBalancesTable
-          :rows="rows"
-          :loading="loading"
-          :filtered="filtered"
-        />
-      </TableFrame>
+      </HistoricalBalancesTable>
     </div>
   </TablePageLayout>
 </template>

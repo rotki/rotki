@@ -6,7 +6,6 @@ import { useI18n } from 'vue-i18n';
 import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
 import { NoteLocation } from '@/modules/core/common/notes';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import SnapshotImportDialog from '@/modules/dashboard/SnapshotImportDialog.vue';
 import SnapshotListFilter from '@/modules/dashboard/snapshots/components/SnapshotListFilter.vue';
 import SnapshotListTable from '@/modules/dashboard/snapshots/components/SnapshotListTable.vue';
@@ -135,24 +134,22 @@ async function confirmTakeSnapshot(): Promise<void> {
       data-testid="snapshot-delete-error"
     />
 
-    <TableFrame>
+    <SnapshotListTable
+      v-model:pagination="modelPagination"
+      :rows="rows"
+      :loading="loading"
+      :empty-description="emptyDescription"
+      :exporting="exporting"
+      @open="open($event)"
+      @export="exportSnapshot($event)"
+      @delete="deleteSnapshotAt($event)"
+    >
       <template #toolbar>
         <SnapshotListFilter
           v-model="modelFilters"
           class="flex-1 min-w-64"
         />
       </template>
-
-      <SnapshotListTable
-        v-model:pagination="modelPagination"
-        :rows="rows"
-        :loading="loading"
-        :empty-description="emptyDescription"
-        :exporting="exporting"
-        @open="open($event)"
-        @export="exportSnapshot($event)"
-        @delete="deleteSnapshotAt($event)"
-      />
-    </TableFrame>
+    </SnapshotListTable>
   </TablePageLayout>
 </template>

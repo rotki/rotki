@@ -7,7 +7,6 @@ import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display
 import LatestPriceFormDialog from '@/modules/assets/prices/latest/LatestPriceFormDialog.vue';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import NftDetails from '@/modules/balances/nft/NftDetails.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import SuccessDisplay from '@/modules/shell/components/display/SuccessDisplay.vue';
 import RowActions from '@/modules/shell/components/RowActions.vue';
@@ -76,7 +75,21 @@ watch(sectionLoading, async (isLoading, wasLoading) => {
       />
     </template>
 
-    <TableFrame data-testid="nft-balances">
+    <RuiDataTable
+      v-model:sort.external="sort"
+      v-model:pagination.external="pagination"
+      :model-value="selectionMode ? modelSelected : undefined"
+      row-attr="id"
+      dense
+      outlined
+      class="bg-rui-surface"
+      :cols="cols"
+      :empty="emptyState"
+      :rows="data"
+      :loading="dataLoading"
+      data-testid="nft-balances"
+      @update:model-value="modelSelected = $event ?? []"
+    >
       <template #toolbar>
         <NonFungibleBalancesFilter
           v-model:selected="modelSelected"
@@ -85,88 +98,74 @@ watch(sectionLoading, async (isLoading, wasLoading) => {
           @mass-ignore="massIgnore($event)"
         />
       </template>
-      <RuiDataTable
-        v-model:sort.external="sort"
-        v-model:pagination.external="pagination"
-        :model-value="selectionMode ? modelSelected : undefined"
-        row-attr="id"
-        dense
-        class="bg-rui-surface"
-        :cols="cols"
-        :empty="emptyState"
-        :rows="data"
-        :loading="dataLoading"
-        @update:model-value="modelSelected = $event ?? []"
+      <template #item.name="{ row }">
+        <NftDetails :identifier="row.id" />
+      </template>
+      <template #item.ignored="{ row }">
+        <div class="flex justify-center">
+          <RuiSwitch
+            color="primary"
+            details="hidden"
+            :model-value="useIsAssetIgnored(row.id).value"
+            @update:model-value="toggleIgnoreAsset(row)"
+          />
+        </div>
+      </template>
+      <template #item.priceInAsset="{ row }">
+        <AssetAmountDisplay
+          v-if="row.priceAsset !== currencySymbol"
+          :amount="row.priceInAsset"
+          :asset="row.priceAsset"
+        />
+        <span v-else>-</span>
+      </template>
+      <template #item.price="{ row }">
+        <FiatDisplay
+          :value="row.price"
+          no-scramble
+        />
+      </template>
+      <template #item.actions="{ row }">
+        <RowActions
+          :delete-tooltip="t('assets.custom_price.delete.tooltip')"
+          :edit-tooltip="t('assets.custom_price.edit.tooltip')"
+          :delete-disabled="!row.manuallyInput"
+          :delete-confirm="deleteConfirm(row)"
+          @delete-click="deletePrice(row)"
+          @edit-click="setPriceForm(row)"
+        />
+      </template>
+      <template #item.manuallyInput="{ row }">
+        <SuccessDisplay
+          v-if="row.manuallyInput"
+          class="mx-auto"
+          success
+        />
+        <div v-else />
+      </template>
+      <template
+        v-if="data.length > 0"
+        #body.append
       >
-        <template #item.name="{ row }">
-          <NftDetails :identifier="row.id" />
-        </template>
-        <template #item.ignored="{ row }">
-          <div class="flex justify-center">
-            <RuiSwitch
-              color="primary"
-              details="hidden"
-              :model-value="useIsAssetIgnored(row.id).value"
-              @update:model-value="toggleIgnoreAsset(row)"
-            />
-          </div>
-        </template>
-        <template #item.priceInAsset="{ row }">
-          <AssetAmountDisplay
-            v-if="row.priceAsset !== currencySymbol"
-            :amount="row.priceInAsset"
-            :asset="row.priceAsset"
-          />
-          <span v-else>-</span>
-        </template>
-        <template #item.price="{ row }">
+        <RowAppend
+          v-if="totalValue"
+          :label-colspan="selectionMode ? 4 : 3"
+          :label="t('common.total')"
+          :right-patch-colspan="2"
+        >
           <FiatDisplay
-            :value="row.price"
-            no-scramble
+            class="font-bold"
+            :value="totalValue"
           />
-        </template>
-        <template #item.actions="{ row }">
-          <RowActions
-            :delete-tooltip="t('assets.custom_price.delete.tooltip')"
-            :edit-tooltip="t('assets.custom_price.edit.tooltip')"
-            :delete-disabled="!row.manuallyInput"
-            :delete-confirm="deleteConfirm(row)"
-            @delete-click="deletePrice(row)"
-            @edit-click="setPriceForm(row)"
-          />
-        </template>
-        <template #item.manuallyInput="{ row }">
-          <SuccessDisplay
-            v-if="row.manuallyInput"
-            class="mx-auto"
-            success
-          />
-          <div v-else />
-        </template>
-        <template
-          v-if="data.length > 0"
-          #body.append
-        >
-          <RowAppend
-            v-if="totalValue"
-            :label-colspan="selectionMode ? 4 : 3"
-            :label="t('common.total')"
-            :right-patch-colspan="2"
-          >
-            <FiatDisplay
-              class="font-bold"
-              :value="totalValue"
-            />
-          </RowAppend>
-        </template>
-        <template
-          v-if="!error"
-          #no-data
-        >
-          <NonFungibleBalancesEmptyNotice v-model:ignored-assets-handling="modelIgnoredAssetsHandling" />
-        </template>
-      </RuiDataTable>
-    </TableFrame>
+        </RowAppend>
+      </template>
+      <template
+        v-if="!error"
+        #no-data
+      >
+        <NonFungibleBalancesEmptyNotice v-model:ignored-assets-handling="modelIgnoredAssetsHandling" />
+      </template>
+    </RuiDataTable>
 
     <LatestPriceFormDialog
       v-model:open="modelOpenPriceDialog"

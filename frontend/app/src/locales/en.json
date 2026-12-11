@@ -7224,9 +7224,128 @@
     }
   },
   "rui": {
+    "auto_complete": {
+      "chip_selected": "{text}, press Backspace to remove"
+    },
+    "avatar_group": {
+      "more": "+{count} more"
+    },
+    "calendar": {
+      "next": "Next",
+      "next_month": "Next month",
+      "previous": "Previous",
+      "previous_month": "Previous month"
+    },
+    "category_picker": {
+      "all": "All",
+      "empty": "No results",
+      "search": "Search"
+    },
+    "chip": {
+      "remove": "Remove"
+    },
+    "color_picker": {
+      "blue": "Blue",
+      "click_to_copy": "Click to copy",
+      "copied": "COPIED!",
+      "green": "Green",
+      "hex": "Hex",
+      "hex_color": "Hex color",
+      "hue": "Hue",
+      "label": "Color picker",
+      "red": "Red",
+      "rgb": "RGB",
+      "saturation": "Color saturation and brightness",
+      "saturation_value": "Saturation {saturation}%, Brightness {brightness}%"
+    },
+    "data_table": {
+      "copy_group": "Copy group",
+      "details": "Details",
+      "empty": "No item found",
+      "expand_group": "Expand group",
+      "expand_row": "Expand row",
+      "select_all": "Select all rows",
+      "select_row": "Select row",
+      "sort": "Sort",
+      "sort_count": "{count} sorts",
+      "ungroup": "Ungroup"
+    },
+    "date_time_picker": {
+      "clear": "Clear",
+      "clear_value": "Clear the date",
+      "close_calendar": "Close the calendar",
+      "date_after_max": "Date cannot be after {date}",
+      "date_before_min": "Date cannot be before {date}",
+      "date_in_future": "The selected date cannot be in the future",
+      "label": "Pick a date",
+      "now": "Now",
+      "open_calendar": "Open the calendar",
+      "paste_unreadable": "Could not read a date from the pasted text",
+      "today": "Today"
+    },
+    "field": {
+      "clear": "Clear"
+    },
     "file_upload": {
+      "click_to_upload": "click to upload",
+      "drop_prefix": "Drag and drop or",
+      "remove": "Remove {name}",
+      "replace": "replace file",
+      "too_large": "{name} exceeds the maximum size of {size}",
       "too_many": "Only one file must be selected",
       "wrong_type": "Only {accept} files are allowed"
+    },
+    "footer_stepper": {
+      "back": "Back",
+      "label": "Step navigation",
+      "next": "Next",
+      "previous": "Previous",
+      "step": "Step {step}"
+    },
+    "progress": {
+      "label": "Loading"
+    },
+    "revealable_text_field": {
+      "hide": "Hide password",
+      "show": "Show password"
+    },
+    "select": {
+      "label": "Select",
+      "no_data": "No data available"
+    },
+    "stepper": {
+      "label": "Progress steps"
+    },
+    "table_pagination": {
+      "first_page": "First page",
+      "last_page": "Last page",
+      "next_page": "Next page",
+      "of_total": "of {total}",
+      "page": "Page",
+      "previous_page": "Previous page",
+      "rows_per_page": "Rows per page:",
+      "zero_of_zero": "0 of 0"
+    },
+    "tabs": {
+      "scroll_back": "Scroll tabs back",
+      "scroll_forward": "Scroll tabs forward"
+    },
+    "time_picker": {
+      "am": "AM",
+      "hours": "{value} hours",
+      "label": "Time picker",
+      "milliseconds": "{value} milliseconds",
+      "minutes": "{value} minutes",
+      "pm": "PM",
+      "seconds": "{value} seconds",
+      "select_hour": "Select hour",
+      "select_millisecond": "Select millisecond",
+      "select_minute": "Select minute",
+      "select_second": "Select second",
+      "toggle_period": "Toggle AM/PM"
+    },
+    "timezone_select": {
+      "label": "Timezone"
     }
   },
   "settings": {
