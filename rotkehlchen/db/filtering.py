@@ -5,11 +5,14 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Self, TypeVar
 
+from eth_utils import is_checksum_address
+
 from rotkehlchen.accounting.types import SchemaEventType
 from rotkehlchen.api.v1.types import IncludeExcludeFilterData
 from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
 from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
 from rotkehlchen.chain.solana.rpc import Signature
+from rotkehlchen.chain.solana.validation import is_valid_solana_address
 from rotkehlchen.db.constants import (
     CHAIN_EVENT_FIELDS,
     ETH_STAKING_EVENT_FIELDS,
@@ -938,6 +941,22 @@ class HistoryEventStateMarkersJoinsFilter(DBFilter):
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+class DBChainEventAddressExistsFilter(DBFilter):
+    """Matches history events whose ``chain_events_info.address`` is in ``addresses``."""
+    addresses: list[str]
+
+    def prepare(self) -> tuple[list[str], list[Any]]:
+        if len(self.addresses) == 0:
+            return ['1 = 0'], []
+        placeholders = ','.join('?' * len(self.addresses))
+        return [(
+            'EXISTS (SELECT 1 FROM chain_events_info '
+            'WHERE chain_events_info.identifier = history_events_identifier '
+            f'AND chain_events_info.address IN ({placeholders}))'
+        )], list(self.addresses)
+
+
+@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
 class DBUntrackedWithdrawalsFilter(DBFilter):
     """Excludes eth withdrawal events whose withdrawal address is not a tracked ETH account.
 
@@ -1254,6 +1273,46 @@ class HistoryEventFilterQuery(HistoryBaseEntryFilterQuery):
     @staticmethod
     def get_columns() -> str:
         return HISTORY_BASE_ENTRY_FIELDS
+
+
+def make_location_label_with_chain_address_filter(labels: list[str]) -> DBFilter:
+    """Build a filter matching ``location_label``, plus ``chain_events_info.address`` for any
+    EVM or Solana address in ``labels``.
+
+    Used by the history events API so filtering by a chain address returns both on-chain events
+    (matching either ``location_label`` or ``chain_events_info.address``) and non-chain events
+    whose ``location_label`` is that address (such as Hyperliquid Core events), without altering
+    strict ``location_label`` semantics for internal ``HistoryEventFilterQuery`` callers.
+    """
+    chain_addresses = [
+        label for label in labels
+        if isinstance(label, str) and (
+            is_checksum_address(label) or is_valid_solana_address(label)
+        )
+    ]
+    if len(chain_addresses) == 0:
+        return DBMultiStringFilter(
+            and_op=True,
+            column='location_label',
+            values=labels,
+            operator='IN',
+        )
+
+    return DBNestedFilter(
+        and_op=False,
+        filters=[
+            DBMultiStringFilter(
+                and_op=True,
+                column='location_label',
+                values=labels,
+                operator='IN',
+            ),
+            DBChainEventAddressExistsFilter(
+                and_op=True,
+                addresses=chain_addresses,
+            ),
+        ],
+    )
 
 
 class AssetMovementMatchFilterQuery(HistoryEventFilterQuery):

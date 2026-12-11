@@ -33,6 +33,7 @@ from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
@@ -53,6 +54,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_COINBASE,
     LOCATION_ETHEREUM,
     LOCATION_EXTERNAL,
+    LOCATION_HYPERLIQUID,
     LOCATION_KRAKEN,
 )
 from rotkehlchen.tests.utils.accounting import toggle_ignore_an_asset
@@ -819,6 +821,80 @@ def test_get_events_with_location_labels_filter(rotkehlchen_api_server: APIServe
     result = assert_proper_sync_response_with_result(response)
     assert result['entries_found'] == 1
     assert result['entries'][0]['entry']['group_identifier'] == group_identifier
+
+
+def test_get_hyperliquid_core_events_with_location_labels_filter(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Filtering by location='hyperliquid' and an EVM address location_label must return
+    HyperCore non-EVM events (AssetMovement, SwapEvent, HistoryEvent) alongside HyperEVM events.
+    """
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    address = string_to_evm_address('0xDeEB02ADA5B089F851f2A1C0301d46631514D312')
+    arb_usdc = Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831')
+
+    with rotki.data.db.conn.write_ctx() as cursor:
+        rotki.data.db.add_asset_identifiers(
+            write_cursor=cursor,
+            asset_identifiers=[arb_usdc.identifier],
+        )
+        DBHistoryEvents(rotki.data.db).add_history_events(
+            write_cursor=cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1758026455193),
+                    asset=arb_usdc,
+                    amount=FVal('168.48'),
+                    unique_id='hl-deposit-filter-test',
+                    location_label=address,
+                ),
+                SwapEvent(
+                    group_identifier='hl-trade-filter-test',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758027310482),
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=arb_usdc,
+                    amount=FVal('80.52352'),
+                    location_label=address,
+                ),
+            ],
+        )
+
+    response = requests.post(
+        api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+        json={'location': LOCATION_HYPERLIQUID, 'location_labels': [address]},
+    )
+    result = assert_proper_sync_response_with_result(response)
+    assert result['entries_found'] == 2
+    assert {entry['entry']['group_identifier'] for entry in result['entries']} == {
+        create_group_identifier_from_unique_id(LOCATION_HYPERLIQUID, 'hl-deposit-filter-test'),
+        'hl-trade-filter-test',
+    }
+
+    # Verify DBChainEventAddressExistsFilter works with both grouped queries and asset-only queries
+    grouped_response = requests.post(
+        api_url_for(rotkehlchen_api_server, 'historyeventresource'),
+        json={
+            'location': LOCATION_HYPERLIQUID,
+            'location_labels': [address],
+            'aggregate_by_group_ids': True,
+        },
+    )
+    grouped_result = assert_proper_sync_response_with_result(grouped_response)
+    assert grouped_result['entries_found'] == 2
+
+    with rotki.data.db.conn.read_ctx() as cursor:
+        assets = DBHistoryEvents(rotki.data.db).get_entries_assets_history_events(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(
+                location=LOCATION_HYPERLIQUID,
+                location_labels=[address],
+            ),
+        )
+    assert assets == [arb_usdc]
 
 
 @pytest.mark.parametrize('added_exchanges', [(LOCATION_KRAKEN,)])

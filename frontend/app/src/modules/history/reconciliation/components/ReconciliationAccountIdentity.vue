@@ -6,8 +6,9 @@ import { useLocations } from '@/modules/core/common/use-locations';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import HashLink from '@/modules/shell/components/HashLink.vue';
 
-const { compact = false, location, locationLabel = null } = defineProps<{
+const { compact = false, isExchange = false, location, locationLabel = null } = defineProps<{
   compact?: boolean;
+  isExchange?: boolean;
   location: string;
   locationLabel?: string | null;
 }>();
@@ -44,7 +45,8 @@ const locationName = computed<string>(() => get(locationData)?.name ?? location)
   <span
     v-else
     class="text-rui-text-secondary"
+    data-testid="reconciliation-account-fallback-label"
   >
-    {{ t('data_issues.reconciliation.no_account_label') }}
+    {{ isExchange ? t('data_issues.reconciliation.no_exchange_label') : t('data_issues.reconciliation.no_account_label') }}
   </span>
 </template>

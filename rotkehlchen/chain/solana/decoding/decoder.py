@@ -1,4 +1,6 @@
+import json
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +19,7 @@ from rotkehlchen.chain.solana.types import (
     SolanaTransaction,
 )
 from rotkehlchen.chain.solana.utils import deserialize_token_account, lamports_to_sol
-from rotkehlchen.constants.assets import A_SOL
+from rotkehlchen.constants.assets import A_SOL, A_WSOL
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.filtering import (
@@ -42,11 +44,13 @@ from rotkehlchen.utils.misc import bytes_to_solana_address
 from .constants import (
     NATIVE_TRANSFER_DISCRIMINATOR,
     SPL_TOKEN_BURN_DISCRIMINATOR,
+    SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR,
     SPL_TOKEN_INITIALIZE_ACCOUNT2_DISCRIMINATOR,
     SPL_TOKEN_INITIALIZE_ACCOUNT3_DISCRIMINATOR,
     SPL_TOKEN_INITIALIZE_ACCOUNT_DISCRIMINATOR,
     SPL_TOKEN_MINT_TO_DISCRIMINATOR,
     SPL_TOKEN_PROGRAM,
+    SPL_TOKEN_SYNC_NATIVE_DISCRIMINATOR,
     SPL_TOKEN_TRANSFER_CHECKED_DISCRIMINATORS,
     SPL_TOKEN_TRANSFER_DISCRIMINATOR,
     SYSTEM_PROGRAM,
@@ -563,6 +567,16 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                 ata_address, owner_address, mint_address = account_initialization_result
                 token_accounts_with_owners[ata_address] = (owner_address, mint_address)
             else:
+                if (
+                    instruction.program_id == SPL_TOKEN_PROGRAM and
+                    len(instruction.accounts) > 0 and (
+                        instruction.data == SPL_TOKEN_SYNC_NATIVE_DISCRIMINATOR or (
+                            instruction.data == SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR and
+                            len(instruction.accounts) >= 3
+                        )
+                    )
+                ):
+                    token_account_list.append(instruction.accounts[0])
                 undecoded_instructions.append(instruction)
 
         try:
@@ -664,6 +678,12 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                 if decoding_output.process_swaps:
                     process_swaps = True
 
+        events = self._reconcile_wsol_wrapping(
+            transaction=transaction,
+            events=events,
+            ata_data=ata_data,
+        )
+
         # the events list may not be properly ordered after decoding
         events = sorted(events, key=lambda x: x.sequence_index, reverse=False)
         if process_swaps:
@@ -676,6 +696,206 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
             write_buffer=write_buffer,
         )
         return events, refresh_balances, (reload_decoders if len(reload_decoders) > 0 else None)
+
+    def _get_pre_wsol_balances(
+            self,
+            transaction: SolanaTransaction,
+    ) -> dict[SolanaAddress, int]:
+        """Return pre-transaction WSOL ATA lamport balances for `transaction`.
+
+        Uses in-memory RPC metadata when present, then the DB dynamic cache, and falls back to
+        fetching the transaction once from RPC for legacy DB rows saved without cached balances.
+
+        May raise:
+        - RemoteError
+        - DeserializationError
+        """
+        if transaction.pre_wsol_balances is not None:
+            return transaction.pre_wsol_balances
+
+        sig_str = str(transaction.signature)
+        with self.database.conn.read_ctx() as cursor:
+            if (cached := self.database.get_dynamic_cache(
+                cursor=cursor,
+                name=DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES,
+                signature=sig_str,
+            )) is not None:
+                return cached
+
+        fetched_tx, _ = self.node_inquirer.get_transaction_for_signature(transaction.signature)
+        pre_balances = fetched_tx.pre_wsol_balances or {}
+        with self.database.conn.write_ctx() as write_cursor:
+            write_cursor.execute(
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)',
+                (
+                    DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES.get_db_key(signature=sig_str),
+                    json.dumps(pre_balances),
+                ),
+            )
+        return pre_balances
+
+    def _reconcile_wsol_wrapping(
+            self,
+            transaction: SolanaTransaction,
+            events: list[SolanaEvent],
+            ata_data: dict[SolanaAddress, tuple[SolanaAddress, SolanaAddress]],
+    ) -> list[SolanaEvent]:
+        """Represent on-chain WSOL wrap (SyncNative) and unwrap (CloseAccount) operations.
+
+        Preserves the actual on-chain WSOL transfers without rewriting them to native SOL and
+        adds the missing wrap/unwrap legs:
+        - ``SyncNative`` on a tracked WSOL ATA with native SOL funding transfers converts each
+          funding transfer into ``DEPOSIT / DEPOSIT_FOR_WRAPPED`` (SOL) followed immediately by
+          ``RECEIVE / RECEIVE_WRAPPED`` (WSOL).
+        - ``CloseAccount`` on a tracked WSOL ATA returning lamports to its owner unwraps the
+          remaining WSOL balance (``opening + funded + received - spent > 0``) via
+          ``SPEND / RETURN_WRAPPED`` (WSOL) followed by ``WITHDRAWAL / REDEEM_WRAPPED`` (SOL).
+        """
+        sync_native_atas: set[SolanaAddress] = set()
+        closed_wsol_atas: set[SolanaAddress] = set()
+        initialized_wsol_atas: set[SolanaAddress] = set()
+        for instruction in transaction.instructions:
+            if instruction.program_id != SPL_TOKEN_PROGRAM or len(instruction.accounts) == 0:
+                continue
+
+            ata_address = instruction.accounts[0]
+            if (
+                (owner_mint := ata_data.get(ata_address)) is None or
+                not self.base.is_tracked(owner_mint[0]) or
+                owner_mint[1] not in A_WSOL.identifier
+            ):
+                continue
+
+            if instruction.data == SPL_TOKEN_SYNC_NATIVE_DISCRIMINATOR:
+                sync_native_atas.add(ata_address)
+            elif (
+                instruction.data == SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR and
+                len(instruction.accounts) >= 3 and
+                instruction.accounts[1] == owner_mint[0]
+            ):
+                closed_wsol_atas.add(ata_address)
+            elif instruction.data[:1] in (
+                SPL_TOKEN_INITIALIZE_ACCOUNT_DISCRIMINATOR,
+                SPL_TOKEN_INITIALIZE_ACCOUNT2_DISCRIMINATOR,
+                SPL_TOKEN_INITIALIZE_ACCOUNT3_DISCRIMINATOR,
+            ):
+                initialized_wsol_atas.add(ata_address)
+
+        wsol_atas = sync_native_atas | closed_wsol_atas
+        if len(wsol_atas) == 0:
+            return events
+
+        pre_wsol_balances: dict[SolanaAddress, int] = (
+            self._get_pre_wsol_balances(transaction)
+            if any(ata not in initialized_wsol_atas for ata in closed_wsol_atas)
+            else {}
+        )
+
+        # Sort by sequence_index first so inserting wrap/unwrap legs preserves chronological order.
+        events = sorted(events, key=lambda x: x.sequence_index)
+        inserted_after: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
+        trailing_events: list[SolanaEvent] = []
+        for wsol_ata in wsol_atas:
+            owner = ata_data[wsol_ata][0]
+            sol_fundings: list[tuple[int, SolanaEvent]] = []
+            total_wsol_received = ZERO
+            total_wsol_spent = ZERO
+            last_ata_event_idx: int | None = None
+            for idx, event in enumerate(events):
+                if event.location_label != owner:
+                    continue
+
+                if (
+                    event.counterparty is None and
+                    event.event_subtype == HistoryEventSubType.NONE and
+                    event.asset == A_SOL and
+                    event.event_type == HistoryEventType.SPEND and
+                    event.address == wsol_ata
+                ):
+                    sol_fundings.append((idx, event))
+                    last_ata_event_idx = idx
+                elif (
+                    event.asset == A_WSOL and
+                    (ix := self.base.event_instructions.get(event)) is not None and
+                    wsol_ata in ix.accounts
+                ):
+                    if event.event_type == HistoryEventType.SPEND:
+                        total_wsol_spent += event.amount
+                        last_ata_event_idx = idx
+                    elif event.event_type == HistoryEventType.RECEIVE:
+                        total_wsol_received += event.amount
+                        last_ata_event_idx = idx
+
+            total_wsol_funded = ZERO
+            if wsol_ata in sync_native_atas and len(sol_fundings) > 0:
+                for funding_idx, event in sol_fundings:
+                    total_wsol_funded += event.amount
+                    event.event_type = HistoryEventType.DEPOSIT
+                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+                    event.notes = f'Wrap {event.amount} SOL into WSOL'
+                    inserted_after[funding_idx].append(self.base.make_event_next_index(
+                        tx_ref=transaction.signature,
+                        timestamp=transaction.block_time,
+                        event_type=HistoryEventType.RECEIVE,
+                        event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                        asset=A_WSOL,
+                        amount=event.amount,
+                        location_label=owner,
+                        address=wsol_ata,
+                        notes=f'Receive {event.amount} WSOL from wrapping SOL',
+                    ))
+
+            opening_wsol = (
+                ZERO if wsol_ata in initialized_wsol_atas
+                else lamports_to_sol(pre_wsol_balances.get(wsol_ata, 0))
+            )
+            if (
+                wsol_ata in closed_wsol_atas and
+                (unwrapped_amount := opening_wsol + total_wsol_funded + total_wsol_received - total_wsol_spent) > ZERO  # noqa: E501
+            ):
+                unwrap_pair = [
+                    self.base.make_event_next_index(
+                        tx_ref=transaction.signature,
+                        timestamp=transaction.block_time,
+                        event_type=HistoryEventType.SPEND,
+                        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                        asset=A_WSOL,
+                        amount=unwrapped_amount,
+                        location_label=owner,
+                        address=wsol_ata,
+                        notes=f'Unwrap {unwrapped_amount} WSOL into SOL',
+                    ),
+                    self.base.make_event_next_index(
+                        tx_ref=transaction.signature,
+                        timestamp=transaction.block_time,
+                        event_type=HistoryEventType.WITHDRAWAL,
+                        event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+                        asset=A_SOL,
+                        amount=unwrapped_amount,
+                        location_label=owner,
+                        address=wsol_ata,
+                        notes=f'Receive {unwrapped_amount} SOL from unwrapping WSOL',
+                    ),
+                ]
+                if last_ata_event_idx is not None:
+                    inserted_after[last_ata_event_idx].extend(unwrap_pair)
+                else:
+                    trailing_events.extend(unwrap_pair)
+
+        if len(inserted_after) == 0 and len(trailing_events) == 0:
+            return events
+
+        reconciled: list[SolanaEvent] = []
+        for idx, event in enumerate(events):
+            reconciled.append(event)
+            if (added := inserted_after.get(idx)) is not None:
+                reconciled.extend(added)
+        reconciled.extend(trailing_events)
+
+        for seq_idx, event in enumerate(reconciled):
+            event.sequence_index = seq_idx
+
+        return reconciled
 
     def _create_swap_event(
             self,

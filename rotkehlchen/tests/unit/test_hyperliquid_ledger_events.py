@@ -17,10 +17,17 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.externalapis.hyperliquid import HyperliquidAPI
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
+from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_HYPERLIQUID
+from rotkehlchen.tasks.historical_balances import (
+    HYPERCORE_BUCKET_PROTOCOL,
+    process_historical_balances,
+)
 from rotkehlchen.tests.utils.hyperliquid import query_history_events
-from rotkehlchen.types import Timestamp
+from rotkehlchen.types import EventMetricKey, Timestamp, TimestampMS
+from rotkehlchen.user_messages import MessagesAggregator
 
 if TYPE_CHECKING:
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
@@ -169,6 +176,8 @@ def test_send_between_two_tracked_accounts_is_a_transfer_that_keeps_the_fee(glob
     ]
     assert sent[0].notes == f'Hyperliquid spot send to {RECIPIENT}'
     assert received[0].notes == f'Hyperliquid spot send from {SENDER}'
+    assert sent[0].extra_data == {'hypercore_ledger_type': 'send', 'transfer_direction': 'out'}
+    assert received[0].extra_data == {'hypercore_ledger_type': 'send', 'transfer_direction': 'in'}
 
 
 def test_send_to_an_untracked_account_stays_a_spend(globaldb) -> None:
@@ -226,3 +235,120 @@ def test_send_between_two_tracked_accounts_is_saved_for_both(database) -> None:
             (SENDER, 'spend', 'fee'),
             (RECIPIENT, 'receive', 'none'),
         ]
+
+
+def test_hypercore_real_ledger_transfers_and_historical_balances(database) -> None:
+    """End-to-end HyperCore ledger flow through HyperliquidAPI -> DB -> historical balances:
+
+    1. SENDER deposits 100 USDC to HyperCore (`deposit`).
+    2. SENDER moves 50 USDC Perp->Spot (`accountClassTransfer`): same-account no-op.
+    3. SENDER sends 20 USDC to tracked RECIPIENT (`send` with 1 USDC fee): SENDER debited
+       20 + 1 fee, RECIPIENT credited 20.
+    4. SENDER sends 5 USDC to self across dexes (`send` with 1 USDC fee): transfer is no-op,
+       only 1 USDC fee debited.
+    5. RECIPIENT spends 15 USDC in a HyperCore spot swap: balance goes 20 -> 5, zero issues.
+    """
+    tracked = (SENDER, RECIPIENT)
+    deposit_entry: dict[str, Any] = {
+        'time': 1792400100000,
+        'hash': '0x' + '11' * 32,
+        'delta': {'type': 'deposit', 'usdc': '100.0'},
+    }
+    account_class_entry: dict[str, Any] = {
+        'time': 1792400200000,
+        'hash': '0x' + '22' * 32,
+        'delta': {'type': 'accountClassTransfer', 'usdc': '50.0', 'toPerp': False},
+    }
+    tracked_send_entry: dict[str, Any] = {
+        'time': 1792400300000,
+        'hash': '0x' + '33' * 32,
+        'delta': {
+            **SEND_ENTRY['delta'],
+            'amount': '20.0',
+            'usdcValue': '20.0',
+            'fee': '1.0',
+        },
+    }
+    self_send_entry: dict[str, Any] = {
+        'time': 1792400400000,
+        'hash': '0x' + '44' * 32,
+        'delta': {
+            **SEND_ENTRY['delta'],
+            'destination': SEND_ENTRY['delta']['user'],
+            'amount': '5.0',
+            'usdcValue': '5.0',
+            'fee': '1.0',
+        },
+    }
+
+    sender_events = (
+        _send_events(address=SENDER, entry=deposit_entry, tracked_addresses=tracked) +
+        _send_events(address=SENDER, entry=account_class_entry, tracked_addresses=tracked) +
+        _send_events(address=SENDER, entry=tracked_send_entry, tracked_addresses=tracked) +
+        _send_events(address=SENDER, entry=self_send_entry, tracked_addresses=tracked)
+    )
+    recipient_events = _send_events(
+        address=RECIPIENT,
+        entry=tracked_send_entry,
+        tracked_addresses=tracked,
+    )
+    recipient_spot_trade = SwapEvent(
+        group_identifier='hl-recipient-spot-trade',
+        sequence_index=0,
+        timestamp=TimestampMS(1792400500000),
+        location=LOCATION_HYPERLIQUID,
+        event_subtype=HistoryEventSubType.SPEND,
+        asset=HYPERLIQUID_USDC,
+        amount=FVal('15'),
+        location_label=RECIPIENT,
+    )
+    all_events = [*sender_events, *recipient_events, recipient_spot_trade]
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(
+            write_cursor=write_cursor,
+            asset_identifiers=list({event.asset.identifier for event in all_events}),
+        )
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=all_events,
+        )
+
+    process_historical_balances(database, MessagesAggregator())
+    assert DataIssuesManager(database).list_issues() == []
+
+    with database.conn.read_ctx() as cursor:
+        sender_balances = cursor.execute(
+            'SELECT protocol, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND location_label = ? AND asset = ? '
+            'ORDER BY timestamp, sequence_index',
+            (
+                EventMetricKey.BALANCE.serialize(),
+                LOCATION_HYPERLIQUID,
+                SENDER,
+                HYPERLIQUID_USDC.identifier,
+            ),
+        ).fetchall()
+        recipient_balances = cursor.execute(
+            'SELECT protocol, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND location_label = ? AND asset = ? '
+            'ORDER BY timestamp, sequence_index',
+            (
+                EventMetricKey.BALANCE.serialize(),
+                LOCATION_HYPERLIQUID,
+                RECIPIENT,
+                HYPERLIQUID_USDC.identifier,
+            ),
+        ).fetchall()
+
+    # SENDER: 100 (deposit) -> 80 (send out) -> 79 (send fee) -> 78 (self-send fee)
+    assert sender_balances == [
+        (HYPERCORE_BUCKET_PROTOCOL, '100'),
+        (HYPERCORE_BUCKET_PROTOCOL, '80'),
+        (HYPERCORE_BUCKET_PROTOCOL, '79'),
+        (HYPERCORE_BUCKET_PROTOCOL, '78'),
+    ]
+    # RECIPIENT: 20 (send in) -> 5 (spot trade spend)
+    assert recipient_balances == [
+        (HYPERCORE_BUCKET_PROTOCOL, '20'),
+        (HYPERCORE_BUCKET_PROTOCOL, '5'),
+    ]

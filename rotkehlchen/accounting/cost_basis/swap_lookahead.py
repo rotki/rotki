@@ -70,6 +70,7 @@ def event_buckets(
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> Sequence[tuple[Bucket, EventDirection]]:
     if (
         bucket_cache is not None and
@@ -84,6 +85,7 @@ def event_buckets(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids,
+            single_exchange_labels=single_exchange_labels,
         )
     )
     if bucket_cache is not None and event.identifier is not None:
@@ -201,6 +203,7 @@ def can_start_pair(
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> TxAccountingTreatment | None:
     """Return the pairing treatment if `event` can start a paired swap or basis transfer."""
     if event.identifier is None or event.amount <= ZERO:
@@ -216,6 +219,7 @@ def can_start_pair(
             swapped_asset_ids=swapped_asset_ids,
             fiat_asset_ids=fiat_asset_ids,
             bucket_cache=bucket_cache,
+            single_exchange_labels=single_exchange_labels,
         ),
         fiat_asset_ids=fiat_asset_ids,
     )
@@ -269,12 +273,14 @@ class IgnoredAwarePairLookup:
             swapped_asset_ids: Mapping[str, str] | None = None,
             fiat_asset_ids: Mapping[str, bool] | None = None,
             bucket_cache: EventBucketsCache | None = None,
+            single_exchange_labels: Mapping[str, str] | None = None,
     ) -> None:
         self._events = events
         self._treat_eth2_as_eth = treat_eth2_as_eth
         self._swapped_asset_ids = swapped_asset_ids
         self._fiat_asset_ids = fiat_asset_ids
         self._bucket_cache = bucket_cache
+        self._single_exchange_labels = single_exchange_labels
         non_ignored_by_group: defaultdict[str, list[int]] = defaultdict(list)
         ignored_pair_by_group: defaultdict[str, list[int]] = defaultdict(list)
         ignored_fee_by_group: defaultdict[str, list[int]] = defaultdict(list)
@@ -325,6 +331,7 @@ class IgnoredAwarePairLookup:
                 swapped_asset_ids=self._swapped_asset_ids,
                 fiat_asset_ids=self._fiat_asset_ids,
                 bucket_cache=self._bucket_cache,
+                single_exchange_labels=self._single_exchange_labels,
             )
             if (
                 candidate.event_type == out_event.event_type and
@@ -438,6 +445,7 @@ def resolve_pair_lookahead(
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> PairLookahead:
     """Resolve the candidate pair index, paired event, and trailing swap fee events for `idx`."""
     total_events = len(events)
@@ -453,6 +461,7 @@ def resolve_pair_lookahead(
             swapped_asset_ids=swapped_asset_ids,
             fiat_asset_ids=fiat_asset_ids,
             bucket_cache=bucket_cache,
+            single_exchange_labels=single_exchange_labels,
         )
     ) is not None:
         if pair_lookup is not None:
@@ -475,6 +484,7 @@ def resolve_pair_lookahead(
                     swapped_asset_ids=swapped_asset_ids,
                     fiat_asset_ids=fiat_asset_ids,
                     bucket_cache=bucket_cache,
+                    single_exchange_labels=single_exchange_labels,
                 ),
                 fiat_asset_ids=fiat_asset_ids,
             )

@@ -62,6 +62,7 @@ from rotkehlchen.locations.constants import LOCATION_KRAKEN
 from rotkehlchen.tasks.historical_balances import (
     Bucket,
     _get_wallet_protocol,
+    get_single_exchange_labels,
     resolve_bucket_asset_ids,
 )
 from rotkehlchen.types import CostBasisMethod, TimestampMS
@@ -1580,6 +1581,7 @@ def _count_open_data_issues(
         return sum(issues_by_kind.values()), dict(issues_by_kind)
 
     history = DBHistoryEvents(database)
+    single_exchange_labels = get_single_exchange_labels(cursor=read_cursor, database=database)
     fallback_buckets = _BucketSet()
     for chunk, _placeholders in get_query_chunks(data=unmaterialized_event_ids):
         events = history.get_history_events_internal(
@@ -1600,6 +1602,7 @@ def _count_open_data_issues(
                 treat_eth2_as_eth=treat_eth2_as_eth,
                 swapped_asset_ids=swapped_asset_ids,
                 fiat_asset_ids=fiat_cache,
+                single_exchange_labels=single_exchange_labels,
             )
             if len(buckets_dirs) > 0:
                 for bucket, _direction in buckets_dirs:

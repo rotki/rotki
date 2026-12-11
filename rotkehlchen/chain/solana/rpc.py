@@ -217,6 +217,7 @@ class UiTokenBalance:
     account_index: int
     mint: Pubkey
     owner: Pubkey | None
+    amount: int = 0
 
 
 @dataclass(frozen=True)
@@ -334,6 +335,7 @@ def _parse_token_balance(raw_balance: dict[str, Any]) -> UiTokenBalance:
         account_index=raw_balance['accountIndex'],
         mint=Pubkey.from_string(raw_balance['mint']),
         owner=None if (owner := raw_balance.get('owner')) is None else Pubkey.from_string(owner),
+        amount=int((raw_balance.get('uiTokenAmount') or {}).get('amount', 0)),
     )
 
 

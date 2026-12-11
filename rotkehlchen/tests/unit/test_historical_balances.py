@@ -59,6 +59,7 @@ from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
+from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
     HistoryEventSubType,
@@ -67,6 +68,7 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.locations.constants import (
     LOCATION_ARBITRUM_ONE,
     LOCATION_BITCOIN,
+    LOCATION_BYBIT,
     LOCATION_ETHEREUM,
     LOCATION_HYPERLIQUID,
     LOCATION_KRAKEN,
@@ -946,6 +948,443 @@ def test_hypercore_events_are_kept_out_of_the_hyperevm_wallet_bucket(
             'ORDER BY timestamp',
             (EventMetricKey.BALANCE.serialize(),),
         ).fetchall() == [(HYPERCORE_BUCKET_PROTOCOL, '10'), (None, '3')]
+
+
+def test_hypercore_usdc_trade_after_arbitrum_deposit_and_internal_transfer(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """An Arbitrum->Hyperliquid deposit followed by a Perp->Spot internal transfer and a
+    HyperCore USDC->HYPE spot trade must not debit bucket_hypercore on the internal transfer
+    or trigger a negative balance on the trade.
+    """
+    arb_usdc = Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831')
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(
+            write_cursor=write_cursor,
+            asset_identifiers=[arb_usdc.identifier, A_HYPE.identifier],
+        )
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                EvmEvent(  # Initial Arbitrum USDC balance
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758026000000),
+                    location=LOCATION_ARBITRUM_ONE,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=arb_usdc,
+                    amount=FVal('200'),
+                    location_label=TEST_ADDR1,
+                ),
+                EvmEvent(  # Arbitrum -> Hyperliquid bridge deposit
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758026452000),
+                    location=LOCATION_ARBITRUM_ONE,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.BRIDGE,
+                    asset=arb_usdc,
+                    amount=FVal('168.48'),
+                    location_label=TEST_ADDR1,
+                    counterparty='hyperliquid',
+                ),
+                AssetMovement(  # HyperCore deposit AssetMovement
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1758026455193),
+                    asset=arb_usdc,
+                    amount=FVal('168.48'),
+                    unique_id='hl-deposit-1',
+                    location_label=TEST_ADDR1,
+                ),
+                HistoryEvent(  # HyperCore accountClassTransfer (Perp -> Spot)
+                    group_identifier='hl-internal-transfer-1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758026500000),
+                    location=LOCATION_HYPERLIQUID,
+                    event_type=HistoryEventType.TRANSFER,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=arb_usdc,
+                    amount=FVal('168.48'),
+                    location_label=TEST_ADDR1,
+                    notes='Hyperliquid internal transfer',
+                ),
+                SwapEvent(  # HyperCore spot trade spending USDC
+                    group_identifier='hl-spot-trade-1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758027310482),
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=arb_usdc,
+                    amount=FVal('80.52352'),
+                    location_label=TEST_ADDR1,
+                ),
+                SwapEvent(  # HyperCore spot trade receiving HYPE
+                    group_identifier='hl-spot-trade-1',
+                    sequence_index=1,
+                    timestamp=TimestampMS(1758027310482),
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    asset=A_HYPE,
+                    amount=FVal('2'),
+                    location_label=TEST_ADDR1,
+                ),
+            ],
+        )
+
+    match_asset_movements(database=database)
+    process_historical_balances(database, messages_aggregator)
+
+    assert DataIssuesManager(database).list_issues() == []
+
+    with database.conn.read_ctx() as cursor:
+        hl_usdc_metrics = cursor.execute(
+            'SELECT protocol, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND location_label = ? AND asset = ? '
+            'ORDER BY timestamp, sequence_index',
+            (
+                EventMetricKey.BALANCE.serialize(),
+                LOCATION_HYPERLIQUID,
+                TEST_ADDR1,
+                arb_usdc.identifier,
+            ),
+        ).fetchall()
+    assert hl_usdc_metrics == [
+        (HYPERCORE_BUCKET_PROTOCOL, '168.48'),
+        (HYPERCORE_BUCKET_PROTOCOL, '87.95648'),
+    ]
+
+
+def test_single_exchange_null_location_label_merges_into_single_bucket(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Legacy exchange events with location_label=None must share the single exchange bucket
+    when only one account label exists for that exchange, avoiding split-bucket negative balances.
+    """
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000000000),
+                    asset=A_USDC,
+                    amount=FVal('100'),
+                    unique_id='bybit-deposit-1',
+                    location_label='Bybit 1',
+                ),
+                SwapEvent(  # Legacy trade with location_label=None
+                    group_identifier='bybit-legacy-trade-1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1700001000000),
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_USDC,
+                    amount=FVal('5.157325'),
+                    location_label=None,
+                ),
+                SwapEvent(
+                    group_identifier='bybit-legacy-trade-1',
+                    sequence_index=1,
+                    timestamp=TimestampMS(1700001000000),
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    asset=A_ETH,
+                    amount=FVal('0.0025'),
+                    location_label=None,
+                ),
+            ],
+        )
+
+    process_historical_balances(database, messages_aggregator)
+
+    assert DataIssuesManager(database).list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        bybit_usdc_metrics = cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND asset = ? '
+            'ORDER BY timestamp, sequence_index',
+            (EventMetricKey.BALANCE.serialize(), LOCATION_BYBIT, A_USDC.identifier),
+        ).fetchall()
+    assert bybit_usdc_metrics == [
+        ('Bybit 1', '100'),
+        ('Bybit 1', '94.842675'),
+    ]
+
+    # Cross-surface parity: trace_bucket must include the NULL-labeled trade in 'Bybit 1'
+    from rotkehlchen.history.data_issues.diagnostics import trace_bucket
+    trace = trace_bucket(
+        database=database,
+        bucket=Bucket(
+            location=LOCATION_BYBIT,
+            location_label='Bybit 1',
+            protocol=None,
+            asset=A_USDC.identifier,
+        ),
+        offset=0,
+    )
+    assert trace['summary']['final_balance'] == '94.842675'
+    assert trace['summary']['stored_balance_mismatches'] == 0
+    assert trace['summary']['effects_total'] == 2
+
+    # Cross-surface parity: process_cost_basis must also merge the NULL-labeled swap into 'Bybit 1'
+    from rotkehlchen.tasks.cost_basis import process_cost_basis
+    from rotkehlchen.types import Price
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as ph_mock:
+        ph_mock.return_value.query_historical_price.return_value = Price(FVal('1'))
+        process_cost_basis(database, messages_aggregator)
+
+    missing_cb_issues = [
+        issue for issue in DataIssuesManager(database).list_issues()
+        if issue.kind == IssueKind.MISSING_COST_BASIS
+    ]
+    assert missing_cb_issues == []
+    with database.conn.read_ctx() as cursor:
+        cb_labels = [
+            row[0] for row in cursor.execute(
+                'SELECT location_label FROM event_cost_basis WHERE location = ?',
+                (LOCATION_BYBIT,),
+            )
+        ]
+    assert cb_labels == ['Bybit 1', 'Bybit 1', 'Bybit 1']
+
+
+def test_exchange_credential_change_marks_stale_and_rebuilds_null_label_buckets(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Adding or removing an exchange credential marks balances and cost basis stale and
+    rebuilds previously merged NULL-labeled exchange buckets without any new history events.
+    """
+    from rotkehlchen.types import ApiSecret
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000000000),
+                    asset=A_USDC,
+                    amount=FVal('100'),
+                    unique_id='bybit-cred-dep-1',
+                    location_label='Bybit 1',
+                ),
+                SwapEvent(
+                    group_identifier='bybit-cred-trade-1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1700001000000),
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_USDC,
+                    amount=FVal('10'),
+                    location_label=None,
+                ),
+            ],
+        )
+
+    process_historical_balances(database, messages_aggregator)
+    assert DataIssuesManager(database).list_issues() == []
+
+    # Connecting a second Bybit account changes single_exchange_labels without adding events
+    conn_id = database.add_exchange(
+        name='Bybit 2',
+        connector=LOCATION_BYBIT,
+        api_key=ApiKey('test-key'),
+        api_secret=ApiSecret(b'test-secret'),
+    )
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == '0'
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == '0'
+
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700001000000))
+    issues = DataIssuesManager(database).list_issues()
+    assert len(issues) == 1
+    assert issues[0].kind == IssueKind.NEGATIVE_BALANCE
+    assert issues[0].location == LOCATION_BYBIT
+    assert issues[0].location_label == ''
+
+    # Removing the second Bybit account marks stale and restores the merged single bucket
+    with database.user_write() as write_cursor:
+        database.remove_exchange(write_cursor=write_cursor, identifier=conn_id)
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == '0'
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == '0'
+
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700001000000))
+    assert [
+        issue for issue in DataIssuesManager(database).list_issues()
+        if issue.state != IssueState.RESOLVED
+    ] == []
+
+
+def test_single_exchange_null_location_label_incremental_matches_cold_rebuild(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Incremental runs must rebuild cleanly when an exchange transitions from 0 -> 1 label
+    or 1 -> 2 labels, matching a cold rebuild without stale NULL buckets or double-counting.
+    """
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000000000),
+                    asset=A_USDC,
+                    amount=FVal('100'),
+                    unique_id='bybit-inc-legacy-1',
+                    location_label=None,
+                ),
+            ],
+        )
+    process_historical_balances(database, messages_aggregator)
+
+    # Transition 0 -> 1 label with incremental from_ts
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700001000000),
+                    asset=A_USDC,
+                    amount=FVal('50'),
+                    unique_id='bybit-inc-labeled-1',
+                    location_label='Bybit 1',
+                ),
+            ],
+        )
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700001000000))
+
+    # Subsequent incremental run with unchanged single_exchange_labels must not double-count
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700002000000),
+                    asset=A_USDC,
+                    amount=FVal('10'),
+                    unique_id='bybit-inc-labeled-2',
+                    location_label='Bybit 1',
+                ),
+            ],
+        )
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700002000000))
+
+    with database.conn.read_ctx() as cursor:
+        after_single = cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND asset = ? '
+            'ORDER BY timestamp',
+            (EventMetricKey.BALANCE.serialize(), LOCATION_BYBIT, A_USDC.identifier),
+        ).fetchall()
+    assert after_single == [
+        ('Bybit 1', '100'),
+        ('Bybit 1', '150'),
+        ('Bybit 1', '160'),
+    ]
+
+    # Transition 1 -> 2 labels with incremental from_ts must match a cold rebuild
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700003000000),
+                    asset=A_USDC,
+                    amount=FVal('25'),
+                    unique_id='bybit-inc-labeled-acc2',
+                    location_label='Bybit 2',
+                ),
+            ],
+        )
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700003000000))
+    with database.conn.read_ctx() as cursor:
+        after_multi_incremental = cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND asset = ? '
+            'ORDER BY timestamp',
+            (EventMetricKey.BALANCE.serialize(), LOCATION_BYBIT, A_USDC.identifier),
+        ).fetchall()
+
+    process_historical_balances(database, messages_aggregator)
+    with database.conn.read_ctx() as cursor:
+        after_multi_cold = cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND asset = ? '
+            'ORDER BY timestamp',
+            (EventMetricKey.BALANCE.serialize(), LOCATION_BYBIT, A_USDC.identifier),
+        ).fetchall()
+    assert after_multi_incremental == after_multi_cold == [
+        (None, '100'),
+        ('Bybit 1', '50'),
+        ('Bybit 1', '60'),
+        ('Bybit 2', '25'),
+    ]
+
+
+def test_multi_exchange_null_location_label_is_not_merged(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """When an exchange has multiple distinct labels, location_label=None must stay separate
+    rather than guessing which exchange account owns it.
+    """
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000000000),
+                    asset=A_USDC,
+                    amount=FVal('100'),
+                    unique_id='bybit-deposit-acc1',
+                    location_label='Bybit 1',
+                ),
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000500000),
+                    asset=A_USDC,
+                    amount=FVal('50'),
+                    unique_id='bybit-deposit-acc2',
+                    location_label='Bybit 2',
+                ),
+                SwapEvent(
+                    group_identifier='bybit-ambiguous-trade',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1700001000000),
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_USDC,
+                    amount=FVal('10'),
+                    location_label=None,
+                ),
+            ],
+        )
+
+    process_historical_balances(database, messages_aggregator)
+
+    issues = DataIssuesManager(database).list_issues()
+    assert len(issues) == 1
+    assert issues[0].kind == IssueKind.NEGATIVE_BALANCE
+    assert issues[0].location == LOCATION_BYBIT
+    assert issues[0].location_label == ''
 
 
 def test_deposit_to_protocol_updates_wallet_and_protocol_buckets(

@@ -129,6 +129,13 @@ class _StubHost:
             return ()
         return self.extra_buckets.get(event.identifier, ())
 
+    def _event_buckets(
+            self,
+            event: HistoryBaseEntry,
+            treat_eth2_as_eth: bool,
+    ) -> Sequence[tuple[Bucket, EventDirection]]:
+        return Bucket.from_event(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+
     def reserve_lot_order(self, event: HistoryBaseEntry) -> int:
         del event
         if self._current_lot_order is not None:

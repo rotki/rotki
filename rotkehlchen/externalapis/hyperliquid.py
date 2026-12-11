@@ -3,7 +3,6 @@ import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import partial
 from http import HTTPStatus
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, get_args
@@ -1285,12 +1284,22 @@ class HyperliquidAPI:
             }:
                 delta = parsed.context.entry['delta']
                 event_type = HistoryEventType.TRANSFER
-                if isinstance(delta, dict) and parsed.entry_type == 'spotTransfer':
+                extra_data: dict[str, Any] = {'hypercore_ledger_type': parsed.entry_type}
+                if isinstance(delta, dict):
                     lower_address = address.lower()
-                    if str(delta.get('destination', '')).lower() == lower_address:
-                        event_type = HistoryEventType.RECEIVE
-                    elif str(delta.get('user', '')).lower() == lower_address:
-                        event_type = HistoryEventType.SPEND
+                    is_sender = str(delta.get('user', '')).lower() == lower_address
+                    is_recipient = str(delta.get('destination', '')).lower() == lower_address
+                    if parsed.entry_type == 'spotTransfer':
+                        if is_recipient:
+                            event_type = HistoryEventType.RECEIVE
+                        elif is_sender:
+                            event_type = HistoryEventType.SPEND
+                    elif parsed.entry_type == 'accountClassTransfer' or (is_sender and is_recipient):  # noqa: E501
+                        extra_data['transfer_direction'] = 'self'
+                    elif is_recipient:
+                        extra_data['transfer_direction'] = 'in'
+                    elif is_sender:
+                        extra_data['transfer_direction'] = 'out'
 
                 events.append(
                     self._make_history_event(
@@ -1302,6 +1311,7 @@ class HyperliquidAPI:
                         amount=abs(parsed.amount),
                         location_label=address,
                         notes='Hyperliquid internal transfer',
+                        extra_data=extra_data,
                     ),
                 )
             elif parsed.entry_type == 'cStakingTransfer':
@@ -1339,14 +1349,20 @@ class HyperliquidAPI:
                     continue
 
                 counterparty = delta.get('destination') if is_sender else delta.get('user')
-                is_internal = (is_sender and is_recipient) or str(counterparty).lower() in tracked
+                is_self_send = is_sender and is_recipient
+                is_internal = is_self_send or str(counterparty).lower() in tracked
                 if parsed.amount != ZERO:
+                    send_extra_data: dict[str, Any] = {'hypercore_ledger_type': 'send'}
                     if is_sender:
                         event_type = HistoryEventType.TRANSFER if is_internal else HistoryEventType.SPEND  # noqa: E501
                         direction = 'to'
+                        if is_internal:
+                            send_extra_data['transfer_direction'] = 'self' if is_self_send else 'out'  # noqa: E501
                     else:
                         event_type = HistoryEventType.TRANSFER if is_internal else HistoryEventType.RECEIVE  # noqa: E501
                         direction = 'from'
+                        if is_internal:
+                            send_extra_data['transfer_direction'] = 'in'
                     events.append(
                         self._make_history_event(
                             context=parsed.context,
@@ -1357,6 +1373,7 @@ class HyperliquidAPI:
                             amount=abs(parsed.amount),
                             location_label=address,
                             notes=f'Hyperliquid spot send {direction} {counterparty_for_notes(counterparty)}',  # noqa: E501
+                            extra_data=send_extra_data,
                         ),
                     )
 
@@ -1726,6 +1743,26 @@ class HyperliquidAPI:
             ),
         )
 
+    def iter_ledger_event_batches(
+            self,
+            address: ChecksumEvmAddress,
+            start_ts: Timestamp,
+            end_ts: Timestamp,
+            tracked_addresses: Collection[ChecksumEvmAddress] = (),
+    ) -> Iterator[list[HistoryBaseEntry]]:
+        """Query only `userNonFundingLedgerUpdates` and yield the decoded events per page."""
+        for contexts in self._iter_entry_pages(
+            query_type='userNonFundingLedgerUpdates',
+            address=address,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        ):
+            yield self._create_ledger_events(
+                address=address,
+                contexts=contexts,
+                tracked_addresses=tracked_addresses,
+            )
+
     def iter_history_event_batches(
             self,
             address: ChecksumEvmAddress,
@@ -1749,9 +1786,14 @@ class HyperliquidAPI:
         May raise:
             - RemoteError
         """
+        yield from self.iter_ledger_event_batches(
+            address=address,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            tracked_addresses=tracked_addresses,
+        )
         query_type: HistoryQueryType
         for query_type, create_events in (
-            ('userNonFundingLedgerUpdates', partial(self._create_ledger_events, tracked_addresses=tracked_addresses)),  # noqa: E501
             ('userFunding', self._create_funding_events),
             ('userFillsByTime', self._create_fill_events),
         ):

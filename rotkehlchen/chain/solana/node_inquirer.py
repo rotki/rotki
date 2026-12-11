@@ -36,6 +36,7 @@ from rotkehlchen.chain.solana.utils import (
     get_metadata_account,
 )
 from rotkehlchen.concurrency import cancellable_sleep
+from rotkehlchen.constants.assets import A_WSOL
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
@@ -649,6 +650,15 @@ class SolanaInquirer(SolanaRPCMixin):
                     instructions.extend(inner_instruction)
 
             token_accounts_mapping: dict[SolanaAddress, tuple[SolanaAddress, SolanaAddress]] = {}
+            pre_wsol_balances: dict[SolanaAddress, int] = {}
+            if raw_tx.transaction.meta.pre_token_balances is not None:
+                for token_balance in raw_tx.transaction.meta.pre_token_balances:
+                    if (
+                        pubkey_to_solana_address(token_balance.mint) in A_WSOL.identifier and
+                        token_balance.amount > 0
+                    ):
+                        pre_wsol_balances[account_keys[token_balance.account_index]] = token_balance.amount  # noqa: E501
+
             for token_balances in (
                     raw_tx.transaction.meta.pre_token_balances,
                     raw_tx.transaction.meta.post_token_balances,
@@ -677,6 +687,7 @@ class SolanaInquirer(SolanaRPCMixin):
                 block_time=deserialize_timestamp(raw_tx.block_time),
                 account_keys=account_keys,
                 instructions=instructions,
+                pre_wsol_balances=pre_wsol_balances,
             ), token_accounts_mapping)
         except (IndexError, ValueError, TypeError, DeserializationError) as e:
             raise DeserializationError(f'Failed to deserialize solana tx due to {e!s}') from e

@@ -1,3 +1,4 @@
+import json
 from typing import TYPE_CHECKING, Any, Final, TypedDict, Unpack, overload
 
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -57,6 +58,10 @@ class DBCacheStatic(Enum):
     # The `HISTORICAL_BALANCES_CALCULATION_VERSION` that stored historical balances were
     # computed with
     HISTORICAL_BALANCES_CALCULATION_VERSION: Final = 'historical_balances_calculation_version'
+    # Serialized `single_exchange_labels` map used during the last historical balance pass.
+    # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
+    # stay equivalent to a cold rebuild.
+    HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS: Final = 'historical_balance_single_exchange_labels'
     # Cost basis counterparts of the three balance markers above. They are separate so that
     # a cost basis method change only invalidates cost basis and not balances.
     STALE_COST_BASIS_FROM_TS: Final = 'stale_cost_basis_from_ts'
@@ -88,6 +93,10 @@ class DBCacheStatic(Enum):
     COST_BASIS_COLLECTIONS_REVISION: Final = 'cost_basis_collections_revision'
     # The `COST_BASIS_CALCULATION_VERSION` that the materialized cost basis was computed with
     COST_BASIS_CALCULATION_VERSION: Final = 'cost_basis_calculation_version'
+    # Serialized `single_exchange_labels` map used during the last cost basis pass.
+    # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
+    # stay equivalent to a cold rebuild.
+    COST_BASIS_SINGLE_EXCHANGE_LABELS: Final = 'cost_basis_single_exchange_labels'
     # The id of the last manual historical price change, recorded in the global DB, that
     # this profile's cost basis was invalidated for
     LAST_MANUAL_PRICE_CHANGE_ID: Final = 'last_manual_price_change_id'
@@ -159,6 +168,11 @@ class CustomizedEventOriginalArgType(TypedDict):
     sequence_index: int
 
 
+class SignatureArgType(TypedDict):
+    """Type of kwargs for `DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES`"""
+    signature: str
+
+
 def _deserialize_int_from_str(value: str) -> int | None:
     return int(value)
 
@@ -173,6 +187,17 @@ def _deserialize_solana_token_account_from_str(value: str) -> tuple[SolanaAddres
         owner, mint = value.split(',')
         return SolanaAddress(owner), SolanaAddress(mint)
     except ValueError:
+        return None
+
+
+def _deserialize_solana_pre_wsol_balances_from_str(value: str) -> dict[SolanaAddress, int] | None:
+    """Deserialize cached pre-tx WSOL ATA lamport balances from JSON."""
+    try:
+        data = json.loads(value)
+        if not isinstance(data, dict):
+            return None
+        return {SolanaAddress(k): int(v) for k, v in data.items()}
+    except (ValueError, TypeError):
         return None
 
 
@@ -202,6 +227,7 @@ class DBCacheDynamic(Enum):
     ZKSYNC_LITE_ELIGIBILITY: Final = 'zksync_lite_eligibility_{address}', lambda x: x
     ZKSYNC_LITE_HISTORY_SYNCED: Final = 'zksync_lite_history_synced_{address}', _deserialize_int_from_str  # noqa: E501
     SOLANA_TOKEN_ACCOUNT: Final = 'solana_token_account_{address}', _deserialize_solana_token_account_from_str  # noqa: E501
+    SOLANA_TX_PRE_WSOL_BALANCES: Final = 'solana_tx_pre_wsol_balances_{signature}', _deserialize_solana_pre_wsol_balances_from_str  # noqa: E501
     SOLANA_TX_BACKFILL_FROM_SLOT: Final = 'solana_tx_backfill_from_slot_{address}', _deserialize_int_from_str  # noqa: E501
     SOLANA_TX_BACKFILL_FAILED_ATTEMPTS: Final = 'solana_tx_backfill_failed_attempts_{address}', _deserialize_int_from_str  # noqa: E501
     CUSTOMIZED_EVENT_ORIGINAL_SEQ_IDX: Final = 'customized_event_original_{group_identifier}_{sequence_index}', _deserialize_int_from_str  # noqa: E501
@@ -255,6 +281,10 @@ class DBCacheDynamic(Enum):
 
     @overload
     def get_db_key(self, **kwargs: Unpack[CustomizedEventOriginalArgType]) -> str:
+        ...
+
+    @overload
+    def get_db_key(self, **kwargs: Unpack[SignatureArgType]) -> str:
         ...
 
     def get_db_key(self, **kwargs: Any) -> str:

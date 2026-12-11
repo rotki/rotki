@@ -3471,6 +3471,7 @@
       },
       "loading_balances": "Loading balances…",
       "no_account_label": "Protocol positions",
+      "no_exchange_label": "Exchange account",
       "no_value": "—",
       "not_available": "Not available",
       "observed_at": "On-chain balance observed {time}",
@@ -3517,7 +3518,7 @@
       },
       "subline": {
         "blocked": "{count} stopped",
-        "explanation": "Compared against on-chain balances for each address.",
+        "explanation": "Compared against live balances for each account.",
         "matches": "{count} match",
         "not_checked": "{count} can't be checked yet"
       },
@@ -3530,7 +3531,7 @@
         "from_history": "From history",
         "load_more": "Load more balances ({shown} of {total})",
         "loading": "Loading balances…",
-        "on_chain": "On chain",
+        "on_chain": "Live balance",
         "protocol_position": "{protocol} position",
         "status": "Status"
       },

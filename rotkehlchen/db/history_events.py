@@ -3305,7 +3305,11 @@ class DBHistoryEvents:
     ) -> list[Asset]:
         """Returns asset from base entry events using the desired filter"""
         query, bindings = query_filter.prepare(with_pagination=False)
-        query = 'SELECT DISTINCT asset from history_events ' + query
+        query = (
+            f'SELECT DISTINCT asset FROM '
+            f'(SELECT {query_filter.get_columns()} {query_filter.get_join_query()}) '
+            f'{query}'
+        )
         assets = []
         cursor.execute(query, bindings)
         for asset_id in cursor:

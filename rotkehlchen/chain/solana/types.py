@@ -29,6 +29,7 @@ class SolanaTransaction:
     account_keys: list[SolanaAddress]  # all account addresses referenced in transaction
     instructions: list[SolanaInstruction]  # all instructions executed in this transaction
     db_id: int = -1
+    pre_wsol_balances: dict[SolanaAddress, int] | None = None  # WSOL ATA -> pre-tx lamports
 
     def get_or_query_db_id(self, cursor: DBCursor) -> int:
         """Returns the DB identifier for the transaction. Assumes it exists in the DB"""

@@ -41,7 +41,11 @@ from rotkehlchen.tasks.events import (
     get_already_matched_event_ids,
     get_unmatched_asset_movements,
 )
-from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
+from rotkehlchen.tasks.historical_balances import (
+    Bucket,
+    get_single_exchange_labels,
+    process_historical_balances,
+)
 from rotkehlchen.types import EventMetricKey, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now, ts_sec_to_ms
 
@@ -780,6 +784,7 @@ class CexOnchainMatchingStrategy(BaseRemediationStrategy):
             )
         }
         treat_eth2_as_eth = self.settings.treat_eth2_as_eth
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=self.database)
         affected_buckets: list[tuple[BucketKey, TimestampMS, int]] = []
         for left_id, right_id in link_rows:
             if (
@@ -787,7 +792,11 @@ class CexOnchainMatchingStrategy(BaseRemediationStrategy):
                 (matched_event := events_by_id.get(right_id)) is None
             ):
                 continue
-            for bucket, _ in Bucket.from_event(matched_event, treat_eth2_as_eth):
+            for bucket, _ in Bucket.from_event(
+                event=matched_event,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                single_exchange_labels=single_exchange_labels,
+            ):
                 affected_buckets.append((
                     make_bucket_key(
                         location=bucket.location,
@@ -802,7 +811,11 @@ class CexOnchainMatchingStrategy(BaseRemediationStrategy):
                 isinstance(matched_event, AssetMovement) or
                 movement.group_identifier in groups_with_adjustment
             ):
-                for bucket, _ in Bucket.from_event(movement, treat_eth2_as_eth):
+                for bucket, _ in Bucket.from_event(
+                    event=movement,
+                    treat_eth2_as_eth=treat_eth2_as_eth,
+                    single_exchange_labels=single_exchange_labels,
+                ):
                     affected_buckets.append((
                         make_bucket_key(
                             location=bucket.location,

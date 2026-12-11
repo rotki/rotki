@@ -68,7 +68,7 @@ from rotkehlchen.tasks.events import (
     find_asset_movement_matches,
     get_already_matched_event_ids,
 )
-from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
 from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
@@ -209,20 +209,29 @@ def inspect_transaction(database: DBHandler, group_identifier: str) -> dict[str,
 
     treat_eth2_as_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
     with database.conn.read_ctx() as cursor:
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         mapping_states = get_mapping_states(cursor=cursor, events=events)
         processing_state = get_processing_state(cursor=cursor, database=database)
 
     serialized_events = []
     net_by_bucket: dict[Bucket, FVal] = defaultdict(lambda: ZERO)
     for event in events:
-        effects = serialize_effects(event=event, treat_eth2_as_eth=treat_eth2_as_eth)
+        effects = serialize_effects(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            single_exchange_labels=single_exchange_labels,
+        )
         serialized_events.append(serialize_event_summary(
             event=event,
             mapping_states=mapping_states.get(event.identifier or -1, ()),
         ) | effects | ({
             'bridge_metadata_present': sorted(bridge_data.keys()),
         } if len(bridge_data := get_event_bridge_data(event)) != 0 else {}))
-        for bucket, direction in Bucket.from_event(event, treat_eth2_as_eth=treat_eth2_as_eth):
+        for bucket, direction in Bucket.from_event(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            single_exchange_labels=single_exchange_labels,
+        ):
             net_by_bucket[bucket] += event.amount if direction == EventDirection.IN else -event.amount  # noqa: E501
 
     customized = any(HistoryMappingState.CUSTOMIZED in x for x in mapping_states.values())
