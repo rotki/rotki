@@ -1298,6 +1298,10 @@ def test_multi_swap_token_fee_binance_sc(
     ([(A_USDC, '10'), (A_LINK, '7'), (A_USDC, '5')], '85', None),
     # a second receive of an asset other than the spent one stays untouched and is not a trade
     ([(A_LINK, '7'), (A_USDT, '5')], '100', (A_USDT, '5', 2)),
+    # a same-asset receive exceeding the spend is not a partial refund and stays untouched
+    ([(A_USDC, '150'), (A_LINK, '7')], '100', (A_USDC, '150', 1)),
+    # a same-asset receive equal to the spend is not a partial refund and stays untouched
+    ([(A_USDC, '100'), (A_LINK, '7')], '100', (A_USDC, '100', 1)),
 ])
 def test_swap_refund_matched_by_asset(
         ethereum_transaction_decoder: EthereumTransactionDecoder,
