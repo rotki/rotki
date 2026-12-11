@@ -859,6 +859,7 @@ class _SummaryRow(NamedTuple):
     row_id: int = 0
     swap_out_event_id: int | None = None
     counts_cost_basis: bool | None = None
+    counts_entire_amount_spend: bool | None = None
     acb_source_event_ids: tuple[int, ...] | None = None
     basis_transfer_in_event_id: int | None = None
     has_eth2_principal_receive: bool = False
@@ -1018,7 +1019,8 @@ def _iter_summary_rows(
                 r.lots_consumed, r.proceeds, r.realized_pnl, r.taxfree_pnl, r.basis_removed,
                 r.is_taxable, r.entry_type, r.event_type, r.event_subtype, r.amount,
                 r.counterparty, r.basis_dependency_event_ids, r.row_id, r.swap_out_event_id,
-                r.counts_cost_basis, r.acb_source_event_ids, r.basis_transfer_in_event_id,
+                r.counts_cost_basis, r.counts_entire_amount_spend, r.acb_source_event_ids,
+                r.basis_transfer_in_event_id,
                 r.eth2_receive_breakdown is not None,
                 r.eth2_principal is not None,
                 r.eth2_cleanup is not None and r.eth2_cleanup.amount > ZERO,
@@ -1683,6 +1685,7 @@ class _SummaryAggregator:
         basis_dependency_event_ids: tuple[int, ...] = ()
         swap_out_event_id = row.swap_out_event_id
         counts_cost_basis = row.counts_cost_basis
+        counts_entire_amount_spend = row.counts_entire_amount_spend
         basis_transfer_in_event_id = row.basis_transfer_in_event_id
         has_eth2_principal_receive = row.has_eth2_principal_receive
         has_eth2_principal_spend = row.has_eth2_principal_spend
@@ -1697,6 +1700,7 @@ class _SummaryAggregator:
                 swap_out_event_id = spend_meta.swap_out_event_id
                 basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
                 counts_cost_basis = spend_meta.counts_cost_basis
+                counts_entire_amount_spend = spend_meta.counts_entire_amount_spend
                 basis_transfer_in_event_id = spend_meta.basis_transfer_in_event_id
                 has_eth2_principal_spend = spend_meta.eth2_principal is not None
                 has_eth2_cleanup_spend = (
@@ -1793,6 +1797,7 @@ class _SummaryAggregator:
             consumed_lots=consumed_lots,
             paired_swap_out_event_id=swap_out_event_id if is_paired_swap_fee else None,
             counts_cost_basis=counts_cost_basis,
+            counts_entire_amount_spend=counts_entire_amount_spend,
         )
 
     def _can_attribute_rule(self, row: _SummaryRow) -> bool:
@@ -1869,6 +1874,7 @@ class _SummaryAggregator:
             is_unpriced: bool,
             is_paired_swap_fee: bool,
             counts_cost_basis: bool | None,
+            counts_entire_amount_spend: bool | None,
     ) -> tuple[FVal, FVal]:
         event_amount = _to_fval(row.amount_or_raw)
         disposal_lots, disposal_amount = get_disposal_lots_and_amount(
@@ -1901,6 +1907,20 @@ class _SummaryAggregator:
                 counts_cost_basis=counts_cost_basis,
             )
         )
+        is_entire_amount_spend = (
+            counts_entire_amount_spend
+            if counts_entire_amount_spend is not None
+            else (
+                not is_paired_swap_fee and (
+                    (rule is not None and rule.taxable and rule.count_entire_amount_spend) or
+                    (
+                        rule is None and
+                        row.entry_type == HistoryBaseEntryType.ASSET_MOVEMENT_EVENT and
+                        row.event_subtype == HistoryEventSubType.FEE
+                    )
+                )
+            )
+        )
         if recognizes_disposal:
             self.lot_disposals_count += self._count_event_disposal_rows(
                 row=row,
@@ -1908,6 +1928,8 @@ class _SummaryAggregator:
                 event_amount=disposal_amount,
                 disposal_lots=disposal_lots,
             )
+            if is_entire_amount_spend:
+                row_proceeds = ZERO
         else:
             row_proceeds = ZERO
 
@@ -1921,6 +1943,7 @@ class _SummaryAggregator:
             *,
             paired_swap_out_event_id: int | None,
             counts_cost_basis: bool | None,
+            counts_entire_amount_spend: bool | None,
     ) -> None:
         self.pnl_events_count += 1
         is_unpriced = row.realized_pnl_raw is None
@@ -1954,6 +1977,7 @@ class _SummaryAggregator:
                 is_unpriced=is_unpriced,
                 is_paired_swap_fee=paired_swap_out_event_id is not None,
                 counts_cost_basis=counts_cost_basis,
+                counts_entire_amount_spend=counts_entire_amount_spend,
             )
 
         category = classify_pnl_event_category(
