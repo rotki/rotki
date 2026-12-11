@@ -1,3 +1,4 @@
+import { DEV_WEB_LOG_EVENT } from '@shared/dev-web-log';
 import { LogLevel } from '@shared/log-level';
 import { checkIfDevelopment, startPromise } from '@shared/utils';
 import consola, { type LogLevel as ConsolaLogLevel, LogLevels, type LogObject } from 'consola';
@@ -41,7 +42,8 @@ function getMessage(logObj: LogObject): string {
   return `${logObj.date.toLocaleString()} :: ${badge} :: ${logObj.args.join(' ')}`;
 }
 
-function getElectronMessage(logObj: LogObject): { level: LogLevel; message: string } {
+/** The shape both log files take: `rotki_electron.log` over IPC, `rotki_web.log` over HMR. */
+function getLogFileMessage(logObj: LogObject): { level: LogLevel; message: string } {
   const levelMap: Record<string, LogLevel> = {
     debug: LogLevel.DEBUG,
     error: LogLevel.ERROR,
@@ -66,7 +68,7 @@ const { isPackaged, logToFile } = useInterop();
 if (isPackaged) {
   consola.addReporter({
     log(logObj) {
-      const { level, message } = getElectronMessage(logObj);
+      const { level, message } = getLogFileMessage(logObj);
       logToFile(level, message);
     },
   });
@@ -80,6 +82,16 @@ else {
       }));
     },
   });
+
+  // Dev web only: `import.meta.hot` is undefined in a production build.
+  const hot = import.meta.hot;
+  if (hot) {
+    consola.addReporter({
+      log(logObj): void {
+        hot.send(DEV_WEB_LOG_EVENT, getLogFileMessage(logObj));
+      },
+    });
+  }
 }
 
 consola.error = demoteCancellations(consola.error, consola.debug);

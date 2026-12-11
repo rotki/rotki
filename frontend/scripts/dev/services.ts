@@ -5,7 +5,9 @@ import { platform } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { buildCargoEnv, STRAWBERRY_MISSING_WARNING } from '../../app/shared/cargo-env';
+import { DEV_WEB_LOG_FILE_ENV, DEV_WEB_LOG_FILENAME } from '../../app/shared/dev-log-file';
 import { isPortFree } from '../../app/shared/port-utils';
+import { pruneSessionLogs, sessionLogName } from '../../app/shared/session-log-name';
 import { formatPort } from '../dev-instance/format';
 import { DEFAULT_PORTS } from '../dev-instance/port-registry';
 import { createDevLogger } from './logger';
@@ -163,16 +165,20 @@ export interface DevEnvironmentOptions {
 async function startBackendForMode(
   instance: InstanceRuntime | null,
   opts: DevEnvironmentOptions,
-): Promise<{ backendEnv: StarlingDevEnv; corePort: number; devPort: number | undefined }> {
+): Promise<{ backendEnv: StarlingDevEnv; corePort: number; devPort: number | undefined; webLogFile: string }> {
   const logDir = path.join(process.cwd(), 'logs');
   if (!fs.existsSync(logDir))
     fs.mkdirSync(logDir);
+  // One file per session, named like the `<date>_<time>_rotkehlchen.log` core writes beside it.
+  pruneSessionLogs(logDir, DEV_WEB_LOG_FILENAME);
+  const webLogFile = path.join(logDir, sessionLogName(DEV_WEB_LOG_FILENAME));
 
   if (opts.useProxy)
     await assertDevProxyPortFree(devProxyPort(instance));
 
   const { env, ports } = await startStarlingSupervisor({
     logDir,
+    webLogFile,
     dataDir: instance?.dir,
     corePort: instance ? instance.ports.restApi : opts.webPort,
     colibriPort: instance ? instance.ports.colibri : opts.colibriPort,
@@ -183,7 +189,7 @@ async function startBackendForMode(
     // An instance owns its slot; otherwise a busy port walks up, as it did before starling.
     strictPorts: instance !== null,
   });
-  return { backendEnv: env, corePort: ports.corePort, devPort: instance?.ports.dev };
+  return { backendEnv: env, corePort: ports.corePort, devPort: instance?.ports.dev, webLogFile };
 }
 
 function devProxyPort(instance: InstanceRuntime | null): number {
@@ -290,8 +296,11 @@ export async function startDevelopmentEnvironment(opts: DevEnvironmentOptions): 
 
   if (noElectron) {
     let corePort: number;
-    ({ backendEnv, corePort, devPort } = await startBackendForMode(instance, opts));
+    let webLogFile: string;
+    ({ backendEnv, corePort, devPort, webLogFile } = await startBackendForMode(instance, opts));
     pointFrontendAtBackend(backendEnv);
+    // The Vite dev server writes the renderer's logs beside the backend's.
+    extraEnv = { [DEV_WEB_LOG_FILE_ENV]: webLogFile };
     if (useProxy)
       spawnProxyForBackend(instance, corePort);
   }
