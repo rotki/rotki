@@ -1075,7 +1075,7 @@ class GoogleCalendarAPI:
             calendar_id, sync_connection, allow_legacy_adoption = (
                 self._get_or_create_calendar_with_connection(
                     expected_connection=intended_connection,
-                    create_if_missing=not (adopted_map or dismissed_set),
+                    create_if_missing=len(adopted_map) == 0 and len(dismissed_set) == 0,
                 )
             )
             if (adopted_map or dismissed_set) and (
