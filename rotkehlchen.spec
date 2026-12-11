@@ -4,6 +4,7 @@ import os
 import platform
 import re
 import sys
+import sysconfig
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
@@ -17,6 +18,9 @@ from rotkehlchen.utils.misc import get_system_spec
 """
 PyInstaller spec file to build one-folder distributions.
 """
+
+if sysconfig.get_config_var('Py_GIL_DISABLED') != 1:
+    raise SystemExit('Build rotki-core with free-threaded Python 3.14 (uv sync --python 3.14t).')
 
 MACOS_IDENTITY = os.environ.get('IDENTITY', None)
 # Do not strip bundled native libraries: besides corrupting PE binaries on

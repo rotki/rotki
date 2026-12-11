@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import subprocess  # noqa: S404
+import sys
 import threading
 from argparse import Namespace
 from ctypes import wintypes
@@ -11,6 +13,18 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from rotkehlchen.server import RotkehlchenServer
+
+
+def test_backend_cli_requires_disabled_gil() -> None:
+    result = subprocess.run(
+        [sys.executable, '-X', 'gil=1', '-m', 'rotkehlchen', 'version'],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert 'Rotki requires free-threaded Python 3.14 with the GIL disabled' in result.stderr
 
 
 def test_register_windows_console_ctrl_handler(monkeypatch: pytest.MonkeyPatch) -> None:
