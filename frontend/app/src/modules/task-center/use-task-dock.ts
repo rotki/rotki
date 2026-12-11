@@ -189,6 +189,21 @@ export const useTaskDock = createSharedComposable((): UseTaskDockReturn => {
     set(acknowledged, new Set([...get(acknowledged)].filter(id => !replaced.has(id))));
   }
 
+  /** Drops a settled trigger card once its historical-balances background task takes over. */
+  function pruneSupersededHistoricalBalancesTriggers(): void {
+    if (!get(hasActiveHistoricalBalancesBackgroundTask))
+      return;
+    const superseded = new Set(
+      get(settled)
+        .filter(root => !isHeld(root) && isHistoricalBalancesTrigger(root.id))
+        .map(root => root.id),
+    );
+    if (superseded.size === 0)
+      return;
+    set(tracked, new Set([...get(tracked)].filter(id => !superseded.has(id))));
+    set(acknowledged, new Set([...get(acknowledged)].filter(id => !superseded.has(id))));
+  }
+
   /** The background failures and attention-flagged rows already tracked, so a dismissed one is not tracked again. */
   const trackedBackgroundFailures = new Set<ActivityId>();
 
@@ -301,6 +316,7 @@ export const useTaskDock = createSharedComposable((): UseTaskDockReturn => {
   }
 
   watch(jobs, track, { immediate: true });
+  watch([hasActiveHistoricalBalancesBackgroundTask, settled], pruneSupersededHistoricalBalancesTriggers, { immediate: true });
   watch(() => get(model).roots, trackBackgroundFailures, { immediate: true });
   watch(foregroundActive, followActivity);
   watch(batchActive, replacePreviousRun);

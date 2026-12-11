@@ -672,7 +672,7 @@ describe('useTaskDock', () => {
       expect(get(modelExpanded)).toBe(false);
     });
 
-    it('should hide the completed historical-balances trigger card while its background task is actively running', async () => {
+    it('should drop the completed historical-balances trigger card once its background task takes over', async () => {
       const triggerId = makeActivityId(ActivityKind.HISTORICAL_BALANCES);
       const triggerRunning: Activity = {
         ...activity(ActivityKind.HISTORICAL_BALANCES, 'trigger', ActivityStatus.RUNNING),
@@ -694,7 +694,7 @@ describe('useTaskDock', () => {
       expect(get(finished).map(root => root.id)).not.toContain(triggerId);
 
       await transition([triggerDone, { ...bgRunning, status: ActivityStatus.COMPLETE }]);
-      expect(get(finished).map(root => root.id)).toContain(triggerId);
+      expect(get(finished).map(root => root.id)).not.toContain(triggerId);
     });
 
     it('should not hold a user\'s batch open while it runs', async () => {

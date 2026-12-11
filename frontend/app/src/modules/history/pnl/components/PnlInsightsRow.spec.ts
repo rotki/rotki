@@ -25,7 +25,7 @@ vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
     getAssetInfo: (id: string, options?: { collectionParent?: boolean }) => { evmChain?: string; symbol: string } | undefined;
   } => ({
     getAssetInfo: (id: string, options?: { collectionParent?: boolean }): { evmChain?: string; symbol: string } | undefined => {
-      if (id === 'eip155:1/erc20:0xA0b8')
+      if (id === 'eip155:1/erc20:0xA0b8' || id === 'eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48' || id === 'eip155:1/erc20:0x1111111111111111111111111111111111111111')
         return { evmChain: 'ethereum', symbol: 'USDC' };
       if (id === 'eip155:42161/erc20:0xaf88')
         return { evmChain: 'arbitrum_one', symbol: 'USDC' };
@@ -163,7 +163,28 @@ describe('pnl insights row', () => {
     const gainerChip = wrapper.get('[data-testid="pnl-insight-top-gainer"] [data-testid="pnl-insight-asset-chip"]');
     const lossChip = wrapper.get('[data-testid="pnl-insight-largest-loss"] [data-testid="pnl-insight-asset-chip"]');
     expect(gainerChip.text()).toBe('USDC (Ethereum)');
+    expect(gainerChip.attributes('title')).toBe('eip155:1/erc20:0xA0b8');
     expect(lossChip.text()).toBe('USDC (Arbitrum One)');
+    expect(lossChip.attributes('title')).toBe('eip155:42161/erc20:0xaf88');
+  });
+
+  it('should disambiguate distinct tokens sharing a symbol on the same EVM chain with shortened addresses and raw asset ID tooltips', () => {
+    const nativeUsdc = 'eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
+    const cloneUsdc = 'eip155:1/erc20:0x1111111111111111111111111111111111111111';
+    const wrapper = mountRow({
+      insights: {
+        largestLoss: { asset: cloneUsdc, totalPnl: BigNumber('-50') },
+        netFeePnl: Zero,
+        topGainer: { asset: nativeUsdc, totalPnl: BigNumber('120') },
+      },
+    });
+
+    const gainerChip = wrapper.get('[data-testid="pnl-insight-top-gainer"] [data-testid="pnl-insight-asset-chip"]');
+    const lossChip = wrapper.get('[data-testid="pnl-insight-largest-loss"] [data-testid="pnl-insight-asset-chip"]');
+    expect(gainerChip.text()).toBe('USDC (0xA0b8…eB48)');
+    expect(gainerChip.attributes('title')).toBe(nativeUsdc);
+    expect(lossChip.text()).toBe('USDC (0x1111…1111)');
+    expect(lossChip.attributes('title')).toBe(cloneUsdc);
   });
 
   it('should preserve full unresolved asset identifier as chip title tooltip', () => {

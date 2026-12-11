@@ -80,10 +80,7 @@ describe('useHistoricalBalancesExport', () => {
   it.each([
     ['loading', (): void => set(loading, true), 'historical_balances.export.blocked.loading'],
     ['unprocessed events', (): void => set(processingRequired, true), 'historical_balances.export.blocked.processing'],
-    ['no prices loaded yet', (): void => {
-      set(rows, [PENDING_TOKEN]);
-      set(summary, { ...get(summary), pendingCount: 1 });
-    }, 'historical_balances.export.blocked.pending'],
+    ['a price still loading', (): void => set(summary, { ...get(summary), pendingCount: 1 }), 'historical_balances.export.blocked.pending'],
     ['no rows', (): void => set(rows, []), 'historical_balances.export.blocked.empty'],
   ])('should hold the export back while there is %s', (_, arrange, reason) => {
     arrange();
@@ -91,11 +88,11 @@ describe('useHistoricalBalancesExport', () => {
     expect(get(create().blockedReason)).toBe(reason);
   });
 
-  it('should allow exporting when priced rows are ready even if unpriced tokens are still pending', () => {
+  it('should keep export blocked when priced rows exist alongside pending rows', () => {
     set(rows, [ETH, PENDING_TOKEN]);
     set(summary, { ...get(summary), pendingCount: 1 });
 
-    expect(get(create().blockedReason)).toBeUndefined();
+    expect(get(create().blockedReason)).toBe('historical_balances.export.blocked.pending');
   });
 
   it('should download the day as CSV in the user\'s delimiter, named after the day and any filter', () => {

@@ -225,8 +225,8 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     if (!result.success) {
       set(checkError, result.message);
     }
-    else {
-      const waiting = notCheckedCount(get(totals));
+    else if (!result.cancelled && get(summaryFailure) === undefined) {
+      const waiting = get(totals).pending;
       if (get(lastComparedAt) === previousComparedAt && waiting > 0)
         set(checkNotice, t('data_issues.reconciliation.check.no_balances_compared', { count: waiting }, waiting));
     }

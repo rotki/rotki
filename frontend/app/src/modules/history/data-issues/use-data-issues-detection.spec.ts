@@ -51,7 +51,7 @@ describe('useDataIssuesDetection', () => {
 
     const result = await detect();
 
-    expect(result).toEqual({ conflict: false, success: true });
+    expect(result).toEqual({ cancelled: false, conflict: false, success: true });
   });
 
   it('should show the backend message and skip the reload when the detection could not run', async () => {
@@ -63,7 +63,7 @@ describe('useDataIssuesDetection', () => {
     expect(get(detectFailure)).toEqual({ failure: 'still processing', title: 'data_issues.detect.error' });
     expect(reload).not.toHaveBeenCalled();
     expect(detecting.value).toBe(false);
-    expect(result).toEqual({ conflict: false, message: 'still processing', success: false });
+    expect(result).toEqual({ cancelled: false, conflict: false, message: 'still processing', success: false });
   });
 
   it('should return a 409 as a conflict, name it on the page, and skip the reload', async () => {
@@ -72,7 +72,7 @@ describe('useDataIssuesDetection', () => {
 
     const result = await detect();
 
-    expect(result).toEqual({ conflict: true, message: expect.stringContaining('still processing'), success: false });
+    expect(result).toEqual({ cancelled: false, conflict: true, message: expect.stringContaining('still processing'), success: false });
     expect(get(detectFailure)?.failure).toContain('still processing');
     expect(reload).not.toHaveBeenCalled();
     expect(detecting.value).toBe(false);
@@ -85,7 +85,7 @@ describe('useDataIssuesDetection', () => {
     const result = await detect();
 
     expect(get(detectFailure)).toBeUndefined();
-    expect(result).toEqual({ conflict: false, success: true });
+    expect(result).toEqual({ cancelled: true, conflict: false, success: true });
     expect(reload).toHaveBeenCalledOnce();
   });
 
@@ -98,7 +98,7 @@ describe('useDataIssuesDetection', () => {
     const result = await detect();
 
     expect(get(detectFailure)).toEqual({ failure: error, title: 'data_issues.detect.error' });
-    expect(result).toEqual({ conflict: false, message: 'reload failed', success: false });
+    expect(result).toEqual({ cancelled: false, conflict: false, message: 'reload failed', success: false });
   });
 
   it('should drop the failure when the next detection starts', async () => {

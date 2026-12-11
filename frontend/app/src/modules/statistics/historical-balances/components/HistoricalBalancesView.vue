@@ -7,6 +7,7 @@ import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
+import { toDateKey } from '@/modules/statistics/historical-balances/as-of-date';
 import HistoricalBalancesAsOf from '@/modules/statistics/historical-balances/components/HistoricalBalancesAsOf.vue';
 import HistoricalBalancesFilters from '@/modules/statistics/historical-balances/components/HistoricalBalancesFilters.vue';
 import HistoricalBalancesTable from '@/modules/statistics/historical-balances/components/HistoricalBalancesTable.vue';
@@ -19,10 +20,11 @@ import { useHistoricalBalancesView } from '@/modules/statistics/historical-balan
 
 const { t } = useI18n({ useScope: 'global' });
 
-const { isToday, modelDay, restamp, timestamp } = useAsOfDate();
+const { modelDay, restamp, timestamp } = useAsOfDate();
 const { empty, error, groups, loadedAt, loading, processingRequired, refresh } = useHistoricalBalancesAt(timestamp);
 const shownAt = computed<number>(() => get(loadedAt) ?? get(timestamp));
-const { rows: pricedRows } = useHistoricalBalanceValues(groups, shownAt, isToday);
+const shownIsToday = computed<boolean>(() => toDateKey(get(shownAt)) === toDateKey(Math.floor(Date.now() / 1000)));
+const { rows: pricedRows } = useHistoricalBalanceValues(groups, shownAt, shownIsToday);
 const {
   accounts,
   filtered,

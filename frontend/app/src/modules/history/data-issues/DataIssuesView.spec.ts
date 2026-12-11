@@ -308,7 +308,7 @@ describe('data-issues view failures', () => {
     state.isLoading = false;
     state.rows = [];
     state.summaryFailed = false;
-    spies.detect.mockResolvedValue({ conflict: false, success: true });
+    spies.detect.mockResolvedValue({ cancelled: false, conflict: false, success: true });
   });
 
   it('should name a failed balance check on the page, with a retry that checks again', async () => {

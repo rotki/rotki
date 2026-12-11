@@ -165,7 +165,6 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
       <RuiButton
         size="sm"
         color="primary"
-        :loading="processingState === ProcessingState.RUNNING"
         data-testid="pnl-process-now"
         @click="emit('process-now')"
       >

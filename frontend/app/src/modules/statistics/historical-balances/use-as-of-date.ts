@@ -1,7 +1,7 @@
 import { startPromise } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
 import dayjs from 'dayjs';
-import { computed, type ComputedRef, type DeepReadonly, readonly, type Ref, ref, watch, type WritableComputedRef } from 'vue';
+import { computed, type DeepReadonly, readonly, type Ref, ref, watch, type WritableComputedRef } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { asOfTimestamp, type DateKey, parseDateKey, toDateKey } from '@/modules/statistics/historical-balances/as-of-date';
 
@@ -12,8 +12,6 @@ function nowSeconds(): number {
 }
 
 interface UseAsOfDateReturn {
-  /** Whether the selected day is today in the user's timezone. */
-  isToday: ComputedRef<boolean>;
   /** The chosen day, read from and written to the route query. Today when the query has none. */
   modelDay: WritableComputedRef<DateKey>;
   /** The as-of time for the chosen day, in unix seconds. */
@@ -44,8 +42,6 @@ export function useAsOfDate(): UseAsOfDateReturn {
     },
   });
 
-  const isToday = computed<boolean>(() => get(modelDay) === toDateKey(nowSeconds()));
-
   const timestamp = ref<number>(asOfTimestamp(get(modelDay), nowSeconds()));
 
   function restamp(): boolean {
@@ -58,5 +54,5 @@ export function useAsOfDate(): UseAsOfDateReturn {
 
   watch(modelDay, restamp);
 
-  return { isToday, modelDay, restamp, timestamp: readonly(timestamp) };
+  return { modelDay, restamp, timestamp: readonly(timestamp) };
 }

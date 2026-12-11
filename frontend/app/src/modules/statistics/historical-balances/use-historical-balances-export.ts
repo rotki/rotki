@@ -7,7 +7,6 @@ import { downloadFileByTextContent } from '@/modules/core/common/file/download';
 import { useSetting } from '@/modules/settings/use-setting';
 import { toDateKey } from '@/modules/statistics/historical-balances/as-of-date';
 import { historicalBalancesCsv } from '@/modules/statistics/historical-balances/historical-balances-csv';
-import { PriceStatus } from '@/modules/statistics/historical-balances/use-historical-balance-values';
 
 interface HistoricalBalancesExportSource {
   rows: MaybeRefOrGetter<HistoricalBalanceRow[]>;
@@ -46,12 +45,10 @@ export function useHistoricalBalancesExport(source: HistoricalBalancesExportSour
       return t('historical_balances.export.blocked.loading');
     if (toValue(source.processingRequired))
       return t('historical_balances.export.blocked.processing');
-    const currentRows = toValue(source.rows);
-    if (currentRows.length === 0)
-      return t('historical_balances.export.blocked.empty');
-    const hasPricedRows = currentRows.some(row => row.priceStatus === PriceStatus.PRICED);
-    if (toValue(source.summary).pendingCount > 0 && !hasPricedRows)
+    if (toValue(source.summary).pendingCount > 0)
       return t('historical_balances.export.blocked.pending');
+    if (toValue(source.rows).length === 0)
+      return t('historical_balances.export.blocked.empty');
     return undefined;
   });
 

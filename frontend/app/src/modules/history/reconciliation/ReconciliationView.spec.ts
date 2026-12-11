@@ -1,4 +1,4 @@
-import type { UseDataIssuesDetectionReturn } from '@/modules/history/data-issues/use-data-issues-detection';
+import type { DetectionResult, UseDataIssuesDetectionReturn } from '@/modules/history/data-issues/use-data-issues-detection';
 import type { UseBucketReconciliationApiReturn } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
 import type { ReconciliationAccount, ReconciliationResponse, StatusCounts } from '@/modules/history/reconciliation/schemas';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
@@ -15,7 +15,8 @@ import ReconciliationView from '@/modules/history/reconciliation/ReconciliationV
 import { useBucketReconciliationStore } from '@/modules/history/reconciliation/use-bucket-reconciliation-store';
 import { createRuiPlugin } from '@/plugins/rui';
 
-const { fetchAccount, fetchSummary } = vi.hoisted(() => ({
+const { detectMock, fetchAccount, fetchSummary } = vi.hoisted(() => ({
+  detectMock: vi.fn<() => Promise<DetectionResult>>(async () => ({ cancelled: false, conflict: false, success: true })),
   fetchAccount: vi.fn<() => Promise<ReconciliationAccount | undefined>>(),
   fetchSummary: vi.fn<(asset?: string) => Promise<ReconciliationResponse>>(),
 }));
@@ -33,8 +34,13 @@ vi.mock('@/modules/history/data-issues/use-data-issues-auto-reload', () => ({
 vi.mock('@/modules/history/data-issues/use-data-issues-detection', async () => {
   const { ref } = await import('vue');
   return {
-    useDataIssuesDetection: (): UseDataIssuesDetectionReturn => ({
-      detect: vi.fn(async () => ({ conflict: false, success: true })),
+    useDataIssuesDetection: (reload: () => Promise<void>): UseDataIssuesDetectionReturn => ({
+      detect: async (): Promise<DetectionResult> => {
+        const result = await detectMock();
+        if (result.success)
+          await reload();
+        return result;
+      },
       detectFailure: ref<NamedFailure | undefined>(undefined),
       detecting: ref<boolean>(false),
     }),
@@ -404,7 +410,7 @@ describe('reconciliationView', () => {
     expect(header.props('processing')).toBe(true);
   });
 
-  it('should show an inline notice when Check now completes with zero balances compared', async () => {
+  it('should show an inline notice counting only pending balances when Check now completes with zero balances compared', async () => {
     const pending = counts({ notCompared: 2, pending: 3 });
     fetchSummary.mockResolvedValue(report(false, {
       accounts: [account({ counts: pending, lastComparedAt: null })],
@@ -420,7 +426,52 @@ describe('reconciliationView', () => {
     await flushPromises();
 
     const notice = wrapper.get('[data-testid="reconciliation-check-notice"]');
-    expect(notice.text()).toContain('data_issues.reconciliation.check.no_balances_compared');
+    expect(notice.text()).toContain('data_issues.reconciliation.check.no_balances_compared::3');
+  });
+
+  it('should not show the zero-compared notice when only unsupported notCompared buckets remain', async () => {
+    const unsupportedOnly = counts({ notCompared: 5, pending: 0 });
+    fetchSummary.mockResolvedValue(report(false, {
+      accounts: [account({ counts: unsupportedOnly, isExchange: true, lastComparedAt: null })],
+      bucketsTotal: 5,
+      totals: unsupportedOnly,
+    }));
+
+    const wrapper = mountView({ rui: true });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="reconciliation-check-notice"]').exists()).toBe(false);
+  });
+
+  it('should not show the zero-compared notice when Check now is cancelled or the post-check refresh fails', async () => {
+    const pending = counts({ pending: 3 });
+    fetchSummary.mockResolvedValueOnce(report(false, {
+      accounts: [account({ counts: pending, lastComparedAt: null })],
+      bucketsTotal: 3,
+      totals: pending,
+    }));
+
+    const wrapper = mountView({ rui: true });
+    await flushPromises();
+
+    detectMock.mockResolvedValueOnce({ cancelled: true, conflict: false, success: true });
+    fetchSummary.mockResolvedValueOnce(report(false, {
+      accounts: [account({ counts: pending, lastComparedAt: null })],
+      bucketsTotal: 3,
+      totals: pending,
+    }));
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="reconciliation-check-notice"]').exists()).toBe(false);
+
+    detectMock.mockResolvedValueOnce({ cancelled: false, conflict: false, success: true });
+    fetchSummary.mockRejectedValueOnce(new FetchError('[GET] "http://127.0.0.1/api": <no response>'));
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="reconciliation-check-notice"]').exists()).toBe(false);
   });
 
   it('should not rewrite the route query from a filter sync still pending when the view goes away', async () => {
