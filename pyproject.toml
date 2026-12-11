@@ -66,7 +66,7 @@ dependencies = [
     "idna==3.20",  # enforced due to dependabot reports
     "protobuf==6.33.6",  # enforced due to dependabot reports
     "bitarray==3.8.2",  # pinned to check free-threaded Python support
-    "mcp==1.30.0",
+    "mcp==2.3.0",
     "eth-account",
     # fints 5 depends on lxml, which enables the GIL in free-threaded Python.
     "fints==4.2.3",
@@ -555,8 +555,6 @@ build-constraint-dependencies = ["setuptools==84.2.1"]
 exclude-dependencies = [
     # Rotki only uses HTTP/WebSocket providers. Windows IPC is the only Web3 path using pywin32.
     { package = { name = "web3", version = "8.0.0" }, dependencies = ["pywin32"] },
-    # Rotki runs an MCP server. Only MCP's Windows stdio client uses pywin32.
-    { package = { name = "mcp", version = "1.30.0" }, dependencies = ["pywin32"] },
 ]
 
 [tool.uv.sources]

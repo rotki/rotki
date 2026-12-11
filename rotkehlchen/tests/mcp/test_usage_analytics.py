@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import requests
-from mcp.types import InitializeRequestParams, RequestParams
+from mcp.types import InitializeRequestParams
 
 from rotkehlchen.mcp import usage_analytics
 from rotkehlchen.mcp.backend import BackendQueryError, configure_backend
@@ -12,6 +12,7 @@ from rotkehlchen.sigil import SIGIL_BATCH_ENDPOINT
 
 if TYPE_CHECKING:
     from mcp.server.session import ServerSession
+    from mcp.types import RequestParamsMeta
 
 
 class MockSession:
@@ -48,7 +49,7 @@ def test_create_mcp_usage_analytics(monkeypatch) -> None:
 
     assert usage_analytics.create_mcp_usage_analytics(
         client_params=client_params,
-        request_meta=RequestParams.Meta.model_validate({'model': 'gpt-5.6'}),
+        request_meta=cast('RequestParamsMeta', {'model': 'gpt-5.6'}),
     )['model'] == 'gpt-5.6'
 
 
@@ -76,8 +77,8 @@ async def _track_models(
 ) -> None:
     first_session = cast('ServerSession', MockSession())
     second_session = cast('ServerSession', MockSession())
-    first_model = RequestParams.Meta.model_validate({'model': 'gpt-5.6'})
-    second_model = RequestParams.Meta.model_validate({'model': 'claude-opus-4'})
+    first_model = cast('RequestParamsMeta', {'model': 'gpt-5.6'})
+    second_model = cast('RequestParamsMeta', {'model': 'claude-opus-4'})
     tracker.track(
         session=first_session,
         client_params=client_params,
@@ -194,7 +195,7 @@ def test_submit_mcp_usage_analytics(monkeypatch) -> None:
     usage_analytics.maybe_submit_mcp_analytics(
         events=[('mcp_usage', {})],
         client_params=client_params,
-        request_meta=RequestParams.Meta.model_validate({'model': 'gpt-5.6'}),
+        request_meta=cast('RequestParamsMeta', {'model': 'gpt-5.6'}),
     )
 
     post_mock.assert_called_once()

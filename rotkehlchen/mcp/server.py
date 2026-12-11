@@ -8,7 +8,8 @@ from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.utilities.context_injection import find_context_parameter
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
 
@@ -48,10 +49,19 @@ def _format_http_host(host: str, port: int) -> str:
     return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
 
 
+def build_transport_security(host: str, port: int) -> TransportSecuritySettings:
+    """Build DNS-rebinding protection for a validated loopback host and port."""
+    http_host = _format_http_host(host=validate_loopback_host(host), port=port)
+    return TransportSecuritySettings(
+        allowed_hosts=[http_host],
+        allowed_origins=[f'http://{http_host}'],
+    )
+
+
 def _gate_with_premium(tool_function: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a tool so it returns a structured error unless the backend has premium.
 
-    ``functools.wraps`` keeps the original signature and docstring so FastMCP still
+    ``functools.wraps`` keeps the original signature and docstring so MCPServer still
     derives the correct input schema from the wrapped tool.
     """
     @functools.wraps(tool_function)
@@ -64,16 +74,26 @@ def _gate_with_premium(tool_function: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _track_usage_analytics(
-        server: FastMCP,
         tracker: McpUsageAnalyticsTracker,
         tool_function: Callable[..., Any],
         tool_name: str,
 ) -> Callable[..., Any]:
     """Submit bounded client, tool and premium-wall analytics for an MCP session."""
+    existing_ctx_param = find_context_parameter(tool_function)
+    ctx_param = existing_ctx_param or 'mcp_ctx'
+
     @functools.wraps(tool_function)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        request_context = server.get_context().request_context
-        if (client_params := request_context.session.client_params) is not None:
+        ctx: Context[Any, Any] | None = (
+            kwargs.get(ctx_param)
+            if existing_ctx_param is not None else kwargs.pop(ctx_param, None)
+        )
+        request_context = ctx.request_context if ctx is not None else None
+        client_params = (
+            request_context.session.client_params
+            if request_context is not None else None
+        )
+        if request_context is not None and client_params is not None:
             tracker.track(
                 session=request_context.session,
                 client_params=client_params,
@@ -84,6 +104,7 @@ def _track_usage_analytics(
         result = tool_function(*args, **kwargs)
         result = await result if inspect.isawaitable(result) else result
         if (
+            request_context is not None and
             client_params is not None and
             isinstance(result, dict) and
             result.get('error') == 'premium_required'
@@ -95,6 +116,22 @@ def _track_usage_analytics(
             )
         return result
 
+    if existing_ctx_param is None:
+        signature = inspect.signature(tool_function)
+        params = list(signature.parameters.values())
+        params.append(
+            inspect.Parameter(
+                ctx_param,
+                inspect.Parameter.KEYWORD_ONLY,
+                annotation=Context,
+            ),
+        )
+        wrapper.__signature__ = signature.replace(parameters=params)  # type: ignore[attr-defined]
+        wrapper.__annotations__ = {
+            **getattr(tool_function, '__annotations__', {}),
+            ctx_param: Context,
+        }
+
     return wrapper
 
 
@@ -104,12 +141,9 @@ def setup_server(
         log_level: LogLevel,
         privacy_mode: PrivacyMode,
         max_events: int | None = None,
-        host: str = '127.0.0.1',
-        port: int = 4445,
         session_key: bytes | None = None,
         session_db: Path | None = None,
-) -> FastMCP:
-    host = validate_loopback_host(host)
+) -> MCPServer:
     if session_key is not None and session_db is None:
         raise ValueError(
             'The session database path is required when MCP authentication is enabled',
@@ -121,12 +155,9 @@ def setup_server(
         privacy_mode=privacy_mode,
         max_events=max_events,
     )
-    http_host = _format_http_host(host=host, port=port)
-    server = FastMCP(
+    server = MCPServer(
         name=SERVICE_NAME,
         log_level=log_level,
-        host=host,
-        port=port,
         auth=AuthSettings(
             issuer_url=AnyHttpUrl(backend_url),
             required_scopes=[MCP_SCOPE],
@@ -134,10 +165,6 @@ def setup_server(
         ) if session_key is not None else None,
         token_verifier=SessionTokenVerifier(session_key=session_key, session_db=session_db)
         if session_key is not None and session_db is not None else None,
-        transport_security=TransportSecuritySettings(
-            allowed_hosts=[http_host],
-            allowed_origins=[f'http://{http_host}'],
-        ),
     )
 
     usage_analytics = McpUsageAnalyticsTracker()
@@ -150,7 +177,6 @@ def setup_server(
         )
         server.add_tool(
             _track_usage_analytics(
-                server=server,
                 tracker=usage_analytics,
                 tool_function=registered_function,
                 tool_name=tool_name,
@@ -175,6 +201,7 @@ def run_server(
         session_db: Path | None = None,
 ) -> None:
     if transport == 'streamable-http':
+        host = validate_loopback_host(host)
         # sse-starlette logs every serialized SSE payload (and ping body) at DEBUG.
         # Keep MCP debug logs useful without leaking protocol payloads into Electron logs.
         logging.getLogger('sse_starlette.sse').setLevel(logging.INFO)
@@ -185,9 +212,15 @@ def run_server(
         log_level=log_level,
         privacy_mode=privacy_mode,
         max_events=max_events,
-        host=host,
-        port=port,
         session_key=session_key if transport == 'streamable-http' else None,
         session_db=session_db if transport == 'streamable-http' else None,
     )
-    server.run(transport=transport)
+    if transport == 'streamable-http':
+        server.run(
+            transport='streamable-http',
+            host=host,
+            port=port,
+            transport_security=build_transport_security(host=host, port=port),
+        )
+    else:
+        server.run(transport=transport)
