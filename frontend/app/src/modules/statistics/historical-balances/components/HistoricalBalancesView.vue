@@ -19,10 +19,10 @@ import { useHistoricalBalancesView } from '@/modules/statistics/historical-balan
 
 const { t } = useI18n({ useScope: 'global' });
 
-const { modelDay, restamp, timestamp } = useAsOfDate();
+const { isToday, modelDay, restamp, timestamp } = useAsOfDate();
 const { empty, error, groups, loadedAt, loading, processingRequired, refresh } = useHistoricalBalancesAt(timestamp);
 const shownAt = computed<number>(() => get(loadedAt) ?? get(timestamp));
-const { rows: pricedRows } = useHistoricalBalanceValues(groups, shownAt);
+const { rows: pricedRows } = useHistoricalBalanceValues(groups, shownAt, isToday);
 const {
   accounts,
   filtered,

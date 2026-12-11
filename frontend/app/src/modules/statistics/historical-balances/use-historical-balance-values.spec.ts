@@ -8,12 +8,13 @@ import { PRICE_BATCH_SIZE, PriceStatus, useHistoricalBalanceValues } from './use
 
 interface InfoStub { isSpam?: boolean; resolved: boolean }
 
-const { getHistoricPrice, infoPending, infos, pricePending, prices } = await vi.hoisted(async () => {
+const { getHistoricPrice, infoPending, infos, latestPrices, pricePending, prices } = await vi.hoisted(async () => {
   const { reactive } = await import('vue');
   return {
     getHistoricPrice: vi.fn<(asset: string, timestamp: number) => BigNumber>(),
     infoPending: reactive(new Set<string>()),
     infos: reactive(new Map<string, InfoStub>()),
+    latestPrices: reactive(new Map<string, { priceMissing?: boolean; value: BigNumber }>()),
     pricePending: reactive(new Set<string>()),
     prices: reactive(new Map<string, string>()),
   };
@@ -24,6 +25,18 @@ vi.mock('@/modules/assets/prices/use-historic-price-cache', () => ({
     createKey: (asset: string, timestamp: number): string => `${asset}#${timestamp}`,
     getHistoricPrice,
     getIsPending: (key: string): boolean => pricePending.has(key),
+  }),
+}));
+vi.mock('@/modules/assets/prices/use-price-utils', () => ({
+  usePriceUtils: (): Record<string, unknown> => ({
+    getAssetPrice: (asset: string): BigNumber | undefined => latestPrices.get(asset)?.value,
+    hasCachedPrice: (asset: string): boolean => latestPrices.has(asset),
+    isPricePending: (asset: string): boolean => {
+      const entry = latestPrices.get(asset);
+      if (!entry || entry.value.isNegative())
+        return true;
+      return entry.value.isZero() && entry.priceMissing !== true;
+    },
   }),
 }));
 vi.mock('@/modules/assets/use-asset-info-retrieval', () => ({
@@ -53,8 +66,8 @@ function known(asset: string, price?: string, isSpam = false): HistoricalAssetGr
 
 let scope: EffectScope;
 
-function create(groups: HistoricalAssetGroup[]): ReturnType<typeof useHistoricalBalanceValues> {
-  const values = scope.run(() => useHistoricalBalanceValues(groups, 100));
+function create(groups: HistoricalAssetGroup[], isToday = false): ReturnType<typeof useHistoricalBalanceValues> {
+  const values = scope.run(() => useHistoricalBalanceValues(groups, 100, isToday));
   assert(values);
   return values;
 }
@@ -72,6 +85,7 @@ describe('useHistoricalBalanceValues', () => {
     scope = effectScope();
     infoPending.clear();
     infos.clear();
+    latestPrices.clear();
     pricePending.clear();
     prices.clear();
     getHistoricPrice.mockReset().mockImplementation((asset) => {
@@ -135,6 +149,22 @@ describe('useHistoricalBalanceValues', () => {
 
     expect(asked()).toBe(assets.length);
     expect(summaryOf(values).pendingCount).toBe(10);
+  });
+
+  it('should reuse cached latest prices and known-missing prices on Today without querying historic prices', async () => {
+    latestPrices.set('ETH', { value: bigNumberify('3000') });
+    latestPrices.set('SPAMMY', { priceMissing: true, value: bigNumberify('0') });
+
+    const values = create([known('ETH'), known('SPAMMY'), known('BTC', '60000')], true);
+    await nextTick();
+
+    expect(statusOf(values, 'ETH')).toBe(PriceStatus.PRICED);
+    expect(get(values.rows).find(row => row.asset === 'ETH')?.value?.toString()).toBe('3000');
+    expect(statusOf(values, 'SPAMMY')).toBe(PriceStatus.MISSING);
+    expect(statusOf(values, 'BTC')).toBe(PriceStatus.PRICED);
+    expect(getHistoricPrice).not.toHaveBeenCalledWith('ETH', expect.any(Number));
+    expect(getHistoricPrice).not.toHaveBeenCalledWith('SPAMMY', expect.any(Number));
+    expect(getHistoricPrice).toHaveBeenCalledWith('BTC', 100);
   });
 
   it('should count an asset whose price settled empty as missing, not pending', async () => {

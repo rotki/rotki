@@ -42,7 +42,7 @@ const {
 
 vi.mock('@/modules/statistics/historical-balances/use-as-of-date', async () => {
   const { ref } = await import('vue');
-  return { useAsOfDate: (): Record<string, unknown> => ({ modelDay: ref('2024-12-31'), restamp, timestamp: ref(1735689599) }) };
+  return { useAsOfDate: (): Record<string, unknown> => ({ isToday: ref(false), modelDay: ref('2024-12-31'), restamp, timestamp: ref(1735689599) }) };
 });
 vi.mock('@/modules/statistics/historical-balances/use-historical-balances-at', async () => {
   const { ref } = await import('vue');

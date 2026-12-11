@@ -41,6 +41,7 @@ const { locale, t } = useI18n({ useScope: 'global' });
 const { kindLabel } = useDataIssuesFormat();
 
 const isStale = computed<boolean>(() => Boolean(health?.stale));
+const isProcessing = computed<boolean>(() => processingState === ProcessingState.RUNNING);
 const openDataIssuesTotal = computed<number>(() => health?.openDataIssues.total ?? 0);
 
 const unprocessedFromDate = computed<string | null>(() => {
@@ -82,6 +83,7 @@ interface ProcessingFeedback {
   alertType: 'error' | 'info' | 'warning';
   message: string;
   statusTestId: string;
+  title?: string;
 }
 
 const showUnruledEvents = computed<boolean>(() => hasRealizedEvents && unruledEventsCount > 0);
@@ -97,6 +99,7 @@ const processingFeedback = computed<ProcessingFeedback | null>(() => {
         alertType: 'info',
         message: t('history.pnl.health.process_running'),
         statusTestId: 'pnl-process-running',
+        title: t('history.pnl.health.process_running_title'),
       };
     case ProcessingState.NOT_STARTED:
       return {
@@ -150,7 +153,7 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
 
 <template>
   <RuiAlert
-    v-if="isStale"
+    v-if="isStale && !isProcessing"
     :type="staleAlertType"
     data-testid="pnl-stale-alert"
   >
@@ -183,11 +186,19 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
     :type="processingFeedback.alertType"
     :data-testid="processingFeedback.alertTestId"
   >
-    <div
-      class="text-sm"
-      :data-testid="processingFeedback.statusTestId"
-    >
-      {{ processingFeedback.message }}
+    <div class="flex flex-col gap-0.5">
+      <span
+        v-if="processingFeedback.title"
+        class="font-medium"
+      >
+        {{ processingFeedback.title }}
+      </span>
+      <div
+        class="text-sm"
+        :data-testid="processingFeedback.statusTestId"
+      >
+        {{ processingFeedback.message }}
+      </div>
     </div>
   </RuiAlert>
 

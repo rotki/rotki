@@ -33,6 +33,17 @@ const ETH: HistoricalBalanceRow = {
   value: bigNumberify('2000'),
 };
 
+const PENDING_TOKEN: HistoricalBalanceRow = {
+  amount: bigNumberify('1000000'),
+  asset: 'SPAM',
+  buckets: [],
+  members: ['SPAM'],
+  partial: false,
+  price: undefined,
+  priceStatus: PriceStatus.PENDING,
+  value: undefined,
+};
+
 const loading = ref<boolean>(false);
 const processingRequired = ref<boolean>(false);
 const rows = ref<HistoricalBalanceRow[]>([]);
@@ -69,12 +80,22 @@ describe('useHistoricalBalancesExport', () => {
   it.each([
     ['loading', (): void => set(loading, true), 'historical_balances.export.blocked.loading'],
     ['unprocessed events', (): void => set(processingRequired, true), 'historical_balances.export.blocked.processing'],
-    ['a price still loading', (): void => set(summary, { ...get(summary), pendingCount: 1 }), 'historical_balances.export.blocked.pending'],
+    ['no prices loaded yet', (): void => {
+      set(rows, [PENDING_TOKEN]);
+      set(summary, { ...get(summary), pendingCount: 1 });
+    }, 'historical_balances.export.blocked.pending'],
     ['no rows', (): void => set(rows, []), 'historical_balances.export.blocked.empty'],
   ])('should hold the export back while there is %s', (_, arrange, reason) => {
     arrange();
 
     expect(get(create().blockedReason)).toBe(reason);
+  });
+
+  it('should allow exporting when priced rows are ready even if unpriced tokens are still pending', () => {
+    set(rows, [ETH, PENDING_TOKEN]);
+    set(summary, { ...get(summary), pendingCount: 1 });
+
+    expect(get(create().blockedReason)).toBeUndefined();
   });
 
   it('should download the day as CSV in the user\'s delimiter, named after the day and any filter', () => {

@@ -5074,6 +5074,7 @@
         "process_not_started": "Processing could not start right now because another history task is running.",
         "process_now": "Process now",
         "process_running": "Cost basis recalculation is in progress. This report will refresh automatically when processing finishes.",
+        "process_running_title": "Calculating cost basis",
         "review_accounting_rules": "Review accounting rules",
         "review_missing_prices": "Review missing prices",
         "stale_after_period_description": "History events, accounting rules, or settings changed after this period (starting {date}). Figures below are unaffected, though processing is needed for newer periods.",

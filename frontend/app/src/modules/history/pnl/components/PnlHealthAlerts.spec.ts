@@ -196,14 +196,25 @@ describe('pnl health alerts', () => {
     expect(alert.text()).not.toContain('Jan 1, 1970');
   });
 
-  it.each([
-    {
-      expectedAlertTestId: 'pnl-processing-running-alert',
-      expectedAlertType: 'info',
-      expectedStatusTestId: 'pnl-process-running',
-      expectedText: 'history.pnl.health.process_running',
+  it('should replace the stale banner with the in-progress banner while cost basis processing is running', () => {
+    const staleRunningWrapper = mountAlerts({
+      hasRealizedEvents: false,
+      health: makeHealth({ stale: true, unprocessedFromTs: JAN_15_2026_MS }),
       processingState: ProcessingState.RUNNING,
-    },
+      toTimestamp: END_OF_2026,
+    });
+
+    expect(staleRunningWrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(staleRunningWrapper.find('[data-testid="pnl-process-now"]').exists()).toBe(false);
+    const alert = staleRunningWrapper.get('[data-testid="pnl-processing-running-alert"]');
+    expect(alert.attributes('data-type')).toBe('info');
+    expect(alert.text()).toContain('history.pnl.health.process_running_title');
+    expect(alert.get('[data-testid="pnl-process-running"]').text()).toContain('history.pnl.health.process_running');
+    expect(alert.text()).not.toContain('history.pnl.health.stale_description_empty_from');
+    expect(alert.text()).not.toContain('Jan 15, 2026');
+  });
+
+  it.each([
     {
       expectedAlertTestId: 'pnl-processing-status-alert',
       expectedAlertType: 'warning',
@@ -234,8 +245,7 @@ describe('pnl health alerts', () => {
     });
     expect(staleWrapper.get(`[data-testid="${expectedStatusTestId}"]`).text()).toContain(expectedText);
     expect(staleWrapper.find(`[data-testid="${expectedAlertTestId}"]`).exists()).toBe(false);
-    expect(staleWrapper.get('[data-testid="pnl-process-now"]').attributes('data-loading'))
-      .toBe(String(processingState === ProcessingState.RUNNING));
+    expect(staleWrapper.get('[data-testid="pnl-process-now"]').attributes('data-loading')).toBe('false');
 
     const freshWrapper = mountAlerts({
       health: makeHealth({ stale: false }),
