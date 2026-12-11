@@ -21,6 +21,7 @@ from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
+from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
@@ -3274,6 +3275,106 @@ def test_zero_amount_swap_counterpart_leg_does_not_emit_incomplete_swap(
         issue.payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
         for issue in issues
     )
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_ens_migration_and_standalone_withdrawal_claim_skip_incomplete_swap(
+        database: DBHandler,
+) -> None:
+    """ENS v2 `MIGRATE/SPEND` migrations (`counterparty='ens'`) and standalone
+    `WITHDRAWAL/REMOVE_ASSET` protocol claims (e.g. GnosisDAO treasury redemption with no
+    outgoing non-fee leg) must not emit false `INCOMPLETE_SWAP` issues, while non-ENS
+    unpaired `MIGRATE/SPEND` events still do."""
+    from rotkehlchen.chain.decoding.constants import CPT_GAS
+
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.MIGRATE,
+        event_subtype=HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.REMOVE_ASSET,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    tx_ens = make_evm_tx_hash()
+    tx_gnosisdao = make_evm_tx_hash()
+    tx_other_migrate = make_evm_tx_hash()
+    ids = _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[
+            _event(at=1, amount='5', event_type=HistoryEventType.RECEIVE),
+            # 1) ENS v2 migration (+ gas fee): no INCOMPLETE_SWAP
+            _event(
+                at=2,
+                amount='1',
+                event_type=HistoryEventType.MIGRATE,
+                event_subtype=HistoryEventSubType.SPEND,
+                counterparty=CPT_ENS,
+                tx_ref=tx_ens,
+                sequence_index=0,
+            ),
+            _event(
+                at=2,
+                amount='0.001',
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.FEE,
+                counterparty=CPT_GAS,
+                tx_ref=tx_ens,
+                sequence_index=1,
+            ),
+            # 2) GnosisDAO treasury redemption (multi-asset standalone REMOVE_ASSET + gas fee):
+            #    no INCOMPLETE_SWAP
+            _event(
+                at=3,
+                amount='10',
+                asset=A_DAI,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.REMOVE_ASSET,
+                counterparty='gnosisdao',
+                tx_ref=tx_gnosisdao,
+                sequence_index=0,
+            ),
+            _event(
+                at=3,
+                amount='0.5',
+                asset=A_ETH,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.REMOVE_ASSET,
+                counterparty='gnosisdao',
+                tx_ref=tx_gnosisdao,
+                sequence_index=1,
+            ),
+            _event(
+                at=3,
+                amount='0.0001',
+                asset=A_ETH,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.FEE,
+                counterparty=CPT_GAS,
+                tx_ref=tx_gnosisdao,
+                sequence_index=2,
+            ),
+            # 3) Negative control: non-ENS unpaired MIGRATE/SPEND -> still INCOMPLETE_SWAP
+            _event(
+                at=4,
+                amount='1',
+                event_type=HistoryEventType.MIGRATE,
+                event_subtype=HistoryEventSubType.SPEND,
+                counterparty='polygon',
+                tx_ref=tx_other_migrate,
+                sequence_index=0,
+            ),
+        ],
+    )
+    manager = DataIssuesManager(database)
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
+    assert len(issues) == 1
+    assert issues[0].event_identifier == int(ids[6])
+    assert issues[0].payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
 
 
 @pytest.mark.usefixtures('queried_prices')

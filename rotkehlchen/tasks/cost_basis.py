@@ -68,6 +68,7 @@ from rotkehlchen.api.websockets.typedefs import (
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
+from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
@@ -2261,6 +2262,46 @@ def _has_zero_amount_counterpart_leg(
     return True
 
 
+def _is_standalone_non_swap_slice(
+        unpaired_swap_slice: Sequence[HistoryBaseEntry],
+        group_events: Sequence[HistoryBaseEntry],
+) -> bool:
+    """Whether `unpaired_swap_slice` consists solely of legitimately single-sided events
+    that should not raise `INCOMPLETE_SWAP`:
+    - ENS v2 NameWrapper `MIGRATE/SPEND` migrations (`counterparty == CPT_ENS`), or
+    - standalone `WITHDRAWAL/REMOVE_ASSET` protocol claims with no outgoing non-fee leg in the
+      group (e.g. GnosisDAO treasury redemption).
+    """
+    non_fee_legs = [
+        ev for ev in unpaired_swap_slice
+        if ev.amount > ZERO and ev.event_subtype != HistoryEventSubType.FEE
+    ]
+    if len(non_fee_legs) == 0:
+        return False
+
+    if all(
+        ev.event_type == HistoryEventType.MIGRATE and
+        ev.event_subtype == HistoryEventSubType.SPEND and
+        getattr(ev, 'counterparty', None) == CPT_ENS
+        for ev in non_fee_legs
+    ):
+        return True
+
+    if all(
+        ev.event_type == HistoryEventType.WITHDRAWAL and
+        ev.event_subtype == HistoryEventSubType.REMOVE_ASSET
+        for ev in non_fee_legs
+    ):
+        has_outgoing_non_fee_leg = any(
+            ev.event_subtype != HistoryEventSubType.FEE and
+            ev.maybe_get_direction() == EventDirection.OUT
+            for ev in group_events
+        )
+        return not has_outgoing_non_fee_leg
+
+    return False
+
+
 def _detect_incomplete_swaps(
         events: Sequence[HistoryBaseEntry],
         rules: _Rules,
@@ -2321,7 +2362,8 @@ def _detect_incomplete_swaps(
                 bucket_cache=bucket_cache,
                 single_exchange_labels=single_exchange_labels,
             ) and
-            not _has_zero_amount_counterpart_leg(unpaired_swap_slice, other_events)
+            not _has_zero_amount_counterpart_leg(unpaired_swap_slice, other_events) and
+            not _is_standalone_non_swap_slice(unpaired_swap_slice, group_events)
         ):
             slice_is_stale = (
                 cost_basis_pass.from_ts is None or
