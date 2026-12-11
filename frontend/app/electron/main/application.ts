@@ -12,6 +12,7 @@ import { SettingsManager } from '@electron/main/settings-manager';
 import { StarlingHandler } from '@electron/main/starling-handler';
 import { TrayManager } from '@electron/main/tray-manager';
 import { WindowManager } from '@electron/main/window-manager';
+import { isDevelopBuild, userDataPath } from '@shared/develop-build';
 import { DEFAULT_COLIBRI_PORT, DEFAULT_MCP_PORT, DEFAULT_PORT, DEFAULT_PROXY_PORT } from '@shared/port-utils';
 import { checkIfDevelopment, startPromise } from '@shared/utils';
 import { app, protocol } from 'electron';
@@ -62,8 +63,15 @@ export class Application {
     },
   };
 
+  /**
+   * A develop build (core's production rule, see `isDevelopBuild`) moves off the release's
+   * `userData` first: everything constructed below reads it, and Electron takes the session data
+   * and the single-instance lock from it.
+   */
   constructor() {
-    this.logger = new LogService(app);
+    const develop = isDevelopBuild({ packaged: app.isPackaged, version: __APP_VERSION__ });
+    app.setPath('userData', userDataPath(develop, app.getPath('userData')));
+    this.logger = new LogService(app, develop);
     this.logger.setLogLevel(resolveLogLevel(undefined, this.appConfig.isDev));
     this.settings = new SettingsManager(app);
     this.processHandler = new StarlingHandler(this.logger, this.appConfig);
