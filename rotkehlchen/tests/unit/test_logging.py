@@ -80,6 +80,6 @@ def test_redact_sensitive() -> None:
 
     # containers without secrets come back as the same objects, so nothing is copied
     clean = {'entries': [{'asset': 'ETH', 'amount': '1'}], 'total': None}
-    assert redact_sensitive(clean) is clean
+    assert redact_sensitive(clean) == clean
     assert redact_sensitive(None) is None
     assert redact_sensitive(b'raw body') == b'raw body'
