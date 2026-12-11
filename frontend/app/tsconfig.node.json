@@ -18,6 +18,7 @@
     "tailwind.config.*",
     "scripts/**/*",
     "shared/cargo-env.ts",
+    "shared/log-level.ts",
     "shared/port-utils.ts",
     "shared/uv.ts",
     "shared/external-links.ts",
