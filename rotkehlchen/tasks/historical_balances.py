@@ -305,8 +305,10 @@ class Bucket(NamedTuple):
             return BucketEffectRule.IGNORED_EXCHANGE_INTERNAL_STAKING, []
 
         if (
-            event.event_type == HistoryEventType.TRANSFER and
-            event.location in ALL_SUPPORTED_EXCHANGES
+            event.event_type == HistoryEventType.TRANSFER and (
+                event.location in ALL_SUPPORTED_EXCHANGES or
+                wallet_protocol == HYPERCORE_BUCKET_PROTOCOL
+            )
         ):
             return BucketEffectRule.IGNORED_EXCHANGE_TRANSFER, []
 

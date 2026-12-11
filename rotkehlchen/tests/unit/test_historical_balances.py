@@ -59,6 +59,7 @@ from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
+from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
     HistoryEventSubType,
@@ -946,6 +947,113 @@ def test_hypercore_events_are_kept_out_of_the_hyperevm_wallet_bucket(
             'ORDER BY timestamp',
             (EventMetricKey.BALANCE.serialize(),),
         ).fetchall() == [(HYPERCORE_BUCKET_PROTOCOL, '10'), (None, '3')]
+
+
+def test_hypercore_usdc_trade_after_arbitrum_deposit_and_internal_transfer(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """An Arbitrum->Hyperliquid deposit followed by a Perp->Spot internal transfer and a
+    HyperCore USDC->HYPE spot trade must not debit bucket_hypercore on the internal transfer
+    or trigger a negative balance on the trade.
+    """
+    arb_usdc = Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831')
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(
+            write_cursor=write_cursor,
+            asset_identifiers=[arb_usdc.identifier, A_HYPE.identifier],
+        )
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                EvmEvent(  # Initial Arbitrum USDC balance
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758026000000),
+                    location=LOCATION_ARBITRUM_ONE,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=arb_usdc,
+                    amount=FVal('200'),
+                    location_label=TEST_ADDR1,
+                ),
+                EvmEvent(  # Arbitrum -> Hyperliquid bridge deposit
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758026452000),
+                    location=LOCATION_ARBITRUM_ONE,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.BRIDGE,
+                    asset=arb_usdc,
+                    amount=FVal('168.48'),
+                    location_label=TEST_ADDR1,
+                    counterparty='hyperliquid',
+                ),
+                AssetMovement(  # HyperCore deposit AssetMovement
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1758026455193),
+                    asset=arb_usdc,
+                    amount=FVal('168.48'),
+                    unique_id='hl-deposit-1',
+                    location_label=TEST_ADDR1,
+                ),
+                HistoryEvent(  # HyperCore accountClassTransfer (Perp -> Spot)
+                    group_identifier='hl-internal-transfer-1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758026500000),
+                    location=LOCATION_HYPERLIQUID,
+                    event_type=HistoryEventType.TRANSFER,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=arb_usdc,
+                    amount=FVal('168.48'),
+                    location_label=TEST_ADDR1,
+                    notes='Hyperliquid internal transfer',
+                ),
+                SwapEvent(  # HyperCore spot trade spending USDC
+                    group_identifier='hl-spot-trade-1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1758027310482),
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=arb_usdc,
+                    amount=FVal('80.52352'),
+                    location_label=TEST_ADDR1,
+                ),
+                SwapEvent(  # HyperCore spot trade receiving HYPE
+                    group_identifier='hl-spot-trade-1',
+                    sequence_index=1,
+                    timestamp=TimestampMS(1758027310482),
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    asset=A_HYPE,
+                    amount=FVal('2'),
+                    location_label=TEST_ADDR1,
+                ),
+            ],
+        )
+
+    match_asset_movements(database=database)
+    process_historical_balances(database, messages_aggregator)
+
+    assert DataIssuesManager(database).list_issues() == []
+
+    with database.conn.read_ctx() as cursor:
+        hl_usdc_metrics = cursor.execute(
+            'SELECT protocol, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND location_label = ? AND asset = ? '
+            'ORDER BY timestamp, sequence_index',
+            (
+                EventMetricKey.BALANCE.serialize(),
+                LOCATION_HYPERLIQUID,
+                TEST_ADDR1,
+                arb_usdc.identifier,
+            ),
+        ).fetchall()
+    assert hl_usdc_metrics == [
+        (HYPERCORE_BUCKET_PROTOCOL, '168.48'),
+        (HYPERCORE_BUCKET_PROTOCOL, '87.95648'),
+    ]
 
 
 def test_deposit_to_protocol_updates_wallet_and_protocol_buckets(

@@ -881,8 +881,7 @@ class HistoryEventFilterSchema(
         filter_query: HistoryEventFilterQuery | HistoryEventWithTxRefFilterQuery | HistoryEventWithCounterpartyFilterQuery | SolanaEventFilterQuery | (EvmEventFilterQuery | EthStakingEventFilterQuery)  # noqa: E501
         if (not should_query_eth_staking_event and not multi_chain_query and (
             tx_ref_types == {ChainType.EVM} or
-            (addresses is not None and all_addrs_are_evm) or
-            (location_labels is not None and all(is_checksum_address(x) for x in location_labels))
+            (addresses is not None and all_addrs_are_evm)
         )):
             filter_query = EvmEventFilterQuery.make(
                 **common_arguments,
@@ -892,8 +891,7 @@ class HistoryEventFilterSchema(
             )
         elif (not multi_chain_query and (
             tx_ref_types == {ChainType.SOLANA} or
-            (addresses is not None and all_addrs_are_solana) or
-            (location_labels is not None and all(is_valid_solana_address(x) for x in location_labels))  # noqa: E501
+            (addresses is not None and all_addrs_are_solana)
         )):
             filter_query = SolanaEventFilterQuery.make(
                 **common_arguments,
