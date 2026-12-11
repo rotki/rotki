@@ -508,7 +508,6 @@ def test_wsol_reconcile_edge_cases(
     from rotkehlchen.db.history_events import DBHistoryEvents
     from rotkehlchen.history.data_issues.manager import DataIssuesManager
     from rotkehlchen.tasks.historical_balances import process_historical_balances
-    from rotkehlchen.types import TimestampMS
     from rotkehlchen.user_messages import MessagesAggregator
 
     tx3_events = decoder._decode_transaction(txs[2])[0]

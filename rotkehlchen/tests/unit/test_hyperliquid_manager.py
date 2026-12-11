@@ -575,7 +575,6 @@ def test_backfill_legacy_hypercore_internal_transfers(database: DBHandler) -> No
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.cache import DBCacheStatic
     from rotkehlchen.db.ranges import DBQueryRanges
-    from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.asset_movement import AssetMovement
     from rotkehlchen.tasks.historical_balances import (
         HYPERCORE_BUCKET_PROTOCOL,
@@ -594,7 +593,7 @@ def test_backfill_legacy_hypercore_internal_transfers(database: DBHandler) -> No
         'delta': {
             'type': 'subAccountTransfer',
             'usdc': '30.0',
-            'user': ADDRESS.lower(),
+            'user': str(ADDRESS).lower(),
             'destination': sub_account,
         },
     }

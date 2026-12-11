@@ -1160,7 +1160,7 @@ def test_exchange_credential_change_marks_stale_and_rebuilds_null_label_buckets(
     """Adding or removing an exchange credential marks balances and cost basis stale and
     rebuilds previously merged NULL-labeled exchange buckets without any new history events.
     """
-    from rotkehlchen.types import ApiKey, ApiSecret
+    from rotkehlchen.types import ApiSecret
     with database.user_write() as write_cursor:
         DBHistoryEvents(database).add_history_events(
             write_cursor=write_cursor,
