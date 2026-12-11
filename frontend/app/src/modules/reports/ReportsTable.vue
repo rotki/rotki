@@ -7,7 +7,6 @@ import { storeToRefs } from 'pinia';
 import { computed, onBeforeMount, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { TableId, useRememberTableSorting } from '@/modules/core/table/use-remember-table-sorting';
 import UpgradeRow from '@/modules/history/UpgradeRow.vue';
 import ProfitLossOverview from '@/modules/reports/ProfitLossOverview.vue';
@@ -94,81 +93,80 @@ useRememberTableSorting<ReportData>(TableId.REPORTS, sort, tableHeaders);
     <h2 class="text-base font-semibold text-rui-text">
       {{ t('profit_loss_reports.title') }}
     </h2>
-    <TableFrame>
-      <RuiDataTable
-        v-model:expanded="expanded"
-        v-model:sort="sort"
-        :cols="tableHeaders"
-        :rows="items"
-        single-expand
-        row-attr="identifier"
-        data-testid="reports-table"
+    <RuiDataTable
+      v-model:expanded="expanded"
+      v-model:sort="sort"
+      outlined
+      :cols="tableHeaders"
+      :rows="items"
+      single-expand
+      row-attr="identifier"
+      data-testid="reports-table"
+    >
+      <template
+        v-if="showUpgradeMessage"
+        #body.prepend
       >
-        <template
-          v-if="showUpgradeMessage"
-          #body.prepend
+        <UpgradeRow
+          :total="limits.total"
+          :limit="limits.limit"
+          :colspan="tableHeaders.length"
+          :label="t('plan_limit.labels.reports')"
+        />
+      </template>
+      <template #item.timestamp="{ row }">
+        <DateDisplay
+          class="text-rui-text-secondary"
+          :timestamp="row.timestamp"
+        />
+      </template>
+      <template #item.startTs="{ row }">
+        <i18n-t
+          scope="global"
+          keypath="profit_loss_report.report_period"
+          tag="span"
+          class="font-medium text-rui-text"
         >
-          <UpgradeRow
-            :total="limits.total"
-            :limit="limits.limit"
-            :colspan="tableHeaders.length"
-            :label="t('plan_limit.labels.reports')"
-          />
-        </template>
-        <template #item.timestamp="{ row }">
-          <DateDisplay
-            class="text-rui-text-secondary"
-            :timestamp="row.timestamp"
-          />
-        </template>
-        <template #item.startTs="{ row }">
-          <i18n-t
-            scope="global"
-            keypath="profit_loss_report.report_period"
-            tag="span"
-            class="font-medium text-rui-text"
-          >
-            <template #start>
-              <DateDisplay
-                no-time
-                :timestamp="row.startTs"
-              />
-            </template>
-            <template #end>
-              <DateDisplay
-                no-time
-                :timestamp="row.endTs"
-              />
-            </template>
-          </i18n-t>
-        </template>
-        <template #item.free="{ row }">
-          <FiatDisplay
-            :value="row.free"
-            :currency="row.settings.profitCurrency ?? undefined"
-            pnl
-          />
-        </template>
-        <template #item.taxable="{ row }">
-          <FiatDisplay
-            :value="row.taxable"
-            :currency="row.settings.profitCurrency ?? undefined"
-            pnl
-          />
-        </template>
-        <template #item.actions="{ row }">
-          <ReportsTableRowActions
-            :report-id="row.identifier"
-            @delete="deleteReport(row.identifier)"
-          />
-        </template>
-        <template #expanded-item="{ row }">
-          <ProfitLossOverview
-            flat
-            :report="row"
-          />
-        </template>
-      </RuiDataTable>
-    </TableFrame>
+          <template #start>
+            <DateDisplay
+              no-time
+              :timestamp="row.startTs"
+            />
+          </template>
+          <template #end>
+            <DateDisplay
+              no-time
+              :timestamp="row.endTs"
+            />
+          </template>
+        </i18n-t>
+      </template>
+      <template #item.free="{ row }">
+        <FiatDisplay
+          :value="row.free"
+          :currency="row.settings.profitCurrency ?? undefined"
+          pnl
+        />
+      </template>
+      <template #item.taxable="{ row }">
+        <FiatDisplay
+          :value="row.taxable"
+          :currency="row.settings.profitCurrency ?? undefined"
+          pnl
+        />
+      </template>
+      <template #item.actions="{ row }">
+        <ReportsTableRowActions
+          :report-id="row.identifier"
+          @delete="deleteReport(row.identifier)"
+        />
+      </template>
+      <template #expanded-item="{ row }">
+        <ProfitLossOverview
+          flat
+          :report="row"
+        />
+      </template>
+    </RuiDataTable>
   </section>
 </template>

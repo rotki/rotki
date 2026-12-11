@@ -56,7 +56,6 @@ function createWrapper(): VueWrapper<InstanceType<typeof AssetMissingMappings>> 
         MissingMappingDismissButton: true,
         PillFilterBar: true,
         RuiDataTable: TableStub,
-        TableFrame: { template: '<div><slot /></div>' },
         TablePageLayout: { template: '<div><slot /></div>' },
       },
     },

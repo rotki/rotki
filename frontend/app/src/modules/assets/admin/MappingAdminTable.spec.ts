@@ -21,6 +21,7 @@ const TableStub = defineComponent({
   emits: ['update:pagination'],
   props: ['cols', 'rows', 'rowAttr', 'loading', 'pagination'],
   template: `<div>
+    <slot name="toolbar" />
     <div v-for="(row, index) in rows" :key="index" data-testid="row">
       <span v-for="col in cols" :key="col.key" :data-col="col.key"><slot :name="'item.' + col.key" :row="row" /></span>
     </div>
@@ -45,7 +46,6 @@ const stubs = {
   },
   RuiDataTable: TableStub,
   RuiIcon: true,
-  TableFrame: { template: '<div><slot name="toolbar" /><slot /></div>' },
 };
 
 function collection<T>(data: T[]): Collection<T> {

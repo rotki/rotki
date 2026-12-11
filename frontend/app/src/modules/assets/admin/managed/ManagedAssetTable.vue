@@ -16,7 +16,6 @@ import { useAssetDisplayHelpers } from '@/modules/assets/admin/use-asset-display
 import { useManagedAssetOperations } from '@/modules/assets/admin/use-managed-asset-operations';
 import { useManagedAssetTable } from '@/modules/assets/admin/use-managed-asset-table';
 import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import HashLink from '@/modules/shell/components/HashLink.vue';
 
@@ -86,7 +85,23 @@ const { canBeEdited, canBeIgnored, disabledRows, formatType, getAsset } = useAss
 </script>
 
 <template>
-  <TableFrame data-testid="managed-assets-table">
+  <RuiDataTable
+    v-model="tableSelection"
+    v-model:pagination.external="paginationModel"
+    v-model:sort.external="sortModel"
+    dense
+    outlined
+    :rows="data"
+    :empty="emptyState"
+    :loading="loading"
+    :cols="cols"
+    :expanded="expanded"
+    :disabled-rows="disabledRows"
+    row-attr="identifier"
+    data-testid="managed-assets-table"
+    single-expand
+    sticky-header
+  >
     <template #toolbar>
       <ManagedAssetActions
         v-model:pill-params="pillParams"
@@ -101,83 +116,65 @@ const { canBeEdited, canBeIgnored, disabledRows, formatType, getAsset } = useAss
         @refresh:ignored="fetchIgnoredAssets()"
       />
     </template>
-
-    <RuiDataTable
-      v-model="tableSelection"
-      v-model:pagination.external="paginationModel"
-      v-model:sort.external="sortModel"
-      dense
-      :rows="data"
-      :empty="emptyState"
-      :loading="loading"
-      :cols="cols"
-      :expanded="expanded"
-      :disabled-rows="disabledRows"
-      row-attr="identifier"
-      data-testid="managed-assets-table"
-      single-expand
-      sticky-header
-    >
-      <template #item.symbol="{ row }">
-        <ManagedAssetName
-          :asset="getAsset(row)"
-          :rebasing="!!row.isRebasing"
-        />
-      </template>
-      <template #item.address="{ row }">
-        <HashLink
-          v-if="row.address"
-          :text="row.address"
-          :location="getAssetLocation(row)"
-          type="token"
-        />
-      </template>
-      <template #item.started="{ row }">
-        <DateDisplay
-          v-if="row.started"
-          :timestamp="row.started"
-        />
-        <span v-else>-</span>
-      </template>
-      <template #item.type="{ row }">
-        {{ formatType(row.assetType) }}
-      </template>
-      <template #item.spam="{ row }">
-        <SpamAssessmentHint :assessment="getSpamAssessment(row.identifier)" />
-      </template>
-      <template #item.ignored="{ row }">
-        <ManagedAssetIgnoreSwitch
-          v-if="canBeIgnored(row)"
-          :asset="row"
-          :loading="loadingIgnore === row.identifier"
-          :menu-loading="loadingWhitelist === row.identifier || loadingSpam === row.identifier"
-          @toggle-ignore="toggleIgnoreAsset(row)"
-          @toggle-whitelist="toggleWhitelistAsset(row.identifier)"
-          @toggle-spam="toggleSpam(row)"
-        />
-      </template>
-      <template #item.actions="{ row }">
-        <ManagedAssetRowActions
-          v-if="canBeEdited(row)"
-          :identifier="row.identifier"
-          :delete-confirm="deleteConfirm(row)"
-          @edit="edit(row)"
-          @delete="deleteAsset(row)"
-        />
-      </template>
-      <template #expanded-item="{ row }">
-        <AssetUnderlyingTokens
-          v-if="row.underlyingTokens"
-          :tokens="row.underlyingTokens"
-        />
-      </template>
-      <template #item.expand="{ row }">
-        <RuiTableRowExpander
-          v-if="row.underlyingTokens && row.underlyingTokens.length > 0"
-          :expanded="isExpanded(row.identifier)"
-          @click="expand(row)"
-        />
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+    <template #item.symbol="{ row }">
+      <ManagedAssetName
+        :asset="getAsset(row)"
+        :rebasing="!!row.isRebasing"
+      />
+    </template>
+    <template #item.address="{ row }">
+      <HashLink
+        v-if="row.address"
+        :text="row.address"
+        :location="getAssetLocation(row)"
+        type="token"
+      />
+    </template>
+    <template #item.started="{ row }">
+      <DateDisplay
+        v-if="row.started"
+        :timestamp="row.started"
+      />
+      <span v-else>-</span>
+    </template>
+    <template #item.type="{ row }">
+      {{ formatType(row.assetType) }}
+    </template>
+    <template #item.spam="{ row }">
+      <SpamAssessmentHint :assessment="getSpamAssessment(row.identifier)" />
+    </template>
+    <template #item.ignored="{ row }">
+      <ManagedAssetIgnoreSwitch
+        v-if="canBeIgnored(row)"
+        :asset="row"
+        :loading="loadingIgnore === row.identifier"
+        :menu-loading="loadingWhitelist === row.identifier || loadingSpam === row.identifier"
+        @toggle-ignore="toggleIgnoreAsset(row)"
+        @toggle-whitelist="toggleWhitelistAsset(row.identifier)"
+        @toggle-spam="toggleSpam(row)"
+      />
+    </template>
+    <template #item.actions="{ row }">
+      <ManagedAssetRowActions
+        v-if="canBeEdited(row)"
+        :identifier="row.identifier"
+        :delete-confirm="deleteConfirm(row)"
+        @edit="edit(row)"
+        @delete="deleteAsset(row)"
+      />
+    </template>
+    <template #expanded-item="{ row }">
+      <AssetUnderlyingTokens
+        v-if="row.underlyingTokens"
+        :tokens="row.underlyingTokens"
+      />
+    </template>
+    <template #item.expand="{ row }">
+      <RuiTableRowExpander
+        v-if="row.underlyingTokens && row.underlyingTokens.length > 0"
+        :expanded="isExpanded(row.identifier)"
+        @click="expand(row)"
+      />
+    </template>
+  </RuiDataTable>
 </template>

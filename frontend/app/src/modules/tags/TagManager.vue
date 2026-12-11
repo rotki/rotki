@@ -6,7 +6,6 @@ import { storeToRefs } from 'pinia';
 import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAddQuery } from '@/modules/core/common/use-add-query';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { TableId, useRememberTableSorting } from '@/modules/core/table/use-remember-table-sorting';
 import { useTableRowDeletion } from '@/modules/core/table/use-table-row-deletion';
 import { useSessionMetadataStore } from '@/modules/session/use-session-metadata-store';
@@ -105,7 +104,16 @@ onMounted(async () => {
       </RuiButton>
     </template>
 
-    <TableFrame>
+    <RuiDataTable
+      v-model:sort="sort"
+      dense
+      outlined
+      :rows="tags"
+      row-attr="name"
+      :cols="headers"
+      :search="search"
+      data-testid="tag-manager-table"
+    >
       <template #toolbar>
         <RuiTextField
           v-model="search"
@@ -121,60 +129,52 @@ onMounted(async () => {
           data-testid="tag-manager-search"
         />
       </template>
-      <FailureStrip
-        v-if="deleteFailure"
-        class="m-3"
-        :title="deleteFailure.title"
-        :failure="deleteFailure.failure"
-        data-testid="tag-manager-delete-error"
-      />
-      <RuiDataTable
-        v-model:sort="sort"
-        dense
-        :rows="tags"
-        row-attr="name"
-        :cols="headers"
-        :search="search"
-        data-testid="tag-manager-table"
-      >
-        <template #item.name="{ row }">
-          <TagIcon
-            :tag="row"
-            small
-          />
-        </template>
-        <template #item.action="{ row }">
-          <RowActions
-            v-if="!isReservedTag(row.name)"
-            align="end"
-            :delete-confirm="deleteConfirm(row)"
-            @edit-click="editItem(row)"
-            @delete-click="deleteRow(row)"
-          />
-          <RuiTooltip
-            v-else
-            class="flex justify-end"
-            :options="{ placement: 'top' }"
-            :open-delay="400"
-          >
-            <template #activator>
-              <span
-                class="inline-flex size-9 items-center justify-center text-rui-text-disabled"
-                tabindex="0"
-                :aria-label="t('tag_manager.system_tag')"
-                data-testid="tag-manager-system-tag"
-              >
-                <RuiIcon
-                  name="lu-lock"
-                  size="16"
-                />
-              </span>
-            </template>
-            {{ t('tag_manager.system_tag') }}
-          </RuiTooltip>
-        </template>
-      </RuiDataTable>
-    </TableFrame>
+      <template #status>
+        <FailureStrip
+          v-if="deleteFailure"
+          class="m-3"
+          :title="deleteFailure.title"
+          :failure="deleteFailure.failure"
+          data-testid="tag-manager-delete-error"
+        />
+      </template>
+      <template #item.name="{ row }">
+        <TagIcon
+          :tag="row"
+          small
+        />
+      </template>
+      <template #item.action="{ row }">
+        <RowActions
+          v-if="!isReservedTag(row.name)"
+          align="end"
+          :delete-confirm="deleteConfirm(row)"
+          @edit-click="editItem(row)"
+          @delete-click="deleteRow(row)"
+        />
+        <RuiTooltip
+          v-else
+          class="flex justify-end"
+          :options="{ placement: 'top' }"
+          :open-delay="400"
+        >
+          <template #activator>
+            <span
+              class="inline-flex size-9 items-center justify-center text-rui-text-disabled"
+              tabindex="0"
+              :aria-label="t('tag_manager.system_tag')"
+              data-testid="tag-manager-system-tag"
+            >
+              <RuiIcon
+                name="lu-lock"
+                size="16"
+              />
+            </span>
+          </template>
+          {{ t('tag_manager.system_tag') }}
+        </RuiTooltip>
+      </template>
+    </RuiDataTable>
 
     <TagFormDialog
       v-model="tag"

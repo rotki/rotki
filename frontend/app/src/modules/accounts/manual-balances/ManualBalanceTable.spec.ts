@@ -89,6 +89,8 @@ vi.mock('@/modules/core/table/use-server-table', async () => {
 const TableStub = defineComponent({
   props: ['cols', 'rows', 'loading', 'sort', 'pagination'],
   template: `<div>
+    <div data-testid="toolbar"><slot name="toolbar" /></div>
+    <slot name="status" />
     <template v-for="row in rows" :key="row.identifier">
       <slot name="item.actions" :row="row" />
     </template>
@@ -123,7 +125,6 @@ function createWrapper(type: 'balances' | 'liabilities' = 'balances'): VueWrappe
         PillFilterBar: true,
         RowActions: RowActionsStub,
         RuiDataTable: TableStub,
-        TableFrame: { template: '<div><div data-testid="toolbar"><slot name="toolbar" /></div><slot /></div>' },
       },
     },
     props: { type },

@@ -10,7 +10,6 @@ import Eth2ValidatorLimitRow from '@/modules/accounts/blockchain/eth2/Eth2Valida
 import EthStakingValidatorsToolbar from '@/modules/accounts/EthStakingValidatorsToolbar.vue';
 import EthStakingValidatorsTotalRow from '@/modules/accounts/EthStakingValidatorsTotalRow.vue';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 import HashLink from '@/modules/shell/components/HashLink.vue';
@@ -77,7 +76,18 @@ defineExpose({
 </script>
 
 <template>
-  <TableFrame>
+  <RuiDataTable
+    v-model="tableSelection"
+    v-model:sort.external="sort"
+    v-model:pagination.external="pagination"
+    dense
+    outlined
+    row-attr="index"
+    :cols="cols"
+    :rows="rows.data"
+    sticky-header
+    :empty="emptyState"
+  >
     <template #toolbar>
       <EthStakingValidatorsToolbar
         v-model:filters="filters"
@@ -89,81 +99,71 @@ defineExpose({
         @delete="deleteSelectedValidators()"
       />
     </template>
-    <FailureStrip
-      v-if="deleteFailure"
-      class="m-3"
-      :title="deleteFailure.title"
-      :failure="deleteFailure.failure"
-      data-testid="eth-validators-delete-error"
-    />
-    <RuiDataTable
-      v-model="tableSelection"
-      v-model:sort.external="sort"
-      v-model:pagination.external="pagination"
-      dense
-      row-attr="index"
-      :cols="cols"
-      :rows="rows.data"
-      sticky-header
-      :empty="emptyState"
+    <template #status>
+      <FailureStrip
+        v-if="deleteFailure"
+        class="m-3"
+        :title="deleteFailure.title"
+        :failure="deleteFailure.failure"
+        data-testid="eth-validators-delete-error"
+      />
+    </template>
+    <template #empty-description>
+      <p class="max-w-prose mx-auto">
+        {{ emptyState.description ?? t('blockchain_balances.validators.auto_detection_info') }}
+      </p>
+    </template>
+    <template #item.index="{ row }">
+      <HashLink
+        class="my-2"
+        location="eth2"
+        :text="row.index.toString()"
+      />
+    </template>
+    <template #item.publicKey="{ row }">
+      <HashLink
+        class="my-2"
+        location="eth2"
+        :text="row.publicKey.toString()"
+      />
+    </template>
+    <template #item.status="{ row }">
+      <ValidatorStatus :validator="row" />
+    </template>
+    <template #item.amount="{ row }">
+      <AssetAmountDisplay
+        asset="ETH"
+        :amount="row.amount"
+      />
+    </template>
+    <template #item.value="{ row }">
+      <FiatDisplay :value="row.value" />
+    </template>
+    <template #item.ownershipPercentage="{ row }">
+      <ValidatorOwnership :validator="row" />
+    </template>
+    <template #item.actions="{ row }">
+      <div class="flex justify-end mr-2">
+        <RowActions
+          :edit-tooltip="t('account_balances.edit_tooltip')"
+          :disabled="accountOperation"
+          :delete-confirm="deleteConfirm(row)"
+          @edit-click="edit(row)"
+          @delete-click="deleteValidator(row)"
+        />
+      </div>
+    </template>
+    <template #body.prepend="{ colspan }">
+      <Eth2ValidatorLimitRow :colspan="colspan" />
+    </template>
+    <template
+      v-if="ethStakingValidators.length > 0"
+      #body.append
     >
-      <template #empty-description>
-        <p class="max-w-prose mx-auto">
-          {{ emptyState.description ?? t('blockchain_balances.validators.auto_detection_info') }}
-        </p>
-      </template>
-      <template #item.index="{ row }">
-        <HashLink
-          class="my-2"
-          location="eth2"
-          :text="row.index.toString()"
-        />
-      </template>
-      <template #item.publicKey="{ row }">
-        <HashLink
-          class="my-2"
-          location="eth2"
-          :text="row.publicKey.toString()"
-        />
-      </template>
-      <template #item.status="{ row }">
-        <ValidatorStatus :validator="row" />
-      </template>
-      <template #item.amount="{ row }">
-        <AssetAmountDisplay
-          asset="ETH"
-          :amount="row.amount"
-        />
-      </template>
-      <template #item.value="{ row }">
-        <FiatDisplay :value="row.value" />
-      </template>
-      <template #item.ownershipPercentage="{ row }">
-        <ValidatorOwnership :validator="row" />
-      </template>
-      <template #item.actions="{ row }">
-        <div class="flex justify-end mr-2">
-          <RowActions
-            :edit-tooltip="t('account_balances.edit_tooltip')"
-            :disabled="accountOperation"
-            :delete-confirm="deleteConfirm(row)"
-            @edit-click="edit(row)"
-            @delete-click="deleteValidator(row)"
-          />
-        </div>
-      </template>
-      <template #body.prepend="{ colspan }">
-        <Eth2ValidatorLimitRow :colspan="colspan" />
-      </template>
-      <template
-        v-if="ethStakingValidators.length > 0"
-        #body.append
-      >
-        <EthStakingValidatorsTotalRow
-          :rows="rows"
-          :columns="cols.length"
-        />
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+      <EthStakingValidatorsTotalRow
+        :rows="rows"
+        :columns="cols.length"
+      />
+    </template>
+  </RuiDataTable>
 </template>

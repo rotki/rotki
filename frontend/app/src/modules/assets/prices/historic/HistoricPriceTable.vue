@@ -27,6 +27,11 @@ const emit = defineEmits<{
   edit: [item: HistoricalPrice];
 }>();
 
+defineSlots<{
+  /** Controls in the table's toolbar, above the rows. */
+  toolbar?: () => any;
+}>();
+
 const { t } = useI18n({ useScope: 'global' });
 
 const sort = ref<DataTableSortData<HistoricalPrice>>([
@@ -79,8 +84,12 @@ const deleteConfirm = computed<RowDeleteQuestion>(() => ({
     :rows="rows"
     :empty="emptyState"
     row-attr="fromAsset"
+    outlined
     data-testid="historic-price-table"
   >
+    <template #toolbar>
+      <slot name="toolbar" />
+    </template>
     <template #item.fromAsset="{ row }">
       <AssetDetails :asset="row.fromAsset" />
     </template>

@@ -10,7 +10,6 @@ import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import HintMenuIcon from '@/modules/shell/components/HintMenuIcon.vue';
 import RowActions from '@/modules/shell/components/RowActions.vue';
@@ -106,7 +105,16 @@ const cols = computed<DataTableColumn<KeyedRow>[]>(() => [{
 </script>
 
 <template>
-  <TableFrame>
+  <RuiDataTable
+    v-model:pagination.external="paginationModel"
+    :rows="keyed.rows"
+    dense
+    outlined
+    :loading="loading"
+    :cols="cols"
+    :empty="emptyState"
+    row-attr="rowKey"
+  >
     <template #toolbar>
       <HintMenuIcon>
         {{ subtitle }}
@@ -118,34 +126,24 @@ const cols = computed<DataTableColumn<KeyedRow>[]>(() => [{
         :labels="pillLabels"
       />
     </template>
-    <RuiDataTable
-      v-model:pagination.external="paginationModel"
-      :rows="keyed.rows"
-      dense
-      :loading="loading"
-      :cols="cols"
-      :empty="emptyState"
-      row-attr="rowKey"
-    >
-      <template #[`item.${sourceKey}`]="{ row }">
-        <slot
-          name="source"
-          :row="row"
-        />
-      </template>
-      <template #item.asset="{ row }">
-        <AssetDetails :asset="row.asset" />
-      </template>
-      <template #item.actions="{ row }">
-        <RowActions
-          align="end"
-          :edit-tooltip="t('asset_table.edit_tooltip')"
-          :delete-tooltip="t('asset_table.delete_tooltip')"
-          :delete-confirm="deleteConfirm(row)"
-          @edit-click="emitMapping('edit', row)"
-          @delete-click="emitMapping('delete', row)"
-        />
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+    <template #[`item.${sourceKey}`]="{ row }">
+      <slot
+        name="source"
+        :row="row"
+      />
+    </template>
+    <template #item.asset="{ row }">
+      <AssetDetails :asset="row.asset" />
+    </template>
+    <template #item.actions="{ row }">
+      <RowActions
+        align="end"
+        :edit-tooltip="t('asset_table.edit_tooltip')"
+        :delete-tooltip="t('asset_table.delete_tooltip')"
+        :delete-confirm="deleteConfirm(row)"
+        @edit-click="emitMapping('edit', row)"
+        @delete-click="emitMapping('delete', row)"
+      />
+    </template>
+  </RuiDataTable>
 </template>

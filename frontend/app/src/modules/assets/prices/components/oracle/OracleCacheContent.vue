@@ -11,7 +11,6 @@ import { oracleCacheActivity } from '@/modules/assets/prices/prices.activity';
 import { useOracleCacheEntries } from '@/modules/assets/prices/use-oracle-cache-entries';
 import { OracleCacheFilterKeys } from '@/modules/assets/prices/use-oracle-cache-fields';
 import { usePriceTaskManager } from '@/modules/assets/prices/use-price-task-manager';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { PriceOracle } from '@/modules/settings/types/price-oracle';
 import { useSetting } from '@/modules/settings/use-setting';
 import HintMenuIcon from '@/modules/shell/components/HintMenuIcon.vue';
@@ -107,7 +106,14 @@ defineExpose({
 </script>
 
 <template>
-  <TableFrame>
+  <OracleCacheTable
+    :rows="rows"
+    :error="cacheError"
+    :loading="loadingCaches"
+    :disabled="cachePending"
+    :delete-confirm="deleteConfirm"
+    @delete="clearCache($event)"
+  >
     <template #toolbar>
       <slot name="tabs" />
       <HintMenuIcon>
@@ -119,24 +125,15 @@ defineExpose({
         :disabled="loadingCaches"
       />
     </template>
+  </OracleCacheTable>
 
-    <OracleCacheTable
-      :rows="rows"
-      :error="cacheError"
-      :loading="loadingCaches"
-      :disabled="cachePending"
-      :delete-confirm="deleteConfirm"
-      @delete="clearCache($event)"
-    />
-
-    <OracleCacheFormDialog
-      v-model:open="addOpen"
-      v-model:source="cacheSource"
-      v-model:from-asset="newFromAsset"
-      v-model:to-asset="newToAsset"
-      :loading="cachePending"
-      :source-options="cacheSourceOptions"
-      @confirm="populateCache()"
-    />
-  </TableFrame>
+  <OracleCacheFormDialog
+    v-model:open="addOpen"
+    v-model:source="cacheSource"
+    v-model:from-asset="newFromAsset"
+    v-model:to-asset="newToAsset"
+    :loading="cachePending"
+    :source-options="cacheSourceOptions"
+    @confirm="populateCache()"
+  />
 </template>

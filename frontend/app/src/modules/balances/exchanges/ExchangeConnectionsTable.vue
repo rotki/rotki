@@ -8,7 +8,6 @@ import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { useNonSyncingExchanges } from '@/modules/balances/exchanges/use-non-syncing-exchanges';
 import { useLocations } from '@/modules/core/common/use-locations';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import ExternalLink from '@/modules/shell/components/ExternalLink.vue';
 import RowActions from '@/modules/shell/components/RowActions.vue';
@@ -51,7 +50,15 @@ onBeforeMount(() => {
 </script>
 
 <template>
-  <TableFrame>
+  <RuiDataTable
+    v-model:sort="sort"
+    outlined
+    row-attr="identifier"
+    data-testid="exchange-table"
+    :rows="rows"
+    :cols="cols"
+    :item-class="rowClass"
+  >
     <template #toolbar>
       <div
         v-if="showSetupHint"
@@ -91,47 +98,37 @@ onBeforeMount(() => {
         />
       </i18n-t>
     </template>
-
-    <RuiDataTable
-      v-model:sort="sort"
-      row-attr="identifier"
-      data-testid="exchange-table"
-      :rows="rows"
-      :cols="cols"
-      :item-class="rowClass"
-    >
-      <template #item.location="{ row }">
-        <LocationDisplay
-          :identifier="row.location"
-          horizontal
-          size="24px"
-        />
-      </template>
-      <template #item.syncEnabled="{ row }">
-        <RuiSwitch
-          color="primary"
-          :model-value="!isNonSyncExchange(row)"
-          details="hidden"
-          @update:model-value="toggleSync(row)"
-        />
-      </template>
-      <template #item.balance="{ row }">
-        <FiatDisplay
-          :value="balanceOf(row)"
-          class="font-medium tabular-nums"
-          data-testid="exchange-balance"
-        />
-      </template>
-      <template #item.actions="{ row }">
-        <RowActions
-          align="end"
-          :delete-tooltip="t('exchange_settings.delete.tooltip')"
-          :edit-tooltip="t('exchange_settings.edit.tooltip')"
-          :delete-confirm="deleteConfirm(row)"
-          @delete-click="emit('delete', row)"
-          @edit-click="emit('edit', row)"
-        />
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+    <template #item.location="{ row }">
+      <LocationDisplay
+        :identifier="row.location"
+        horizontal
+        size="24px"
+      />
+    </template>
+    <template #item.syncEnabled="{ row }">
+      <RuiSwitch
+        color="primary"
+        :model-value="!isNonSyncExchange(row)"
+        details="hidden"
+        @update:model-value="toggleSync(row)"
+      />
+    </template>
+    <template #item.balance="{ row }">
+      <FiatDisplay
+        :value="balanceOf(row)"
+        class="font-medium tabular-nums"
+        data-testid="exchange-balance"
+      />
+    </template>
+    <template #item.actions="{ row }">
+      <RowActions
+        align="end"
+        :delete-tooltip="t('exchange_settings.delete.tooltip')"
+        :edit-tooltip="t('exchange_settings.edit.tooltip')"
+        :delete-confirm="deleteConfirm(row)"
+        @delete-click="emit('delete', row)"
+        @edit-click="emit('edit', row)"
+      />
+    </template>
+  </RuiDataTable>
 </template>

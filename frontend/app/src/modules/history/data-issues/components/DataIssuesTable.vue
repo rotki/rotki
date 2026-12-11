@@ -8,7 +8,6 @@ import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
 import { useSpamMarker } from '@/modules/assets/spam/use-spam-marker';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import DataIssueCardActions from '@/modules/history/data-issues/components/DataIssueCardActions.vue';
 import DataIssueKindChip from '@/modules/history/data-issues/components/DataIssueKindChip.vue';
@@ -48,7 +47,7 @@ const emit = defineEmits<{
 }>();
 
 defineSlots<{
-  /** The filters that narrow the table, shown in the frame above it. */
+  /** The filters that narrow the table, shown in its toolbar above the rows. */
   toolbar?: () => any;
 }>();
 
@@ -76,139 +75,137 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => [
 </script>
 
 <template>
-  <TableFrame>
-    <template
-      v-if="$slots.toolbar"
-      #toolbar
-    >
+  <RuiDataTable
+    v-model:pagination.external="pagination"
+    dense
+    outlined
+    :cols="headers"
+    :loading="loading"
+    :rows="rows"
+    row-attr="id"
+    :empty="emptyState"
+    data-testid="data-issues-table"
+  >
+    <template #toolbar>
       <slot name="toolbar" />
     </template>
-    <div
-      v-if="spamUnavailable"
-      class="px-4 pt-2 text-caption text-rui-text-secondary"
-      data-testid="data-issues-spam-unavailable"
-    >
-      {{ t('spam_estimate.unavailable_notice') }}
-    </div>
-    <RuiDataTable
-      v-model:pagination.external="pagination"
-      dense
-      :cols="headers"
-      :loading="loading"
-      :rows="rows"
-      row-attr="id"
-      :empty="emptyState"
-      data-testid="data-issues-table"
-    >
-      <template #item.kind="{ row }">
-        <DataIssueKindChip :kind="row.kind" />
-      </template>
-      <template #item.asset="{ row }">
-        <div
-          v-if="row.asset"
-          class="flex flex-wrap items-center gap-1.5"
-        >
-          <AssetDetails
-            :asset="row.asset"
-            :display="{ ring: spamMarker(row.asset, spamAssessments?.[row.asset])?.ring }"
-          >
-            <template
-              v-if="spamMarker(row.asset, spamAssessments?.[row.asset])"
-              #title-suffix
-            >
-              <SpamLabel
-                :assessment="spamAssessments?.[row.asset]"
-                :marked="spamMarker(row.asset, spamAssessments?.[row.asset])?.marked"
-              />
-            </template>
-          </AssetDetails>
-        </div>
-        <span
-          v-else
-          class="text-rui-text-secondary"
-        >
-          -
-        </span>
-      </template>
-      <template #item.account="{ row }">
-        <HistoryEventAccount
-          v-if="row.locationLabel"
-          :location="row.location"
-          :location-label="row.locationLabel"
-        />
-        <LocationDisplay
-          v-else
-          :identifier="row.location"
-        />
-      </template>
-      <template #item.protocol="{ row }">
-        <CounterpartyDisplay
-          v-if="row.protocol"
-          :counterparty="row.protocol"
-        />
-        <span
-          v-else
-          class="text-rui-text-secondary"
-        >
-          -
-        </span>
-      </template>
-      <template #item.state="{ row }">
-        <DataIssueStateChip :state="row.state" />
-      </template>
-      <template #item.createdAt="{ row }">
-        <TimeAgoDisplay :timestamp="row.createdAt" />
-      </template>
-      <template #item.actions="{ row }">
-        <div class="flex items-center justify-end gap-0.5">
-          <DataIssueCardActions
-            class="text-rui-text-secondary transition-opacity [tr:not(:hover)_&:not(:focus-within)]:opacity-0 motion-reduce:transition-none"
-            :issue="row"
-            :event-route="eventRouteFor(row)"
-            @goto="emit('goto', $event)"
-            @dismiss="emit('dismiss', $event)"
-            @reopen="emit('reopen', $event)"
-            @retry="emit('retry', $event)"
-            @resolve="emit('resolve', $event)"
-          />
-          <RuiTooltip :open-delay="300">
-            <template #activator>
-              <RuiButton
-                variant="text"
-                icon
-                size="sm"
-                :aria-label="t('data_issues.view_details')"
-                data-testid="data-issues-view-details"
-                @click.stop="emit('open', row)"
-              >
-                <RuiIcon
-                  name="lu-chevron-right"
-                  size="18"
-                  class="text-rui-text-secondary"
-                />
-              </RuiButton>
-            </template>
-            {{ t('data_issues.view_details') }}
-          </RuiTooltip>
-        </div>
-      </template>
-
-      <template
-        v-if="showClearFilters"
-        #empty-description
+    <template #status>
+      <div
+        v-if="spamUnavailable"
+        class="px-4 pt-2 text-caption text-rui-text-secondary"
+        data-testid="data-issues-spam-unavailable"
       >
-        <div class="flex flex-col items-center gap-2 py-2">
-          <span>{{ emptyState.description }}</span>
-          <RuiButton
-            size="sm"
-            variant="text"
-            color="primary"
-            @click="emit('clear-filters')"
+        {{ t('spam_estimate.unavailable_notice') }}
+      </div>
+    </template>
+    <template #item.kind="{ row }">
+      <DataIssueKindChip :kind="row.kind" />
+    </template>
+    <template #item.asset="{ row }">
+      <div
+        v-if="row.asset"
+        class="flex flex-wrap items-center gap-1.5"
+      >
+        <AssetDetails
+          :asset="row.asset"
+          :display="{ ring: spamMarker(row.asset, spamAssessments?.[row.asset])?.ring }"
+        >
+          <template
+            v-if="spamMarker(row.asset, spamAssessments?.[row.asset])"
+            #title-suffix
           >
-            {{ t('data_issues.empty.clear_filters') }}
-          </RuiButton>
-        </div>
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+            <SpamLabel
+              :assessment="spamAssessments?.[row.asset]"
+              :marked="spamMarker(row.asset, spamAssessments?.[row.asset])?.marked"
+            />
+          </template>
+        </AssetDetails>
+      </div>
+      <span
+        v-else
+        class="text-rui-text-secondary"
+      >
+        -
+      </span>
+    </template>
+    <template #item.account="{ row }">
+      <HistoryEventAccount
+        v-if="row.locationLabel"
+        :location="row.location"
+        :location-label="row.locationLabel"
+      />
+      <LocationDisplay
+        v-else
+        :identifier="row.location"
+      />
+    </template>
+    <template #item.protocol="{ row }">
+      <CounterpartyDisplay
+        v-if="row.protocol"
+        :counterparty="row.protocol"
+      />
+      <span
+        v-else
+        class="text-rui-text-secondary"
+      >
+        -
+      </span>
+    </template>
+    <template #item.state="{ row }">
+      <DataIssueStateChip :state="row.state" />
+    </template>
+    <template #item.createdAt="{ row }">
+      <TimeAgoDisplay :timestamp="row.createdAt" />
+    </template>
+    <template #item.actions="{ row }">
+      <div class="flex items-center justify-end gap-0.5">
+        <DataIssueCardActions
+          class="text-rui-text-secondary transition-opacity [tr:not(:hover)_&:not(:focus-within)]:opacity-0 motion-reduce:transition-none"
+          :issue="row"
+          :event-route="eventRouteFor(row)"
+          @goto="emit('goto', $event)"
+          @dismiss="emit('dismiss', $event)"
+          @reopen="emit('reopen', $event)"
+          @retry="emit('retry', $event)"
+          @resolve="emit('resolve', $event)"
+        />
+        <RuiTooltip :open-delay="300">
+          <template #activator>
+            <RuiButton
+              variant="text"
+              icon
+              size="sm"
+              :aria-label="t('data_issues.view_details')"
+              data-testid="data-issues-view-details"
+              @click.stop="emit('open', row)"
+            >
+              <RuiIcon
+                name="lu-chevron-right"
+                size="18"
+                class="text-rui-text-secondary"
+              />
+            </RuiButton>
+          </template>
+          {{ t('data_issues.view_details') }}
+        </RuiTooltip>
+      </div>
+    </template>
+
+    <template
+      v-if="showClearFilters"
+      #empty-description
+    >
+      <div class="flex flex-col items-center gap-2 py-2">
+        <span>{{ emptyState.description }}</span>
+        <RuiButton
+          size="sm"
+          variant="text"
+          color="primary"
+          @click="emit('clear-filters')"
+        >
+          {{ t('data_issues.empty.clear_filters') }}
+        </RuiButton>
+      </div>
+    </template>
+  </RuiDataTable>
 </template>

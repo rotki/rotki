@@ -76,7 +76,7 @@ describe('historicPriceContent', () => {
           RowActions: true,
           RuiDataTable: {
             props: ['rows'],
-            template: '<div><div v-for="row in rows" :key="row.fromAsset"><slot name="item.actions" :row="row" /></div></div>',
+            template: '<div><slot name="toolbar" /><div v-for="row in rows" :key="row.fromAsset"><slot name="item.actions" :row="row" /></div></div>',
           },
           TablePageLayout: { template: '<div><slot name="buttons" /><slot /></div>' },
         },

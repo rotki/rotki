@@ -10,7 +10,6 @@ import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { useNewlyDetectedFields } from '@/modules/assets/detection/use-newly-detected-fields';
 import { useNewlyDetectedSelection } from '@/modules/assets/detection/use-newly-detected-selection';
 import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
-import TableFrame from '@/modules/core/table/TableFrame.vue';
 import { useServerTable, useTableEmptyState } from '@/modules/core/table/use-server-table';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import HashLink from '@/modules/shell/components/HashLink.vue';
@@ -79,7 +78,18 @@ onMounted(async () => {
 </script>
 
 <template>
-  <TableFrame>
+  <RuiDataTable
+    v-model="modelSelected"
+    v-model:sort.external="sort"
+    v-model:pagination.external="pagination"
+    :cols="cols"
+    :empty="emptyState"
+    :rows="rows"
+    :loading="isLoading"
+    dense
+    outlined
+    row-attr="tokenIdentifier"
+  >
     <template #toolbar>
       <NewlyDetectedAssetToolbar
         v-model:filters="filter"
@@ -93,79 +103,67 @@ onMounted(async () => {
         @mark-spam="markAsSpam()"
       />
     </template>
+    <template #status>
+      <div
+        v-if="spamStatus === 'unavailable'"
+        class="px-4 pt-2 text-caption text-rui-warning"
+      >
+        {{ t('spam_estimate.unavailable_hint') }}
+      </div>
+    </template>
+    <template #item.tokenIdentifier="{ row }">
+      <AssetDetails
+        :actions="{ hideMenu: true }"
+        :asset="row.tokenIdentifier"
+      />
+    </template>
 
-    <div
-      v-if="spamStatus === 'unavailable'"
-      class="px-4 pt-2 text-caption text-rui-warning"
-    >
-      {{ t('spam_estimate.unavailable_hint') }}
-    </div>
+    <template #item.address="{ row }">
+      <HashLink
+        :location="row.chain"
+        :text="row.address"
+        type="token"
+      />
+    </template>
 
-    <RuiDataTable
-      v-model="modelSelected"
-      v-model:sort.external="sort"
-      v-model:pagination.external="pagination"
-      :cols="cols"
-      :empty="emptyState"
-      :rows="rows"
-      :loading="isLoading"
-      dense
-      row-attr="tokenIdentifier"
-    >
-      <template #item.tokenIdentifier="{ row }">
-        <AssetDetails
-          :actions="{ hideMenu: true }"
-          :asset="row.tokenIdentifier"
-        />
-      </template>
+    <template #item.price="{ row }">
+      <FiatDisplay
+        :value="row.price"
+        :price-asset="row.tokenIdentifier"
+      />
+    </template>
 
-      <template #item.address="{ row }">
+    <template #item.spam="{ row }">
+      <SpamAssessmentHint :assessment="row.spamAssessment" />
+    </template>
+
+    <template #item.detectedAt="{ row }">
+      <DateDisplay
+        :timestamp="row.detectedAt"
+        milliseconds
+      />
+    </template>
+
+    <template #item.description="{ row }">
+      <div v-if="row.seenDescription">
+        {{ row.seenDescription }}
+      </div>
+
+      <div v-if="row.seenTxReference">
         <HashLink
           :location="row.chain"
-          :text="row.address"
-          type="token"
+          :text="row.seenTxReference"
+          type="transaction"
         />
-      </template>
+      </div>
+    </template>
 
-      <template #item.price="{ row }">
-        <FiatDisplay
-          :value="row.price"
-          :price-asset="row.tokenIdentifier"
-        />
-      </template>
-
-      <template #item.spam="{ row }">
-        <SpamAssessmentHint :assessment="row.spamAssessment" />
-      </template>
-
-      <template #item.detectedAt="{ row }">
-        <DateDisplay
-          :timestamp="row.detectedAt"
-          milliseconds
-        />
-      </template>
-
-      <template #item.description="{ row }">
-        <div v-if="row.seenDescription">
-          {{ row.seenDescription }}
-        </div>
-
-        <div v-if="row.seenTxReference">
-          <HashLink
-            :location="row.chain"
-            :text="row.seenTxReference"
-            type="transaction"
-          />
-        </div>
-      </template>
-
-      <template #item.actions="{ row }">
-        <NewlyDetectedAssetRowActions
-          :key="row.tokenIdentifier"
-          @accept="removeTokens(row.tokenIdentifier)"
-          @mark-spam="markAsSpam(row.tokenIdentifier)"
-        />
-      </template>
-    </RuiDataTable>
-  </TableFrame>
+    <template #item.actions="{ row }">
+      <NewlyDetectedAssetRowActions
+        :key="row.tokenIdentifier"
+        @accept="removeTokens(row.tokenIdentifier)"
+        @mark-spam="markAsSpam(row.tokenIdentifier)"
+      />
+    </template>
+  </RuiDataTable>
 </template>
