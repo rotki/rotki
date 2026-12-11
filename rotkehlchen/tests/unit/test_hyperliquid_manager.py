@@ -356,6 +356,7 @@ def test_incomplete_evm_query_wins_over_failed_proprietary_history() -> None:
         patch('rotkehlchen.chain.hyperliquid.manager.DBQueryRanges', return_value=ranges),
         patch('rotkehlchen.chain.hyperliquid.manager.DBHistoryEvents'),
         patch.object(HyperliquidManager, '_query_legacy_funding_events', return_value=Counter()),
+        patch.object(HyperliquidManager, '_backfill_legacy_transfer_metadata'),
         patch('rotkehlchen.chain.hyperliquid.manager.HyperliquidAPI', return_value=hyperliquid),
         pytest.raises(IncompleteTransactionsQuery),
     ):
@@ -564,3 +565,115 @@ def test_concurrent_first_use_shares_the_session_limiter_and_lock(
     assert len({id(api.session) for api in apis}) == 1
     assert len({id(api.rate_limiter) for api in apis}) == 1
     assert len({id(api.listing_lock) for api in apis}) == 1
+
+
+def test_backfill_legacy_hypercore_internal_transfers(database: DBHandler) -> None:
+    """Legacy HyperCore `subAccountTransfer` / `internalTransfer` rows persisted with
+    `notes='Hyperliquid internal transfer'` and no `transfer_direction` are backfilled
+    automatically on `query_proprietary_history` even when the time range is already queried.
+    """
+    from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.db.cache import DBCacheStatic
+    from rotkehlchen.db.ranges import DBQueryRanges
+    from rotkehlchen.fval import FVal
+    from rotkehlchen.history.events.structures.asset_movement import AssetMovement
+    from rotkehlchen.tasks.historical_balances import (
+        HYPERCORE_BUCKET_PROTOCOL,
+        process_historical_balances,
+    )
+    from rotkehlchen.types import EventMetricKey
+    from rotkehlchen.user_messages import MessagesAggregator
+
+    manager, _ = _manager_with_db(database)
+    hl_usdc = Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831')
+    sub_account = '0x' + '22' * 20
+    tx_hash = '0x' + 'aa' * 32
+    sub_transfer_entry: dict[str, Any] = {
+        'time': 1762300800000,
+        'hash': tx_hash,
+        'delta': {
+            'type': 'subAccountTransfer',
+            'usdc': '30.0',
+            'user': ADDRESS.lower(),
+            'destination': sub_account,
+        },
+    }
+
+    def query_list(self: HyperliquidAPI, payload: dict[str, Any], **kwargs: Any) -> list[dict[str, Any]]:  # noqa: E501
+        return [sub_transfer_entry] if payload['type'] == 'userNonFundingLedgerUpdates' else []
+
+    with patch.object(HyperliquidAPI, '_query_list', query_list):
+        fresh_events = [
+            ev
+            for batch in manager.api.iter_ledger_event_batches(
+                address=ADDRESS,
+                start_ts=Timestamp(1762300000),
+                end_ts=Timestamp(1762301000),
+            )
+            for ev in batch
+        ]
+    assert len(fresh_events) == 1
+    legacy_event = HistoryEvent(
+        group_identifier=fresh_events[0].group_identifier,
+        sequence_index=fresh_events[0].sequence_index,
+        timestamp=fresh_events[0].timestamp,
+        location=LOCATION_HYPERLIQUID,
+        event_type=HistoryEventType.TRANSFER,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=hl_usdc,
+        amount=FVal('30'),
+        location_label=ADDRESS,
+        notes='Hyperliquid internal transfer',
+        extra_data=None,
+    )
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(write_cursor=write_cursor, asset_identifiers=[hl_usdc.identifier])  # noqa: E501
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_HYPERLIQUID,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1762300000000),
+                    asset=hl_usdc,
+                    amount=FVal('100'),
+                    unique_id='hl-backfill-deposit',
+                    location_label=ADDRESS,
+                ),
+                legacy_event,
+            ],
+        )
+        # Mark the full range as already queried so normal sync would skip it
+        DBQueryRanges(database).update_used_query_range(
+            write_cursor=write_cursor,
+            location_string=f'{HYPERLIQUID_CORE_HISTORY_RANGE_PREFIX}_{ADDRESS}',
+            queried_ranges=[(Timestamp(0), Timestamp(1762400000))],
+        )
+
+    with patch.object(HyperliquidAPI, '_query_list', query_list):
+        manager.query_proprietary_history(
+            addresses=[ADDRESS],
+            from_timestamp=Timestamp(0),
+            to_timestamp=Timestamp(1762400000),
+        )
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is not None
+
+    process_historical_balances(database, MessagesAggregator())
+    with database.conn.read_ctx() as cursor:
+        balances = cursor.execute(
+            'SELECT protocol, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND location_label = ? AND asset = ? '
+            'ORDER BY timestamp',
+            (
+                EventMetricKey.BALANCE.serialize(),
+                LOCATION_HYPERLIQUID,
+                ADDRESS,
+                hl_usdc.identifier,
+            ),
+        ).fetchall()
+    assert balances == [
+        (HYPERCORE_BUCKET_PROTOCOL, '100'),
+        (HYPERCORE_BUCKET_PROTOCOL, '70'),
+    ]

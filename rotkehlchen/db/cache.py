@@ -1,3 +1,4 @@
+import json
 from typing import TYPE_CHECKING, Any, Final, TypedDict, Unpack, overload
 
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -167,6 +168,11 @@ class CustomizedEventOriginalArgType(TypedDict):
     sequence_index: int
 
 
+class SignatureArgType(TypedDict):
+    """Type of kwargs for `DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES`"""
+    signature: str
+
+
 def _deserialize_int_from_str(value: str) -> int | None:
     return int(value)
 
@@ -181,6 +187,17 @@ def _deserialize_solana_token_account_from_str(value: str) -> tuple[SolanaAddres
         owner, mint = value.split(',')
         return SolanaAddress(owner), SolanaAddress(mint)
     except ValueError:
+        return None
+
+
+def _deserialize_solana_pre_wsol_balances_from_str(value: str) -> dict[SolanaAddress, int] | None:
+    """Deserialize cached pre-tx WSOL ATA lamport balances from JSON."""
+    try:
+        data = json.loads(value)
+        if not isinstance(data, dict):
+            return None
+        return {SolanaAddress(k): int(v) for k, v in data.items()}
+    except (ValueError, TypeError):
         return None
 
 
@@ -210,6 +227,7 @@ class DBCacheDynamic(Enum):
     ZKSYNC_LITE_ELIGIBILITY: Final = 'zksync_lite_eligibility_{address}', lambda x: x
     ZKSYNC_LITE_HISTORY_SYNCED: Final = 'zksync_lite_history_synced_{address}', _deserialize_int_from_str  # noqa: E501
     SOLANA_TOKEN_ACCOUNT: Final = 'solana_token_account_{address}', _deserialize_solana_token_account_from_str  # noqa: E501
+    SOLANA_TX_PRE_WSOL_BALANCES: Final = 'solana_tx_pre_wsol_balances_{signature}', _deserialize_solana_pre_wsol_balances_from_str  # noqa: E501
     SOLANA_TX_BACKFILL_FROM_SLOT: Final = 'solana_tx_backfill_from_slot_{address}', _deserialize_int_from_str  # noqa: E501
     SOLANA_TX_BACKFILL_FAILED_ATTEMPTS: Final = 'solana_tx_backfill_failed_attempts_{address}', _deserialize_int_from_str  # noqa: E501
     CUSTOMIZED_EVENT_ORIGINAL_SEQ_IDX: Final = 'customized_event_original_{group_identifier}_{sequence_index}', _deserialize_int_from_str  # noqa: E501
@@ -263,6 +281,10 @@ class DBCacheDynamic(Enum):
 
     @overload
     def get_db_key(self, **kwargs: Unpack[CustomizedEventOriginalArgType]) -> str:
+        ...
+
+    @overload
+    def get_db_key(self, **kwargs: Unpack[SignatureArgType]) -> str:
         ...
 
     def get_db_key(self, **kwargs: Any) -> str:

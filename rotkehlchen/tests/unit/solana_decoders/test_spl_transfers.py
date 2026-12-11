@@ -252,19 +252,55 @@ def test_wsol_wrap_swap_does_not_double_deduct_sol_and_wsol(
         solana_accounts: list[SolanaAddress],
 ) -> None:
     """An undecoded DEX swap wrapping SOL into a temporary WSOL ATA via SyncNative and
-    CloseAccount collapses the wrap+spend into native SOL without double-deducting SOL and WSOL.
+    CloseAccount emits DEPOSIT_FOR_WRAPPED (SOL) + RECEIVE_WRAPPED (WSOL) before the WSOL
+    spend, so SOL is debited once and WSOL nets to 0.
     """
     events = get_decoded_events_of_solana_tx(
         solana_inquirer=solana_inquirer,
         signature=deserialize_tx_signature('4LtixtTzuAgi4WBFm6WTZbJ42mSUDDCXeDiC9h9GZWbXGkEWjAGfbx1CRuGGq6dz2Bw6GBFAkCCabXyMNsia5JiJ'),
     )
-    assert all(e.asset != A_WSOL for e in events)
-    assert any(
-        e.event_type == HistoryEventType.SPEND and
-        e.event_subtype == HistoryEventSubType.NONE and
-        e.asset == A_SOL and
-        e.location_label == solana_accounts[0]
-        for e in events
+    user = solana_accounts[0]
+    wsol_wrap_in = [
+        e for e in events
+        if e.location_label == user and e.asset == A_WSOL and
+        e.event_type == HistoryEventType.RECEIVE and e.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED  # noqa: E501
+    ]
+    wsol_spend = [
+        e for e in events
+        if e.location_label == user and e.asset == A_WSOL and
+        e.event_type == HistoryEventType.SPEND and e.event_subtype == HistoryEventSubType.NONE
+    ]
+    sol_wrap_out = [
+        e for e in events
+        if e.location_label == user and e.asset == A_SOL and
+        e.event_type == HistoryEventType.DEPOSIT and e.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED  # noqa: E501
+    ]
+    wsol_unwrap_out = [
+        e for e in events
+        if e.location_label == user and e.asset == A_WSOL and
+        e.event_type == HistoryEventType.SPEND and e.event_subtype == HistoryEventSubType.RETURN_WRAPPED  # noqa: E501
+    ]
+    sol_unwrap_in = [
+        e for e in events
+        if e.location_label == user and e.asset == A_SOL and
+        e.event_type == HistoryEventType.WITHDRAWAL and e.event_subtype == HistoryEventSubType.REDEEM_WRAPPED  # noqa: E501
+    ]
+    assert len(sol_wrap_out) == 1
+    assert len(wsol_wrap_in) == 1
+    assert len(wsol_spend) == 1
+    assert len(wsol_unwrap_out) == 1
+    assert len(sol_unwrap_in) == 1
+    assert sol_wrap_out[0].amount == wsol_wrap_in[0].amount == FVal('1.102472783')
+    assert wsol_spend[0].amount == FVal('1.05358155')
+    assert wsol_unwrap_out[0].amount == sol_unwrap_in[0].amount == (
+        sol_wrap_out[0].amount - wsol_spend[0].amount
+    )
+    assert (
+        sol_wrap_out[0].sequence_index <
+        wsol_wrap_in[0].sequence_index <
+        wsol_spend[0].sequence_index <
+        wsol_unwrap_out[0].sequence_index <
+        sol_unwrap_in[0].sequence_index
     )
 
 
@@ -275,20 +311,33 @@ def test_wsol_receive_and_close_unwrap(
         solana_accounts: list[SolanaAddress],
 ) -> None:
     """An undecoded DEX swap receiving WSOL into a temporary WSOL ATA and closing it back
-    to the owner rewrites the WSOL receive into native SOL.
+    to the owner keeps the WSOL receive and appends RETURN_WRAPPED (WSOL) + REDEEM_WRAPPED (SOL).
     """
     events = get_decoded_events_of_solana_tx(
         solana_inquirer=solana_inquirer,
         signature=deserialize_tx_signature('4CHK9r3R9nGKeev8iGAKQFu8QZsPTjuz1Ust4szaJnjeVquSbChDYdLAYq14NMkPN6prKAzfsApL6mE6njDXgauX'),
     )
-    assert all(e.asset != A_WSOL for e in events)
-    assert any(
-        e.event_type == HistoryEventType.RECEIVE and
-        e.event_subtype == HistoryEventSubType.NONE and
-        e.asset == A_SOL and
-        e.location_label == solana_accounts[0]
-        for e in events
-    )
+    user = solana_accounts[0]
+    wsol_receive = [
+        e for e in events
+        if e.location_label == user and e.asset == A_WSOL and
+        e.event_type == HistoryEventType.RECEIVE and e.event_subtype == HistoryEventSubType.NONE
+    ]
+    wsol_unwrap_out = [
+        e for e in events
+        if e.location_label == user and e.asset == A_WSOL and
+        e.event_type == HistoryEventType.SPEND and e.event_subtype == HistoryEventSubType.RETURN_WRAPPED  # noqa: E501
+    ]
+    sol_unwrap_in = [
+        e for e in events
+        if e.location_label == user and e.asset == A_SOL and
+        e.event_type == HistoryEventType.WITHDRAWAL and e.event_subtype == HistoryEventSubType.REDEEM_WRAPPED  # noqa: E501
+    ]
+    assert len(wsol_receive) == 1
+    assert len(wsol_unwrap_out) == 1
+    assert len(sol_unwrap_in) == 1
+    assert wsol_receive[0].amount == wsol_unwrap_out[0].amount == sol_unwrap_in[0].amount
+    assert wsol_receive[0].sequence_index < wsol_unwrap_out[0].sequence_index < sol_unwrap_in[0].sequence_index  # noqa: E501
 
 
 @pytest.mark.parametrize('solana_accounts', [['399WCXP1i2V2VM5DvCz1U5jN8jE4U8cuor9W7h8ri3Wu']])
@@ -300,9 +349,12 @@ def test_wsol_reconcile_edge_cases(
     1. Standalone wrap into an already-initialized WSOL ATA (no InitializeAccount in tx).
     2. Spending pre-existing WSOL + CloseAccount (no SyncNative) stays WSOL.
     3. SyncNative + partial WSOL spend without CloseAccount credits RECEIVE_WRAPPED before SPEND.
-    4. CloseAccount to a non-owner destination does not rewrite WSOL receive to owner's SOL.
+    4. CloseAccount to a non-owner destination does not unwrap WSOL to owner's SOL.
     5. SyncNative + spend > funded (using pre-existing WSOL) + CloseAccount wraps only funded SOL.
-    6. SyncNative + CloseAccount to owner with no WSOL spend drops the returned SOL funding.
+    6. SyncNative + CloseAccount to owner with no WSOL spend wraps and unwraps the full amount.
+    7. Mixed receive 5 WSOL + spend 3 WSOL + CloseAccount to owner (0 opening) unwraps 2 WSOL.
+    8. Opening 10 WSOL + receive 5 WSOL + spend 3 WSOL + CloseAccount to owner unwraps 12 WSOL.
+    9. Close-only tx with opening 10 WSOL + CloseAccount to owner unwraps 10 WSOL.
     """
     user = solana_accounts[0]
     wsol_ata = SolanaAddress('ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a')
@@ -315,7 +367,11 @@ def test_wsol_reconcile_edge_cases(
     def _ix(idx: int, prog: SolanaAddress, data: bytes, accounts: list[SolanaAddress]) -> SolanaInstruction:  # noqa: E501
         return SolanaInstruction(idx, None, prog, data, accounts)
 
-    def _tx(seed: int, instructions: list[SolanaInstruction]) -> SolanaTransaction:
+    def _tx(
+            seed: int,
+            instructions: list[SolanaInstruction],
+            pre_wsol_balances: dict[SolanaAddress, int] | None = None,
+    ) -> SolanaTransaction:
         return SolanaTransaction(
             signature=deserialize_tx_signature(bytes([seed] * 64)),
             slot=300_000_000 + seed,
@@ -324,6 +380,7 @@ def test_wsol_reconcile_edge_cases(
             block_time=Timestamp(1735931000 + seed * 100),
             account_keys=all_keys,
             instructions=instructions,
+            pre_wsol_balances={} if pre_wsol_balances is None else pre_wsol_balances,
         )
 
     fund_5 = _ix(0, SYSTEM_PROGRAM, NATIVE_TRANSFER_DISCRIMINATOR + (5_000_000_000).to_bytes(8, 'little'), [user, wsol_ata])  # noqa: E501
@@ -354,6 +411,27 @@ def test_wsol_reconcile_edge_cases(
             sync_1,
             _ix(2, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR, [wsol_ata, user, user]),  # noqa: E501
         ]),
+        _tx(7, [
+            _ix(0, SPL_TOKEN_PROGRAM, SPL_TOKEN_TRANSFER_DISCRIMINATOR + (5_000_000_000).to_bytes(8, 'little'), [pool_ata, wsol_ata, pool_owner]),  # noqa: E501
+            _ix(1, SPL_TOKEN_PROGRAM, SPL_TOKEN_TRANSFER_DISCRIMINATOR + (3_000_000_000).to_bytes(8, 'little'), [wsol_ata, pool_ata, user]),  # noqa: E501
+            _ix(2, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR, [wsol_ata, user, user]),  # noqa: E501
+        ]),
+        _tx(
+            8,
+            [
+                _ix(0, SPL_TOKEN_PROGRAM, SPL_TOKEN_TRANSFER_DISCRIMINATOR + (5_000_000_000).to_bytes(8, 'little'), [pool_ata, wsol_ata, pool_owner]),  # noqa: E501
+                _ix(1, SPL_TOKEN_PROGRAM, SPL_TOKEN_TRANSFER_DISCRIMINATOR + (3_000_000_000).to_bytes(8, 'little'), [wsol_ata, pool_ata, user]),  # noqa: E501
+                _ix(2, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR, [wsol_ata, user, user]),  # noqa: E501
+            ],
+            pre_wsol_balances={wsol_ata: 10_000_000_000},
+        ),
+        _tx(
+            9,
+            [
+                _ix(0, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR, [wsol_ata, user, user]),  # noqa: E501
+            ],
+            pre_wsol_balances={wsol_ata: 10_000_000_000},
+        ),
     ]
     with solana_inquirer.database.conn.write_ctx() as write_cursor:
         for ata, owner in ((wsol_ata, user), (pool_ata, pool_owner)):
@@ -401,7 +479,28 @@ def test_wsol_reconcile_edge_cases(
             (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, A_WSOL, FVal('5')),
             (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_WSOL, FVal('15')),
         ],
-        [],
+        [
+            (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, A_SOL, FVal('5')),
+            (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, A_WSOL, FVal('5')),
+            (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, A_WSOL, FVal('5')),
+            (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, A_SOL, FVal('5')),
+        ],
+        [
+            (HistoryEventType.RECEIVE, HistoryEventSubType.NONE, A_WSOL, FVal('5')),
+            (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_WSOL, FVal('3')),
+            (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, A_WSOL, FVal('2')),
+            (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, A_SOL, FVal('2')),
+        ],
+        [
+            (HistoryEventType.RECEIVE, HistoryEventSubType.NONE, A_WSOL, FVal('5')),
+            (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_WSOL, FVal('3')),
+            (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, A_WSOL, FVal('12')),
+            (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, A_SOL, FVal('12')),
+        ],
+        [
+            (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, A_WSOL, FVal('10')),
+            (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, A_SOL, FVal('10')),
+        ],
     ]
 
     # Verify chronological sequence_index ordering on tx #3 (RECEIVE_WRAPPED before SPEND) and
@@ -435,10 +534,130 @@ def test_wsol_reconcile_edge_cases(
                     event_type=HistoryEventType.RECEIVE,
                     event_subtype=HistoryEventSubType.NONE,
                     asset=A_WSOL,
-                    amount=FVal('10'),
+                    amount=FVal('30'),
                     location_label=user,
                 ),
             ],
         )
     process_historical_balances(solana_inquirer.database, MessagesAggregator())
     assert DataIssuesManager(solana_inquirer.database).list_issues() == []
+
+
+@pytest.mark.parametrize('solana_accounts', [['399WCXP1i2V2VM5DvCz1U5jN8jE4U8cuor9W7h8ri3Wu']])
+def test_wsol_close_pre_balance_rpc_failure_leaves_tx_pending_and_retries(
+        solana_inquirer: SolanaInquirer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """When pre-tx WSOL balances must be fetched from RPC for a legacy DB transaction and the
+    RPC call fails, decoding must propagate the error without marking the tx decoded so a
+    subsequent retry succeeds with the real opening balance.
+    """
+    from unittest.mock import patch
+
+    from rotkehlchen.db.constants import TX_DECODED
+    from rotkehlchen.db.filtering import HistoryEventFilterQuery
+    from rotkehlchen.db.history_events import DBHistoryEvents
+    from rotkehlchen.errors.cause import FailureCause
+    from rotkehlchen.errors.misc import RemoteError
+
+    user = solana_accounts[0]
+    wsol_ata = SolanaAddress('ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a')
+    wsol_mint = SolanaAddress('So11111111111111111111111111111111111111112')
+    sig = deserialize_tx_signature(bytes([42] * 64))
+    tx = SolanaTransaction(
+        signature=sig,
+        slot=300_000_042,
+        fee=0,
+        success=True,
+        block_time=Timestamp(1735935000),
+        account_keys=[user, wsol_ata, wsol_mint, SPL_TOKEN_PROGRAM],
+        instructions=[
+            SolanaInstruction(
+                0,
+                None,
+                SPL_TOKEN_PROGRAM,
+                SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR,
+                [wsol_ata, user, user],
+            ),
+        ],
+        pre_wsol_balances=None,
+    )
+    fetched_tx = SolanaTransaction(
+        signature=sig,
+        slot=tx.slot,
+        fee=0,
+        success=True,
+        block_time=tx.block_time,
+        account_keys=tx.account_keys,
+        instructions=tx.instructions,
+        pre_wsol_balances={wsol_ata: 10_000_000_000},
+    )
+    dbtx = DBSolanaTx(solana_inquirer.database)
+    with solana_inquirer.database.conn.write_ctx() as write_cursor:
+        write_cursor.execute(
+            'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)',
+            (DBCacheDynamic.SOLANA_TOKEN_ACCOUNT.get_db_key(address=wsol_ata), f'{user},{wsol_mint}'),  # noqa: E501
+        )
+        dbtx.add_transactions(
+            write_cursor=write_cursor,
+            solana_transactions=[tx],
+            relevant_address=user,
+        )
+
+    decoder = SolanaTransactionDecoder(
+        database=solana_inquirer.database,
+        node_inquirer=solana_inquirer,
+        transactions=SolanaTransactions(
+            node_inquirer=solana_inquirer,
+            database=solana_inquirer.database,
+            helius=solana_inquirer.helius,
+        ),
+        base_tools=SolanaDecoderTools(
+            database=solana_inquirer.database,
+            node_inquirer=solana_inquirer,
+        ),
+    )
+
+    with (
+        patch.object(
+            solana_inquirer,
+            'get_transaction_for_signature',
+            side_effect=RemoteError('temporary rpc error', cause=FailureCause.NETWORK),
+        ),
+        pytest.raises(RemoteError, match='temporary rpc error'),
+    ):
+        decoder._decode_transaction(tx)
+
+    # Transaction must remain undecoded with no persisted events
+    with solana_inquirer.database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT value FROM solana_tx_mappings WHERE tx_id=?',
+            (tx.get_or_query_db_id(cursor),),
+        ).fetchall() == []
+        assert DBHistoryEvents(solana_inquirer.database).get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(),
+        ) == []
+
+    # Retry succeeds and unwraps the full 10 WSOL opening balance
+    with patch.object(
+        solana_inquirer,
+        'get_transaction_for_signature',
+        return_value=(fetched_tx, {}),
+    ) as mock_fetch:
+        events, _, _ = decoder._decode_transaction(tx)
+    mock_fetch.assert_called_once_with(sig)
+    assert [(e.event_type, e.event_subtype, e.asset, e.amount) for e in events] == [
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, A_WSOL, FVal('10')),
+        (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED, A_SOL, FVal('10')),
+    ]
+    with solana_inquirer.database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT value FROM solana_tx_mappings WHERE tx_id=?',
+            (tx.get_or_query_db_id(cursor),),
+        ).fetchall() == [(TX_DECODED,)]
+        assert solana_inquirer.database.get_dynamic_cache(
+            cursor=cursor,
+            name=DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES,
+            signature=str(sig),
+        ) == {wsol_ata: 10_000_000_000}

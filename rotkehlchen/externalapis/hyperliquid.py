@@ -3,7 +3,6 @@ import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import partial
 from http import HTTPStatus
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, get_args
@@ -1744,6 +1743,26 @@ class HyperliquidAPI:
             ),
         )
 
+    def iter_ledger_event_batches(
+            self,
+            address: ChecksumEvmAddress,
+            start_ts: Timestamp,
+            end_ts: Timestamp,
+            tracked_addresses: Collection[ChecksumEvmAddress] = (),
+    ) -> Iterator[list[HistoryBaseEntry]]:
+        """Query only `userNonFundingLedgerUpdates` and yield the decoded events per page."""
+        for contexts in self._iter_entry_pages(
+            query_type='userNonFundingLedgerUpdates',
+            address=address,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        ):
+            yield self._create_ledger_events(
+                address=address,
+                contexts=contexts,
+                tracked_addresses=tracked_addresses,
+            )
+
     def iter_history_event_batches(
             self,
             address: ChecksumEvmAddress,
@@ -1767,9 +1786,14 @@ class HyperliquidAPI:
         May raise:
             - RemoteError
         """
+        yield from self.iter_ledger_event_batches(
+            address=address,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            tracked_addresses=tracked_addresses,
+        )
         query_type: HistoryQueryType
         for query_type, create_events in (
-            ('userNonFundingLedgerUpdates', partial(self._create_ledger_events, tracked_addresses=tracked_addresses)),  # noqa: E501
             ('userFunding', self._create_funding_events),
             ('userFillsByTime', self._create_fill_events),
         ):

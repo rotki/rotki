@@ -1,3 +1,4 @@
+import json
 from collections import defaultdict
 from typing import TYPE_CHECKING, Final
 
@@ -118,6 +119,16 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
                             for order, account_address in enumerate(instruction.accounts)
                         ],
                     )
+            if tx.pre_wsol_balances is not None and len(tx.pre_wsol_balances) > 0:
+                write_cursor.execute(
+                    'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES(?, ?)',
+                    (
+                        DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES.get_db_key(
+                            signature=str(tx.signature),
+                        ),
+                        json.dumps(tx.pre_wsol_balances),
+                    ),
+                )
 
         if len(newly_inserted) != 0:  # new solana txs are not decoded yet -> pending decoding
             self.db.pending_txs_tracker.mark_decoding_dirty(SupportedBlockchain.SOLANA)

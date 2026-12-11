@@ -62,6 +62,7 @@ from rotkehlchen.db.cache import (
     ExtraTxArgType,
     IndexArgType,
     LabeledLocationIdArgsType,
+    SignatureArgType,
     bump_cost_basis_match_cache_version,
     mark_stale_from_ts,
 )
@@ -1269,6 +1270,15 @@ class DBHandler:
     def get_dynamic_cache(
             self,
             cursor: DBCursor,
+            name: Literal[DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES],
+            **kwargs: Unpack[SignatureArgType],
+    ) -> dict[SolanaAddress, int] | None:
+        ...
+
+    @overload
+    def get_dynamic_cache(
+            self,
+            cursor: DBCursor,
             name: Literal[DBCacheDynamic.SOLANA_TX_BACKFILL_FROM_SLOT],
             **kwargs: Unpack[AddressArgType],
     ) -> int | None:
@@ -1396,7 +1406,7 @@ class DBHandler:
             cursor: DBCursor,
             name: DBCacheDynamic,
             **kwargs: Any,
-    ) -> int | Timestamp | str | ChecksumEvmAddress | tuple[SolanaAddress, SolanaAddress] | None:
+    ) -> int | Timestamp | str | ChecksumEvmAddress | tuple[SolanaAddress, SolanaAddress] | dict[SolanaAddress, int] | None:  # noqa: E501
         """Returns the cache value from the `key_value_cache` table of the DB
         according to the given `name` and `kwargs`. Defaults to `None` if not found."""
         value = cursor.execute(

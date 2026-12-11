@@ -1,8 +1,9 @@
+import json
 import logging
 from collections import Counter, defaultdict
 from functools import partial
 from threading import Lock
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from rotkehlchen.accounting.structures.balance import Balance, BalanceSheet
 from rotkehlchen.api.websockets.typedefs import UserMessageRecord
@@ -13,6 +14,7 @@ from rotkehlchen.constants import DEFAULT_BALANCE_LABEL
 from rotkehlchen.constants.assets import A_HYPE
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.constants.prices import ZERO_PRICE
+from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.ranges import DBQueryRanges
@@ -23,12 +25,14 @@ from rotkehlchen.externalapis.hyperliquid import (
     StakingSummary,
     create_weight_limiter,
 )
+from rotkehlchen.history.events.structures.types import HistoryEventType
 from rotkehlchen.history.events.utils import create_group_identifier_from_unique_id
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.locations.constants import LOCATION_HYPERLIQUID
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.types import SupportedBlockchain
+from rotkehlchen.types import SupportedBlockchain, Timestamp, TimestampMS
 from rotkehlchen.user_messages import NetworkFailure
+from rotkehlchen.utils.misc import ts_ms_to_sec
 from rotkehlchen.utils.network import create_session
 
 from .accountant import HyperliquidAccountingAggregator
@@ -44,7 +48,7 @@ if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.premium.premium import Premium
-    from rotkehlchen.types import ChecksumEvmAddress, Timestamp
+    from rotkehlchen.types import ChecksumEvmAddress
     from rotkehlchen.utils.rate_limiter import TokenBucket
 
     from .node_inquirer import HyperliquidInquirer
@@ -351,6 +355,76 @@ class HyperliquidManager(EvmManager):
                 )
             ]
 
+    def _backfill_legacy_transfer_metadata(self, address: ChecksumEvmAddress) -> None:
+        """Backfill `hypercore_ledger_type` / `transfer_direction` on legacy HyperCore
+        `Hyperliquid internal transfer` rows persisted before direction metadata existed.
+        """
+        with self.node_inquirer.database.conn.read_ctx() as cursor:
+            legacy_rows = cursor.execute(
+                'SELECT identifier, group_identifier, sequence_index, timestamp, extra_data '
+                'FROM history_events '
+                'WHERE location = ? AND location_label = ? AND type = ? '
+                "AND notes = 'Hyperliquid internal transfer' "
+                "AND (extra_data IS NULL OR json_extract(extra_data, '$.transfer_direction') IS NULL)",  # noqa: E501
+                (LOCATION_HYPERLIQUID, address, HistoryEventType.TRANSFER.serialize()),
+            ).fetchall()
+        if len(legacy_rows) == 0:
+            return
+
+        by_key: dict[tuple[str, int], tuple[int, int, str | None]] = {
+            (group_id, seq_idx): (identifier, timestamp, extra_data)
+            for identifier, group_id, seq_idx, timestamp, extra_data in legacy_rows
+        }
+        start_ts = Timestamp(ts_ms_to_sec(TimestampMS(min(row[3] for row in legacy_rows))))
+        end_ts = Timestamp(ts_ms_to_sec(TimestampMS(max(row[3] for row in legacy_rows))) + 1)
+        updates: list[tuple[str, int]] = []
+        min_updated_ts: int | None = None
+        try:
+            for batch in self.api.iter_ledger_event_batches(
+                address=address,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                tracked_addresses=self._get_tracked_addresses(),
+            ):
+                for event in batch:
+                    if (
+                        (legacy := by_key.get((event.group_identifier, event.sequence_index))) is None or  # noqa: E501
+                        event.extra_data is None or
+                        'transfer_direction' not in event.extra_data
+                    ):
+                        continue
+                    identifier, timestamp, raw_extra_data = legacy
+                    merged: dict[str, Any] = (
+                        json.loads(raw_extra_data) if raw_extra_data is not None else {}
+                    )
+                    merged.update(event.extra_data)
+                    updates.append((json.dumps(merged), identifier))
+                    min_updated_ts = (
+                        timestamp if min_updated_ts is None else min(min_updated_ts, timestamp)
+                    )
+        except RemoteError as e:
+            log.warning(
+                'Failed to backfill legacy HyperCore transfer metadata for %s: %s',
+                address,
+                e,
+            )
+            return
+
+        if len(updates) == 0 or min_updated_ts is None:
+            return
+
+        with self.node_inquirer.database.user_write() as write_cursor:
+            write_cursor.executemany(
+                'UPDATE history_events SET extra_data = ? WHERE identifier = ?',
+                updates,
+            )
+            mark_stale_from_ts(
+                write_cursor=write_cursor,
+                from_ts=min_updated_ts,
+                include_balances=True,
+                include_cost_basis=True,
+            )
+
     def query_proprietary_history(
             self,
             addresses: Sequence[ChecksumEvmAddress],
@@ -367,6 +441,7 @@ class HyperliquidManager(EvmManager):
         history_db = DBHistoryEvents(self.node_inquirer.database)
 
         for address in addresses:
+            self._backfill_legacy_transfer_metadata(address=address)
             for range_prefix, history_name, query_batches in core_history_queries:
                 location_string = f'{range_prefix}_{address}'
                 with self.node_inquirer.database.conn.read_ctx() as cursor:
