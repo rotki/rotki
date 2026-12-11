@@ -140,7 +140,7 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 (DBCacheStatic.ETHERSCAN_API_KEY_TIER.value,),
             )
 
-    def _query_api_key_tier(self, api_key: ApiKey) -> EtherscanTier | None:
+    def _query_api_key_tier(self) -> EtherscanTier | None:
         try:
             result = self._query(
                 chain_id=ChainID.ETHEREUM,
@@ -148,7 +148,7 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 action='getapilimit',
             )
         except RemoteError as e:
-            log.debug('Failed to query Etherscan API key tier for %s due to %s', api_key, e)
+            log.debug('Failed to query Etherscan API key tier due to %s', e)
             return None
 
         if not isinstance(result, dict) or not isinstance(
@@ -174,7 +174,7 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         # Tier detection runs during user initialization, before Etherscan is actually needed.
         # Bypass the recommended-key warning so new users are notified only on real usage.
         self.api_key_tier = None
-        if (api_key := ExternalServiceWithApiKey._get_api_key(self)) is None:
+        if ExternalServiceWithApiKey._get_api_key(self) is None:
             self._rate_limiter.reset(
                 rps=FREE_ETHERSCAN_RATE_LIMIT_RPS,
                 capacity=FREE_ETHERSCAN_RATE_LIMIT_BURST,
@@ -183,7 +183,7 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             return
 
         if (tier := self._get_cached_api_key_tier()) is None:
-            if (tier := self._query_api_key_tier(api_key)) is None:
+            if (tier := self._query_api_key_tier()) is None:
                 return
             self._cache_api_key_tier(tier=tier)
 
