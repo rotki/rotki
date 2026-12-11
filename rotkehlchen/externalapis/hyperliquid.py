@@ -1137,12 +1137,19 @@ class HyperliquidAPI:
             if not isinstance((raw_coin := context.entry.get('coin')), str):
                 return None
 
-            is_spot_fill = raw_coin.startswith('@')
+            is_spot_fill = raw_coin.startswith('@') or '/' in raw_coin
             dex_prefix: str | None = None
             coin: str | None = None
-            if is_spot_fill:
+            quote_symbol: str | None = None
+            if raw_coin.startswith('@'):
                 coin = self._resolve_fill_coin(raw_coin)
                 if coin is None:
+                    return None
+            elif '/' in raw_coin:
+                # Spot pairs without `@<index>` notation (notably spot market 0, `PURR/USDC`)
+                # encode the pair directly as `{base}/{quote}`.
+                coin, quote_symbol = raw_coin.split('/', maxsplit=1)
+                if not coin or not quote_symbol:
                     return None
             elif ':' in raw_coin:
                 # HIP-3 builder-deployed perps encode the dex name in the coin
@@ -1170,8 +1177,9 @@ class HyperliquidAPI:
             # https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/utils/types.py).
             # `.lower()` is a cheap defense against any future casing drift.
             is_buy = raw_side.lower() == 'b'
-            quote_asset = self.arb_usdc
             notional = price * size
+            fee_amount = self._deserialize_amount(context.entry.get('fee', '0'), 'fill fee')
+            fee_token = context.entry.get('feeToken')
             spend: AssetAmount | None = None
             receive: AssetAmount | None = None
             closed_pnl = ZERO
@@ -1179,24 +1187,31 @@ class HyperliquidAPI:
             if is_spot_fill:
                 assert coin is not None
                 base_asset = asset_from_hyperliquid(coin)
+                quote_asset = (
+                    self.arb_usdc
+                    if quote_symbol in (None, USDC_SYMBOL)
+                    else asset_from_hyperliquid(quote_symbol)
+                )
                 if is_buy:
                     spend = AssetAmount(quote_asset, notional)
                     receive = AssetAmount(base_asset, size)
                 else:
                     spend = AssetAmount(base_asset, size)
                     receive = AssetAmount(quote_asset, notional)
+                if fee_token in (None, USDC_SYMBOL) or fee_amount == ZERO:
+                    fee_asset = self.arb_usdc
+                else:
+                    fee_asset = asset_from_hyperliquid(str(fee_token))
             else:
                 closed_pnl = self._deserialize_amount(
                     context.entry.get('closedPnl', '0'),
                     'fill closedPnl',
                 )
-                settlement_asset = quote_asset
-
-            fee_amount = self._deserialize_amount(context.entry.get('fee', '0'), 'fill fee')
-            if (fee_token := context.entry.get('feeToken')) in (None, USDC_SYMBOL) or fee_amount == ZERO:  # noqa: E501
-                fee_asset = self.arb_usdc
-            else:
-                fee_asset = asset_from_hyperliquid(str(fee_token))
+                if fee_token in (None, USDC_SYMBOL) or (closed_pnl == ZERO and fee_amount == ZERO):
+                    settlement_asset = self.arb_usdc
+                else:
+                    settlement_asset = asset_from_hyperliquid(str(fee_token))
+                fee_asset = settlement_asset
             direction = str(context.entry.get('dir') or ('Buy' if is_buy else 'Sell'))
             extra_data: dict[str, Any] = {
                 'market': raw_coin,

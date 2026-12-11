@@ -535,6 +535,128 @@ def test_parse_fill_entry_omits_dex_for_non_hip3_fills() -> None:
     assert 'dex' not in parsed.extra_data
 
 
+def test_create_fill_events_parses_slash_spot_pair_as_swap() -> None:
+    """Spot fills using `{base}/{quote}` notation (such as `PURR/USDC`, spot market 0) must be
+    parsed as spot swaps rather than misclassified as perpetual margin events.
+    """
+    api = HyperliquidAPI()
+    address = string_to_evm_address('0x7fC1b7863251Ac7F83c7a4E83ccd00d129Ee844c')
+    purr_asset = Asset('ETH')
+    context = EntryContext(
+        entry={
+            'coin': 'PURR/USDC',
+            'px': '0.15',
+            'sz': '100',
+            'side': 'B',
+            'dir': 'Buy',
+            'closedPnl': '0.0',
+            'fee': '0.05',
+            'feeToken': 'USDC',
+            'time': 1700000000000,
+        },
+        timestamp=TimestampMS(1700000000000),
+        unique_id='u-purr-buy',
+        group_identifier='g-purr-buy',
+    )
+
+    with patch(
+        'rotkehlchen.externalapis.hyperliquid.asset_from_hyperliquid',
+        return_value=purr_asset,
+    ) as mock_resolve:
+        events = api._create_fill_events(address=address, contexts=[context])
+
+    mock_resolve.assert_called_once_with('PURR')
+    assert [
+        (e.sequence_index, e.event_type, e.event_subtype, e.asset, e.amount)
+        for e in events
+    ] == [
+        (0, HistoryEventType.TRADE, HistoryEventSubType.SPEND, api.arb_usdc, FVal('15')),
+        (1, HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, purr_asset, FVal('100')),
+        (2, HistoryEventType.TRADE, HistoryEventSubType.FEE, api.arb_usdc, FVal('0.05')),
+    ]
+
+
+def test_create_fill_events_hip3_perp_uses_non_usdc_collateral_for_pnl_and_fee() -> None:
+    """HIP-3 perp DEX fills settled in a non-USDC collateral token (`feeToken`) must book both
+    realized PnL (`MARGIN`) and fees (`SPEND / FEE`) in that collateral asset, including when
+    the fee is zero.
+    """
+    api = HyperliquidAPI()
+    address = string_to_evm_address('0x7fC1b7863251Ac7F83c7a4E83ccd00d129Ee844c')
+    usdh_asset = Asset('USD')
+    contexts = [
+        EntryContext(
+            entry={
+                'coin': 'flx:BTC',
+                'px': '90000',
+                'sz': '0.1',
+                'side': 'A',
+                'dir': 'Close Long',
+                'closedPnl': '12.5',
+                'fee': '0.45',
+                'feeToken': 'USDH',
+                'time': 1700000000000,
+            },
+            timestamp=TimestampMS(1700000000000),
+            unique_id='u-hip3-fee',
+            group_identifier='g-hip3-fee',
+        ),
+        EntryContext(
+            entry={
+                'coin': 'flx:BTC',
+                'px': '89000',
+                'sz': '0.1',
+                'side': 'A',
+                'dir': 'Close Long',
+                'closedPnl': '-3.25',
+                'fee': '0',
+                'feeToken': 'USDH',
+                'time': 1700000001000,
+            },
+            timestamp=TimestampMS(1700000001000),
+            unique_id='u-hip3-zero-fee',
+            group_identifier='g-hip3-zero-fee',
+        ),
+    ]
+
+    with patch(
+        'rotkehlchen.externalapis.hyperliquid.asset_from_hyperliquid',
+        return_value=usdh_asset,
+    ) as mock_resolve:
+        events = api._create_fill_events(address=address, contexts=contexts)
+
+    assert mock_resolve.call_args_list == [call('USDH'), call('USDH')]
+    assert [
+        (e.group_identifier, e.sequence_index, e.event_type, e.event_subtype, e.asset, e.amount)
+        for e in events
+    ] == [
+        (
+            'g-hip3-fee',
+            0,
+            HistoryEventType.MARGIN,
+            HistoryEventSubType.PROFIT,
+            usdh_asset,
+            FVal('12.5'),
+        ),
+        (
+            'g-hip3-fee',
+            1,
+            HistoryEventType.SPEND,
+            HistoryEventSubType.FEE,
+            usdh_asset,
+            FVal('0.45'),
+        ),
+        (
+            'g-hip3-zero-fee',
+            0,
+            HistoryEventType.MARGIN,
+            HistoryEventSubType.LOSS,
+            usdh_asset,
+            FVal('3.25'),
+        ),
+    ]
+
+
 def test_dex_discovery_failure_is_not_cached() -> None:
     """A temporary failure must not disable HIP-3 discovery for the lifetime of the client"""
     api = HyperliquidAPI()
