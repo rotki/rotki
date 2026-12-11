@@ -183,6 +183,7 @@ describe('googleCalendarIntegration', () => {
       set(calendarApi.unresolvedLegacyEvents, [{
         candidates: [{
           description: 'Old synced notes',
+          etag: '"etag-g-1"',
           googleEventId: 'legacy_g_1',
           location: 'Room A',
           start: '2026-04-15T12:00:00+00:00',
@@ -199,7 +200,7 @@ describe('googleCalendarIntegration', () => {
       await wrapper.find('[data-testid=google-calendar-adopt-legacy]').trigger('click');
       await wrapper.find('[data-testid=google-calendar-dismiss-legacy]').trigger('click');
 
-      expect(calendarApi.adoptLegacyEvent).toHaveBeenCalledWith('sync_1', 'legacy_g_1');
+      expect(calendarApi.adoptLegacyEvent).toHaveBeenCalledWith('sync_1', 'legacy_g_1', '"etag-g-1"');
       expect(calendarApi.dismissLegacyEvent).toHaveBeenCalledWith('sync_1');
     });
   });

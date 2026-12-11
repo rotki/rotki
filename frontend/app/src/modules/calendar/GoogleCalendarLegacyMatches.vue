@@ -9,11 +9,17 @@ const { events, isSyncing } = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  adopt: [payload: { syncId: string; googleEventId: string }];
+  adopt: [payload: { syncId: string; googleEventId: string; etag: string }];
   dismiss: [syncId: string];
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+
+function onAdopt(syncId: string, googleEventId: string, etag: string | null | undefined): void {
+  if (!etag)
+    return;
+  emit('adopt', { etag, googleEventId, syncId });
+}
 </script>
 
 <template>
@@ -88,8 +94,8 @@ const { t } = useI18n({ useScope: 'global' });
             size="sm"
             variant="outlined"
             data-testid="google-calendar-adopt-legacy"
-            :disabled="isSyncing"
-            @click="emit('adopt', { syncId: event.syncId, googleEventId: candidate.googleEventId })"
+            :disabled="isSyncing || !candidate.etag"
+            @click="onAdopt(event.syncId, candidate.googleEventId, candidate.etag)"
           >
             {{ t('external_services.google_calendar.legacy_adopt') }}
           </RuiButton>

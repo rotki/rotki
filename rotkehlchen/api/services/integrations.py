@@ -135,10 +135,10 @@ class IntegrationsService:
     def sync_google_calendar(
             self,
             calendar_id: str | None = None,
-            adopted_event_ids: Mapping[str, str] | None = None,
+            adopted_events: Mapping[str, Mapping[str, str]] | None = None,
             dismissed_sync_ids: Collection[str] | None = None,
     ) -> ApiResult:
-        if (adopted_event_ids or dismissed_sync_ids) and not (
+        if (adopted_events or dismissed_sync_ids) and not (
             isinstance(calendar_id, str) and calendar_id.strip()
         ):
             return FailResult(
@@ -151,7 +151,7 @@ class IntegrationsService:
             result = google_calendar.sync_events(
                 wait_for_lock=False,
                 expected_calendar_id=calendar_id,
-                adopted_event_ids=adopted_event_ids,
+                adopted_events=adopted_events,
                 dismissed_legacy_sync_ids=dismissed_sync_ids,
             )
         except InputError as e:

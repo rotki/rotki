@@ -261,6 +261,7 @@ describe('useGoogleCalendarIntegration', () => {
         unresolvedLegacyEvents: [{
           candidates: [{
             description: 'Old notes',
+            etag: '"etag-1"',
             googleEventId: 'legacy_g_1',
             location: null,
             start: '2026-04-15T12:00:00+00:00',
@@ -282,7 +283,7 @@ describe('useGoogleCalendarIntegration', () => {
       }));
     });
 
-    it('should send calendarId and adoptedEventIds when confirming a legacy match', async () => {
+    it('should send calendarId and adoptedEvents with etag when confirming a legacy match', async () => {
       syncCalendar
         .mockResolvedValueOnce({
           calendarId: 'rotki_cal',
@@ -292,6 +293,7 @@ describe('useGoogleCalendarIntegration', () => {
           unresolvedLegacyEvents: [{
             candidates: [{
               description: '',
+              etag: '"etag-1"',
               googleEventId: 'legacy_g_1',
               location: null,
               start: '2026-04-15T12:00:00+00:00',
@@ -311,10 +313,10 @@ describe('useGoogleCalendarIntegration', () => {
         });
 
       await calendar.sync();
-      await calendar.adoptLegacyEvent('sync_1', 'legacy_g_1');
+      await calendar.adoptLegacyEvent('sync_1', 'legacy_g_1', '"etag-1"');
 
       expect(syncCalendar).toHaveBeenLastCalledWith({
-        adoptedEventIds: { sync_1: 'legacy_g_1' },
+        adoptedEvents: { sync_1: { etag: '"etag-1"', googleEventId: 'legacy_g_1' } },
         calendarId: 'rotki_cal',
       });
       expect(get(calendar.unresolvedLegacyEvents)).toEqual([]);

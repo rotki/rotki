@@ -40,7 +40,7 @@ interface UseGoogleCalendarIntegrationReturn {
   submitManualToken: () => Promise<void>;
   cancelTokenInput: () => void;
   sync: () => Promise<void>;
-  adoptLegacyEvent: (syncId: string, googleEventId: string) => Promise<void>;
+  adoptLegacyEvent: (syncId: string, googleEventId: string, etag: string) => Promise<void>;
   dismissLegacyEvent: (syncId: string) => Promise<void>;
   disconnect: () => Promise<void>;
 }
@@ -245,10 +245,10 @@ export function useGoogleCalendarIntegration(): UseGoogleCalendarIntegrationRetu
     await runSync();
   }
 
-  async function adoptLegacyEvent(syncId: string, googleEventId: string): Promise<void> {
+  async function adoptLegacyEvent(syncId: string, googleEventId: string, etag: string): Promise<void> {
     const calendarId = get(pendingCalendarId);
     await runSync({
-      adoptedEventIds: { [syncId]: googleEventId },
+      adoptedEvents: { [syncId]: { etag, googleEventId } },
       ...(calendarId ? { calendarId } : {}),
     });
   }

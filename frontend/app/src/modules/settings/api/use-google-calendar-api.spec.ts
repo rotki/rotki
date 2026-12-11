@@ -163,6 +163,7 @@ describe('composables/api/settings/google-calendar', () => {
                 start: '2026-04-15T12:00:00+00:00',
                 candidates: [{
                   google_event_id: 'legacy_g_1',
+                  etag: '"etag-1"',
                   summary: 'ENS Renewal',
                   description: 'Old description',
                   start: '2026-04-15T12:00:00+00:00',
@@ -177,19 +178,20 @@ describe('composables/api/settings/google-calendar', () => {
 
       const { syncCalendar } = useGoogleCalendarApi();
       const result = await syncCalendar({
-        adoptedEventIds: { sync_1: 'legacy_g_1' },
+        adoptedEvents: { sync_1: { etag: '"etag-1"', googleEventId: 'legacy_g_1' } },
         calendarId: 'rotki_cal',
         dismissedSyncIds: ['sync_2'],
       });
 
       expect(capturedBody).toEqual({
-        adopted_event_ids: { sync_1: 'legacy_g_1' },
+        adopted_events: { sync_1: { etag: '"etag-1"', google_event_id: 'legacy_g_1' } },
         calendar_id: 'rotki_cal',
         dismissed_sync_ids: ['sync_2'],
       });
       expect(result.unresolvedLegacyEvents).toEqual([{
         candidates: [{
           description: 'Old description',
+          etag: '"etag-1"',
           googleEventId: 'legacy_g_1',
           location: 'Home',
           start: '2026-04-15T12:00:00+00:00',

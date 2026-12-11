@@ -689,7 +689,7 @@ def test_sync_events_success(google_calendar_api, database):
     assert list_call.kwargs['params'] == {
         'maxResults': 2500,
         'fields': (
-            'items(id,status,summary,description,start,end,reminders,extendedProperties,'
+            'items(id,etag,status,summary,description,start,end,reminders,extendedProperties,'
             'location,attendees,recurrence,recurringEventId,attachments,'
             'conferenceData,hangoutLink,colorId,source,eventType,visibility,'
             'transparency),nextPageToken'
@@ -2022,6 +2022,7 @@ def test_sync_events_does_not_overwrite_manual_google_event(google_calendar_api,
         'start': event_dt.isoformat(),
         'candidates': [{
             'google_event_id': 'manual_event_id',
+            'etag': None,
             'summary': 'Manual Collision',
             'description': 'User manual notes',
             'start': event_dt.isoformat(),
@@ -2515,6 +2516,7 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
 
     legacy_event = {
         'id': 'legacy_google_event',
+        'etag': '"etag-legacy-1"',
         'summary': 'ENS Renewal',
         'description': 'Renew ENS domain\n\nCounterparty: ENS',
         'start': {'dateTime': event_dt.isoformat().replace('+00:00', 'Z')},
@@ -2551,6 +2553,7 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
         'start': event_dt.isoformat(),
         'candidates': [{
             'google_event_id': 'legacy_google_event',
+            'etag': '"etag-legacy-1"',
             'summary': 'ENS Renewal',
             'description': 'Renew ENS domain\n\nCounterparty: ENS',
             'start': event_dt.isoformat(),
@@ -2579,7 +2582,12 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
     ):
         result = google_calendar_api.sync_events(
             events,
-            adopted_event_ids={expected_sync_id: 'legacy_google_event'},
+            adopted_events={
+                expected_sync_id: {
+                    'google_event_id': 'legacy_google_event',
+                    'etag': '"etag-legacy-1"',
+                },
+            },
         )
 
     assert result['events_processed'] == 1
@@ -2590,6 +2598,7 @@ def test_sync_events_adopts_legacy_rotki_event_without_duplicating(
     assert post_calls == []
     patch_calls = [c for c in request_mock.call_args_list if c.kwargs['method'] == 'PATCH']
     assert len(patch_calls) == 1
+    assert patch_calls[0].kwargs['headers'] == {'If-Match': '"etag-legacy-1"'}
     assert patch_calls[0].kwargs['json'] == {
         'extendedProperties': {
             'private': {
@@ -2647,6 +2656,7 @@ def test_sync_events_does_not_adopt_manual_event_with_default_reminders(
         'start': event_dt.isoformat(),
         'candidates': [{
             'google_event_id': 'manual_event',
+            'etag': None,
             'summary': 'Standup',
             'description': '',
             'start': event_dt.isoformat(),
@@ -2877,6 +2887,7 @@ def test_sync_events_does_not_adopt_manual_event_with_location(
         'start': event_dt.isoformat(),
         'candidates': [{
             'google_event_id': 'manual_event_with_loc',
+            'etag': None,
             'summary': 'ENS Renewal',
             'description': 'Renew ENS domain',
             'start': event_dt.isoformat(),
@@ -2958,6 +2969,7 @@ def test_sync_events_stops_legacy_adoption_after_migration_completes(
 
     legacy_item = {
         'id': 'legacy_ev',
+        'etag': '"etag-legacy-ev"',
         'summary': 'ENS Renewal',
         'description': 'Renew ENS',
         'start': {'dateTime': event_dt.isoformat().replace('+00:00', 'Z')},
@@ -3004,7 +3016,9 @@ def test_sync_events_stops_legacy_adoption_after_migration_completes(
     ):
         first_result = google_calendar_api.sync_events(
             [first_event],
-            adopted_event_ids={first_sync_id: 'legacy_ev'},
+            adopted_events={
+                first_sync_id: {'google_event_id': 'legacy_ev', 'etag': '"etag-legacy-ev"'},
+            },
         )
     assert first_result['events_updated'] == 1
     assert first_result['events_created'] == 0
@@ -3312,6 +3326,7 @@ def test_sync_events_keeps_legacy_match_pending_when_description_changed(
 
     legacy_google_event = {
         'id': 'legacy_ev_1',
+        'etag': '"etag-ev-1"',
         'summary': 'ENS Renewal',
         'description': 'Old synced description',
         'location': 'Home Office',
@@ -3350,6 +3365,7 @@ def test_sync_events_keeps_legacy_match_pending_when_description_changed(
         'start': event_dt.isoformat(),
         'candidates': [{
             'google_event_id': 'legacy_ev_1',
+            'etag': '"etag-ev-1"',
             'summary': 'ENS Renewal',
             'description': 'Old synced description',
             'start': event_dt.isoformat(),
@@ -3379,7 +3395,9 @@ def test_sync_events_keeps_legacy_match_pending_when_description_changed(
         confirmed = google_calendar_api.sync_events(
             events,
             expected_calendar_id='rotki_cal',
-            adopted_event_ids={expected_sync_id: 'legacy_ev_1'},
+            adopted_events={
+                expected_sync_id: {'google_event_id': 'legacy_ev_1', 'etag': '"etag-ev-1"'},
+            },
         )
 
     assert confirmed['events_updated'] == 1
@@ -3387,6 +3405,7 @@ def test_sync_events_keeps_legacy_match_pending_when_description_changed(
     assert 'unresolved_legacy_events' not in confirmed
     patch_calls = [c for c in confirm_mock.call_args_list if c.kwargs['method'] == 'PATCH']
     assert len(patch_calls) == 1
+    assert patch_calls[0].kwargs['headers'] == {'If-Match': '"etag-ev-1"'}
     assert patch_calls[0].kwargs['json']['description'] == 'Updated local description'
     assert patch_calls[0].kwargs['json']['extendedProperties'] == {
         'private': {ROTKI_EVENT_ID_PROPERTY: expected_sync_id},
@@ -3412,7 +3431,9 @@ def test_sync_events_validates_legacy_confirmations_and_service_forwarding(datab
     service = IntegrationsService(fake_rotki)
 
     # 0. Missing calendar_id with confirmation/dismissal rejected with INVALID_INPUT
-    missing_cal = service.sync_google_calendar(adopted_event_ids={sync_id: 'g1'})
+    missing_cal = service.sync_google_calendar(
+        adopted_events={sync_id: {'google_event_id': 'g1', 'etag': '"e1"'}},
+    )
     assert isinstance(missing_cal, FailResult)
     assert missing_cal.status == HTTPStatus.BAD_REQUEST
     assert missing_cal.cause == FailureCause.INVALID_INPUT
@@ -3420,7 +3441,7 @@ def test_sync_events_validates_legacy_confirmations_and_service_forwarding(datab
     # 1. Overlapping adopt & dismiss rejected with INVALID_INPUT
     overlap = service.sync_google_calendar(
         calendar_id='rotki_cal',
-        adopted_event_ids={sync_id: 'g1'},
+        adopted_events={sync_id: {'google_event_id': 'g1', 'etag': '"e1"'}},
         dismissed_sync_ids=[sync_id],
     )
     assert isinstance(overlap, FailResult)
@@ -3434,7 +3455,7 @@ def test_sync_events_validates_legacy_confirmations_and_service_forwarding(datab
     ):
         wrong_cal = service.sync_google_calendar(
             calendar_id='other_cal',
-            adopted_event_ids={sync_id: 'g1'},
+            adopted_events={sync_id: {'google_event_id': 'g1', 'etag': '"e1"'}},
         )
     assert isinstance(wrong_cal, FailResult)
     assert wrong_cal.cause == FailureCause.INVALID_INPUT
@@ -3443,6 +3464,7 @@ def test_sync_events_validates_legacy_confirmations_and_service_forwarding(datab
     # 3. Confirming a non-matching google_event_id is rejected and does NOT tag it
     untagged_item = {
         'id': 'real_candidate',
+        'etag': '"etag-real"',
         'summary': 'ENS Renewal',
         'description': 'Renew',
         'start': {'dateTime': event_dt.isoformat()},
@@ -3462,7 +3484,9 @@ def test_sync_events_validates_legacy_confirmations_and_service_forwarding(datab
     ):
         bad_candidate = service.sync_google_calendar(
             calendar_id='rotki_cal',
-            adopted_event_ids={sync_id: 'wrong_google_id'},
+            adopted_events={
+                sync_id: {'google_event_id': 'wrong_google_id', 'etag': '"etag-real"'},
+            },
         )
     assert bad_candidate.result is not None
     assert bad_candidate.result['events_updated'] == 0
@@ -3480,7 +3504,12 @@ def test_sync_events_validates_legacy_confirmations_and_service_forwarding(datab
     ):
         stale_sync_id_res = service.sync_google_calendar(
             calendar_id='rotki_cal',
-            adopted_event_ids={'deleted_or_unknown_sync_id': 'real_candidate'},
+            adopted_events={
+                'deleted_or_unknown_sync_id': {
+                    'google_event_id': 'real_candidate',
+                    'etag': '"etag-real"',
+                },
+            },
         )
     assert stale_sync_id_res.result is not None
     assert any(
@@ -3500,7 +3529,7 @@ def test_sync_events_validates_legacy_confirmations_and_service_forwarding(datab
     ):
         valid_confirm = service.sync_google_calendar(
             calendar_id='rotki_cal',
-            adopted_event_ids={sync_id: 'real_candidate'},
+            adopted_events={sync_id: {'google_event_id': 'real_candidate', 'etag': '"etag-real"'}},
         )
     assert valid_confirm.result is not None
     assert valid_confirm.result['events_updated'] == 1
@@ -3603,7 +3632,7 @@ def test_sync_events_stale_confirmation_after_reconnect_does_not_create_calendar
     ):
         api_result = service.sync_google_calendar(
             calendar_id='stale_cal',
-            adopted_event_ids={sync_id: 'legacy_ev'},
+            adopted_events={sync_id: {'google_event_id': 'legacy_ev', 'etag': '"e1"'}},
         )
 
     assert isinstance(api_result, FailResult)
@@ -3613,3 +3642,330 @@ def test_sync_events_stale_confirmation_after_reconnect_does_not_create_calendar
     stored = GoogleCalendarAPI(database)._load_external_credentials()
     assert stored is not None
     assert 'calendar_id' not in stored
+
+
+def test_sync_events_legacy_adoption_rejects_stale_etag_and_refreshes_preview(
+        google_calendar_api,
+        database,
+):
+    """If Google's event description changes after preview loads, confirmation is rejected and refreshed."""  # noqa: E501
+    _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    ts = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    event_dt = datetime.datetime.fromtimestamp(ts, tz=datetime.UTC)
+    end_dt = event_dt + datetime.timedelta(hours=1)
+    events = [_calendar_entry(1, 'ENS Renewal', ts, description='Rotki description')]
+    expected_sync_id = _fallback_rotki_event_id(events[0], event_dt.isoformat())
+
+    event_v1 = {
+        'id': 'legacy_ev_1',
+        'etag': '"etag-v1"',
+        'summary': 'ENS Renewal',
+        'description': 'Rotki description',
+        'start': {'dateTime': event_dt.isoformat().replace('+00:00', 'Z')},
+        'end': {'dateTime': end_dt.isoformat().replace('+00:00', 'Z')},
+        'reminders': {
+            'useDefault': False,
+            'overrides': [
+                {'method': 'popup', 'minutes': 60},
+                {'method': 'popup', 'minutes': 24 * 60},
+            ],
+        },
+    }
+    event_v2 = {
+        **event_v1,
+        'etag': '"etag-v2"',
+        'description': 'User added new Google notes',
+    }
+
+    # 1. Preview returns etag v1
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request({
+                ('GET', _events_url('rotki_cal')): _calendar_response(
+                    json_data={'items': [event_v1]},
+                ),
+            }),
+        ),
+    ):
+        preview = google_calendar_api.sync_events(events)
+
+    assert preview['unresolved_legacy_events'][0]['candidates'][0]['etag'] == '"etag-v1"'
+
+    # 2. Confirming with stale etag v1 after Google moved to v2 skips PATCH and refreshes preview
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request({
+                ('GET', _events_url('rotki_cal')): _calendar_response(
+                    json_data={'items': [event_v2]},
+                ),
+            }),
+        ) as stale_mock,
+    ):
+        stale_res = google_calendar_api.sync_events(
+            events,
+            expected_calendar_id='rotki_cal',
+            adopted_events={
+                expected_sync_id: {'google_event_id': 'legacy_ev_1', 'etag': '"etag-v1"'},
+            },
+        )
+
+    assert stale_res['events_updated'] == 0
+    assert stale_res['events_created'] == 0
+    assert len(stale_res['errors']) == 1
+    assert 'changed since preview' in stale_res['errors'][0]
+    assert stale_res['unresolved_legacy_events'] == [{
+        'entry_name': 'ENS Renewal',
+        'entry_description': 'Rotki description',
+        'sync_id': expected_sync_id,
+        'start': event_dt.isoformat(),
+        'candidates': [{
+            'google_event_id': 'legacy_ev_1',
+            'etag': '"etag-v2"',
+            'summary': 'ENS Renewal',
+            'description': 'User added new Google notes',
+            'start': event_dt.isoformat(),
+            'location': None,
+        }],
+    }]
+    assert [c for c in stale_mock.call_args_list if c.kwargs['method'] != 'GET'] == []
+    stored_mid = google_calendar_api._load_external_credentials()
+    assert stored_mid is not None
+    assert 'tagged_events_only' not in stored_mid
+
+    # 3. Re-confirming with refreshed etag v2 sends If-Match: "etag-v2" and succeeds
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request({
+                ('GET', _events_url('rotki_cal')): _calendar_response(
+                    json_data={'items': [event_v2]},
+                ),
+                ('PATCH', f'{_events_url("rotki_cal")}/legacy_ev_1'): _calendar_response(
+                    json_data={},
+                ),
+            }),
+        ) as confirm_mock,
+    ):
+        confirmed = google_calendar_api.sync_events(
+            events,
+            expected_calendar_id='rotki_cal',
+            adopted_events={
+                expected_sync_id: {'google_event_id': 'legacy_ev_1', 'etag': '"etag-v2"'},
+            },
+        )
+
+    assert confirmed['events_updated'] == 1
+    assert 'unresolved_legacy_events' not in confirmed
+    patch_calls = [c for c in confirm_mock.call_args_list if c.kwargs['method'] == 'PATCH']
+    assert len(patch_calls) == 1
+    assert patch_calls[0].kwargs['headers'] == {'If-Match': '"etag-v2"'}
+
+
+def test_sync_events_legacy_adoption_refreshes_candidate_on_412_precondition_failed(
+        google_calendar_api,
+        database,
+):
+    """When PATCH with If-Match returns 412, sync refreshes the event for the user to review again."""  # noqa: E501
+    _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    ts = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    event_dt = datetime.datetime.fromtimestamp(ts, tz=datetime.UTC)
+    end_dt = event_dt + datetime.timedelta(hours=1)
+    events = [_calendar_entry(1, 'ENS Renewal', ts, description='Rotki description')]
+    expected_sync_id = _fallback_rotki_event_id(events[0], event_dt.isoformat())
+
+    event_v1 = {
+        'id': 'legacy_ev_1',
+        'etag': '"etag-v1"',
+        'summary': 'ENS Renewal',
+        'description': 'Rotki description',
+        'start': {'dateTime': event_dt.isoformat().replace('+00:00', 'Z')},
+        'end': {'dateTime': end_dt.isoformat().replace('+00:00', 'Z')},
+        'reminders': {
+            'useDefault': False,
+            'overrides': [
+                {'method': 'popup', 'minutes': 60},
+                {'method': 'popup', 'minutes': 24 * 60},
+            ],
+        },
+    }
+    event_v2 = {
+        **event_v1,
+        'etag': '"etag-v2"',
+        'description': 'Edited concurrently on Google',
+    }
+
+    routes_412 = {
+        ('GET', _events_url('rotki_cal')): _calendar_response(json_data={'items': [event_v1]}),
+        ('PATCH', f'{_events_url("rotki_cal")}/legacy_ev_1'): _calendar_response(
+            status_code=412,
+            text='Precondition Failed',
+        ),
+        ('GET', f'{_events_url("rotki_cal")}/legacy_ev_1'): _calendar_response(
+            json_data=event_v2,
+        ),
+    }
+
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request(routes_412),
+        ) as req_mock,
+    ):
+        result = google_calendar_api.sync_events(
+            events,
+            expected_calendar_id='rotki_cal',
+            adopted_events={
+                expected_sync_id: {'google_event_id': 'legacy_ev_1', 'etag': '"etag-v1"'},
+            },
+        )
+
+    assert result['events_updated'] == 0
+    assert result['events_created'] == 0
+    assert len(result['errors']) == 1
+    assert 'changed since preview' in result['errors'][0]
+    assert result['unresolved_legacy_events'] == [{
+        'entry_name': 'ENS Renewal',
+        'entry_description': 'Rotki description',
+        'sync_id': expected_sync_id,
+        'start': event_dt.isoformat(),
+        'candidates': [{
+            'google_event_id': 'legacy_ev_1',
+            'etag': '"etag-v2"',
+            'summary': 'ENS Renewal',
+            'description': 'Edited concurrently on Google',
+            'start': event_dt.isoformat(),
+            'location': None,
+        }],
+    }]
+    patch_calls = [c for c in req_mock.call_args_list if c.kwargs['method'] == 'PATCH']
+    assert len(patch_calls) == 1
+    assert patch_calls[0].kwargs['headers'] == {'If-Match': '"etag-v1"'}
+    stored = google_calendar_api._load_external_credentials()
+    assert stored is not None
+    assert 'tagged_events_only' not in stored
+
+
+def test_sync_events_keeps_legacy_event_with_unrelated_extended_properties_pending(
+        google_calendar_api,
+        database,
+):
+    """Legacy events carrying unrelated extendedProperties stay pending and preserve them on link."""  # noqa: E501
+    _store_credentials(database, user_email='user@example.com', calendar_id='rotki_cal')
+    mock_creds = _create_mock_credentials()
+    ts = Timestamp(int(datetime.datetime.now(tz=datetime.UTC).timestamp()) + DAY_IN_SECONDS)
+    event_dt = datetime.datetime.fromtimestamp(ts, tz=datetime.UTC)
+    end_dt = event_dt + datetime.timedelta(hours=1)
+    events = [_calendar_entry(1, 'ENS Renewal', ts, description='Renew ENS domain')]
+    expected_sync_id = _fallback_rotki_event_id(events[0], event_dt.isoformat())
+
+    legacy_with_other_props = {
+        'id': 'legacy_with_props',
+        'etag': '"etag-props-1"',
+        'summary': 'ENS Renewal',
+        'description': 'Renew ENS domain',
+        'start': {'dateTime': event_dt.isoformat().replace('+00:00', 'Z')},
+        'end': {'dateTime': end_dt.isoformat().replace('+00:00', 'Z')},
+        'reminders': {
+            'useDefault': False,
+            'overrides': [
+                {'method': 'popup', 'minutes': 60},
+                {'method': 'popup', 'minutes': 24 * 60},
+            ],
+        },
+        'extendedProperties': {
+            'shared': {'other_integration': 'abc123'},
+            'private': {'other_private_key': 'keep_me'},
+        },
+    }
+
+    # 1. Sync keeps the candidate pending instead of duplicating and setting tagged_events_only
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request({
+                ('GET', _events_url('rotki_cal')): _calendar_response(
+                    json_data={'items': [legacy_with_other_props]},
+                ),
+            }),
+        ) as pending_mock,
+    ):
+        pending = google_calendar_api.sync_events(events)
+
+    assert pending['events_created'] == 0
+    assert pending['events_updated'] == 0
+    assert pending['unresolved_legacy_events'] == [{
+        'entry_name': 'ENS Renewal',
+        'entry_description': 'Renew ENS domain',
+        'sync_id': expected_sync_id,
+        'start': event_dt.isoformat(),
+        'candidates': [{
+            'google_event_id': 'legacy_with_props',
+            'etag': '"etag-props-1"',
+            'summary': 'ENS Renewal',
+            'description': 'Renew ENS domain',
+            'start': event_dt.isoformat(),
+            'location': None,
+        }],
+    }]
+    assert [c for c in pending_mock.call_args_list if c.kwargs['method'] != 'GET'] == []
+    stored_before = google_calendar_api._load_external_credentials()
+    assert stored_before is not None
+    assert 'tagged_events_only' not in stored_before
+
+    # 2. Confirming link sends PATCH with only rotki's private property key so Google merges it
+    # and preserves both shared and unrelated private extended properties
+    with (
+        patch('rotkehlchen.externalapis.google_calendar.Credentials', return_value=mock_creds),
+        patch.object(
+            google_calendar_api._session,
+            'request',
+            side_effect=_route_request({
+                ('GET', _events_url('rotki_cal')): _calendar_response(
+                    json_data={'items': [legacy_with_other_props]},
+                ),
+                ('PATCH', f'{_events_url("rotki_cal")}/legacy_with_props'): _calendar_response(
+                    json_data={},
+                ),
+            }),
+        ) as link_mock,
+    ):
+        linked = google_calendar_api.sync_events(
+            events,
+            expected_calendar_id='rotki_cal',
+            adopted_events={
+                expected_sync_id: {
+                    'google_event_id': 'legacy_with_props',
+                    'etag': '"etag-props-1"',
+                },
+            },
+        )
+
+    assert linked['events_updated'] == 1
+    assert linked['events_created'] == 0
+    assert 'unresolved_legacy_events' not in linked
+    patch_calls = [c for c in link_mock.call_args_list if c.kwargs['method'] == 'PATCH']
+    assert len(patch_calls) == 1
+    assert patch_calls[0].kwargs['headers'] == {'If-Match': '"etag-props-1"'}
+    assert patch_calls[0].kwargs['json'] == {
+        'extendedProperties': {
+            'private': {ROTKI_EVENT_ID_PROPERTY: expected_sync_id},
+        },
+    }
+    assert 'shared' not in patch_calls[0].kwargs['json']['extendedProperties']
+    stored_after = google_calendar_api._load_external_credentials()
+    assert stored_after is not None
+    assert stored_after['tagged_events_only'] is True

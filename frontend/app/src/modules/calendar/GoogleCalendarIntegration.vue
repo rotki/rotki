@@ -206,7 +206,7 @@ onUnmounted(() => {
         v-if="unresolvedLegacyEvents.length > 0"
         :events="unresolvedLegacyEvents"
         :is-syncing="isSyncing"
-        @adopt="adoptLegacyEvent($event.syncId, $event.googleEventId)"
+        @adopt="adoptLegacyEvent($event.syncId, $event.googleEventId, $event.etag)"
         @dismiss="dismissLegacyEvent($event)"
       />
     </div>

@@ -17,6 +17,7 @@ export type GoogleCalendarAuthResult = z.infer<typeof GoogleCalendarAuthResultSc
 
 const GoogleCalendarLegacyCandidateSchema = z.object({
   googleEventId: z.string(),
+  etag: z.string().nullish(),
   summary: z.string(),
   description: z.string(),
   start: z.string(),
@@ -44,9 +45,14 @@ export const GoogleCalendarSyncResultSchema = z.object({
 
 export type GoogleCalendarSyncResult = z.infer<typeof GoogleCalendarSyncResultSchema>;
 
+export interface GoogleCalendarAdoptedLegacyEvent {
+  googleEventId: string;
+  etag: string;
+}
+
 export interface GoogleCalendarSyncOptions {
   calendarId?: string;
-  adoptedEventIds?: Record<string, string>;
+  adoptedEvents?: Record<string, GoogleCalendarAdoptedLegacyEvent>;
   dismissedSyncIds?: string[];
 }
 

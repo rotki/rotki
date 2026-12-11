@@ -8,6 +8,7 @@ const sampleEvents: GoogleCalendarUnresolvedLegacyEvent[] = [
     candidates: [
       {
         description: 'Renew domain',
+        etag: '"etag-1"',
         googleEventId: 'legacy_1',
         location: 'Office',
         start: '2026-04-15T12:00:00+00:00',
@@ -38,7 +39,7 @@ describe('googleCalendarLegacyMatches', () => {
     await wrapper.find('[data-testid=google-calendar-adopt-legacy]').trigger('click');
     await wrapper.find('[data-testid=google-calendar-dismiss-legacy]').trigger('click');
 
-    expect(wrapper.emitted('adopt')).toEqual([[{ googleEventId: 'legacy_1', syncId: 'sync_1' }]]);
+    expect(wrapper.emitted('adopt')).toEqual([[{ etag: '"etag-1"', googleEventId: 'legacy_1', syncId: 'sync_1' }]]);
     expect(wrapper.emitted('dismiss')).toEqual([['sync_1']]);
   });
 
@@ -77,5 +78,32 @@ describe('googleCalendarLegacyMatches', () => {
     expect(wrapper.find('[data-testid=google-calendar-legacy-local-description]').exists()).toBe(false);
     expect(wrapper.find('[data-testid=google-calendar-legacy-candidate]').text())
       .toContain('external_services.google_calendar.legacy_no_description');
+  });
+
+  it('should disable adopt when a candidate lacks an etag', async () => {
+    const wrapper = mount(GoogleCalendarLegacyMatches, {
+      props: {
+        events: [{
+          candidates: [{
+            description: 'No version tag',
+            etag: null,
+            googleEventId: 'legacy_no_etag',
+            location: null,
+            start: '2026-04-15T12:00:00+00:00',
+            summary: 'Standup',
+          }],
+          entryDescription: '',
+          entryName: 'Standup',
+          start: '2026-04-15T12:00:00+00:00',
+          syncId: 'sync_no_etag',
+        }],
+        isSyncing: false,
+      },
+    });
+
+    const adoptButton = wrapper.find('[data-testid=google-calendar-adopt-legacy]');
+    expect(adoptButton.attributes('disabled')).toBeDefined();
+    await adoptButton.trigger('click');
+    expect(wrapper.emitted('adopt')).toBeUndefined();
   });
 });

@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
@@ -26,7 +27,7 @@ from rotkehlchen.errors.misc import InputError, RemoteError, cause_for_credentia
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Generator, Mapping, Sequence
+    from collections.abc import Collection, Generator, Sequence
 
     from rotkehlchen.db.calendar import CalendarEntry
     from rotkehlchen.db.dbhandler import DBHandler
@@ -44,6 +45,12 @@ CALENDAR_404_CONFIRM_RETRIES: Final = 2
 CALENDAR_404_RETRY_BASE_DELAY: Final = 0.5
 ROTKI_EVENT_ID_PROPERTY: Final = 'rotki_event_id'
 LEGACY_EVENTS_MIGRATED_KEY: Final = 'tagged_events_only'
+GOOGLE_CALENDAR_EVENT_FIELDS: Final = (
+    'id,etag,status,summary,description,start,end,reminders,extendedProperties,'
+    'location,attendees,recurrence,recurringEventId,attachments,'
+    'conferenceData,hangoutLink,colorId,source,eventType,visibility,'
+    'transparency'
+)
 ROTKI_DEFAULT_REMINDER_OVERRIDES: Final = frozenset({
     ('popup', 24 * 60),
     ('popup', 60),
@@ -212,16 +219,21 @@ def _event_matches_managed_fields(event: dict[str, Any], event_data: dict[str, A
 def _untagged_event_key(event: dict[str, Any]) -> tuple[str, str] | None:
     """Return ``(summary, normalized_start)`` for an eligible untagged Google event.
 
-    Excludes cancelled events, events lacking an ID, and events carrying private or
-    shared ``extendedProperties`` (which belong to rotki or another integration).
+    Excludes cancelled events, events lacking an ID, and events already tagged with
+    rotki's private sync ID. Events with unrelated private or shared
+    ``extendedProperties`` remain eligible so users can confirm and link them without
+    losing those properties.
     """
     if event.get('status') not in {None, 'confirmed'}:
         return None
     if not isinstance(event.get('id'), str) or not event['id']:
         return None
     extended_props = event.get('extendedProperties')
-    if isinstance(extended_props, dict) and (
-        extended_props.get('private') or extended_props.get('shared')
+    private_props = extended_props.get('private') if isinstance(extended_props, dict) else None
+    if (
+        isinstance(private_props, dict)
+        and isinstance(rotki_id := private_props.get(ROTKI_EVENT_ID_PROPERTY), str)
+        and rotki_id
     ):
         return None
     summary = event.get('summary')
@@ -251,8 +263,10 @@ def _serialize_legacy_candidate(
 ) -> dict[str, Any]:
     """Serialize an untagged Google event candidate for user confirmation."""
     location = event.get('location')
+    etag = event.get('etag')
     return {
         'google_event_id': event['id'],
+        'etag': etag if isinstance(etag, str) and etag else None,
         'summary': event.get('summary', ''),
         'description': (event.get('description') or '').strip(),
         'start': normalized_start,
@@ -418,6 +432,7 @@ class GoogleCalendarAPI:
             path: str,
             params: dict[str, Any] | None = None,
             json_body: dict[str, Any] | None = None,
+            headers: dict[str, str] | None = None,
             expected_connection: _ConnectionIdentity | None = None,
     ) -> requests.Response:
         """Send an authenticated request to the Google Calendar v3 REST API.
@@ -460,16 +475,19 @@ class GoogleCalendarAPI:
             raise AuthenticationError('Google Calendar not authenticated')
 
         checkpoint()
+        request_kwargs: dict[str, Any] = {
+            'method': method,
+            'url': f'{GOOGLE_CALENDAR_API_BASE}{path}',
+            'auth': _BearerAuth(credentials.token),
+            'params': params,
+            'json': json_body,
+            'allow_redirects': method == 'GET',
+            'timeout': 30,
+        }
+        if headers is not None:
+            request_kwargs['headers'] = headers
         try:
-            response = self._session.request(
-                method=method,
-                url=f'{GOOGLE_CALENDAR_API_BASE}{path}',
-                auth=_BearerAuth(credentials.token),
-                params=params,
-                json=json_body,
-                allow_redirects=method == 'GET',
-                timeout=30,
-            )
+            response = self._session.request(**request_kwargs)
         except requests.RequestException as e:
             raise RemoteError(
                 f'Failed to connect to Google Calendar API: {e}',
@@ -856,6 +874,36 @@ class GoogleCalendarAPI:
                 )
         return True
 
+    def _fetch_event(
+            self,
+            calendar_id: str,
+            event_id: str,
+            expected_connection: _ConnectionIdentity,
+    ) -> dict[str, Any] | None:
+        """Fetch a single Google Calendar event with the fields needed for review.
+
+        Returns ``None`` if Google reports 404/410 for the event.
+        """
+        event_path = (
+            f'/calendars/{quote(calendar_id, safe="")}/events/{quote(event_id, safe="")}'
+        )
+        response = self._calendar_request(
+            'GET',
+            event_path,
+            params={'fields': GOOGLE_CALENDAR_EVENT_FIELDS},
+            expected_connection=expected_connection,
+        )
+        self._raise_for_auth_error(response, 'refreshing calendar event')
+        if response.status_code in {404, 410}:
+            return None
+        if not self._is_success(response):
+            raise RemoteError(
+                f'Failed to refresh Google Calendar event {event_id}: '
+                f'{response.status_code} {response.text}',
+                cause=FailureCause.REMOTE_REJECTED,
+            )
+        return self._decoded_body(response, 'calendar event')
+
     def _list_existing_events(
             self,
             calendar_id: str,
@@ -864,8 +912,8 @@ class GoogleCalendarAPI:
         """List events from Google Calendar split into rotki-tagged and untagged events.
 
         Returns ``(tagged_by_rotki_id, untagged_events)``, or ``None`` if Google reports
-        404 for ``calendar_id``. Untagged events are only eligible for legacy adoption
-        when every synced field matches rotki's exact legacy payload.
+        404 for ``calendar_id``. Untagged events are indexed by ``(summary, start)`` so
+        likely legacy matches stay pending for explicit user confirmation.
         """
         # API resource for calendar event
         # https://developers.google.com/workspace/calendar/api/v3/reference/events#resource
@@ -875,12 +923,7 @@ class GoogleCalendarAPI:
         while True:
             params: dict[str, Any] = {
                 'maxResults': 2500,  # Max allowed by Google
-                'fields': (
-                    'items(id,status,summary,description,start,end,reminders,extendedProperties,'
-                    'location,attendees,recurrence,recurringEventId,attachments,'
-                    'conferenceData,hangoutLink,colorId,source,eventType,visibility,'
-                    'transparency),nextPageToken'
-                ),
+                'fields': f'items({GOOGLE_CALENDAR_EVENT_FIELDS}),nextPageToken',
             }
             if page_token is not None:
                 params['pageToken'] = page_token
@@ -989,22 +1032,34 @@ class GoogleCalendarAPI:
 
     @staticmethod
     def _validate_legacy_decisions(
-            adopted_event_ids: Mapping[str, str] | None,
+            adopted_events: Mapping[str, Mapping[str, str]] | None,
             dismissed_legacy_sync_ids: Collection[str] | None,
-    ) -> tuple[dict[str, str], set[str]]:
+    ) -> tuple[dict[str, tuple[str, str]], set[str]]:
         """Validate user-supplied legacy adoption/dismissal decisions before syncing."""
-        adopted_map: dict[str, str] = {}
+        adopted_map: dict[str, tuple[str, str]] = {}
         seen_google_ids: set[str] = set()
-        if adopted_event_ids is not None:
-            for sync_id, google_event_id in adopted_event_ids.items():
+        if adopted_events is not None:
+            for sync_id, selection in adopted_events.items():
+                if not isinstance(sync_id, str) or not sync_id.strip():
+                    raise InputError(
+                        'Adopted legacy calendar event sync IDs must be non-empty strings',
+                    )
+                if not isinstance(selection, Mapping):
+                    raise InputError(
+                        'Adopted legacy calendar event entries must include '
+                        'google_event_id and etag',
+                    )
+                google_event_id = selection.get('google_event_id')
+                etag = selection.get('etag')
                 if (
-                    not isinstance(sync_id, str)
-                    or not sync_id.strip()
-                    or not isinstance(google_event_id, str)
+                    not isinstance(google_event_id, str)
                     or not google_event_id.strip()
+                    or not isinstance(etag, str)
+                    or not etag.strip()
                 ):
                     raise InputError(
-                        'Adopted legacy calendar event IDs must be non-empty strings',
+                        'Adopted legacy calendar events must include non-empty '
+                        'google_event_id and etag strings',
                     )
                 if google_event_id in seen_google_ids:
                     raise InputError(
@@ -1012,7 +1067,7 @@ class GoogleCalendarAPI:
                         'by multiple rotki events',
                     )
                 seen_google_ids.add(google_event_id)
-                adopted_map[sync_id] = google_event_id
+                adopted_map[sync_id] = (google_event_id, etag)
 
         dismissed_set: set[str] = set()
         if dismissed_legacy_sync_ids is not None:
@@ -1032,12 +1087,12 @@ class GoogleCalendarAPI:
             *,
             wait_for_lock: bool = True,
             expected_calendar_id: str | None = None,
-            adopted_event_ids: Mapping[str, str] | None = None,
+            adopted_events: Mapping[str, Mapping[str, str]] | None = None,
             dismissed_legacy_sync_ids: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Sync rotki calendar events to Google Calendar."""
         adopted_map, dismissed_set = self._validate_legacy_decisions(
-            adopted_event_ids=adopted_event_ids,
+            adopted_events=adopted_events,
             dismissed_legacy_sync_ids=dismissed_legacy_sync_ids,
         )
 
@@ -1241,6 +1296,9 @@ class GoogleCalendarAPI:
                     # Match tagged rotki-owned events first; skip no-op PATCHes when unchanged
                     existing_event = existing_events.get(rotki_event_id)
                     adopted_legacy = False
+                    adopted_etag: str | None = None
+                    candidate_key = (entry.name, event_start_iso)
+                    matching_candidates: list[dict[str, Any]] = []
                     if existing_event is not None:
                         if rotki_event_id in adopted_map:
                             visited_adopted_sync_ids.add(rotki_event_id)
@@ -1248,13 +1306,13 @@ class GoogleCalendarAPI:
                             log.debug('Event unchanged, skipping update: %s', entry.name)
                             continue
                     elif allow_legacy_adoption:
-                        candidate_key = (entry.name, event_start_iso)
                         matching_candidates = [
                             candidate
                             for candidate in untagged_by_key.get(candidate_key, ())
                             if candidate['id'] not in claimed_google_event_ids
                         ]
-                        if (confirmed_google_id := adopted_map.get(rotki_event_id)) is not None:
+                        if (confirmed_adoption := adopted_map.get(rotki_event_id)) is not None:
+                            confirmed_google_id, confirmed_etag = confirmed_adoption
                             visited_adopted_sync_ids.add(rotki_event_id)
                             matched_candidate = next(
                                 (
@@ -1265,9 +1323,34 @@ class GoogleCalendarAPI:
                                 None,
                             )
                             if matched_candidate is not None:
+                                current_etag = matched_candidate.get('etag')
+                                if (
+                                    not isinstance(current_etag, str)
+                                    or current_etag != confirmed_etag
+                                ):
+                                    errors.append(
+                                        f'Google Calendar event "{confirmed_google_id}" changed '
+                                        f'since preview for "{entry.name}"; '
+                                        'please review and confirm again',
+                                    )
+                                    unresolved_legacy_events.append({
+                                        'entry_name': entry.name,
+                                        'entry_description': event_data['description'],
+                                        'sync_id': rotki_event_id,
+                                        'start': event_start_iso,
+                                        'candidates': [
+                                            _serialize_legacy_candidate(
+                                                candidate,
+                                                event_start_iso,
+                                            )
+                                            for candidate in matching_candidates
+                                        ],
+                                    })
+                                    continue
                                 claimed_google_event_ids.add(confirmed_google_id)
                                 existing_event = matched_candidate
                                 adopted_legacy = True
+                                adopted_etag = confirmed_etag
                             else:
                                 errors.append(
                                     f'Confirmed Google Calendar event "{confirmed_google_id}" '
@@ -1326,6 +1409,11 @@ class GoogleCalendarAPI:
                         )
                         else event_data
                     )
+                    patch_headers = (
+                        {'If-Match': adopted_etag}
+                        if adopted_legacy and adopted_etag is not None
+                        else None
+                    )
                     was_update = False
                     if isinstance(existing_event_id, str) and existing_event_id:
                         event_item_path = f'{events_path}/{quote(existing_event_id, safe="")}'
@@ -1333,6 +1421,7 @@ class GoogleCalendarAPI:
                             'PATCH',
                             event_item_path,
                             json_body=patch_body,
+                            headers=patch_headers,
                             expected_connection=sync_connection,
                         )
                         if response.status_code == 404:
@@ -1346,8 +1435,13 @@ class GoogleCalendarAPI:
                                     'PATCH',
                                     event_item_path,
                                     json_body=patch_body,
+                                    headers=patch_headers,
                                     expected_connection=sync_connection,
                                 )
+                                was_update = True
+                            elif adopted_legacy:
+                                # Keep 404 so calendar recovery still runs if the calendar
+                                # itself is gone, without silently duplicating on event delete
                                 was_update = True
                             else:
                                 # Confirmed missing: may be just this event or the whole calendar
@@ -1368,6 +1462,64 @@ class GoogleCalendarAPI:
                         )
 
                     self._raise_for_auth_error(response, f'syncing event "{entry.name}"')
+
+                    if (
+                        response.status_code == 412
+                        and adopted_legacy
+                        and isinstance(existing_event_id, str)
+                    ):
+                        claimed_google_event_ids.discard(existing_event_id)
+                        refreshed_event: dict[str, Any] | None = None
+                        try:
+                            refreshed_event = self._fetch_event(
+                                calendar_id,
+                                existing_event_id,
+                                sync_connection,
+                            )
+                        except RemoteError as e:
+                            if e.cause == FailureCause.AUTH:
+                                raise
+                            log.warning(
+                                'Failed to refresh Google Calendar event %s after 412: %s',
+                                existing_event_id,
+                                e,
+                            )
+                        refreshed_candidates: list[dict[str, Any]] = []
+                        for candidate in matching_candidates:
+                            if candidate['id'] != existing_event_id:
+                                refreshed_candidates.append(candidate)
+                            elif (
+                                refreshed_event is not None
+                                and _untagged_event_key(refreshed_event) == candidate_key
+                            ):
+                                refreshed_candidates.append(refreshed_event)
+                        if candidate_key in untagged_by_key:
+                            updated_bucket: list[dict[str, Any]] = []
+                            for candidate in untagged_by_key[candidate_key]:
+                                if candidate['id'] != existing_event_id:
+                                    updated_bucket.append(candidate)
+                                elif (
+                                    refreshed_event is not None
+                                    and _untagged_event_key(refreshed_event) == candidate_key
+                                ):
+                                    updated_bucket.append(refreshed_event)
+                            untagged_by_key[candidate_key] = updated_bucket
+                        if refreshed_candidates:
+                            unresolved_legacy_events.append({
+                                'entry_name': entry.name,
+                                'entry_description': event_data['description'],
+                                'sync_id': rotki_event_id,
+                                'start': event_start_iso,
+                                'candidates': [
+                                    _serialize_legacy_candidate(candidate, event_start_iso)
+                                    for candidate in refreshed_candidates
+                                ],
+                            })
+                        errors.append(
+                            f'Google Calendar event "{existing_event_id}" changed since '
+                            f'preview for "{entry.name}"; please review and confirm again',
+                        )
+                        continue
 
                     if response.status_code == 404:
                         if self._confirm_calendar_deleted(calendar_id, sync_connection):
