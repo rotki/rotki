@@ -13,13 +13,14 @@ import { useResolveAssetIdentifier } from '@/modules/assets/use-resolve-asset-id
  * context tracks prices, hidden assets and collections without the core knowing about reactivity.
  */
 export function useAggregationContext(): AggregationContext {
-  const { isAssetHiddenFromBalances } = useAssetsStore();
+  const { isAssetExcludedFromValuation, isAssetHiddenFromBalances } = useAssetsStore();
   const { getAssetPrice } = usePriceUtils();
   const { getCollectionId, getCollectionMainAsset } = useCollectionInfo();
   const resolveIdentifier = useResolveAssetIdentifier();
 
   return {
     collectionOf: getCollectionId,
+    isAssetExcluded: isAssetExcludedFromValuation,
     isAssetHidden: isAssetHiddenFromBalances,
     mainAssetOf: getCollectionMainAsset,
     priceOf: asset => getAssetPrice(asset, NoPrice),

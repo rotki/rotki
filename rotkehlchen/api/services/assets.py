@@ -550,6 +550,8 @@ class AssetsService:
                     else CurrentPriceOracle.BLOCKCHAIN
                 )
                 assets_price[asset] = [price, oracle.value]
+            elif asset.identifier in Inquirer.valuation_excluded_ids and asset != target_asset:
+                assets_price[asset] = [ZERO_PRICE, CurrentPriceOracle.BLOCKCHAIN.value]
             else:
                 non_nft_assets.append(asset)
 

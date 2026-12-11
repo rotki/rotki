@@ -3199,6 +3199,11 @@ class ValuationExcludedAssetsSchema(Schema):
             )
 
 
+class ValuationExcludedAssetsRemoveSchema(Schema):
+    """Plain identifiers, so that an exclusion outliving its deleted asset can still be removed"""
+    assets = fields.List(NonEmptyStringField(), required=True)
+
+
 class IgnoredActionsModifySchema(Schema):
     data = DelimitedOrNormalList(NonEmptyStringField(required=True), required=True)
 

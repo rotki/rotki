@@ -47,10 +47,10 @@ export function useBlockchainAccountData(): UseBlockchainAccountDataReturn {
   const { accounts } = storeToRefs(useBlockchainAccountsStore());
   const { getAddressName } = useAddressNameResolution();
   const { getChainAccountType, getNativeAsset } = useSupportedChains();
-  const { isAssetHiddenFromBalances: isAssetHidden } = useAssetsStore();
+  const { isAssetExcludedFromValuation: isAssetExcluded, isAssetHiddenFromBalances: isAssetHidden } = useAssetsStore();
   const resolveIdentifier = useResolveAssetIdentifier();
 
-  const assetPorts: AccountAssetPorts = { isAssetHidden, resolveIdentifier };
+  const assetPorts: AccountAssetPorts = { isAssetExcluded, isAssetHidden, resolveIdentifier };
   const groupPorts: AccountGroupPorts = { accountType: getChainAccountType, isAssetHidden, nativeAssetOf: getNativeAsset };
 
   function getAccountDetails(chain: string, address: string): AccountBalances {

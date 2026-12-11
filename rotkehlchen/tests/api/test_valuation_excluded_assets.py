@@ -61,7 +61,12 @@ def test_valuation_excluded_assets(rotkehlchen_api_server: APIServer) -> None:
         A_GNO.identifier: ['20', manual],
         A_ETH.identifier: ['0', CurrentPriceOracle.BLOCKCHAIN.value],
     }
-    assert Inquirer.find_usd_price(A_ETH) == ZERO
+    # only valuing ETH as a holding is skipped, so a price quoted in ETH, as an NFT's, still works
+    assert Inquirer.find_holding_prices([A_ETH, A_GNO]) == {
+        A_ETH: ZERO,
+        A_GNO: 2 * Inquirer.find_main_currency_price(A_ETH),
+    }
+    assert Inquirer.find_usd_price(A_ETH) == FVal(10)
 
     # the exclusion is read back from the DB, as the login does after Inquirer.clear()
     Inquirer.valuation_excluded_ids = frozenset()
@@ -94,27 +99,33 @@ def test_valuation_excluded_assets(rotkehlchen_api_server: APIServer) -> None:
     assert Inquirer.find_usd_price(A_ETH) == FVal(10)
 
 
-@pytest.mark.parametrize('method', ['put', 'delete'])
-def test_valuation_excluded_assets_errors(
-        rotkehlchen_api_server: APIServer,
-        method: str,
-) -> None:
+def test_valuation_excluded_assets_errors(rotkehlchen_api_server: APIServer) -> None:
     """Fiat assets price everything else, so they can't be excluded, and unknown assets fail"""
-    assert_error_response(
-        response=getattr(requests, method)(
-            api_url_for(rotkehlchen_api_server, 'valuationexcludedassetsresource'),
-            json={'assets': [A_ETH.identifier, A_EUR.identifier]},
-        ),
-        contained_in_msg='Fiat assets can not be excluded from current valuation: EUR',
-        status_code=HTTPStatus.BAD_REQUEST,
-    )
-    assert_error_response(
-        response=getattr(requests, method)(
-            api_url_for(rotkehlchen_api_server, 'valuationexcludedassetsresource'),
-            json={'assets': ['NOTANASSET']},
-        ),
-        contained_in_msg='Unknown asset NOTANASSET',
-        status_code=HTTPStatus.BAD_REQUEST,
-    )
+    for assets, error in (
+            ([A_ETH.identifier, A_EUR.identifier], 'Fiat assets can not be excluded from current valuation: EUR'),  # noqa: E501
+            (['NOTANASSET'], 'Unknown asset NOTANASSET'),
+    ):
+        assert_error_response(
+            response=requests.put(
+                api_url_for(rotkehlchen_api_server, 'valuationexcludedassetsresource'),
+                json={'assets': assets},
+            ),
+            contained_in_msg=error,
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
     with rotkehlchen_api_server.rest_api.rotkehlchen.data.db.conn.read_ctx() as cursor:
         assert rotkehlchen_api_server.rest_api.rotkehlchen.data.db.get_valuation_excluded_asset_ids(cursor) == set()  # noqa: E501
+
+
+def test_remove_exclusion_of_deleted_asset(rotkehlchen_api_server: APIServer) -> None:
+    """An exclusion that outlived its deleted asset can still be removed by its identifier"""
+    with (db := rotkehlchen_api_server.rest_api.rotkehlchen.data.db).user_write() as write_cursor:
+        db.add_valuation_excluded_assets(write_cursor, [(deleted_id := 'a-deleted-custom-asset')])
+
+    result = assert_proper_sync_response_with_result(requests.delete(
+        api_url_for(rotkehlchen_api_server, 'valuationexcludedassetsresource'),
+        json={'assets': [deleted_id]},
+    ))
+    assert result == {'successful': [deleted_id], 'no_action': []}
+    with db.conn.read_ctx() as cursor:
+        assert db.get_valuation_excluded_asset_ids(cursor) == set()

@@ -19,6 +19,7 @@ function account(address: string, groupId?: AccountGroupId): BlockchainAccountWi
 
 describe('accountAssetBalances', () => {
   const ports = {
+    isAssetExcluded: (): boolean => false,
     isAssetHidden: (identifier: string): boolean => identifier === 'SPAM',
     resolveIdentifier: (identifier: string): string => (identifier === 'ETH2' ? 'ETH' : identifier),
   };
@@ -29,6 +30,14 @@ describe('accountAssetBalances', () => {
       ETH2: { 'eth2-staking': createTestBalance(3, 30) },
     }, ports);
     expect(rows.map(({ amount, asset }) => `${asset}:${amount.toFixed()}`)).toEqual(['ETH:6']);
+  });
+
+  it('should leave out a held identifier excluded from valuation, even when it resolves to a listed one', () => {
+    const rows = accountAssetBalances({
+      ETH: { address: createTestBalance(1, 10) },
+      ETH2: { 'eth2-staking': createTestBalance(3, 30) },
+    }, { ...ports, isAssetExcluded: identifier => identifier === 'ETH2' });
+    expect(rows.map(({ amount, asset }) => `${asset}:${amount.toFixed()}`)).toEqual(['ETH:1']);
   });
 
   it('should leave out ignored assets and empty protocol entries', () => {

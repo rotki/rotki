@@ -7,6 +7,7 @@ import { summarizeBalances } from './summarize';
 function createContext(overrides: Partial<AggregationContext> = {}): AggregationContext {
   return {
     collectionOf: (): string | undefined => undefined,
+    isAssetExcluded: (): boolean => false,
     isAssetHidden: (): boolean => false,
     mainAssetOf: (): string | undefined => undefined,
     priceOf: () => bigNumberify(100),

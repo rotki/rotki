@@ -60,7 +60,7 @@ def get_manually_tracked_balances(
         )
 
     try:
-        prices = Inquirer.find_main_currency_prices(
+        prices = Inquirer.find_holding_prices(
             [entry.asset for entry in balances if not entry.asset_is_missing],
         )
     except RemoteError as e:

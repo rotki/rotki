@@ -2120,9 +2120,9 @@ class RestAPI:
     def get_valuation_excluded_assets(self) -> Response:
         return api_response(self.accounts_service.get_valuation_excluded_assets())
 
-    def modify_valuation_excluded_assets(self, assets: list[Asset], exclude: bool) -> Response:
+    def modify_valuation_excluded_assets(self, asset_ids: list[str], exclude: bool) -> Response:
         return api_response(self.accounts_service.modify_valuation_excluded_assets(
-            assets=assets,
+            asset_ids=asset_ids,
             exclude=exclude,
         ))
 

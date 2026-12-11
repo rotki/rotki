@@ -19,6 +19,14 @@ export interface AggregationContext {
   readonly resolveIdentifier: (identifier: string) => string;
   /** Whether the asset is left out of the balances and their totals: ignored, or excluded from valuation. */
   readonly isAssetHidden: (identifier: string) => boolean;
+  /**
+   * Whether the asset is excluded from current valuation, asked with the identifier as held.
+   *
+   * @remarks
+   * The exclusion is stored under the held identifier, so a listing that resolves identifiers first
+   * (`ETH2` into `ETH`) asks this too, before resolving, or an excluded `ETH2` would still count.
+   */
+  readonly isAssetExcluded: (identifier: string) => boolean;
   /** The asset's price, or the no-price sentinel when none is known yet. */
   readonly priceOf: (asset: string) => BigNumber;
   /** The collection an asset belongs to, if any. */

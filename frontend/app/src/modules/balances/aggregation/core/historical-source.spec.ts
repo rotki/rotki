@@ -41,6 +41,7 @@ function fullContext(overrides: Partial<AggregationContext & HistoricalSourceCon
   return {
     ...createContext(),
     collectionOf: (): string | undefined => undefined,
+    isAssetExcluded: (): boolean => false,
     isAssetHidden: (): boolean => false,
     mainAssetOf: (): string | undefined => undefined,
     ...overrides,

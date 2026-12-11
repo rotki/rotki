@@ -22,7 +22,7 @@ import { type HoldingsInputs, useHoldingsContributions } from '@/modules/dashboa
 /** Chain and exchange contributions from the visible history buckets, one per chain or exchange location. */
 function useDerivedContributions(): ComputedRef<SourceContribution[]> {
   const { visibleEntries: entries } = useHistoricalBalanceSource(useAggregationContext());
-  const { isAssetHiddenFromBalances } = useAssetsStore();
+  const { isAssetExcludedFromValuation, isAssetHiddenFromBalances } = useAssetsStore();
   const { getAssetPrice } = usePriceUtils();
   const resolveIdentifier = useResolveAssetIdentifier();
   const { matchChain } = useSupportedChains();
@@ -36,7 +36,7 @@ function useDerivedContributions(): ComputedRef<SourceContribution[]> {
     const byChain = new Map<string, BigNumber>();
     const byLocation = new Map<string, BigNumber>();
     for (const entry of get(entries)) {
-      if (isAssetHiddenFromBalances(resolveIdentifier(entry.asset)))
+      if (isAssetExcludedFromValuation(entry.asset) || isAssetHiddenFromBalances(resolveIdentifier(entry.asset)))
         continue;
 
       const chain = matchChain(entry.location) ?? (entry.location === TRADE_LOCATION_BLOCKCHAIN ? TRADE_LOCATION_BLOCKCHAIN : undefined);

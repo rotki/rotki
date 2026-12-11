@@ -11718,7 +11718,7 @@ Dealing with ignored assets
 Excluding assets from current valuation
 =======================================
 
-An asset excluded from current valuation keeps its balances, history events, historical prices and accounting, but rotki stops looking up its current price. Current price queries return a zero price for it, attributed to the blockchain oracle, so it adds nothing to the current portfolio value. An asset that is priced through an excluded asset, such as a pool token holding it, is still valued normally.
+An asset excluded from current valuation keeps its balances, history events, historical prices and accounting, but rotki stops looking up its current price. Current price queries return a zero price for it, attributed to the blockchain oracle, so it adds nothing to the current portfolio value. Only valuing the asset as a holding is skipped: a price quoted in an excluded asset, such as an NFT priced in it, or a pool token holding it, is still worked out normally.
 
 .. http:get:: /api/(version)/assets/valuation_excluded
 
@@ -11785,7 +11785,7 @@ An asset excluded from current valuation keeps its balances, history events, his
 
 .. http:delete:: /api/(version)/assets/valuation_excluded
 
-   Doing a DELETE on this endpoint includes the given assets in current valuation again. Their cached current prices are dropped, so they are priced afresh.
+   Doing a DELETE on this endpoint includes the given assets in current valuation again. Their cached current prices are dropped, so they are priced afresh. The identifiers are not checked against the asset database, so the exclusion of a since deleted asset can still be removed.
 
    **Example Request**:
 
@@ -11814,7 +11814,7 @@ An asset excluded from current valuation keeps its balances, history events, his
    :resjson list successful: The assets that are included in current valuation again.
    :resjson list no_action: The assets that were not excluded, on which no action was taken.
    :statuscode 200: Assets successfully included again
-   :statuscode 400: Provided JSON or data is in some way malformed, an asset is unknown or an asset is fiat.
+   :statuscode 400: Provided JSON or data is in some way malformed.
    :statuscode 401: User is not logged in.
    :statuscode 500: Internal rotki error
 

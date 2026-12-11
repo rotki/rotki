@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 from sqlcipher3 import dbapi2 as sqlcipher  # pylint: disable=no-name-in-module
 
 from rotkehlchen.api.websockets.typedefs import DBUploadStatusStep, WSMessageType
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants.misc import AUTO_BACKUP_DIR_PREFIX, USERDB_NAME, USERSDIR_NAME
 from rotkehlchen.crypto import decrypt_backup, decrypt_legacy, encrypt_backup, is_backup_format
 from rotkehlchen.db.dbhandler import DBHandler
@@ -38,7 +39,6 @@ from rotkehlchen.utils.misc import timestamp_to_date, ts_now
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.settings import ModifiableDBSettings
     from rotkehlchen.types import Timestamp
     from rotkehlchen.user_messages import MessagesAggregator
@@ -279,28 +279,28 @@ class DataHandler:
 
     def modify_valuation_excluded_assets(
             self,
-            assets: Sequence[Asset],
+            asset_ids: Sequence[str],
             exclude: bool,
-    ) -> tuple[set[Asset], set[Asset]]:
+    ) -> tuple[set[str], set[str]]:
         """Excludes the given assets from current valuation or includes them again.
 
-        Their cached current prices are dropped either way, so a newly included asset is priced
-        afresh. Returns the assets that changed and the ones already in the requested state.
+        Identifiers rather than assets, so that an exclusion of a since deleted asset can still be
+        removed. Their cached current prices are dropped either way, so a newly included asset is
+        priced afresh. Returns the identifiers that changed and the ones already in the requested
+        state.
         """
         with self.db.conn.read_ctx() as cursor:
             excluded_ids = self.db.get_valuation_excluded_asset_ids(cursor)
-        changed = {asset for asset in assets if (asset.identifier in excluded_ids) is not exclude}
-        if len(changed) != 0:
-            changed_ids = [asset.identifier for asset in changed]
+        if len(changed := {x for x in asset_ids if (x in excluded_ids) is not exclude}) != 0:
             with self.db.user_write() as write_cursor:
                 if exclude:
-                    self.db.add_valuation_excluded_assets(write_cursor, changed_ids)
+                    self.db.add_valuation_excluded_assets(write_cursor, changed)
                 else:
-                    self.db.remove_valuation_excluded_assets(write_cursor, changed_ids)
+                    self.db.remove_valuation_excluded_assets(write_cursor, changed)
             self.load_valuation_excluded_assets()
-            Inquirer.remove_cache_prices_for_asset(assets_to_invalidate=changed)
+            Inquirer.remove_cache_prices_for_asset(assets_to_invalidate={Asset(x) for x in changed})  # noqa: E501
 
-        return changed, set(assets) - changed
+        return changed, set(asset_ids) - changed
 
     def get_users(self) -> dict[str, str]:
         """Returns a dict with all users in the system.
