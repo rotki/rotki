@@ -215,12 +215,14 @@ class ParsedFillEntry:
     context: EntryContext
     raw_coin: str
     is_spot_fill: bool
-    spend: AssetAmount
-    receive: AssetAmount
     fee_amount: FVal
     fee_asset: Asset
     direction: str
     extra_data: dict[str, Any]
+    spend: AssetAmount | None = None
+    receive: AssetAmount | None = None
+    closed_pnl: FVal = ZERO
+    settlement_asset: Asset | None = None
 
 
 def create_weight_limiter() -> TokenBucket:
@@ -1129,23 +1131,29 @@ class HyperliquidAPI:
         )
 
     def _parse_fill_entry(self, context: EntryContext) -> ParsedFillEntry | None:
-        """Parse a `userFillsByTime` entry into swap or perp trade data."""
+        """Parse a `userFillsByTime` entry into swap or perp margin data."""
         try:
             if not isinstance((raw_coin := context.entry.get('coin')), str):
                 return None
 
+            is_spot_fill = raw_coin.startswith('@') or '/' in raw_coin
             dex_prefix: str | None = None
+            coin: str | None = None
+            quote_symbol: str | None = None
             if raw_coin.startswith('@'):
                 coin = self._resolve_fill_coin(raw_coin)
+                if coin is None:
+                    return None
+            elif '/' in raw_coin:
+                # Spot pairs without `@<index>` notation (notably spot market 0, `PURR/USDC`)
+                # encode the pair directly as `{base}/{quote}`.
+                coin, quote_symbol = raw_coin.split('/', maxsplit=1)
+                if not coin or not quote_symbol:
+                    return None
             elif ':' in raw_coin:
                 # HIP-3 builder-deployed perps encode the dex name in the coin
-                # field as {dex}:{coin}. Extract both so we can resolve the
-                # asset and surface the originating dex in extra_data.
-                dex_prefix, coin = raw_coin.split(':', maxsplit=1)
-            else:
-                coin = raw_coin
-            if coin is None:
-                return None
+                # field as {dex}:{coin}. Surface the originating dex in extra_data.
+                dex_prefix, _ = raw_coin.split(':', maxsplit=1)
 
             price = self._deserialize_amount(context.entry['px'], 'fill price')
             size = self._deserialize_amount(context.entry['sz'], 'fill size')
@@ -1168,32 +1176,57 @@ class HyperliquidAPI:
             # https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/utils/types.py).
             # `.lower()` is a cheap defense against any future casing drift.
             is_buy = raw_side.lower() == 'b'
-            base_asset = asset_from_hyperliquid(coin)
-            quote_asset = self.arb_usdc
             notional = price * size
-            if is_buy:
-                spend = AssetAmount(quote_asset, notional)
-                receive = AssetAmount(base_asset, size)
-            else:
-                spend = AssetAmount(base_asset, size)
-                receive = AssetAmount(quote_asset, notional)
             fee_amount = self._deserialize_amount(context.entry.get('fee', '0'), 'fill fee')
-            if (fee_token := context.entry.get('feeToken')) in (None, USDC_SYMBOL):
-                fee_asset = self.arb_usdc
+            fee_token = context.entry.get('feeToken')
+            spend: AssetAmount | None = None
+            receive: AssetAmount | None = None
+            closed_pnl = ZERO
+            settlement_asset: Asset | None = None
+            if is_spot_fill:
+                assert coin is not None
+                base_asset = asset_from_hyperliquid(coin)
+                quote_asset = (
+                    self.arb_usdc
+                    if quote_symbol in (None, USDC_SYMBOL)
+                    else asset_from_hyperliquid(quote_symbol)
+                )
+                if is_buy:
+                    spend = AssetAmount(quote_asset, notional)
+                    receive = AssetAmount(base_asset, size)
+                else:
+                    spend = AssetAmount(base_asset, size)
+                    receive = AssetAmount(quote_asset, notional)
+                if fee_token in (None, USDC_SYMBOL) or fee_amount == ZERO:
+                    fee_asset = self.arb_usdc
+                else:
+                    fee_asset = asset_from_hyperliquid(str(fee_token))
             else:
-                fee_asset = asset_from_hyperliquid(str(fee_token))
+                closed_pnl = self._deserialize_amount(
+                    context.entry.get('closedPnl', '0'),
+                    'fill closedPnl',
+                )
+                if fee_token in (None, USDC_SYMBOL) or (closed_pnl == ZERO and fee_amount == ZERO):
+                    settlement_asset = self.arb_usdc
+                else:
+                    settlement_asset = asset_from_hyperliquid(str(fee_token))
+                fee_asset = settlement_asset
             direction = str(context.entry.get('dir') or ('Buy' if is_buy else 'Sell'))
             extra_data: dict[str, Any] = {
                 'market': raw_coin,
                 'side': raw_side.upper(),
                 'direction': direction,
             }
+            if not is_spot_fill:
+                extra_data['price'] = str(price)
+                extra_data['size'] = str(size)
+                extra_data['notional'] = str(notional)
             if dex_prefix is not None:
                 extra_data['dex'] = dex_prefix
             if 'liquidation' in context.entry:
                 extra_data['liquidation'] = bool(context.entry['liquidation'])
-            if (closed_pnl := context.entry.get('closedPnl')) is not None:
-                extra_data['closed_pnl'] = str(closed_pnl)
+            if (raw_closed_pnl := context.entry.get('closedPnl')) is not None:
+                extra_data['closed_pnl'] = str(raw_closed_pnl)
         except (
             KeyError,
             DeserializationError,
@@ -1207,9 +1240,11 @@ class HyperliquidAPI:
         return ParsedFillEntry(
             context=context,
             raw_coin=raw_coin,
-            is_spot_fill=raw_coin.startswith('@'),
+            is_spot_fill=is_spot_fill,
             spend=spend,
             receive=receive,
+            closed_pnl=closed_pnl,
+            settlement_asset=settlement_asset,
             fee_amount=fee_amount,
             fee_asset=fee_asset,
             direction=direction,
@@ -1459,6 +1494,7 @@ class HyperliquidAPI:
                 continue
 
             if parsed.is_spot_fill:
+                assert parsed.spend is not None and parsed.receive is not None
                 fee = None
                 if parsed.fee_amount > ZERO:
                     fee = AssetAmount(parsed.fee_asset, parsed.fee_amount)
@@ -1492,44 +1528,39 @@ class HyperliquidAPI:
                     )
                 continue
 
-            events.extend(
-                [
+            # Perpetual fills are cash-settled in collateral (USDC), so only realized PnL and
+            # fees/rebates affect balances — never invent spot legs for the underlying contract.
+            perp_events: list[HistoryBaseEntry] = []
+            if parsed.closed_pnl != ZERO:
+                assert parsed.settlement_asset is not None
+                perp_events.append(
                     self._make_history_event(
                         context=parsed.context,
-                        sequence_index=0,
-                        event_type=HistoryEventType.TRADE,
-                        event_subtype=HistoryEventSubType.SPEND,
-                        asset=parsed.spend.asset,
-                        amount=parsed.spend.amount,
+                        sequence_index=len(perp_events),
+                        event_type=HistoryEventType.MARGIN,
+                        event_subtype=(
+                            HistoryEventSubType.PROFIT
+                            if parsed.closed_pnl > ZERO else HistoryEventSubType.LOSS
+                        ),
+                        asset=parsed.settlement_asset,
+                        amount=abs(parsed.closed_pnl),
                         location_label=address,
-                        notes=f'Hyperliquid perp trade - {parsed.direction}',
+                        notes=f'Hyperliquid perp realized PnL for {parsed.raw_coin} ({parsed.direction})',  # noqa: E501
                         extra_data=parsed.extra_data,
                     ),
-                    self._make_history_event(
-                        context=parsed.context,
-                        sequence_index=1,
-                        event_type=HistoryEventType.TRADE,
-                        event_subtype=HistoryEventSubType.RECEIVE,
-                        asset=parsed.receive.asset,
-                        amount=parsed.receive.amount,
-                        location_label=address,
-                        notes=f'Hyperliquid perp trade - {parsed.direction}',
-                        extra_data=parsed.extra_data,
-                    ),
-                ],
-            )
+                )
 
             if parsed.fee_amount > ZERO:
-                events.append(
+                perp_events.append(
                     self._make_history_event(
                         context=parsed.context,
-                        sequence_index=2,
-                        event_type=HistoryEventType.TRADE,
+                        sequence_index=len(perp_events),
+                        event_type=HistoryEventType.SPEND,
                         event_subtype=HistoryEventSubType.FEE,
                         asset=parsed.fee_asset,
                         amount=abs(parsed.fee_amount),
                         location_label=address,
-                        notes='Hyperliquid trade fee',
+                        notes=f'Hyperliquid perp fee for {parsed.raw_coin} ({parsed.direction})',
                         extra_data=parsed.extra_data,
                     ),
                 )
@@ -1538,10 +1569,10 @@ class HyperliquidAPI:
                 # We map this as incoming cashback instead of outgoing fee.
                 # References:
                 # - https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees#maker-rebates
-                events.append(
+                perp_events.append(
                     self._make_history_event(
                         context=parsed.context,
-                        sequence_index=2,
+                        sequence_index=len(perp_events),
                         event_type=HistoryEventType.RECEIVE,
                         event_subtype=HistoryEventSubType.CASHBACK,
                         asset=parsed.fee_asset,
@@ -1551,6 +1582,8 @@ class HyperliquidAPI:
                         extra_data=parsed.extra_data,
                     ),
                 )
+
+            events.extend(perp_events)
 
         return events
 
