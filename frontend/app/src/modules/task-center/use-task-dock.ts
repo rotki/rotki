@@ -1,10 +1,12 @@
 import { createSharedComposable, useTimeoutFn } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type Ref, shallowRef, watch } from 'vue';
-import { backgroundTaskRun } from '@/modules/task-center/background/background-task.activity';
+import { costBasisReprocessingActivity, historicalBalancesActivity } from '@/modules/history/balances/historical-balances.activity';
+import { BackgroundTaskKind } from '@/modules/task-center/background/background-task-types';
+import { backgroundTaskActivity, backgroundTaskRun } from '@/modules/task-center/background/background-task.activity';
 import { isTerminalStatus, needsAttention } from '@/modules/task-center/core/status';
 import { someInSubtree } from '@/modules/task-center/core/tree';
-import { type Activity, type ActivityId, ActivityKind, ActivityStatus } from '@/modules/task-center/core/types';
+import { type Activity, type ActivityId, activityIdHasPrefix, ActivityKind, ActivityStatus } from '@/modules/task-center/core/types';
 import { DISMISSED_HIDE_DELAY, DockState } from '@/modules/task-center/dock-state';
 import { useDockAutoOpen } from '@/modules/task-center/use-dock-auto-open';
 import { type PendingJob, usePendingJobs } from '@/modules/task-center/use-pending-jobs';
@@ -119,7 +121,20 @@ export const useTaskDock = createSharedComposable((): UseTaskDockReturn => {
 
   const flagged = computed<Activity[]>(() => get(settled).filter(root => isHeld(root) && !hasFailure(root) && !get(acknowledged).has(root.id)));
 
-  const finished = computed<Activity[]>(() => get(settled).filter(root => !isHeld(root) && !isBackgroundTask(root) && !get(acknowledged).has(root.id)));
+  function isHistoricalBalancesTrigger(id: ActivityId): boolean {
+    return id === historicalBalancesActivity.id() || id === costBasisReprocessingActivity.id();
+  }
+
+  const hasActiveHistoricalBalancesBackgroundTask = computed<boolean>(() =>
+    get(model).active.some(activity =>
+      activityIdHasPrefix(activity.id, backgroundTaskActivity.kind, BackgroundTaskKind.HISTORICAL_BALANCES),
+    ));
+
+  const finished = computed<Activity[]>(() => get(settled).filter((root) => {
+    if (isHeld(root) || isBackgroundTask(root) || get(acknowledged).has(root.id))
+      return false;
+    return !(get(hasActiveHistoricalBalancesBackgroundTask) && isHistoricalBalancesTrigger(root.id));
+  }));
 
   const held = computed<Activity[]>(() => [...get(failed), ...get(flagged)]);
 
@@ -172,6 +187,21 @@ export const useTaskDock = createSharedComposable((): UseTaskDockReturn => {
     const replaced = new Set(get(settled).filter(root => !kept.has(root.id)).map(root => root.id));
     set(tracked, new Set([...get(tracked)].filter(id => !replaced.has(id))));
     set(acknowledged, new Set([...get(acknowledged)].filter(id => !replaced.has(id))));
+  }
+
+  /** Drops a settled trigger card once its historical-balances background task takes over. */
+  function pruneSupersededHistoricalBalancesTriggers(): void {
+    if (!get(hasActiveHistoricalBalancesBackgroundTask))
+      return;
+    const superseded = new Set(
+      get(settled)
+        .filter(root => !isHeld(root) && isHistoricalBalancesTrigger(root.id))
+        .map(root => root.id),
+    );
+    if (superseded.size === 0)
+      return;
+    set(tracked, new Set([...get(tracked)].filter(id => !superseded.has(id))));
+    set(acknowledged, new Set([...get(acknowledged)].filter(id => !superseded.has(id))));
   }
 
   /** The background failures and attention-flagged rows already tracked, so a dismissed one is not tracked again. */
@@ -286,6 +316,7 @@ export const useTaskDock = createSharedComposable((): UseTaskDockReturn => {
   }
 
   watch(jobs, track, { immediate: true });
+  watch([hasActiveHistoricalBalancesBackgroundTask, settled], pruneSupersededHistoricalBalancesTriggers, { immediate: true });
   watch(() => get(model).roots, trackBackgroundFailures, { immediate: true });
   watch(foregroundActive, followActivity);
   watch(batchActive, replacePreviousRun);

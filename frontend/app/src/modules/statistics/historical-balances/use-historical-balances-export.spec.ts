@@ -33,6 +33,17 @@ const ETH: HistoricalBalanceRow = {
   value: bigNumberify('2000'),
 };
 
+const PENDING_TOKEN: HistoricalBalanceRow = {
+  amount: bigNumberify('1000000'),
+  asset: 'SPAM',
+  buckets: [],
+  members: ['SPAM'],
+  partial: false,
+  price: undefined,
+  priceStatus: PriceStatus.PENDING,
+  value: undefined,
+};
+
 const loading = ref<boolean>(false);
 const processingRequired = ref<boolean>(false);
 const rows = ref<HistoricalBalanceRow[]>([]);
@@ -75,6 +86,13 @@ describe('useHistoricalBalancesExport', () => {
     arrange();
 
     expect(get(create().blockedReason)).toBe(reason);
+  });
+
+  it('should keep export blocked when priced rows exist alongside pending rows', () => {
+    set(rows, [ETH, PENDING_TOKEN]);
+    set(summary, { ...get(summary), pendingCount: 1 });
+
+    expect(get(create().blockedReason)).toBe('historical_balances.export.blocked.pending');
   });
 
   it('should download the day as CSV in the user\'s delimiter, named after the day and any filter', () => {

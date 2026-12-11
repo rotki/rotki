@@ -2,18 +2,24 @@
 import { RuiTab, RuiTabs } from '@rotki/ui-library';
 import { startPromise } from '@shared/utils';
 import { get } from '@vueuse/shared';
-import { computed, onMounted } from 'vue';
+import { storeToRefs } from 'pinia';
+import { computed, onMounted, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type RouteLocationRaw, useRouter } from 'vue-router';
+import { useThrottleFn } from '@/modules/core/common/async/scoped-timers';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 import { useBucketReconciliation } from '@/modules/history/reconciliation/use-bucket-reconciliation';
+
+const PROGRESS_BADGE_REFRESH_THROTTLE_MS = 3_000;
 
 const { t } = useI18n({ useScope: 'global' });
 const currentRoute = useRouter().currentRoute;
 
 const { actionableCount, refreshSummary: refreshIssuesSummary } = useDataIssuesSummary();
 const { attention, refreshSummary, summaryFailed, summaryUnavailable, totals } = useBucketReconciliation();
+const { historicalBalanceProcessingProgressed } = storeToRefs(useHistoricalBalanceProcessingStore());
 
 /**
  * The badge counts the work waiting on each tab: open/unresolved issues on the left, mismatch and
@@ -44,7 +50,15 @@ async function refreshInactiveTab(): Promise<void> {
     await refreshSummary();
 }
 
+const refreshIssuesOnProgress = useThrottleFn(() => {
+  startPromise(refreshIssuesSummary());
+}, PROGRESS_BADGE_REFRESH_THROTTLE_MS);
+
 useDataIssuesAutoReload(refreshInactiveTab);
+
+watch(historicalBalanceProcessingProgressed, () => {
+  startPromise(refreshIssuesOnProgress());
+});
 
 onMounted(() => {
   startPromise(refreshInactiveTab());

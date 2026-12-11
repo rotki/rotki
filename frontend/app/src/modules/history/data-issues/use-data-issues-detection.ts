@@ -5,7 +5,7 @@ import { readonly, type Ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { msg } from '@/message-key';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
-import { errorOf, isActionable, type TaskError } from '@/modules/core/tasks/task-result';
+import { errorOf, isActionable, isCancellation, type TaskError } from '@/modules/core/tasks/task-result';
 import { useTaskApi } from '@/modules/core/tasks/use-task-api';
 import { currentBalanceDetectionActivity } from '@/modules/history/balances/historical-balances.activity';
 import { type NamedFailure, useFailureSlot } from '@/modules/shell/components/named-failure';
@@ -14,10 +14,12 @@ import { useNativeTask } from '@/modules/task-center/use-native-task';
 
 /** How a check attempt ended, for a caller that shows the refusal inline. */
 export interface DetectionResult {
-  success: boolean;
+  /** The check was cancelled by the user or preempted by the backend before finishing. */
+  cancelled: boolean;
   /** The backend refused because history work is running (HTTP 409). */
   conflict: boolean;
   message?: string;
+  success: boolean;
 }
 
 export interface UseDataIssuesDetectionReturn {
@@ -70,20 +72,23 @@ export function useDataIssuesDetection(reload: () => Promise<void>): UseDataIssu
    */
   async function detect(): Promise<DetectionResult> {
     set(detecting, true);
-    let result: DetectionResult = { conflict: false, success: true };
+    let result: DetectionResult = { cancelled: false, conflict: false, success: true };
     await run(t('data_issues.detect.error'), async () => {
       const outcome = await runDetection();
-      if (isErr(outcome) && isActionable(outcome.error)) {
-        const { message } = outcome.error;
-        result = { conflict: isStartConflict(errorOf(outcome.error)), message, success: false };
-        return err(message);
+      if (isErr(outcome)) {
+        if (isActionable(outcome.error)) {
+          const { message } = outcome.error;
+          result = { cancelled: false, conflict: isStartConflict(errorOf(outcome.error)), message, success: false };
+          return err(message);
+        }
+        result = { cancelled: isCancellation(outcome.error), conflict: false, success: true };
       }
 
       try {
         await reload();
       }
       catch (error: unknown) {
-        result = { conflict: false, message: getErrorMessage(error), success: false };
+        result = { cancelled: false, conflict: false, message: getErrorMessage(error), success: false };
         throw error;
       }
 

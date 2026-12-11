@@ -17,6 +17,7 @@ const {
   stale = false,
   processing = false,
   checkError,
+  checkNotice,
 } = defineProps<{
   totals: StatusCounts;
   lastComparedAt: number | null;
@@ -26,6 +27,8 @@ const {
   processing?: boolean;
   /** A refusal from the check request, such as history still processing (409). */
   checkError?: string;
+  /** Informational outcome when a check completed without comparing any balances. */
+  checkNotice?: string;
 }>();
 
 const emit = defineEmits<{
@@ -135,6 +138,14 @@ const disabledReason = computed<string | undefined>(() => {
       {{ processing
         ? t('data_issues.reconciliation.recalculating.processing')
         : t('data_issues.reconciliation.recalculating.stale') }}
+    </RuiAlert>
+
+    <RuiAlert
+      v-if="checkNotice"
+      type="info"
+      data-testid="reconciliation-check-notice"
+    >
+      {{ checkNotice }}
     </RuiAlert>
 
     <RuiAlert

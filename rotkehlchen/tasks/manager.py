@@ -947,6 +947,15 @@ class TaskManager:
     def trigger_data_issue_remediation(self) -> bool:
         return self._maybe_run_data_issue_remediation(force=True) is not None
 
+    def is_current_balance_detection_blocked(self) -> bool:
+        """Whether active history, balance, remediation, or detection work blocks detection."""
+        return (
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME) or
+            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME) or
+            self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME)
+        )
+
     @_admitting_balance_work
     def _maybe_detect_current_balance_mismatches(
             self,
@@ -959,12 +968,7 @@ class TaskManager:
         touched. Otherwise it runs a full comparison daily, or at once when forced, since live
         balances can drift without any event being written.
         """
-        if (
-            self.history_processing_coordinator.is_history_fetching() or
-            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME) or
-            self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME) or
-            self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME)
-        ):
+        if self.is_current_balance_detection_blocked():
             return None
 
         with self.database.conn.read_ctx() as cursor:

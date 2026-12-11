@@ -1,20 +1,27 @@
 <script setup lang="ts">
-import type { BigNumber } from '@rotki/common';
 import type { PnlBreakdownRow, PnlInsights, PnlTotals } from '@/modules/history/pnl/types';
+import { type BigNumber, getAddressFromEvmIdentifier, isEvmIdentifier } from '@rotki/common';
 import { RuiChip } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAmountDisplaySettings } from '@/modules/assets/amount-display';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
-import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
+import { NO_COLLECTION_RESOLVE, useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
+import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import PnlMonthlyChart from '@/modules/history/pnl/components/PnlMonthlyChart.vue';
 import { computeTaxableSplit, type TaxableSplit } from '@/modules/history/pnl/pnl-chart';
+
+interface AssetHighlightLabel {
+  symbol: string;
+  title: string;
+}
 
 interface AssetHighlightRow {
   chipColor: 'error' | 'success';
   label: string;
   symbol: string | null;
   testId: string;
+  title: string | null;
   totalPnl: BigNumber | null;
 }
 
@@ -42,30 +49,115 @@ const EMPTY_PLACEHOLDER = '-';
 
 const { t } = useI18n({ useScope: 'global' });
 const { getAssetInfo } = useAssetInfoRetrieval();
+const { getChainName } = useSupportedChains();
 const { shouldShowAmount } = useAmountDisplaySettings();
 
 const taxableSplit = computed<TaxableSplit | null>(() => computeTaxableSplit(totals.taxablePnl, totals.taxfreePnl));
 
 function resolveAssetSymbol(assetId: string): string {
-  return getAssetInfo(assetId)?.symbol || assetId;
+  return getAssetInfo(assetId, NO_COLLECTION_RESOLVE)?.symbol || assetId;
 }
 
-const assetHighlights = computed<AssetHighlightRow[]>(() => [
-  {
-    chipColor: 'success',
-    label: t('history.pnl.insights.top_gainer'),
-    symbol: insights.topGainer ? resolveAssetSymbol(insights.topGainer.asset) : null,
-    testId: 'pnl-insight-top-gainer',
-    totalPnl: insights.topGainer?.totalPnl ?? null,
-  },
-  {
-    chipColor: 'error',
-    label: t('history.pnl.insights.largest_loss'),
-    symbol: insights.largestLoss ? resolveAssetSymbol(insights.largestLoss.asset) : null,
-    testId: 'pnl-insight-largest-loss',
-    totalPnl: insights.largestLoss?.totalPnl ?? null,
-  },
-]);
+function formatAssetWithChain(assetId: string): string {
+  const info = getAssetInfo(assetId, NO_COLLECTION_RESOLVE);
+  const symbol = info?.symbol || assetId;
+  if (!info?.symbol)
+    return symbol;
+
+  if (info.evmChain) {
+    const chainName = getChainName(info.evmChain);
+    if (chainName)
+      return `${symbol} (${chainName})`;
+  }
+
+  return assetId;
+}
+
+function formatAssetWithContract(assetId: string): string {
+  const info = getAssetInfo(assetId, NO_COLLECTION_RESOLVE);
+  const symbol = info?.symbol;
+  if (!symbol)
+    return assetId;
+
+  if (isEvmIdentifier(assetId)) {
+    const address = getAddressFromEvmIdentifier(assetId);
+    if (address.length > 10)
+      return `${symbol} (${address.slice(0, 6)}…${address.slice(-4)})`;
+  }
+
+  return assetId;
+}
+
+function resolveHighlightLabels(
+  topGainerAsset: string | undefined,
+  largestLossAsset: string | undefined,
+): { largestLoss: AssetHighlightLabel | null; topGainer: AssetHighlightLabel | null } {
+  const gainerSymbol = topGainerAsset ? resolveAssetSymbol(topGainerAsset) : null;
+  const lossSymbol = largestLossAsset ? resolveAssetSymbol(largestLossAsset) : null;
+
+  if (
+    !topGainerAsset
+    || !largestLossAsset
+    || topGainerAsset === largestLossAsset
+    || gainerSymbol !== lossSymbol
+  ) {
+    return {
+      largestLoss: lossSymbol ? { symbol: lossSymbol, title: lossSymbol } : null,
+      topGainer: gainerSymbol ? { symbol: gainerSymbol, title: gainerSymbol } : null,
+    };
+  }
+
+  const gainerWithChain = formatAssetWithChain(topGainerAsset);
+  const lossWithChain = formatAssetWithChain(largestLossAsset);
+  if (gainerWithChain !== lossWithChain) {
+    return {
+      largestLoss: { symbol: lossWithChain, title: largestLossAsset },
+      topGainer: { symbol: gainerWithChain, title: topGainerAsset },
+    };
+  }
+
+  return {
+    largestLoss: { symbol: formatAssetWithContract(largestLossAsset), title: largestLossAsset },
+    topGainer: { symbol: formatAssetWithContract(topGainerAsset), title: topGainerAsset },
+  };
+}
+
+function buildHighlightRow(
+  chipColor: 'error' | 'success',
+  label: string,
+  testId: string,
+  highlight: AssetHighlightLabel | null,
+  totalPnl: BigNumber | null,
+): AssetHighlightRow {
+  return {
+    chipColor,
+    label,
+    symbol: highlight?.symbol ?? null,
+    testId,
+    title: highlight?.title ?? null,
+    totalPnl,
+  };
+}
+
+const assetHighlights = computed<AssetHighlightRow[]>(() => {
+  const labels = resolveHighlightLabels(insights.topGainer?.asset, insights.largestLoss?.asset);
+  return [
+    buildHighlightRow(
+      'success',
+      t('history.pnl.insights.top_gainer'),
+      'pnl-insight-top-gainer',
+      labels.topGainer,
+      insights.topGainer?.totalPnl ?? null,
+    ),
+    buildHighlightRow(
+      'error',
+      t('history.pnl.insights.largest_loss'),
+      'pnl-insight-largest-loss',
+      labels.largestLoss,
+      insights.largestLoss?.totalPnl ?? null,
+    ),
+  ];
+});
 </script>
 
 <template>
@@ -108,7 +200,7 @@ const assetHighlights = computed<AssetHighlightRow[]>(() => [
                 variant="tonal"
                 class="max-w-32 min-w-0"
                 :class="{ blur: !shouldShowAmount }"
-                :title="row.symbol"
+                :title="row.title ?? undefined"
                 data-testid="pnl-insight-asset-chip"
               >
                 <span class="truncate">{{ row.symbol }}</span>

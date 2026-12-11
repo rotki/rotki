@@ -291,3 +291,47 @@ export function neverCompared(accounts: ReconciliationAccount[], totals: StatusC
   const compared = accounts.some(account => !account.isExchange && account.lastComparedAt !== null);
   return !compared && totals.pending > 0 && totals.reconciled + totals.mismatch + totals.blocked === 0;
 }
+
+/** Matches an account against a lowercased search query across location, chain name, and label. */
+export function matchesAccountQuery(
+  account: ReconciliationAccount,
+  needle: string,
+  locationName?: string,
+): boolean {
+  return account.location.toLowerCase().includes(needle)
+    || account.location.replaceAll('_', ' ').toLowerCase().includes(needle)
+    || (locationName ?? '').toLowerCase().includes(needle)
+    || (account.locationLabel ?? '').toLowerCase().includes(needle);
+}
+
+/** Normalizes a route query value to a trimmed string. */
+export function readQueryText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Merges a reconciliation filter/view patch into the current route query record. */
+export function buildReconciliationQuery(
+  currentQuery: Record<string, unknown>,
+  patch: { account?: string; asset?: string; view?: ReconciliationView },
+): Record<string, string> {
+  const nextQuery: Record<string, string> = {};
+  for (const [key, value] of Object.entries(currentQuery)) {
+    if (typeof value === 'string')
+      nextQuery[key] = value;
+  }
+  if (patch.view !== undefined)
+    nextQuery.view = patch.view;
+  if (patch.asset !== undefined) {
+    if (patch.asset.trim())
+      nextQuery.asset = patch.asset.trim();
+    else
+      delete nextQuery.asset;
+  }
+  if (patch.account !== undefined) {
+    if (patch.account.trim())
+      nextQuery.account = patch.account.trim();
+    else
+      delete nextQuery.account;
+  }
+  return nextQuery;
+}

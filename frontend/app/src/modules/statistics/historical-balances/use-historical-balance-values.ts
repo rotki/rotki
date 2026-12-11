@@ -4,6 +4,7 @@ import { watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, shallowRef, toValue, watch } from 'vue';
 import { useHistoricPriceCache } from '@/modules/assets/prices/use-historic-price-cache';
+import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
 import { useAssetInfoCache } from '@/modules/assets/use-asset-info-cache';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 
@@ -55,21 +56,36 @@ interface UseHistoricalBalanceValuesReturn {
 export function useHistoricalBalanceValues(
   groups: MaybeRefOrGetter<HistoricalAssetGroup[]>,
   timestamp: MaybeRefOrGetter<number>,
+  isToday: MaybeRefOrGetter<boolean> = false,
 ): UseHistoricalBalanceValuesReturn {
   const released = shallowRef<ReadonlySet<string>>(new Set());
 
   const { createKey, getHistoricPrice, getIsPending } = useHistoricPriceCache();
+  const { getAssetPrice, hasCachedPrice, isPricePending } = usePriceUtils();
   const { getAssetInfo } = useAssetInfoRetrieval();
   const { isPending: isAssetInfoPending } = useAssetInfoCache();
 
-  /** Spam, priceable, or not known yet because its info is still loading. */
-  function classify(asset: string): 'spam' | 'priceable' | 'unknown' {
+  function hasSettledLatestPrice(asset: string): boolean {
+    return toValue(isToday) && hasCachedPrice(asset) && !isPricePending(asset);
+  }
+
+  /** Spam, cached-today, priceable, or not known yet because its info is still loading. */
+  function classify(asset: string): 'cached' | 'priceable' | 'spam' | 'unknown' {
     const info = getAssetInfo(asset);
     if (info?.isSpam)
       return 'spam';
     if (!info?.resolved && get(isAssetInfoPending(asset)))
       return 'unknown';
+    if (hasSettledLatestPrice(asset))
+      return 'cached';
     return 'priceable';
+  }
+
+  function latestPriceRow(group: HistoricalAssetGroup): HistoricalAssetRow {
+    const price = getAssetPrice(group.asset);
+    if (!price?.isGreaterThan(0))
+      return { ...group, price: undefined, priceStatus: PriceStatus.MISSING, value: undefined };
+    return { ...group, price, priceStatus: PriceStatus.PRICED, value: group.amount.times(price) };
   }
 
   function priceRow(group: HistoricalAssetGroup, at: number): HistoricalAssetRow {
@@ -89,9 +105,13 @@ export function useHistoricalBalanceValues(
 
   const rows = computed<HistoricalAssetRow[]>(() => {
     const at = toValue(timestamp);
-    return get(classified).map(({ group, kind }) => (kind === 'spam'
-      ? { ...group, price: undefined, priceStatus: PriceStatus.SPAM, value: undefined }
-      : priceRow(group, at)));
+    return get(classified).map(({ group, kind }) => {
+      if (kind === 'spam')
+        return { ...group, price: undefined, priceStatus: PriceStatus.SPAM, value: undefined };
+      if (kind === 'cached')
+        return latestPriceRow(group);
+      return priceRow(group, at);
+    });
   });
 
   /** Every released price has come back, so the next batch can go out. */

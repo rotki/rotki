@@ -4589,6 +4589,14 @@ class RestAPI:
             limit: int,
             offset: int,
     ) -> Response:
+        task_manager = self.rotkehlchen.task_manager
+        processing_active = (
+            self.rotkehlchen.history_processing_coordinator.is_history_fetching() or
+            (
+                task_manager is not None and
+                task_manager.is_current_balance_detection_blocked()
+            )
+        )
         report = get_reconciliation_report(
             database=self.rotkehlchen.data.db,
             location=location,
@@ -4597,6 +4605,7 @@ class RestAPI:
             statuses=statuses,
             limit=limit,
             offset=offset,
+            processing_active=processing_active,
         )
         return api_response(OkResult(self._serialize_reconciliation_report(report)))
 

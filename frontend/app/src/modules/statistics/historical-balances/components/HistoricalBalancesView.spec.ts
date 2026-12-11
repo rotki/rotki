@@ -19,11 +19,14 @@ const {
   refresh,
   restamp,
   rows,
+  timestamp,
   triggerProcessing,
   valuedAt,
+  valuedIsToday,
 } = await vi.hoisted(async () => {
   const { ref } = await import('vue');
   const valuedAt: { current?: MaybeRefOrGetter<number> } = {};
+  const valuedIsToday: { current?: MaybeRefOrGetter<boolean> } = {};
   return {
     blockedReason: ref<string>(),
     empty: ref<boolean>(false),
@@ -35,14 +38,16 @@ const {
     refresh: vi.fn<() => Promise<void>>(),
     restamp: vi.fn<() => boolean>(),
     rows: ref<unknown[]>([]),
+    timestamp: ref<number>(1735689599),
     triggerProcessing: vi.fn<() => Promise<boolean>>(),
     valuedAt,
+    valuedIsToday,
   };
 });
 
 vi.mock('@/modules/statistics/historical-balances/use-as-of-date', async () => {
   const { ref } = await import('vue');
-  return { useAsOfDate: (): Record<string, unknown> => ({ modelDay: ref('2024-12-31'), restamp, timestamp: ref(1735689599) }) };
+  return { useAsOfDate: (): Record<string, unknown> => ({ modelDay: ref('2024-12-31'), restamp, timestamp }) };
 });
 vi.mock('@/modules/statistics/historical-balances/use-historical-balances-at', async () => {
   const { ref } = await import('vue');
@@ -54,8 +59,13 @@ vi.mock('@/modules/statistics/historical-balances/use-historical-balance-values'
   const { ref } = await import('vue');
   return {
     ...await importOriginal<typeof import('@/modules/statistics/historical-balances/use-historical-balance-values')>(),
-    useHistoricalBalanceValues: (_groups: unknown, at: MaybeRefOrGetter<number>): Record<string, unknown> => {
+    useHistoricalBalanceValues: (
+      _groups: unknown,
+      at: MaybeRefOrGetter<number>,
+      isToday?: MaybeRefOrGetter<boolean>,
+    ): Record<string, unknown> => {
       valuedAt.current = at;
+      valuedIsToday.current = isToday;
       return { rows: ref([]) };
     },
   };
@@ -106,6 +116,7 @@ describe('historical balances view', () => {
     set(loadedAt, undefined);
     set(processingRequired, false);
     set(rows, [{ amount: bigNumberify('1'), asset: 'ETH' }]);
+    set(timestamp, 1735689599);
     refresh.mockReset().mockResolvedValue();
     restamp.mockReset().mockReturnValue(false);
     triggerProcessing.mockReset().mockResolvedValue(true);
@@ -197,6 +208,20 @@ describe('historical balances view', () => {
     createWrapper();
 
     expect(toValue(valuedAt.current)).toBe(1704067199);
+  });
+
+  it('should match isToday to loadedAt rather than the requested timestamp while a date change is in flight', () => {
+    const todayTs = Math.floor(Date.now() / 1000);
+    const pastTs = 1704067199;
+
+    set(loadedAt, pastTs);
+    set(timestamp, todayTs);
+    createWrapper();
+    expect(toValue(valuedIsToday.current)).toBe(false);
+
+    set(loadedAt, todayTs);
+    set(timestamp, pastTs);
+    expect(toValue(valuedIsToday.current)).toBe(true);
   });
 
   it('should price at the requested day before any balances have loaded', () => {

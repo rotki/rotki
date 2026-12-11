@@ -672,6 +672,31 @@ describe('useTaskDock', () => {
       expect(get(modelExpanded)).toBe(false);
     });
 
+    it('should drop the completed historical-balances trigger card once its background task takes over', async () => {
+      const triggerId = makeActivityId(ActivityKind.HISTORICAL_BALANCES);
+      const triggerRunning: Activity = {
+        ...activity(ActivityKind.HISTORICAL_BALANCES, 'trigger', ActivityStatus.RUNNING),
+        id: triggerId,
+      };
+      const triggerDone: Activity = {
+        ...triggerRunning,
+        status: ActivityStatus.COMPLETE,
+      };
+      const bgRunning: Activity = {
+        ...activity(ActivityKind.BACKGROUND_TASK, 'bg', ActivityStatus.RUNNING),
+        id: makeActivityId(ActivityKind.BACKGROUND_TASK, 'historical_balances', '7'),
+      };
+
+      set(activities, [triggerRunning]);
+      const { finished } = dock();
+      await transition([triggerDone, bgRunning]);
+
+      expect(get(finished).map(root => root.id)).not.toContain(triggerId);
+
+      await transition([triggerDone, { ...bgRunning, status: ActivityStatus.COMPLETE }]);
+      expect(get(finished).map(root => root.id)).not.toContain(triggerId);
+    });
+
     it('should not hold a user\'s batch open while it runs', async () => {
       set(activities, refresh(ActivityStatus.RUNNING));
       const { finished } = dock();

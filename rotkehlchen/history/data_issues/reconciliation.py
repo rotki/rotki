@@ -481,6 +481,7 @@ def get_reconciliation_report(  # one branch per scope rule
         limit: int = DEFAULT_PAGE_SIZE,
         offset: int = 0,
         now: Timestamp | None = None,
+        processing_active: bool = False,
 ) -> ReconciliationReport:
     """Build the reconciliation report. Pure read: no writes, no network, no event scans.
 
@@ -559,7 +560,7 @@ def get_reconciliation_report(  # one branch per scope rule
         },
     )
 
-    processing = HistoricalBalancesManager(database)._has_unprocessed_events(
+    processing = processing_active or HistoricalBalancesManager(database)._has_unprocessed_events(
         where_clause='1=1',
         bindings=(),
     )

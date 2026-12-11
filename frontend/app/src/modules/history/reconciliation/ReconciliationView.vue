@@ -19,6 +19,7 @@ const {
   accounts,
   attention,
   checkError,
+  checkNotice,
   checkNow,
   clearFilters,
   details,
@@ -33,6 +34,7 @@ const {
   inspectedBucket,
   inspectTrace,
   isNeverCompared,
+  isProcessing,
   lastComparedAt,
   loadMore,
   markSpam,
@@ -131,17 +133,18 @@ const {
 
         <div
           class="flex flex-col gap-4"
-          :class="{ 'opacity-70': summary.stale || summary.processing }"
+          :class="{ 'opacity-70': summary.stale || isProcessing }"
           data-testid="reconciliation-content"
         >
           <ReconciliationHeader
             :totals="totals"
             :last-compared-at="lastComparedAt"
             :detecting="detecting"
-            :disabled="summary.stale || summary.processing"
+            :disabled="summary.stale || isProcessing"
             :stale="summary.stale"
-            :processing="summary.processing"
+            :processing="isProcessing"
             :check-error="checkError"
+            :check-notice="checkNotice"
             @check="checkNow()"
           />
 

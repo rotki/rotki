@@ -17,14 +17,18 @@ import { useSpamAsset } from '@/modules/assets/use-spam-asset';
 import { useDebounceFn } from '@/modules/core/common/async/scoped-timers';
 import { useConfirm } from '@/modules/core/common/use-confirm';
 import { useLocations } from '@/modules/core/common/use-locations';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
 import { useBucketReconciliation } from '@/modules/history/reconciliation/use-bucket-reconciliation';
 import { type AccountDetailState, useBucketReconciliationStore } from '@/modules/history/reconciliation/use-bucket-reconciliation-store';
 import {
+  buildReconciliationQuery,
   latestComparedAt,
+  matchesAccountQuery,
   neverCompared,
   notCheckedCount,
+  readQueryText,
   type ReconciliationView,
   statusFilterFor,
   visibleAccounts,
@@ -32,25 +36,11 @@ import {
 
 const FILTER_DEBOUNCE_MS = 250;
 
-function readQueryText(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function matchesAccountQuery(
-  account: ReconciliationAccount,
-  needle: string,
-  locationName?: string,
-): boolean {
-  return account.location.toLowerCase().includes(needle)
-    || account.location.replaceAll('_', ' ').toLowerCase().includes(needle)
-    || (locationName ?? '').toLowerCase().includes(needle)
-    || (account.locationLabel ?? '').toLowerCase().includes(needle);
-}
-
 interface UseReconciliationViewReturn {
   accounts: Readonly<Ref<ReconciliationAccount[]>>;
   attention: Readonly<Ref<number>>;
   checkError: Readonly<Ref<string | undefined>>;
+  checkNotice: Readonly<Ref<string | undefined>>;
   details: Readonly<Ref<Record<string, AccountDetailState>>>;
   detecting: Readonly<Ref<boolean>>;
   filterFailure: Readonly<Ref<unknown>>;
@@ -61,6 +51,7 @@ interface UseReconciliationViewReturn {
   hiddenSummary: ComputedRef<string>;
   inspectedBucket: ComputedRef<InspectedBucket | undefined>;
   isNeverCompared: ComputedRef<boolean>;
+  isProcessing: ComputedRef<boolean>;
   lastComparedAt: ComputedRef<number | null>;
   modelAccountFilter: Ref<string>;
   modelAssetFilter: Ref<string>;
@@ -100,6 +91,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
   const route = router.currentRoute;
 
   const checkError = ref<string>();
+  const checkNotice = ref<string>();
   const defaultView = ref<ReconciliationView>();
   const filteredSummary = shallowRef<ReconciliationResponse>();
   const filteredSummaryAsset = shallowRef<string>('');
@@ -113,6 +105,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
 
   const store = useBucketReconciliationStore();
   const { accounts: details, summary } = storeToRefs(store);
+  const { processingPhase } = storeToRefs(useHistoricalBalanceProcessingStore());
 
   const reconciliation = useBucketReconciliation();
   const { accounts, attention, summaryFailure, summaryLoading, summaryUnavailable, totals } = reconciliation;
@@ -148,6 +141,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
 
   const lastComparedAt = computed<number | null>(() => latestComparedAt(get(accounts)));
   const isNeverCompared = computed<boolean>(() => !!get(summary) && neverCompared(get(accounts), get(totals)));
+  const isProcessing = computed<boolean>(() => Boolean(get(summary)?.processing) || get(processingPhase) !== undefined);
   const hasNoAccounts = computed<boolean>(() => !!get(summary) && get(accounts).length === 0);
   const hiddenBalanceCount = computed<number>(() => get(totals).reconciled + notCheckedCount(get(totals)));
 
@@ -225,34 +219,23 @@ export function useReconciliationView(): UseReconciliationViewReturn {
 
   async function checkNow(): Promise<void> {
     set(checkError, undefined);
+    set(checkNotice, undefined);
+    const previousComparedAt = get(lastComparedAt);
     const result = await detect();
-    if (!result.success)
+    if (!result.success) {
       set(checkError, result.message);
+    }
+    else if (!result.cancelled && get(summaryFailure) === undefined) {
+      const waiting = get(totals).pending;
+      if (get(lastComparedAt) === previousComparedAt && waiting > 0)
+        set(checkNotice, t('data_issues.reconciliation.check.no_balances_compared', { count: waiting }, waiting));
+    }
     if (result.conflict)
       await refresh();
   }
 
   function updateQuery(patch: { account?: string; asset?: string; view?: ReconciliationView }): void {
-    const nextQuery: Record<string, string> = {};
-    for (const [key, value] of Object.entries(get(route).query)) {
-      if (typeof value === 'string')
-        nextQuery[key] = value;
-    }
-    if (patch.view !== undefined)
-      nextQuery.view = patch.view;
-    if (patch.asset !== undefined) {
-      if (patch.asset.trim())
-        nextQuery.asset = patch.asset.trim();
-      else
-        delete nextQuery.asset;
-    }
-    if (patch.account !== undefined) {
-      if (patch.account.trim())
-        nextQuery.account = patch.account.trim();
-      else
-        delete nextQuery.account;
-    }
-    startPromise(Promise.resolve(router.replace({ query: nextQuery })));
+    startPromise(Promise.resolve(router.replace({ query: buildReconciliationQuery(get(route).query, patch) })));
   }
 
   const syncFiltersToRoute = useDebounceFn(() => {
@@ -318,6 +301,10 @@ export function useReconciliationView(): UseReconciliationViewReturn {
       set(defaultView, get(attention) > 0 ? 'attention' : 'all');
   });
 
+  watch(lastComparedAt, () => {
+    set(checkNotice, undefined);
+  });
+
   watch(assetFilter, (next) => {
     if (get(modelAssetFilter).trim() !== next)
       set(modelAssetFilter, next);
@@ -363,6 +350,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     accounts,
     attention,
     checkError: readonly(checkError),
+    checkNotice: readonly(checkNotice),
     checkNow,
     clearFilters,
     details,
@@ -377,6 +365,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     inspectedBucket: computed<InspectedBucket | undefined>(() => get(inspectedBucket)),
     inspectTrace,
     isNeverCompared,
+    isProcessing,
     lastComparedAt,
     loadMore,
     markSpam,

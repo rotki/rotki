@@ -3433,6 +3433,7 @@
       "check": {
         "action": "Check now",
         "checked": "Checked {time}",
+        "no_balances_compared": "No balances could be compared yet ({count} balance waiting for up-to-date on-chain observations or synced history). Refresh balances and check again. | No balances could be compared yet ({count} balances waiting for up-to-date on-chain observations or synced history). Refresh balances and check again.",
         "processing": "Historical balances are being processed, so a check cannot start yet.",
         "stale": "Balances are being recalculated, so a check cannot start yet."
       },
@@ -5074,6 +5075,7 @@
         "process_not_started": "Processing could not start right now because another history task is running.",
         "process_now": "Process now",
         "process_running": "Cost basis recalculation is in progress. This report will refresh automatically when processing finishes.",
+        "process_running_title": "Calculating cost basis",
         "review_accounting_rules": "Review accounting rules",
         "review_missing_prices": "Review missing prices",
         "stale_after_period_description": "History events, accounting rules, or settings changed after this period (starting {date}). Figures below are unaffected, though processing is needed for newer periods.",
