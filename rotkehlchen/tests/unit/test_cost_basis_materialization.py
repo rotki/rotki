@@ -3178,6 +3178,105 @@ def test_incomplete_swap_missing_counterpart_leg(database: DBHandler) -> None:
 
 
 @pytest.mark.usefixtures('queried_prices')
+def test_zero_amount_swap_counterpart_leg_does_not_emit_incomplete_swap(
+        database: DBHandler,
+) -> None:
+    """A swap group with a zero-amount opposite-direction counterpart leg (e.g. Kraken 0-receive
+    or Paraswap 0-spend) must not emit a false `INCOMPLETE_SWAP` (`missing_counterpart_leg`),
+    whereas same-direction or fee-only zero-amount events still do."""
+    tx_zero_recv = make_evm_tx_hash()
+    tx_zero_spend = make_evm_tx_hash()
+    tx_same_dir_zero = make_evm_tx_hash()
+    tx_zero_fee_only = make_evm_tx_hash()
+    ids = _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[
+            _event(at=1, amount='5', event_type=HistoryEventType.RECEIVE),
+            # 1) Kraken-style: non-zero TRADE/SPEND + zero-amount TRADE/RECEIVE -> no issue
+            _event(
+                at=2,
+                amount='1',
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_zero_recv,
+                sequence_index=0,
+            ),
+            _event(
+                at=2,
+                amount='0',
+                asset=A_DAI,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                tx_ref=tx_zero_recv,
+                sequence_index=1,
+            ),
+            # 2) Paraswap-style: zero-amount TRADE/SPEND + non-zero TRADE/RECEIVE -> no issue
+            _event(
+                at=3,
+                amount='0',
+                asset=A_DAI,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_zero_spend,
+                sequence_index=0,
+            ),
+            _event(
+                at=3,
+                amount='1',
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                tx_ref=tx_zero_spend,
+                sequence_index=1,
+            ),
+            # 3) Negative control: same-direction zero-amount spend -> still INCOMPLETE_SWAP
+            _event(
+                at=4,
+                amount='1',
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_same_dir_zero,
+                sequence_index=0,
+            ),
+            _event(
+                at=4,
+                amount='0',
+                asset=A_DAI,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_same_dir_zero,
+                sequence_index=1,
+            ),
+            # 4) Negative control: zero-amount fee only -> still INCOMPLETE_SWAP
+            _event(
+                at=5,
+                amount='1',
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                tx_ref=tx_zero_fee_only,
+                sequence_index=0,
+            ),
+            _event(
+                at=5,
+                amount='0',
+                asset=A_DAI,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.FEE,
+                tx_ref=tx_zero_fee_only,
+                sequence_index=1,
+            ),
+        ],
+    )
+    manager = DataIssuesManager(database)
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
+    assert {issue.event_identifier for issue in issues} == {int(ids[5]), int(ids[7])}
+    assert all(
+        issue.payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
+        for issue in issues
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
 def test_matched_asset_movement_carryover_clock_skew_checkpoint_and_unmatched_issue(
         database: DBHandler,
 ) -> None:
