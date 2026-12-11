@@ -33,6 +33,8 @@ from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import DEFAULT_BRIDGE_MATCH_TIME_RANGE
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.remediation.plans import PlanState, preview_bridge_link
+from rotkehlchen.history.data_issues.transaction_diagnostics import explain_bridge_match
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.solana_event import SolanaEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -1537,16 +1539,21 @@ def test_match_crosscurve_cross_asset_bridge(database: DBHandler) -> None:
     assert len(unmatched_withdrawals) == 1  # only the Arbitrum decoy remains unmatched
 
 
-def test_crosscurve_legacy_cross_asset_does_not_match_different_wallet(
+@pytest.mark.parametrize('include_to_chain', [False, True])
+def test_crosscurve_cross_asset_without_to_address_does_not_match_different_wallet(
         database: DBHandler,
+        include_to_chain: bool,
 ) -> None:
-    """Without structured to_chain metadata, a CrossCurve cross-asset deposit must not
-    match a CrossCurve withdrawal belonging to a different tracked address."""
+    """Without both to_chain and to_address metadata, a CrossCurve cross-asset deposit
+    must not match a CrossCurve withdrawal belonging to a different tracked address."""
     events_db = DBHistoryEvents(database)
     sender = make_evm_address()
     other_wallet = make_evm_address()
     op_usdc = Asset('eip155:10/erc20:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85')
     gnosis_eure = Asset('eip155:100/erc20:0x420CA0f9B9b604cE0fd9C18EF134C705e5Fa3430')
+    deposit_bridge_data: dict[str, object] = {'from_chain': 10, 'from_address': sender}
+    if include_to_chain:
+        deposit_bridge_data['to_chain'] = 100
     with database.conn.write_ctx() as write_cursor:
         events_db.add_history_events(
             write_cursor=write_cursor,
@@ -1562,7 +1569,7 @@ def test_crosscurve_legacy_cross_asset_does_not_match_different_wallet(
                     amount=FVal('100'),
                     location_label=sender,
                     counterparty=CPT_CROSSCURVE,
-                    extra_data={'bridge': {'from_chain': 10, 'from_address': sender}},
+                    extra_data={'bridge': deposit_bridge_data},
                 ),
                 EvmEvent(
                     tx_ref=make_evm_tx_hash(),
@@ -1582,3 +1589,63 @@ def test_crosscurve_legacy_cross_asset_does_not_match_different_wallet(
 
     match_bridge_transactions(database=database)
     assert _get_bridge_links(database) == set()
+
+
+def test_crosscurve_cross_asset_diagnostics_and_preview_parity(database: DBHandler) -> None:
+    """explain_bridge_match and preview_bridge_link agree with the matcher on CrossCurve
+    cross-asset swaps from both the deposit and withdrawal sides."""
+    events_db = DBHistoryEvents(database)
+    user_address = make_evm_address()
+    op_usdc = Asset('eip155:10/erc20:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85')
+    gnosis_eure = Asset('eip155:100/erc20:0x420CA0f9B9b604cE0fd9C18EF134C705e5Fa3430')
+    with database.conn.write_ctx() as write_cursor:
+        events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                (deposit := EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=354,
+                    timestamp=TimestampMS(1757661563000),
+                    location=LOCATION_OPTIMISM,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.BRIDGE,
+                    asset=op_usdc,
+                    amount=FVal('119.844544'),
+                    location_label=user_address,
+                    counterparty=CPT_CROSSCURVE,
+                    extra_data={'bridge': {
+                        'from_chain': 10,
+                        'to_chain': 100,
+                        'from_address': user_address,
+                        'to_address': user_address,
+                    }},
+                )),
+                (withdrawal := EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=50,
+                    timestamp=TimestampMS(1757661890000),
+                    location=LOCATION_GNOSIS,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.BRIDGE,
+                    asset=gnosis_eure,
+                    amount=FVal('101.714686532017583041'),
+                    location_label=user_address,
+                    counterparty=CPT_CROSSCURVE,
+                    extra_data={'bridge': {'to_chain': 100, 'to_address': user_address}},
+                )),
+            ],
+        )
+
+    deposit_id = _event_id(database, deposit)
+    withdrawal_id = _event_id(database, withdrawal)
+    for anchor_id, counterpart_id in ((deposit_id, withdrawal_id), (withdrawal_id, deposit_id)):
+        explanation = explain_bridge_match(database, anchor_id)
+        assert explanation is not None
+        assert explanation['conclusion'] == 'unique_eligible_candidate'
+        assert explanation['eligible_count'] == 1
+        assert [x['event_identifier'] for x in explanation['candidates']] == [counterpart_id]
+        assert explanation['candidates'][0]['tier'] == 'close'
+
+        plan = preview_bridge_link(database, anchor_id, counterpart_id)
+        assert plan['state'] == PlanState.PENDING
+        assert plan['plan']['items'][0]['tier'] == 'close'

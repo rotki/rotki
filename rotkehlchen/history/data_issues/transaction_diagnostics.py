@@ -19,7 +19,6 @@ from rotkehlchen.constants import ZERO
 from rotkehlchen.db.constants import HistoryEventLinkType, HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
-    AssetMovementMatchFilterQuery,
     EvmTransactionsFilterQuery,
     HistoryEventFilterQuery,
 )
@@ -47,7 +46,7 @@ from rotkehlchen.history.events.structures.types import (
 )
 from rotkehlchen.locations.chains import EVM_LOCATIONS, location_to_chain
 from rotkehlchen.tasks.bridges import (
-    ENTRY_TYPES_TO_EXCLUDE_FROM_BRIDGE_MATCHING,
+    can_match_crosscurve_cross_asset,
     classify_bridge_candidate,
     find_bridge_transaction_exact_matches,
     get_bridge_leg_timestamp_range_ms,
@@ -55,6 +54,7 @@ from rotkehlchen.tasks.bridges import (
     get_bridge_match_window,
     get_event_bridge_data,
     is_zksync_lite_exit,
+    query_bridge_candidates,
 )
 from rotkehlchen.tasks.events import (
     MovementCandidateRejection,
@@ -339,10 +339,19 @@ class BridgeMatchScope(NamedTuple):
     assets_in_collection: tuple[Asset, ...]
     from_ts: TimestampMS
     to_ts: TimestampMS
+    bridge_event: HistoryBaseEntry
 
     def excludes(self, candidate: HistoryBaseEntry) -> str | None:
         """Why the candidate is out of the matcher's search, None if it is in it."""
-        if candidate.asset not in self.assets_in_collection:
+        deposit_side, withdrawal_side = (
+            (candidate, self.bridge_event)
+            if self.bridge_event.event_type == HistoryEventType.WITHDRAWAL
+            else (self.bridge_event, candidate)
+        )
+        if (
+            candidate.asset not in self.assets_in_collection and
+            not can_match_crosscurve_cross_asset(deposit=deposit_side, withdrawal=withdrawal_side)
+        ):
             return 'asset_not_in_collection'
         if not self.from_ts <= candidate.timestamp <= self.to_ts:
             return 'outside_time_window'
@@ -371,6 +380,7 @@ def get_bridge_match_scope(
         assets_in_collection=get_bridge_match_assets_in_collection(deposit=bridge_event),
         from_ts=from_ts,
         to_ts=to_ts,
+        bridge_event=bridge_event,
     )
 
 
@@ -440,12 +450,13 @@ def explain_bridge_match(database: DBHandler, event_identifier: int) -> dict[str
             bridge_event=bridge_event,
             match_window=window * NEAR_MISS_WINDOW_FACTOR,
         )
-        pool = events_db.get_history_events_internal(
+        pool = query_bridge_candidates(
+            events_db=events_db,
+            bridge_event=bridge_event,
             cursor=cursor,
-            filter_query=AssetMovementMatchFilterQuery.make(
-                asset_timestamp_ranges=[(assets_in_collection, near_from, near_to)],
-                entry_types_to_exclude=ENTRY_TYPES_TO_EXCLUDE_FROM_BRIDGE_MATCHING,
-            ),
+            assets_in_collection=assets_in_collection,
+            from_ts_ms=near_from,
+            to_ts_ms=near_to,
         )
 
     candidates: list[dict[str, Any]] = []

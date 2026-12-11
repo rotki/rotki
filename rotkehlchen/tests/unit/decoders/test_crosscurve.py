@@ -1,10 +1,15 @@
 from typing import TYPE_CHECKING
 
 import pytest
+from eth_abi import encode
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.evm.decoding.crosscurve.constants import CPT_CROSSCURVE
+from rotkehlchen.chain.evm.decoding.crosscurve.constants import (
+    CPT_CROSSCURVE,
+    CROSSCURVE_START_SELECTOR,
+)
+from rotkehlchen.chain.evm.decoding.crosscurve.decoder import CrossCurveCommonDecoder
 from rotkehlchen.chain.evm.types import (
     EvmIndexer,
     SerializableChainIndexerOrder,
@@ -202,3 +207,14 @@ def test_crosscurve_bridge_receive(gnosis_inquirer: GnosisInquirer, gnosis_accou
             extra_data={'bridge': {'to_chain': 100, 'to_address': gnosis_accounts[0]}},
         ),
     ]
+
+
+def test_extract_start_destination_rejects_non_address_word() -> None:
+    """Word 3 of the final delivery op must have 12 leading zero bytes to be decoded as to_address."""  # noqa: E501
+    non_address_word = b'\x01' + b'\x00' * 11 + b'\xab' * 20
+    param = b'\x00' * 96 + non_address_word + (100).to_bytes(32, 'big')
+    calldata = CROSSCURVE_START_SELECTOR + encode(
+        ['string[]', 'bytes[]', '(uint256,uint256,uint8,bytes32,bytes32)'],
+        [['LM'], [param], (0, 0, 0, b'\x00' * 32, b'\x00' * 32)],
+    )
+    assert CrossCurveCommonDecoder._extract_start_destination(calldata) == (100, None)

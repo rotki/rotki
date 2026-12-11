@@ -96,6 +96,7 @@ class CrossCurveCommonDecoder(EvmDecoderInterface):
         if (
             last_op in CROSSCURVE_DELIVERY_OPS and
             len(last_param) >= 128 and
+            last_param[96:108] == b'\x00' * 12 and
             (candidate := bytes_to_address(last_param[96:128])) != ZERO_ADDRESS
         ):
             to_address = candidate
