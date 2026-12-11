@@ -3433,6 +3433,7 @@
       "check": {
         "action": "Check now",
         "checked": "Checked {time}",
+        "no_balances_compared": "No balances could be compared yet ({count} balance waiting for up-to-date on-chain observations or synced history). Refresh balances and check again. | No balances could be compared yet ({count} balances waiting for up-to-date on-chain observations or synced history). Refresh balances and check again.",
         "processing": "Historical balances are being processed, so a check cannot start yet.",
         "stale": "Balances are being recalculated, so a check cannot start yet."
       },

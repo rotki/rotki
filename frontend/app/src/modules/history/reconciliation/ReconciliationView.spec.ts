@@ -8,6 +8,8 @@ import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRouter } from 'vue-router';
 import { createStatusError } from '@/modules/core/api/response-handlers';
+import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import ReconciliationView from '@/modules/history/reconciliation/ReconciliationView.vue';
 import { useBucketReconciliationStore } from '@/modules/history/reconciliation/use-bucket-reconciliation-store';
@@ -382,6 +384,43 @@ describe('reconciliationView', () => {
 
     expect(wrapper.find('[data-testid="reconciliation-filter-error"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="reconciliation-nothing-attention"]').exists()).toBe(false);
+  });
+
+  it('should disable Check now and show processing while cost basis processingPhase is active', async () => {
+    fetchSummary.mockResolvedValue(report(false, { processing: false }));
+    const wrapper = mountView({ rui: true });
+    await flushPromises();
+
+    const header = wrapper.getComponent({ name: 'ReconciliationHeader' });
+    expect(header.props('disabled')).toBe(false);
+    expect(header.props('processing')).toBe(false);
+
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingProgressed(
+      HistoricalBalanceProcessingPhase.COST_BASIS,
+    );
+    await flushPromises();
+
+    expect(header.props('disabled')).toBe(true);
+    expect(header.props('processing')).toBe(true);
+  });
+
+  it('should show an inline notice when Check now completes with zero balances compared', async () => {
+    const pending = counts({ notCompared: 2, pending: 3 });
+    fetchSummary.mockResolvedValue(report(false, {
+      accounts: [account({ counts: pending, lastComparedAt: null })],
+      bucketsTotal: 5,
+      totals: pending,
+    }));
+
+    const wrapper = mountView({ rui: true });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="reconciliation-check-notice"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="reconciliation-check-now"]').trigger('click');
+    await flushPromises();
+
+    const notice = wrapper.get('[data-testid="reconciliation-check-notice"]');
+    expect(notice.text()).toContain('data_issues.reconciliation.check.no_balances_compared');
   });
 
   it('should not rewrite the route query from a filter sync still pending when the view goes away', async () => {

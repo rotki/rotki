@@ -753,6 +753,23 @@ def test_asset_filter_scopes_summary_accounts_and_bucket_rows(
         }
 
 
+def test_reconciliation_reports_processing_while_detection_is_blocked(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reconciliation reports processing=True whenever Check now would be rejected."""
+    task_manager = rotkehlchen_api_server.rest_api.rotkehlchen.task_manager
+    assert task_manager is not None
+
+    monkeypatch.setattr(task_manager, 'is_current_balance_detection_blocked', lambda: False)
+    idle_report = _report(rotkehlchen_api_server)
+    assert idle_report['processing'] is False
+
+    monkeypatch.setattr(task_manager, 'is_current_balance_detection_blocked', lambda: True)
+    busy_report = _report(rotkehlchen_api_server)
+    assert busy_report['processing'] is True
+
+
 def test_feature_gate(rotkehlchen_api_server: APIServer, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', 'False')
     response = requests.get(api_url_for(
