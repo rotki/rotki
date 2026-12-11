@@ -1,4 +1,5 @@
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -739,19 +740,32 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
         if len(wsol_atas) == 0:
             return events
 
+        # Sort by sequence_index first so re-indexing inserted RECEIVE_WRAPPED events right after
+        # their DEPOSIT_FOR_WRAPPED funding preserves chronological order within the transaction.
+        events = sorted(events, key=lambda x: x.sequence_index)
         events_to_drop: set[int] = set()
-        extra_events: list[SolanaEvent] = []
+        inserted_after: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
         for wsol_ata in wsol_atas:
             owner = ata_data[wsol_ata][0]
             wsol_spends: list[SolanaEvent] = []
             wsol_receives: list[SolanaEvent] = []
             sol_fundings: list[tuple[int, SolanaEvent]] = []
+            has_protocol_wsol_spend = False
             for idx, event in enumerate(events):
                 if (
-                    event.counterparty is not None or
                     event.location_label != owner or
                     event.event_subtype != HistoryEventSubType.NONE
                 ):
+                    continue
+
+                if event.counterparty is not None:
+                    if (
+                        event.asset == A_WSOL and
+                        event.event_type == HistoryEventType.SPEND and
+                        (ix := self.base.event_instructions.get(event)) is not None and
+                        wsol_ata in ix.accounts
+                    ):
+                        has_protocol_wsol_spend = True
                     continue
 
                 if event.asset == A_SOL and event.event_type == HistoryEventType.SPEND and event.address == wsol_ata:  # noqa: E501
@@ -779,15 +793,19 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
             if wsol_ata in sync_native_atas and len(sol_fundings) > 0:
                 total_funded = sum((event.amount for _, event in sol_fundings), start=ZERO)
                 total_spent = sum((event.amount for event in wsol_spends), start=ZERO)
-                if len(wsol_spends) > 0 and (is_closed or total_funded == total_spent):
+                if len(wsol_spends) > 0 and (
+                    total_funded == total_spent or (is_closed and total_spent <= total_funded)
+                ):
                     _rewrite_to_sol(wsol_spends)
                     events_to_drop.update(idx for idx, _ in sol_fundings)
-                elif not is_closed:
-                    for _, event in sol_fundings:
+                elif is_closed and len(wsol_spends) == 0 and not has_protocol_wsol_spend:
+                    events_to_drop.update(idx for idx, _ in sol_fundings)
+                elif not is_closed or total_spent > total_funded:
+                    for funding_idx, event in sol_fundings:
                         event.event_type = HistoryEventType.DEPOSIT
                         event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
                         event.notes = f'Wrap {event.amount} SOL into WSOL'
-                        extra_events.append(self.base.make_event_next_index(
+                        inserted_after[funding_idx].append(self.base.make_event_next_index(
                             tx_ref=transaction.signature,
                             timestamp=transaction.block_time,
                             event_type=HistoryEventType.RECEIVE,
@@ -801,13 +819,22 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
             elif is_closed and len(wsol_receives) > 0 and len(sol_fundings) > 0:
                 events_to_drop.update(idx for idx, _ in sol_fundings)
 
-        if len(events_to_drop) == 0 and len(extra_events) == 0:
+        if len(events_to_drop) == 0 and len(inserted_after) == 0:
             return events
 
-        return [
-            event for idx, event in enumerate(events)
-            if idx not in events_to_drop
-        ] + extra_events
+        reconciled: list[SolanaEvent] = []
+        for idx, event in enumerate(events):
+            if idx in events_to_drop:
+                continue
+            reconciled.append(event)
+            if (added := inserted_after.get(idx)) is not None:
+                reconciled.extend(added)
+
+        if len(inserted_after) > 0:
+            for seq_idx, event in enumerate(reconciled):
+                event.sequence_index = seq_idx
+
+        return reconciled
 
     def _create_swap_event(
             self,

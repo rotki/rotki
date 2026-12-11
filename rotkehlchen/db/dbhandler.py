@@ -1057,6 +1057,7 @@ class DBHandler:
             DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
             DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
             DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+            DBCacheStatic.COST_BASIS_SINGLE_EXCHANGE_LABELS,
             DBCacheStatic.BEACONCHAIN_VALIDATOR_QUERY_LIMIT,
             DBCacheStatic.CURRENT_BALANCE_DETECTION_CURSOR,
         ):
@@ -1088,6 +1089,7 @@ class DBHandler:
                 DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
                 DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
                 DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
+                DBCacheStatic.COST_BASIS_SINGLE_EXCHANGE_LABELS,
             ],
     ) -> str | None:
         ...
@@ -3237,6 +3239,12 @@ class DBHandler:
                         end_ts=Timestamp(binance_history_start_ts - 1),
                     )
             DBConnections.set_settings(cursor, identifier, settings)
+            mark_stale_from_ts(
+                write_cursor=cursor,
+                from_ts=0,
+                include_balances=True,
+                include_cost_basis=True,
+            )
 
         return identifier
 
@@ -3313,6 +3321,12 @@ class DBHandler:
         """Remove a connection with its settings and progress, and from the non-syncing
         setting. Used for bank connections too. May raise InputError."""
         DBConnections(self).delete(write_cursor, identifier)
+        mark_stale_from_ts(
+            write_cursor=write_cursor,
+            from_ts=0,
+            include_balances=True,
+            include_cost_basis=True,
+        )
 
     def set_non_syncing_exchanges(
             self,

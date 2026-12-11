@@ -701,8 +701,8 @@ def process_historical_balances(
                 name=DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,
             )
             if (
-                previous_single_exchange_labels is not None and
-                previous_single_exchange_labels != serialized_single_exchange_labels
+                previous_single_exchange_labels != serialized_single_exchange_labels and
+                (previous_single_exchange_labels is not None or len(single_exchange_labels) > 0)
             ):
                 from_ts = None
         last_run_ts = database.get_static_cache(

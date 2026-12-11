@@ -299,8 +299,10 @@ def test_wsol_reconcile_edge_cases(
     """Verify WSOL wrap/unwrap edge cases:
     1. Standalone wrap into an already-initialized WSOL ATA (no InitializeAccount in tx).
     2. Spending pre-existing WSOL + CloseAccount (no SyncNative) stays WSOL.
-    3. SyncNative + partial WSOL spend without CloseAccount preserves remaining WSOL.
+    3. SyncNative + partial WSOL spend without CloseAccount credits RECEIVE_WRAPPED before SPEND.
     4. CloseAccount to a non-owner destination does not rewrite WSOL receive to owner's SOL.
+    5. SyncNative + spend > funded (using pre-existing WSOL) + CloseAccount wraps only funded SOL.
+    6. SyncNative + CloseAccount to owner with no WSOL spend drops the returned SOL funding.
     """
     user = solana_accounts[0]
     wsol_ata = SolanaAddress('ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a')
@@ -341,6 +343,17 @@ def test_wsol_reconcile_edge_cases(
             _ix(0, SPL_TOKEN_PROGRAM, SPL_TOKEN_TRANSFER_DISCRIMINATOR + (2_000_000_000).to_bytes(8, 'little'), [pool_ata, wsol_ata, pool_owner]),  # noqa: E501
             _ix(1, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR, [wsol_ata, other_dest, user]),  # noqa: E501
         ]),
+        _tx(5, [
+            fund_5,
+            sync_1,
+            _ix(2, SPL_TOKEN_PROGRAM, SPL_TOKEN_TRANSFER_DISCRIMINATOR + (15_000_000_000).to_bytes(8, 'little'), [wsol_ata, pool_ata, user]),  # noqa: E501
+            _ix(3, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR, [wsol_ata, user, user]),  # noqa: E501
+        ]),
+        _tx(6, [
+            fund_5,
+            sync_1,
+            _ix(2, SPL_TOKEN_PROGRAM, SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR, [wsol_ata, user, user]),  # noqa: E501
+        ]),
     ]
     with solana_inquirer.database.conn.write_ctx() as write_cursor:
         for ata, owner in ((wsol_ata, user), (pool_ata, pool_owner)):
@@ -379,8 +392,53 @@ def test_wsol_reconcile_edge_cases(
         [(HistoryEventType.SPEND, HistoryEventSubType.NONE, A_WSOL, FVal('5'))],
         [
             (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, A_SOL, FVal('5')),
-            (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_WSOL, FVal('3')),
             (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, A_WSOL, FVal('5')),
+            (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_WSOL, FVal('3')),
         ],
         [(HistoryEventType.RECEIVE, HistoryEventSubType.NONE, A_WSOL, FVal('2'))],
+        [
+            (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, A_SOL, FVal('5')),
+            (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, A_WSOL, FVal('5')),
+            (HistoryEventType.SPEND, HistoryEventSubType.NONE, A_WSOL, FVal('15')),
+        ],
+        [],
     ]
+
+    # Verify chronological sequence_index ordering on tx #3 (RECEIVE_WRAPPED before SPEND) and
+    # that all 6 decoded transactions process cleanly in historical balances with zero issues.
+    from rotkehlchen.db.history_events import DBHistoryEvents
+    from rotkehlchen.history.data_issues.manager import DataIssuesManager
+    from rotkehlchen.tasks.historical_balances import process_historical_balances
+    from rotkehlchen.types import TimestampMS
+    from rotkehlchen.user_messages import MessagesAggregator
+
+    tx3_events = decoder._decode_transaction(txs[2])[0]
+    assert [e.sequence_index for e in tx3_events] == [0, 1, 2]
+    with solana_inquirer.database.user_write() as write_cursor:
+        DBHistoryEvents(solana_inquirer.database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                SolanaEvent(
+                    tx_ref=deserialize_tx_signature(bytes([99] * 64)),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1735931000000),
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_SOL,
+                    amount=FVal('20'),
+                    location_label=user,
+                ),
+                SolanaEvent(
+                    tx_ref=deserialize_tx_signature(bytes([98] * 64)),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1735931000000),
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_WSOL,
+                    amount=FVal('10'),
+                    location_label=user,
+                ),
+            ],
+        )
+    process_historical_balances(solana_inquirer.database, MessagesAggregator())
+    assert DataIssuesManager(solana_inquirer.database).list_issues() == []

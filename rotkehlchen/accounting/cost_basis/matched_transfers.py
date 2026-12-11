@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from weakref import WeakKeyDictionary
 
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, CostBasisDirection
-from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
@@ -61,6 +60,12 @@ if TYPE_CHECKING:
         def is_event_suppressed(self, event_id: int) -> bool: ...
 
         def extra_touched_buckets(self, event: HistoryBaseEntry) -> Sequence[Bucket]: ...
+
+        def _event_buckets(
+                self,
+                event: HistoryBaseEntry,
+                treat_eth2_as_eth: bool,
+        ) -> Sequence[tuple[Bucket, EventDirection]]: ...
 
         def reserve_lot_order(self, event: HistoryBaseEntry) -> int: ...
 
@@ -393,6 +398,7 @@ def _build_validated_match(
         endpoints: Mapping[int, HistoryBaseEntry],
         treat_eth2_as_eth: bool,
         collection_cache: dict[str, tuple[Asset, ...]],
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> AssetMovementMatch | None:
     """Validate one connected component and build its `AssetMovementMatch`, or None if invalid."""
     out_entries: list[tuple[int, FVal, Asset]] = []
@@ -416,6 +422,7 @@ def _build_validated_match(
         bucket_directions = Bucket.from_event(
             event=endpoint,
             treat_eth2_as_eth=treat_eth2_as_eth,
+            single_exchange_labels=single_exchange_labels,
         )
         if len(bucket_directions) != 1 or bucket_directions[0][1] != direction:
             return None
@@ -542,6 +549,7 @@ def load_asset_movement_matches(
         database: DBHandler,
         cursor: DBCursor,
         treat_eth2_as_eth: bool,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> AssetMovementMatches:
     """Load validated ASSET_MOVEMENT_MATCH links grouped by connected component.
 
@@ -607,6 +615,7 @@ def load_asset_movement_matches(
             endpoints=endpoints,
             treat_eth2_as_eth=treat_eth2_as_eth,
             collection_cache=collection_cache,
+            single_exchange_labels=single_exchange_labels,
         )) is None:
             continue
         unique.append(match)
@@ -653,6 +662,7 @@ def get_or_load_asset_movement_matches(
         tracked_eth_accounts: set[str],
         ignored_asset_ids: set[str],
         collections_revision: str | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> tuple[AssetMovementMatches, str]:
     """Load validated matches, reusing the cached result across passes when unchanged.
 
@@ -685,6 +695,7 @@ def get_or_load_asset_movement_matches(
         ignored_actions,
         links_fingerprint,
         collections_revision,
+        tuple(sorted(single_exchange_labels.items())) if single_exchange_labels else (),
     )
     with _MATCH_CACHE_LOCK:
         if (cached := _MATCH_CACHE.get(database.conn)) is not None and cached.cache_key == cache_key:  # noqa: E501
@@ -694,6 +705,7 @@ def get_or_load_asset_movement_matches(
         database=database,
         cursor=cursor,
         treat_eth2_as_eth=treat_eth2_as_eth,
+        single_exchange_labels=single_exchange_labels,
     )
     serialized_snapshot = matches.serialized_snapshot()
     with _MATCH_CACHE_LOCK:
@@ -1084,7 +1096,7 @@ class MatchedTransferState:
             if treatment != TxAccountingTreatment.BASIS_TRANSFER:
                 for fee in swap_fee_events:
                     touched_buckets.update(
-                        bucket for bucket, _dir in event_buckets(fee, treat_eth2_as_eth)
+                        bucket for bucket, _dir in self._host._event_buckets(fee, treat_eth2_as_eth)  # noqa: E501
                     )
 
         blocking_keys = set(self._deferred_group_ids.pop(event.identifier, ()))

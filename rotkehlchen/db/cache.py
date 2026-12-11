@@ -92,6 +92,10 @@ class DBCacheStatic(Enum):
     COST_BASIS_COLLECTIONS_REVISION: Final = 'cost_basis_collections_revision'
     # The `COST_BASIS_CALCULATION_VERSION` that the materialized cost basis was computed with
     COST_BASIS_CALCULATION_VERSION: Final = 'cost_basis_calculation_version'
+    # Serialized `single_exchange_labels` map used during the last cost basis pass.
+    # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
+    # stay equivalent to a cold rebuild.
+    COST_BASIS_SINGLE_EXCHANGE_LABELS: Final = 'cost_basis_single_exchange_labels'
     # The id of the last manual historical price change, recorded in the global DB, that
     # this profile's cost basis was invalidated for
     LAST_MANUAL_PRICE_CHANGE_ID: Final = 'last_manual_price_change_id'

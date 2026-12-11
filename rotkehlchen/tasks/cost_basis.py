@@ -81,6 +81,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
+from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import (
@@ -121,6 +122,7 @@ from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
     Bucket,
     _get_wallet_protocol,
+    get_single_exchange_labels,
     process_historical_balances,
     resolve_bucket_asset_ids,
 )
@@ -239,6 +241,7 @@ def _event_issue_bucket(
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> Bucket:
     """Resolve the primary bucket under which a data issue for `event` is filed."""
     if not is_fiat_asset(event.asset, fiat_asset_ids):
@@ -248,12 +251,20 @@ def _event_issue_bucket(
             swapped_asset_ids=swapped_asset_ids,
             fiat_asset_ids=fiat_asset_ids,
             bucket_cache=bucket_cache,
+            single_exchange_labels=single_exchange_labels,
         )
         if len(buckets) > 0:
             return buckets[0][0]
+    location_label = event.location_label
+    if (
+        location_label is None and
+        single_exchange_labels is not None and
+        event.location in ALL_SUPPORTED_EXCHANGES
+    ):
+        location_label = single_exchange_labels.get(event.location)
     return Bucket(
         location=event.location,
-        location_label=event.location_label,
+        location_label=location_label,
         protocol=_get_wallet_protocol(event),
         asset=event.asset.identifier,
     )
@@ -273,6 +284,7 @@ def _build_incomplete_swap_candidate(
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> _IncompleteSwapCandidate | None:
     """Build the canonical `INCOMPLETE_SWAP` issue candidate for a swap slice."""
     candidates = present_legs if len(present_legs) > 0 else group_events
@@ -289,6 +301,7 @@ def _build_incomplete_swap_candidate(
         swapped_asset_ids=swapped_asset_ids,
         fiat_asset_ids=fiat_asset_ids,
         bucket_cache=bucket_cache,
+        single_exchange_labels=single_exchange_labels,
     )
     sorted_legs = sorted(
         (ev for ev in present_legs if ev.identifier is not None),
@@ -374,6 +387,7 @@ class _CostBasisPass:
         self._swapped_asset_ids: Mapping[str, str] | None = None
         self._fiat_asset_ids: Mapping[str, bool] | None = None
         self._bucket_cache: EventBucketsCache | None = None
+        self._single_exchange_labels: Mapping[str, str] | None = None
         self.eth2 = Eth2StakingCostBasis(host=self, validator_types=validator_types)
         self.matched_transfers = MatchedTransferState(
             host=self,
@@ -385,11 +399,13 @@ class _CostBasisPass:
             swapped_asset_ids: Mapping[str, str] | None,
             fiat_asset_ids: Mapping[str, bool] | None,
             bucket_cache: EventBucketsCache | None,
+            single_exchange_labels: Mapping[str, str] | None = None,
     ) -> None:
         """Attach pre-resolved asset maps and per-event bucket cache for this pass."""
         self._swapped_asset_ids = swapped_asset_ids
         self._fiat_asset_ids = fiat_asset_ids
         self._bucket_cache = bucket_cache
+        self._single_exchange_labels = single_exchange_labels
 
     def _is_fiat(self, asset: Asset) -> bool:
         return is_fiat_asset(asset, self._fiat_asset_ids)
@@ -405,6 +421,7 @@ class _CostBasisPass:
             swapped_asset_ids=self._swapped_asset_ids,
             fiat_asset_ids=self._fiat_asset_ids,
             bucket_cache=self._bucket_cache,
+            single_exchange_labels=self._single_exchange_labels,
         )
 
     def is_event_suppressed(self, event_id: int) -> bool:
@@ -2023,6 +2040,7 @@ def _partition_group_slices(
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> tuple[
     list[list[HistoryBaseEntry]],
     list[list[HistoryBaseEntry]],
@@ -2044,6 +2062,7 @@ def _partition_group_slices(
             swapped_asset_ids=swapped_asset_ids,
             fiat_asset_ids=fiat_asset_ids,
             bucket_cache=bucket_cache,
+            single_exchange_labels=single_exchange_labels,
         )
         if total > 1 else None
     )
@@ -2073,6 +2092,7 @@ def _partition_group_slices(
                 swapped_asset_ids=swapped_asset_ids,
                 fiat_asset_ids=fiat_asset_ids,
                 bucket_cache=bucket_cache,
+                single_exchange_labels=single_exchange_labels,
             )
             next_idx = lookahead.pair_idx
             next_ev = lookahead.pair_event
@@ -2087,6 +2107,7 @@ def _partition_group_slices(
                         swapped_asset_ids=swapped_asset_ids,
                         fiat_asset_ids=fiat_asset_ids,
                         bucket_cache=bucket_cache,
+                        single_exchange_labels=single_exchange_labels,
                     ),
                     next_buckets=event_buckets(
                         next_ev,
@@ -2094,6 +2115,7 @@ def _partition_group_slices(
                         swapped_asset_ids=swapped_asset_ids,
                         fiat_asset_ids=fiat_asset_ids,
                         bucket_cache=bucket_cache,
+                        single_exchange_labels=single_exchange_labels,
                     ),
                     fiat_asset_ids=fiat_asset_ids,
                 )
@@ -2156,6 +2178,7 @@ def _handle_ignored_swap_slice(
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> bool:
     """Detect ignored-asset INCOMPLETE_SWAP issues; return True if any leg was ignored."""
     ignored_legs = [ev for ev in slice_events if ev.asset.identifier in ignored_asset_ids]
@@ -2175,6 +2198,7 @@ def _handle_ignored_swap_slice(
         swapped_asset_ids=swapped_asset_ids,
         fiat_asset_ids=fiat_asset_ids,
         bucket_cache=bucket_cache,
+        single_exchange_labels=single_exchange_labels,
     )
     slice_is_stale = (
         cost_basis_pass.from_ts is None or
@@ -2212,6 +2236,7 @@ def _detect_incomplete_swaps(
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> set[int]:
     """Record INCOMPLETE_SWAP data issues and return active leg IDs confirmed as standalone."""
     groups: dict[str, list[HistoryBaseEntry]] = {}
@@ -2229,6 +2254,7 @@ def _detect_incomplete_swaps(
                 swapped_asset_ids=swapped_asset_ids,
                 fiat_asset_ids=fiat_asset_ids,
                 bucket_cache=bucket_cache,
+                single_exchange_labels=single_exchange_labels,
             )
         )
         for slice_events in swap_slices:
@@ -2242,6 +2268,7 @@ def _detect_incomplete_swaps(
                 swapped_asset_ids=swapped_asset_ids,
                 fiat_asset_ids=fiat_asset_ids,
                 bucket_cache=bucket_cache,
+                single_exchange_labels=single_exchange_labels,
             )
 
         if len(unpaired_swap_slice) > 0 and not _handle_ignored_swap_slice(
@@ -2254,6 +2281,7 @@ def _detect_incomplete_swaps(
             swapped_asset_ids=swapped_asset_ids,
             fiat_asset_ids=fiat_asset_ids,
             bucket_cache=bucket_cache,
+            single_exchange_labels=single_exchange_labels,
         ):
             slice_is_stale = (
                 cost_basis_pass.from_ts is None or
@@ -2268,6 +2296,7 @@ def _detect_incomplete_swaps(
                 swapped_asset_ids=swapped_asset_ids,
                 fiat_asset_ids=fiat_asset_ids,
                 bucket_cache=bucket_cache,
+                single_exchange_labels=single_exchange_labels,
             )) is not None:
                 anchor_bucket, ts_start, ts_end, payload = candidate
                 cost_basis_pass.record_issue(
@@ -2396,6 +2425,7 @@ def _finalize_processing(
         database: DBHandler,
         modification_ts_at_start: int | None,
         interrupted: _CostBasisInterruption | None = None,
+        serialized_single_exchange_labels: str | None = None,
 ) -> None:
     """Record the pass, and clear or advance the stale marker if nothing changed while it ran.
 
@@ -2413,6 +2443,12 @@ def _finalize_processing(
             name=DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS,
             value=now,
         )
+        if interrupted is None and serialized_single_exchange_labels is not None:
+            database.set_static_cache(
+                write_cursor=write_cursor,
+                name=DBCacheStatic.COST_BASIS_SINGLE_EXCHANGE_LABELS,
+                value=serialized_single_exchange_labels,
+            )
         existing_stalled_since = (
             database.get_static_cache(
                 cursor=write_cursor,
@@ -2610,6 +2646,16 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         ignored_action_ids = database.get_ignored_action_ids(cursor)
         standalone_resolutions = _load_standalone_swap_resolutions(cursor)
         tracked_eth_accounts: set[str] = set(database.get_blockchain_accounts(cursor).eth)
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
+        serialized_single_exchange_labels = json.dumps(sorted(single_exchange_labels.items()))
+        previous_single_exchange_labels = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_SINGLE_EXCHANGE_LABELS,
+        )
+        single_exchange_labels_changed = (
+            previous_single_exchange_labels != serialized_single_exchange_labels and
+            (previous_single_exchange_labels is not None or len(single_exchange_labels) > 0)
+        )
         asset_movement_matches, serialized_match_snapshot = get_or_load_asset_movement_matches(
             database=database,
             cursor=cursor,
@@ -2617,6 +2663,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             tracked_eth_accounts=tracked_eth_accounts,
             ignored_asset_ids=ignored_asset_ids,
             collections_revision=collections_revision,
+            single_exchange_labels=single_exchange_labels,
         )
         raw_snapshot = database.get_static_cache(
             cursor=cursor,
@@ -2637,6 +2684,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         )
         if (
             unprocessed_from_ts > 0 and
+            not single_exchange_labels_changed and
             cursor.execute('SELECT 1 FROM event_cost_basis LIMIT 1').fetchone() is not None and
             cursor.execute(
                 'SELECT 1 FROM event_cost_basis WHERE method != ? LIMIT 1',
@@ -2793,6 +2841,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         swapped_asset_ids=swapped_asset_ids,
         fiat_asset_ids=fiat_asset_ids,
         bucket_cache=bucket_cache,
+        single_exchange_labels=single_exchange_labels,
     )
     cost_basis_pass._confirmed_standalone_ids = _detect_incomplete_swaps(
         events=events,
@@ -2804,6 +2853,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         swapped_asset_ids=swapped_asset_ids,
         fiat_asset_ids=fiat_asset_ids,
         bucket_cache=bucket_cache,
+        single_exchange_labels=single_exchange_labels,
     )
 
     cost_basis_pass.matched_transfers.index_events(events)
@@ -2825,6 +2875,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             swapped_asset_ids=swapped_asset_ids,
             fiat_asset_ids=fiat_asset_ids,
             bucket_cache=bucket_cache,
+            single_exchange_labels=single_exchange_labels,
         )
         if total_events != 0 else None
     )
@@ -2852,6 +2903,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 swapped_asset_ids=swapped_asset_ids,
                 fiat_asset_ids=fiat_asset_ids,
                 bucket_cache=bucket_cache,
+                single_exchange_labels=single_exchange_labels,
             )
             try:
                 cost_basis_pass.apply(
@@ -2998,6 +3050,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 None if modification_ts_at_start is None else int(modification_ts_at_start)
             ),
             interrupted=interrupted,
+            serialized_single_exchange_labels=serialized_single_exchange_labels,
         )
         record_failure = False
     except TaskCancelledError:

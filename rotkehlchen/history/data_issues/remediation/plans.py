@@ -66,12 +66,16 @@ from rotkehlchen.tasks.bridges import (
 )
 from rotkehlchen.tasks.data_issues import preview_transaction
 from rotkehlchen.tasks.events import get_already_matched_event_ids
-from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
+from rotkehlchen.tasks.historical_balances import (
+    Bucket,
+    get_single_exchange_labels,
+    process_historical_balances,
+)
 from rotkehlchen.types import EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE, ChainID, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.db.dbhandler import DBHandler
@@ -151,10 +155,18 @@ def _content_digest(events: Sequence[HistoryBaseEntry]) -> str:
     ))
 
 
-def _net_effects(events: Sequence[HistoryBaseEntry], treat_eth2_as_eth: bool) -> dict[Bucket, FVal]:  # noqa: E501
+def _net_effects(
+        events: Sequence[HistoryBaseEntry],
+        treat_eth2_as_eth: bool,
+        single_exchange_labels: Mapping[str, str] | None = None,
+) -> dict[Bucket, FVal]:
     net: dict[Bucket, FVal] = defaultdict(lambda: ZERO)
     for event in events:
-        for bucket, direction in Bucket.from_event(event, treat_eth2_as_eth=treat_eth2_as_eth):
+        for bucket, direction in Bucket.from_event(
+            event=event,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            single_exchange_labels=single_exchange_labels,
+        ):
             net[bucket] += event.amount if direction == EventDirection.IN else -event.amount
     return net
 
@@ -163,10 +175,11 @@ def _effect_diff(
         before: Sequence[HistoryBaseEntry],
         after: Sequence[HistoryBaseEntry],
         treat_eth2_as_eth: bool,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """The exact change of each bucket's net effect between two versions of the events."""
-    before_net = _net_effects(before, treat_eth2_as_eth)
-    after_net = _net_effects(after, treat_eth2_as_eth)
+    before_net = _net_effects(before, treat_eth2_as_eth, single_exchange_labels)
+    after_net = _net_effects(after, treat_eth2_as_eth, single_exchange_labels)
     return [{
         'bucket': serialize_bucket(bucket),
         'current_net': str(current := before_net.get(bucket, ZERO)),
@@ -542,13 +555,15 @@ def preview_bridge_link(
         )
 
     treat_eth2_as_eth = settings.treat_eth2_as_eth
+    with database.conn.read_ctx() as cursor:
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
     rewritten = {event.identifier: event for event in apply_bridge_match_to_events(
         bridge_event=copy.deepcopy(bridge_event),
         matched_event=copy.deepcopy(matched_event),
     )}
     before = (bridge_event, matched_event)
     after = [rewritten[event.identifier] for event in before]  # proposed in the current order
-    diff = _effect_diff(before, after, treat_eth2_as_eth)
+    diff = _effect_diff(before, after, treat_eth2_as_eth, single_exchange_labels)
     item = {
         'bridge_event_identifier': bridge_event_identifier,
         'matched_event_identifier': matched_event_identifier,
@@ -557,11 +572,19 @@ def preview_bridge_link(
         'timestamp_ms': min(bridge_event.timestamp, matched_event.timestamp),
         'saved_digest': _saved_digest(list(before), mapping_states),
         'current_events': [
-            serialize_event_summary(event) | serialize_effects(event, treat_eth2_as_eth)
+            serialize_event_summary(event) | serialize_effects(
+                event=event,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                single_exchange_labels=single_exchange_labels,
+            )
             for event in before
         ],
         'proposed_events': [
-            _event_content(event) | serialize_effects(event, treat_eth2_as_eth)
+            _event_content(event) | serialize_effects(
+                event=event,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                single_exchange_labels=single_exchange_labels,
+            )
             for event in after
         ],
         'bucket_effect_diff': diff,

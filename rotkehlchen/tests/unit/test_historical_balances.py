@@ -1131,6 +1131,96 @@ def test_single_exchange_null_location_label_merges_into_single_bucket(
     assert trace['summary']['stored_balance_mismatches'] == 0
     assert trace['summary']['effects_total'] == 2
 
+    # Cross-surface parity: process_cost_basis must also merge the NULL-labeled swap into 'Bybit 1'
+    from rotkehlchen.tasks.cost_basis import process_cost_basis
+    from rotkehlchen.types import Price
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as ph_mock:
+        ph_mock.return_value.query_historical_price.return_value = Price(FVal('1'))
+        process_cost_basis(database, messages_aggregator)
+
+    missing_cb_issues = [
+        issue for issue in DataIssuesManager(database).list_issues()
+        if issue.kind == IssueKind.MISSING_COST_BASIS
+    ]
+    assert missing_cb_issues == []
+    with database.conn.read_ctx() as cursor:
+        cb_labels = [
+            row[0] for row in cursor.execute(
+                'SELECT location_label FROM event_cost_basis WHERE location = ?',
+                (LOCATION_BYBIT,),
+            )
+        ]
+    assert cb_labels == ['Bybit 1', 'Bybit 1', 'Bybit 1']
+
+
+def test_exchange_credential_change_marks_stale_and_rebuilds_null_label_buckets(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Adding or removing an exchange credential marks balances and cost basis stale and
+    rebuilds previously merged NULL-labeled exchange buckets without any new history events.
+    """
+    from rotkehlchen.types import ApiKey, ApiSecret
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000000000),
+                    asset=A_USDC,
+                    amount=FVal('100'),
+                    unique_id='bybit-cred-dep-1',
+                    location_label='Bybit 1',
+                ),
+                SwapEvent(
+                    group_identifier='bybit-cred-trade-1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1700001000000),
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_USDC,
+                    amount=FVal('10'),
+                    location_label=None,
+                ),
+            ],
+        )
+
+    process_historical_balances(database, messages_aggregator)
+    assert DataIssuesManager(database).list_issues() == []
+
+    # Connecting a second Bybit account changes single_exchange_labels without adding events
+    conn_id = database.add_exchange(
+        name='Bybit 2',
+        connector=LOCATION_BYBIT,
+        api_key=ApiKey('test-key'),
+        api_secret=ApiSecret(b'test-secret'),
+    )
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == '0'
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == '0'
+
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700001000000))
+    issues = DataIssuesManager(database).list_issues()
+    assert len(issues) == 1
+    assert issues[0].kind == IssueKind.NEGATIVE_BALANCE
+    assert issues[0].location == LOCATION_BYBIT
+    assert issues[0].location_label == ''
+
+    # Removing the second Bybit account marks stale and restores the merged single bucket
+    with database.user_write() as write_cursor:
+        database.remove_exchange(write_cursor=write_cursor, identifier=conn_id)
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == '0'
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == '0'
+
+    process_historical_balances(database, messages_aggregator, from_ts=TimestampMS(1700001000000))
+    assert [
+        issue for issue in DataIssuesManager(database).list_issues()
+        if issue.state != IssueState.RESOLVED
+    ] == []
+
 
 def test_single_exchange_null_location_label_incremental_matches_cold_rebuild(
         database: DBHandler,
