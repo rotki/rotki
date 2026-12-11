@@ -33,7 +33,7 @@ from rotkehlchen.constants.timing import (
     TOKEN_DETAILS_RETRY,
 )
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
-from rotkehlchen.db.calendar import CalendarEntry, CalendarFilterQuery, DBCalendar
+from rotkehlchen.db.calendar import CalendarEntry
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EvmTransactionsFilterQuery
 from rotkehlchen.db.settings import CachedSettings
@@ -1441,15 +1441,9 @@ class TaskManager:
     def _sync_google_calendar_task(self) -> None:
         """Background task to sync calendar events to Google Calendar."""
         google_calendar = GoogleCalendarAPI(self.database)
-        db_calendar = DBCalendar(self.database)
 
-        # Get all calendar entries with their persistent sync IDs in a single DB snapshot
-        calendar_entries = db_calendar.query_calendar_entries_with_sync_ids(
-            CalendarFilterQuery.make(),
-        )
-
-        # Sync to Google Calendar
-        result = google_calendar.sync_events(calendar_entries)
+        # Sync to Google Calendar (reads fresh DB snapshot under the profile lock)
+        result = google_calendar.sync_events()
         log.debug(f'Google Calendar sync completed: {result}')
 
     def _maybe_query_graph_delegated_tokens(self) -> list[Task] | None:

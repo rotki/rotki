@@ -1,4 +1,9 @@
-import type { GoogleCalendarAuthResult, GoogleCalendarStatus, GoogleCalendarSyncResult } from '@/modules/settings/types/google-calendar';
+import type {
+  GoogleCalendarAuthResult,
+  GoogleCalendarStatus,
+  GoogleCalendarSyncOptions,
+  GoogleCalendarSyncResult,
+} from '@/modules/settings/types/google-calendar';
 import { Severity } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +17,7 @@ vi.mock('@/modules/core/notifications/use-notification-dispatcher', () => ({
 const completeOAuth = vi.fn<(accessToken: string, refreshToken: string) => Promise<GoogleCalendarAuthResult>>();
 const disconnectApi = vi.fn<() => Promise<{ success: boolean }>>();
 const getStatus = vi.fn<() => Promise<GoogleCalendarStatus>>();
-const syncCalendar = vi.fn<() => Promise<GoogleCalendarSyncResult>>();
+const syncCalendar = vi.fn<(options?: GoogleCalendarSyncOptions) => Promise<GoogleCalendarSyncResult>>();
 
 const calendarApi = { completeOAuth, disconnect: disconnectApi, getStatus, syncCalendar };
 
@@ -245,6 +250,131 @@ describe('useGoogleCalendarIntegration', () => {
       expect(get(calendar.failure)).toBe('sync broke');
       expect(notify).not.toHaveBeenCalled();
       expect(get(calendar.isSyncing)).toBe(false);
+    });
+
+    it('should surface unresolved legacy matches instead of claiming sync completed', async () => {
+      syncCalendar.mockResolvedValue({
+        calendarId: 'rotki_cal',
+        eventsCreated: 0,
+        eventsProcessed: 1,
+        eventsUpdated: 0,
+        unresolvedLegacyEvents: [{
+          candidates: [{
+            description: 'Old notes',
+            googleEventId: 'legacy_g_1',
+            location: null,
+            start: '2026-04-15T12:00:00+00:00',
+            summary: 'ENS Renewal',
+          }],
+          entryDescription: 'Local notes',
+          entryName: 'ENS Renewal',
+          start: '2026-04-15T12:00:00+00:00',
+          syncId: 'sync_1',
+        }],
+      });
+
+      await calendar.sync();
+
+      expect(get(calendar.unresolvedLegacyEvents)).toHaveLength(1);
+      expect(notify).toHaveBeenCalledWith(expect.objectContaining({
+        message: expect.stringContaining('external_services.google_calendar.legacy_matches_pending'),
+        severity: Severity.WARNING,
+      }));
+    });
+
+    it('should send calendarId and adoptedEventIds when confirming a legacy match', async () => {
+      syncCalendar
+        .mockResolvedValueOnce({
+          calendarId: 'rotki_cal',
+          eventsCreated: 0,
+          eventsProcessed: 1,
+          eventsUpdated: 0,
+          unresolvedLegacyEvents: [{
+            candidates: [{
+              description: '',
+              googleEventId: 'legacy_g_1',
+              location: null,
+              start: '2026-04-15T12:00:00+00:00',
+              summary: 'ENS Renewal',
+            }],
+            entryDescription: '',
+            entryName: 'ENS Renewal',
+            start: '2026-04-15T12:00:00+00:00',
+            syncId: 'sync_1',
+          }],
+        })
+        .mockResolvedValueOnce({
+          calendarId: 'rotki_cal',
+          eventsCreated: 0,
+          eventsProcessed: 1,
+          eventsUpdated: 1,
+        });
+
+      await calendar.sync();
+      await calendar.adoptLegacyEvent('sync_1', 'legacy_g_1');
+
+      expect(syncCalendar).toHaveBeenLastCalledWith({
+        adoptedEventIds: { sync_1: 'legacy_g_1' },
+        calendarId: 'rotki_cal',
+      });
+      expect(get(calendar.unresolvedLegacyEvents)).toEqual([]);
+      expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({
+        message: expect.stringContaining('external_services.google_calendar.sync_complete'),
+        severity: Severity.INFO,
+      }));
+    });
+
+    it('should send calendarId and dismissedSyncIds when dismissing a legacy match', async () => {
+      syncCalendar
+        .mockResolvedValueOnce({
+          calendarId: 'rotki_cal',
+          eventsCreated: 0,
+          eventsProcessed: 1,
+          eventsUpdated: 0,
+          unresolvedLegacyEvents: [{
+            candidates: [{
+              description: '',
+              googleEventId: 'manual_g_1',
+              location: null,
+              start: '2026-04-15T12:00:00+00:00',
+              summary: 'Standup',
+            }],
+            entryDescription: '',
+            entryName: 'Standup',
+            start: '2026-04-15T12:00:00+00:00',
+            syncId: 'sync_2',
+          }],
+        })
+        .mockResolvedValueOnce({
+          calendarId: 'rotki_cal',
+          eventsCreated: 1,
+          eventsProcessed: 1,
+          eventsUpdated: 0,
+        });
+
+      await calendar.sync();
+      await calendar.dismissLegacyEvent('sync_2');
+
+      expect(syncCalendar).toHaveBeenLastCalledWith({
+        calendarId: 'rotki_cal',
+        dismissedSyncIds: ['sync_2'],
+      });
+      expect(get(calendar.unresolvedLegacyEvents)).toEqual([]);
+    });
+
+    it('should surface per-event sync errors returned in the sync result', async () => {
+      syncCalendar.mockResolvedValue({
+        calendarId: 'rotki_cal',
+        errors: ['Confirmed Google Calendar event "bad" is no longer a valid match'],
+        eventsCreated: 0,
+        eventsProcessed: 1,
+        eventsUpdated: 0,
+      });
+
+      await calendar.sync();
+
+      expect(get(calendar.failure)).toBe('Confirmed Google Calendar event "bad" is no longer a valid match');
+      expect(notify).not.toHaveBeenCalled();
     });
   });
 

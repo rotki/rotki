@@ -416,6 +416,45 @@ class DBCalendar:
                     results.append((entry, sync_id))
         return results
 
+    def revalidate_entries_with_sync_ids(
+            self,
+            entries: Sequence[tuple[CalendarEntry, str]],
+    ) -> list[tuple[CalendarEntry, str]]:
+        """Revalidate pre-loaded ``(entry, sync_id)`` pairs against the current DB state.
+
+        Replaces each entry with the latest DB row for its ``sync_id`` and omits rows
+        deleted since the snapshot was taken. Synthetic pairs passed against an empty
+        ``calendar`` table or with ``identifier <= 0`` are kept unchanged.
+        """
+        sync_ids = list(dict.fromkeys(
+            sync_id for entry, sync_id in entries if entry.identifier > 0 and sync_id
+        ))
+        if len(sync_ids) == 0:
+            return list(entries)
+
+        batch_size = 500
+        rows_by_sync_id: dict[str, CalendarEntry] = {}
+        with self.db.conn.read_ctx() as cursor:
+            for offset in range(0, len(sync_ids), batch_size):
+                batch = sync_ids[offset:offset + batch_size]
+                placeholders = ','.join('?' * len(batch))
+                for row in cursor.execute(
+                    'SELECT identifier, name, description, counterparty, timestamp, address, '
+                    'blockchain, color, auto_delete, sync_id FROM calendar '
+                    f'WHERE sync_id IN ({placeholders})',
+                    batch,
+                ):
+                    if isinstance(row_sync_id := row[9], str) and row_sync_id:
+                        rows_by_sync_id[row_sync_id] = CalendarEntry.deserialize_from_db(row[:9])
+
+        revalidated: list[tuple[CalendarEntry, str]] = []
+        for entry, sync_id in entries:
+            if entry.identifier <= 0:
+                revalidated.append((entry, sync_id))
+            elif (current_entry := rows_by_sync_id.get(sync_id)) is not None:
+                revalidated.append((current_entry, sync_id))
+        return revalidated
+
     def resolve_entries_with_sync_ids(
             self,
             entries: Sequence[CalendarEntry],

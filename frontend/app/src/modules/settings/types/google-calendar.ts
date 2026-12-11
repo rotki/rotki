@@ -15,14 +15,40 @@ export const GoogleCalendarAuthResultSchema = z.object({
 
 export type GoogleCalendarAuthResult = z.infer<typeof GoogleCalendarAuthResultSchema>;
 
+const GoogleCalendarLegacyCandidateSchema = z.object({
+  googleEventId: z.string(),
+  summary: z.string(),
+  description: z.string(),
+  start: z.string(),
+  location: z.string().nullish(),
+});
+
+const GoogleCalendarUnresolvedLegacyEventSchema = z.object({
+  entryName: z.string(),
+  entryDescription: z.string().default(''),
+  syncId: z.string(),
+  start: z.string(),
+  candidates: z.array(GoogleCalendarLegacyCandidateSchema),
+});
+
+export type GoogleCalendarUnresolvedLegacyEvent = z.infer<typeof GoogleCalendarUnresolvedLegacyEventSchema>;
+
 export const GoogleCalendarSyncResultSchema = z.object({
   calendarId: z.string(),
   eventsProcessed: z.number(),
   eventsCreated: z.number(),
   eventsUpdated: z.number(),
+  errors: z.array(z.string()).optional(),
+  unresolvedLegacyEvents: z.array(GoogleCalendarUnresolvedLegacyEventSchema).optional(),
 });
 
 export type GoogleCalendarSyncResult = z.infer<typeof GoogleCalendarSyncResultSchema>;
+
+export interface GoogleCalendarSyncOptions {
+  calendarId?: string;
+  adoptedEventIds?: Record<string, string>;
+  dismissedSyncIds?: string[];
+}
 
 export const GoogleCalendarDisconnectResultSchema = z.object({
   success: z.boolean(),
