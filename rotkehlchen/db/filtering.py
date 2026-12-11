@@ -1275,43 +1275,44 @@ class HistoryEventFilterQuery(HistoryBaseEntryFilterQuery):
         return HISTORY_BASE_ENTRY_FIELDS
 
 
-class HistoryEventWithLocationAddressFilterQuery(HistoryEventFilterQuery):
-    """HistoryEventFilterQuery variant that also matches ``chain_events_info.address`` when
-    filtering by EVM or Solana ``location_labels``.
+def make_location_label_with_chain_address_filter(labels: list[str]) -> DBFilter:
+    """Build a filter matching ``location_label``, plus ``chain_events_info.address`` for any
+    EVM or Solana address in ``labels``.
 
     Used by the history events API so filtering by a chain address returns both on-chain events
     (matching either ``location_label`` or ``chain_events_info.address``) and non-chain events
     whose ``location_label`` is that address (such as Hyperliquid Core events), without altering
     strict ``location_label`` semantics for internal ``HistoryEventFilterQuery`` callers.
     """
+    chain_addresses = [
+        label for label in labels
+        if isinstance(label, str) and (
+            is_checksum_address(label) or is_valid_solana_address(label)
+        )
+    ]
+    if len(chain_addresses) == 0:
+        return DBMultiStringFilter(
+            and_op=True,
+            column='location_label',
+            values=labels,
+            operator='IN',
+        )
 
-    @staticmethod
-    def match_location_label(filters: list[DBFilter], labels: list[str]) -> None:
-        chain_addresses = [
-            label for label in labels
-            if isinstance(label, str) and (
-                is_checksum_address(label) or is_valid_solana_address(label)
-            )
-        ]
-        if len(chain_addresses) == 0:
-            HistoryBaseEntryFilterQuery.match_location_label(filters=filters, labels=labels)
-            return
-
-        filters.append(DBNestedFilter(
-            and_op=False,
-            filters=[
-                DBMultiStringFilter(
-                    and_op=True,
-                    column='location_label',
-                    values=labels,
-                    operator='IN',
-                ),
-                DBChainEventAddressExistsFilter(
-                    and_op=True,
-                    addresses=chain_addresses,
-                ),
-            ],
-        ))
+    return DBNestedFilter(
+        and_op=False,
+        filters=[
+            DBMultiStringFilter(
+                and_op=True,
+                column='location_label',
+                values=labels,
+                operator='IN',
+            ),
+            DBChainEventAddressExistsFilter(
+                and_op=True,
+                addresses=chain_addresses,
+            ),
+        ],
+    )
 
 
 class AssetMovementMatchFilterQuery(HistoryEventFilterQuery):

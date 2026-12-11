@@ -86,7 +86,6 @@ from rotkehlchen.db.filtering import (
     HistoricalBalancesFilterQuery,
     HistoryEventFilterQuery,
     HistoryEventWithCounterpartyFilterQuery,
-    HistoryEventWithLocationAddressFilterQuery,
     HistoryEventWithTxRefFilterQuery,
     InternalTxConflictsFilterQuery,
     NFTFilterQuery,
@@ -95,6 +94,7 @@ from rotkehlchen.db.filtering import (
     SolanaEventFilterQuery,
     UserNotesFilterQuery,
     is_valid_order_by_attribute,
+    make_location_label_with_chain_address_filter,
 )
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.db.utils import DBAssetBalance, LocationData, get_query_chunks
@@ -920,8 +920,11 @@ class HistoryEventFilterSchema(
                 **common_arguments,
                 validator_indices=data['validator_indices'],
             )
+        elif location_labels is not None:
+            filter_query = HistoryEventFilterQuery.make(**(common_arguments | {'location_labels': None}))  # noqa: E501
+            filter_query.filters.append(make_location_label_with_chain_address_filter(location_labels))
         else:
-            filter_query = HistoryEventWithLocationAddressFilterQuery.make(**common_arguments)
+            filter_query = HistoryEventFilterQuery.make(**common_arguments)
 
         if self._uses_inclusive_end_second(data):
             filter_query.timestamp_filter.inclusive_end_second = True
