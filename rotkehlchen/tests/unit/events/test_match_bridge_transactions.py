@@ -1558,7 +1558,7 @@ def test_crosscurve_cross_asset_without_to_address_does_not_match_different_wall
         events_db.add_history_events(
             write_cursor=write_cursor,
             history=[
-                EvmEvent(
+                (deposit := EvmEvent(
                     tx_ref=make_evm_tx_hash(),
                     sequence_index=1,
                     timestamp=TimestampMS(1757661563000),
@@ -1570,8 +1570,8 @@ def test_crosscurve_cross_asset_without_to_address_does_not_match_different_wall
                     location_label=sender,
                     counterparty=CPT_CROSSCURVE,
                     extra_data={'bridge': deposit_bridge_data},
-                ),
-                EvmEvent(
+                )),
+                (withdrawal := EvmEvent(
                     tx_ref=make_evm_tx_hash(),
                     sequence_index=2,
                     timestamp=TimestampMS(1757661890000),
@@ -1579,13 +1579,78 @@ def test_crosscurve_cross_asset_without_to_address_does_not_match_different_wall
                     event_type=HistoryEventType.WITHDRAWAL,
                     event_subtype=HistoryEventSubType.BRIDGE,
                     asset=gnosis_eure,
-                    amount=FVal('85'),
+                    # Within 1% amount tolerance of 100 so only the cross-asset/wallet guard
+                    # rejects the pair (not AMOUNT_MISMATCH).
+                    amount=FVal('99.5'),
                     location_label=other_wallet,
                     counterparty=CPT_CROSSCURVE,
                     extra_data={'bridge': {'to_chain': 100, 'to_address': other_wallet}},
-                ),
+                )),
             ],
         )
+
+    deposit_id = _event_id(database, deposit)
+    withdrawal_id = _event_id(database, withdrawal)
+    for anchor_id in (deposit_id, withdrawal_id):
+        explanation = explain_bridge_match(database, anchor_id)
+        assert explanation is not None
+        assert explanation['conclusion'] == 'zero_eligible_candidates'
+        assert explanation['candidates'] == []
+
+    match_bridge_transactions(database=database)
+    assert _get_bridge_links(database) == set()
+
+
+def test_crosscurve_same_asset_enforces_amount_tolerance(database: DBHandler) -> None:
+    """Same-asset CrossCurve bridges must still enforce amount tolerance so unrelated
+    transfers in the same asset collection do not link with a fabricated fee."""
+    events_db = DBHistoryEvents(database)
+    user_address = make_evm_address()
+    op_usdc = Asset('eip155:10/erc20:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85')
+    gnosis_usdc = Asset('eip155:100/erc20:0xDDAfbb505ad214D7b80b1f830fcCc89B60fb7A83')
+    with database.conn.write_ctx() as write_cursor:
+        events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                (deposit := EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=1,
+                    timestamp=TimestampMS(1757661563000),
+                    location=LOCATION_OPTIMISM,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.BRIDGE,
+                    asset=op_usdc,
+                    amount=FVal('1000'),
+                    location_label=user_address,
+                    counterparty=CPT_CROSSCURVE,
+                    extra_data={'bridge': {
+                        'from_chain': 10,
+                        'to_chain': 100,
+                        'from_address': user_address,
+                        'to_address': user_address,
+                    }},
+                )),
+                (withdrawal := EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=2,
+                    timestamp=TimestampMS(1757661890000),
+                    location=LOCATION_GNOSIS,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.BRIDGE,
+                    asset=gnosis_usdc,
+                    amount=FVal('10'),
+                    location_label=user_address,
+                    counterparty=CPT_CROSSCURVE,
+                    extra_data={'bridge': {'to_chain': 100, 'to_address': user_address}},
+                )),
+            ],
+        )
+
+    for anchor in (deposit, withdrawal):
+        explanation = explain_bridge_match(database, _event_id(database, anchor))
+        assert explanation is not None
+        assert explanation['conclusion'] == 'zero_eligible_candidates'
+        assert [x['rejection'] for x in explanation['candidates']] == ['amount_mismatch']
 
     match_bridge_transactions(database=database)
     assert _get_bridge_links(database) == set()

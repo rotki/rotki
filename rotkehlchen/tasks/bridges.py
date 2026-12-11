@@ -432,8 +432,10 @@ def classify_bridge_candidate(
             _get_bridge_target_asset(bridge_event) is not None and
             bridge_event.asset not in assets_in_collection and
             candidate.asset in assets_in_collection
-        ) or
-        can_match_crosscurve_cross_asset(deposit=deposit_side, withdrawal=withdrawal_side)
+        ) or (
+            candidate.asset not in assets_in_collection and
+            can_match_crosscurve_cross_asset(deposit=deposit_side, withdrawal=withdrawal_side)
+        )
     )
     if candidate.identifier in excluded_ids:
         return None, BridgeCandidateRejection.ALREADY_LINKED_OR_IGNORED
@@ -583,6 +585,7 @@ def query_bridge_candidates(
         ),
     )
     if getattr(bridge_event, 'counterparty', None) == CPT_CROSSCURVE:
+        is_withdrawal = _is_bridge_withdrawal(bridge_event)
         seen_ids = {event.identifier for event in possible_matches}
         crosscurve_candidates = events_db.get_history_events_internal(
             cursor=cursor,
@@ -590,7 +593,7 @@ def query_bridge_candidates(
                 from_ts=Timestamp(from_ts_ms // 1000),
                 to_ts=Timestamp((to_ts_ms + 999) // 1000),
                 type_and_subtype_combinations=[(
-                    HistoryEventType.DEPOSIT if _is_bridge_withdrawal(bridge_event) else HistoryEventType.WITHDRAWAL,  # noqa: E501
+                    HistoryEventType.DEPOSIT if is_withdrawal else HistoryEventType.WITHDRAWAL,
                     HistoryEventSubType.BRIDGE,
                 )],
             ),
@@ -600,7 +603,11 @@ def query_bridge_candidates(
             if (
                 getattr(candidate, 'counterparty', None) == CPT_CROSSCURVE and
                 from_ts_ms <= candidate.timestamp <= to_ts_ms and
-                candidate.identifier not in seen_ids
+                candidate.identifier not in seen_ids and
+                can_match_crosscurve_cross_asset(
+                    deposit=candidate if is_withdrawal else bridge_event,
+                    withdrawal=bridge_event if is_withdrawal else candidate,
+                )
             )
         )
     return possible_matches
