@@ -2,7 +2,7 @@ import time
 from contextlib import ExitStack
 from itertools import count
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -39,6 +39,7 @@ from rotkehlchen.db.constants import (
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EvmEventFilterQuery, EvmTransactionsFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.ranges import DBQueryRanges
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
     DataIntegrityError,
@@ -63,10 +64,12 @@ from rotkehlchen.tests.utils.factories import (
     make_evm_tx_hash,
 )
 from rotkehlchen.types import (
+    EVM_TX_RANGE_TYPES,
     ChainID,
     EvmInternalTransaction,
     EvmTransaction,
     EVMTxHash,
+    EvmTxRangeType,
     SupportedBlockchain,
     Timestamp,
     TimestampMS,
@@ -172,7 +175,7 @@ def test_erc20_transfers_range_not_updated_on_remote_error(database: DBHandler, 
                 side_effect=RemoteError('FAIL', cause=FailureCause.NETWORK)),
             )
 
-        assert ethereum_manager.transactions._get_erc20_transfers_for_ranges(
+        assert ethereum_manager.transactions._get_token_transfers_for_ranges(
             address=address,
             start_ts=Timestamp(0),
             end_ts=Timestamp(1762453737),
@@ -625,7 +628,7 @@ def test_cached_transaction_is_mapped_to_discovering_address(
             ),
         ):
             for _ in range(2):
-                ethereum_manager.transactions._query_and_save_erc20_transfers_for_range(
+                ethereum_manager.transactions._query_and_save_token_transfers_for_range(
                     address=second_address,
                     period=TimestampOrBlockRange(
                         range_type='timestamps',
@@ -1104,7 +1107,7 @@ def test_query_and_save_erc20_transfers_returns_only_new_hashes(
             'get_transaction_by_hash',
             side_effect=_mock_get_transaction_by_hash,
     ):
-        queried_hashes = ethereum_manager.transactions._query_and_save_erc20_transfers_for_range(
+        queried_hashes = ethereum_manager.transactions._query_and_save_token_transfers_for_range(
             address=address,
             period=period,
             location_string=location_string,
@@ -1112,6 +1115,111 @@ def test_query_and_save_erc20_transfers_returns_only_new_hashes(
         )
 
     assert queried_hashes == [new_tx.tx_hash]
+
+
+def test_erc721_transfers_have_their_own_range(
+        database: DBHandler,
+        ethereum_manager: EthereumManager,
+) -> None:
+    """ERC721 transfers are listed with tokennfttx and tracked in the nfttxs range only.
+
+    Indexers list ERC721 transfers apart from ERC20 ones, so NFTs arriving in transactions
+    the account did not send were never fetched. Their own range lets accounts whose ERC20
+    transfers are already synced backfill them, and it is cleared with the account's other
+    transaction ranges.
+    """
+    inquirer = (transactions := ethereum_manager.transactions).evm_inquirer
+    address, tx_hash = make_evm_address(), make_evm_tx_hash()
+    actions: list[str] = []
+
+    def get_token_transaction_hashes(
+            account: ChecksumEvmAddress,
+            from_block: int,
+            to_block: int,
+            action: str,
+    ) -> Iterator[list[EVMTxHash]]:
+        actions.append(action)
+        yield [tx_hash]
+
+    with (
+        patch.object(inquirer, '_resolve_timestamp_range', side_effect=lambda from_ts, to_ts, query_end: (from_ts, to_ts, frozenset())),  # noqa: E501
+        patch.object(inquirer, 'get_token_transaction_hashes', side_effect=get_token_transaction_hashes),  # noqa: E501
+        patch.object(transactions, '_batch_ensure_evm_txns_in_db', return_value=({tx_hash: Timestamp(1500)}, [tx_hash])) as ensure_in_db,  # noqa: E501
+    ):
+        assert transactions._get_token_transfers_for_ranges(
+            address=address,
+            start_ts=Timestamp(1000),
+            end_ts=Timestamp(2000),
+            action='tokennfttx',
+        ) == RangeQueryOutcome.QUERIED
+
+    assert actions == ['tokennfttx']
+    ensure_in_db.assert_called_once_with(tx_hashes=[tx_hash], relevant_address=address)
+    names = {
+        prefix: f'{inquirer.blockchain.to_range_prefix(prefix)}_{address}'
+        for prefix in ('tokentxs', 'nfttxs')
+    }
+    with database.conn.read_ctx() as cursor:
+        assert database.get_used_query_range(cursor=cursor, name=names['nfttxs']) == (1000, 2000)
+        assert database.get_used_query_range(cursor=cursor, name=names['tokentxs']) is None
+
+    with database.user_write() as write_cursor:
+        DBEvmTx(database).delete_transactions(
+            write_cursor=write_cursor,
+            address=address,
+            chain=SupportedBlockchain.ETHEREUM,
+        )
+        assert database.get_used_query_range(cursor=write_cursor, name=names['nfttxs']) is None
+
+
+def test_failed_erc721_query_does_not_fail_the_address(ethereum_manager: EthereumManager) -> None:
+    """An ERC721 transfer query that fails must not report the address's history as failed.
+
+    NFT discovery only adds transfers on top of the normal, internal and ERC20 transactions.
+    Its range stays unrecorded, so the next sync retries it.
+    """
+    transactions = ethereum_manager.transactions
+    queried_actions: list[str] = []
+
+    def get_token_transfers(action: str, **kwargs: Any) -> RangeQueryOutcome:
+        queried_actions.append(action)
+        return RangeQueryOutcome.FAILED if action == 'tokennfttx' else RangeQueryOutcome.QUERIED
+
+    end_ts = ts_now()
+    with (
+        patch.object(transactions, '_get_transactions_for_range', return_value=RangeQueryOutcome.QUERIED),  # noqa: E501
+        patch.object(transactions, '_get_internal_transactions_for_ranges', return_value=RangeQueryOutcome.QUERIED),  # noqa: E501
+        patch.object(transactions, '_get_token_transfers_for_ranges', side_effect=get_token_transfers),  # noqa: E501
+    ):
+        assert transactions.single_address_query_transactions(
+            address=make_evm_address(),
+            start_ts=Timestamp(0),
+            end_ts=end_ts,
+            query_end=QueryEnd(timestamp=end_ts, block=100, failed=frozenset()),
+        ) is True
+
+    assert queried_actions == ['tokentx', 'tokennfttx']
+
+
+def test_chain_purge_clears_erc721_range(database: DBHandler) -> None:
+    """Purging a chain's transactions clears its ERC721 transfer ranges with the others."""
+    address = make_evm_address()
+    names = [
+        f'{SupportedBlockchain.ETHEREUM.to_range_prefix(range_type)}_{address}'
+        for range_type in EVM_TX_RANGE_TYPES
+    ]
+    with database.user_write() as write_cursor:
+        for name in names:
+            DBQueryRanges(database).update_used_query_range(
+                write_cursor=write_cursor,
+                location_string=name,
+                queried_ranges=[(Timestamp(0), Timestamp(100))],
+            )
+        DBEvmTx(database).delete_evm_transaction_data(
+            write_cursor=write_cursor,
+            chain=SupportedBlockchain.ETHEREUM,
+        )
+        assert all(database.get_used_query_range(cursor=write_cursor, name=name) is None for name in names)  # noqa: E501
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -1202,8 +1310,12 @@ def test_indexers_fall_back_properly(
         {x.kwargs['action'] for x in txs_mock.call_args_list} == {'txlist', 'txlistinternal'}
         for txs_mock in txs_mocks
     )
-    # Check that the tx hashes query only happened once for all used indexers
-    assert all(hashes_mock.call_count == 1 for hashes_mock in hashes_mocks)
+    # Check that the token transfer queries happened once per kind for all used indexers
+    assert all(hashes_mock.call_count == 2 for hashes_mock in hashes_mocks)
+    assert all(
+        [x.kwargs['action'] for x in hashes_mock.call_args_list] == ['tokentx', 'tokennfttx']
+        for hashes_mock in hashes_mocks
+    )
     assert all(hashes_mock.call_args_list == hashes_mocks[0].call_args_list for hashes_mock in hashes_mocks)  # noqa: E501
     # Check that all unused indexers were not called
     assert all(unused_mock.call_count == 0 for unused_mock in unused_mocks)
@@ -1358,10 +1470,10 @@ def test_too_large_range_stops_splitting_at_the_floor(ethereum_manager: Ethereum
     assert attempts == 1, 'a range already at the floor must not be split'
 
 
-@pytest.mark.parametrize('prefix', ['txs', 'internaltxs', 'tokentxs'])
+@pytest.mark.parametrize('prefix', EVM_TX_RANGE_TYPES)
 def test_split_range_keeps_progress_of_later_chunks(
         ethereum_manager: EthereumManager,
-        prefix: Literal['txs', 'internaltxs', 'tokentxs'],
+        prefix: EvmTxRangeType,
 ) -> None:
     """Chunks after the first one of a split range must save their progress too.
 
@@ -1384,6 +1496,7 @@ def test_split_range_keeps_progress_of_later_chunks(
             account: ChecksumEvmAddress,
             from_block: int,
             to_block: int,
+            action: str,
     ) -> Iterator[list[EVMTxHash]]:
         token_tx_timestamps[tx_hash := make_evm_tx_hash()] = serve(from_block, to_block)
         yield [tx_hash]
@@ -1401,11 +1514,13 @@ def test_split_range_keeps_progress_of_later_chunks(
         getattr(transactions, {
             'txs': '_get_transactions_for_range',
             'internaltxs': '_get_internal_transactions_for_ranges',
-            'tokentxs': '_get_erc20_transfers_for_ranges',
+            'tokentxs': '_get_token_transfers_for_ranges',
+            'nfttxs': '_get_token_transfers_for_ranges',
         }[prefix])(
             address=(address := make_evm_address()),
             start_ts=Timestamp(1_000_000),
             end_ts=Timestamp(101_000_000),
+            **({'action': 'tokennfttx'} if prefix == 'nfttxs' else {}),
         )
 
     with (database := transactions.database).conn.read_ctx() as cursor:
@@ -1591,9 +1706,6 @@ def test_query_range_unrecorded_when_coverage_is_unknown(
         assert database.get_used_query_range(cursor=cursor, name=location_string) is None
 
 
-QUERY_KINDS: Final[tuple[Literal['txs', 'internaltxs', 'tokentxs'], ...]] = ('txs', 'internaltxs', 'tokentxs')  # noqa: E501
-
-
 def test_nothing_queried_when_query_end_is_unknown(
         database: DBHandler,
         ethereum_manager: EthereumManager,
@@ -1625,7 +1737,7 @@ def test_nothing_queried_when_query_end_is_unknown(
         assert all(database.get_used_query_range(
             cursor=cursor,
             name=f'{inquirer.blockchain.to_range_prefix(prefix)}_{address}',
-        ) is None for prefix in QUERY_KINDS)
+        ) is None for prefix in EVM_TX_RANGE_TYPES)
 
 
 def test_sync_resolves_its_end_once(
@@ -1677,6 +1789,7 @@ def test_sync_resolves_its_end_once(
             account: ChecksumEvmAddress,
             from_block: int,
             to_block: int,
+            action: str,
     ) -> Iterator[list[EVMTxHash]]:
         end_blocks.append(to_block)
         assert DEGRADED_INDEXERS.get() == {failing_indexer[0]}
@@ -1717,12 +1830,12 @@ def test_sync_resolves_its_end_once(
         )
 
     assert resolved_ts.count(sync_end_ts) == 1, 'the end of the sync must be resolved once'
-    assert end_blocks == [end_block] * 6, 'two addresses x three query kinds'
+    assert end_blocks == [end_block] * 8, 'two addresses x four query kinds'
     # recording the ranges clamps them to how far the indexers reach, read off the same block
-    assert [x.kwargs['block_number'] for x in block_timestamp.call_args_list] == [end_block] * 6
+    assert [x.kwargs['block_number'] for x in block_timestamp.call_args_list] == [end_block] * 8
     with database.conn.read_ctx() as cursor:
         for address in addresses:
-            for prefix in QUERY_KINDS:
+            for prefix in EVM_TX_RANGE_TYPES:
                 assert database.get_used_query_range(
                     cursor=cursor,
                     name=f'{inquirer.blockchain.to_range_prefix(prefix)}_{address}',
@@ -1819,7 +1932,7 @@ def test_sync_raises_after_querying_every_address_when_one_fails(
             attribute='_get_transactions_for_range',
             side_effect=lambda address, **kwargs: RangeQueryOutcome.FAILED if address == failing_address else RangeQueryOutcome.QUERIED,  # noqa: E501
         ))
-        for attribute in ('_get_internal_transactions_for_ranges', '_get_erc20_transfers_for_ranges'):  # noqa: E501
+        for attribute in ('_get_internal_transactions_for_ranges', '_get_token_transfers_for_ranges'):  # noqa: E501
             stack.enter_context(patch.object(transactions, attribute, return_value=RangeQueryOutcome.QUERIED))  # noqa: E501
         multiaddress_data = stack.enter_context(patch.object(
             target=transactions,

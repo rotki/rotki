@@ -1196,12 +1196,12 @@ def test_pre_bedrock_not_covered_does_not_fail_sync(
 
 @pytest.mark.parametrize(('prefix', 'range_query', 'indexer_query'), [
     ('txs', '_get_transactions_for_range', 'get_transactions'),
-    ('tokentxs', '_get_erc20_transfers_for_ranges', 'get_token_transaction_data'),
+    ('tokentxs', '_get_token_transfers_for_ranges', 'get_token_transaction_data'),
 ])
 def test_not_covered_older_range_does_not_skip_newer_range(
         optimism_transactions: OptimismTransactions,
         prefix: Literal['txs', 'tokentxs'],
-        range_query: Literal['_get_transactions_for_range', '_get_erc20_transfers_for_ranges'],
+        range_query: Literal['_get_transactions_for_range', '_get_token_transfers_for_ranges'],
         indexer_query: Literal['get_transactions', 'get_token_transaction_data'],
 ) -> None:
     """A range no indexer covers is not a failure, so it must not hide a newer range either.

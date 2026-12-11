@@ -123,7 +123,11 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.externalapis.blockscout import Blockscout
     from rotkehlchen.externalapis.etherscan import Etherscan
-    from rotkehlchen.externalapis.etherscan_like import EtherscanLikeApi, HasChainActivity
+    from rotkehlchen.externalapis.etherscan_like import (
+        EtherscanLikeApi,
+        HasChainActivity,
+        TokenTransferAction,
+    )
     from rotkehlchen.externalapis.routescan import Routescan
     from rotkehlchen.tasks.supervisor import TaskSupervisor
 
@@ -2517,8 +2521,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             account: ChecksumEvmAddress,
             from_block: int | None = None,
             to_block: int | None = None,
+            action: TokenTransferAction = 'tokentx',
     ) -> Iterator[list[EVMTxHash]]:
-        """Return ERC20/721 token transaction hash batches for an account.
+        """Return token transaction hash batches for an account.
+
+        ``action`` picks ERC20 (``tokentx``) or ERC721 (``tokennfttx``) transfers.
 
         The underlying indexer response also contains timestamps and block numbers, those are
         cached in `self.block_to_timestamp_cache` while only transaction hashes are yielded.
@@ -2528,6 +2535,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 account=account,
                 from_block=from_block,
                 to_block=to_block,
+                action=action,
         )):
             for _, timestamp, block_number in tx_data_batch:
                 self.block_to_timestamp_cache.add(key=block_number, value=timestamp)

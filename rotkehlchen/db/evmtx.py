@@ -51,6 +51,7 @@ from rotkehlchen.serialization.deserialize import (
 )
 from rotkehlchen.types import (
     EVM_CHAIN_IDS_WITH_TRANSACTIONS,
+    EVM_TX_RANGE_TYPES,
     SUPPORTED_CHAIN_IDS,
     SUPPORTED_EVM_CHAINS_TYPE,
     ChainID,
@@ -76,7 +77,11 @@ if TYPE_CHECKING:
 
 
 def evm_tx_query_range_prefixes(chain: SUPPORTED_EVM_CHAINS_TYPE) -> tuple[str, str, str]:
-    """The used_query_ranges prefixes whose intersection is the transaction history coverage."""
+    """The used_query_ranges prefixes whose intersection is the transaction history coverage.
+
+    The ERC721 transfer range (``nfttxs``) is left out on purpose: it is newer than the others,
+    so counting it would mark every already synced account as not synced until it backfills.
+    """
     return (
         chain.to_range_prefix('txs'),
         chain.to_range_prefix('internaltxs'),
@@ -411,7 +416,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
     ) -> None:
         """Deletes evm transaction related data from the DB.
         Either all data, data related to a single chain or a single chain/tx_hash only"""
-        query_ranges_tuples = []
+        query_ranges_tuples: list[tuple[str, str]] = []
         delete_query = 'DELETE FROM evm_transactions'
         delete_bindings = ()
         if chain is not None:
@@ -426,11 +431,10 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
 
         else:  # for entire chains, clear ranges
             for entry in chains:
-                query_ranges_tuples.extend([
-                    (f'{entry.to_range_prefix("txs")}\\_%', '\\'),
-                    (f'{entry.to_range_prefix("internaltxs")}\\_%', '\\'),
-                    (f'{entry.to_range_prefix("tokentxs")}\\_%', '\\'),
-                ])
+                query_ranges_tuples.extend(
+                    (f'{entry.to_range_prefix(range_type)}\\_%', '\\')
+                    for range_type in EVM_TX_RANGE_TYPES
+                )
                 write_cursor.executemany(
                     'DELETE FROM used_query_ranges WHERE name LIKE ? ESCAPE ?;',
                     query_ranges_tuples,
@@ -628,9 +632,8 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         write_cursor.executemany(
             'DELETE FROM used_query_ranges WHERE name=?;',
             [
-                (f'{chain.to_range_prefix("txs")}_{address}',),
-                (f'{chain.to_range_prefix("internaltxs")}_{address}',),
-                (f'{chain.to_range_prefix("tokentxs")}_{address}',),
+                (f'{chain.to_range_prefix(range_type)}_{address}',)
+                for range_type in EVM_TX_RANGE_TYPES
             ],
         )
         # Get all tx_hashes that are touched by this address and no other address for the chain

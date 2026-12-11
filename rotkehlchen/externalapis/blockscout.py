@@ -308,7 +308,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             # transaction comes close to a full page of internal txs, so the server default
             # returns all of them and pagination never kicks in.
             return None
-        if action in {'txlist', 'txlistinternal', 'tokentx'}:
+        if action in {'txlist', 'txlistinternal', 'tokentx', 'tokennfttx'}:
             return {'page': '1', 'offset': str(self.pagination_limit)}
         return None
 
@@ -437,7 +437,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             self,
             chain_id: SUPPORTED_CHAIN_IDS,
             module: Literal['account'],
-            action: Literal['txlistinternal', 'txlist', 'tokentx', 'getminedblocks'],
+            action: Literal['txlistinternal', 'txlist', 'tokentx', 'tokennfttx', 'getminedblocks'],
             options: dict[str, Any] | None = None,
             timeout: tuple[int, int] | None = None,
     ) -> list[dict[str, Any]]:
@@ -535,7 +535,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             )
 
         if module == 'account':
-            if action in ('txlistinternal', 'txlist', 'tokentx', 'getminedblocks'):
+            if action in ('txlistinternal', 'txlist', 'tokentx', 'tokennfttx', 'getminedblocks'):
                 if not isinstance(result, list):
                     raise RemoteError(
                         f'Expected a list result from blockscout v1 response with {query_args}: {response}',  # noqa: E501
