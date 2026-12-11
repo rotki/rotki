@@ -89,6 +89,7 @@ const summaryParts = computed<string[]>(() => {
       <div class="flex flex-col min-w-0 grow">
         <div class="flex flex-wrap items-center gap-x-2 min-h-7 text-sm">
           <ReconciliationAccountIdentity
+            :is-exchange="account.isExchange"
             :location="account.location"
             :location-label="account.locationLabel"
           />

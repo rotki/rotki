@@ -68,6 +68,7 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.locations.constants import (
     LOCATION_ARBITRUM_ONE,
     LOCATION_BITCOIN,
+    LOCATION_BYBIT,
     LOCATION_ETHEREUM,
     LOCATION_HYPERLIQUID,
     LOCATION_KRAKEN,
@@ -1054,6 +1055,116 @@ def test_hypercore_usdc_trade_after_arbitrum_deposit_and_internal_transfer(
         (HYPERCORE_BUCKET_PROTOCOL, '168.48'),
         (HYPERCORE_BUCKET_PROTOCOL, '87.95648'),
     ]
+
+
+def test_single_exchange_null_location_label_merges_into_single_bucket(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Legacy exchange events with location_label=None must share the single exchange bucket
+    when only one account label exists for that exchange, avoiding split-bucket negative balances.
+    """
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000000000),
+                    asset=A_USDC,
+                    amount=FVal('100'),
+                    unique_id='bybit-deposit-1',
+                    location_label='Bybit 1',
+                ),
+                SwapEvent(  # Legacy trade with location_label=None
+                    group_identifier='bybit-legacy-trade-1',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1700001000000),
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_USDC,
+                    amount=FVal('5.157325'),
+                    location_label=None,
+                ),
+                SwapEvent(
+                    group_identifier='bybit-legacy-trade-1',
+                    sequence_index=1,
+                    timestamp=TimestampMS(1700001000000),
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    asset=A_ETH,
+                    amount=FVal('0.0025'),
+                    location_label=None,
+                ),
+            ],
+        )
+
+    process_historical_balances(database, messages_aggregator)
+
+    assert DataIssuesManager(database).list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        bybit_usdc_metrics = cursor.execute(
+            'SELECT location_label, metric_value FROM event_metrics '
+            'WHERE metric_key = ? AND location = ? AND asset = ? '
+            'ORDER BY timestamp, sequence_index',
+            (EventMetricKey.BALANCE.serialize(), LOCATION_BYBIT, A_USDC.identifier),
+        ).fetchall()
+    assert bybit_usdc_metrics == [
+        ('Bybit 1', '100'),
+        ('Bybit 1', '94.842675'),
+    ]
+
+
+def test_multi_exchange_null_location_label_is_not_merged(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """When an exchange has multiple distinct labels, location_label=None must stay separate
+    rather than guessing which exchange account owns it.
+    """
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000000000),
+                    asset=A_USDC,
+                    amount=FVal('100'),
+                    unique_id='bybit-deposit-acc1',
+                    location_label='Bybit 1',
+                ),
+                AssetMovement(
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.RECEIVE,
+                    timestamp=TimestampMS(1700000500000),
+                    asset=A_USDC,
+                    amount=FVal('50'),
+                    unique_id='bybit-deposit-acc2',
+                    location_label='Bybit 2',
+                ),
+                SwapEvent(
+                    group_identifier='bybit-ambiguous-trade',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1700001000000),
+                    location=LOCATION_BYBIT,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_USDC,
+                    amount=FVal('10'),
+                    location_label=None,
+                ),
+            ],
+        )
+
+    process_historical_balances(database, messages_aggregator)
+
+    issues = DataIssuesManager(database).list_issues()
+    assert len(issues) == 1
+    assert issues[0].kind == IssueKind.NEGATIVE_BALANCE
+    assert issues[0].location == LOCATION_BYBIT
+    assert issues[0].location_label == ''
 
 
 def test_deposit_to_protocol_updates_wallet_and_protocol_buckets(

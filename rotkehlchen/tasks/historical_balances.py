@@ -166,6 +166,38 @@ METRICS_BATCH_SIZE: Final = 500
 MIN_EVENTS_PROCESSED_TO_SLEEP: Final = 25
 
 
+def get_single_exchange_labels(
+        cursor: DBCursor,
+        database: DBHandler,
+) -> dict[str, str]:
+    """Return a ``location -> label`` map for exchanges with exactly one known account label.
+
+    Legacy or imported exchange events can have ``location_label=NULL`` alongside events that
+    carry the exchange's label (e.g. ``"Bybit 1"``). When an exchange location has only one
+    distinct label across connected credentials and persisted events, normalizing ``NULL`` to
+    that label keeps all events for that exchange in a single balance bucket.
+    """
+    labels_by_location: defaultdict[str, set[str]] = defaultdict(set)
+    for connection in database.get_exchange_credentials(cursor):
+        if connection.location in ALL_SUPPORTED_EXCHANGES and connection.name != '':
+            labels_by_location[str(connection.location)].add(connection.name)
+
+    exchange_locations = [str(loc) for loc in ALL_SUPPORTED_EXCHANGES]
+    placeholders = ','.join('?' * len(exchange_locations))
+    for location, label in cursor.execute(
+        'SELECT DISTINCT location, location_label FROM history_events '
+        f'WHERE location IN ({placeholders}) AND location_label IS NOT NULL AND location_label != ""',  # noqa: E501
+        exchange_locations,
+    ):
+        labels_by_location[location].add(label)
+
+    return {
+        location: next(iter(labels))
+        for location, labels in labels_by_location.items()
+        if len(labels) == 1
+    }
+
+
 def _get_wallet_protocol(event: HistoryBaseEntry) -> str | None:
     """Protocol of the bucket that holds what the event's account owns outright.
 
@@ -231,6 +263,7 @@ class Bucket(NamedTuple):
             event: HistoryBaseEntry,
             treat_eth2_as_eth: bool = False,
             swapped_asset_ids: Mapping[str, str] | None = None,
+            single_exchange_labels: Mapping[str, str] | None = None,
     ) -> BucketEffects:
         """Returns list of (Bucket, direction) pairs affected by this event.
 
@@ -240,6 +273,7 @@ class Bucket(NamedTuple):
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids,
+            single_exchange_labels=single_exchange_labels,
         )[1]
 
     @classmethod
@@ -248,6 +282,7 @@ class Bucket(NamedTuple):
             event: HistoryBaseEntry,
             treat_eth2_as_eth: bool = False,
             swapped_asset_ids: Mapping[str, str] | None = None,
+            single_exchange_labels: Mapping[str, str] | None = None,
     ) -> tuple[BucketEffectRule, BucketEffects]:
         """Returns the rule deciding the event's effects and the (Bucket, direction) pairs.
 
@@ -263,6 +298,13 @@ class Bucket(NamedTuple):
           hyperliquid bucket (see _get_wallet_protocol)
         """
         location = event.location
+        location_label = event.location_label
+        if (
+            location_label is None and
+            single_exchange_labels is not None and
+            location in ALL_SUPPORTED_EXCHANGES
+        ):
+            location_label = single_exchange_labels.get(location)
         wallet_protocol = _get_wallet_protocol(event)
         if (
             swapped_asset_ids is not None and
@@ -321,13 +363,13 @@ class Bucket(NamedTuple):
             return BucketEffectRule.PROTOCOL_DEPOSIT_WITHDRAWAL, [
                 (cls(  # type: ignore[list-item]  # wallet_direction will not be neutral for dual bucket protocol events.
                     location=location,
-                    location_label=event.location_label,
+                    location_label=location_label,
                     protocol=wallet_protocol,
                     asset=asset,
                 ), wallet_direction),
                 (cls(
                     location=location,
-                    location_label=event.location_label,
+                    location_label=location_label,
                     protocol=counterparty,
                     asset=asset,
                 ), EventDirection.IN if wallet_direction == EventDirection.OUT else EventDirection.OUT),  # noqa: E501
@@ -340,7 +382,7 @@ class Bucket(NamedTuple):
             return BucketEffectRule.OWNED_ADDRESS_TRANSFER, [
                 (cls(
                     location=location,
-                    location_label=event.location_label,
+                    location_label=location_label,
                     protocol=wallet_protocol,
                     asset=asset,
                 ), EventDirection.OUT),
@@ -364,7 +406,7 @@ class Bucket(NamedTuple):
         ):
             return BucketEffectRule.PROTOCOL_LIQUIDATION, [(cls(
                 location=location,
-                location_label=event.location_label,
+                location_label=location_label,
                 protocol=counterparty,
                 asset=asset,
             ), direction)]
@@ -373,7 +415,7 @@ class Bucket(NamedTuple):
         # not custody.
         return BucketEffectRule.WALLET, [(cls(
             location=location,
-            location_label=event.location_label,
+            location_label=location_label,
             protocol=wallet_protocol,
             asset=asset,
         ), direction)]
@@ -388,6 +430,7 @@ type RebasingReconciliationPoints = dict[tuple[int, Bucket], int | None]
 def _load_bucket_balances_before_ts(
         database: DBHandler,
         from_ts: TimestampMS,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> dict[Bucket, FVal]:
     """Load the latest balance per bucket before from_ts.
 
@@ -411,7 +454,14 @@ def _load_bucket_balances_before_ts(
                 A_ETH.identifier if treat_eth2_as_eth is True and row[3] == A_ETH2.identifier else
                 row[3]
             )
-            bucket = Bucket.from_db((row[0], row[1], row[2], asset))
+            location_label = row[1]
+            if (
+                location_label is None and
+                single_exchange_labels is not None and
+                row[0] in ALL_SUPPORTED_EXCHANGES
+            ):
+                location_label = single_exchange_labels.get(row[0])
+            bucket = Bucket.from_db((row[0], location_label, row[2], asset))
             bucket_balances[bucket] = bucket_balances.get(bucket, ZERO) + FVal(row[4])
 
     log.debug('Loaded %s bucket balances before ts=%s', len(bucket_balances), from_ts)
@@ -629,20 +679,8 @@ def process_historical_balances(
     treat_eth2_as_eth = settings.treat_eth2_as_eth is True
     negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     bucket_balances: dict[Bucket, FVal] = {}
-    if from_ts is not None:
-        bucket_balances = _load_bucket_balances_before_ts(database, from_ts)
-        with database.conn.read_ctx() as cursor:
-            retained_stops = get_retained_stops(cursor=cursor, from_ts=from_ts)
-        for (location, label, protocol, asset), stop in retained_stops.items():
-            # a bucket stopped before from_ts must not resume from the balance before its break
-            bucket_balances[Bucket(
-                location=location,
-                location_label=label or None,
-                protocol=protocol or None,
-                asset=A_ETH.identifier if treat_eth2_as_eth and asset == A_ETH2 else asset,
-            )] = stop.negative_amount
-
     with database.conn.read_ctx() as cursor:
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         last_run_ts = database.get_static_cache(
             cursor=cursor,
             name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
@@ -674,6 +712,26 @@ def process_historical_balances(
             int(modification_ts_at_start[0])
             if modification_ts_at_start else None
         )
+
+    if from_ts is not None:
+        bucket_balances = _load_bucket_balances_before_ts(
+            database=database,
+            from_ts=from_ts,
+            single_exchange_labels=single_exchange_labels,
+        )
+        with database.conn.read_ctx() as cursor:
+            retained_stops = get_retained_stops(cursor=cursor, from_ts=from_ts)
+        for (location, label, protocol, asset), stop in retained_stops.items():
+            # a bucket stopped before from_ts must not resume from the balance before its break
+            resolved_label = label or None
+            if resolved_label is None and location in ALL_SUPPORTED_EXCHANGES:
+                resolved_label = single_exchange_labels.get(location)
+            bucket_balances[Bucket(
+                location=location,
+                location_label=resolved_label,
+                protocol=protocol or None,
+                asset=A_ETH.identifier if treat_eth2_as_eth and asset == A_ETH2 else asset,
+            )] = stop.negative_amount
 
     swapped_asset_ids = resolve_bucket_asset_ids(
         events=events,
@@ -718,6 +776,7 @@ def process_historical_balances(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids,
+            single_exchange_labels=single_exchange_labels,
         )) != 0:
             events_to_apply = _maybe_add_profit_event(
                 database=database,
@@ -746,6 +805,7 @@ def process_historical_balances(
                     negative_balance_dust_threshold=negative_balance_dust_threshold,
                     bucket_directions=bucket_directions,
                     swapped_asset_ids=swapped_asset_ids,
+                    single_exchange_labels=single_exchange_labels,
                 )
             else:
                 for event_to_apply in events_to_apply:
@@ -764,6 +824,7 @@ def process_historical_balances(
                         treat_eth2_as_eth=treat_eth2_as_eth,
                         negative_balance_dust_threshold=negative_balance_dust_threshold,
                         swapped_asset_ids=swapped_asset_ids,
+                        single_exchange_labels=single_exchange_labels,
                     )
 
         if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
@@ -1080,6 +1141,7 @@ def _apply_to_buckets(
         negative_balance_dust_threshold: FVal,
         bucket_directions: BucketEffects | None = None,
         swapped_asset_ids: Mapping[str, str] | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> None:
     """Apply the given event to the buckets it affects."""
     if bucket_directions is None:
@@ -1087,6 +1149,7 @@ def _apply_to_buckets(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
             swapped_asset_ids=swapped_asset_ids,
+            single_exchange_labels=single_exchange_labels,
         )
     if len(bucket_directions) == 0:
         return

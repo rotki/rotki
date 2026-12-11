@@ -141,6 +141,7 @@ function eventTypeLabel(row: BucketTraceRow): string {
         <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-rui-text-secondary">
           <ReconciliationAccountIdentity
             compact
+            :is-exchange="target.account.isExchange"
             :location="target.account.location"
             :location-label="target.account.locationLabel"
           />

@@ -58,6 +58,20 @@ describe('reconciliation account row', () => {
     expect(wrapper.get('[data-testid="reconciliation-account-label"]').text()).toBe('kraken account');
   });
 
+  it('should label an unlabeled exchange account as an exchange account instead of protocol positions', () => {
+    const wrapper = mountRow({ account: account({ isExchange: true, location: 'bybit', locationLabel: null }) });
+
+    expect(wrapper.get('[data-testid="reconciliation-account-fallback-label"]').text())
+      .toBe('data_issues.reconciliation.no_exchange_label');
+  });
+
+  it('should label an unlabeled non-exchange account as protocol positions', () => {
+    const wrapper = mountRow({ account: account({ isExchange: false, location: 'aave', locationLabel: null }) });
+
+    expect(wrapper.get('[data-testid="reconciliation-account-fallback-label"]').text())
+      .toBe('data_issues.reconciliation.no_account_label');
+  });
+
   it('should link a chain account label as an address', () => {
     const wrapper = mountRow({ account: account() });
 
