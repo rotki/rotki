@@ -86,6 +86,7 @@ from rotkehlchen.db.filtering import (
     HistoricalBalancesFilterQuery,
     HistoryEventFilterQuery,
     HistoryEventWithCounterpartyFilterQuery,
+    HistoryEventWithLocationAddressFilterQuery,
     HistoryEventWithTxRefFilterQuery,
     InternalTxConflictsFilterQuery,
     NFTFilterQuery,
@@ -920,7 +921,7 @@ class HistoryEventFilterSchema(
                 validator_indices=data['validator_indices'],
             )
         else:
-            filter_query = HistoryEventFilterQuery.make(**common_arguments)
+            filter_query = HistoryEventWithLocationAddressFilterQuery.make(**common_arguments)
 
         if self._uses_inclusive_end_second(data):
             filter_query.timestamp_filter.inclusive_end_second = True

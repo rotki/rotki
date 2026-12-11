@@ -1274,14 +1274,19 @@ class HistoryEventFilterQuery(HistoryBaseEntryFilterQuery):
     def get_columns() -> str:
         return HISTORY_BASE_ENTRY_FIELDS
 
+
+class HistoryEventWithLocationAddressFilterQuery(HistoryEventFilterQuery):
+    """HistoryEventFilterQuery variant that also matches ``chain_events_info.address`` when
+    filtering by EVM or Solana ``location_labels``.
+
+    Used by the history events API so filtering by a chain address returns both on-chain events
+    (matching either ``location_label`` or ``chain_events_info.address``) and non-chain events
+    whose ``location_label`` is that address (such as Hyperliquid Core events), without altering
+    strict ``location_label`` semantics for internal ``HistoryEventFilterQuery`` callers.
+    """
+
     @staticmethod
     def match_location_label(filters: list[DBFilter], labels: list[str]) -> None:
-        """Match ``location_label``, and also ``chain_events_info.address`` for chain addresses.
-
-        Keeping this on ``HistoryEventFilterQuery`` rather than routing to ``EvmEventFilterQuery``
-        preserves non-chain events whose ``location_label`` is an EVM or Solana address (such as
-        Hyperliquid Core events).
-        """
         chain_addresses = [
             label for label in labels
             if isinstance(label, str) and (
