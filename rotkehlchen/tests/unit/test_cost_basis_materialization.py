@@ -20,6 +20,7 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.chain.accounts import BlockchainAccountData
+from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
@@ -3278,15 +3279,13 @@ def test_zero_amount_swap_counterpart_leg_does_not_emit_incomplete_swap(
 
 
 @pytest.mark.usefixtures('queried_prices')
-def test_ens_migration_and_standalone_withdrawal_claim_skip_incomplete_swap(
+def test_ens_migration_skips_incomplete_swap(
         database: DBHandler,
 ) -> None:
-    """ENS v2 `MIGRATE/SPEND` migrations (`counterparty='ens'`) and standalone
-    `WITHDRAWAL/REMOVE_ASSET` protocol claims (e.g. GnosisDAO treasury redemption with no
-    outgoing non-fee leg) must not emit false `INCOMPLETE_SWAP` issues, while non-ENS
-    unpaired `MIGRATE/SPEND` events still do."""
-    from rotkehlchen.chain.decoding.constants import CPT_GAS
-
+    """ENS v2 `MIGRATE/SPEND` migrations (`counterparty='ens'`) must not emit false
+    `INCOMPLETE_SWAP` issues, while non-ENS unpaired `MIGRATE/SPEND` events and unpaired
+    `WITHDRAWAL/REMOVE_ASSET` events with SWAP treatment (e.g. a vault withdrawal whose burn leg
+    was not decoded) still do."""
     _add_rule(
         database=database,
         event_type=HistoryEventType.MIGRATE,
@@ -3300,7 +3299,7 @@ def test_ens_migration_and_standalone_withdrawal_claim_skip_incomplete_swap(
         accounting_treatment=TxAccountingTreatment.SWAP,
     )
     tx_ens = make_evm_tx_hash()
-    tx_gnosisdao = make_evm_tx_hash()
+    tx_vault_withdraw = make_evm_tx_hash()
     tx_other_migrate = make_evm_tx_hash()
     ids = _process(
         database=database,
@@ -3326,27 +3325,17 @@ def test_ens_migration_and_standalone_withdrawal_claim_skip_incomplete_swap(
                 tx_ref=tx_ens,
                 sequence_index=1,
             ),
-            # 2) GnosisDAO treasury redemption (multi-asset standalone REMOVE_ASSET + gas fee):
-            #    no INCOMPLETE_SWAP
+            # 2) Negative control: SWAP-treated WITHDRAWAL/REMOVE_ASSET with no outgoing spend leg
+            #    (e.g. vault/LP withdrawal with undecoded burn leg) -> still INCOMPLETE_SWAP
             _event(
                 at=3,
                 amount='10',
                 asset=A_DAI,
                 event_type=HistoryEventType.WITHDRAWAL,
                 event_subtype=HistoryEventSubType.REMOVE_ASSET,
-                counterparty='gnosisdao',
-                tx_ref=tx_gnosisdao,
+                counterparty='yearn-v2',
+                tx_ref=tx_vault_withdraw,
                 sequence_index=0,
-            ),
-            _event(
-                at=3,
-                amount='0.5',
-                asset=A_ETH,
-                event_type=HistoryEventType.WITHDRAWAL,
-                event_subtype=HistoryEventSubType.REMOVE_ASSET,
-                counterparty='gnosisdao',
-                tx_ref=tx_gnosisdao,
-                sequence_index=1,
             ),
             _event(
                 at=3,
@@ -3355,8 +3344,8 @@ def test_ens_migration_and_standalone_withdrawal_claim_skip_incomplete_swap(
                 event_type=HistoryEventType.SPEND,
                 event_subtype=HistoryEventSubType.FEE,
                 counterparty=CPT_GAS,
-                tx_ref=tx_gnosisdao,
-                sequence_index=2,
+                tx_ref=tx_vault_withdraw,
+                sequence_index=1,
             ),
             # 3) Negative control: non-ENS unpaired MIGRATE/SPEND -> still INCOMPLETE_SWAP
             _event(
@@ -3372,9 +3361,11 @@ def test_ens_migration_and_standalone_withdrawal_claim_skip_incomplete_swap(
     )
     manager = DataIssuesManager(database)
     issues = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
-    assert len(issues) == 1
-    assert issues[0].event_identifier == int(ids[6])
-    assert issues[0].payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
+    assert {issue.event_identifier for issue in issues} == {int(ids[3]), int(ids[5])}
+    assert all(
+        issue.payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
+        for issue in issues
+    )
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -3971,7 +3962,6 @@ def test_ignored_swap_and_basis_transfer_keep_evm_gas_fee_and_unrelated_events(
 ) -> None:
     """EVM SPEND/FEE gas events and unrelated same-tx events must stay out of ignored swap
     and basis-transfer skipping and INCOMPLETE_SWAP anchoring (#12.1)."""
-    from rotkehlchen.chain.decoding.constants import CPT_GAS
     from rotkehlchen.constants.assets import A_USDC
 
     _add_rule(
@@ -4095,7 +4085,6 @@ def test_all_ignored_swap_and_unpaired_swap_with_evm_gas_fee(database: DBHandler
     """When all swap legs are ignored in an EVM tx, the ETH gas fee still materializes without
     creating a false INCOMPLETE_SWAP; when a swap leg is unpaired, INCOMPLETE_SWAP anchors on
     the swap leg rather than the gas fee (#12.1)."""
-    from rotkehlchen.chain.decoding.constants import CPT_GAS
     from rotkehlchen.constants.assets import A_USDC
 
     _add_rule(

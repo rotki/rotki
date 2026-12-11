@@ -11,7 +11,10 @@ CSV contract:
 - Reconciliation policy:
   - In `pnl_events.csv`, `proceeds_{ccy}` reports recognized proceeds (`'0'` for expense-only
     spends and fiat fees where `count_cost_basis_pnl=False`, while `unit_price_{ccy}` and
-    `expense_{ccy}` retain the market valuation), matching `summary.csv` `proceeds_{ccy}`.
+    `expense_{ccy}` retain the market valuation). In `summary.csv`, `proceeds_{ccy}` also leaves
+    out entire-amount spends (`count_cost_basis_pnl=True, count_entire_amount_spend=True`) whose
+    `proceeds_{ccy}` and `expense_{ccy}` cancel out in net PnL, keeping
+    `proceeds - basis_consumed == total_pnl` on the summary (which has no `expense_{ccy}` column).
   - `basis_consumed_{ccy}` is the inventory lot basis removed (matching `summary.csv`
     `basis_consumed_{ccy}`), `cost_basis_{ccy}` is the portion actually deducted in PnL (`'0'`
     for expense-only spends and fiat fees, matching `lot_disposals.csv` `cost_basis_{ccy}`), and

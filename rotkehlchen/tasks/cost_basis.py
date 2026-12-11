@@ -2264,42 +2264,21 @@ def _has_zero_amount_counterpart_leg(
 
 def _is_standalone_non_swap_slice(
         unpaired_swap_slice: Sequence[HistoryBaseEntry],
-        group_events: Sequence[HistoryBaseEntry],
 ) -> bool:
     """Whether `unpaired_swap_slice` consists solely of legitimately single-sided events
-    that should not raise `INCOMPLETE_SWAP`:
-    - ENS v2 NameWrapper `MIGRATE/SPEND` migrations (`counterparty == CPT_ENS`), or
-    - standalone `WITHDRAWAL/REMOVE_ASSET` protocol claims with no outgoing non-fee leg in the
-      group (e.g. GnosisDAO treasury redemption).
+    that should not raise `INCOMPLETE_SWAP`, namely ENS v2 NameWrapper `MIGRATE/SPEND`
+    migrations (`counterparty == CPT_ENS`).
     """
     non_fee_legs = [
         ev for ev in unpaired_swap_slice
         if ev.amount > ZERO and ev.event_subtype != HistoryEventSubType.FEE
     ]
-    if len(non_fee_legs) == 0:
-        return False
-
-    if all(
+    return len(non_fee_legs) > 0 and all(
         ev.event_type == HistoryEventType.MIGRATE and
         ev.event_subtype == HistoryEventSubType.SPEND and
         getattr(ev, 'counterparty', None) == CPT_ENS
         for ev in non_fee_legs
-    ):
-        return True
-
-    if all(
-        ev.event_type == HistoryEventType.WITHDRAWAL and
-        ev.event_subtype == HistoryEventSubType.REMOVE_ASSET
-        for ev in non_fee_legs
-    ):
-        has_outgoing_non_fee_leg = any(
-            ev.event_subtype != HistoryEventSubType.FEE and
-            ev.maybe_get_direction() == EventDirection.OUT
-            for ev in group_events
-        )
-        return not has_outgoing_non_fee_leg
-
-    return False
+    )
 
 
 def _detect_incomplete_swaps(
@@ -2363,7 +2342,7 @@ def _detect_incomplete_swaps(
                 single_exchange_labels=single_exchange_labels,
             ) and
             not _has_zero_amount_counterpart_leg(unpaired_swap_slice, other_events) and
-            not _is_standalone_non_swap_slice(unpaired_swap_slice, group_events)
+            not _is_standalone_non_swap_slice(unpaired_swap_slice)
         ):
             slice_is_stale = (
                 cost_basis_pass.from_ts is None or
