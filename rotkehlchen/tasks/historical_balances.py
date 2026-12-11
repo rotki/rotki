@@ -15,6 +15,7 @@ from rotkehlchen.assets.types import AssetFlag
 from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_shortfall
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
+from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.quickswap.constants import (
     CPT_QUICKSWAP_V3,
     CPT_QUICKSWAP_V4,
@@ -185,6 +186,24 @@ METRICS_BATCH_SIZE: Final = 500
 # DB readers (e.g. the history page) interleave instead of waiting out the switch
 # interval per row while this pure-Python loop runs.
 MIN_EVENTS_PROCESSED_TO_SLEEP: Final = 25
+
+
+def _is_curve_llamalend_repay_withdrawal(event: HistoryBaseEntry) -> bool:
+    """Return True for Curve LlamaLend collateral withdrawals after repaying a loan.
+
+    Curve's LLAMMA soft-liquidation AMM converts collateral into the borrowed asset (e.g. crvUSD)
+    off-tx, so repaying a loan can return an asset that was never directly deposited into the
+    ``curve`` protocol bucket.
+    """
+    return (
+        event.event_type == HistoryEventType.WITHDRAWAL and
+        event.event_subtype == HistoryEventSubType.WITHDRAW_FROM_PROTOCOL and
+        getattr(event, 'counterparty', None) == CPT_CURVE and
+        (
+            (event.notes is not None and event.notes.endswith('from Curve after repaying loan')) or
+            (event.extra_data or {}).get('soft_liquidation') is True
+        )
+    )
 
 
 def _get_wallet_protocol(event: HistoryBaseEntry) -> str | None:
@@ -1183,6 +1202,21 @@ def _apply_to_buckets(
         )
         if run_state.is_awaiting_reconciliation(bucket):
             new_balance, clamped = raw_new_balance, False
+        elif (
+            direction == EventDirection.OUT and
+            raw_new_balance < ZERO and
+            bucket.protocol == CPT_CURVE and
+            _is_curve_llamalend_repay_withdrawal(event)
+        ):
+            log.debug(
+                'Clamping Curve LlamaLend soft-liquidation negative protocol balance %s to 0 '
+                'for %s at event %s in %s',
+                raw_new_balance,
+                event.asset.identifier,
+                event.identifier,
+                bucket,
+            )
+            new_balance, clamped = ZERO, False
         else:
             new_balance, clamped = clamp_dust_negative_balance(
                 balance=raw_new_balance,
@@ -1400,7 +1434,8 @@ def _maybe_add_profit_event(
             bucket.asset not in rebasing_assets and
             bucket.protocol is not None and
             (event.event_type, event.event_subtype) in PROTOCOL_WITHDRAWAL_EVENTS and
-            isinstance(event, OnchainEvent)
+            isinstance(event, OnchainEvent) and
+            not (bucket.protocol == CPT_CURVE and _is_curve_llamalend_repay_withdrawal(event))
         ):
             # Withdrawal exceeds deposit, meaning yield was earned. Only applies to
             # protocol withdrawals without wrapped tokens (WITHDRAW_FROM_PROTOCOL,

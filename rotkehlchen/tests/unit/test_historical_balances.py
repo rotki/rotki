@@ -2858,7 +2858,7 @@ def test_onchain_deposit_asset_and_remove_asset_directions(
                     amount=FVal('2'),
                     counterparty='gnosisdao',
                 ),
-                # 4. Exchange DEPOSIT/DEPOSIT_ASSET increases balance; WITHDRAWAL/REMOVE_ASSET decreases it.
+                # 4. Exchange DEPOSIT/DEPOSIT_ASSET credits; WITHDRAWAL/REMOVE_ASSET debits.
                 HistoryEvent(
                     group_identifier='kraken-dep',
                     sequence_index=0,
@@ -2903,6 +2903,122 @@ def test_onchain_deposit_asset_and_remove_asset_directions(
             (7000, LOCATION_KRAKEN, None, '3'),
             (8000, LOCATION_KRAKEN, None, '2'),
         ]
+
+
+@pytest.mark.parametrize('db_settings', [
+    {'auto_create_profit_events': False},
+    {'auto_create_profit_events': True},
+])
+def test_curve_llamalend_soft_liquidation_withdrawal_avoids_negative_balance(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Curve LlamaLend soft-liquidation crvUSD withdrawals after repaying a loan should credit
+    the wallet without triggering a negative_balance or synthetic profit event on protocol='curve',
+    while still debiting legitimate collateral deposits and flagging unrelated Curve shortfalls."""
+    crvusd = Asset('eip155:1/erc20:0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E')
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(
+            write_cursor,
+            [
+                # Normal ETH collateral deposit + withdrawal after repaying loan
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('10'),
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                    asset=A_ETH,
+                    amount=FVal('10'),
+                    counterparty='curve',
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(3000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+                    asset=A_ETH,
+                    amount=FVal('10'),
+                    counterparty='curve',
+                    notes='Withdraw 10 ETH from Curve after repaying loan',
+                ),
+                # Soft-liquidated crvUSD returned on loan repay with 0 prior crvUSD deposit
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(4000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+                    asset=crvusd,
+                    amount=FVal('2224.88113498838606228'),
+                    counterparty='curve',
+                    notes='Withdraw 2224.88113498838606228 crvUSD from Curve after repaying loan',
+                ),
+            ],
+        )
+
+    process_historical_balances(database, messages_aggregator)
+
+    assert DataIssuesManager(database).list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 4
+        assert cursor.execute(
+            'SELECT timestamp, asset, protocol, metric_value FROM event_metrics '
+            'ORDER BY timestamp, protocol',
+        ).fetchall() == [
+            (1000, A_ETH.identifier, None, '10'),
+            (2000, A_ETH.identifier, None, '0'),
+            (2000, A_ETH.identifier, 'curve', '10'),
+            (3000, A_ETH.identifier, None, '10'),
+            (3000, A_ETH.identifier, 'curve', '0'),
+            (4000, crvusd.identifier, None, '2224.88113498838606228'),
+            (4000, crvusd.identifier, 'curve', '0'),
+        ]
+
+    # Negative control: an unrelated Curve withdrawal without a deposit still flags
+    # negative_balance when auto_create_profit_events is disabled.
+    if CachedSettings().get_entry('auto_create_profit_events') is False:
+        with database.user_write() as write_cursor:
+            events_db.add_history_event(
+                write_cursor,
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(5000),
+                    location=LOCATION_ETHEREUM,
+                    location_label=TEST_ADDR1,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+                    asset=crvusd,
+                    amount=FVal('50'),
+                    counterparty='curve',
+                    notes='Withdraw 50 crvUSD from Curve gauge',
+                ),
+            )
+        process_historical_balances(database, messages_aggregator)
+        issues = DataIssuesManager(database).list_issues()
+        assert len(issues) == 1
+        assert issues[0].kind == IssueKind.NEGATIVE_BALANCE
+        assert issues[0].protocol == 'curve'
 
 
 def test_negative_balance_writes_data_issue(
