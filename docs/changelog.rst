@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`-` Etherscan queries can now go to any Etherscan v2 compatible API, such as a self-hosted indexer, by setting the ``ROTKI_ETHERSCAN_API_URL`` environment variable to its http(s) url.
 * :feature:`13864` The Missing prices dialog can now exclude an asset from current valuation, such as a leftover balance of a retired protocol. rotki stops looking up its current price and leaves it out of the current balances and totals, while its history, past prices and profit and loss reports stay unchanged. A note under the dashboard assets says how many assets are excluded, and lets you include them again. Each row also offers to ignore the asset, explaining that ignoring changes accounting.
 * :feature:`-` Swaps settled through CoW Swap on Solana are now decoded in transaction history.
 * :feature:`-` NFTs sent to your EVM accounts in transactions you did not make, such as airdrops, accepted offers or transfers from your other wallets, now appear in your transaction history. rotki also asks the indexers for each account's ERC721 transfers, which it did not before. On the first sync after updating, rotki fetches these for the whole history of each account once. Later syncs only check new blocks.
