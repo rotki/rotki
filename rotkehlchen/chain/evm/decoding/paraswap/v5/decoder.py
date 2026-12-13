@@ -41,10 +41,14 @@ class Paraswapv5CommonDecoder(ParaswapCommonDecoder, ABC):
         - Direct Swap on Balancer V2
         - Swaps and buys by the first Augustus V5 routers, with the older Swapped/Bought events
         """
-        if context.tx_log.topics[0] in {SWAP_V1_SIGNATURE, BUY_V1_SIGNATURE}:  # older events, without partner and feePercent  # noqa: E501
-            initiator = context.tx_log.data[32:64]
-        elif context.tx_log.topics[0] in {PARASWAP_SWAP_SIGNATURE, BUY_SIGNATURE, DIRECT_SWAP_SIGNATURE}:  # noqa: E501
-            initiator = context.tx_log.data[96:128]
+        topic, data = context.tx_log.topics[0], context.tx_log.data
+        if topic in {SWAP_V1_SIGNATURE, BUY_V1_SIGNATURE}:
+            initiator = data[32:64]
+            received_amount_offset = 96
+        elif topic in {PARASWAP_SWAP_SIGNATURE, BUY_SIGNATURE, DIRECT_SWAP_SIGNATURE}:
+            initiator = data[96:128]
+            # SwappedDirect has a kind word between the initiator and the amounts.
+            received_amount_offset = 192 if topic == DIRECT_SWAP_SIGNATURE else 160
         else:
             return DEFAULT_EVM_DECODING_OUTPUT
 
@@ -54,6 +58,7 @@ class Paraswapv5CommonDecoder(ParaswapCommonDecoder, ABC):
             sender=bytes_to_address(initiator),
             spend_token=bytes_to_address(context.tx_log.topics[2]),  # srcToken
             receive_token=bytes_to_address(context.tx_log.topics[3]),  # destToken
+            raw_received_amount=int.from_bytes(data[received_amount_offset:received_amount_offset + 32]),  # noqa: E501
         )
 
     def _decode_uniswap_v2_swap(self, context: DecoderContext) -> EvmDecodingOutput:

@@ -1708,8 +1708,9 @@ def _make_old_swapped_log(
         beneficiary: ChecksumEvmAddress,
         src_token: Asset,
         dest_token: Asset,
+        received_amount: int,
 ) -> EvmTxReceiptLog:
-    """An old V5 Swapped log. The decoder only reads the initiator and the indexed addresses"""
+    """An old V5 Swapped log with the initiator, token addresses and raw payout amount."""
     return EvmTxReceiptLog(
         log_index=5,
         address=PARASWAP_AUGUSTUS_ROUTER,
@@ -1719,7 +1720,7 @@ def _make_old_swapped_log(
             _address_word(src_token.resolve_to_evm_token().evm_address),
             _address_word(dest_token.resolve_to_evm_token().evm_address),
         ],
-        data=bytes(32) + _address_word(initiator) + bytes(96),
+        data=bytes(32) + _address_word(initiator) + bytes(32) + received_amount.to_bytes(32, 'big') + bytes(32),  # noqa: E501
     )
 
 
@@ -1738,14 +1739,23 @@ def _make_transfer_events(
         amount=FVal(amount),
         location_label=owner,
         notes=f'Original {asset.resolve_to_asset_with_symbol().symbol} {event_type.name.lower()}',
+        address=PARASWAP_AUGUSTUS_ROUTER,
     ) for index, (event_type, asset, amount, owner) in enumerate(transfers)]
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[make_evm_address(), make_evm_address()]])
-def test_v5_payout_matched_by_destination_token(
+@pytest.mark.parametrize(('other_asset', 'other_amount', 'other_sender'), [
+    pytest.param(A_LINK, '3', PARASWAP_AUGUSTUS_ROUTER, id='different-token'),
+    pytest.param(A_PAX, '99', None, id='different-sender'),
+    pytest.param(A_PAX, '3', PARASWAP_AUGUSTUS_ROUTER, id='different-amount'),
+])
+def test_v5_payout_matched_to_swap(
         ethereum_transaction_decoder: EthereumTransactionDecoder,
         ethereum_accounts: list[ChecksumEvmAddress],
         caplog: pytest.LogCaptureFixture,
+        other_asset: Asset,
+        other_amount: str,
+        other_sender: ChecksumEvmAddress | None,
 ) -> None:
     """The swap log names the bought token and the beneficiary. An unrelated receive by the
     beneficiary before the payout must stay untouched instead of being taken as the payout."""
@@ -1754,14 +1764,18 @@ def test_v5_payout_matched_by_destination_token(
     initiator, beneficiary = ethereum_accounts
     decoded_events = _make_transfer_events(transaction=transaction, transfers=[
         (HistoryEventType.SPEND, A_USDT, '100', initiator),
-        (HistoryEventType.RECEIVE, A_LINK, '3', beneficiary),
+        (HistoryEventType.RECEIVE, other_asset, other_amount, beneficiary),
         (HistoryEventType.RECEIVE, A_PAX, '99', beneficiary),
     ])
+    spend, unrelated_receive, payout = decoded_events
+    unrelated_receive.address = make_evm_address() if other_sender is None else other_sender
+    original_receive = copy.deepcopy(unrelated_receive)
     swap_log = _make_old_swapped_log(
         initiator=initiator,
         beneficiary=beneficiary,
         src_token=A_USDT,
         dest_token=A_PAX,
+        received_amount=99 * 10**18,
     )
     with (
         caplog.at_level(logging.ERROR),
@@ -1781,10 +1795,9 @@ def test_v5_payout_matched_by_destination_token(
 
     assert output.process_swaps is True
     assert caplog.records == []
-    events = {event.asset: event for event in decoded_events}
-    assert (events[A_USDT].event_type, events[A_USDT].event_subtype, events[A_USDT].location_label) == (HistoryEventType.TRADE, HistoryEventSubType.SPEND, initiator)  # noqa: E501
-    assert (events[A_PAX].event_type, events[A_PAX].event_subtype, events[A_PAX].location_label) == (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, beneficiary)  # noqa: E501
-    assert (events[A_LINK].event_type, events[A_LINK].event_subtype, events[A_LINK].notes) == (HistoryEventType.RECEIVE, HistoryEventSubType.NONE, 'Original LINK receive')  # noqa: E501
+    assert (spend.event_type, spend.event_subtype, spend.location_label) == (HistoryEventType.TRADE, HistoryEventSubType.SPEND, initiator)  # noqa: E501
+    assert (payout.event_type, payout.event_subtype, payout.location_label) == (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE, beneficiary)  # noqa: E501
+    assert original_receive in decoded_events
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[make_evm_address(), make_evm_address()]])
@@ -1807,6 +1820,7 @@ def test_v5_output_fee_paid_by_beneficiary(
         beneficiary=beneficiary,
         src_token=A_USDT,
         dest_token=A_PAX,
+        received_amount=99 * 10**18,
     )
     fee_log = EvmTxReceiptLog(  # 1 PAX from the router to the fee claimer
         log_index=4,
@@ -1857,6 +1871,7 @@ def test_v5_unrelated_spend_of_destination_token(
         beneficiary=user_address,
         src_token=A_USDT,
         dest_token=A_PAX,
+        received_amount=99 * 10**18,
     )
     with (
         caplog.at_level(logging.ERROR),
@@ -1903,6 +1918,7 @@ def test_v5_refund_loop_keeps_payout(
         beneficiary=user_address,
         src_token=A_PAX,
         dest_token=A_PAX,
+        received_amount=99 * 10**18,
     )
     with (
         caplog.at_level(logging.ERROR),
@@ -1926,6 +1942,48 @@ def test_v5_refund_loop_keeps_payout(
         'TRADE RECEIVE 99',
         'TRADE SPEND 100',
     ]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[make_evm_address()]])
+def test_v5_refund_matched_to_swap(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Only the router's refund for the selected spend reduces its amount."""
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Paraswapv5'], Paraswapv5Decoder)  # noqa: E501
+    transaction = make_ethereum_transaction()
+    user_address = ethereum_accounts[0]
+    decoded_events = _make_transfer_events(transaction=transaction, transfers=[
+        (HistoryEventType.RECEIVE, A_USDT, '2', user_address),  # before the swap's spend
+        (HistoryEventType.SPEND, A_USDT, '100', user_address),
+        (HistoryEventType.RECEIVE, A_USDT, '3', user_address),  # from a different address
+        (HistoryEventType.RECEIVE, A_USDT, '200', user_address),  # exceeds the spend
+        (HistoryEventType.RECEIVE, A_USDT, '10', user_address),  # actual refund
+        (HistoryEventType.RECEIVE, A_PAX, '89', user_address),
+    ])
+    early_receive, spend, external_receive, excess_receive, refund, _ = decoded_events
+    external_receive.address = make_evm_address()
+    unrelated_receives = copy.deepcopy([early_receive, external_receive, excess_receive])
+    swap_log = _make_old_swapped_log(
+        initiator=user_address,
+        beneficiary=user_address,
+        src_token=A_USDT,
+        dest_token=A_PAX,
+        received_amount=89 * 10**18,
+    )
+    with patch.object(decoder.evm_txns, 'get_and_ensure_internal_txns_of_parent_in_db', return_value=[]):  # noqa: E501
+        output = decoder._decode_paraswap_swap(context=DecoderContext(
+            tx_log=swap_log,
+            transaction=transaction,
+            action_items=[],
+            all_logs=[swap_log],
+            decoded_events=decoded_events,
+        ))
+
+    assert output.process_swaps is True
+    assert spend.amount == FVal('90')
+    assert refund not in decoded_events
+    assert all(receive in decoded_events for receive in unrelated_receives)
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[make_evm_address()]])
