@@ -3,7 +3,7 @@ from abc import ABC
 from typing import TYPE_CHECKING
 
 from rotkehlchen.assets.asset import CryptoAsset, EvmToken
-from rotkehlchen.assets.utils import asset_normalized_value
+from rotkehlchen.assets.utils import asset_normalized_value, token_normalized_value_decimals
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import ETH_SPECIAL_ADDRESS, ZERO_ADDRESS
@@ -63,6 +63,7 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
             candidate_events: tuple[EvmEvent, EvmEvent] | None = None,
             spend_token: ChecksumEvmAddress | None = None,
             receive_token: ChecksumEvmAddress | None = None,
+            raw_received_amount: int | None = None,
     ) -> EvmDecodingOutput:
         """This function is used to decode the swap done by paraswap.
         The spend is taken from the sender and the receive from the sender or the receiver,
@@ -71,8 +72,8 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
         since sender should always be a tracked address.
         If the caller already matched the swap legs, only inspect those events.
         If the swap log names the sold and bought tokens, the spend and the receive must be
-        of those tokens and the receive must have gone to the receiver. The tokens are only
-        compared with the existing events, never queried or created.
+        of those tokens and the receive must be a router payout to the receiver. The tokens
+        are only compared with the existing events, never queried or created.
         """
         if not self.base.any_tracked((sender,) if receiver is None else (sender, receiver)):
             return DEFAULT_EVM_DECODING_OUTPUT
@@ -80,6 +81,7 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
         spend_identifier = None if spend_token is None else self._swap_token_identifier(spend_token)  # noqa: E501
         receive_identifier = None if receive_token is None else self._swap_token_identifier(receive_token)  # noqa: E501
         out_event: EvmEvent | None = None
+        in_event: EvmEvent | None
         receive_events: list[EvmEvent] = []
         fee_event: EvmEvent | None = None
         fee_asset: CryptoAsset | None = None
@@ -106,22 +108,47 @@ class ParaswapCommonDecoder(EvmDecoderInterface, ABC):
 
         if receive_identifier is not None:  # the swap log names the bought asset and who got it
             payout_owner = sender if receiver is None else receiver
-            in_event = next((x for x in receive_events if x.asset.identifier == receive_identifier and x.location_label == payout_owner), None)  # noqa: E501
+            payouts = [event for event in receive_events if (
+                event.asset.identifier == receive_identifier and
+                event.location_label == payout_owner and
+                event.address == self.router_address and
+                event.event_type == HistoryEventType.RECEIVE
+            )]
+            if len(payouts) == 1:  # the reported amount can include fees withheld by the router
+                in_event = payouts[0]
+            elif len(payouts) > 1 and raw_received_amount is not None:
+                payout_asset = payouts[0].asset.resolve_to_crypto_asset()
+                received_amount = token_normalized_value_decimals(
+                    token_amount=raw_received_amount,
+                    token_decimals=payout_asset.decimals if isinstance(payout_asset, EvmToken) else 18,  # noqa: E501
+                )
+                matching_payouts = [event for event in payouts if event.amount == received_amount]
+                in_event = matching_payouts[0] if len(matching_payouts) == 1 else None
+            else:
+                in_event = None
         else:  # the bought asset is the first received asset that differs from the spent one
             in_event = next((x for x in receive_events if x.asset != out_event.asset), None)
         if in_event is None:
             log.error(
-                'Could not find a receive event of an asset other than the spent %s when decoding %s paraswap swap %s',  # noqa: E501
-                out_event.asset,
+                'Could not identify the payout when decoding %s paraswap swap %s',
                 self.node_inquirer.chain_name,
                 context.transaction.tx_hash,
             )
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        for event in receive_events:  # a receive of the spent asset is a partial refund of it
-            if event is not in_event and event.asset == out_event.asset and event.location_label == sender:  # noqa: E501
-                out_event.amount -= event.amount
-                context.decoded_events.remove(event)
+        for event in receive_events:
+            if event is in_event or event.asset != out_event.asset or event.location_label != sender:  # noqa: E501
+                continue
+            if receive_identifier is not None and (
+                event.event_type != HistoryEventType.RECEIVE or
+                event.address != self.router_address or
+                event.amount >= out_event.amount or
+                (spend_token not in (ZERO_ADDRESS, ETH_SPECIAL_ADDRESS) and
+                 event.sequence_index <= out_event.sequence_index)
+            ):  # ERC-20 refunds follow the spend. Native transfers are decoded before the logs.
+                continue
+            out_event.amount -= event.amount
+            context.decoded_events.remove(event)
 
         out_event.counterparty = CPT_PARASWAP
         out_event.event_type = HistoryEventType.TRADE
