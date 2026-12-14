@@ -600,6 +600,7 @@ def test_query_all_balances_warms_price_cache(rotkehlchen_api_server: APIServer)
     assert set(price_mock.call_args_list[0].args[0]) == {A_ETH, A_LUSD}
 
 
+@pytest.mark.parametrize('number_of_eth_accounts', [0])
 def test_query_all_balances_applies_exclusion_to_cached_balances(
         rotkehlchen_api_server: APIServer,
 ) -> None:
@@ -613,6 +614,9 @@ def test_query_all_balances_applies_exclusion_to_cached_balances(
         json={'assets': [A_ETH.identifier]},
     ))
     with rotki.data.db.user_write() as cursor:
+        rotki.data.db.set_settings(cursor, ModifiableDBSettings(
+            main_currency=A_USD.resolve_to_asset_with_oracles(),
+        ))
         cursor.execute('INSERT OR IGNORE INTO assets(identifier) VALUES (?)', (A_ETH.identifier,))
         cursor.execute(
             'INSERT INTO timed_balances(category, timestamp, currency, amount, usd_value) '
