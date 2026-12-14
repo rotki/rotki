@@ -66,7 +66,7 @@ from rotkehlchen.types import (
     Timestamp,
     TokenKind,
 )
-from rotkehlchen.utils.misc import timestamp_to_daystart_timestamp, ts_now
+from rotkehlchen.utils.misc import timestamp_to_date, timestamp_to_daystart_timestamp, ts_now
 from rotkehlchen.utils.mixins.penalizable_oracle import PenalizablePriceOracleMixin
 
 if TYPE_CHECKING:
@@ -222,6 +222,32 @@ def _oracles_skip_without_reason(price_historian: Any) -> None:
             mock: Any = oracle_instance  # isinstance narrows away the mock's attributes
             mock.skipped_for_penalty.return_value = False
             mock.skipped_for_rate_limit.return_value = False
+
+
+def test_missing_historical_price_uses_utc_when_local_time_is_unavailable(
+        fake_price_historian: PriceHistorian,
+        inquirer: Inquirer,  # pylint: disable=unused-argument
+) -> None:
+    _oracles_skip_without_reason(fake_price_historian)
+
+    def format_timestamp(ts: Timestamp, formatstr: str, treat_as_local: bool = False) -> str:
+        if treat_as_local:
+            raise OSError(22, 'Invalid argument')
+        return timestamp_to_date(ts=ts, formatstr=formatstr)
+
+    with (
+        patch('rotkehlchen.errors.price.timestamp_to_date', side_effect=format_timestamp),
+        pytest.raises(NoPriceForGivenTimestamp) as exc_info,
+    ):
+        fake_price_historian.query_historical_price(
+            from_asset=A_BTC,
+            to_asset=A_USD,
+            timestamp=Timestamp(2),
+        )
+
+    assert str(exc_info.value) == (
+        'Unable to query a historical price for "BTC" to "USD" at 01/01/1970, 00:00:02 UTC'
+    )
 
 
 @pytest.mark.parametrize('penalized', [True, False])

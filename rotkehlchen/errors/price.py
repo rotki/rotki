@@ -23,16 +23,15 @@ class NoPriceForGivenTimestamp(Exception):
         self.rate_limited = rate_limited
         self.cacheable_miss = cacheable_miss
         self.remote_error = remote_error
+        date_format = '%d/%m/%Y, %H:%M:%S'
+        try:
+            date = timestamp_to_date(ts=time, formatstr=date_format, treat_as_local=True)
+        except OSError:
+            date = timestamp_to_date(ts=time, formatstr=f'{date_format} UTC')
+
         super().__init__(
-            'Unable to query a historical price for "{}" to "{}" at {}'.format(
-                from_asset.identifier,
-                to_asset.identifier,
-                timestamp_to_date(
-                    ts=time,
-                    formatstr='%d/%m/%Y, %H:%M:%S',
-                    treat_as_local=True,
-                ),
-            ),
+            f'Unable to query a historical price for "{from_asset.identifier}" '
+            f'to "{to_asset.identifier}" at {date}',
         )
 
 
