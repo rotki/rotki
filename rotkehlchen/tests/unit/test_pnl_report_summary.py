@@ -527,7 +527,7 @@ def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> N
         'taxable_pnl': '660.07',
         'taxfree_pnl': '3000.02',
         'total_pnl': '3660.09',
-        'proceeds': '6310.15',
+        'proceeds': '6110.13',
         'basis_removed': '2450.04',
         'num_events': 6,
         'num_unpriced_events': 0,
@@ -1247,7 +1247,7 @@ def test_summary_open_data_issues_with_alias_filters(database: DBHandler) -> Non
                 (A_ETH, TS_2025_JAN): FVal('2500'),
             },
             {
-                'proceeds': '5000',
+                'proceeds': '0',
                 'basis_removed': '2000',
                 'taxable_pnl': '-2000',
                 'total_pnl': '-2000',
@@ -2779,9 +2779,12 @@ def test_summary_default_spend_rule_stays_disposal_while_fee_subtypes_classify_a
     by_category = {row['key']: row for row in summary['breakdowns']['by_category']}
     assert set(by_category.keys()) == {'disposal', 'fee'}
     assert by_category['disposal']['num_events'] == 1
+    assert by_category['disposal']['proceeds'] == '0'
     assert by_category['disposal']['realized_pnl'] == '-100'
     assert by_category['fee']['num_events'] == 2
+    assert by_category['fee']['proceeds'] == '0'
     assert by_category['fee']['realized_pnl'] == '-200'
+    assert summary['totals']['proceeds'] == '0'
     _assert_breakdowns_reconcile(summary)
 
 
@@ -5764,3 +5767,95 @@ def test_summary_out_of_range_timestamps_use_fallback_month_key(database: DBHand
             for k in ('by_category', 'by_asset', 'by_location', 'by_month')
         ) + 1  # grand_total
     )
+
+
+def test_summary_entire_amount_spend_zeroes_proceeds_and_preserves_identity(
+        database: DBHandler,
+) -> None:
+    """`count_entire_amount_spend=True` spends (such as fees and zero-proceeds losses) must not
+    add their FMV to summary `proceeds`, while FMV disposal payments
+    (`count_entire_amount_spend=False`) preserve `proceeds - basis_removed == total_pnl`."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYMENT,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=False,
+    )
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=True,
+    )
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=True,
+    )
+
+    run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='100', asset=A_DAI),  # noqa: E501
+            make_evm_event(Timestamp(TS_2025_JAN - 600), HistoryEventType.RECEIVE, amount='2', asset=A_ETH),  # noqa: E501
+            # 1) Payment spend at 1:1 -> proceeds=31.31, basis=31.31, realized_pnl=0
+            make_evm_event(
+                timestamp=TS_2025_JAN,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.PAYMENT,
+                amount='31.31',
+                asset=A_DAI,
+            ),
+            # 2) Entire-amount spend (loss) -> proceeds=0 in summary, basis=100, realized_pnl=-100
+            make_evm_event(
+                timestamp=Timestamp(TS_2025_JAN + 60),
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                amount='1',
+                asset=A_ETH,
+            ),
+            # 3) Gas/fee spend -> proceeds=0 in summary, basis=100, realized_pnl=-100
+            make_evm_event(
+                timestamp=Timestamp(TS_2025_JAN + 120),
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.FEE,
+                amount='1',
+                asset=A_ETH,
+            ),
+        ],
+        price_map=lambda asset, _to, ts: Price(
+            FVal('1') if asset == A_DAI else (FVal('100') if ts < TS_2025_JAN else FVal('200')),
+        ),
+    )
+
+    filter_query = HistoryEventFilterQuery.make(from_ts=TS_2025_JAN)
+    summary = query_pnl_report_summary(database=database, filter_query=filter_query)
+    assert_preloaded_parity(database, filter_query, summary)
+
+    totals = summary['totals']
+    assert totals['proceeds'] == '31.31'
+    assert totals['basis_removed'] == '231.31'
+    assert totals['total_pnl'] == '-200'
+    assert FVal(totals['proceeds']) - FVal(totals['basis_removed']) == FVal(totals['total_pnl'])
+
+    by_category = {row['key']: row for row in summary['breakdowns']['by_category']}
+    assert by_category['disposal']['proceeds'] == '31.31'
+    assert by_category['disposal']['basis_removed'] == '131.31'
+    assert by_category['disposal']['realized_pnl'] == '-100'
+    assert by_category['fee']['proceeds'] == '0'
+    assert by_category['fee']['basis_removed'] == '100'
+    assert by_category['fee']['realized_pnl'] == '-100'
+    for cat_row in by_category.values():
+        assert (
+            FVal(cat_row['proceeds']) - FVal(cat_row['basis_removed']) ==
+            FVal(cat_row['total_pnl'])
+        )
+    _assert_breakdowns_reconcile(summary)

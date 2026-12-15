@@ -3127,3 +3127,87 @@ def test_eth2_unfunded_deposit_lot_provenance_uses_validator_account_label(
         'acquired_account_label': TEST_ADDR2,
         'acquired_basis_source': 'price_oracle',
     })
+
+
+def test_entire_amount_spend_summary_proceeds_reconciliation(
+        database: DBHandler,
+        tmp_path: Path,
+) -> None:
+    """For `count_cost_basis_pnl=True, count_entire_amount_spend=True` spends, `pnl_events.csv`
+    and `lot_disposals.csv` retain matching `proceeds` and `expense` (so `proceeds - cost_basis -
+    expense == total_pnl`), while `summary.csv` excludes those canceling proceeds so
+    `proceeds - basis_consumed == total_pnl` holds on the summary."""
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    add_accounting_rule(
+        database,
+        HistoryEventType.SPEND,
+        HistoryEventSubType.PAYMENT,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=True,
+    )
+    _buy_id, sell_id, spend_id = _run_usd_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(JAN_10_2024, HistoryEventType.RECEIVE, amount='2'),
+            make_evm_event(FEB_15_2024, HistoryEventType.SPEND, amount='1'),
+            make_evm_event(
+                MAR_20_2024,
+                HistoryEventType.SPEND,
+                amount='1',
+                event_subtype=HistoryEventSubType.PAYMENT,
+            ),
+        ],
+        price_map={
+            (A_ETH, JAN_10_2024): '1000',
+            (A_ETH, FEB_15_2024): '2000',
+            (A_ETH, MAR_20_2024): '2000',
+        },
+    )
+
+    fq = HistoryEventFilterQuery.make(from_ts=JAN_01_2024, to_ts=DEC_31_2024)
+    summary = query_pnl_report_summary(database=database, filter_query=fq)
+    parsed = _export_and_parse(
+        database,
+        tmp_path,
+        {PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS, PnlExportFile.SUMMARY},
+        filter_query=fq,
+    )
+    _, pnl_rows = parsed[PnlExportFile.PNL_EVENTS]
+    _, lot_rows = parsed[PnlExportFile.LOT_DISPOSALS]
+    _, sum_rows = parsed[PnlExportFile.SUMMARY]
+
+    by_id = {row['event_id']: row for row in pnl_rows}
+    _assert_subset(by_id[str(sell_id)], {
+        'proceeds_usd': '2000',
+        'cost_basis_usd': '1000',
+        'expense_usd': '0',
+        'total_pnl_usd': '1000',
+    })
+    _assert_subset(by_id[str(spend_id)], {
+        'proceeds_usd': '2000',
+        'cost_basis_usd': '1000',
+        'expense_usd': '2000',
+        'total_pnl_usd': '-1000',
+    })
+    for row in pnl_rows:
+        assert (
+            FVal(row['proceeds_usd']) - FVal(row['cost_basis_usd']) - FVal(row['expense_usd']) ==
+            FVal(row['total_pnl_usd'])
+        )
+        event_lots = [lot for lot in lot_rows if lot['disposal_event_id'] == row['event_id']]
+        _assert_lot_totals_reconcile(row, event_lots)
+
+    grand = next(row for row in sum_rows if row['section'] == 'grand_total')
+    assert grand['proceeds_usd'] == summary['totals']['proceeds'] == '2000'
+    assert grand['basis_consumed_usd'] == summary['totals']['basis_removed'] == '2000'
+    assert grand['total_pnl_usd'] == summary['totals']['total_pnl'] == '0'
+    assert (
+        FVal(grand['proceeds_usd']) ==
+        sum((FVal(r['proceeds_usd']) for r in pnl_rows), start=ZERO) -
+        sum((FVal(r['expense_usd']) for r in pnl_rows), start=ZERO)
+    )
+    assert (
+        FVal(grand['proceeds_usd']) - FVal(grand['basis_consumed_usd']) ==
+        FVal(grand['total_pnl_usd'])
+    )

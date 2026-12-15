@@ -68,6 +68,7 @@ from rotkehlchen.api.websockets.typedefs import (
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
+from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
@@ -2225,6 +2226,61 @@ def _handle_ignored_swap_slice(
     return True
 
 
+def _has_zero_amount_counterpart_leg(
+        unpaired_swap_slice: Sequence[HistoryBaseEntry],
+        other_events: Sequence[HistoryBaseEntry],
+) -> bool:
+    """Whether every non-fee leg in `unpaired_swap_slice` has a zero-amount opposite-direction
+    counterpart leg of the same `event_type` in `other_events`."""
+    non_fee_legs = [
+        ev for ev in unpaired_swap_slice
+        if ev.amount > ZERO and ev.event_subtype != HistoryEventSubType.FEE
+    ]
+    if len(non_fee_legs) == 0:
+        return False
+
+    zero_counterparts: set[tuple[HistoryEventType, EventDirection]] = set()
+    for ev in other_events:
+        if (
+            ev.amount == ZERO and
+            ev.event_subtype != HistoryEventSubType.FEE and
+            (direction := ev.maybe_get_direction()) is not None
+        ):
+            zero_counterparts.add((ev.event_type, direction))
+
+    if len(zero_counterparts) == 0:
+        return False
+
+    for leg in non_fee_legs:
+        leg_dir = leg.maybe_get_direction()
+        if leg_dir is None:
+            return False
+        opposite_dir = EventDirection.IN if leg_dir == EventDirection.OUT else EventDirection.OUT
+        if (leg.event_type, opposite_dir) not in zero_counterparts:
+            return False
+
+    return True
+
+
+def _is_standalone_non_swap_slice(
+        unpaired_swap_slice: Sequence[HistoryBaseEntry],
+) -> bool:
+    """Whether `unpaired_swap_slice` consists solely of legitimately single-sided events
+    that should not raise `INCOMPLETE_SWAP`, namely ENS v2 NameWrapper `MIGRATE/SPEND`
+    migrations (`counterparty == CPT_ENS`).
+    """
+    non_fee_legs = [
+        ev for ev in unpaired_swap_slice
+        if ev.amount > ZERO and ev.event_subtype != HistoryEventSubType.FEE
+    ]
+    return len(non_fee_legs) > 0 and all(
+        ev.event_type == HistoryEventType.MIGRATE and
+        ev.event_subtype == HistoryEventSubType.SPEND and
+        getattr(ev, 'counterparty', None) == CPT_ENS
+        for ev in non_fee_legs
+    )
+
+
 def _detect_incomplete_swaps(
         events: Sequence[HistoryBaseEntry],
         rules: _Rules,
@@ -2245,7 +2301,7 @@ def _detect_incomplete_swaps(
 
     confirmed_standalone_ids: set[int] = set()
     for group_events in groups.values():
-        swap_slices, _basis_transfer_slices, unpaired_swap_slice, _other_events = (
+        swap_slices, _basis_transfer_slices, unpaired_swap_slice, other_events = (
             _partition_group_slices(
                 group_events=group_events,
                 rules=rules,
@@ -2271,17 +2327,22 @@ def _detect_incomplete_swaps(
                 single_exchange_labels=single_exchange_labels,
             )
 
-        if len(unpaired_swap_slice) > 0 and not _handle_ignored_swap_slice(
-            slice_events=unpaired_swap_slice,
-            ignored_asset_ids=ignored_asset_ids,
-            standalone_resolutions=standalone_resolutions,
-            treat_eth2_as_eth=treat_eth2_as_eth,
-            cost_basis_pass=cost_basis_pass,
-            confirmed_standalone_ids=confirmed_standalone_ids,
-            swapped_asset_ids=swapped_asset_ids,
-            fiat_asset_ids=fiat_asset_ids,
-            bucket_cache=bucket_cache,
-            single_exchange_labels=single_exchange_labels,
+        if (
+            len(unpaired_swap_slice) > 0 and
+            not _handle_ignored_swap_slice(
+                slice_events=unpaired_swap_slice,
+                ignored_asset_ids=ignored_asset_ids,
+                standalone_resolutions=standalone_resolutions,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                cost_basis_pass=cost_basis_pass,
+                confirmed_standalone_ids=confirmed_standalone_ids,
+                swapped_asset_ids=swapped_asset_ids,
+                fiat_asset_ids=fiat_asset_ids,
+                bucket_cache=bucket_cache,
+                single_exchange_labels=single_exchange_labels,
+            ) and
+            not _has_zero_amount_counterpart_leg(unpaired_swap_slice, other_events) and
+            not _is_standalone_non_swap_slice(unpaired_swap_slice)
         ):
             slice_is_stale = (
                 cost_basis_pass.from_ts is None or
