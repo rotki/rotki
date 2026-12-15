@@ -1,4 +1,5 @@
 import logging
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, overload
 
 import regex
@@ -16,6 +17,7 @@ from rotkehlchen.assets.asset import (
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.evm.constants import DEFAULT_TOKEN_DECIMALS
 from rotkehlchen.chain.solana.utils import is_solana_token_nft
+from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import (
     A_BSC_BNB,
     A_ETH,
@@ -804,21 +806,30 @@ def symbol_to_asset_or_token(
 
 
 def token_normalized_value_decimals(token_amount: int, token_decimals: int | None) -> FVal:
+    if token_amount == 0:
+        return ZERO
+
     if token_decimals is None:  # if somehow no info on decimals ends up here assume 18
         token_decimals = 18
 
-    return token_amount / (FVal(10) ** FVal(token_decimals))
+    return FVal._from_decimal(Decimal(token_amount).scaleb(-token_decimals))
 
 
 def normalized_fval_value_decimals(amount: FVal, decimals: int) -> FVal:
-    return amount / (FVal(10) ** FVal(decimals))
+    if not amount.num:
+        return ZERO
+
+    return FVal._from_decimal(amount.num.scaleb(-decimals))
 
 
 def token_raw_value_decimals(token_amount: FVal, token_decimals: int | None) -> int:
+    if not token_amount.num:
+        return 0
+
     if token_decimals is None:  # if somehow no info on decimals ends up here assume 18
         token_decimals = 18
 
-    return (token_amount * (FVal(10) ** FVal(token_decimals))).to_int(exact=False)
+    return int(token_amount.num.scaleb(token_decimals))
 
 
 def token_normalized_value(
