@@ -1,5 +1,5 @@
 import typing
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -7,6 +7,7 @@ import pytest
 from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX
 from rotkehlchen.chain.evm.contracts import EvmContract
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.weth.constants import (
     CHAIN_ID_TO_WETH_MAPPING,
     CHAINS_WITHOUT_NATIVE_ETH,
@@ -21,9 +22,11 @@ from rotkehlchen.chain.evm.types import (
 from rotkehlchen.constants import ONE
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
+    RecoverableRemoteError,
     RemoteError,
     RequestTooLargeError,
 )
+from rotkehlchen.externalapis.etherscan_like import HasChainActivity
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.serialization.deserialize import deserialize_evm_transaction
@@ -46,11 +49,14 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
+    from rotkehlchen.chain.ethereum.manager import EthereumManager
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.chain.gnosis.node_inquirer import GnosisInquirer
     from rotkehlchen.externalapis.etherscan_like import TokenTransferAction
+    from rotkehlchen.types import ChecksumEvmAddress
 
 
 def test_asset_id_is_evm_token():
@@ -316,6 +322,88 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
 
         assert query('tokennfttx') == [hashes[0], *hashes[4:8]]
         assert query('tokentx') == hashes  # ERC20 transfers are not filtered
+
+
+@pytest.mark.parametrize('indexer_name', ['etherscan', 'blockscout'])
+def test_has_activity_checks_nfts_last(
+        ethereum_inquirer: EthereumInquirer,
+        indexer_name: str,
+) -> None:
+    """An address that only received NFTs has token activity, but a balance counts first."""
+    indexer = getattr(ethereum_inquirer, indexer_name)
+    actions: list[str] = []
+    balance = 0
+
+    def query(action: str, **kwargs: Any) -> list[dict[str, str]] | int:
+        actions.append(action)
+        if action == 'balance':
+            return balance
+        return [{'hash': '0x1'}] if action == 'tokennfttx' else []
+
+    with patch.object(indexer, '_query', side_effect=query):
+        assert indexer.has_activity(ChainID.ETHEREUM, address := make_evm_address()) == HasChainActivity.TOKENS  # noqa: E501
+        assert actions == ['txlist', 'txlistinternal', 'tokentx', 'balance', 'tokennfttx']
+        balance = 1
+        assert indexer.has_activity(ChainID.ETHEREUM, address) == HasChainActivity.BALANCE
+
+
+def _is_spammed_by_nft(
+        manager: EthereumManager,
+        nft_address: ChecksumEvmAddress,
+        collectible_id: int = 1,
+        transfers_num: int = 1,
+) -> bool:
+    """Check an address whose only activity is a transaction with the given NFT transfers"""
+    receipt = {'logs': [{
+        'topics': ['0x' + ERC20_OR_ERC721_TRANSFER.hex(), '0x0', '0x0', hex(collectible_id)],
+        'address': nft_address,
+    }] * transfers_num}
+    with (
+        patch.object(manager.node_inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(manager.node_inquirer, 'get_transaction_receipt', return_value=receipt),
+        patch.object(manager.node_inquirer, 'get_token_transaction_hashes', side_effect=lambda action, **kwargs: iter([[make_evm_tx_hash()] if action == 'tokennfttx' else []])),  # noqa: E501
+    ):
+        return manager.transactions.address_has_been_spammed(make_evm_address())
+
+
+def test_nfts_make_an_address_active(ethereum_manager: EthereumManager) -> None:
+    """NFTs make an address active unless they are ignored or were airdropped to many at once."""
+    nft_address, database = make_evm_address(), ethereum_manager.transactions.database
+    with database.user_write() as write_cursor:
+        database.ignore_multiple_assets(write_cursor, [f'eip155:1/erc721:{nft_address}/7'])
+
+    assert _is_spammed_by_nft(ethereum_manager, nft_address, collectible_id=7) is True
+    assert _is_spammed_by_nft(ethereum_manager, nft_address, collectible_id=8) is False
+    assert _is_spammed_by_nft(ethereum_manager, nft_address, transfers_num=50) is False
+    assert _is_spammed_by_nft(ethereum_manager, nft_address, transfers_num=51) is True
+
+
+@pytest.mark.parametrize('failing_action', ['tokentx', 'tokennfttx'])
+def test_failed_spam_check_is_retried(
+        blockchain: ChainsAggregator,
+        failing_action: str,
+) -> None:
+    """If the spam check fails the chain is neither active nor inactive, and is checked again."""
+    inquirer = blockchain.ethereum.node_inquirer
+
+    def get_hashes(action: str, **kwargs: Any) -> Iterator[list[EVMTxHash]]:
+        if action == failing_action:
+            raise RecoverableRemoteError('rate limited', cause=FailureCause.RATE_LIMITED)
+        return iter([[]])
+
+    with (
+        patch.object(inquirer, 'has_activity', return_value=HasChainActivity.TOKENS),
+        patch.object(inquirer, 'get_blocknumber_by_time', return_value=1),
+        patch.object(inquirer, 'get_token_transaction_hashes', side_effect=get_hashes),
+    ):
+        assert blockchain.check_single_address_activity(
+            address=(address := make_evm_address()),
+            chains=[SupportedBlockchain.ETHEREUM],
+            started_at=None,
+        ) == ([], [SupportedBlockchain.ETHEREUM])
+
+    with blockchain._activity_retries.rechecking() as pending:
+        assert (address, SupportedBlockchain.ETHEREUM) in pending
 
 
 def test_deserialize_evm_transaction_uses_cached_block_timestamp(

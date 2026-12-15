@@ -291,7 +291,7 @@ def test_detect_evm_accounts_spam_tx(polygon_pos_manager: PolygonPOSManager) -> 
         chain_id=ChainID.POLYGON_POS,
         protocol=SPAM_PROTOCOL,
     )
-    assert polygon_pos_manager.transactions.address_has_been_spammed(evm_address) is True
+    assert polygon_pos_manager.transactions._has_only_spam_transfers(evm_address, action='tokentx', end_ts=ts_now()) is True  # noqa: E501
 
     spam_assets = [
         Asset('eip155:137/erc20:0xb76c90B51338016011Eaf27C348E3D84A623C5BF'),
@@ -307,7 +307,7 @@ def test_detect_evm_accounts_spam_tx(polygon_pos_manager: PolygonPOSManager) -> 
         for asset in spam_assets:
             db.add_to_ignored_assets(write_cursor=write_cursor, asset=asset)
 
-    assert polygon_pos_manager.transactions.address_has_been_spammed(evm_address) is True
+    assert polygon_pos_manager.transactions._has_only_spam_transfers(evm_address, action='tokentx', end_ts=ts_now()) is True  # noqa: E501
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -318,8 +318,8 @@ def test_detect_evm_accounts_spam_tx_gnosis(
         allow_gnosis_etherscan: None,
 ) -> None:
     """
-    Test that an account with only erc20 transfers of spam tokens gets marked as spam
-    and does not get detected as a tracked account in the EVM chain.
+    Test that the erc20 transfers of an account are marked as spam if they are all of spam tokens.
+    Only those are checked, since the account has also received POAPs, which are not spam.
 
     The tested address has received the following spam tokens:
     eip155:100/erc20:0x8786B9c1a0C676B191284A4Bc7e448321197BB05
@@ -351,7 +351,7 @@ def test_detect_evm_accounts_spam_tx_gnosis(
             protocol=SPAM_PROTOCOL,
         )
 
-    assert gnosis_manager.transactions.address_has_been_spammed(evm_address) is True
+    assert gnosis_manager.transactions._has_only_spam_transfers(evm_address, action='tokentx', end_ts=ts_now()) is True  # noqa: E501
 
     # check that the cache is updated
     with database.conn.read_ctx() as cursor:
@@ -366,7 +366,7 @@ def test_detect_evm_accounts_spam_tx_gnosis(
 
     block_number = gnosis_manager.node_inquirer.get_blocknumber_by_time(ts=result, closest='before')  # noqa: E501
     with patch('requests.get') as mocked_get:
-        assert gnosis_manager.transactions.address_has_been_spammed(evm_address) is True
+        assert gnosis_manager.transactions._has_only_spam_transfers(evm_address, action='tokentx', end_ts=ts_now()) is True  # noqa: E501
         # verify that the gnosiscan API get's queried with the last recorded blocknumber
         assert all(f'startBlock={block_number}' in call.args[0] for call in mocked_get.mock_calls), "URL must contain 'startBlock=' and correct block number"  # noqa: E501
 
@@ -393,8 +393,10 @@ def test_detect_spammed_transaction_new_token(
         'get_dynamic_cache',
         side_effect=lambda *args, **kwargs: 1717116105,
     ):
-        assert base_manager.transactions.address_has_been_spammed(
+        assert base_manager.transactions._has_only_spam_transfers(
             address=base_accounts[0],
+            action='tokentx',
+            end_ts=ts_now(),
         ) is True
 
 

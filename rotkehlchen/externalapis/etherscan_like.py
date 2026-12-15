@@ -91,7 +91,7 @@ class HasChainActivity(Enum):
     """
     Classify the type of transaction first found in blockscout/etherscan.
     TRANSACTIONS means that the endpoint for transactions/internal transactions
-    had entries, TOKENS means that the tokens endpoint had entries, BALANCE means
+    had entries, TOKENS means that the ERC20 or ERC721 endpoint had entries, BALANCE means
     that the address has a non-zero native asset balance and NONE means that no
     activity was found."""
     TRANSACTIONS = auto()
@@ -919,11 +919,11 @@ class EtherscanLikeApi(ABC):
             chain_id: SUPPORTED_CHAIN_IDS,
             account: ChecksumEvmAddress,
     ) -> HasChainActivity:
-        """Queries native asset balance, transactions, internal_txs and tokentx for an address
-        with limit=1 just to quickly determine if the account has had any activity in the chain.
-        We make a distinction between transactions and ERC20 transfers since ERC20
-        are often spammed. If there was no activity at all we return the enum value
-        NONE.
+        """Queries native asset balance, transactions, internal_txs, tokentx and tokennfttx for an
+        address with limit=1 just to quickly determine if the account has had any activity in the
+        chain. We make a distinction between transactions and token transfers since tokens
+        are often spammed. NFTs are checked last so that an address with a balance is not judged
+        by them. If there was no activity at all we return the enum value NONE.
         """
         options = {'address': str(account), 'page': 1, 'offset': 1}
         result = self._query(chain_id=chain_id, module='account', action='txlist', options=options)
@@ -944,6 +944,9 @@ class EtherscanLikeApi(ABC):
             )
             if int(balance) != 0:
                 return HasChainActivity.BALANCE
+        result = self._query(chain_id=chain_id, module='account', action='tokennfttx', options=options)  # noqa: E501
+        if len(result) != 0:
+            return HasChainActivity.TOKENS
         return HasChainActivity.NONE
 
     def get_contract_abi(

@@ -972,11 +972,11 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             chain_id: SUPPORTED_CHAIN_IDS,
             account: ChecksumEvmAddress,
     ) -> HasChainActivity:
-        """Queries native asset balance, transactions, internal_txs and tokentx for an address
-        just to quickly determine if the account has had any activity in the chain.
-        We make a distinction between transactions and ERC20 transfers since ERC20
-        are often spammed. If there was no activity at all we return the enum value
-        NONE.
+        """Queries native asset balance, transactions, internal_txs, tokentx and tokennfttx for an
+        address just to quickly determine if the account has had any activity in the chain.
+        We make a distinction between transactions and token transfers since tokens
+        are often spammed. NFTs are checked last so that an address with a balance is not judged
+        by them. If there was no activity at all we return the enum value NONE.
 
         May raise: RemoteError
         """
@@ -1024,13 +1024,21 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             if balance != 0:
                 return HasChainActivity.BALANCE
 
+        result, _ = self._query_for_activity(
+            chain_id=chain_id,
+            account=account,
+            action='tokennfttx',
+        )
+        if isinstance(result, list) and len(result) != 0:
+            return HasChainActivity.TOKENS
+
         return HasChainActivity.NONE
 
     def _query_for_activity(
             self,
             chain_id: SUPPORTED_CHAIN_IDS,
             account: ChecksumEvmAddress,
-            action: Literal['txlist', 'txlistinternal', 'tokentx', 'balance'],
+            action: Literal['txlist', 'txlistinternal', 'tokentx', 'tokennfttx', 'balance'],
     ) -> tuple[list[dict[str, Any]] | int, bool]:
         """Query a Blockscout account action for activity detection.
 
