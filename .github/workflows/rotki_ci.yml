@@ -624,6 +624,7 @@ jobs:
     secrets:
       ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
     permissions:
+      actions: read  # download latest nightly e2e-durations artifact
       contents: read
       id-token: write  # the Codecov upload authenticates with OIDC
 
@@ -634,6 +635,7 @@ jobs:
     with:
       build_only: true
     permissions:
+      actions: read  # unused with build_only, but GitHub validates every nested job's permissions
       contents: read
       id-token: write  # unused with build_only, but GitHub validates every nested job's permissions
 
