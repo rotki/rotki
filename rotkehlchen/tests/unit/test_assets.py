@@ -1186,3 +1186,38 @@ def test_get_or_create_token_concurrent_packaged_recovery(
     assert second.identifier == A_DAI.identifier
     assert add_spy.call_count == 1
     assert lock_states == [True]
+
+
+def test_noncanonical_packaged_recovery_and_symbol_repair(globaldb: GlobalDBHandler) -> None:
+    """Packaged recovery works for noncanonical identifiers and Asset.symbol_or_name()."""
+    # 1. Corrupt bundled DAI locally as OWN_CHAIN and recover via lowercase identifier
+    with globaldb.conn.write_ctx() as write_cursor:
+        write_cursor.execute(
+            'UPDATE assets SET type=? WHERE identifier=?',
+            (AssetType.OWN_CHAIN.serialize_for_db(), A_DAI.identifier),
+        )
+    AssetResolver.clean_memory_cache(A_DAI.identifier)
+    assert type(AssetResolver.resolve_asset(A_DAI.identifier)) is CryptoAsset
+
+    recovered_dai = EvmToken(A_DAI.identifier.lower())
+    assert recovered_dai.identifier == A_DAI.identifier
+    assert recovered_dai.symbol == 'DAI'
+    AssetResolver.clean_memory_cache(A_DAI.identifier)
+    assert isinstance(AssetResolver.resolve_asset(A_DAI.identifier), EvmToken)
+
+    # 2. Corrupt bundled ETH locally as CustomAsset and verify symbol_or_name() repairs it
+    with globaldb.conn.write_ctx() as write_cursor:
+        write_cursor.execute(
+            'UPDATE assets SET type=?, name=? WHERE identifier=?',
+            (AssetType.CUSTOM_ASSET.serialize_for_db(), 'Custom ETH', 'ETH'),
+        )
+        write_cursor.execute(
+            'INSERT INTO custom_assets(identifier, type, notes) VALUES(?, ?, ?)',
+            ('ETH', 'real_estate', ''),
+        )
+    AssetResolver.clean_memory_cache('ETH')
+    assert isinstance(Asset('ETH').resolve(), CustomAsset)
+
+    assert Asset('ETH').symbol_or_name() == 'ETH'
+    AssetResolver.clean_memory_cache('ETH')
+    assert type(Asset('ETH').resolve()) is CryptoAsset
