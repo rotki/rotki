@@ -19,7 +19,11 @@ from rotkehlchen.constants.resolver import (
     solana_address_to_identifier,
     tokenid_to_collectible_id,
 )
-from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset, WrongAssetType
+from rotkehlchen.errors.asset import (
+    UnknownAsset,
+    UnsupportedAsset,
+    WrongAssetType as WrongAssetType,  # noqa: PLC0414  # re-exported for callers
+)
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -277,13 +281,10 @@ class Asset:
         May raise:
         - UnknownAsset if identifier is not in the db
         """
-        try:
-            with_symbol = self.resolve_to_asset_with_symbol()
-        except WrongAssetType:
-            with_name = self.resolve_to_asset_with_name_and_type()
-            return with_name.name
-        else:
-            return with_symbol.symbol
+        resolved = self.resolve()
+        if isinstance(resolved, AssetWithSymbol):
+            return resolved.symbol
+        return resolved.name
 
     def __hash__(self) -> int:
         return hash(self.identifier)
@@ -355,6 +356,12 @@ class AssetWithNameAndType(Asset, abc.ABC):
 class AssetWithSymbol(AssetWithNameAndType, abc.ABC):
     symbol: str = field(init=False)
 
+    def symbol_or_name(self) -> str:
+        # initialize() can leave symbol=None before a DB round-trip
+        if (symbol := self.symbol) is not None:  # pyright: ignore[reportUnnecessaryComparison]
+            return symbol
+        return super().symbol_or_name()  # type: ignore[unreachable]
+
     def to_dict(self) -> dict[str, Any]:
         return super(AssetWithSymbol, self).to_dict() | {'symbol': self.symbol}
 
@@ -411,7 +418,7 @@ class FiatAsset(AssetWithOracles):
         if direct_field_initialization is True:
             return
 
-        resolved = AssetResolver().resolve_asset_to_class(self.identifier, FiatAsset)
+        resolved = AssetResolver.resolve_asset_to_class(self.identifier, FiatAsset)
         self._set_attributes(
             identifier=resolved.identifier,
             asset_type=resolved.asset_type,
@@ -452,7 +459,7 @@ class CryptoAsset(AssetWithOracles):
         if direct_field_initialization is True:
             return
 
-        resolved = AssetResolver().resolve_asset_to_class(
+        resolved = AssetResolver.resolve_asset_to_class(
             identifier=self.identifier,
             expected_type=CryptoAsset,
         )
@@ -623,16 +630,24 @@ class EvmToken(CryptoAsset):
     underlying_tokens: tuple[UnderlyingToken, ...] = field(init=False)
 
     def __post_init__(self, direct_field_initialization: bool) -> None:
-        super(EvmToken, self).__post_init__(direct_field_initialization)
+        super(EvmToken, self).__post_init__(direct_field_initialization=True)
         if direct_field_initialization is True:
             return
 
-        resolved = AssetResolver().resolve_asset_to_class(
+        resolved = AssetResolver.resolve_asset_to_class(
             identifier=self.identifier,
             expected_type=EvmToken,
         )
         self._set_attributes(
+            identifier=resolved.identifier,
             asset_type=AssetType.EVM_TOKEN,
+            name=resolved.name,
+            symbol=resolved.symbol,
+            cryptocompare=resolved.cryptocompare,
+            coingecko=resolved.coingecko,
+            started=resolved.started,
+            forked=resolved.forked,
+            swapped_for=resolved.swapped_for,
             evm_address=resolved.evm_address,
             chain_id=resolved.chain_id,
             token_kind=resolved.token_kind,
@@ -835,16 +850,24 @@ class SolanaToken(CryptoAsset):
     protocol: str | None = field(init=False)
 
     def __post_init__(self, direct_field_initialization: bool) -> None:
-        super(SolanaToken, self).__post_init__(direct_field_initialization)
+        super(SolanaToken, self).__post_init__(direct_field_initialization=True)
         if direct_field_initialization is True:
             return
 
-        resolved = AssetResolver().resolve_asset_to_class(
+        resolved = AssetResolver.resolve_asset_to_class(
             identifier=self.identifier,
             expected_type=SolanaToken,
         )
         self._set_attributes(
+            identifier=resolved.identifier,
             asset_type=AssetType.SOLANA_TOKEN,
+            name=resolved.name,
+            symbol=resolved.symbol,
+            cryptocompare=resolved.cryptocompare,
+            coingecko=resolved.coingecko,
+            started=resolved.started,
+            forked=resolved.forked,
+            swapped_for=resolved.swapped_for,
             mint_address=resolved.mint_address,
             token_kind=resolved.token_kind,
             decimals=resolved.decimals,
@@ -935,16 +958,24 @@ class HyperliquidToken(CryptoAsset):
     decimals: int | None = field(init=False)
 
     def __post_init__(self, direct_field_initialization: bool) -> None:
-        super(HyperliquidToken, self).__post_init__(direct_field_initialization)
+        super(HyperliquidToken, self).__post_init__(direct_field_initialization=True)
         if direct_field_initialization is True:
             return
 
-        resolved = AssetResolver().resolve_asset_to_class(
+        resolved = AssetResolver.resolve_asset_to_class(
             identifier=self.identifier,
             expected_type=HyperliquidToken,
         )
         self._set_attributes(
+            identifier=resolved.identifier,
             asset_type=AssetType.HYPERLIQUID_TOKEN,
+            name=resolved.name,
+            symbol=resolved.symbol,
+            cryptocompare=resolved.cryptocompare,
+            coingecko=resolved.coingecko,
+            started=resolved.started,
+            forked=resolved.forked,
+            swapped_for=resolved.swapped_for,
             address=resolved.address,
             decimals=resolved.decimals,
         )
