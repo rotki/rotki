@@ -3,6 +3,7 @@ import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -2906,13 +2907,53 @@ class DBHistoryEvents:
             include_entries_with_limit_count: bool = False,
             include_ignored_group_identifiers: bool = True,
     ) -> HistoryEventsResult:
-        has_matched_movement_links = (
-            self._has_event_links(
-                cursor=cursor,
-                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-            )
-            if aggregate_by_group_ids else False
+        """Query a page of history events, aggregated by group if aggregate_by_group_ids.
+
+        Aggregated queries omit the matched movement exclusion while no
+        ASSET_MOVEMENT_MATCH link exists. The links probe and the page query are separate
+        statements, so if the first link is committed between them the page would show
+        both sides of the new pair. Probing again after the page catches that case and
+        reruns the query with the exclusion. The second probe is served from the
+        _has_event_links cache unless the DB changed in the meantime.
+        """
+        query_page = partial(
+            self._query_history_events_page,
+            cursor=cursor,
+            filter_query=filter_query,
+            entries_limit=entries_limit,
+            aggregate_by_group_ids=aggregate_by_group_ids,
+            match_exact_events=match_exact_events,
+            include_entries_with_limit_count=include_entries_with_limit_count,
+            include_ignored_group_identifiers=include_ignored_group_identifiers,
         )
+        if aggregate_by_group_ids is False:
+            return query_page(has_matched_movement_links=False)
+
+        has_links = partial(
+            self._has_event_links,
+            cursor=cursor,
+            link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+        )
+        if has_links():
+            return query_page(has_matched_movement_links=True)
+
+        result = query_page(has_matched_movement_links=False)
+        if has_links():
+            return query_page(has_matched_movement_links=True)
+
+        return result
+
+    def _query_history_events_page(
+            self,
+            cursor: DBCursor,
+            filter_query: HistoryBaseEntryFilterQuery,
+            entries_limit: int | None,
+            aggregate_by_group_ids: bool,
+            match_exact_events: bool,
+            include_entries_with_limit_count: bool,
+            include_ignored_group_identifiers: bool,
+            has_matched_movement_links: bool,
+    ) -> HistoryEventsResult:
         base_query, filters_bindings = self._create_history_events_query(
             filter_query=filter_query,
             aggregate_by_group_ids=aggregate_by_group_ids,
@@ -3395,41 +3436,69 @@ class DBHistoryEvents:
 
         Returns the position (0-based offset of the group among all distinct groups),
         or None if the group does not exist in the filtered results.
+
+        Like _get_history_events_with_ignored_groups, probes the links again afterwards
+        and recomputes with the matched movement exclusion if the first link was
+        committed while the position was being computed.
         """
         with self.db.conn.read_ctx() as cursor:
-            # Build the full grouped query using the same logic as the main events query
-            # This correctly handles all filter types (EVM, Solana, etc.) with proper JOINs
-            query, query_bindings = self._create_history_events_query(
-                filter_query=filter_query,
-                entries_limit=None,
-                aggregate_by_group_ids=True,
-                include_order=False,
-                has_matched_movement_links=self._has_event_links(
-                    cursor=cursor,
-                    link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-                ),
+            has_links = partial(
+                self._has_event_links,
+                cursor=cursor,
+                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
             )
+            group_position = partial(
+                self._get_group_position,
+                cursor=cursor,
+                group_identifier=group_identifier,
+                filter_query=filter_query,
+            )
+            if has_links():
+                return group_position(has_matched_movement_links=True)
 
-            # Get the target group's max timestamp from the filtered groups
-            target_ts_result = cursor.execute(
-                f'SELECT MAX(timestamp) FROM ({query}) WHERE group_identifier = ?',
-                query_bindings + [group_identifier],
-            ).fetchone()
-            if target_ts_result is None or target_ts_result[0] is None:
-                return None
+            position = group_position(has_matched_movement_links=False)
+            if has_links():
+                return group_position(has_matched_movement_links=True)
 
-            target_group_ts = target_ts_result[0]
+            return position
 
-            # Count how many distinct groups in the filtered set sort before the target group
-            # in timestamp DESC order (with group_identifier as tiebreaker for equal timestamps)
-            return cursor.execute(
-                'SELECT COUNT(*) FROM ('
-                f'  SELECT group_identifier, MAX(timestamp) as group_ts FROM ({query})'
-                '  GROUP BY group_identifier'
-                '  HAVING group_ts > ? OR (group_ts = ? AND group_identifier < ?)'
-                ')',
-                query_bindings + [target_group_ts, target_group_ts, group_identifier],
-            ).fetchone()[0]
+    def _get_group_position(
+            self,
+            cursor: DBCursor,
+            group_identifier: str,
+            filter_query: HistoryBaseEntryFilterQuery,
+            has_matched_movement_links: bool,
+    ) -> int | None:
+        # Build the full grouped query using the same logic as the main events query
+        # This correctly handles all filter types (EVM, Solana, etc.) with proper JOINs
+        query, query_bindings = self._create_history_events_query(
+            filter_query=filter_query,
+            entries_limit=None,
+            aggregate_by_group_ids=True,
+            include_order=False,
+            has_matched_movement_links=has_matched_movement_links,
+        )
+
+        # Get the target group's max timestamp from the filtered groups
+        target_ts_result = cursor.execute(
+            f'SELECT MAX(timestamp) FROM ({query}) WHERE group_identifier = ?',
+            query_bindings + [group_identifier],
+        ).fetchone()
+        if target_ts_result is None or target_ts_result[0] is None:
+            return None
+
+        target_group_ts = target_ts_result[0]
+
+        # Count how many distinct groups in the filtered set sort before the target group
+        # in timestamp DESC order (with group_identifier as tiebreaker for equal timestamps)
+        return cursor.execute(
+            'SELECT COUNT(*) FROM ('
+            f'  SELECT group_identifier, MAX(timestamp) as group_ts FROM ({query})'
+            '  GROUP BY group_identifier'
+            '  HAVING group_ts > ? OR (group_ts = ? AND group_identifier < ?)'
+            ')',
+            query_bindings + [target_group_ts, target_group_ts, group_identifier],
+        ).fetchone()[0]
 
     @staticmethod
     def _classify_unfiltered_flags(
