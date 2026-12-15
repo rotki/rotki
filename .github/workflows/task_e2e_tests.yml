@@ -21,6 +21,8 @@ jobs:
     name: 'Build Frontend'
     if: ${{ !inputs.build_only }}
     runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
     permissions:
       contents: read
     steps:
@@ -32,6 +34,16 @@ jobs:
 
       - name: Setup frontend
         uses: $/.github/actions/setup-frontend
+
+      - name: Balance spec files by recorded duration
+        id: plan
+        working-directory: ./frontend
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/discovery.json
+        run: |
+          pnpm run test:e2e --list --project=chromium --reporter=json
+          node ../.github/scripts/e2e-shards.mjs "$PLAYWRIGHT_JSON_OUTPUT_FILE" 8 > "$RUNNER_TEMP/shards.json"
+          echo "shards=$(cat "$RUNNER_TEMP/shards.json")" >> "$GITHUB_OUTPUT"
 
       - name: Build frontend
         working-directory: ./frontend/app
@@ -154,8 +166,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        shard: [ 1, 2, 3, 4 ]
+      matrix: ${{ fromJSON(needs.build-frontend.outputs.shards) }}
     permissions:
       contents: read
       id-token: write  # authenticate the Codecov upload with OIDC
@@ -229,9 +240,11 @@ jobs:
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
           E2E_COVERAGE: true
           VITE_COVERAGE: true
-          SHARD: ${{ matrix.shard }}
-        run: pnpm run test:e2e --project=chromium "--shard=${SHARD}/4"
-        working-directory: ./frontend/app
+          SPEC_FILES: ${{ matrix.files }}
+        run: |
+          printf '%s\n' "$SPEC_FILES" > "$RUNNER_TEMP/specs.txt"
+          pnpm run test:e2e --project=chromium --test-list "$RUNNER_TEMP/specs.txt"
+        working-directory: ./frontend
 
       - name: Generate coverage report
         if: success()
@@ -250,8 +263,7 @@ jobs:
           flags: frontend_integration
           fail_ci_if_error: false
 
-      # Playwright splits shards by test count, not duration, so the per-test timings are what
-      # rebalancing the shards is decided from.
+      # Refresh the weights in .github/scripts/e2e-durations.json from these reports.
       - name: Upload test timings
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: success() || failure()
