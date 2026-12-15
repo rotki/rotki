@@ -180,6 +180,9 @@ HISTORY_EVENT_UPDATE_WITH_IGNORED_SQL: Final = (
     'amount=?, notes=?, type=?, subtype=?, extra_data=?, ignored=? '
     'WHERE identifier=?'
 )
+# Locations with at most this many events use idx_history_events_location directly
+# instead of probing every global counterparty via the loose index skip-scan.
+_COUNTERPARTY_SKIP_SCAN_LOCATION_THRESHOLD: Final = 2000
 
 
 def iter_fixed_size_batches[T](
@@ -3336,12 +3339,51 @@ class DBHistoryEvents:
         long list of protocols to check can skip the ones that cannot match instead of running
         a narrow per-protocol query only to get an empty result back.
         """
+        if len(entry_types) == 0:
+            return set()
+
+        # Probe location cardinality via covering idx_history_events_location so empty
+        # or small chains never pay to probe every global counterparty of large chains.
+        location_event_count = cursor.execute(
+            'SELECT COUNT(*) FROM (SELECT 1 FROM history_events WHERE location = ? LIMIT ?)',
+            (location, _COUNTERPARTY_SKIP_SCAN_LOCATION_THRESHOLD + 1),
+        ).fetchone()[0]
+        if location_event_count == 0:
+            return set()
+
         placeholders = ','.join(['?'] * len(entry_types))
+        serialized_types = tuple(x.serialize_for_db() for x in entry_types)
+        if location_event_count <= _COUNTERPARTY_SKIP_SCAN_LOCATION_THRESHOLD:
+            # Unary `+entry_type` guarantees SQLite drives from idx_history_events_location
+            # rather than scanning all events of a common entry_type across every chain.
+            return {row[0] for row in cursor.execute(
+                'SELECT DISTINCT counterparty FROM history_events '
+                'INNER JOIN chain_events_info '
+                'ON history_events.identifier = chain_events_info.identifier '
+                f'WHERE location = ? AND +entry_type IN ({placeholders}) '
+                'AND counterparty IS NOT NULL',
+                (location, *serialized_types),
+            )}
+
+        # Large location: loose index skip-scan over idx_chain_events_info_counterparty
+        # jumps across the small set of distinct counterparties instead of scanning every
+        # event on the chain.
         return {row[0] for row in cursor.execute(
-            'SELECT DISTINCT counterparty FROM history_events INNER JOIN chain_events_info ON '
-            'history_events.identifier=chain_events_info.identifier '
-            f'WHERE location=? AND entry_type IN ({placeholders}) AND counterparty IS NOT NULL',
-            (location, *(x.serialize_for_db() for x in entry_types)),
+            'WITH RECURSIVE distinct_cp(cp) AS ('
+            'SELECT MIN(counterparty) FROM chain_events_info WHERE counterparty IS NOT NULL '
+            'UNION ALL '
+            'SELECT (SELECT MIN(counterparty) FROM chain_events_info '
+            'WHERE counterparty > distinct_cp.cp) '
+            'FROM distinct_cp WHERE distinct_cp.cp IS NOT NULL'
+            ') '
+            'SELECT distinct_cp.cp FROM distinct_cp '
+            'WHERE distinct_cp.cp IS NOT NULL AND EXISTS ('
+            'SELECT 1 FROM chain_events_info AS C '
+            'JOIN history_events AS H ON H.identifier = C.identifier '
+            'WHERE C.counterparty = distinct_cp.cp '
+            f'AND H.location = ? AND H.entry_type IN ({placeholders})'
+            ')',
+            (location, *serialized_types),
         )}
 
     def get_history_event_group_position(
