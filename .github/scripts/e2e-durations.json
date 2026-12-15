@@ -18,7 +18,7 @@
   "app/snapshot-edit.spec.ts": 119,
   "app/snapshot-ignored-assets.spec.ts": 17,
   "app/snapshot-mark-spam.spec.ts": 17,
-  "app/snapshot-spam-cleanup.spec.ts": 173,
+  "app/snapshot-spam-cleanup.spec.ts": 43,
   "app/snapshot-stale-total.spec.ts": 20,
   "app/tag-manager.spec.ts": 36,
   "app/task-dock.spec.ts": 23,
