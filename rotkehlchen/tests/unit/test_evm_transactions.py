@@ -2,7 +2,7 @@ import time
 from contextlib import ExitStack
 from itertools import count
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import patch
 
 import pytest
@@ -1201,8 +1201,14 @@ def test_failed_erc721_query_does_not_fail_the_address(ethereum_manager: Ethereu
     assert queried_actions == ['tokentx', 'tokennfttx']
 
 
-def test_chain_purge_clears_erc721_range(database: DBHandler) -> None:
-    """Purging a chain's transactions clears its ERC721 transfer ranges with the others."""
+@pytest.mark.parametrize('chain', [SupportedBlockchain.ETHEREUM, None])
+def test_chain_purge_clears_erc721_range(
+        database: DBHandler,
+        chain: Literal[SupportedBlockchain.ETHEREUM] | None,
+) -> None:
+    """Purging the transactions of one or all chains clears their ERC721 transfer ranges with the
+    others.
+    """
     address = make_evm_address()
     names = [
         f'{SupportedBlockchain.ETHEREUM.to_range_prefix(range_type)}_{address}'
@@ -1217,7 +1223,7 @@ def test_chain_purge_clears_erc721_range(database: DBHandler) -> None:
             )
         DBEvmTx(database).delete_evm_transaction_data(
             write_cursor=write_cursor,
-            chain=SupportedBlockchain.ETHEREUM,
+            chain=chain,
         )
         assert all(database.get_used_query_range(cursor=write_cursor, name=name) is None for name in names)  # noqa: E501
 

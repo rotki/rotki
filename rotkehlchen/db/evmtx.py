@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.types import EvmTxRangeType
 
 
 def evm_tx_query_range_prefixes(chain: SUPPORTED_EVM_CHAINS_TYPE) -> tuple[str, str, str]:
@@ -408,6 +409,21 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
 
         return evm_transactions
 
+    @staticmethod
+    def delete_query_ranges(
+            write_cursor: DBCursor,
+            chains: Sequence[SUPPORTED_EVM_CHAINS_TYPE],
+            range_types: Sequence[EvmTxRangeType] = EVM_TX_RANGE_TYPES,
+    ) -> None:
+        """Delete the given query ranges of all addresses in the given chains"""
+        write_cursor.executemany(
+            'DELETE FROM used_query_ranges WHERE name LIKE ? ESCAPE ?;',
+            [
+                (f'{chain.to_range_prefix(range_type)}\\_%', '\\')
+                for chain in chains for range_type in range_types
+            ],
+        )
+
     def delete_evm_transaction_data(
             self,
             write_cursor: DBCursor,
@@ -416,7 +432,6 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
     ) -> None:
         """Deletes evm transaction related data from the DB.
         Either all data, data related to a single chain or a single chain/tx_hash only"""
-        query_ranges_tuples: list[tuple[str, str]] = []
         delete_query = 'DELETE FROM evm_transactions'
         delete_bindings = ()
         if chain is not None:
@@ -430,15 +445,7 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             delete_bindings += (tx_hash,)  # type: ignore
 
         else:  # for entire chains, clear ranges
-            for entry in chains:
-                query_ranges_tuples.extend(
-                    (f'{entry.to_range_prefix(range_type)}\\_%', '\\')
-                    for range_type in EVM_TX_RANGE_TYPES
-                )
-                write_cursor.executemany(
-                    'DELETE FROM used_query_ranges WHERE name LIKE ? ESCAPE ?;',
-                    query_ranges_tuples,
-                )
+            self.delete_query_ranges(write_cursor=write_cursor, chains=chains)
 
         write_cursor.execute(delete_query, delete_bindings)  # finally delete transactions
 
