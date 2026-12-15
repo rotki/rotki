@@ -1,4 +1,5 @@
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -38,6 +39,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
 )
 from rotkehlchen.tests.utils.factories import (
+    make_ethereum_event,
     make_evm_address,
     make_evm_tx_hash,
 )
@@ -45,8 +47,11 @@ from rotkehlchen.types import BTCAddress, BTCTxId, SupportedBlockchain, Timestam
 from rotkehlchen.utils.data_structures import LRUCacheWithRemove
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.rotkehlchen import Rotkehlchen
 
 
@@ -1147,6 +1152,43 @@ def test_prefetch_assets_aborts_installation_on_interleaved_invalidation(
 
     assert add_calls == 1
     assert AssetResolver.assets_cache.get(A_USDT.identifier) is None
+
+
+def _commit_before_count(
+        writer: ExitStack,
+        execute: Callable[..., DBCursor],
+        statement: str,
+        *bindings: Sequence,
+) -> DBCursor:
+    if statement.startswith('SELECT COUNT'):
+        writer.close()
+    return execute(statement, *bindings)
+
+
+def test_unfiltered_count_falls_back_with_open_write_and_no_ts_bounds(database: DBHandler) -> None:
+    """A commit between the ignored-event probe and count must not inflate the result."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor=write_cursor, asset=A_BTC)
+        events_db.add_history_events(
+            write_cursor=write_cursor,
+            history=[make_ethereum_event(index=i, asset=A_ETH) for i in range(1, 4)],
+        )
+
+    # Borrow a pooled reader before opening the write so it sees only committed events.
+    with database.conn.read_ctx() as cursor, ExitStack() as writer:
+        events_db.add_history_events(
+            write_cursor=writer.enter_context(database.user_write()),
+            history=[make_ethereum_event(index=4, asset=A_BTC)],
+        )
+        with patch.object(
+            cursor, 'execute', side_effect=partial(_commit_before_count, writer, cursor.execute),
+        ) as execute_spy:
+            assert events_db.get_history_events_count(
+                cursor=cursor,
+                query_filter=HistoryEventFilterQuery.make(exclude_ignored_assets=True),
+            ) == (3, 3)
+            execute_spy.assert_called_once()
 
 
 def test_unfiltered_count_falls_back_when_write_intervenes_after_ts_bounds(

@@ -3547,8 +3547,8 @@ class DBHistoryEvents:
     ) -> int | None:
         """Compute and memoize unfiltered history_events counts keyed on total_changes.
 
-        Returns None when user filters, partial timestamp bounds, or non-base table joins
-        are active.
+        Return None for filters the shortcut cannot handle or when a write could
+        make the probes and count see different database states.
         """
         if (flags := self._classify_unfiltered_flags(
             query_filter=query_filter,
@@ -3557,22 +3557,17 @@ class DBHistoryEvents:
             return None
 
         exclude_ignored, exclude_untracked_wd, exclude_ignored_actions, from_min, to_max = flags
-        has_ts_bounds = from_min is not None or to_max is not None
-        total_changes = self.db.conn.total_changes
-        write_in_progress = (
-            self.db.conn.write_task_ident is not None or
-            self.db.conn.savepoint_task_ident is not None
-        )
-        if has_ts_bounds:
-            # Validate timestamp bounds and count against the same DB state; if a write
-            # is open or intervenes, fall back to the exact single-statement filtered query.
-            if write_in_progress:
-                return None
+        conn = self.db.conn
+        total_changes = conn.total_changes
+        if conn.write_task_ident is not None or conn.savepoint_task_ident is not None:
+            return None
+
+        if from_min is not None or to_max is not None:
             min_ts, max_ts = self._get_history_events_timestamp_bounds(cursor=cursor)
             if (
-                self.db.conn.total_changes != total_changes or
-                self.db.conn.write_task_ident is not None or
-                self.db.conn.savepoint_task_ident is not None
+                conn.total_changes != total_changes or
+                conn.write_task_ident is not None or
+                conn.savepoint_task_ident is not None
             ):
                 return None
             if min_ts is None or max_ts is None:
@@ -3589,7 +3584,6 @@ class DBHistoryEvents:
             exclude_ignored_actions,
         )
         if (
-            write_in_progress is False and
             (cache_entry := self.db._unfiltered_history_events_count_cache.get(cache_key)) is not None and  # noqa: E501
             cache_entry[1] == total_changes
         ):
@@ -3699,16 +3693,13 @@ class DBHistoryEvents:
                     count_bindings,
                 ).fetchone()[0]
 
-        snapshot_consistent = (
-            write_in_progress is False and
-            self.db.conn.total_changes == total_changes and
-            self.db.conn.write_task_ident is None and
-            self.db.conn.savepoint_task_ident is None
-        )
-        if snapshot_consistent:
-            self.db._unfiltered_history_events_count_cache[cache_key] = (count, total_changes)
-        elif has_ts_bounds or write_in_progress is False:
+        if (
+            conn.total_changes != total_changes or
+            conn.write_task_ident is not None or
+            conn.savepoint_task_ident is not None
+        ):
             return None
+        self.db._unfiltered_history_events_count_cache[cache_key] = (count, total_changes)
         return count
 
     def get_history_events_count(
