@@ -225,9 +225,8 @@ def test_uniswap_oracles_special_cases(inquirer_defi, socket_enabled):  # pylint
 def test_uniswap_no_decimals(inquirer_defi: Inquirer):
     """Test that if a token has no information about the number of decimals a proper error
     is raised"""
-    asset_resolver = AssetResolver()
-    original_getter = asset_resolver.resolve_asset
-    original_resolver_to_class = asset_resolver.resolve_asset_to_class
+    original_getter = AssetResolver.resolve_asset
+    original_resolver_to_class = AssetResolver.resolve_asset_to_class
     resolved_weth = A_WETH.resolve_to_evm_token()
     resolved_usdc = A_USDC.resolve_to_evm_token()
 
@@ -253,8 +252,8 @@ def test_uniswap_no_decimals(inquirer_defi: Inquirer):
         return original_resolver_to_class(identifier, **kwargs)
 
     with (
-        patch.object(asset_resolver, 'resolve_asset', wraps=mocked_asset_getter),
-        patch.object(asset_resolver, 'resolve_asset_to_class', wraps=mocked_asset_getter),
+        patch.object(AssetResolver, 'resolve_asset', wraps=mocked_asset_getter),
+        patch.object(AssetResolver, 'resolve_asset_to_class', wraps=mocked_asset_getter),
     ):
         weth = EvmToken(A_WETH.identifier)
         assert weth.decimals is None

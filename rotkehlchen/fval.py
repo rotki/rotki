@@ -13,6 +13,9 @@ setcontext(DefaultContext)
 
 _ZERO_DECIMAL: Final = Decimal(0)
 _DEFAULT_IS_CLOSE_MAX_DIFF: Final = Decimal('1e-6')
+# Operators inline operand unwrapping (exact FVal/int checks before _evaluate_input) and
+# object.__new__(FVal) allocation instead of calling _evaluate_input() / _from_decimal():
+# those extra Python frame hops dominated FVal arithmetic hot paths.
 _new_fval: Final = object.__new__
 
 
@@ -76,8 +79,6 @@ class FVal:
         return instance
 
     def __str__(self) -> str:
-        if self.num.is_zero():
-            return '0'
         s = format(self.num.normalize(), 'f')
         return '0' if s == '-0' else s
 

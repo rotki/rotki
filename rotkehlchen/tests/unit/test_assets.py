@@ -1024,6 +1024,10 @@ def test_token_decimal_scaling_helpers() -> None:
     assert normalized_fval_value_decimals(FVal('12345.6789'), 2) == FVal('123.456789')
     assert normalized_fval_value_decimals(FVal('123.45'), 0) == FVal('123.45')
     assert normalized_fval_value_decimals(FVal('1.5'), -2) == FVal('150')
+    assert normalized_fval_value_decimals(0, 18) == ZERO
+    assert repr(normalized_fval_value_decimals(0, 18)) == 'FVal(0)'
+    assert normalized_fval_value_decimals(1_500_000, 6) == FVal('1.5')
+    assert normalized_fval_value_decimals(-1_500_000, 6) == FVal('-1.5')
 
     assert token_raw_value_decimals(FVal('1.5'), None) == 1_500_000_000_000_000_000
     assert token_raw_value_decimals(FVal('1.999'), 2) == 199
@@ -1038,7 +1042,6 @@ def test_token_decimal_scaling_helpers() -> None:
 
 def test_token_post_init_single_resolution(globaldb: GlobalDBHandler) -> None:
     """EvmToken, SolanaToken, and HyperliquidToken resolve only once in __post_init__."""
-    sol_identifier = 'solana/token:So11111111111111111111111111111111111111112'
     hl_token = HyperliquidToken.initialize(
         address=HyperliquidTokenAddress('0x' + 'ab' * 16),
         name='Hyper Token',
@@ -1049,7 +1052,7 @@ def test_token_post_init_single_resolution(globaldb: GlobalDBHandler) -> None:
 
     for token_cls, identifier in (
         (EvmToken, A_DAI.identifier),
-        (SolanaToken, sol_identifier),
+        (SolanaToken, 'solana/token:So11111111111111111111111111111111111111112'),
         (HyperliquidToken, hl_token.identifier),
     ):
         with patch.object(
@@ -1086,13 +1089,17 @@ def test_symbol_or_name_fast_paths(database: DBHandler) -> None:
         assert Asset('custom_fast_path').symbol_or_name() == 'Custom Fast'
         assert resolve_spy.call_count == 1
 
-    eth_resolved = CryptoAsset('ETH')
     with patch.object(
         AssetResolver,
         'resolve_asset',
         wraps=AssetResolver.resolve_asset,
     ) as resolve_spy:
-        assert eth_resolved.symbol_or_name() == 'ETH'
+        assert CryptoAsset.initialize(
+            identifier='ETH',
+            asset_type=AssetType.OWN_CHAIN,
+            name='Ethereum',
+            symbol='ETH',
+        ).symbol_or_name() == 'ETH'
         assert resolve_spy.call_count == 0
 
     assert Asset('_nft_foo').symbol_or_name() == 'foo'
@@ -1106,12 +1113,11 @@ def test_get_or_create_token_read_only_fast_path(
     but falls back to the locked path for placeholder tokens (name == identifier)."""
     dai_token = A_DAI.resolve_to_evm_token()
     with patch('rotkehlchen.assets.utils.edit_token_and_clean_cache') as edit_mock:
-        result = get_or_create_evm_token(
+        assert get_or_create_evm_token(
             userdb=database,
             evm_address=dai_token.evm_address,
             chain_id=ChainID.ETHEREUM,
-        )
-        assert result == dai_token
+        ) == dai_token
         assert edit_mock.call_count == 0
 
     # Placeholder token (name == identifier) must still enter the locked edit path
@@ -1131,12 +1137,10 @@ def test_get_or_create_token_read_only_fast_path(
 
     # Solana token read-only fast path (uses existing USDC SPL token in globaldb)
     sol_addr = SolanaAddress('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
-    expected_sol = SolanaToken(f'solana/token:{sol_addr}')
     with patch('rotkehlchen.assets.utils.edit_token_and_clean_cache') as edit_mock:
-        res_sol = get_or_create_solana_token(
+        assert get_or_create_solana_token(
             userdb=database,
             address=sol_addr,
             token_kind=TokenKind.SPL_TOKEN,
-        )
-        assert res_sol == expected_sol
+        ) == SolanaToken(f'solana/token:{sol_addr}')
         assert edit_mock.call_count == 0
