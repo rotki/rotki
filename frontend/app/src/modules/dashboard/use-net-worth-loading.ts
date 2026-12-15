@@ -20,11 +20,11 @@ import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-s
  * total there, then jumped to the real one. And once the first load has settled the number stays:
  * a later refresh must not blank the total the user is reading.
  *
- * The one exception is a database read that held balances for every chain with accounts
- * (`cachedLoadComplete`): that total is the whole portfolio at its last known value, so it shows as
- * soon as the read settles, and the header marks it as still updating until the first load settles.
+ * The one exception is a database read that held balances for any chain with accounts
+ * (`hasCachedBalances`): that total is the last known value, so it shows as soon as the read
+ * settles, and the header marks it as still updating until the first load settles.
  */
 export function useNetWorthLoading(): ComputedRef<boolean> {
-  const { cachedLoadComplete, cachedLoadSettled, firstLoadSettled } = storeToRefs(useBalanceRefreshState());
-  return computed<boolean>(() => !get(firstLoadSettled) && !(get(cachedLoadSettled) && get(cachedLoadComplete)));
+  const { cachedLoadSettled, firstLoadSettled, hasCachedBalances } = storeToRefs(useBalanceRefreshState());
+  return computed<boolean>(() => !get(firstLoadSettled) && !(get(cachedLoadSettled) && get(hasCachedBalances)));
 }

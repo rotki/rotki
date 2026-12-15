@@ -329,27 +329,33 @@ describe('useBalanceFetching', () => {
       });
     }
 
-    it('should report a complete cache when every chain with accounts had cached balances', async () => {
+    it('should report cached balances when every chain with accounts had them', async () => {
       cacheChains({ eth: 1_700_000_000, optimism: 1_700_000_000 });
 
       expect(await useBalanceFetching().fetchCached()).toBe(true);
     });
 
-    it('should report an incomplete cache when a chain with accounts has no cached balances', async () => {
+    it('should report cached balances when another chain has no refresh timestamp', async () => {
       cacheChains({ eth: 1_700_000_000, optimism: undefined });
+
+      expect(await useBalanceFetching().fetchCached()).toBe(true);
+    });
+
+    it('should report no cached balances when no chain with accounts had them', async () => {
+      cacheChains({ eth: undefined, optimism: undefined });
 
       expect(await useBalanceFetching().fetchCached()).toBe(false);
     });
 
-    it('should report an incomplete cache while the eth2 validators are not known', async () => {
+    it('should report cached balances while the eth2 validators are not known', async () => {
       const settings = useSettingsRepo();
       settings.updateGeneral({ ...settings.general, activeModules: [Module.ETH2] });
       cacheChains({ eth: 1_700_000_000 });
 
-      expect(await useBalanceFetching().fetchCached()).toBe(false);
+      expect(await useBalanceFetching().fetchCached()).toBe(true);
     });
 
-    it('should report an incomplete cache with no accounts at all', async () => {
+    it('should report no cached balances with no accounts at all', async () => {
       expect(await useBalanceFetching().fetchCached()).toBe(false);
     });
   });
