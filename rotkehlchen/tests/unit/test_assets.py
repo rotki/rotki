@@ -1103,7 +1103,19 @@ def test_symbol_or_name_fast_paths(database: DBHandler) -> None:
     )
     assert dai_token.symbol_or_name() == 'DAI_UPDATED'
 
-    assert Asset('_nft_foo').symbol_or_name() == 'foo'
+    nft_identifier = f'_nft_{make_evm_address()}_1'
+    assert Asset(nft_identifier).symbol_or_name() == nft_identifier[5:]
+    with (
+        patch.object(Nft, 'initialize', wraps=Nft.initialize) as nft_init_spy,
+        patch.object(
+            GlobalDBHandler,
+            'resolve_asset',
+            wraps=GlobalDBHandler.resolve_asset,
+        ) as db_resolve_spy,
+    ):
+        assert Asset(nft_identifier).symbol_or_name() == nft_identifier[5:]
+        assert nft_init_spy.call_count == 0
+        assert db_resolve_spy.call_count == 0
 
 
 def test_get_or_create_token_read_only_fast_path(

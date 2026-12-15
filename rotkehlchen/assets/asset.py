@@ -277,7 +277,7 @@ class Asset:
         May raise:
         - UnknownAsset if identifier is not in the db
         """
-        resolved = self.resolve()
+        resolved = AssetResolver.resolve_asset(identifier=self.identifier)
         if isinstance(resolved, AssetWithSymbol):
             return resolved.symbol
         if (
