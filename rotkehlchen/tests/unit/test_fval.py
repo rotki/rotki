@@ -274,7 +274,7 @@ def test_fval_subclasses_bool_and_edge_cases():
     assert FVal(0) == False  # noqa: E712
     assert FVal(2) != True  # noqa: E712
 
-    # __str__ zero fast path and negative subnormal underflow
+    # __str__ zero and negative subnormal underflow
     for val in (FVal(0), FVal('-0'), FVal('0.000'), FVal('-0.000'), FVal('-1E-10000000')):
         assert str(val) == '0'
 

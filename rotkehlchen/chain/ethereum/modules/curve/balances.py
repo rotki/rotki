@@ -2,7 +2,7 @@ import logging
 from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.accounting.structures.balance import Balance
-from rotkehlchen.assets.utils import normalized_fval_value_decimals
+from rotkehlchen.assets.utils import token_normalized_value_decimals
 from rotkehlchen.chain.ethereum.interfaces.balances import BalancesSheetType, ProtocolWithGauges
 from rotkehlchen.chain.ethereum.modules.curve.constants import VOTING_ESCROW
 from rotkehlchen.chain.evm.constants import DEFAULT_TOKEN_DECIMALS
@@ -197,9 +197,9 @@ class CurveBalances(ProtocolWithGauges):
                 arguments=[address],
             )[0]
             try:
-                if (locked_amount := normalized_fval_value_decimals(
-                    amount=locked_raw,
-                    decimals=DEFAULT_TOKEN_DECIMALS,
+                if (locked_amount := token_normalized_value_decimals(
+                    token_amount=locked_raw,
+                    token_decimals=DEFAULT_TOKEN_DECIMALS,
                 )) == 0:
                     continue
             except DeserializationError as e:

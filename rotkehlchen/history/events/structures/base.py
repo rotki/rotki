@@ -252,17 +252,17 @@ class HistoryBaseEntry[
             return False
 
         return (
-            self.identifier == other.identifier and
-            self.timestamp == other.timestamp and
+            self.group_identifier == other.group_identifier and
             self.sequence_index == other.sequence_index and
+            self.timestamp == other.timestamp and
+            self.location == other.location and
             self.event_type == other.event_type and
             self.event_subtype == other.event_subtype and
-            self.group_identifier == other.group_identifier and
-            self.location == other.location and
-            self.location_label == other.location_label and
             self.asset == other.asset and
             self.amount == other.amount and
+            self.location_label == other.location_label and
             self.notes == other.notes and
+            self.identifier == other.identifier and
             self.extra_data == other.extra_data
         )
 

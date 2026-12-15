@@ -19,11 +19,7 @@ from rotkehlchen.constants.resolver import (
     solana_address_to_identifier,
     tokenid_to_collectible_id,
 )
-from rotkehlchen.errors.asset import (
-    UnknownAsset,
-    UnsupportedAsset,
-    WrongAssetType as WrongAssetType,  # noqa: PLC0414  # re-exported for callers
-)
+from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.logging import RotkehlchenLogsAdapter

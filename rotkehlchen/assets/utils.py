@@ -12,7 +12,6 @@ from rotkehlchen.assets.asset import (
     EvmToken,
     SolanaToken,
     UnderlyingToken,
-    WrongAssetType,
 )
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.evm.constants import DEFAULT_TOKEN_DECIMALS
@@ -40,7 +39,7 @@ from rotkehlchen.constants.assets import (
     A_XDAI,
 )
 from rotkehlchen.constants.resolver import evm_address_to_identifier, solana_address_to_identifier
-from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset
+from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset, WrongAssetType
 from rotkehlchen.errors.misc import (
     NotERC20Conformant,
     NotERC721Conformant,
@@ -841,11 +840,17 @@ def token_normalized_value_decimals(token_amount: int, token_decimals: int | Non
     return FVal._from_decimal(Decimal(token_amount).scaleb(-token_decimals))
 
 
-def normalized_fval_value_decimals(amount: FVal, decimals: int) -> FVal:
-    if not amount.num:
+def normalized_fval_value_decimals(amount: FVal | int, decimals: int) -> FVal:
+    if isinstance(amount, FVal):
+        if not amount.num:
+            return ZERO
+
+        return FVal._from_decimal(amount.num.scaleb(-decimals))
+
+    if amount == 0:
         return ZERO
 
-    return FVal._from_decimal(amount.num.scaleb(-decimals))
+    return FVal._from_decimal(Decimal(amount).scaleb(-decimals))
 
 
 def token_raw_value_decimals(token_amount: FVal, token_decimals: int | None) -> int:
