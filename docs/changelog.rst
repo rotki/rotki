@@ -19,6 +19,7 @@ Changelog
 * :bug:`-` Ethereum balances no longer fail to load for accounts with a leveraged crvUSD loan that used ETH as collateral. Curve loan collateral is also no longer queried as a Curve gauge.
 * :bug:`-` NFT balances no longer spend half a minute retrying and then fail when no OpenSea API key is set. OpenSea now needs your own key, which can be added in the API keys settings.
 * :bug:`-` The ETH staking page no longer takes minutes to load while querying block productions.
+* :bug:`-` Redecoding transactions on one EVM chain no longer marks already decoded transactions on other EVM chains as undecoded.
 * :bug:`-` In the desktop app, a website open in your browser can no longer make rotki delete files from the system temp directory, or write a balance snapshot or PnL report export into a folder of its choosing.
 * :bug:`-` Polkadot and Kusama balances no longer come out wrong or fail to load when both chains are queried at the same time.
 * :bug:`-` Curve CryptoSwap v1 (Tricrypto) pool deposits, withdrawals (including via zap contracts), and swaps, as well as 3-asset and Stableswap-NG imbalanced withdrawals, are now properly decoded.

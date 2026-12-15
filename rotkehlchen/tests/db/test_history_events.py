@@ -1,7 +1,8 @@
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -31,6 +32,7 @@ from rotkehlchen.db.filtering import (
     EthDepositEventFilterQuery,
     EthWithdrawalFilterQuery,
     EvmEventFilterQuery,
+    EvmTransactionsNotDecodedFilterQuery,
     HistoryEventFilterQuery,
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.types import EVM_LOCATIONS_TYPE
 
 
 class _CommitDuringFetchCursor:
@@ -1888,6 +1891,371 @@ def test_reset_events_for_redecode_preserves_customized_transaction(database: DB
             (remaining_tx_id,),
         ).fetchone()[0]
         assert remaining_tx_hash == bytes(tx_hash_a)
+
+
+def _add_decoded_evm_tx_with_events(
+        write_cursor: DBCursor,
+        dbevmtx: DBEvmTx,
+        dbevents: DBHistoryEvents,
+        location: EVM_LOCATIONS_TYPE,
+        tx_hash: EVMTxHash,
+        nonce: int,
+        event_count: int = 1,
+        first_event_state: HistoryMappingState | None = None,
+) -> None:
+    """Insert a saved EVM transaction, mark it decoded, and attach history events."""
+    chain_id = ChainID(location.to_chain_id())
+    dbevmtx.add_transactions(
+        write_cursor=write_cursor,
+        evm_transactions=[EvmTransaction(
+            tx_hash=tx_hash,
+            chain_id=chain_id,
+            timestamp=Timestamp(1000 + nonce),
+            block_number=1 + nonce,
+            from_address=make_evm_address(),
+            to_address=make_evm_address(),
+            value=0,
+            gas=21000,
+            gas_price=1000000000,
+            gas_used=21000,
+            input_data=b'',
+            nonce=nonce,
+        )],
+        relevant_address=None,
+    )
+    tx_id = write_cursor.execute(
+        'SELECT identifier FROM evm_transactions WHERE tx_hash=? AND chain_id=?',
+        (bytes(tx_hash), chain_id.serialize_for_db()),
+    ).fetchone()[0]
+    write_cursor.execute(
+        'INSERT INTO evmtx_receipts(tx_id, contract_address, status, type) VALUES(?, NULL, 1, 2)',
+        (tx_id,),
+    )
+    write_cursor.execute(
+        'INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, ?)',
+        (tx_id, TX_DECODED),
+    )
+    for seq_idx in range(event_count):
+        dbevents.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=tx_hash,
+                sequence_index=seq_idx,
+                timestamp=TimestampMS(1_000_000 + nonce * 1000 + seq_idx),
+                location=location,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+            mapping_values=(
+                {HISTORY_MAPPING_KEY_STATE: first_event_state}
+                if seq_idx == 0 and first_event_state is not None
+                else None
+            ),
+        )
+
+
+def _decoded_hashes_for_chain(cursor: DBCursor, chain_id: ChainID) -> set[bytes]:
+    return {
+        row[0]
+        for row in cursor.execute(
+            'SELECT T.tx_hash FROM evm_transactions T '
+            'INNER JOIN evm_tx_mappings M ON T.identifier = M.tx_id '
+            'WHERE T.chain_id=? AND M.value=?',
+            (chain_id.serialize_for_db(), TX_DECODED),
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    'reset_order',
+    [
+        (Location.OPTIMISM, Location.ARBITRUM_ONE),
+        (Location.ARBITRUM_ONE, Location.OPTIMISM),
+    ],
+)
+def test_reset_events_for_redecode_scopes_evm_chains(
+        database: DBHandler,
+        reset_order: tuple[EVM_LOCATIONS_TYPE, EVM_LOCATIONS_TYPE],
+) -> None:
+    """Verify resetting one EVM chain only clears events and TX_DECODED markers for that chain.
+
+    Covers:
+    - two distinct EVM chains (Optimism and Arbitrum One) in both reset orders
+    - a repeated transaction hash present on both chains, customized on one and normal on the other
+    - a second repeated hash matched on one chain and normal on the other
+    - untouched chain's mapping count and events stay unchanged
+    - a completed redecode batch on the first chain stays complete when the second chain resets
+    """
+    first_loc, second_loc = reset_order
+    first_chain_id = ChainID(first_loc.to_chain_id())
+    second_chain_id = ChainID(second_loc.to_chain_id())
+    tx_unique_first, tx_unique_second = make_evm_tx_hash(), make_evm_tx_hash()
+    tx_shared_custom, tx_shared_matched = make_evm_tx_hash(), make_evm_tx_hash()
+    db, dbevmtx = DBHistoryEvents(database), DBEvmTx(database)
+
+    with database.user_write() as write_cursor:
+        _add_decoded_evm_tx_with_events(
+            write_cursor, dbevmtx, db, first_loc, tx_unique_first, nonce=1,
+        )
+        _add_decoded_evm_tx_with_events(
+            write_cursor,
+            dbevmtx,
+            db,
+            first_loc,
+            tx_shared_custom,
+            nonce=2,
+            event_count=2,
+            first_event_state=HistoryMappingState.CUSTOMIZED,
+        )
+        _add_decoded_evm_tx_with_events(
+            write_cursor, dbevmtx, db, first_loc, tx_shared_matched, nonce=3,
+        )
+
+        _add_decoded_evm_tx_with_events(
+            write_cursor, dbevmtx, db, second_loc, tx_unique_second, nonce=4,
+        )
+        _add_decoded_evm_tx_with_events(
+            write_cursor, dbevmtx, db, second_loc, tx_shared_custom, nonce=5,
+        )
+        _add_decoded_evm_tx_with_events(
+            write_cursor,
+            dbevmtx,
+            db,
+            second_loc,
+            tx_shared_matched,
+            nonce=6,
+            event_count=2,
+            first_event_state=HistoryMappingState.MATCHED,
+        )
+
+    with database.conn.read_ctx() as cursor:
+        second_events_before = db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=second_loc),
+        )
+        assert len(second_events_before) == 4
+        assert len(_decoded_hashes_for_chain(cursor, first_chain_id)) == 3
+        assert len(_decoded_hashes_for_chain(cursor, second_chain_id)) == 3
+
+    # Step 1: Reset the first chain and verify the second chain is untouched.
+    with database.user_write() as write_cursor:
+        db.reset_events_for_redecode(write_cursor=write_cursor, location=first_loc)
+
+    with database.conn.read_ctx() as cursor:
+        assert _decoded_hashes_for_chain(cursor, first_chain_id) == {bytes(tx_shared_custom)}
+        assert _decoded_hashes_for_chain(cursor, second_chain_id) == {
+            bytes(tx_unique_second),
+            bytes(tx_shared_custom),
+            bytes(tx_shared_matched),
+        }
+        assert len(db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=first_loc),
+        )) == 2
+        assert db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=second_loc),
+        ) == second_events_before
+
+    assert dbevmtx.count_hashes_not_decoded(
+        filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=first_chain_id),
+    ) == 2
+    assert dbevmtx.count_hashes_not_decoded(
+        filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=second_chain_id),
+    ) == 0
+
+    # Step 2: Simulate completing the first chain's redecode batch.
+    with database.user_write() as write_cursor:
+        for idx, tx_hash in enumerate((tx_unique_first, tx_shared_matched)):
+            tx_id = write_cursor.execute(
+                'SELECT identifier FROM evm_transactions WHERE tx_hash=? AND chain_id=?',
+                (bytes(tx_hash), first_chain_id.serialize_for_db()),
+            ).fetchone()[0]
+            write_cursor.execute(
+                'INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, ?)',
+                (tx_id, TX_DECODED),
+            )
+            db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=tx_hash,
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000_000 + idx),
+                    location=first_loc,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=ONE,
+                ),
+            )
+
+    with database.conn.read_ctx() as cursor:
+        first_events_completed = db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=first_loc),
+        )
+        assert len(first_events_completed) == 4
+        assert len(_decoded_hashes_for_chain(cursor, first_chain_id)) == 3
+
+    # Step 3: Reset the second chain and verify the first chain's completed batch stays complete.
+    with database.user_write() as write_cursor:
+        db.reset_events_for_redecode(write_cursor=write_cursor, location=second_loc)
+
+    with database.conn.read_ctx() as cursor:
+        assert _decoded_hashes_for_chain(cursor, first_chain_id) == {
+            bytes(tx_unique_first),
+            bytes(tx_shared_custom),
+            bytes(tx_shared_matched),
+        }
+        assert _decoded_hashes_for_chain(cursor, second_chain_id) == {bytes(tx_shared_matched)}
+        assert db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=first_loc),
+        ) == first_events_completed
+        assert len(db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=second_loc),
+        )) == 2
+
+    assert dbevmtx.count_hashes_not_decoded(
+        filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=first_chain_id),
+    ) == 0
+    assert dbevmtx.count_hashes_not_decoded(
+        filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=second_chain_id),
+    ) == 2
+
+
+def test_reset_events_for_redecode_concurrent_evm_chains(database: DBHandler) -> None:
+    """Verify concurrent redecode resets across EVM chains do not invalidate each other's
+    completed TX_DECODED markers or events.
+    """
+    db, dbevmtx = DBHistoryEvents(database), DBEvmTx(database)
+    shared_tx_hash = make_evm_tx_hash()
+    optimism_txs = [make_evm_tx_hash(), make_evm_tx_hash(), shared_tx_hash]
+    arbitrum_txs = [make_evm_tx_hash(), make_evm_tx_hash(), shared_tx_hash]
+
+    with database.user_write() as write_cursor:
+        for idx, tx_hash in enumerate(optimism_txs):
+            _add_decoded_evm_tx_with_events(
+                write_cursor,
+                dbevmtx,
+                db,
+                Location.OPTIMISM,
+                tx_hash,
+                nonce=idx,
+                first_event_state=(
+                    HistoryMappingState.CUSTOMIZED if tx_hash == shared_tx_hash else None
+                ),
+            )
+        for idx, tx_hash in enumerate(arbitrum_txs):
+            _add_decoded_evm_tx_with_events(
+                write_cursor,
+                dbevmtx,
+                db,
+                Location.ARBITRUM_ONE,
+                tx_hash,
+                nonce=100 + idx,
+            )
+
+    barrier = Barrier(2)
+    optimism_decoded = Event()
+
+    def _redecode_chain(
+            location: EVM_LOCATIONS_TYPE,
+            wait_for_other_done: Event | None,
+            signal_done: Event | None,
+    ) -> None:
+        chain_id = ChainID(location.to_chain_id())
+        try:
+            barrier.wait(timeout=10)
+            if wait_for_other_done is not None:
+                assert wait_for_other_done.wait(timeout=10)
+
+            with database.user_write() as write_cursor:
+                db.reset_events_for_redecode(write_cursor=write_cursor, location=location)
+
+            with database.conn.read_ctx() as cursor:
+                undecoded_rows = cursor.execute(
+                    'SELECT identifier, tx_hash FROM evm_transactions '
+                    'WHERE chain_id=? AND identifier NOT IN '
+                    '(SELECT tx_id FROM evm_tx_mappings WHERE value=?)',
+                    (chain_id.serialize_for_db(), TX_DECODED),
+                ).fetchall()
+
+            with database.user_write() as write_cursor:
+                for idx, (tx_id, tx_hash_bytes) in enumerate(undecoded_rows):
+                    write_cursor.execute(
+                        'INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, ?)',
+                        (tx_id, TX_DECODED),
+                    )
+                    db.add_history_event(
+                        write_cursor=write_cursor,
+                        event=EvmEvent(
+                            tx_ref=deserialize_evm_tx_hash(tx_hash_bytes),
+                            sequence_index=0,
+                            timestamp=TimestampMS(3_000_000 + chain_id.value + idx),
+                            location=location,
+                            event_type=HistoryEventType.RECEIVE,
+                            event_subtype=HistoryEventSubType.NONE,
+                            asset=A_ETH,
+                            amount=ONE,
+                        ),
+                    )
+        finally:
+            if signal_done is not None:
+                signal_done.set()
+
+    # Phase 1: Arbitrum starts its reset immediately after Optimism finishes decoding,
+    # reproducing the multi-chain "Redecode -> Select All" overlap.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        optimism_future = executor.submit(
+            _redecode_chain, Location.OPTIMISM, None, optimism_decoded,
+        )
+        arbitrum_future = executor.submit(
+            _redecode_chain, Location.ARBITRUM_ONE, optimism_decoded, None,
+        )
+        optimism_future.result(timeout=15)
+        arbitrum_future.result(timeout=15)
+
+    assert dbevmtx.count_hashes_not_decoded(
+        filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=ChainID.OPTIMISM),
+    ) == 0
+    assert dbevmtx.count_hashes_not_decoded(
+        filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=ChainID.ARBITRUM_ONE),
+    ) == 0
+
+    # Phase 2: Both chains reset and redecode simultaneously in parallel threads.
+    barrier.reset()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        optimism_future = executor.submit(_redecode_chain, Location.OPTIMISM, None, None)
+        arbitrum_future = executor.submit(_redecode_chain, Location.ARBITRUM_ONE, None, None)
+        optimism_future.result(timeout=15)
+        arbitrum_future.result(timeout=15)
+
+    with database.conn.read_ctx() as cursor:
+        assert _decoded_hashes_for_chain(cursor, ChainID.OPTIMISM) == {
+            bytes(h) for h in optimism_txs
+        }
+        assert _decoded_hashes_for_chain(cursor, ChainID.ARBITRUM_ONE) == {
+            bytes(h) for h in arbitrum_txs
+        }
+        assert len(db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=Location.OPTIMISM),
+        )) == 3
+        assert len(db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(location=Location.ARBITRUM_ONE),
+        )) == 3
+
+    assert dbevmtx.count_hashes_not_decoded(
+        filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=ChainID.OPTIMISM),
+    ) == 0
+    assert dbevmtx.count_hashes_not_decoded(
+        filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=ChainID.ARBITRUM_ONE),
+    ) == 0
 
 
 def test_reset_events_for_redecode_resets_bitcoin_transactions(database: DBHandler) -> None:
