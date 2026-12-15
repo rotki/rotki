@@ -72,6 +72,9 @@ from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_INDEX
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
+from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
@@ -79,6 +82,7 @@ from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
@@ -2013,6 +2017,49 @@ def _matches_standalone_swap_resolution(
     return standalone_resolutions.get(key) == (ts_start, ts_end, dict(payload))
 
 
+AAVE_LIKE_DEBT_COUNTERPARTIES: Final = frozenset({CPT_AAVE_V2, CPT_AAVE_V3, CPT_SPARK})
+
+
+def _is_aave_debt_token(asset: Asset) -> bool:
+    """Whether `asset` is an Aave/Spark variable or stable debt token (not a collateral aToken)."""
+    try:
+        symbol = asset.resolve_to_asset_with_symbol().symbol
+    except (UnknownAsset, WrongAssetType):
+        return False
+    return DEBT_TOKEN_SYMBOL_REGEX.match(symbol) is not None
+
+
+def _is_debt_repayment_burn(
+        event: HistoryBaseEntry,
+        group_events: Sequence[HistoryBaseEntry],
+) -> bool:
+    """Whether `event` is an Aave/Spark debt-token burn (`SPEND/RETURN_WRAPPED`) paired with a
+    repayment (`SPEND/PAYBACK_DEBT`) in the same transaction group.
+
+    A debt repayment burns the debt token and pays back the underlying (often with accrued
+    interest, so the two raw amounts do not need to match). Both legs are spends, so the burn
+    must not be treated as a wrapper redemption missing an incoming swap leg.
+    """
+    counterparty = getattr(event, 'counterparty', None)
+    if (
+        event.event_type != HistoryEventType.SPEND or
+        event.event_subtype != HistoryEventSubType.RETURN_WRAPPED or
+        counterparty not in AAVE_LIKE_DEBT_COUNTERPARTIES or
+        not _is_aave_debt_token(event.asset)
+    ):
+        return False
+
+    return any(
+        other is not event and
+        other.amount > ZERO and
+        other.event_type == HistoryEventType.SPEND and
+        other.event_subtype == HistoryEventSubType.PAYBACK_DEBT and
+        other.location_label == event.location_label and
+        getattr(other, 'counterparty', None) == counterparty
+        for other in group_events
+    )
+
+
 def _is_swap_leg_event(event: HistoryBaseEntry, rules: _Rules) -> bool:
     """Whether an event is a swap leg (either ruled `SWAP` or a `TRADE`/`MULTI_TRADE` leg)."""
     if (
@@ -2073,7 +2120,7 @@ def _partition_group_slices(
             idx += 1
             continue
         event = group_events[idx]
-        if event.amount <= ZERO:
+        if event.amount <= ZERO or _is_debt_repayment_burn(event, group_events):
             idx += 1
             continue
         rule = rules.get(event)
@@ -2144,7 +2191,8 @@ def _partition_group_slices(
             i not in claimed_indices and
             ev.amount > ZERO and
             ev.event_subtype != HistoryEventSubType.FEE and
-            _is_swap_leg_event(ev, rules)
+            _is_swap_leg_event(ev, rules) and
+            not _is_debt_repayment_burn(ev, group_events)
         )
     ]
     unpaired_swap_slice: list[HistoryBaseEntry] = []

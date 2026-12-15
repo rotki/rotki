@@ -19,6 +19,8 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
 )
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
+from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -26,10 +28,21 @@ from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_ETH2, A_MKR, A_SAI, A_USD, A_WETH
+from rotkehlchen.constants.assets import (
+    A_BTC,
+    A_DAI,
+    A_ETH,
+    A_ETH2,
+    A_MKR,
+    A_SAI,
+    A_USD,
+    A_USDT,
+    A_WETH,
+)
 from rotkehlchen.constants.timing import SAI_DAI_MIGRATION_TS
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
@@ -92,6 +105,7 @@ from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.tests.utils.hyperliquid import query_history_events
 from rotkehlchen.types import (
     CacheType,
+    ChainID,
     CostBasisMethod,
     Eth2PubKey,
     Price,
@@ -103,7 +117,6 @@ from rotkehlchen.types import (
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.asset_movement import AssetMovementExtraData
@@ -246,6 +259,7 @@ def _add_rule(
         database: DBHandler,
         event_type: HistoryEventType,
         event_subtype: HistoryEventSubType = HistoryEventSubType.NONE,
+        counterparty: str | None = None,
         taxable: bool = True,
         count_entire_amount_spend: bool = False,
         count_cost_basis_pnl: bool = True,
@@ -255,7 +269,7 @@ def _add_rule(
     DBAccountingRules(database).add_accounting_rule(
         event_type=event_type,
         event_subtype=event_subtype,
-        counterparty=None,
+        counterparty=counterparty,
         rule=BaseEventSettings(
             taxable=taxable,
             count_entire_amount_spend=count_entire_amount_spend,
@@ -3365,6 +3379,163 @@ def test_ens_migration_skips_incomplete_swap(
     manager = DataIssuesManager(database)
     issues = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
     assert {issue.event_identifier for issue in issues} == {int(ids[3]), int(ids[5])}
+    assert all(
+        issue.payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
+        for issue in issues
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_aave_v3_debt_repayment_burn_skips_incomplete_swap(
+        database: DBHandler,
+) -> None:
+    """An Aave V3 debt-token burn (`SPEND/RETURN_WRAPPED`) paired with a `SPEND/PAYBACK_DEBT`
+    repayment (even when principal and repaid underlying differ due to accrued interest) must not
+    emit `INCOMPLETE_SWAP` under SWAP treatment, while genuine incomplete collateral withdrawals
+    and unpaired debt-token burns still do."""
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        counterparty=CPT_AAVE_V3,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    a_usdc = Asset('eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48')
+    a_vdebt_usdc = Asset('eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004')
+    a_eth_usdt = Asset('eip155:1/erc20:0x23878914EFE38d27C4D67Ab83ed1b93A74D4086a')
+    a_eth_usdc = Asset('eip155:1/erc20:0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c')
+    a_vdebt_usdt = get_or_create_evm_token(
+        userdb=database,
+        evm_address=string_to_evm_address('0x6df1C1E379bC5a00a7b4C6e67A203333772f45A8'),
+        chain_id=ChainID.ETHEREUM,
+        name='Aave Ethereum Variable Debt USDT',
+        symbol='variableDebtEthUSDT',
+        decimals=6,
+    )
+
+    tx_repay_usdt = make_evm_tx_hash()
+    tx_repay_usdc = make_evm_tx_hash()
+    tx_incomplete_withdraw = make_evm_tx_hash()
+    tx_mixed_repay_and_incomplete_withdraw = make_evm_tx_hash()
+    tx_unpaired_debt_burn = make_evm_tx_hash()
+
+    ids = _process(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        events=[
+            # Seed balances
+            _event(at=1, amount='5000', asset=A_USDT, event_type=HistoryEventType.RECEIVE),
+            _event(at=1, amount='5000', asset=a_usdc, event_type=HistoryEventType.RECEIVE),
+            _event(at=1, amount='5000', asset=a_vdebt_usdt, event_type=HistoryEventType.RECEIVE),
+            _event(at=1, amount='5000', asset=a_vdebt_usdc, event_type=HistoryEventType.RECEIVE),
+            _event(at=1, amount='5000', asset=a_eth_usdt, event_type=HistoryEventType.RECEIVE),
+            _event(at=1, amount='5000', asset=a_eth_usdc, event_type=HistoryEventType.RECEIVE),
+            # 1) Aave V3 USDT repayment with accrued interest (principal != repaid): no issue
+            _event(
+                at=2,
+                amount='963.303688',
+                asset=a_vdebt_usdt,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_repay_usdt,
+                sequence_index=0,
+            ),
+            _event(
+                at=2,
+                amount='970.538612',
+                asset=A_USDT,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_repay_usdt,
+                sequence_index=1,
+            ),
+            # 2) Aave V3 USDC repayment with accrued interest: no issue
+            _event(
+                at=3,
+                amount='500.481025',
+                asset=a_vdebt_usdc,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_repay_usdc,
+                sequence_index=0,
+            ),
+            _event(
+                at=3,
+                amount='500.905153',
+                asset=a_usdc,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_repay_usdc,
+                sequence_index=1,
+            ),
+            # 3) Negative control: genuine incomplete collateral withdrawal (aEthUSDT burned,
+            #    no WITHDRAWAL/REDEEM_WRAPPED) -> still INCOMPLETE_SWAP (ids[10])
+            _event(
+                at=4,
+                amount='100',
+                asset=a_eth_usdt,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_incomplete_withdraw,
+                sequence_index=0,
+            ),
+            # 4) Negative control: mixed tx with valid debt repayment + incomplete collateral
+            #    withdrawal -> only the collateral aEthUSDC burn (ids[13]) emits INCOMPLETE_SWAP
+            _event(
+                at=5,
+                amount='336.215288',
+                asset=a_vdebt_usdt,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_mixed_repay_and_incomplete_withdraw,
+                sequence_index=0,
+            ),
+            _event(
+                at=5,
+                amount='336.21535',
+                asset=A_USDT,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_mixed_repay_and_incomplete_withdraw,
+                sequence_index=1,
+            ),
+            _event(
+                at=5,
+                amount='50',
+                asset=a_eth_usdc,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_mixed_repay_and_incomplete_withdraw,
+                sequence_index=2,
+            ),
+            # 5) Negative control: debt token burn with NO paired PAYBACK_DEBT -> still flagged
+            _event(
+                at=6,
+                amount='25',
+                asset=a_vdebt_usdc,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                counterparty=CPT_AAVE_V3,
+                tx_ref=tx_unpaired_debt_burn,
+                sequence_index=0,
+            ),
+        ],
+    )
+    manager = DataIssuesManager(database)
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
+    assert {issue.event_identifier for issue in issues} == {
+        int(ids[10]),
+        int(ids[13]),
+        int(ids[14]),
+    }
     assert all(
         issue.payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
         for issue in issues
