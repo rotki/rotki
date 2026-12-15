@@ -3510,12 +3510,9 @@ class DBHistoryEvents:
         memoized on the write connection's total_changes counter.
         """
         total_changes = self.db.conn.total_changes
-        write_in_progress = (
-            self.db.conn.write_task_ident is not None or
-            self.db.conn.savepoint_task_ident is not None
-        )
+        cache_bypassed = self.db.total_changes_caches_bypassed(cursor)
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             (cache_entry := self.db._history_events_ts_bounds_cache) is not None and
             cache_entry[2] == total_changes
         ):
@@ -3529,10 +3526,9 @@ class DBHistoryEvents:
             '(SELECT MAX(timestamp) FROM history_events)',
         ).fetchone()
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             self.db.conn.total_changes == total_changes and
-            self.db.conn.write_task_ident is None and
-            self.db.conn.savepoint_task_ident is None
+            self.db.total_changes_caches_bypassed(cursor) is False
         ):
             self.db._history_events_ts_bounds_cache = (min_ts, max_ts, total_changes)
         return min_ts, max_ts
@@ -3558,15 +3554,14 @@ class DBHistoryEvents:
         exclude_ignored, exclude_untracked_wd, exclude_ignored_actions, from_min, to_max = flags
         conn = self.db.conn
         total_changes = conn.total_changes
-        if conn.write_task_ident is not None or conn.savepoint_task_ident is not None:
+        if self.db.total_changes_caches_bypassed(cursor):
             return None
 
         if from_min is not None or to_max is not None:
             min_ts, max_ts = self._get_history_events_timestamp_bounds(cursor=cursor)
             if (
                 conn.total_changes != total_changes or
-                conn.write_task_ident is not None or
-                conn.savepoint_task_ident is not None
+                self.db.total_changes_caches_bypassed(cursor)
             ):
                 return None
             if min_ts is None or max_ts is None:
@@ -3701,8 +3696,7 @@ class DBHistoryEvents:
 
         if (
             conn.total_changes != total_changes or
-            conn.write_task_ident is not None or
-            conn.savepoint_task_ident is not None
+            self.db.total_changes_caches_bypassed(cursor)
         ):
             return None
         self.db._unfiltered_history_events_count_cache[cache_key] = (count, total_changes)
@@ -4092,12 +4086,9 @@ class DBHistoryEvents:
         invalidation protocol as DBHandler.get_entries_count.
         """
         total_changes = self.db.conn.total_changes
-        write_in_progress = (
-            self.db.conn.write_task_ident is not None or
-            self.db.conn.savepoint_task_ident is not None
-        )
+        cache_bypassed = self.db.total_changes_caches_bypassed(cursor)
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             (cache_entry := self.db._history_event_links_exist_cache.get(link_type)) is not None and  # noqa: E501
             cache_entry[1] == total_changes
         ):
@@ -4108,10 +4099,9 @@ class DBHistoryEvents:
             (link_type.serialize_for_db(),),
         ).fetchone() is not None
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             self.db.conn.total_changes == total_changes and
-            self.db.conn.write_task_ident is None and
-            self.db.conn.savepoint_task_ident is None
+            self.db.total_changes_caches_bypassed(cursor) is False
         ):
             self.db._history_event_links_exist_cache[link_type] = (has_links, total_changes)
         return has_links
@@ -4124,12 +4114,9 @@ class DBHistoryEvents:
         total_changes counter (same invalidation protocol as DBHandler.get_entries_count).
         """
         total_changes = self.db.conn.total_changes
-        write_in_progress = (
-            self.db.conn.write_task_ident is not None or
-            self.db.conn.savepoint_task_ident is not None
-        )
+        cache_bypassed = self.db.total_changes_caches_bypassed(cursor)
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             (cache_entry := self.db._matched_group_reduction_cache) is not None and
             cache_entry[1] == total_changes
         ):
@@ -4165,10 +4152,9 @@ class DBHistoryEvents:
                 merged_groups += 1
 
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             self.db.conn.total_changes == total_changes and
-            self.db.conn.write_task_ident is None and
-            self.db.conn.savepoint_task_ident is None
+            self.db.total_changes_caches_bypassed(cursor) is False
         ):
             self.db._matched_group_reduction_cache = (merged_groups, total_changes)
 

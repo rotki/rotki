@@ -1447,3 +1447,44 @@ def test_event_serialize_swap_sequence_and_eq() -> None:
     assert ev1 == ev2
     assert ev1 != ev_diff_id
     assert ev1 != evm_event
+
+
+def test_total_changes_caches_bypassed_in_pooled_snapshot(database: DBHandler) -> None:
+    """Reads through a pooled snapshot that started before a commit must neither fill nor
+    be served the caches validated against total_changes, since the commit already moved
+    total_changes past the snapshot."""
+    events_db = DBHistoryEvents(database)
+
+    def add_event(timestamp: int) -> None:
+        with database.user_write() as write_cursor:
+            events_db.add_history_events(write_cursor=write_cursor, history=[HistoryEvent(
+                group_identifier=f'grp_{timestamp}',
+                sequence_index=0,
+                timestamp=TimestampMS(timestamp),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            )])
+
+    add_event(1_000)
+    with database.conn.read_snapshot_ctx() as snapshot:
+        assert snapshot.in_pooled_snapshot is True
+        assert snapshot.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 1
+        add_event(2_000)  # committed after the snapshot started
+        assert database.get_entries_count(cursor=snapshot, entries_table='history_events') == 1
+        assert events_db.get_history_events_count(
+            cursor=snapshot,
+            query_filter=HistoryEventFilterQuery.make(),
+        ) == (1, 1)
+        assert events_db._get_history_events_timestamp_bounds(cursor=snapshot) == (1_000, 1_000)
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.in_pooled_snapshot is False
+        assert database.get_entries_count(cursor=cursor, entries_table='history_events') == 2
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(),
+        ) == (2, 2)
+        assert events_db._get_history_events_timestamp_bounds(cursor=cursor) == (1_000, 2_000)
