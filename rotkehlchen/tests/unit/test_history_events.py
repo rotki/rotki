@@ -1045,3 +1045,165 @@ def test_history_service_skips_hidden_query_and_prefetches_assets(
     assert response.result is not None
     assert spy_hidden_with_candidate.call_count == 1
     assert len(spy_hidden_with_candidate.call_args.kwargs['entry_identifiers']) == 1
+
+
+def test_query_missing_accounting_rules_preserves_page_statuses_on_lru_eviction(
+        database: DBHandler,
+) -> None:
+    """Resolving a group larger than processable_events_cache maxsize must not lose
+    earlier cache hits or always-processed statuses for events on the current page."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            HistoryEvent(
+                group_identifier='info_grp',
+                sequence_index=0,
+                timestamp=TimestampMS(1710000000000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.INFORMATIONAL,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+            HistoryEvent(
+                group_identifier='precached_grp',
+                sequence_index=0,
+                timestamp=TimestampMS(1710000000500),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+            *[
+                HistoryEvent(
+                    group_identifier='large_grp',
+                    sequence_index=idx,
+                    timestamp=TimestampMS(1710000001000 + idx),
+                    location=LOCATION_KRAKEN,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=ONE,
+                )
+                for idx in range(5)
+            ],
+        ])
+
+    with database.conn.read_ctx() as cursor:
+        all_events = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(
+                order_by_rules=[('group_identifier', True), ('sequence_index', True)],
+            ),
+        )
+    by_key = {(e.group_identifier, e.sequence_index): e for e in all_events}
+
+    accountant = MagicMock()
+    # Smaller than large_grp (5 events) so resolving large_grp evicts earlier page entries.
+    accountant.processable_events_cache = LRUCacheWithRemove(maxsize=3)
+    precached_event = by_key['precached_grp', 0]
+    assert precached_event.identifier is not None
+    accountant.processable_events_cache.add(
+        precached_event.identifier,
+        EventAccountingRuleStatus.PROCESSED,
+    )
+    pot = MagicMock()
+    pot.events_accountant.evm_accounting_aggregators.get_accounting_callbacks.return_value = {}
+
+    statuses = query_missing_accounting_rules(
+        db=database,
+        accountant=accountant,
+        pot_factory=lambda: pot,
+        events=[by_key['info_grp', 0], precached_event, by_key['large_grp', 0]],
+    )
+    assert statuses == [
+        EventAccountingRuleStatus.PROCESSED,
+        EventAccountingRuleStatus.PROCESSED,
+        EventAccountingRuleStatus.NOT_PROCESSED,
+    ]
+
+
+def test_prefetch_assets_aborts_installation_on_interleaved_invalidation(
+        globaldb: GlobalDBHandler,  # initializes AssetResolver
+) -> None:
+    """An asset invalidation mid-prefetch loop must prevent stale subsequent entries
+    from being installed into AssetResolver.assets_cache."""
+    AssetResolver.clean_memory_cache()
+    real_add = AssetResolver.assets_cache.add
+    add_calls = 0
+
+    def _interleaved_add(key: str, value) -> None:
+        nonlocal add_calls
+        add_calls += 1
+        real_add(key, value)
+        if add_calls == 1:
+            # Simulate a concurrent edit committing and invalidating the second asset
+            # right after the first asset is installed.
+            AssetResolver.clean_memory_cache(A_USDT.identifier)
+
+    with patch.object(AssetResolver.assets_cache, 'add', side_effect=_interleaved_add):
+        AssetResolver.prefetch_assets([A_DAI.identifier, A_USDT.identifier])
+
+    assert add_calls == 1
+    assert AssetResolver.assets_cache.get(A_USDT.identifier) is None
+
+
+def test_unfiltered_count_falls_back_when_write_intervenes_after_ts_bounds(
+        database: DBHandler,
+) -> None:
+    """If a writer commits a row beyond to_ts after timestamp bounds are validated,
+    the unfiltered count shortcut must fall back to the exact filtered query."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            HistoryEvent(
+                group_identifier='g_in_range',
+                sequence_index=0,
+                timestamp=TimestampMS(1_000_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        ])
+
+    real_bounds = events_db._get_history_events_timestamp_bounds
+    injected = False
+
+    def _bounds_then_concurrent_write(cursor):
+        nonlocal injected
+        result = real_bounds(cursor=cursor)
+        if not injected:
+            injected = True
+            with database.user_write() as write_cursor:
+                events_db.add_history_events(write_cursor=write_cursor, history=[
+                    HistoryEvent(
+                        group_identifier='g_out_of_range',
+                        sequence_index=0,
+                        timestamp=TimestampMS(3_000_000),
+                        location=LOCATION_KRAKEN,
+                        event_type=HistoryEventType.RECEIVE,
+                        event_subtype=HistoryEventSubType.NONE,
+                        asset=A_ETH,
+                        amount=ONE,
+                    ),
+                ])
+        return result
+
+    query_filter = HistoryEventFilterQuery.make(to_ts=Timestamp(2000))
+    with (
+        patch.object(
+            events_db,
+            '_get_history_events_timestamp_bounds',
+            side_effect=_bounds_then_concurrent_write,
+        ),
+        database.conn.read_ctx() as cursor,
+    ):
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=query_filter,
+            aggregate_by_group_ids=False,
+            entries_limit=None,
+        ) == (1, 1)

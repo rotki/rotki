@@ -927,6 +927,34 @@ def test_combine_block_with_tx_events_short_circuit_and_query_plan(database: DBH
     assert any('MATERIALIZE block_productions' in line for line in fallback_plan), fallback_plan
     assert not any('LEFT-JOIN' in line for line in fallback_plan), fallback_plan
 
+    # Scoped re-decodes passing block_numbers keep the flattened (non-materialized) plan so
+    # SQLite filters by B_T.block_number first instead of materializing all historical blocks.
+    executed_queries.clear()
+    with patch.object(database.conn, 'read_ctx', recording_read_ctx):
+        dbeth2.combine_block_with_tx_events(block_numbers=[16_000_000])
+
+    assert len(executed_queries) == 3
+    scoped_relay_sql, scoped_relay_params = executed_queries[1]
+    scoped_fallback_sql, scoped_fallback_params = executed_queries[2]
+    with database.conn.read_ctx() as cursor:
+        scoped_relay_plan = [
+            row[3] for row in cursor.execute(
+                f'EXPLAIN QUERY PLAN {scoped_relay_sql}',
+                scoped_relay_params,
+            )
+        ]
+        scoped_fallback_plan = [
+            row[3] for row in cursor.execute(
+                f'EXPLAIN QUERY PLAN {scoped_fallback_sql}',
+                scoped_fallback_params,
+            )
+        ]
+
+    assert not any('MATERIALIZE mev_rewards' in line for line in scoped_relay_plan), scoped_relay_plan  # noqa: E501
+    assert not any('LEFT-JOIN' in line for line in scoped_relay_plan), scoped_relay_plan
+    assert not any('MATERIALIZE block_productions' in line for line in scoped_fallback_plan), scoped_fallback_plan  # noqa: E501
+    assert not any('LEFT-JOIN' in line for line in scoped_fallback_plan), scoped_fallback_plan
+
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('network_mocking', [False])

@@ -901,8 +901,13 @@ class DBEth2:
                 log.debug('No eth staking events found; skipping combining blocks with tx events')
                 return
 
+            # Only materialize the CTEs for unscoped full-table scans. Scoped re-decodes pass
+            # block_numbers and rely on SQLite flattening the CTEs so B_T.block_number IN (...)
+            # filters first instead of materializing all historical blocks.
+            scoped = block_numbers is not None and len(block_numbers) > 0
+            cte_hint = '' if scoped else 'MATERIALIZED '
             relay_query = (
-                """WITH mev_rewards AS MATERIALIZED (
+                f"""WITH mev_rewards AS {cte_hint}(
                     SELECT A_H.location_label, A_S.is_exit_or_blocknumber, A_S.validator_index FROM
                     history_events A_H JOIN eth_staking_events_info A_S ON A_H.identifier = A_S.identifier
                 WHERE A_H.subtype = ?)
@@ -914,7 +919,7 @@ class DBEth2:
                 AND B_H.subtype = ? AND mev.validator_index IS NOT NULL"""  # noqa: E501
             )
             fallback_query = (
-                """WITH block_productions AS MATERIALIZED (
+                f"""WITH block_productions AS {cte_hint}(
                     SELECT A_H.location_label, A_S.is_exit_or_blocknumber, A_S.validator_index FROM
                     history_events A_H JOIN eth_staking_events_info A_S ON A_H.identifier = A_S.identifier
                 WHERE A_H.subtype = ? AND NOT EXISTS (
@@ -944,7 +949,8 @@ class DBEth2:
                 HistoryEventSubType.NONE.serialize(),
             ]
             queries_and_bindings: list[tuple[str, list[int | str]]] = []
-            if block_numbers is not None and len(block_numbers) > 0:
+            if scoped:
+                assert block_numbers is not None
                 for chunk, placeholders in get_query_chunks(data=block_numbers):
                     queries_and_bindings.extend((
                         (

@@ -872,25 +872,39 @@ def query_missing_accounting_rules(
     if all(status is not None for status in cached_statuses):
         return cached_statuses  # type: ignore  # all entries are non-None here
 
+    # Keep all statuses needed for this response in request-local state so resolving a large
+    # group (> processable_events_cache maxsize) cannot evict an earlier cache hit or
+    # always-processed page event before we build the return list.
+    page_event_ids: set[int] = set()
+    resolved_statuses: dict[int, EventAccountingRuleStatus] = {}
     uncached_by_group: defaultdict[str, list[HistoryBaseEntry]] = defaultdict(list)
     for event, status in zip(events, cached_statuses, strict=True):
+        if event.identifier is not None:
+            page_event_ids.add(event.identifier)
+            if status is not None:
+                resolved_statuses[event.identifier] = status
+                continue
         if status is None:
             uncached_by_group[event.group_identifier].append(event)
+
+    def _record_status(event_id: int | None, status: EventAccountingRuleStatus) -> None:
+        if event_id is None:
+            return
+        accountant.processable_events_cache.add(event_id, status)
+        if event_id in page_event_ids:
+            resolved_statuses[event_id] = status
 
     uncached_group_ids: set[str] = set()
     for group_id, group_uncached in uncached_by_group.items():
         if all(_is_always_processed_event(event) for event in group_uncached):
             for event in group_uncached:
-                accountant.processable_events_cache.add(
-                    event.identifier,  # type: ignore
-                    EventAccountingRuleStatus.PROCESSED,
-                )
+                _record_status(event.identifier, EventAccountingRuleStatus.PROCESSED)
         else:
             uncached_group_ids.add(group_id)
 
     if len(uncached_group_ids) == 0:
         return [
-            accountant.processable_events_cache.get(event.identifier) or EventAccountingRuleStatus.NOT_PROCESSED  # type: ignore  # noqa: E501
+            resolved_statuses.get(event.identifier, EventAccountingRuleStatus.NOT_PROCESSED)  # type: ignore
             for event in events
         ]
 
@@ -952,12 +966,14 @@ def query_missing_accounting_rules(
         # iterator
         current_event_index = 0
         for _, event in bindings_and_events_iterator:
-            if accountant.processable_events_cache.get(event.identifier) is not None:  # type: ignore
+            if (cached_status := accountant.processable_events_cache.get(event.identifier)) is not None:  # type: ignore  # noqa: E501
+                if event.identifier in page_event_ids:
+                    resolved_statuses[event.identifier] = cached_status
                 current_event_index += 1
                 continue
 
             if _is_always_processed_event(event):
-                accountant.processable_events_cache.add(event.identifier, EventAccountingRuleStatus.PROCESSED)  # type: ignore  # noqa: E501
+                _record_status(event.identifier, EventAccountingRuleStatus.PROCESSED)
                 current_event_index += 1
                 continue
 
@@ -968,7 +984,7 @@ def query_missing_accounting_rules(
                 event_specific_treatments=event_specific_treatments,
                 generic_treatments=generic_treatments,
             )
-            accountant.processable_events_cache.add(event.identifier, accounting_outcome)  # type: ignore
+            _record_status(event.identifier, accounting_outcome)
 
             # the current event in addition to have an accounting rule could have a callback that
             # affects events that come after and is not enough to check the accounting rule
@@ -986,23 +1002,19 @@ def query_missing_accounting_rules(
             if len(new_missing_accounting_rule) != 0:
                 current_event_index += len(new_missing_accounting_rule)
                 if accounting_outcome is EventAccountingRuleStatus.NOT_PROCESSED:  # we processed it in the callback so is not missing  # noqa: E501
-                    accountant.processable_events_cache.add(
-                        key=event.identifier,  # type: ignore  # the identifier is optional in the event
-                        value=EventAccountingRuleStatus.PROCESSED,
+                    _record_status(
+                        event_id=event.identifier,
+                        status=EventAccountingRuleStatus.PROCESSED,
                     )
 
                 # update information about the new events
                 for processed_event_id, _ in new_missing_accounting_rule:
-                    accountant.processable_events_cache.add(
-                        key=processed_event_id,
-                        value=EventAccountingRuleStatus.PROCESSED,
+                    _record_status(
+                        event_id=processed_event_id,
+                        status=EventAccountingRuleStatus.PROCESSED,
                     )
 
-    result = []
-    for event in events:
-        if (processable_status := accountant.processable_events_cache.get(event.identifier)) is None:  # type: ignore # noqa: E501
-            result.append(EventAccountingRuleStatus.NOT_PROCESSED)
-        else:
-            result.append(processable_status)
-
-    return result
+    return [
+        resolved_statuses.get(event.identifier, EventAccountingRuleStatus.NOT_PROCESSED)  # type: ignore
+        for event in events
+    ]

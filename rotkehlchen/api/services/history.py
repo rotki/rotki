@@ -29,7 +29,6 @@ from rotkehlchen.chain.evm.accounting.aggregator import EVMAccountingAggregators
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.connections.types import connection_range_name
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
-from rotkehlchen.constants.misc import NFT_DIRECTIVE
 from rotkehlchen.db.accounting_rules import query_missing_accounting_rules
 from rotkehlchen.db.constants import HistoryEventLinkType
 from rotkehlchen.db.evmtx import DBEvmTx
@@ -114,28 +113,7 @@ def _prefetch_event_assets(events: Sequence[HistoryBaseEntry]) -> None:
     serialization (auto_notes / serialize_for_csv) would otherwise perform an
     N+1 GlobalDB query per distinct uncached asset.
     """
-    uncached_ids = [
-        identifier
-        for identifier in dict.fromkeys(
-            event.asset.identifier
-            for event in events
-            if not event.asset.identifier.startswith(NFT_DIRECTIVE)
-        )
-        if AssetResolver.assets_cache.get(identifier) is None
-    ]
-    if len(uncached_ids) == 0:
-        return
-
-    clean_generation = AssetResolver.cache_clean_generation
-    resolved_assets = list(GlobalDBHandler.retrieve_assets_optimized(asset_ids=uncached_ids))
-    conn = GlobalDBHandler().conn
-    if (
-        AssetResolver.cache_clean_generation == clean_generation and
-        conn.write_task_ident is None and
-        conn.savepoint_task_ident is None
-    ):
-        for asset in resolved_assets:
-            AssetResolver.assets_cache.add(asset.identifier, asset)
+    AssetResolver.prefetch_assets(event.asset.identifier for event in events)
 
 
 def _sort_matched_group(matched_events_group: list[dict[str, Any]]) -> list[dict[str, Any]]:
