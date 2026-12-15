@@ -549,15 +549,6 @@ jobs:
           # The diff-scoped logging lint needs the PR base, the merge commit's first parent.
           fetch-depth: 2
 
-      - name: Ensure VCR branch is fully rebased
-        id: cassettes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          AUTHOR: ${{ github.event.pull_request.user.login }}
-          SOURCE_BRANCH: ${{ github.head_ref }}
-          TARGET_BRANCH: ${{ github.base_ref }}
-        run: bash .github/scripts/resolve-cassettes.sh
-
       - name: Setup python and uv
         uses: $/.github/actions/setup-python-uv
 
@@ -589,10 +580,18 @@ jobs:
 
       - name: Lint
         env:
-          LINT_DIFF_BASE: ${{ github.event.pull_request.base.sha }}  # diff-scoped logging lint base
-        run: |
-          git merge-base --is-ancestor "$LINT_DIFF_BASE" HEAD
-          uv run make lint-fast lint-analysis
+          LINT_DIFF_BASE: HEAD^1  # diff-scoped logging lint base (merge commit's first parent)
+        run: uv run make lint-fast lint-analysis
+
+      - name: Ensure VCR branch is fully rebased
+        id: cassettes
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          SOURCE_BRANCH: ${{ github.head_ref }}
+          TARGET_BRANCH: ${{ github.base_ref }}
+        run: bash .github/scripts/resolve-cassettes.sh
 
   test-backend:
     if: ${{ github.event_name != 'push' && needs.check-changes.outputs.backend_tasks }}

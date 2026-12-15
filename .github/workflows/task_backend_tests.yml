@@ -46,11 +46,12 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      # PR lint already verified and pinned the revision for the entire matrix.
+      # PR lint already verified and pinned the revision for the initial run, but
+      # re-running failed jobs reuses its outputs, so re-resolve on run_attempt > 1.
       # The nightly workflow also runs on pushes to tests, without a PR lint job.
       - name: Ensure VCR branch is fully rebased
         id: cassettes
-        if: github.event_name == 'push' || (github.event_name == 'pull_request' && !inputs.cassette_sha)
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && (!inputs.cassette_sha || github.run_attempt > 1))
         env:
           GH_TOKEN: ${{ github.token }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
