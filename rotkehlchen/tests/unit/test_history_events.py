@@ -1249,3 +1249,73 @@ def test_unfiltered_count_falls_back_when_write_intervenes_after_ts_bounds(
             aggregate_by_group_ids=False,
             entries_limit=None,
         ) == (1, 1)
+
+
+def test_unfiltered_count_falls_back_when_link_committed_after_probe(
+        database: DBHandler,
+) -> None:
+    """If a writer commits the first ASSET_MOVEMENT_MATCH link right after _has_event_links
+    returns False, the grouped count shortcut must fall back and must not cache a stale count."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        move_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='move_grp',
+                timestamp=TimestampMS(1710000001000),
+                location=LOCATION_KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        )
+        tx_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1710000000000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        )
+
+    real_has_event_links = events_db._has_event_links
+    injected = False
+
+    def _probe_then_commit_link(cursor, link_type):
+        nonlocal injected
+        result = real_has_event_links(cursor=cursor, link_type=link_type)
+        if not injected:
+            injected = True
+            with database.user_write() as write_cursor:
+                write_cursor.execute(
+                    'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                    'VALUES (?, ?, ?)',
+                    (move_id, tx_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+                )
+        return result
+
+    query_filter = HistoryEventFilterQuery.make()
+    with (
+        patch.object(events_db, '_has_event_links', side_effect=_probe_then_commit_link),
+        database.conn.read_ctx() as cursor,
+    ):
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=query_filter,
+            aggregate_by_group_ids=True,
+            entries_limit=None,
+        ) == (1, 1)
+
+    # A second call with no further writes must also see 1 (cache was not poisoned with 2).
+    with database.conn.read_ctx() as cursor:
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=query_filter,
+            aggregate_by_group_ids=True,
+            entries_limit=None,
+        ) == (1, 1)
