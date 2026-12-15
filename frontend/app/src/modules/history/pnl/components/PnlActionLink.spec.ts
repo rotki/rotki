@@ -23,12 +23,18 @@ function mountLink(props: Partial<InstanceType<typeof PnlActionLink>['$props']> 
 }
 
 describe('pnlActionLink', () => {
-  it('should render an active RouterLink with the configured route and size', () => {
+  it('should render an active RouterLink with the accessible link color, focus ring, route, and size', () => {
     const xsWrapper = mountLink({}, { 'data-testid': 'test-link' });
     const link = xsWrapper.getComponent(RouterLinkStub);
     expect(link.props('to')).toEqual({ name: '/settings/accounting/' });
     expect(link.attributes('data-testid')).toBe('test-link');
     expect(link.classes()).toContain('text-xs');
+    expect(link.classes()).toContain('text-rui-link');
+    expect(link.classes()).toContain('hover:underline');
+    expect(link.classes()).toContain('focus-visible:focus-ring');
+    expect(link.classes()).not.toContain('text-rui-primary');
+    expect(link.classes()).not.toContain('outline-0');
+    expect(link.classes()).not.toContain('outline-hidden');
     expect(link.text()).toContain('Review issues');
 
     const smWrapper = mountLink({ size: 'sm' });
@@ -45,6 +51,8 @@ describe('pnlActionLink', () => {
     expect(el.attributes('aria-disabled')).toBe('true');
     expect(el.attributes('href')).toBeUndefined();
     expect(el.attributes('tabindex')).toBeUndefined();
+    expect(el.classes()).toContain('text-rui-link');
+    expect(el.classes()).not.toContain('text-rui-primary');
     expect(el.text()).toContain('Review issues');
   });
 });
