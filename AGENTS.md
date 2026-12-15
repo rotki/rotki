@@ -501,6 +501,10 @@ Event changes invalidate balances via `rotkehlchen/db/history_events.py`. Start 
   Harness: <harness-name> <version>
   ```
 
+- When an AI agent posts to GitHub (a PR body, a PR review, or a standalone PR or issue comment),
+  add the same two trailers once per post, at the end of its main body and separated from it by a
+  blank line. For a review that is the review body only, never its inline comments; add a short
+  review body if there would otherwise be none. The same verification rule applies.
 - Do not add AI `Co-Authored-By` trailers to commits or PRs.
 
 ## Memories
