@@ -12,13 +12,14 @@ from rotkehlchen.assets.asset import Asset, CustomAsset, EvmToken, HyperliquidTo
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
+from rotkehlchen.chain.evm.constants import LAST_SPAM_NFT_TXS_CACHE, LAST_SPAM_TXS_CACHE
 from rotkehlchen.constants.assets import A_BTC, A_DAI, A_EUR, A_OP, A_USDC, A_WSOL
 from rotkehlchen.constants.misc import DEFAULT_BALANCE_LABEL, ONE
 from rotkehlchen.constants.resolver import (
     hyperliquid_token_address_to_identifier,
     solana_address_to_identifier,
 )
-from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
@@ -402,7 +403,8 @@ def test_unmarking_spam_nft_resets_ranges(
         endpoint: str,
 ) -> None:
     """Marking an NFT as not spam queries the ERC721 transfers of its chain again, since those of
-    its contract may have been skipped. The other ranges and chains are kept.
+    its contract may have been skipped. Also when detecting if the chain is active. The other
+    ranges, timestamps and chains are kept.
     """
     db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     nft = EvmToken.initialize(
@@ -423,6 +425,18 @@ def test_unmarking_spam_nft_resets_ranges(
             'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES(?, 0, 1)',
             [(f'{name}_{address}',) for name in ('ETHnfttxs', 'ETHtokentxs', 'GNOSISnfttxs')],
         )
+        for location, location_name in (kept_checks := [
+            ('ethereum', LAST_SPAM_TXS_CACHE),
+            ('gnosis', LAST_SPAM_NFT_TXS_CACHE),
+        ]) + [('ethereum', LAST_SPAM_NFT_TXS_CACHE)]:
+            db.set_dynamic_cache(
+                write_cursor=write_cursor,
+                name=DBCacheDynamic.LAST_QUERY_TS,
+                value=Timestamp(1),
+                location=location,
+                location_name=location_name,
+                account_id=address,
+            )
 
     assert_proper_response(requests.request(
         method=method,
@@ -433,6 +447,46 @@ def test_unmarking_spam_nft_resets_ranges(
         assert {row[0] for row in cursor.execute(
             'SELECT name FROM used_query_ranges WHERE name LIKE ?', (f'%{address}',),
         )} == {f'ETHtokentxs_{address}', f'GNOSISnfttxs_{address}'}
+        assert {row[0] for row in cursor.execute(
+            'SELECT name FROM key_value_cache WHERE name LIKE ?', (f'%{address}%',),
+        )} == {f'{location}_{name}_{address}_last_query_ts' for location, name in kept_checks}
+
+
+@pytest.mark.parametrize(('method', 'endpoint'), [
+    ('post', 'falsepositivespamtokenresource'),
+    ('delete', 'spamtokenresource'),
+])
+def test_unmarking_spam_nft_of_unsupported_chain(
+        rotkehlchen_api_server: APIServer,
+        globaldb: GlobalDBHandler,
+        method: str,
+        endpoint: str,
+) -> None:
+    """NFTs of chains that rotki has no accounts in have no ranges, but can still be unmarked."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    nft = EvmToken.initialize(
+        address=make_evm_address(),
+        chain_id=ChainID.LINEA,
+        token_kind=TokenKind.ERC721,
+        collectible_id='1',
+        name='NFT',
+        symbol='NFT',
+        decimals=0,
+        protocol=SPAM_PROTOCOL,
+    )
+    globaldb.add_asset(nft)
+    with db.user_write() as write_cursor:
+        db.add_asset_identifiers(write_cursor, [nft.identifier])
+        db.add_to_ignored_assets(write_cursor=write_cursor, asset=nft)
+
+    assert_proper_response(requests.request(
+        method=method,
+        url=api_url_for(rotkehlchen_api_server, endpoint),
+        json={'token': nft.identifier},
+    ))
+    assert EvmToken(nft.identifier).protocol is None
+    with db.conn.read_ctx() as cursor:
+        assert nft.identifier not in db.get_ignored_asset_ids(cursor)
 
 
 def test_false_positive(rotkehlchen_api_server: APIServer, globaldb: GlobalDBHandler) -> None:

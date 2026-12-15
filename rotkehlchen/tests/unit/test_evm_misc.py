@@ -292,7 +292,7 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
         )
 
     spam_name = '10,000 USDT (Claim at https://t.ly/claiming)'
-    hashes = [make_evm_tx_hash() for _ in range(9)]
+    hashes = [make_evm_tx_hash() for _ in range(14)]
     entries = [{
         'hash': str(hashes[idx]),
         'timeStamp': str(1700000000 + idx),
@@ -303,6 +303,7 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
         'tokenID': '99',
     } for idx, address, name, symbol in (
         (0, legit, 'Meebits', 'MEEBIT'),
+        (0, make_evm_address(), spam_name, 'USDT'),  # same transaction as a real NFT
         (1, make_evm_address(), spam_name, 'USDT'),
         (2, make_evm_address(), '', 'visit x.com'),
         (3, marked, 'Meebits', 'MEEBIT'),
@@ -311,7 +312,11 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
         (6, make_evm_address(), 'Guild.xyz Pins', 'GUILD'),  # a domain without a lure
         (7, make_evm_address(), 'OG Claim Pass', 'CLAIM'),  # a lure without a domain
         (8, make_evm_address(), '$5000 in BRETT', 'https://t.me/s/brett'),
-        (0, make_evm_address(), spam_name, 'USDT'),  # same transaction as a real NFT
+        (9, make_evm_address(), 'Acclaimed Art by J.K. Reclaim', 'ART'),  # initials, not a domain
+        (10, make_evm_address(), 'ETHGlobal Visitor (ethglobal.com)', 'ETHG'),  # no lure word
+        (11, make_evm_address(), 'Claim reward\nscam.xyz', 'SCAM'),
+        (12, make_evm_address(), 'You are invited!\nvisit scam.io\n', 'SCAM'),
+        (13, make_evm_address(), 'Claiming now', 'scam.xyz'),
     )]
     with patch.object(ethereum_inquirer.etherscan, '_query', return_value=entries):
         def query(action: TokenTransferAction) -> list[EVMTxHash]:
@@ -320,7 +325,7 @@ def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer
                 action=action,
             ) for tx_hash in batch]
 
-        assert query('tokennfttx') == [hashes[0], *hashes[4:8]]
+        assert query('tokennfttx') == [hashes[0], *hashes[4:8], *hashes[9:11]]
         assert query('tokentx') == hashes  # ERC20 transfers are not filtered
 
 
@@ -367,7 +372,9 @@ def _is_spammed_by_nft(
 
 
 def test_nfts_make_an_address_active(ethereum_manager: EthereumManager) -> None:
-    """NFTs make an address active unless they are ignored or were airdropped to many at once."""
+    """NFTs make an address active unless they are ignored, marked as spam, or unknown and
+    airdropped to many at once.
+    """
     nft_address, database = make_evm_address(), ethereum_manager.transactions.database
     with database.user_write() as write_cursor:
         database.ignore_multiple_assets(write_cursor, [f'eip155:1/erc721:{nft_address}/7'])
@@ -376,6 +383,20 @@ def test_nfts_make_an_address_active(ethereum_manager: EthereumManager) -> None:
     assert _is_spammed_by_nft(ethereum_manager, nft_address, collectible_id=8) is False
     assert _is_spammed_by_nft(ethereum_manager, nft_address, transfers_num=50) is False
     assert _is_spammed_by_nft(ethereum_manager, nft_address, transfers_num=51) is True
+
+    for collectible_id, protocol in (('20', None), ('21', SPAM_PROTOCOL)):
+        GlobalDBHandler.add_asset(EvmToken.initialize(
+            address=nft_address,
+            chain_id=ChainID.ETHEREUM,
+            token_kind=TokenKind.ERC721,
+            collectible_id=collectible_id,
+            name='NFT',
+            symbol='NFT',
+            decimals=0,
+            protocol=protocol,
+        ))
+    assert _is_spammed_by_nft(ethereum_manager, nft_address, collectible_id=20, transfers_num=51) is False  # noqa: E501
+    assert _is_spammed_by_nft(ethereum_manager, nft_address, collectible_id=21) is True
 
 
 @pytest.mark.parametrize('failing_action', ['tokentx', 'tokennfttx'])

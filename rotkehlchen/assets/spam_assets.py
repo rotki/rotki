@@ -33,9 +33,13 @@ log = RotkehlchenLogsAdapter(logger)
 DANGEROUS_TOKEN_SYMBOLS: Final = {'USDC': 36, 'USDT': 37}
 MISSING_NAME_SPAM_TOKEN = 'Autodetected spam token'
 MISSING_SYMBOL_SPAM_TOKEN = 'SPAM-TOKEN'
-# A link, or a call to action together with a domain. Narrower than SPAM_ASSET_PATTERN since users
-# never see an NFT that matches, and real ones like Guild.xyz Pins also have a domain.
-SPAM_NFT_LURE_PATTERN: Final = regex.compile(r'https://|^(?=.*(claim|visit|invited)).*[a-z]\.[a-z]', regex.IGNORECASE)  # noqa: E501
+# A link, or a call to action together with a domain, also if on different lines. Narrower than
+# SPAM_ASSET_PATTERN since users never see an NFT that matches, and real ones like Guild.xyz Pins
+# also have a domain.
+SPAM_NFT_LURE_PATTERN: Final = regex.compile(
+    r'https://|^(?=.*\b(?:claim(?:ing)?|visit|invited)\b).*[a-z]\.[a-z]{2,}',
+    regex.IGNORECASE | regex.DOTALL,
+)
 
 _DANGEROUS_COLLECTION_MEMBERS: dict[int, set[str]] = {}  # members in the collections of DANGEROUS_TOKEN_SYMBOLS. Maps collection id to set of assets in the collection.  # noqa: E501
 _IMPERSONATION_CHECKED_TOKENS: LRUSetCache[str] = LRUSetCache(maxsize=256)  # avoid checking the same token multiple times  # noqa: E501

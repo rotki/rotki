@@ -44,6 +44,7 @@ from rotkehlchen.chain.ethereum.modules.makerdao.cache import (
 )
 from rotkehlchen.chain.ethereum.modules.yearn.utils import query_yearn_vaults
 from rotkehlchen.chain.ethereum.utils import try_download_ens_avatar
+from rotkehlchen.chain.evm.constants import LAST_SPAM_NFT_TXS_CACHE
 from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import (
     query_balancer_data,
 )
@@ -63,6 +64,7 @@ from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.timing import ENS_AVATARS_REFRESH
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.custom_assets import DBCustomAssets
+from rotkehlchen.db.dbhandler import DBHandler
 from rotkehlchen.db.ens import DBEns
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -98,6 +100,7 @@ from rotkehlchen.tasks.assets import (
     update_spark_underlying_assets,
 )
 from rotkehlchen.types import (
+    CHAINID_TO_SUPPORTED_BLOCKCHAIN,
     SPAM_PROTOCOL,
     CacheType,
     Price,
@@ -997,13 +1000,23 @@ class AssetsService:
     @staticmethod
     def _requery_nft_transfers(write_cursor: DBCursor, token: EvmToken | SolanaToken) -> None:
         """Forget which ERC721 transfers were queried in the chain of an NFT that is no longer
-        spam, since transfers of its contract may have been skipped. No-op for other tokens.
+        spam, since transfers of its contract may have been skipped. This is for both tracked
+        accounts and the detection of active chains. No-op for other tokens and for chains that
+        rotki has no accounts in.
         """
-        if isinstance(token, EvmToken) and token.token_kind == TokenKind.ERC721:
+        if (
+            isinstance(token, EvmToken) and
+            token.token_kind == TokenKind.ERC721 and
+            (blockchain := CHAINID_TO_SUPPORTED_BLOCKCHAIN.get(token.chain_id)) is not None
+        ):
             DBEvmTx.delete_query_ranges(
                 write_cursor=write_cursor,
-                chains=(token.chain_id.to_blockchain(),),  # type: ignore[arg-type]  # ranges of other chains don't exist
+                chains=(blockchain,),  # type: ignore[arg-type]  # ranges of other chains don't exist
                 range_types=('nfttxs',),
+            )
+            DBHandler.delete_dynamic_caches(
+                write_cursor=write_cursor,
+                key_parts=(f'{token.chain_id.to_name()}_{LAST_SPAM_NFT_TXS_CACHE}_',),
             )
 
     def add_to_spam_assets_false_positive(self, token: EvmToken | SolanaToken) -> ApiResult:

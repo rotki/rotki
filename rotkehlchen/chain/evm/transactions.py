@@ -1580,25 +1580,14 @@ class EvmTransactions(ABC):  # noqa: B024
 
                         detected_transfers += 1
                         log_address = deserialize_evm_address(log_entry['address'])
-                        if len(log_entry['topics']) == 4 and evm_address_to_identifier(
-                            address=log_address,
-                            chain_id=self.evm_inquirer.chain_id,
-                            token_type=TokenKind.ERC721,
-                            collectible_id=str(deserialize_int_from_hex(log_entry['topics'][3], location='ERC721 transfer')),  # noqa: E501
-                        ) in ignored_assets:
-                            continue
-
-                        if log_address in checked_tokens:
-                            continue
-
+                        is_erc721 = len(log_entry['topics']) == 4  # only they index the amount/id
                         identifier = evm_address_to_identifier(
                             address=log_address,
                             chain_id=self.evm_inquirer.chain_id,
-                            token_type=TokenKind.ERC20,
+                            token_type=TokenKind.ERC721 if is_erc721 else TokenKind.ERC20,
+                            collectible_id=str(deserialize_int_from_hex(log_entry['topics'][3], location='ERC721 transfer')) if is_erc721 else None,  # noqa: E501
                         )
-
-                        if identifier in ignored_assets:
-                            checked_tokens.add(log_address)
+                        if identifier in checked_tokens or identifier in ignored_assets:
                             continue
 
                         try:
@@ -1622,7 +1611,7 @@ class EvmTransactions(ABC):  # noqa: B024
                             break  # the transaction is spam and we continue to the next
 
                         if token.protocol == SPAM_PROTOCOL:
-                            checked_tokens.add(log_address)
+                            checked_tokens.add(identifier)
                             continue
 
                         # this token is not ignored, is not spam and exists in the database
