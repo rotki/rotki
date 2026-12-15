@@ -1,15 +1,19 @@
 import json
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from marshmallow.exceptions import ValidationError
 
-from rotkehlchen.accounting.structures.balance import BalanceType
+from rotkehlchen.accounting.structures.balance import Balance, BalanceType, ClaimEntry
 from rotkehlchen.api.v1.fields import BlockchainField
 from rotkehlchen.api.v1.schemas import HistoryEventsDeletionSchema
 from rotkehlchen.assets.asset import EvmToken, UnderlyingToken
-from rotkehlchen.balances.manual import ManuallyTrackedBalance, add_manually_tracked_balances
+from rotkehlchen.balances.manual import (
+    ManuallyTrackedBalance,
+    ManuallyTrackedBalanceWithValue,
+    add_manually_tracked_balances,
+)
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_BTC, A_ETH
@@ -24,7 +28,12 @@ from rotkehlchen.serialization.deserialize import (
     deserialize_int_from_hex_or_int,
 )
 from rotkehlchen.serialization.schemas import ExportedAssetsSchema
-from rotkehlchen.serialization.serialize import PreSerializedList, process_result
+from rotkehlchen.serialization.serialize import (
+    PreSerializedDict,
+    PreSerializedList,
+    _process_dict,
+    process_result,
+)
 from rotkehlchen.types import (
     ChainID,
     EvmTransaction,
@@ -293,3 +302,70 @@ def test_deserialize_indexer_l1_fee(raw_l1_fee: str | None, expected_l1_fee: int
     assert isinstance(tx, L2WithL1FeesTransaction)
     assert tx.l1_fee == expected_l1_fee
     indexer.get_l1_fee.assert_not_called()
+
+
+def test_balance_and_manual_balance_serialize_directly_without_rewalk() -> None:
+    """Balance and ManuallyTrackedBalanceWithValue serialize directly to JSON primitives
+    without passing through _process_dict or dataclasses.asdict deepcopy."""
+    claim = ClaimEntry(
+        amount=FVal('0.25'),
+        request_id='req-1',
+        finalized=True,
+        requested_at=Timestamp(1700000000),
+        available_at=Timestamp(1700086400),
+    )
+    balance = Balance(
+        amount=FVal('2.5'),
+        value=FVal('5000'),
+        awaiting_claim=FVal('0.25'),
+        claims=(claim,),
+    )
+    tags = ['cold', 'long-term']
+    manual = ManuallyTrackedBalanceWithValue(
+        identifier=7,
+        asset=A_ETH,
+        label='Ledger',
+        location=deserialize_location_identifier('external'),
+        tags=tags,
+        balance_type=BalanceType.LIABILITY,
+        asset_is_missing=False,
+        value=balance,
+    )
+
+    with patch('rotkehlchen.serialization.serialize._process_dict', wraps=_process_dict) as spy:
+        # Neither Balance nor ManuallyTrackedBalanceWithValue should trigger _process_dict
+        processed_balance = process_result(balance)
+        processed_manual = process_result(manual)
+        spy.assert_not_called()
+
+    assert processed_balance == {
+        'amount': '2.5',
+        'value': '5000',
+        'awaiting_claim': '0.25',
+        'claims': [{
+            'amount': '0.25',
+            'finalized': True,
+            'id': 'req-1',
+            'requested_at': 1700000000,
+            'available_at': 1700086400,
+        }],
+    }
+    assert processed_manual == {
+        'identifier': 7,
+        'asset': 'ETH',
+        'label': 'Ledger',
+        'location': 'external',
+        'tags': ['cold', 'long-term'],
+        'balance_type': 'liability',
+        'asset_is_missing': False,
+        **processed_balance,
+    }
+    # Tags list is copied (no aliasing with source list) and output is natively JSON-serializable
+    assert processed_manual['tags'] is not tags
+    json.dumps(processed_balance)
+    json.dumps(processed_manual)
+
+    marker = PreSerializedDict({'times': [1, 2], 'values': [{'ETH': '1.5'}]})
+    wrapped = process_result({'result': marker, 'message': ''})
+    assert wrapped['result'] is marker
+    json.dumps(wrapped)
