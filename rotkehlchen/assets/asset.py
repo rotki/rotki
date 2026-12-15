@@ -19,7 +19,7 @@ from rotkehlchen.constants.resolver import (
     solana_address_to_identifier,
     tokenid_to_collectible_id,
 )
-from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset
+from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset, WrongAssetType
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -280,6 +280,14 @@ class Asset:
         resolved = self.resolve()
         if isinstance(resolved, AssetWithSymbol):
             return resolved.symbol
+        if (
+            AssetResolver.is_constant_asset(resolved.identifier) or
+            AssetResolver.is_constant_asset(self.identifier)
+        ):
+            try:
+                return self.resolve_to_asset_with_symbol().symbol
+            except WrongAssetType:
+                pass
         return resolved.name
 
     def __hash__(self) -> int:

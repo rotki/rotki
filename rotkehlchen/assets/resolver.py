@@ -366,6 +366,10 @@ class AssetResolver:
         return normalized_map, unknown_ids
 
     @staticmethod
+    def is_constant_asset(identifier: str) -> bool:
+        return identifier in AssetResolver._constant_assets
+
+    @staticmethod
     def resolve_asset_to_class(identifier: str, expected_type: type[T]) -> T:
         """
         Try to resolve an identifier to the Asset subclass defined in expected_type.
@@ -382,15 +386,22 @@ class AssetResolver:
             # resolve_asset returns Asset, but we already narrow type with the if check above
             return resolved_asset  # type: ignore
 
-        if identifier in AssetResolver._constant_assets:
+        if (canonical_identifier := resolved_asset.identifier) not in AssetResolver._constant_assets:  # noqa: E501
+            canonical_identifier = identifier
+        if canonical_identifier in AssetResolver._constant_assets:
             # Check if the version in the packaged globaldb is correct
             globaldb = AssetResolver._globaldb
             clean_generation = AssetResolver.cache_clean_generation
-            packaged_asset = globaldb.resolve_asset(identifier=identifier, use_packaged_db=True)
+            packaged_asset = globaldb.resolve_asset(
+                identifier=canonical_identifier,
+                use_packaged_db=True,
+            )
             if isinstance(packaged_asset, expected_type):  # it's what was requested. So fix local global db  # noqa: E501
-                resolved_asset = globaldb.resolve_asset_from_packaged_and_store(identifier=identifier)  # noqa: E501
+                resolved_asset = globaldb.resolve_asset_from_packaged_and_store(
+                    identifier=canonical_identifier,
+                )
                 if AssetResolver._may_cache(clean_generation):
-                    AssetResolver.assets_cache.add(identifier, resolved_asset)
+                    AssetResolver.assets_cache.add(canonical_identifier, resolved_asset)
                 if isinstance(resolved_asset, expected_type) is True:
                     # resolve_asset returns Asset, but we already narrow type with the if check above  # noqa: E501
                     return resolved_asset  # type: ignore
