@@ -19,6 +19,8 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
 )
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
+from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -26,10 +28,22 @@ from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_BTC, A_DAI, A_ETH, A_ETH2, A_MKR, A_SAI, A_USD, A_WETH
+from rotkehlchen.constants.assets import (
+    A_BTC,
+    A_DAI,
+    A_ETH,
+    A_ETH2,
+    A_MKR,
+    A_SAI,
+    A_USD,
+    A_USDC,
+    A_USDT,
+    A_WETH,
+)
 from rotkehlchen.constants.timing import SAI_DAI_MIGRATION_TS
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
@@ -92,6 +106,7 @@ from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.tests.utils.hyperliquid import query_history_events
 from rotkehlchen.types import (
     CacheType,
+    ChainID,
     CostBasisMethod,
     Eth2PubKey,
     Price,
@@ -103,7 +118,6 @@ from rotkehlchen.types import (
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.asset_movement import AssetMovementExtraData
@@ -246,6 +260,7 @@ def _add_rule(
         database: DBHandler,
         event_type: HistoryEventType,
         event_subtype: HistoryEventSubType = HistoryEventSubType.NONE,
+        counterparty: str | None = None,
         taxable: bool = True,
         count_entire_amount_spend: bool = False,
         count_cost_basis_pnl: bool = True,
@@ -255,7 +270,7 @@ def _add_rule(
     DBAccountingRules(database).add_accounting_rule(
         event_type=event_type,
         event_subtype=event_subtype,
-        counterparty=None,
+        counterparty=counterparty,
         rule=BaseEventSettings(
             taxable=taxable,
             count_entire_amount_spend=count_entire_amount_spend,
@@ -3372,6 +3387,148 @@ def test_ens_migration_skips_incomplete_swap(
 
 
 @pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize(('debt_symbol', 'repaid', 'matched'), [
+    ('variableDebtEthUSDT', A_USDT, True),  # newly discovered, no underlying metadata
+    ('variableDebtEthUSDT', A_USDC, False),
+    ('variableDebtEthUSDC', A_USDC, True),
+    ('variableDebtEthUSDC', A_USDT, False),
+    ('variableDebtWETH', A_ETH, True),
+    ('variableDebtWETH', A_WETH, True),
+])
+def test_debt_repayment_burn(
+        database: DBHandler,
+        debt_symbol: str,
+        repaid: Asset,
+        matched: bool,
+) -> None:
+    """Only a repayment of the debt's underlying can exempt the burn, even with interest."""
+    counterparty = CPT_AAVE_V3
+    if debt_symbol == 'variableDebtWETH':
+        counterparty = CPT_AAVE_V2
+        debt = Asset('eip155:1/erc20:0xF63B34710400CAd3e044cFfDcAb00a0f32E33eCf')
+    elif debt_symbol == 'variableDebtEthUSDC':
+        debt = Asset('eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004')
+    else:
+        debt = get_or_create_evm_token(
+            userdb=database,
+            evm_address=string_to_evm_address('0x6df1C1E379bC5a00a7b4C6e67A203333772f45A8'),
+            chain_id=ChainID.ETHEREUM,
+            name='Aave Ethereum Variable Debt USDT',
+            symbol=debt_symbol,
+            decimals=6,
+        )
+
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        counterparty=counterparty,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    tx = make_evm_tx_hash()
+    ids = _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(at=1, amount='1000', asset=debt, event_type=HistoryEventType.RECEIVE),
+        _event(at=1, amount='1000', asset=repaid, event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=2, amount='963.303688', asset=debt, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED, counterparty=counterparty,
+            tx_ref=tx,
+        ), _event(
+            at=2, amount='970.538612', asset=repaid, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT, counterparty=counterparty,
+            tx_ref=tx, sequence_index=1,
+        ),
+    ])
+    issues = DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+    assert [issue.event_identifier for issue in issues] == ([] if matched else [int(ids[2])])
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_debt_interest_is_not_a_swap(database: DBHandler) -> None:
+    """A repayment below accrued interest also generates debt between the burn and payment."""
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        counterparty=CPT_AAVE_V3,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    debt = Asset('eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004')
+    tx = make_evm_tx_hash()
+    ids = _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(at=1, amount='1000', asset=debt, event_type=HistoryEventType.RECEIVE),
+        _event(at=1, amount='1000', asset=A_USDC, event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=2, amount='588.643488', asset=debt, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED, counterparty=CPT_AAVE_V3,
+            tx_ref=tx, sequence_index=439,
+        ), _event(
+            at=2, amount='615.635328', asset=debt, event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.GENERATE_DEBT, counterparty=CPT_AAVE_V3,
+            tx_ref=tx, sequence_index=440,
+        ), _event(
+            at=2, amount='588.643489', asset=A_USDC, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT, counterparty=CPT_AAVE_V3,
+            tx_ref=tx, sequence_index=442,
+        ),
+    ])
+    issues = DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+    assert issues == []
+    assert dict(_rows(database, 'event_identifier, lots_consumed_json'))[int(ids[3])] is None
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('extra_burn', [
+    Asset('eip155:1/erc20:0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c'),  # collateral
+    Asset('eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004'),  # second debt burn
+])
+def test_debt_repayment_only_exempts_one_burn(database: DBHandler, extra_burn: Asset) -> None:
+    """A second burn stays incomplete both alongside the repayment and in isolation."""
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        counterparty=CPT_AAVE_V3,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    debt = Asset('eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004')
+    tx = make_evm_tx_hash()
+    ids = _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(at=1, amount='1000', asset=debt, event_type=HistoryEventType.RECEIVE),
+        _event(at=1, amount='1000', asset=extra_burn, event_type=HistoryEventType.RECEIVE),
+        _event(at=1, amount='1000', asset=A_USDC, event_type=HistoryEventType.RECEIVE),
+        _event(
+            at=2, amount='50', asset=debt, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED, counterparty=CPT_AAVE_V3,
+            tx_ref=tx,
+        ), _event(
+            at=2, amount='51', asset=A_USDC, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT, counterparty=CPT_AAVE_V3,
+            tx_ref=tx, sequence_index=1,
+        ), _event(
+            at=2, amount='25', asset=extra_burn, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED, counterparty=CPT_AAVE_V3,
+            tx_ref=tx, sequence_index=2,
+        ), _event(
+            at=3, amount='25', asset=extra_burn, event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED, counterparty=CPT_AAVE_V3,
+        ),
+    ])
+    issues = DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+    assert {issue.event_identifier for issue in issues} == {int(ids[5]), int(ids[6])}
+    assert all(
+        issue.payload['missing_or_excluded_reason'] == 'missing_counterpart_leg'
+        for issue in issues
+    )
+
+
+@pytest.mark.usefixtures('queried_prices')
 def test_matched_asset_movement_carryover_clock_skew_checkpoint_and_unmatched_issue(
         database: DBHandler,
 ) -> None:
@@ -3965,8 +4122,6 @@ def test_ignored_swap_and_basis_transfer_keep_evm_gas_fee_and_unrelated_events(
 ) -> None:
     """EVM SPEND/FEE gas events and unrelated same-tx events must stay out of ignored swap
     and basis-transfer skipping and INCOMPLETE_SWAP anchoring (#12.1)."""
-    from rotkehlchen.constants.assets import A_USDC
-
     _add_rule(
         database,
         HistoryEventType.SPEND,
@@ -4088,8 +4243,6 @@ def test_all_ignored_swap_and_unpaired_swap_with_evm_gas_fee(database: DBHandler
     """When all swap legs are ignored in an EVM tx, the ETH gas fee still materializes without
     creating a false INCOMPLETE_SWAP; when a swap leg is unpaired, INCOMPLETE_SWAP anchors on
     the swap leg rather than the gas fee (#12.1)."""
-    from rotkehlchen.constants.assets import A_USDC
-
     _add_rule(
         database,
         HistoryEventType.SPEND,
@@ -4690,8 +4843,6 @@ def test_swap_with_earliest_leg_before_from_ts_auto_resolves_on_incremental_pass
     """Multi-timestamp swaps whose earliest leg precedes `from_ts` must still roll back `from_ts`,
     materialize both legs, and auto-resolve their `INCOMPLETE_SWAP` issue (whose `ts_start` is the
     earliest leg)."""
-    from rotkehlchen.constants.assets import A_USDC
-
     with database.user_write() as write_cursor:
         database.add_to_ignored_assets(write_cursor, A_DAI)
 

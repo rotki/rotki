@@ -2821,3 +2821,63 @@ def test_aave_v3_stable_repay_less_than_accrued_debt_interest(arbitrum_one_inqui
         location_label=user,
         address=string_to_evm_address('0x794a61358D6845594F94dc1DB02A252b5b4814aD'),
     )]
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('ethereum_accounts', [['0x39FAF916710a376b309644f15846F105B563567A']])
+def test_aave_v3_repay_usdt_with_accrued_interest(ethereum_inquirer, ethereum_accounts) -> None:
+    """Repaying USDT debt on Aave V3 with accrued interest burns `variableDebtEthUSDT` for the
+    principal (`SPEND/RETURN_WRAPPED`) and pays back a larger `USDT` amount (`SPEND/PAYBACK_DEBT`).
+    """
+    tx_hash = deserialize_evm_tx_hash('0xa44b613b0ec0f71cdf9328197f6501356de7423905563348d987bf83e15641b0')  # noqa: E501
+    variable_debt_usdt = get_or_create_evm_token(
+        userdb=ethereum_inquirer.database,
+        evm_address=string_to_evm_address('0x6df1C1E379bC5a00a7b4C6e67A203333772f45A8'),
+        chain_id=ethereum_inquirer.chain_id,
+        name='Aave Ethereum Variable Debt USDT',
+        symbol='variableDebtEthUSDT',
+        decimals=6,
+        protocol=CPT_AAVE_V3,
+    )
+    events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
+    user = ethereum_accounts[0]
+    assert events == [
+        EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=0,
+            timestamp=(timestamp := TimestampMS(1729347635000)),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_ETH,
+            amount=FVal('0.003715334692550166'),
+            location_label=user,
+            counterparty=CPT_GAS,
+        ), EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=1,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            asset=variable_debt_usdt,
+            amount=FVal('1170'),
+            location_label=user,
+            notes='Return 1170 variableDebtEthUSDT to AAVE v3',
+            counterparty=CPT_AAVE_V3,
+            address=ZERO_ADDRESS,
+        ), EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=2,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+            asset=A_USDT,
+            amount=FVal(repay_amount := '1174.722018'),
+            location_label=user,
+            notes=f'Repay {repay_amount} USDT on AAVE v3',
+            counterparty=CPT_AAVE_V3,
+            address=string_to_evm_address('0x23878914EFE38d27C4D67Ab83ed1b93A74D4086a'),
+        ),
+    ]
