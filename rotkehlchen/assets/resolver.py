@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+VT = TypeVar('VT')
 T = TypeVar('T', 'FiatAsset', 'CryptoAsset', 'EvmToken', 'Nft', 'SolanaToken', 'HyperliquidToken', 'AssetWithNameAndType', 'AssetWithSymbol', 'AssetWithOracles')  # noqa: E501
 
 
@@ -94,6 +95,24 @@ class AssetResolver:
         )
 
     @staticmethod
+    def _cache_if_current(
+            cache: LRUCacheLowerKey[VT],
+            items: Iterable[tuple[str, VT]],
+            clean_generation: int,
+    ) -> None:
+        """Add the (identifier, value) items to cache if no clean happened since
+        clean_generation was snapshotted (see _may_cache).
+
+        The check and the additions run under _cache_lock, which clean_memory_cache also
+        holds, so a clean cannot land between them and leave a stale entry behind.
+        """
+        with AssetResolver._cache_lock:
+            for identifier, value in items:
+                if not AssetResolver._may_cache(clean_generation):
+                    break
+                cache.add(identifier, value)
+
+    @staticmethod
     def clean_memory_cache(identifier: str | None = None) -> None:
         """Clean the memory cache of either a single or all assets"""
         assert AssetResolver.__instance is not None, 'when cleaning the cache instance should be set'  # noqa: E501
@@ -114,9 +133,8 @@ class AssetResolver:
     def prefetch_assets(identifiers: Iterable[str]) -> None:
         """Warm assets_cache in bulk for uncached non-NFT asset identifiers.
 
-        Coordinates cache installation with clean_memory_cache under _cache_lock and
-        re-checks _may_cache on each insertion so an asset edit/invalidation cannot be
-        overwritten by stale prefetched entries.
+        The assets are installed through _cache_if_current, so an asset edit/invalidation
+        cannot be overwritten by stale prefetched entries.
         """
         uncached_ids = [
             identifier
@@ -134,11 +152,11 @@ class AssetResolver:
         resolved_assets = list(
             AssetResolver._globaldb.retrieve_assets_optimized(asset_ids=uncached_ids),
         )
-        with AssetResolver._cache_lock:
-            for asset in resolved_assets:
-                if not AssetResolver._may_cache(clean_generation):
-                    break
-                AssetResolver.assets_cache.add(asset.identifier, asset)
+        AssetResolver._cache_if_current(
+            cache=AssetResolver.assets_cache,
+            items=((asset.identifier, asset) for asset in resolved_assets),
+            clean_generation=clean_generation,
+        )
 
     @staticmethod
     def get_collection_main_asset(identifier: str) -> str | None:
@@ -154,8 +172,11 @@ class AssetResolver:
 
         clean_generation = AssetResolver.cache_clean_generation
         main_asset = AssetResolver._globaldb.get_collection_main_asset(identifier)
-        if AssetResolver._may_cache(clean_generation):
-            cache.add(identifier, main_asset)
+        AssetResolver._cache_if_current(
+            cache=cache,
+            items=((identifier, main_asset),),
+            clean_generation=clean_generation,
+        )
         return main_asset
 
     @staticmethod
@@ -182,12 +203,19 @@ class AssetResolver:
             identifier.lower(): main_asset
             for identifier, main_asset in queried_main_assets.items()
         }
-        for identifier in to_query:
-            main_asset = queried_by_lower.get(identifier.lower())
-            if main_asset is not None:
-                main_assets[identifier] = main_asset
-            if AssetResolver._may_cache(clean_generation):
-                cache.add(identifier, main_asset)
+        queried = [
+            (identifier, queried_by_lower.get(identifier.lower()))
+            for identifier in to_query
+        ]
+        main_assets.update(
+            (identifier, main_asset) for identifier, main_asset in queried
+            if main_asset is not None
+        )
+        AssetResolver._cache_if_current(
+            cache=cache,
+            items=queried,
+            clean_generation=clean_generation,
+        )
 
         return main_assets
 
@@ -220,8 +248,11 @@ class AssetResolver:
                 identifier=identifier,
             )
 
-        if AssetResolver._may_cache(clean_generation):
-            AssetResolver.assets_cache.add(identifier, asset)
+        AssetResolver._cache_if_current(
+            cache=AssetResolver.assets_cache,
+            items=((identifier, asset),),
+            clean_generation=clean_generation,
+        )
         return asset
 
     @staticmethod
@@ -233,8 +264,11 @@ class AssetResolver:
         # If the asset was already fully resolved its type is known, so reuse it
         # instead of issuing a fresh `SELECT type` query against the globaldb.
         if (resolved := AssetResolver.assets_cache.get(identifier)) is not None:
-            if AssetResolver._may_cache(clean_generation):
-                AssetResolver.types_cache.add(identifier, resolved.asset_type)
+            AssetResolver._cache_if_current(
+                cache=AssetResolver.types_cache,
+                items=((identifier, resolved.asset_type),),
+                clean_generation=clean_generation,
+            )
             return resolved.asset_type
 
         try:
@@ -248,8 +282,11 @@ class AssetResolver:
                 identifier=identifier,
             )
             asset_type = asset.asset_type
-        if AssetResolver._may_cache(clean_generation):
-            AssetResolver.types_cache.add(identifier, asset_type)
+        AssetResolver._cache_if_current(
+            cache=AssetResolver.types_cache,
+            items=((identifier, asset_type),),
+            clean_generation=clean_generation,
+        )
         return asset_type
 
     @staticmethod
@@ -279,8 +316,11 @@ class AssetResolver:
                 use_packaged_db=True,
             )
 
-        if AssetResolver._may_cache(clean_generation):
-            AssetResolver.existence_cache.add(identifier, normalized_id)
+        AssetResolver._cache_if_current(
+            cache=AssetResolver.existence_cache,
+            items=((identifier, normalized_id),),
+            clean_generation=clean_generation,
+        )
         return normalized_id
 
     @staticmethod
@@ -327,9 +367,11 @@ class AssetResolver:
             identifier: found_by_lower[identifier.lower()]
             for identifier in found_ids
         })
-        if AssetResolver._may_cache(clean_generation):
-            for identifier in found_ids:
-                AssetResolver.existence_cache.add(identifier, normalized_map[identifier])
+        AssetResolver._cache_if_current(
+            cache=AssetResolver.existence_cache,
+            items=((identifier, normalized_map[identifier]) for identifier in found_ids),
+            clean_generation=clean_generation,
+        )
 
         if len(missing_ids := to_check - found_ids) == 0:
             return normalized_map, set()
@@ -359,9 +401,11 @@ class AssetResolver:
             identifier: packaged_by_lower[identifier.lower()]
             for identifier in packaged_found
         })
-        if AssetResolver._may_cache(clean_generation):
-            for identifier in packaged_found:
-                AssetResolver.existence_cache.add(identifier, normalized_map[identifier])
+        AssetResolver._cache_if_current(
+            cache=AssetResolver.existence_cache,
+            items=((identifier, normalized_map[identifier]) for identifier in packaged_found),
+            clean_generation=clean_generation,
+        )
         unknown_ids = missing_non_constant | (missing_constant - packaged_found)
         return normalized_map, unknown_ids
 
@@ -400,8 +444,11 @@ class AssetResolver:
                 resolved_asset = globaldb.resolve_asset_from_packaged_and_store(
                     identifier=canonical_identifier,
                 )
-                if AssetResolver._may_cache(clean_generation):
-                    AssetResolver.assets_cache.add(canonical_identifier, resolved_asset)
+                AssetResolver._cache_if_current(
+                    cache=AssetResolver.assets_cache,
+                    items=((canonical_identifier, resolved_asset),),
+                    clean_generation=clean_generation,
+                )
                 if isinstance(resolved_asset, expected_type) is True:
                     # resolve_asset returns Asset, but we already narrow type with the if check above  # noqa: E501
                     return resolved_asset  # type: ignore
