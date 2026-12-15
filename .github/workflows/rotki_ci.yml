@@ -54,12 +54,17 @@ jobs:
                 run_tag: run frontend
                 implies: [e2e]
               - name: e2e
-                paths: [.github/workflows/task_e2e_tests.yml]
+                paths:
+                  - .github/workflows/task_e2e_tests.yml
+                  - .github/scripts/e2e-shards.mjs
+                  - .github/scripts/e2e-durations.json
                 run_tag: run e2e
               - name: backend
                 paths:
                   - rotkehlchen
                   - pyproject.toml
+                  - Makefile
+                  - .github/scripts/resolve-cassettes.sh
                   - .github/workflows/task_backend_tests.yml
                 run_tag: run backend
                 skip_tag: skip py tests
@@ -502,6 +507,9 @@ jobs:
     needs: [ 'check-changes', 'check-typos' ]
     if: ${{ github.event_name != 'push' && needs.check-changes.outputs.backend_tasks }}
     runs-on: ubuntu-latest
+    outputs:
+      cassette_repository: ${{ steps.cassettes.outputs.repository }}
+      cassette_sha: ${{ steps.cassettes.outputs.sha }}
     permissions:
       contents: read
     steps:
@@ -509,7 +517,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0  # full history so the diff-scoped logging lint can reach the PR base
+          fetch-depth: 2  # both parents of the PR merge commit, including the logging lint base
+
+      - name: Resolve and verify the cassette revision for the test matrix
+        id: cassettes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          SOURCE_BRANCH: ${{ github.head_ref }}
+          TARGET_BRANCH: ${{ github.base_ref }}
+        run: bash .github/scripts/resolve-cassettes.sh
 
       - name: Setup python and uv
         uses: $/.github/actions/setup-python-uv
@@ -540,10 +557,18 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --group lint
 
+      - name: Cache incremental mypy analysis for subsequent pushes to this PR
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .mypy_cache
+          key: ${{ runner.os }}-mypy-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/.env.ci') }}
+
       - name: Lint
         env:
           LINT_DIFF_BASE: ${{ github.event.pull_request.base.sha }}  # diff-scoped logging lint base
-        run: uv run make lint
+        run: |
+          git merge-base --is-ancestor "$LINT_DIFF_BASE" HEAD
+          uv run make lint
 
   test-backend:
     if: ${{ github.event_name != 'push' && needs.check-changes.outputs.backend_tasks }}
@@ -551,7 +576,9 @@ jobs:
     uses: $/.github/workflows/task_backend_tests.yml
     with:
       os: ubuntu-22.04
-      test_environment: ${{needs.check-changes.outputs.test_environment}}
+      test_environment: ${{ needs.check-changes.outputs.test_environment }}
+      cassette_repository: ${{ needs.lint-backend.outputs.cassette_repository }}
+      cassette_sha: ${{ needs.lint-backend.outputs.cassette_sha }}
     permissions:
       contents: read
 
