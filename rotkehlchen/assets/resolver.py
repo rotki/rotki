@@ -1,5 +1,6 @@
 import logging
-from typing import TYPE_CHECKING, TypeVar
+import threading
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from rotkehlchen.constants.misc import NFT_DIRECTIVE
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
@@ -8,6 +9,8 @@ from rotkehlchen.utils.data_structures import LRUCacheLowerKey
 from rotkehlchen.utils.misc import get_chunks
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from rotkehlchen.assets.asset import (
         Asset,
         AssetWithNameAndType,
@@ -50,6 +53,7 @@ class AssetResolver:
     # per-identifier: the cost of a false positive is only one uncached call. Same
     # pattern as CacheableMixIn.cache_flush_generation.
     cache_clean_generation = 0
+    _cache_lock: Final = threading.RLock()
 
     def __new__(  # noqa: PYI034 # singleton pattern should not get Self
             cls,
@@ -93,17 +97,48 @@ class AssetResolver:
     def clean_memory_cache(identifier: str | None = None) -> None:
         """Clean the memory cache of either a single or all assets"""
         assert AssetResolver.__instance is not None, 'when cleaning the cache instance should be set'  # noqa: E501
-        AssetResolver.cache_clean_generation += 1  # before the removals, so in-flight resolutions always notice  # noqa: E501
-        if identifier is not None:
-            AssetResolver.__instance.assets_cache.remove(identifier)
-            AssetResolver.__instance.types_cache.remove(identifier)
-            AssetResolver.__instance.collection_main_asset_cache.remove(identifier)
-            AssetResolver.__instance.existence_cache.remove(identifier)
-        else:
-            AssetResolver.__instance.assets_cache.clear()
-            AssetResolver.__instance.types_cache.clear()
-            AssetResolver.__instance.collection_main_asset_cache.clear()
-            AssetResolver.__instance.existence_cache.clear()
+        with AssetResolver._cache_lock:
+            AssetResolver.cache_clean_generation += 1  # before the removals, so in-flight resolutions always notice  # noqa: E501
+            if identifier is not None:
+                AssetResolver.__instance.assets_cache.remove(identifier)
+                AssetResolver.__instance.types_cache.remove(identifier)
+                AssetResolver.__instance.collection_main_asset_cache.remove(identifier)
+                AssetResolver.__instance.existence_cache.remove(identifier)
+            else:
+                AssetResolver.__instance.assets_cache.clear()
+                AssetResolver.__instance.types_cache.clear()
+                AssetResolver.__instance.collection_main_asset_cache.clear()
+                AssetResolver.__instance.existence_cache.clear()
+
+    @staticmethod
+    def prefetch_assets(identifiers: Iterable[str]) -> None:
+        """Warm assets_cache in bulk for uncached non-NFT asset identifiers.
+
+        Coordinates cache installation with clean_memory_cache under _cache_lock and
+        re-checks _may_cache on each insertion so an asset edit/invalidation cannot be
+        overwritten by stale prefetched entries.
+        """
+        uncached_ids = [
+            identifier
+            for identifier in dict.fromkeys(
+                identifier
+                for identifier in identifiers
+                if not identifier.startswith(NFT_DIRECTIVE)
+            )
+            if AssetResolver.assets_cache.get(identifier) is None
+        ]
+        if len(uncached_ids) == 0:
+            return
+
+        clean_generation = AssetResolver.cache_clean_generation
+        resolved_assets = list(
+            AssetResolver._globaldb.retrieve_assets_optimized(asset_ids=uncached_ids),
+        )
+        with AssetResolver._cache_lock:
+            for asset in resolved_assets:
+                if not AssetResolver._may_cache(clean_generation):
+                    break
+                AssetResolver.assets_cache.add(asset.identifier, asset)
 
     @staticmethod
     def get_collection_main_asset(identifier: str) -> str | None:
