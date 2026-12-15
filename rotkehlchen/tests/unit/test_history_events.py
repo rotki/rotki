@@ -1,21 +1,36 @@
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
-from rotkehlchen.constants.assets import A_BTC, A_ETH
+from rotkehlchen.api.services.history import HistoryService
+from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.chain.accounts import BlockchainAccountData
+from rotkehlchen.chain.evm.accounting.structures import (
+    BaseEventSettings,
+    TxAccountingTreatment,
+)
+from rotkehlchen.constants.assets import A_BAT, A_BTC, A_DAI, A_ETH, A_USDT
 from rotkehlchen.constants.misc import ONE
+from rotkehlchen.db.accounting_rules import (
+    DBAccountingRules,
+    query_missing_accounting_rules,
+)
 from rotkehlchen.db.cache import DBCacheDynamic
-from rotkehlchen.db.constants import HistoryMappingState
-from rotkehlchen.db.filtering import HistoryEventFilterQuery
+from rotkehlchen.db.constants import HistoryEventLinkType, HistoryMappingState
+from rotkehlchen.db.filtering import DBEqualsFilter, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.utils import get_query_chunks
+from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import (
     HistoryEvent,
     HistoryEventSubType,
     HistoryEventType,
 )
 from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
+from rotkehlchen.history.events.structures.eth2 import EthBlockEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
@@ -23,13 +38,16 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
 )
 from rotkehlchen.tests.utils.factories import (
+    make_evm_address,
     make_evm_tx_hash,
 )
-from rotkehlchen.types import BTCAddress, BTCTxId, TimestampMS
+from rotkehlchen.types import BTCAddress, BTCTxId, SupportedBlockchain, Timestamp, TimestampMS
+from rotkehlchen.utils.data_structures import LRUCacheWithRemove
 
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.rotkehlchen import Rotkehlchen
 
 
 def test_serialize_with_invalid_type_subtype():
@@ -397,3 +415,633 @@ def test_ignored_group_lookup_detects_across_chunks(database: DBHandler) -> None
         )
 
     assert result.ignored_group_identifiers == {'ignored_grp_btc'}
+
+
+def test_ignored_zero_filter_avoids_ignored_index_poisoning(database: DBHandler) -> None:
+    """exclude_ignored_assets=True uses +ignored=? so SQLite picks selective indexes or
+    timestamp order, while explicit ignored=1 keeps using idx_history_events_ignored."""
+    events_db = DBHistoryEvents(database)
+    with database.conn.read_ctx() as cursor:
+        limited_q, limited_b = events_db._create_history_events_query(
+            filter_query=HistoryEventFilterQuery.make(
+                exclude_ignored_assets=True,
+                order_by_rules=[('timestamp', False), ('sequence_index', True)],
+            ),
+            entries_limit=150,
+            aggregate_by_group_ids=False,
+        )
+        limited_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {limited_q} LIMIT 50', limited_b)
+        ]
+        assert any('sqlite_autoindex_history_events_1' in line for line in limited_plan), limited_plan  # noqa: E501
+        assert not any('idx_history_events_ignored' in line for line in limited_plan), limited_plan
+
+        loc_q, loc_b = events_db._create_history_events_query(
+            filter_query=HistoryEventFilterQuery.make(
+                location=LOCATION_KRAKEN,
+                exclude_ignored_assets=True,
+                order_by_rules=[('timestamp', False), ('sequence_index', True)],
+            ),
+            entries_limit=None,
+            aggregate_by_group_ids=False,
+        )
+        loc_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {loc_q} LIMIT 50', loc_b)
+        ]
+        assert any('idx_history_events_location' in line for line in loc_plan), loc_plan
+        assert not any('idx_history_events_ignored' in line for line in loc_plan), loc_plan
+
+        flat_q, flat_b = events_db._create_history_events_query(
+            filter_query=HistoryEventFilterQuery.make(
+                exclude_ignored_assets=True,
+                order_by_rules=[('timestamp', False), ('sequence_index', True)],
+            ),
+            entries_limit=None,
+            aggregate_by_group_ids=False,
+        )
+        flat_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {flat_q} LIMIT 50', flat_b)
+        ]
+        assert any('idx_history_events_timestamp' in line for line in flat_plan), flat_plan
+        assert not any('idx_history_events_ignored' in line for line in flat_plan), flat_plan
+
+        ignored_one_filter = DBEqualsFilter(and_op=True, column='ignored', value=1)
+        conds, bindings = ignored_one_filter.prepare()
+        assert conds == ['ignored=?']
+        one_plan = [
+            row[3] for row in cursor.execute(
+                f'EXPLAIN QUERY PLAN SELECT identifier FROM history_events WHERE {conds[0]}',
+                bindings,
+            )
+        ]
+        assert any('idx_history_events_ignored' in line for line in one_plan), one_plan
+
+
+def test_unfiltered_history_events_count_cache_and_invalidation(database: DBHandler) -> None:
+    """Unfiltered flat/grouped counts cache on total_changes, stay exact across ignored assets
+    and matched movement links, and never serve stale data during or after writes."""
+    events_db = DBHistoryEvents(database)
+
+    def make_event(gid: str, seq: int, asset: Asset) -> HistoryEvent:
+        return HistoryEvent(
+            group_identifier=gid,
+            sequence_index=seq,
+            timestamp=TimestampMS(1710000000000 + seq),
+            location=LOCATION_KRAKEN,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=asset,
+            amount=ONE,
+        )
+
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            make_event('g1', 0, A_ETH),
+            make_event('g1', 1, A_DAI),
+            make_event('g2', 0, A_ETH),
+        ])
+
+    for aggregate in (False, True):
+        for exclude_ignored in (False, True):
+            query_filter = HistoryEventFilterQuery.make(exclude_ignored_assets=exclude_ignored)
+            expected = 2 if aggregate else 3
+            with database.conn.read_ctx() as cursor:
+                assert events_db.get_history_events_count(
+                    cursor=cursor,
+                    query_filter=query_filter,
+                    aggregate_by_group_ids=aggregate,
+                    entries_limit=None,
+                    need_count_without_limit=True,
+                ) == (expected, expected)
+                # Second call must hit cache without running any SQL
+                executed: list[str] = []
+                real_execute = cursor.execute
+
+                def _spy(
+                        statement,
+                        *args,
+                        _executed=executed,
+                        _real_execute=real_execute,
+                        **kwargs,
+                ):
+                    _executed.append(statement)
+                    return _real_execute(statement, *args, **kwargs)
+
+                with patch.object(cursor, 'execute', side_effect=_spy):
+                    assert events_db.get_history_events_count(
+                        cursor=cursor,
+                        query_filter=query_filter,
+                        aggregate_by_group_ids=aggregate,
+                        entries_limit=None,
+                        need_count_without_limit=False,
+                    ) == (0, expected)
+                assert executed == []
+
+    # Add an ignored asset and an event for it -> cache must invalidate
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor=write_cursor, asset=A_BTC)
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            make_event('g_ignored', 0, A_BTC),
+        ])
+
+    with database.conn.read_ctx() as cursor:
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(exclude_ignored_assets=True),
+            aggregate_by_group_ids=False,
+            entries_limit=None,
+        ) == (3, 3)
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(exclude_ignored_assets=False),
+            aggregate_by_group_ids=False,
+            entries_limit=None,
+        ) == (4, 4)
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(exclude_ignored_assets=True),
+            aggregate_by_group_ids=True,
+            entries_limit=None,
+        ) == (2, 2)
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(exclude_ignored_assets=False),
+            aggregate_by_group_ids=True,
+            entries_limit=None,
+        ) == (3, 3)
+
+    # Uncommitted write inside user_write() must see live count and must not poison cache
+    try:
+        with database.user_write() as write_cursor:
+            events_db.add_history_events(write_cursor=write_cursor, history=[
+                make_event('g_rolled_back', 0, A_ETH),
+            ])
+            assert events_db.get_history_events_count(
+                cursor=write_cursor,
+                query_filter=HistoryEventFilterQuery.make(exclude_ignored_assets=True),
+                aggregate_by_group_ids=True,
+                entries_limit=None,
+            ) == (3, 3)
+            raise RuntimeError('force rollback')
+    except RuntimeError:
+        pass
+
+    with database.conn.read_ctx() as cursor:
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(exclude_ignored_assets=True),
+            aggregate_by_group_ids=True,
+            entries_limit=None,
+        ) == (2, 2)
+
+    # Default page flags (exclude_ignored_assets + exclude_untracked_withdrawals +
+    # exclude_ignored_actions) must match exact SQL semantics and invalidate on writes.
+    tracked_addr = make_evm_address()
+    untracked_addr = make_evm_address()
+    with database.user_write() as write_cursor:
+        database.add_blockchain_accounts(
+            write_cursor=write_cursor,
+            account_data=[BlockchainAccountData(
+                chain=SupportedBlockchain.ETHEREUM,
+                address=tracked_addr,
+            )],
+        )
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            EthWithdrawalEvent(
+                validator_index=1,
+                timestamp=TimestampMS(1710000010000),
+                amount=ONE,
+                withdrawal_address=tracked_addr,
+                is_exit=False,
+            ),
+            EthWithdrawalEvent(
+                validator_index=2,
+                timestamp=TimestampMS(1710000011000),
+                amount=ONE,
+                withdrawal_address=untracked_addr,
+                is_exit=False,
+            ),
+        ])
+        database.add_to_ignored_action_ids(write_cursor=write_cursor, identifiers=['g2'])
+
+    for aggregate in (False, True):
+        for exc_ignored in (False, True):
+            for exc_untracked_wd in (False, True):
+                for exc_ignored_act in (False, True):
+                    flt = HistoryEventFilterQuery.make(
+                        exclude_ignored_assets=exc_ignored,
+                        exclude_untracked_withdrawals=exc_untracked_wd,
+                        exclude_ignored_actions=exc_ignored_act,
+                    )
+                    with database.conn.read_ctx() as cursor:
+                        fast_count = events_db.get_history_events_count(
+                            cursor=cursor,
+                            query_filter=flt,
+                            aggregate_by_group_ids=aggregate,
+                            entries_limit=None,
+                        )
+                        sql, bindings = events_db._create_history_events_count_query(
+                            filter_query=flt,
+                            entries_limit=None,
+                            aggregate_by_group_ids=aggregate,
+                        )
+                        exact_count = cursor.execute(
+                            f'SELECT COUNT(*) FROM ({sql})',
+                            bindings,
+                        ).fetchone()[0]
+                    assert fast_count == (exact_count, exact_count), (
+                        aggregate, exc_ignored, exc_untracked_wd, exc_ignored_act,
+                    )
+
+    # Full-table timestamp bounds (e.g. from_ts=0, to_ts=now) hit the unfiltered cache,
+    # while narrow timestamp bounds fall back to exact SQL counting.
+    full_range_filter = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(0),
+        to_ts=Timestamp(1800000000),
+        exclude_ignored_assets=True,
+        exclude_untracked_withdrawals=True,
+    )
+    partial_range_filter = HistoryEventFilterQuery.make(
+        from_ts=Timestamp(1710000005),
+        to_ts=Timestamp(1800000000),
+        exclude_ignored_assets=True,
+        exclude_untracked_withdrawals=True,
+    )
+    with database.conn.read_ctx() as cursor:
+        full_count = events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=full_range_filter,
+            aggregate_by_group_ids=True,
+            entries_limit=None,
+        )
+        # Repeat with a later to_ts that still covers [min_ts, max_ts]: must hit cache (0 SQL)
+        executed_full: list[str] = []
+        real_exec = cursor.execute
+
+        def _spy_full(statement, *args, **kwargs):
+            executed_full.append(statement)
+            return real_exec(statement, *args, **kwargs)
+
+        with patch.object(cursor, 'execute', side_effect=_spy_full):
+            later_full_count = events_db.get_history_events_count(
+                cursor=cursor,
+                query_filter=HistoryEventFilterQuery.make(
+                    from_ts=Timestamp(0),
+                    to_ts=Timestamp(1800000099),
+                    exclude_ignored_assets=True,
+                    exclude_untracked_withdrawals=True,
+                ),
+                aggregate_by_group_ids=True,
+                entries_limit=None,
+            )
+        assert later_full_count == full_count
+        assert executed_full == []
+
+        partial_count = events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=partial_range_filter,
+            aggregate_by_group_ids=True,
+            entries_limit=None,
+        )
+        assert partial_count == (1, 1)  # only the tracked EthWithdrawalEvent at 1710000010000
+
+
+def test_event_links_emptiness_cache_short_circuits_queries(database: DBHandler) -> None:
+    """When history_event_links has no rows for a link_type, grouped queries omit the
+    matched-movement exclusion CTE and process_matched_asset_movements skips its CTEs,
+    invalidating immediately once a link is added."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        move_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='move_grp',
+                timestamp=TimestampMS(1710000001000),
+                location=LOCATION_KRAKEN,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        )
+        tx_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1710000000000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        )
+
+    with database.conn.read_ctx() as cursor:
+        # Warm link emptiness cache
+        result = events_db._get_history_events_with_ignored_groups(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(),
+            entries_limit=None,
+            aggregate_by_group_ids=True,
+        )
+        assert len(result.events) == 2
+
+        executed: list[str] = []
+        real_execute = cursor.execute
+
+        def _spy(statement, *args, **kwargs):
+            executed.append(statement)
+            return real_execute(statement, *args, **kwargs)
+
+        with patch.object(cursor, 'execute', side_effect=_spy):
+            events_db._get_history_events_with_ignored_groups(
+                cursor=cursor,
+                filter_query=HistoryEventFilterQuery.make(),
+                entries_limit=None,
+                aggregate_by_group_ids=True,
+            )
+            events_db.process_matched_asset_movements(
+                cursor=cursor,
+                aggregate_by_group_ids=True,
+                events_result=result.events,
+                entries_found=2,
+                entries_with_limit=2,
+                ignored_group_identifiers=set(),
+            )
+        assert not any('history_event_links' in stmt for stmt in executed), executed
+
+    # Inserting a link invalidates the cache so exclusion & matching take effect
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+            'VALUES (?, ?, ?)',
+            (move_id, tx_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+        )
+
+    with database.conn.read_ctx() as cursor:
+        result_after = events_db._get_history_events_with_ignored_groups(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(),
+            entries_limit=None,
+            aggregate_by_group_ids=True,
+        )
+        assert len(result_after.events) == 1
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(),
+            aggregate_by_group_ids=True,
+            entries_limit=None,
+        ) == (1, 1)
+
+
+def test_query_missing_accounting_rules_skips_complete_and_cached_groups(
+        database: DBHandler,
+) -> None:
+    """query_missing_accounting_rules uses a single read_ctx, skips already-cached and
+    complete groups without calling get_history_events_internal, and still fetches
+    incomplete multi-event groups so paired treatments (e.g. SWAP) resolve accurately."""
+    events_db = DBHistoryEvents(database)
+    rules_db = DBAccountingRules(database)
+    with database.user_write() as write_cursor:
+        rules_db.add_accounting_rule(
+            event_type=HistoryEventType.TRADE,
+            event_subtype=HistoryEventSubType.SPEND,
+            counterparty=None,
+            rule=BaseEventSettings(
+                taxable=True,
+                count_entire_amount_spend=False,
+                count_cost_basis_pnl=True,
+                accounting_treatment=TxAccountingTreatment.SWAP,
+            ),
+            links={},
+            write_cursor=write_cursor,
+        )
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            HistoryEvent(  # single-event group
+                group_identifier='single_grp',
+                sequence_index=0,
+                timestamp=TimestampMS(1710000000000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+            HistoryEvent(  # 2-event swap group: only sequence_index=1 will be on page
+                group_identifier='swap_grp',
+                sequence_index=0,
+                timestamp=TimestampMS(1710000001000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+            HistoryEvent(
+                group_identifier='swap_grp',
+                sequence_index=1,
+                timestamp=TimestampMS(1710000001000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_DAI,
+                amount=ONE,
+            ),
+            HistoryEvent(  # informational event -> trivially PROCESSED
+                group_identifier='info_grp',
+                sequence_index=0,
+                timestamp=TimestampMS(1710000002000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.INFORMATIONAL,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        ])
+
+    with database.conn.read_ctx() as cursor:
+        all_events = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(
+                order_by_rules=[('group_identifier', True), ('sequence_index', True)],
+            ),
+        )
+    by_key = {(e.group_identifier, e.sequence_index): e for e in all_events}
+
+    accountant = MagicMock()
+    accountant.processable_events_cache = LRUCacheWithRemove(maxsize=100)
+    pot = MagicMock()
+    pot.events_accountant.evm_accounting_aggregators.get_accounting_callbacks.return_value = {}
+    pot_factory = MagicMock(return_value=pot)
+
+    # 1. Informational-only page skips pot_factory and DB completely
+    read_ctx_calls = 0
+    original_read_ctx = database.conn.read_ctx
+
+    @contextmanager
+    def counting_read_ctx():
+        nonlocal read_ctx_calls
+        read_ctx_calls += 1
+        with original_read_ctx() as cursor:
+            yield cursor
+
+    with patch.object(database.conn, 'read_ctx', counting_read_ctx):
+        statuses = query_missing_accounting_rules(
+            db=database,
+            accountant=accountant,
+            pot_factory=pot_factory,
+            events=[by_key['info_grp', 0]],
+        )
+    assert statuses == [EventAccountingRuleStatus.PROCESSED]
+    assert pot_factory.call_count == 0
+    assert read_ctx_calls == 0
+
+    # 2. Complete single-event + incomplete swap group: 1 read_ctx, only swap_grp fetched
+    fetched_groups: list[list[str]] = []
+    real_get_internal = DBHistoryEvents.get_history_events_internal
+
+    def _spy_get_internal(self, cursor, filter_query, *args, **kwargs):
+        fetched_groups.extend(
+            list(fil.values)
+            for fil in filter_query.filters
+            if getattr(fil, 'column', None) == 'group_identifier'
+        )
+        return real_get_internal(self, cursor, filter_query, *args, **kwargs)
+
+    with (
+        patch.object(database.conn, 'read_ctx', counting_read_ctx),
+        patch.object(DBHistoryEvents, 'get_history_events_internal', _spy_get_internal),
+    ):
+        statuses = query_missing_accounting_rules(
+            db=database,
+            accountant=accountant,
+            pot_factory=pot_factory,
+            events=[by_key['single_grp', 0], by_key['swap_grp', 1]],
+        )
+    assert read_ctx_calls == 1
+    assert fetched_groups == [['swap_grp']]
+    assert statuses == [
+        EventAccountingRuleStatus.NOT_PROCESSED,
+        EventAccountingRuleStatus.PROCESSED,  # consumed by swap_grp sequence_index=0
+    ]
+
+
+def test_history_service_skips_hidden_query_and_prefetches_assets(
+        rotkehlchen_instance: Rotkehlchen,
+) -> None:
+    """HistoryService skips get_hidden_event_ids when no EthStakingEvent with seq=1 is on
+    the page, and bulk-prefetches uncached assets via retrieve_assets_optimized."""
+    db = rotkehlchen_instance.data.db
+    events_db = DBHistoryEvents(db)
+    with db.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1710000001000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_DAI,
+                amount=ONE,
+            ),
+            EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1710000002000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_USDT,
+                amount=ONE,
+            ),
+            EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1710000003000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_BAT,
+                amount=ONE,
+            ),
+            EthWithdrawalEvent(  # EthStakingEvent with sequence_index=0 -> NOT hidden candidate
+                validator_index=42,
+                timestamp=TimestampMS(1710000004000),
+                amount=ONE,
+                withdrawal_address=make_evm_address(),
+                is_exit=False,
+            ),
+        ])
+
+    service = HistoryService(rotkehlchen_instance)
+    AssetResolver.clean_memory_cache()
+    with (
+        patch.object(
+            DBHistoryEvents,
+            'get_hidden_event_ids',
+            wraps=DBHistoryEvents.get_hidden_event_ids,
+        ) as spy_hidden,
+        patch.object(
+            GlobalDBHandler,
+            'retrieve_assets_optimized',
+            wraps=GlobalDBHandler.retrieve_assets_optimized,
+        ) as spy_bulk,
+        patch.object(
+            GlobalDBHandler,
+            'resolve_asset',
+            wraps=GlobalDBHandler.resolve_asset,
+        ) as spy_single,
+    ):
+        response = service.get_history_events(
+            filter_query=HistoryEventFilterQuery.make(
+                order_by_rules=[('timestamp', False), ('sequence_index', True)],
+            ),
+            aggregate_by_group_ids=False,
+        )
+
+    assert response.result is not None
+    assert spy_hidden.call_count == 0
+    assert spy_bulk.call_count == 1
+    single_resolved_ids = {
+        call.kwargs.get('identifier', call.args[0] if call.args else None)
+        for call in spy_single.call_args_list
+    }
+    assert single_resolved_ids.isdisjoint({
+        A_DAI.identifier,
+        A_USDT.identifier,
+        A_BAT.identifier,
+        A_ETH.identifier,
+    }), single_resolved_ids
+
+    # Adding an EthBlockEvent with sequence_index=1 (is_mev_reward=True) triggers targeted probe
+    with db.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            EthBlockEvent(
+                validator_index=42,
+                timestamp=TimestampMS(1710000005000),
+                amount=ONE,
+                fee_recipient=make_evm_address(),
+                fee_recipient_tracked=True,
+                block_number=19000000,
+                is_mev_reward=True,
+            ),
+        ])
+
+    with patch.object(
+        DBHistoryEvents,
+        'get_hidden_event_ids',
+        autospec=True,
+        side_effect=DBHistoryEvents.get_hidden_event_ids,
+    ) as spy_hidden_with_candidate:
+        response = service.get_history_events(
+            filter_query=HistoryEventFilterQuery.make(
+                order_by_rules=[('timestamp', False), ('sequence_index', True)],
+            ),
+            aggregate_by_group_ids=False,
+        )
+
+    assert response.result is not None
+    assert spy_hidden_with_candidate.call_count == 1
+    assert len(spy_hidden_with_candidate.call_args.kwargs['entry_identifiers']) == 1

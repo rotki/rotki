@@ -1,5 +1,6 @@
 import contextlib
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -840,6 +841,15 @@ def _prefetch_accounting_treatments(
     return event_specific_treatments, generic_treatments
 
 
+def _is_always_processed_event(event: HistoryBaseEntry) -> bool:
+    """Events that are unconditionally marked PROCESSED regardless of group siblings."""
+    return (
+        event.event_type == HistoryEventType.INFORMATIONAL or
+        isinstance(event, EthStakingEvent) or
+        (isinstance(event, EvmEvent) and event.group_identifier.startswith('BP1_'))
+    )
+
+
 def query_missing_accounting_rules(
         db: DBHandler,
         accountant: Accountant,
@@ -862,22 +872,74 @@ def query_missing_accounting_rules(
     if all(status is not None for status in cached_statuses):
         return cached_statuses  # type: ignore  # all entries are non-None here
 
+    uncached_by_group: defaultdict[str, list[HistoryBaseEntry]] = defaultdict(list)
+    for event, status in zip(events, cached_statuses, strict=True):
+        if status is None:
+            uncached_by_group[event.group_identifier].append(event)
+
+    uncached_group_ids: set[str] = set()
+    for group_id, group_uncached in uncached_by_group.items():
+        if all(_is_always_processed_event(event) for event in group_uncached):
+            for event in group_uncached:
+                accountant.processable_events_cache.add(
+                    event.identifier,  # type: ignore
+                    EventAccountingRuleStatus.PROCESSED,
+                )
+        else:
+            uncached_group_ids.add(group_id)
+
+    if len(uncached_group_ids) == 0:
+        return [
+            accountant.processable_events_cache.get(event.identifier) or EventAccountingRuleStatus.NOT_PROCESSED  # type: ignore  # noqa: E501
+            for event in events
+        ]
+
     accounting_pot = pot_factory()
     evm_accounting_aggregator = accounting_pot.events_accountant.evm_accounting_aggregators
     history_db = DBHistoryEvents(db)
-    with db.conn.read_ctx() as cursor:
-        # to know if an event will be processed or not in accounting we also need the related
-        # events since they might use callbacks or special treatments
-        related_events = history_db.get_history_events_internal(
-            cursor=cursor,
-            filter_query=HistoryEventFilterQuery.make(
-                group_identifiers=list({event.group_identifier for event in events}),
-                order_by_rules=[('group_identifier', True), ('sequence_index', True)],
-            ),
-        )
-
     callbacks = evm_accounting_aggregator.get_accounting_callbacks()
+    page_events_by_group: dict[str, dict[int, HistoryBaseEntry]] = {}
+    for event in events:
+        if event.group_identifier in uncached_group_ids and event.identifier is not None:
+            page_events_by_group.setdefault(event.group_identifier, {})[event.identifier] = event
+
     with db.conn.read_ctx() as cursor:
+        # Check exact DB group sizes via sqlite_autoindex_history_events_1 so single-event
+        # groups and multi-event groups already fully loaded on the page are reused directly
+        # instead of being re-queried and re-deserialized.
+        db_group_counts: dict[str, int] = {}
+        for chunk, placeholders in get_query_chunks(list(uncached_group_ids)):
+            db_group_counts.update(cursor.execute(
+                f'SELECT group_identifier, COUNT(*) FROM history_events '
+                f'WHERE group_identifier IN ({placeholders}) GROUP BY group_identifier',
+                tuple(chunk),
+            ))
+
+        related_events: list[HistoryBaseEntry] = []
+        incomplete_group_ids: list[str] = []
+        for group_id in uncached_group_ids:
+            loaded_group_events = page_events_by_group.get(group_id)
+            if (
+                loaded_group_events is not None and
+                len(loaded_group_events) == db_group_counts.get(group_id, -1)
+            ):
+                related_events.extend(loaded_group_events.values())
+            else:
+                incomplete_group_ids.append(group_id)
+
+        if len(incomplete_group_ids) != 0:
+            # to know if an event will be processed or not in accounting we also need the related
+            # events since they might use callbacks or special treatments
+            for group_chunk in get_chunks(incomplete_group_ids, n=500):
+                related_events.extend(history_db.get_history_events_internal(
+                    cursor=cursor,
+                    filter_query=HistoryEventFilterQuery.make(
+                        group_identifiers=group_chunk,
+                        order_by_rules=[('group_identifier', True), ('sequence_index', True)],
+                    ),
+                ))
+
+        related_events.sort(key=lambda event: (event.group_identifier, event.sequence_index))
         event_specific_treatments, generic_treatments = _prefetch_accounting_treatments(
             cursor=cursor,
             related_events=related_events,
@@ -894,13 +956,7 @@ def query_missing_accounting_rules(
                 current_event_index += 1
                 continue
 
-            if (
-                    event.event_type == HistoryEventType.INFORMATIONAL or
-                    # staking events all have a process() function for accounting
-                    isinstance(event, EthStakingEvent) or
-                    (isinstance(event, EvmEvent) and event.group_identifier.startswith('BP1_'))
-            ):
-
+            if _is_always_processed_event(event):
                 accountant.processable_events_cache.add(event.identifier, EventAccountingRuleStatus.PROCESSED)  # type: ignore  # noqa: E501
                 current_event_index += 1
                 continue

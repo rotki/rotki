@@ -23,11 +23,13 @@ from rotkehlchen.api.rest_helpers.downloads import (
     register_post_download_cleanup,
 )
 from rotkehlchen.api.result import ApiResult, FailResult, OkResult
+from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.ethereum.constants import CPT_KRAKEN
 from rotkehlchen.chain.evm.accounting.aggregator import EVMAccountingAggregators
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.connections.types import connection_range_name
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
+from rotkehlchen.constants.misc import NFT_DIRECTIVE
 from rotkehlchen.db.accounting_rules import query_missing_accounting_rules
 from rotkehlchen.db.constants import HistoryEventLinkType
 from rotkehlchen.db.evmtx import DBEvmTx
@@ -51,6 +53,7 @@ from rotkehlchen.externalapis.gnosispay import init_gnosis_pay
 from rotkehlchen.externalapis.ipfs import redact_ipfs_gateway_url
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
+from rotkehlchen.history.events.structures.eth2 import EthStakingEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.events.utils import (
     generate_events_export_filename,
@@ -82,6 +85,8 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from rotkehlchen.accounting.types import (
         EventAccountingRuleStatus,
         MissingAcquisition,
@@ -100,6 +105,37 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+def _prefetch_event_assets(events: Sequence[HistoryBaseEntry]) -> None:
+    """Warm AssetResolver.assets_cache in bulk for uncached event assets.
+
+    DB deserialization populates existence_cache rather than assets_cache, so
+    serialization (auto_notes / serialize_for_csv) would otherwise perform an
+    N+1 GlobalDB query per distinct uncached asset.
+    """
+    uncached_ids = [
+        identifier
+        for identifier in dict.fromkeys(
+            event.asset.identifier
+            for event in events
+            if not event.asset.identifier.startswith(NFT_DIRECTIVE)
+        )
+        if AssetResolver.assets_cache.get(identifier) is None
+    ]
+    if len(uncached_ids) == 0:
+        return
+
+    clean_generation = AssetResolver.cache_clean_generation
+    resolved_assets = list(GlobalDBHandler.retrieve_assets_optimized(asset_ids=uncached_ids))
+    conn = GlobalDBHandler().conn
+    if (
+        AssetResolver.cache_clean_generation == clean_generation and
+        conn.write_task_ident is None and
+        conn.savepoint_task_ident is None
+    ):
+        for asset in resolved_assets:
+            AssetResolver.assets_cache.add(asset.identifier, asset)
 
 
 def _sort_matched_group(matched_events_group: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -468,9 +504,21 @@ class HistoryService:
                 location=filter_query.location,
                 entry_identifiers=event_identifiers,
             )
-            hidden_event_ids = dbevents.get_hidden_event_ids(
-                cursor=cursor,
-                entry_identifiers=event_identifiers,
+            hidden_candidates = [
+                event.identifier
+                for event in events
+                if (
+                    event.identifier is not None and
+                    isinstance(event, EthStakingEvent) and
+                    event.sequence_index == 1
+                )
+            ]
+            hidden_event_ids = (
+                dbevents.get_hidden_event_ids(
+                    cursor=cursor,
+                    entry_identifiers=hidden_candidates,
+                )
+                if hidden_candidates else set()
             )
             ignored_ids = self.rotkehlchen.data.db.get_ignored_action_ids(
                 cursor=cursor,
@@ -585,6 +633,8 @@ class HistoryService:
                 HTTPStatus.CONFLICT,
                 FailureCause.CONFLICT,
             )
+
+        _prefetch_event_assets(processed_events_result)
 
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
             settings = self.rotkehlchen.get_settings(cursor)
@@ -859,6 +909,7 @@ class HistoryService:
 
         Returns a list of serialized events with grouped events in sub-lists.
         """
+        _prefetch_event_assets(events)
         entries: list[dict[str, Any] | list[dict[str, Any]]] = []
         current_sequential_group: list[dict[str, Any]] = []
         current_sequential_group_id: str | None = None
