@@ -352,12 +352,6 @@ class AssetWithNameAndType(Asset, abc.ABC):
 class AssetWithSymbol(AssetWithNameAndType, abc.ABC):
     symbol: str = field(init=False)
 
-    def symbol_or_name(self) -> str:
-        # initialize() can leave symbol=None before a DB round-trip
-        if (symbol := self.symbol) is not None:  # pyright: ignore[reportUnnecessaryComparison]
-            return symbol
-        return super().symbol_or_name()  # type: ignore[unreachable]
-
     def to_dict(self) -> dict[str, Any]:
         return super(AssetWithSymbol, self).to_dict() | {'symbol': self.symbol}
 

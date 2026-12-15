@@ -95,13 +95,13 @@ class SerializableEnumNameMixin(SerializableEnumMixin):
     @classmethod
     def deserialize(cls, value: str) -> Self:
         """May raise DeserializationError if the given value can't be deserialized"""
-        if type(value) is not str and not isinstance(value, str):
+        if type(value) is str:
+            if (member := cls._deserialize_map.get(value)) is not None:
+                return member
+        elif not isinstance(value, str):
             raise DeserializationError(
                 f'Failed to deserialize {cls.__name__} value from non string value: {value}',
             )
-
-        if (member := cls._deserialize_map.get(value)) is not None:
-            return member
 
         if (member := cls._member_map_.get(value.replace(' ', '_').upper())) is not None:
             return member  # type: ignore[return-value]
@@ -140,13 +140,13 @@ class SerializableEnumValueMixin(SerializableEnumMixin):
     @classmethod
     def deserialize(cls, value: str) -> Self:
         """May raise DeserializationError if the given value can't be deserialized"""
-        if type(value) is not str and not isinstance(value, str):
+        if type(value) is str:
+            if (member := cls._deserialize_map.get(value)) is not None:
+                return member
+        elif not isinstance(value, str):
             raise DeserializationError(
                 f'Failed to deserialize {cls.__name__} value from non string value: {value}',
             )
-
-        if (member := cls._deserialize_map.get(value)) is not None:
-            return member
 
         upper_value = value.replace(' ', '_').upper()
         try:
@@ -215,13 +215,24 @@ class DBCharEnumMixIn(SerializableEnumNameMixin, DBEnumMixIn):
     @classmethod
     def deserialize_from_db(cls, value: str) -> Self:
         """May raise a DeserializationError if something is wrong with the DB data"""
-        if type(value) is not str and not isinstance(value, str):
+        if type(value) is str:
+            if (member := cls._db_char_map.get(value)) is not None:
+                return member
+        elif not isinstance(value, str):
             raise DeserializationError(
                 f'Failed to deserialize {cls.__name__} DB value from non string value: {value}',
             )
+        else:
+            try:
+                number = ord(value)
+            except TypeError as e:
+                raise DeserializationError(
+                    f'Failed to deserialize {cls.__name__} DB value from multi-character value: {value}',  # noqa: E501
+                ) from e
 
-        if (member := cls._db_char_map.get(value)) is not None:
-            return member
+            if number >= 65 and (member := cls._value2member_map_.get(number - 64)) is not None:
+                return member  # type: ignore[return-value]
+            raise DeserializationError(f'Failed to deserialize {cls.__name__} DB value {value}')
 
         if len(value) != 1:
             raise DeserializationError(

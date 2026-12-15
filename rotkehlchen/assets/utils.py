@@ -627,22 +627,11 @@ def _get_or_create_token(
         underlying_tokens is None and
         coingecko is None and
         cryptocompare is None and
-        protocol is None
+        protocol is None and
+        isinstance(cached_token := AssetResolver.assets_cache.get(identifier), token_class) and
+        cached_token.name != cached_token.identifier
     ):
-        try:
-            token: EvmToken | SolanaToken = (
-                AssetResolver.resolve_asset_to_class(identifier=identifier, expected_type=EvmToken)
-                if token_class is EvmToken else
-                AssetResolver.resolve_asset_to_class(
-                    identifier=identifier,
-                    expected_type=SolanaToken,
-                )
-            )
-        except (UnknownAsset, DeserializationError):
-            pass
-        else:
-            if token.name != token.identifier:
-                return token
+        return cached_token
 
     with userdb.get_or_create_token_lock:
         if identifier is not None:

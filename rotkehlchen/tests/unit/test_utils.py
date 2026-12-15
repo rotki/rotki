@@ -700,6 +700,10 @@ def test_serializable_enum_mixins_and_event_category() -> None:
     class StrSub(StrEnum):
         FIRST = 'first item'
 
+    class UnhashableStr(str):  # noqa: FURB189
+        __slots__ = ()
+        __hash__ = None  # type: ignore[assignment]
+
     # SerializableEnumNameMixin
     assert str(SampleNameEnum.FIRST_ITEM) == 'first item'
     assert SampleNameEnum.FIRST_ITEM.serialize() == 'first item'
@@ -708,8 +712,9 @@ def test_serializable_enum_mixins_and_event_category() -> None:
     assert SampleNameEnum.deserialize('first_item') is SampleNameEnum.FIRST_ITEM
     assert SampleNameEnum.deserialize('First Item') is SampleNameEnum.FIRST_ITEM
     assert SampleNameEnum.deserialize(StrSub.FIRST) is SampleNameEnum.FIRST_ITEM
+    assert SampleNameEnum.deserialize(UnhashableStr('first item')) is SampleNameEnum.FIRST_ITEM
     assert SampleNameEnum.deserialize('second alias') is SampleNameEnum.SECOND_ITEM
-    for bad in (123, None, ['unhashable'], {'k': 'v'}, 'unknown', 'deserialize'):
+    for bad in (123, None, ['unhashable'], {'k': 'v'}, 'unknown', 'deserialize', UnhashableStr('unknown')):  # noqa: E501
         with pytest.raises(DeserializationError):
             SampleNameEnum.deserialize(bad)  # type: ignore[arg-type]
 
@@ -720,7 +725,8 @@ def test_serializable_enum_mixins_and_event_category() -> None:
     assert SampleValueEnum.deserialize('VALUE_ONE') is SampleValueEnum.ALPHA_KEY
     assert SampleValueEnum.deserialize('value_one') is SampleValueEnum.ALPHA_KEY
     assert SampleValueEnum.deserialize('Value One') is SampleValueEnum.ALPHA_KEY
-    for bad in (123, ['unhashable'], 'alpha key', 'unknown'):
+    assert SampleValueEnum.deserialize(UnhashableStr('value one')) is SampleValueEnum.ALPHA_KEY
+    for bad in (123, ['unhashable'], 'alpha key', 'unknown', UnhashableStr('unknown')):
         with pytest.raises(DeserializationError):
             SampleValueEnum.deserialize(bad)  # type: ignore[arg-type]
 
@@ -729,7 +735,19 @@ def test_serializable_enum_mixins_and_event_category() -> None:
     assert SampleDBCharEnum.TWO_VAL.serialize_for_db() == 'B'
     assert SampleDBCharEnum.deserialize_from_db('A') is SampleDBCharEnum.ONE_VAL
     assert SampleDBCharEnum.deserialize_from_db('B') is SampleDBCharEnum.TWO_VAL
-    for bad_db in (123, ['unhashable'], '', 'AB', '@', 'C'):
+    assert SampleDBCharEnum.deserialize_from_db(UnhashableStr('A')) is SampleDBCharEnum.ONE_VAL
+    for bad_db in (
+        123,
+        ['unhashable'],
+        '',
+        'AB',
+        '@',
+        'C',
+        UnhashableStr(''),
+        UnhashableStr('AB'),
+        UnhashableStr('@'),
+        UnhashableStr('C'),
+    ):
         with pytest.raises(DeserializationError):
             SampleDBCharEnum.deserialize_from_db(bad_db)  # type: ignore[arg-type]
 
