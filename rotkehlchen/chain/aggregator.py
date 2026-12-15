@@ -1565,6 +1565,10 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
                     chain_id=chain.to_chain_id(),
                     account=address,
                 )
+                only_token_spam = (
+                    chain_activity == HasChainActivity.TOKENS and
+                    evm_manager.transactions.address_has_been_spammed(address=address)
+                )
             except RemoteError as e:
                 if chain != SupportedBlockchain.HYPERLIQUID:
                     raise
@@ -1583,10 +1587,6 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
                 )
                 return None
 
-            only_token_spam = (
-                chain_activity == HasChainActivity.TOKENS and
-                evm_manager.transactions.address_has_been_spammed(address=address)
-            )
             if (
                 chain == SupportedBlockchain.HYPERLIQUID and
                 (only_token_spam or chain_activity == HasChainActivity.NONE)

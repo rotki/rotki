@@ -1,20 +1,28 @@
 import logging
 from typing import TYPE_CHECKING, Any, Final
 
+import regex
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken
+from rotkehlchen.constants.resolver import evm_address_to_identifier, identifier_to_evm_address
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.globaldb.cache import globaldb_general_cache_exists
+from rotkehlchen.globaldb.cache import (
+    globaldb_general_cache_exists,
+    globaldb_get_general_cache_values,
+)
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.globaldb.utils import set_token_spam_protocol
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.serialization.deserialize import deserialize_evm_address
 from rotkehlchen.types import SPAM_PROTOCOL, CacheType, ChainID, TokenKind
 from rotkehlchen.utils.data_structures import LRUCacheWithRemove, LRUSetCache
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from rotkehlchen.assets.asset import CryptoAsset
     from rotkehlchen.db.dbhandler import DBCursor, DBHandler
 
@@ -25,10 +33,53 @@ log = RotkehlchenLogsAdapter(logger)
 DANGEROUS_TOKEN_SYMBOLS: Final = {'USDC': 36, 'USDT': 37}
 MISSING_NAME_SPAM_TOKEN = 'Autodetected spam token'
 MISSING_SYMBOL_SPAM_TOKEN = 'SPAM-TOKEN'
+# A link, or a call to action together with a domain, also if on different lines. Narrower than
+# SPAM_ASSET_PATTERN since users never see an NFT that matches, and real ones like Guild.xyz Pins
+# also have a domain.
+SPAM_NFT_LURE_PATTERN: Final = regex.compile(
+    r'https://|^(?=.*\b(?:claim(?:ing)?|visit|invited)\b).*[a-z]\.[a-z]{2,}',
+    regex.IGNORECASE | regex.DOTALL,
+)
 
 _DANGEROUS_COLLECTION_MEMBERS: dict[int, set[str]] = {}  # members in the collections of DANGEROUS_TOKEN_SYMBOLS. Maps collection id to set of assets in the collection.  # noqa: E501
 _IMPERSONATION_CHECKED_TOKENS: LRUSetCache[str] = LRUSetCache(maxsize=256)  # avoid checking the same token multiple times  # noqa: E501
 _FALSE_POSITIVE_CACHE: LRUCacheWithRemove[str, bool] = LRUCacheWithRemove(maxsize=256)  # cache the false positives marked by the user  # noqa: E501
+
+
+def make_spam_nft_transfer_filter(chain_id: ChainID) -> Callable[[dict[str, Any]], bool]:
+    """Create a check telling whether an indexer's ERC721 transfer entry is of a spam contract.
+
+    A contract is spam if all its NFTs known to rotki are marked as spam, or if its name and symbol
+    lure to a site. Contracts with an NFT that the user marked as not being spam never are.
+    Both lists are read once here, since an account can have thousands of transfers.
+    """
+    prefix = evm_address_to_identifier(address='', chain_id=chain_id, token_type=TokenKind.ERC721)
+    with GlobalDBHandler().conn.read_ctx() as cursor:
+        spam_contracts = {row[0] for row in cursor.execute(
+            'SELECT address FROM evm_tokens WHERE chain=? AND token_kind=? '
+            'GROUP BY address HAVING MIN(protocol IS ?)',
+            (chain_id.serialize_for_db(), TokenKind.ERC721.serialize_for_db(), SPAM_PROTOCOL),
+        )}
+        not_spam_contracts = {
+            identifier_to_evm_address(identifier)
+            for identifier in globaldb_get_general_cache_values(
+                cursor=cursor,
+                key_parts=(CacheType.SPAM_ASSET_FALSE_POSITIVE,),
+            ) if identifier.startswith(prefix)
+        }
+
+    def is_spam_transfer(entry: dict[str, Any]) -> bool:
+        try:
+            address = deserialize_evm_address(entry['contractAddress'])
+        except (DeserializationError, KeyError):
+            return False  # without a contract the user's choices can't be checked
+
+        return address not in not_spam_contracts and (
+            address in spam_contracts or
+            SPAM_NFT_LURE_PATTERN.search(f"{entry.get('tokenName')} {entry.get('tokenSymbol')}") is not None  # noqa: E501
+        )
+
+    return is_spam_transfer
 
 
 def _save_or_update_spam_assets(

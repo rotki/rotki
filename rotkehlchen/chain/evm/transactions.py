@@ -14,7 +14,11 @@ from rotkehlchen.api.websockets.typedefs import (
     WSMessageType,
 )
 from rotkehlchen.assets.asset import EvmToken
-from rotkehlchen.chain.evm.constants import GENESIS_HASH, LAST_SPAM_TXS_CACHE
+from rotkehlchen.chain.evm.constants import (
+    GENESIS_HASH,
+    LAST_SPAM_NFT_TXS_CACHE,
+    LAST_SPAM_TXS_CACHE,
+)
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer
 from rotkehlchen.chain.structures import TimestampOrBlockRange
@@ -29,6 +33,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.ranges import DBQueryRanges
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
     AlreadyExists,
     DataIntegrityError,
@@ -44,7 +49,10 @@ from rotkehlchen.locations.chains import (
     location_from_chain_id,
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_evm_address
+from rotkehlchen.serialization.deserialize import (
+    deserialize_evm_address,
+    deserialize_int_from_hex,
+)
 from rotkehlchen.tasks.assets import MULTISEND_SPAM_THRESHOLD
 from rotkehlchen.types import (
     CHAINID_TO_SUPPORTED_BLOCKCHAIN,
@@ -1499,40 +1507,61 @@ class EvmTransactions(ABC):  # noqa: B024
         return queried_hashes
 
     def address_has_been_spammed(self, address: ChecksumEvmAddress) -> bool:
+        """Check whether all ERC20 and ERC721 transfers of the given address are spam.
+
+        May raise:
+        - RemoteError if the transfers could not be checked.
         """
-        Queries erc20 transfers for the given address and if it has only transfer of spam assets
-        or ignored assets we return True. Stop at the first valid ERC20 transfer we find to exit
+        end_ts = ts_now()  # shared so that its block is only looked up once
+        return (
+            self._has_only_spam_transfers(address=address, action='tokentx', end_ts=end_ts) and
+            self._has_only_spam_transfers(address=address, action='tokennfttx', end_ts=end_ts)
+        )
+
+    def _has_only_spam_transfers(
+            self,
+            address: ChecksumEvmAddress,
+            action: TokenTransferAction,
+            end_ts: Timestamp,
+    ) -> bool:
+        """
+        Queries the token transfers of the given address until end_ts and returns True if it has
+        only transfers of spam or ignored assets. Stop at the first valid transfer we find to exit
         as early as possible. If any transfer had an unknown asset mark the address as not spammed
         since we can't do more to classify it.
+
+        May raise:
+        - RemoteError if the transfers could not be checked.
         """
+        cache_name = LAST_SPAM_TXS_CACHE if action == 'tokentx' else LAST_SPAM_NFT_TXS_CACHE
         with self.database.conn.read_ctx() as cursor:
             start_ts = Timestamp(0)
             if (result := self.database.get_dynamic_cache(
                 cursor=cursor,
                 name=DBCacheDynamic.LAST_QUERY_TS,
                 location=self.evm_inquirer.chain_name,
-                location_name=LAST_SPAM_TXS_CACHE,
+                location_name=cache_name,
                 account_id=address,
             )) is not None:
                 start_ts = Timestamp(result)
 
-        end_ts = ts_now()
         checked_tokens = set()
         with self.database.conn.read_ctx() as cursor:
             ignored_assets = self.database.get_ignored_asset_ids(cursor)
 
-        log.debug(f'Address detection: querying {self.evm_inquirer.chain_name} ERC20 Transfers for {address} -> {start_ts} - {end_ts}')  # noqa: E501
+        log.debug('Address detection: querying %s %s transfers for %s -> %s - %s', self.evm_inquirer.chain_name, action, address, start_ts, end_ts)  # noqa: E501
         try:
             from_block = self.evm_inquirer.get_blocknumber_by_time(ts=start_ts)
             to_block = self.evm_inquirer.get_blocknumber_by_time(ts=end_ts)
 
-            for erc20_tx_hashes in self.evm_inquirer.get_token_transaction_hashes(
+            for token_tx_hashes in self.evm_inquirer.get_token_transaction_hashes(
                 account=address,
                 from_block=from_block,
                 to_block=to_block,
+                action=action,
             ):
                 checkpoint()  # cancellation checkpoint at each pagination boundary
-                for tx_hash in erc20_tx_hashes:
+                for tx_hash in token_tx_hashes:
                     raw_receipt_data = self.evm_inquirer.get_transaction_receipt(tx_hash)
                     detected_transfers = 0
                     for idx, log_entry in enumerate(raw_receipt_data['logs']):
@@ -1543,7 +1572,7 @@ class EvmTransactions(ABC):  # noqa: B024
                         try:
                             topic = hexstring_to_bytes(topic_raw)
                         except DeserializationError as e:
-                            log.error(f'Failed to read topic {topic_raw} for a transaction receipt at {ts_now!r}. {e!s}. Skipping')  # noqa: E501
+                            log.error('Failed to read topic %s in the receipt of transaction %s. %s. Skipping', topic_raw, tx_hash, e)  # noqa: E501
                             continue
 
                         if topic != ERC20_OR_ERC721_TRANSFER:
@@ -1551,17 +1580,14 @@ class EvmTransactions(ABC):  # noqa: B024
 
                         detected_transfers += 1
                         log_address = deserialize_evm_address(log_entry['address'])
-                        if log_address in checked_tokens:
-                            continue
-
+                        is_erc721 = len(log_entry['topics']) == 4  # only they index the amount/id
                         identifier = evm_address_to_identifier(
                             address=log_address,
                             chain_id=self.evm_inquirer.chain_id,
-                            token_type=TokenKind.ERC20,
+                            token_type=TokenKind.ERC721 if is_erc721 else TokenKind.ERC20,
+                            collectible_id=str(deserialize_int_from_hex(log_entry['topics'][3], location='ERC721 transfer')) if is_erc721 else None,  # noqa: E501
                         )
-
-                        if identifier in ignored_assets:
-                            checked_tokens.add(log_address)
+                        if identifier in checked_tokens or identifier in ignored_assets:
                             continue
 
                         try:
@@ -1569,7 +1595,7 @@ class EvmTransactions(ABC):  # noqa: B024
                         except UnknownAsset:
                             # since we don't track the token, check if the logs after this
                             # log event are transfer log events only.
-                            for following_log_entry in raw_receipt_data['logs'][idx:]:
+                            for following_log_entry in raw_receipt_data['logs'][idx + 1:]:
                                 if (
                                     len(following_log_entry['topics']) == 0 or
                                     hexstring_to_bytes(following_log_entry['topics'][0]) != ERC20_OR_ERC721_TRANSFER  # noqa: E501
@@ -1585,23 +1611,18 @@ class EvmTransactions(ABC):  # noqa: B024
                             break  # the transaction is spam and we continue to the next
 
                         if token.protocol == SPAM_PROTOCOL:
-                            checked_tokens.add(log_address)
+                            checked_tokens.add(identifier)
                             continue
 
                         # this token is not ignored, is not spam and exists in the database
                         return False
 
-                    log.debug(f'Address detection: queried {self.evm_inquirer.chain_name} ERC20 Transfers for {address} -> range {start_ts} - {end_ts}')  # noqa: E501
-        except (RemoteError, KeyError) as e:
-            str_e = str(e)
-            if isinstance(e, KeyError):
-                str_e = f'Missing key {e}'
-
-            log.error(
-                f'Got error "{str_e}" while querying {self.evm_inquirer.chain_name} '
-                f'token transactions from Etherscan. address: {address} spam detection failed',
-            )
-            return False
+                    log.debug('Address detection: queried %s %s transfers for %s -> range %s - %s', self.evm_inquirer.chain_name, action, address, start_ts, end_ts)  # noqa: E501
+        except (KeyError, DeserializationError) as e:
+            raise RemoteError(
+                f'Unexpected data {e!r} in {self.evm_inquirer.chain_name} {action} transfers of {address}',  # noqa: E501
+                cause=FailureCause.BAD_DATA,
+            ) from e
 
         with self.database.user_write() as write_cursor:
             self.database.set_dynamic_cache(
@@ -1609,7 +1630,7 @@ class EvmTransactions(ABC):  # noqa: B024
                 name=DBCacheDynamic.LAST_QUERY_TS,
                 value=end_ts,
                 location=self.evm_inquirer.chain_name,
-                location_name=LAST_SPAM_TXS_CACHE,
+                location_name=cache_name,
                 account_id=address,
             )
 
