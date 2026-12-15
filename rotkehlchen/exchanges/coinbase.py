@@ -231,7 +231,7 @@ class Coinbase(ExchangeInterface):
         """
         self.key_type = CoinbaseKeyType.detect_type(self.api_key)
         if self.key_type is None:
-            return False, f'Invalid API key format: {self.api_key}'
+            return False, 'Invalid API key format'
 
         is_valid, error_msg = self.key_type.validate_secret(self.secret)
         if not is_valid:

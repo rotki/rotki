@@ -5,12 +5,61 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.utils.misc import is_production, timestamp_to_date, ts_now
+from rotkehlchen.utils.redaction import REDACTED_VALUE, redact_url
 
 PYWSGI_RE = re.compile(r'\[(.*)\] ')
 
 TRACE = logging.DEBUG - 5
 
-SENSITIVE_KEYS: Final = frozenset(('password', 'new_password', 'old_password'))
+# Keys whose values are secrets in API request bodies and responses: user passwords,
+# premium credentials, exchange keys, external service keys and Monerium OAuth tokens.
+SENSITIVE_KEYS: Final = frozenset((
+    'password',
+    'new_password',
+    'old_password',
+    'current_password',
+    'premium_api_key',
+    'premium_api_secret',
+    'api_key',
+    'api_secret',
+    'passphrase',
+    'kraken_futures_api_key',
+    'kraken_futures_api_secret',
+    'access_token',
+    'refresh_token',
+))
+# Keys whose values are node urls. Providers put the credentials in the url itself.
+URL_KEYS: Final = frozenset((
+    'endpoint',
+    'ksm_rpc_endpoint',
+    'dot_rpc_endpoint',
+    'beacon_rpc_endpoint',
+    'btc_mempool_api',
+))
+# The log kwargs that carry API request bodies and responses
+REDACTED_KWARGS: Final = ('json_data', 'result')
+
+
+def redact_sensitive(data: Any) -> Any:
+    """Return a copy of data with the value of every key in SENSITIVE_KEYS replaced, and the
+    credentials in the value of every key in URL_KEYS, at any depth. The input is not
+    modified."""
+    if isinstance(data, dict):
+        redacted = {}
+        for key, value in data.items():
+            if key in SENSITIVE_KEYS:
+                redacted[key] = REDACTED_VALUE
+            elif key in URL_KEYS and isinstance(value, str):
+                redacted[key] = redact_url(value)
+            else:
+                redacted[key] = redact_sensitive(value)
+
+        return redacted
+
+    if isinstance(data, list | tuple):
+        return type(data)(redact_sensitive(item) for item in data)
+
+    return data
 
 
 def add_logging_level(
@@ -94,16 +143,9 @@ class RotkehlchenLogsAdapter(logging.LoggerAdapter):
         - prepends the current task's thread name to the log message
         """
         msg = str(given_msg)
-        if (
-                'json_data' in kwargs and
-                isinstance((data := kwargs['json_data']), dict) and
-                len(sensitive_found := SENSITIVE_KEYS & data.keys()) > 0
-        ):
-            sanitized_data = kwargs['json_data'].copy()
-            for key in sensitive_found:
-                sanitized_data[key] = '[REDACTED]'
-
-            kwargs['json_data'] = sanitized_data
+        for kwarg in REDACTED_KWARGS:
+            if kwarg in kwargs:
+                kwargs[kwarg] = redact_sensitive(kwargs[kwarg])
 
         msg = threading.current_thread().name + ': ' + msg + ','.join(f' {k}={v}' for k, v in kwargs.items())  # noqa: E501
         return msg, {}

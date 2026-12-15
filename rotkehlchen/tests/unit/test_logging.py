@@ -1,24 +1,114 @@
 import logging
 
-from rotkehlchen.logging import RotkehlchenLogsAdapter
+import pytest
+
+from rotkehlchen.chain.evm.types import NodeName
+from rotkehlchen.logging import RotkehlchenLogsAdapter, redact_sensitive
+from rotkehlchen.types import SupportedBlockchain
+from rotkehlchen.utils.redaction import redact_url
 
 
-def test_sensitive_key_redaction(caplog):
+def test_sensitive_key_redaction(caplog: pytest.LogCaptureFixture) -> None:
     logger = logging.getLogger(__name__)
     log = RotkehlchenLogsAdapter(logger)
 
     with caplog.at_level(logging.DEBUG):
-        test_data = {
-            'json_data': {
+        log.debug(
+            'Test message',
+            json_data={
                 'username': 'testuser',
                 'password': 'secret',
                 'new_password': 'newsecret',
                 'old_password': 'oldsecret',
                 'other_field': 'safe',
             },
-            'other_arg': 'value',
-        }
-        log.debug('Test message', **test_data)
+            other_arg='value',
+        )
         assert "'password': '[REDACTED]'" in (log_record := caplog.records[0]).message
         assert "'new_password': '[REDACTED]'" in log_record.message
         assert "'old_password': '[REDACTED]'" in log_record.message
+
+
+def test_nested_and_result_redaction(caplog: pytest.LogCaptureFixture) -> None:
+    """Secrets nested in dicts and lists are redacted, in request bodies and in results"""
+    log = RotkehlchenLogsAdapter(logging.getLogger(__name__))
+    with caplog.at_level(logging.DEBUG):
+        log.debug(
+            'Test message',
+            json_data={'services': [{'name': 'etherscan', 'api_key': 'exchange-key'}]},
+            result={'result': {'etherscan': {'api_key': 'echoed-key'}}, 'message': ''},
+            other_arg={'api_key': 'not-a-request-body'},
+        )
+
+    message = caplog.records[0].message
+    assert "'services': [{'name': 'etherscan', 'api_key': '[REDACTED]'}]" in message
+    assert "'etherscan': {'api_key': '[REDACTED]'}" in message
+    assert 'exchange-key' not in message
+    assert 'echoed-key' not in message
+    assert 'not-a-request-body' in message  # only request bodies and results are redacted
+
+
+def test_redact_sensitive() -> None:
+    data = {
+        'name': 'kraken',
+        'api_key': 'key',
+        'api_secret': 'secret',
+        'passphrase': 'phrase',
+        'kraken_futures_api_key': 'futures key',
+        'kraken_futures_api_secret': 'futures secret',
+        'premium_api_key': 'premium key',
+        'premium_api_secret': 'premium secret',
+        'current_password': 'current',
+        'access_token': 'access',
+        'refresh_token': 'refresh',
+        'nested': ({'password': 'pass', 'keep': 1},),
+    }
+    assert redact_sensitive(data) == {
+        'name': 'kraken',
+        'api_key': '[REDACTED]',
+        'api_secret': '[REDACTED]',
+        'passphrase': '[REDACTED]',
+        'kraken_futures_api_key': '[REDACTED]',
+        'kraken_futures_api_secret': '[REDACTED]',
+        'premium_api_key': '[REDACTED]',
+        'premium_api_secret': '[REDACTED]',
+        'current_password': '[REDACTED]',
+        'access_token': '[REDACTED]',
+        'refresh_token': '[REDACTED]',
+        'nested': ({'password': '[REDACTED]', 'keep': 1},),
+    }
+    assert data['api_key'] == 'key'  # the input is not modified
+
+    # values that are not sensitive are preserved
+    clean = {'entries': [{'asset': 'ETH', 'amount': '1'}], 'total': None}
+    assert redact_sensitive(clean) == clean
+    assert redact_sensitive(None) is None
+    assert redact_sensitive(b'raw body') == b'raw body'
+
+
+@pytest.mark.parametrize(('url', 'expected'), [
+    ('https://mainnet.helius-rpc.com/?api-key=SECRET', 'https://mainnet.helius-rpc.com/?[REDACTED]'),
+    ('https://mainnet.infura.io/v3/SECRET', 'https://mainnet.infura.io/[REDACTED]'),
+    ('https://node.example/v2?key=/v2SECRET', 'https://node.example/[REDACTED]?[REDACTED]'),
+    ('https://user:SECRET@node.example:8545', 'https://[REDACTED]@node.example:8545'),
+    ('node.example/SECRET', 'node.example/[REDACTED]'),
+    ('http://[SECRET', '[REDACTED]'),
+    ('http://localhost:8545', 'http://localhost:8545'),
+    ('localhost:8545', 'localhost:8545'),
+    ('', ''),
+])
+def test_redact_url(url: str, expected: str) -> None:
+    """Only the host of a url is kept, in the url itself, in errors and in a logged node"""
+    assert redact_url(url) == expected
+    assert 'SECRET' not in redact_url(url, f'401 Client Error: Unauthorized for url: {url}')
+    node = NodeName(name='node', endpoint=url, owned=True, blockchain=SupportedBlockchain.ETHEREUM)
+    assert 'SECRET' not in f'{node} {node!r} {[node]}'
+    assert node.endpoint == url
+
+
+def test_redact_url_in_connection_error() -> None:
+    """Connection errors repeat only the path and the query of the url"""
+    assert redact_url(
+        'https://mainnet.infura.io/v3/SECRET',
+        "HTTPSConnectionPool(host='mainnet.infura.io', port=443): Max retries exceeded with url: /v3/SECRET",  # noqa: E501
+    ) == "HTTPSConnectionPool(host='mainnet.infura.io', port=443): Max retries exceeded with url: /[REDACTED]"  # noqa: E501

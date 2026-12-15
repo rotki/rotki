@@ -1,8 +1,10 @@
 import base64
 import json
+import logging
 import re
 import uuid
 import warnings as test_warnings
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -25,6 +27,7 @@ from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, His
 from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.history.events.utils import create_group_identifier_from_unique_id
+from rotkehlchen.tests.utils.api import api_url_for, assert_error_response
 from rotkehlchen.tests.utils.constants import A_SOL, A_XTZ
 from rotkehlchen.tests.utils.exchanges import TRANSACTIONS_RESPONSE, mock_normal_coinbase_query
 from rotkehlchen.tests.utils.factories import make_random_bytes
@@ -32,6 +35,7 @@ from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import ApiKey, ApiSecret, Location, TimestampMS
 
 if TYPE_CHECKING:
+    from rotkehlchen.api.server import APIServer
     from rotkehlchen.db.dbhandler import DBHandler
 
 
@@ -1989,3 +1993,29 @@ def test_ignore_asset_and_amount_advancedtrade(mock_coinbase):
             'order_side': 'sell',
         },
     }) == []
+
+
+def test_rejected_coinbase_key_is_not_logged(
+        rotkehlchen_api_server: APIServer,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A malformed key is in neither the error the user gets nor the logs of that failure"""
+    caplog.set_level(logging.DEBUG)
+    response = requests.put(
+        api_url_for(rotkehlchen_api_server, 'exchangesresource'),
+        json={
+            'location': 'coinbase',
+            'name': 'my coinbase',
+            'api_key': (api_key := 'coinbase-key-not-for-logs'),
+            'api_secret': (api_secret := 'coinbase-secret-not-for-logs'),
+        },
+    )
+    assert_error_response(
+        response=response,
+        contained_in_msg='Invalid API key format',
+        status_code=HTTPStatus.CONFLICT,
+    )
+    assert 'Failed to validate API key for coinbase exchange' in caplog.text
+    for secret in (api_key, api_secret):
+        assert secret not in response.text
+        assert secret not in caplog.text

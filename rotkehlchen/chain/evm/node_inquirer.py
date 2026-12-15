@@ -108,6 +108,7 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.data_structures import LRUCacheWithRemove
 from rotkehlchen.utils.misc import from_wei, get_chunks, ts_now
 from rotkehlchen.utils.mixins.lockable import LockableQueryMixIn, protect_with_lock
+from rotkehlchen.utils.redaction import redact_url
 
 if TYPE_CHECKING:
     from eth_typing.abi import ABI
@@ -642,8 +643,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 continue
             except requests.Timeout as e:  # Add node to failed_to_connect_nodes to prevent repeatedly timing out on the same node.  # noqa: E501
                 log.warning(
-                    f'Timed out while querying {node_info.name} for '
-                    f'{method.__name__}: {e!s}. Skipping this node in future queries.',
+                    'Timed out while querying %s for %s: %s. '
+                    'Skipping this node in future queries.',
+                    node_info.name,
+                    method.__name__,
+                    redact_url(node_info.endpoint, str(e)),
                 )
                 self.mark_node_failure(node_info, str(e))
                 with self._nodes_lock:
@@ -662,8 +666,11 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                     json.JSONDecodeError,  # happens when RPC returns empty or invalid JSON responses # noqa: E501
             ) as e:
                 log.warning(
-                    f'Failed to query {node_info.name} with position on the query list {node_idx} '
-                    f'for {method.__name__} due to {e!s}',
+                    'Failed to query %s with position on the query list %s for %s due to %s',
+                    node_info.name,
+                    node_idx,
+                    method.__name__,
+                    redact_url(node_info.endpoint, str(e)),
                 )
                 error_str = str(e).lower()
                 if any(x in error_str for x in GAS_LIMIT_ERROR_PATTERNS):

@@ -21,7 +21,7 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import ChainID, ExternalService, Price, Timestamp, TokenKind
 from rotkehlchen.utils.misc import iso8601ts_to_timestamp, set_user_agent, ts_now
 from rotkehlchen.utils.mixins.penalizable_oracle import PenalizablePriceOracleMixin
-from rotkehlchen.utils.network import create_session
+from rotkehlchen.utils.network import create_session, redact_secret
 
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset, AssetWithOracles
@@ -378,7 +378,7 @@ class Alchemy(
         api_key = self._get_api_key()
         assert api_key is not None, "Can't be None since Alchemy is added as an oracle only if there is an api key"  # noqa: E501
         url = f'https://api.g.alchemy.com/prices/v1/{api_key}/tokens/{endpoint}'
-        log.debug(f'Querying alchemy api: {url=} with {payload=} and {params=}')
+        log.debug('Querying alchemy api %s with %s and %s', endpoint, payload, params)
         try:
             response = self.session.request(
                 method=verb,
@@ -389,18 +389,20 @@ class Alchemy(
             )
         except requests.RequestException as e:
             self.note_request_failure(e)
-            raise RemoteError(f'Alchemy API request failed due to {e!s}') from e
+            raise RemoteError(
+                f'Alchemy API request failed due to {redact_secret(str(e), api_key)}',
+            ) from e
 
         if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
             self.last_rate_limit = ts_now()
-            msg = f'Got rate limited by Alchemy API querying {url}'
+            msg = f'Got rate limited by Alchemy API querying {endpoint}'
             log.warning(msg)
             raise RemoteError(message=msg, error_code=HTTPStatus.TOO_MANY_REQUESTS)
 
         if response.status_code != HTTPStatus.OK:
             msg = (
-                f'Alchemy API request {response.url} failed with HTTP status '
-                f'code: {response.status_code} with reason: {response.text}'
+                f'Alchemy API request {redact_secret(response.url, api_key)} failed with '
+                f'HTTP status code: {response.status_code} with reason: {response.text}'
             )
             raise RemoteError(msg)
 
