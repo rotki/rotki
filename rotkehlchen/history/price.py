@@ -665,13 +665,11 @@ class PriceHistorian:
         """Return the price of the assets at the given timestamps in the target
         asset currency.
         """
-        if logger.isEnabledFor(logging.DEBUG):
-            log.debug(
-                'Querying the historical %s price of these assets: %s',
-                target_asset.identifier,
-                ', '.join(f'{asset.identifier} at {ts}' for asset, ts in assets_timestamp),
-                assets_timestamp=assets_timestamp,
-            )
+        log.debug(
+            'Querying historical prices',
+            target_asset=target_asset.identifier,
+            assets_timestamp=assets_timestamp,
+        )
         assets_price: defaultdict[Asset, defaultdict] = defaultdict(
             lambda: defaultdict(lambda: ZERO_PRICE),
         )
