@@ -495,7 +495,7 @@ class GlobalDBHandler:
     ) -> tuple[UnderlyingToken, ...]:
         """Fetch the underlying tokens of a token. Empty if it has none"""
         return tuple(UnderlyingToken.deserialize_from_db(x) for x in cursor.execute(
-            'SELECT B.address, B.token_kind, A.weight FROM underlying_tokens_list AS A JOIN evm_tokens as B WHERE A.identifier=B.identifier AND parent_token_entry=?;',  # noqa: E501
+            'SELECT B.address, B.token_kind, A.weight FROM underlying_tokens_list AS A JOIN evm_tokens AS B ON B.identifier=A.identifier WHERE A.parent_token_entry=?;',  # noqa: E501
             (parent_token_identifier,),
         ))
 
@@ -818,7 +818,7 @@ class GlobalDBHandler:
                 for parent_id, address, token_kind, weight in cursor.execute(
                     'SELECT A.parent_token_entry, B.address, B.token_kind, A.weight '
                     'FROM underlying_tokens_list AS A JOIN evm_tokens AS B '
-                    'ON A.identifier=B.identifier '
+                    'ON B.identifier=A.identifier '
                     f'WHERE A.parent_token_entry IN ({parents_query}) ORDER BY A.rowid',
                     bindings,
                 ):
@@ -2408,7 +2408,7 @@ class GlobalDBHandler:
                 SELECT A.identifier, A.type, null, null, A.name, B.symbol, B.started, B.forked, B.swapped_for, B.coingecko, B.cryptocompare, null, null, null, null, null from assets as A JOIN common_asset_details as B
                 ON B.identifier = A.identifier WHERE A.type != ? AND A.type != ? AND A.type != ? AND A.type != ? AND A.identifier IN ({placeholders})
                 UNION ALL
-                SELECT A.identifier, A.type, null, null, A.name, null, null, null, null, null, null, null, null, null, B.notes, B.type FROM assets AS A JOIN custom_assets AS B on A.identifier=B.identifier WHERE A.type = ? AND A.identifier IN ({placeholders})
+                SELECT A.identifier, A.type, null, null, A.name, null, null, null, null, null, null, null, null, null, B.notes, B.type FROM assets AS A JOIN custom_assets AS B ON B.identifier=A.identifier WHERE A.type = ? AND A.identifier IN ({placeholders})
                 """  # noqa: E501
                 cursor.execute(
                     query,
@@ -2504,7 +2504,7 @@ class GlobalDBHandler:
         SELECT A.identifier, A.type, null, null, A.name, B.symbol, B.started, B.forked, B.swapped_for, B.coingecko, B.cryptocompare, null, null, null, null, null from assets as A JOIN common_asset_details as B
         ON B.identifier = A.identifier WHERE A.type != ? AND A.type != ? AND A.type != ? AND A.type != ? AND A.identifier = ?
         UNION ALL
-        SELECT A.identifier, A.type, null, null, A.name, null, null, null, null, null, null, null, null, null, B.notes, B.type FROM assets AS A JOIN custom_assets AS B on A.identifier=B.identifier WHERE A.identifier = ?
+        SELECT A.identifier, A.type, null, null, A.name, null, null, null, null, null, null, null, null, null, B.notes, B.type FROM assets AS A JOIN custom_assets AS B ON B.identifier=A.identifier WHERE A.identifier = ?
         """  # noqa: E501
         connection = GlobalDBHandler().packaged_db_conn() if use_packaged_db is True else GlobalDBHandler().conn  # noqa: E501
         with connection.read_ctx() as cursor:
