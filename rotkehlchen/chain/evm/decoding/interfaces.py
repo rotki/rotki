@@ -17,9 +17,11 @@ from rotkehlchen.chain.evm.decoding.structures import (
     DecoderContext,
     EvmDecodingOutput,
 )
+from rotkehlchen.chain.evm.types import RemoteDataQueryStatus
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChainID, ChecksumEvmAddress
@@ -42,6 +44,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+def get_globaldb_change_state() -> tuple[int, int] | None:
+    """Return ``(id(conn), conn.total_changes)`` when no GlobalDB write is active, else None.
+
+    Used by reloadable decoders to skip redundant full cache reloads when neither remote
+    refresh nor any other GlobalDB writer has modified the database since the last load.
+    """
+    conn = GlobalDBHandler().conn
+    if conn.write_task_ident is not None or conn.savepoint_task_ident is not None:
+        return None
+    return (id(conn), conn.total_changes)
+
+
 CACHE_QUERY_METHOD_TYPE = (
     Callable[
         [
@@ -458,6 +474,7 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         # enricher rules run for every token transfer and are not gated on reload_data()
         # having populated the mapping, so they can be reached while this is still empty.
         self.cache_data: tuple[dict[ChecksumEvmAddress, Any] | set[ChecksumEvmAddress], ...] = ()
+        self._loaded_globaldb_state: tuple[int, int] | None = None
 
     def cached_container(self, index: int) -> dict[ChecksumEvmAddress, Any] | set[ChecksumEvmAddress] | None:  # noqa: E501
         """Return the cache container at `index`, or None if the cache is not loaded yet."""
@@ -478,12 +495,20 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         If a query happens and any new mappings are generated they are returned,
         otherwise `None` is returned.
         """
-        self.evm_inquirer.ensure_cache_data_is_updated(
+        status = self.evm_inquirer.ensure_cache_data_is_updated(
             cache_type=self.cache_type_to_check_for_freshness,
             query_method=self.query_data_method,
             chain_id=self.chain_id,
             cache_key_parts=(str(self.chain_id.serialize_for_db()),) if self.chain_id else None,
         )
+        pre_read_state = get_globaldb_change_state()
+        if (
+            status in (RemoteDataQueryStatus.NO_UPDATE, RemoteDataQueryStatus.FAILED) and
+            len(self.cache_data) != 0 and
+            pre_read_state is not None and
+            self._loaded_globaldb_state == pre_read_state
+        ):
+            return None
 
         if self.chain_id is None:
             new_cache_data = self.read_data_from_cache_method()
@@ -500,6 +525,12 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         ]
 
         self.cache_data = new_cache_data
+        post_read_state = get_globaldb_change_state()
+        self._loaded_globaldb_state = (
+            pre_read_state
+            if pre_read_state is not None and post_read_state == pre_read_state
+            else None
+        )
         self.post_cache_update_callback()
         if sum(len(x) for x in cache_diff) == 0:
             return None

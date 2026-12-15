@@ -259,9 +259,12 @@ class Balancerv1CommonDecoder(BalancerCommonDecoder):
         ),)
 
     def addresses_to_counterparties(self) -> dict[ChecksumEvmAddress, str]:
+        if len(self.cache_data) != 0:
+            return dict.fromkeys(self.pools, self.counterparty)
+
         with GlobalDBHandler().conn.read_ctx() as cursor:
             return dict.fromkeys(
-                [
+                (
                     string_to_evm_address(address)
                     for address in globaldb_get_general_cache_values(
                         cursor=cursor,
@@ -270,7 +273,7 @@ class Balancerv1CommonDecoder(BalancerCommonDecoder):
                             str(self.node_inquirer.chain_id.value),
                         ),
                     )
-                ],
+                ),
                 self.counterparty,
             )
 

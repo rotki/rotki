@@ -140,6 +140,7 @@ class VelodromeLikeDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderM
         self.voter_address = voter_address
         self.drome_rotki_address = drome_rotki_address
         self.token_symbol = token_symbol
+        self._loaded_fee_bribe_state: tuple[int, int] | None = None
 
     @property
     def pools(self) -> set[ChecksumEvmAddress]:
@@ -786,8 +787,18 @@ class VelodromeLikeDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderM
         )])
 
     def reload_data(self) -> Mapping[ChecksumEvmAddress, tuple[Any, ...]] | None:
+        prev_state = self._loaded_globaldb_state
         parent_mappings = super().reload_data()
+        if (
+            parent_mappings is None and
+            self._loaded_fee_bribe_state is not None and
+            self._loaded_globaldb_state == prev_state and
+            self._loaded_fee_bribe_state == self._loaded_globaldb_state
+        ):
+            return None
+
         decoder_mappings = self.addresses_to_decoders()
+        self._loaded_fee_bribe_state = self._loaded_globaldb_state
         if parent_mappings is None:
             return decoder_mappings
 
