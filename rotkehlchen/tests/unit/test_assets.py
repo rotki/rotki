@@ -1,8 +1,10 @@
 import os
 import shutil
 import warnings as test_warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from typing import TYPE_CHECKING
 from unittest.mock import PropertyMock, patch
 
@@ -15,6 +17,7 @@ from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets import asset as asset_module
 from rotkehlchen.assets.asset import (
     Asset,
+    AssetWithNameAndType,
     CryptoAsset,
     CustomAsset,
     EvmToken,
@@ -1073,7 +1076,7 @@ def test_token_post_init_single_resolution(globaldb: GlobalDBHandler) -> None:
 
 
 def test_symbol_or_name_fast_paths(database: DBHandler) -> None:
-    """symbol_or_name() resolves once for custom assets and short-circuits on AssetWithSymbol."""
+    """symbol_or_name() resolves once for custom assets and reflects token edits."""
     db_custom_assets = DBCustomAssets(database)
     db_custom_assets.add_custom_asset(CustomAsset.initialize(
         identifier='custom_fast_path',
@@ -1089,18 +1092,16 @@ def test_symbol_or_name_fast_paths(database: DBHandler) -> None:
         assert Asset('custom_fast_path').symbol_or_name() == 'Custom Fast'
         assert resolve_spy.call_count == 1
 
-    with patch.object(
-        AssetResolver,
-        'resolve_asset',
-        wraps=AssetResolver.resolve_asset,
-    ) as resolve_spy:
-        assert CryptoAsset.initialize(
-            identifier='ETH',
-            asset_type=AssetType.OWN_CHAIN,
-            name='Ethereum',
-            symbol='ETH',
-        ).symbol_or_name() == 'ETH'
-        assert resolve_spy.call_count == 0
+    # symbol_or_name() must reflect resolver invalidation after a token edit
+    dai_token = A_DAI.resolve_to_evm_token()
+    assert dai_token.symbol_or_name() == 'DAI'
+    get_or_create_evm_token(
+        userdb=database,
+        evm_address=dai_token.evm_address,
+        chain_id=ChainID.ETHEREUM,
+        symbol='DAI_UPDATED',
+    )
+    assert dai_token.symbol_or_name() == 'DAI_UPDATED'
 
     assert Asset('_nft_foo').symbol_or_name() == 'foo'
 
@@ -1110,7 +1111,7 @@ def test_get_or_create_token_read_only_fast_path(
         database: DBHandler,
 ) -> None:
     """Read-only get_or_create_*_token skips the lock/edit path for complete cached tokens,
-    but falls back to the locked path for placeholder tokens (name == identifier)."""
+    but falls back to the locked path for cache misses and placeholder tokens."""
     dai_token = A_DAI.resolve_to_evm_token()
     with patch('rotkehlchen.assets.utils.edit_token_and_clean_cache') as edit_mock:
         assert get_or_create_evm_token(
@@ -1135,12 +1136,53 @@ def test_get_or_create_token_read_only_fast_path(
         )
         assert edit_mock.call_count == 1
 
-    # Solana token read-only fast path (uses existing USDC SPL token in globaldb)
+    # Solana token read-only fast path (warmed in AssetResolver.assets_cache)
     sol_addr = SolanaAddress('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
+    assert (sol_token := SolanaToken(f'solana/token:{sol_addr}')).symbol == 'USDC'
     with patch('rotkehlchen.assets.utils.edit_token_and_clean_cache') as edit_mock:
         assert get_or_create_solana_token(
             userdb=database,
             address=sol_addr,
             token_kind=TokenKind.SPL_TOKEN,
-        ) == SolanaToken(f'solana/token:{sol_addr}')
+        ) == sol_token
         assert edit_mock.call_count == 0
+
+
+def test_get_or_create_token_concurrent_packaged_recovery(
+        globaldb: GlobalDBHandler,
+        database: DBHandler,
+) -> None:
+    """Cache misses for missing bundled tokens serialize under get_or_create_token_lock."""
+    dai_address = A_DAI.resolve_to_evm_token().evm_address
+    globaldb.delete_asset_by_identifier(A_DAI.identifier)
+    AssetResolver.clean_memory_cache(A_DAI.identifier)
+
+    barrier = Barrier(2)
+    lock_states: list[bool] = []
+    original_add_asset = globaldb.add_asset
+
+    def spied_add_asset(asset: AssetWithNameAndType) -> None:
+        acquired = database.get_or_create_token_lock.acquire(blocking=False)
+        if acquired:
+            database.get_or_create_token_lock.release()
+        lock_states.append(not acquired)
+        original_add_asset(asset)
+
+    def fetch_dai() -> EvmToken:
+        barrier.wait()
+        return get_or_create_evm_token(
+            userdb=database,
+            evm_address=dai_address,
+            chain_id=ChainID.ETHEREUM,
+        )
+
+    with (
+        patch.object(globaldb, 'add_asset', side_effect=spied_add_asset) as add_spy,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        first, second = list(pool.map(lambda _: fetch_dai(), range(2)))
+
+    assert first.identifier == A_DAI.identifier
+    assert second.identifier == A_DAI.identifier
+    assert add_spy.call_count == 1
+    assert lock_states == [True]
