@@ -46,11 +46,24 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      # PR lint already verified and pinned the revision for the entire matrix.
+      # The nightly workflow also runs on pushes to tests, without a PR lint job.
+      - name: Ensure VCR branch is fully rebased
+        id: cassettes
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && !inputs.cassette_sha)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          SOURCE_BRANCH: ${{ github.head_ref || github.ref_name }}
+          TARGET_BRANCH: ${{ github.base_ref || 'develop' }}
+        shell: bash
+        run: bash .github/scripts/resolve-cassettes.sh
+
       - name: Checkout test caching
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          repository: ${{ inputs.cassette_repository }}
-          ref: ${{ inputs.cassette_sha }}
+          repository: ${{ steps.cassettes.outputs.repository || inputs.cassette_repository }}
+          ref: ${{ steps.cassettes.outputs.sha || inputs.cassette_sha }}
           path: test-caching
           persist-credentials: false
 

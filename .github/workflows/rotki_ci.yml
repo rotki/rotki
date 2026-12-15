@@ -502,6 +502,35 @@ jobs:
           cargo test -p starling-core --locked --test windows_lifecycle --no-run
           cargo test -p starling-core --locked --test process_tree_python_bundle --no-run
 
+  # mypy's worker pool competes with Pyright and Pylint on a single runner.
+  mypy:
+    name: 'Backend mypy'
+    needs: [ 'check-changes', 'check-typos' ]
+    if: ${{ github.event_name != 'push' && needs.check-changes.outputs.backend_tasks }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup python and uv
+        uses: $/.github/actions/setup-python-uv
+
+      - name: Install dependencies
+        run: uv sync --locked --group lint
+
+      - name: Cache incremental mypy analysis for subsequent pushes to this PR
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .mypy_cache
+          key: ${{ runner.os }}-mypy-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/.env.ci') }}
+
+      - name: Mypy
+        run: uv run make lint-mypy
+
   lint-backend:
     name: 'Backend lint'
     needs: [ 'check-changes', 'check-typos' ]
@@ -517,9 +546,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2  # both parents of the PR merge commit, including the logging lint base
+          # The diff-scoped logging lint needs the PR base, the merge commit's first parent.
+          fetch-depth: 2
 
-      - name: Resolve and verify the cassette revision for the test matrix
+      - name: Ensure VCR branch is fully rebased
         id: cassettes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -557,22 +587,16 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --group lint
 
-      - name: Cache incremental mypy analysis for subsequent pushes to this PR
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: .mypy_cache
-          key: ${{ runner.os }}-mypy-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/.env.ci') }}
-
       - name: Lint
         env:
           LINT_DIFF_BASE: ${{ github.event.pull_request.base.sha }}  # diff-scoped logging lint base
         run: |
           git merge-base --is-ancestor "$LINT_DIFF_BASE" HEAD
-          uv run make lint
+          uv run make lint-fast lint-analysis
 
   test-backend:
     if: ${{ github.event_name != 'push' && needs.check-changes.outputs.backend_tasks }}
-    needs: [ 'lint-backend', 'check-changes' ]
+    needs: [ 'lint-backend', 'mypy', 'check-changes' ]
     uses: $/.github/workflows/task_backend_tests.yml
     with:
       os: ubuntu-22.04
@@ -617,7 +641,7 @@ jobs:
   done:
     name: 'Success check'
     if: ${{ always() }}
-    needs: [ 'check-changes', 'lint-frontend', 'check-backend-mapping-keys', 'unittest-frontend', 'docs', 'lint-colibri', 'lint-starling', 'test-starling-windows', 'lint-backend', 'test-backend', 'test-e2e' ]
+    needs: [ 'check-changes', 'lint-frontend', 'check-backend-mapping-keys', 'unittest-frontend', 'docs', 'lint-colibri', 'lint-starling', 'test-starling-windows', 'lint-backend', 'mypy', 'test-backend', 'test-e2e' ]
     runs-on: ubuntu-latest
     permissions:
       id-token: write  # authenticate the Codecov notification with OIDC

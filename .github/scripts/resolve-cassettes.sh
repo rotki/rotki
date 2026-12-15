@@ -15,7 +15,10 @@ if [[ -z "$base" ]]; then
 fi
 
 sha=$(branch_sha "$SOURCE_BRANCH")
-if [[ -z "$sha" ]]; then
+if [[ -z "$sha" && -z "$AUTHOR" ]]; then
+    # A branch push has no pull request author or fork to check.
+    sha=$base
+elif [[ -z "$sha" ]]; then
     # A fork or its branch can be absent. Any other API error must fail the check.
     branch=$(jq -nr --arg branch "$SOURCE_BRANCH" '$branch | @uri')
     status=$(curl --silent --show-error --globoff --retry 3 \
