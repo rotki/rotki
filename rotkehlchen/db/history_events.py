@@ -3543,7 +3543,6 @@ class DBHistoryEvents:
             query_filter: HistoryBaseEntryFilterQuery,
             aggregate_by_group_ids: bool,
             prepared_conditions: tuple[list[str], list[str], list[Any]],
-            has_matched_movement_links: bool,
     ) -> int | None:
         """Compute and memoize unfiltered history_events counts keyed on total_changes.
 
@@ -3589,6 +3588,13 @@ class DBHistoryEvents:
         ):
             return cache_entry[0]
 
+        has_matched_movement_links = (
+            self._has_event_links(
+                cursor=cursor,
+                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+            )
+            if aggregate_by_group_ids else False
+        )
         eth_wd_entry_type = HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db()
         has_ignored_events = (
             cursor.execute(
@@ -3719,24 +3725,23 @@ class DBHistoryEvents:
         prepared_conditions = query_filter.prepare_conditions(
             without_ignored_asset_filter=aggregate_by_group_ids,
         )
-        has_matched_movement_links = (
-            self._has_event_links(
-                cursor=cursor,
-                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-            )
-            if aggregate_by_group_ids else False
-        )
         if need_count_without_limit:
             unfiltered_count = self._get_unfiltered_history_events_count(
                 cursor=cursor,
                 query_filter=query_filter,
                 aggregate_by_group_ids=aggregate_by_group_ids,
                 prepared_conditions=prepared_conditions,
-                has_matched_movement_links=has_matched_movement_links,
             )
             if unfiltered_count is not None:
                 count_without_limit = unfiltered_count
             else:
+                has_matched_movement_links = (
+                    self._has_event_links(
+                        cursor=cursor,
+                        link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+                    )
+                    if aggregate_by_group_ids else False
+                )
                 query_without_limit, query_without_limit_bindings = (
                     self._create_history_events_count_query(
                         filter_query=query_filter,
@@ -3761,12 +3766,18 @@ class DBHistoryEvents:
                     query_filter=query_filter,
                     aggregate_by_group_ids=aggregate_by_group_ids,
                     prepared_conditions=prepared_conditions,
-                    has_matched_movement_links=has_matched_movement_links,
                 )
                 if unfiltered_count is not None:
                     return count_without_limit, unfiltered_count
 
         # Otherwise, get the limited count
+        has_matched_movement_links = (
+            self._has_event_links(
+                cursor=cursor,
+                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+            )
+            if aggregate_by_group_ids else False
+        )
         query_with_limit, query_with_limit_bindings = self._create_history_events_count_query(
             filter_query=query_filter,
             aggregate_by_group_ids=aggregate_by_group_ids,
