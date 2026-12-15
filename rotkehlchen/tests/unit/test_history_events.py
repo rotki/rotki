@@ -1,6 +1,6 @@
 from contextlib import ExitStack, contextmanager
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, patch
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
@@ -31,8 +31,13 @@ from rotkehlchen.history.events.structures.base import (
     HistoryEventType,
 )
 from rotkehlchen.history.events.structures.bitcoin_event import BitcoinEvent
-from rotkehlchen.history.events.structures.eth2 import EthBlockEvent, EthWithdrawalEvent
+from rotkehlchen.history.events.structures.eth2 import (
+    EthBlockEvent,
+    EthDepositEvent,
+    EthWithdrawalEvent,
+)
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
+from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
     LOCATION_ETHEREUM,
@@ -1319,3 +1324,126 @@ def test_unfiltered_count_falls_back_when_link_committed_after_probe(
             aggregate_by_group_ids=True,
             entries_limit=None,
         ) == (1, 1)
+
+
+def test_event_serialize_swap_sequence_and_eq() -> None:
+    """Verify in-place serialize dicts, hoisted SwapEvent sequence defaults, and __eq__ paths."""
+    tx_hash = make_evm_tx_hash()
+    addr = make_evm_address()
+    evm_event = EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=0,
+        timestamp=TimestampMS(1710000000000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+        location_label=addr,
+        counterparty='uniswap',
+        address=addr,
+    )
+    serialized_evm = evm_event.serialize()
+    assert serialized_evm['tx_ref'] == str(tx_hash)
+    assert serialized_evm['counterparty'] == 'uniswap'
+    assert serialized_evm['address'] == addr
+
+    withdrawal = EthWithdrawalEvent(
+        validator_index=42,
+        timestamp=TimestampMS(1710000000000),
+        amount=ONE,
+        withdrawal_address=addr,
+        is_exit=True,
+    )
+    ser_w = withdrawal.serialize()
+    assert ser_w['validator_index'] == 42
+    assert ser_w['is_exit'] is True
+
+    block = EthBlockEvent(
+        validator_index=42,
+        timestamp=TimestampMS(1710000000000),
+        amount=ONE,
+        fee_recipient=addr,
+        fee_recipient_tracked=True,
+        block_number=19_000_000,
+        is_mev_reward=False,
+    )
+    ser_b = block.serialize()
+    assert ser_b['validator_index'] == 42
+    assert ser_b['block_number'] == 19_000_000
+
+    deposit = EthDepositEvent(
+        tx_ref=tx_hash,
+        validator_index=42,
+        sequence_index=0,
+        timestamp=TimestampMS(1710000000000),
+        amount=ONE,
+        depositor=addr,
+    )
+    ser_d = deposit.serialize()
+    assert ser_d['validator_index'] == 42
+    assert ser_d['tx_ref'] == str(tx_hash)
+
+    # SwapEvent default sequence_index mapping
+    swap_cases: tuple[
+        tuple[Literal[
+            HistoryEventSubType.SPEND,
+            HistoryEventSubType.RECEIVE,
+            HistoryEventSubType.FEE,
+        ], int],
+        ...,
+    ] = (
+        (HistoryEventSubType.SPEND, 0),
+        (HistoryEventSubType.RECEIVE, 1),
+        (HistoryEventSubType.FEE, 2),
+    )
+    for subtype, expected_seq in swap_cases:
+        swap = SwapEvent(
+            timestamp=TimestampMS(1710000000000),
+            location=LOCATION_KRAKEN,
+            event_subtype=subtype,
+            asset=A_ETH,
+            amount=ONE,
+            group_identifier='swap_gid',
+        )
+        assert swap.sequence_index == expected_seq
+
+    # HistoryBaseEntry.__eq__ identity, equal copy, and field mismatch
+    ev1 = HistoryEvent(
+        group_identifier='eq_gid',
+        sequence_index=0,
+        timestamp=TimestampMS(1710000000000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+        identifier=7,
+    )
+    ev2 = HistoryEvent(
+        group_identifier='eq_gid',
+        sequence_index=0,
+        timestamp=TimestampMS(1710000000000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+        identifier=7,
+    )
+    ev_diff_id = HistoryEvent(
+        group_identifier='eq_gid',
+        sequence_index=0,
+        timestamp=TimestampMS(1710000000000),
+        location=LOCATION_KRAKEN,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_ETH,
+        amount=ONE,
+        identifier=8,
+    )
+    same_ev = ev1
+    assert ev1 == same_ev
+    assert ev1 == ev2
+    assert ev1 != ev_diff_id
+    assert ev1 != evm_event
