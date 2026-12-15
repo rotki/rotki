@@ -950,7 +950,9 @@ class DBHistoryEvents:
         elif location.is_evm():
             join_or_where = (
                 'INNER JOIN chain_events_info C ON H.identifier=C.identifier '
-                'AND C.tx_ref IN (SELECT tx_hash FROM evm_transactions WHERE chain_id = ?) AND'
+                'AND EXISTS ('
+                'SELECT 1 FROM evm_transactions T WHERE T.tx_hash = C.tx_ref AND T.chain_id = ?'
+                ') AND'
             )
             base_bindings = (location.to_chain_id(),)
         else:

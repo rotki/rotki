@@ -1985,6 +1985,7 @@ def test_reset_events_for_redecode_scopes_evm_chains(
     - two distinct EVM chains (Optimism and Arbitrum One) in both reset orders
     - a repeated transaction hash present on both chains, customized on one and normal on the other
     - a second repeated hash matched on one chain and normal on the other
+    - an uncustomized event on the reset chain whose hash is saved only on the other chain survives
     - untouched chain's mapping count and events stay unchanged
     - a completed redecode batch on the first chain stays complete when the second chain resets
     """
@@ -1993,6 +1994,7 @@ def test_reset_events_for_redecode_scopes_evm_chains(
     second_chain_id = ChainID(second_loc.to_chain_id())
     tx_unique_first, tx_unique_second = make_evm_tx_hash(), make_evm_tx_hash()
     tx_shared_custom, tx_shared_matched = make_evm_tx_hash(), make_evm_tx_hash()
+    tx_saved_only_on_second = make_evm_tx_hash()
     db, dbevmtx = DBHistoryEvents(database), DBEvmTx(database)
 
     with database.user_write() as write_cursor:
@@ -2029,15 +2031,32 @@ def test_reset_events_for_redecode_scopes_evm_chains(
             event_count=2,
             first_event_state=HistoryMappingState.MATCHED,
         )
+        _add_decoded_evm_tx_with_events(
+            write_cursor, dbevmtx, db, second_loc, tx_saved_only_on_second, nonce=7,
+        )
+        # Uncustomized event on first_loc whose hash only exists in evm_transactions on second_loc
+        db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=tx_saved_only_on_second,
+                sequence_index=0,
+                timestamp=TimestampMS(1_007_000),
+                location=first_loc,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        )
 
     with database.conn.read_ctx() as cursor:
         second_events_before = db.get_history_events_internal(
             cursor=cursor,
             filter_query=HistoryEventFilterQuery.make(location=second_loc),
         )
-        assert len(second_events_before) == 4
+        assert len(second_events_before) == 5
         assert len(_decoded_hashes_for_chain(cursor, first_chain_id)) == 3
-        assert len(_decoded_hashes_for_chain(cursor, second_chain_id)) == 3
+        assert len(_decoded_hashes_for_chain(cursor, second_chain_id)) == 4
 
     # Step 1: Reset the first chain and verify the second chain is untouched.
     with database.user_write() as write_cursor:
@@ -2049,11 +2068,18 @@ def test_reset_events_for_redecode_scopes_evm_chains(
             bytes(tx_unique_second),
             bytes(tx_shared_custom),
             bytes(tx_shared_matched),
+            bytes(tx_saved_only_on_second),
         }
-        assert len(db.get_history_events_internal(
+        first_events_after_reset = db.get_history_events_internal(
             cursor=cursor,
             filter_query=HistoryEventFilterQuery.make(location=first_loc),
-        )) == 2
+        )
+        assert len(first_events_after_reset) == 3
+        assert {
+            event.tx_ref
+            for event in first_events_after_reset
+            if isinstance(event, EvmEvent)
+        } == {tx_shared_custom, tx_saved_only_on_second}
         assert db.get_history_events_internal(
             cursor=cursor,
             filter_query=HistoryEventFilterQuery.make(location=second_loc),
@@ -2096,7 +2122,7 @@ def test_reset_events_for_redecode_scopes_evm_chains(
             cursor=cursor,
             filter_query=HistoryEventFilterQuery.make(location=first_loc),
         )
-        assert len(first_events_completed) == 4
+        assert len(first_events_completed) == 5
         assert len(_decoded_hashes_for_chain(cursor, first_chain_id)) == 3
 
     # Step 3: Reset the second chain and verify the first chain's completed batch stays complete.
@@ -2124,7 +2150,7 @@ def test_reset_events_for_redecode_scopes_evm_chains(
     ) == 0
     assert dbevmtx.count_hashes_not_decoded(
         filter_query=EvmTransactionsNotDecodedFilterQuery.make(chain_id=second_chain_id),
-    ) == 2
+    ) == 3
 
 
 def test_reset_events_for_redecode_concurrent_evm_chains(database: DBHandler) -> None:
