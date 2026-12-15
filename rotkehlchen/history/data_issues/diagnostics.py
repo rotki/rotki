@@ -292,7 +292,10 @@ def _serialize_stop(
     }
 
 
-def get_accounting_health(database: DBHandler) -> dict[str, Any]:
+def get_accounting_health(
+        database: DBHandler,
+        processing_active: bool = False,
+) -> dict[str, Any]:
     """Whether the derived balances can be trusted, and why not when they can't.
 
     ``status`` is the first of these that applies: ``disabled``, ``unprocessed`` (never
@@ -330,7 +333,10 @@ def get_accounting_health(database: DBHandler) -> dict[str, Any]:
         )
         archive_nodes = _archive_node_capabilities(cursor)
 
-    report = get_reconciliation_report(database=database)
+    report = get_reconciliation_report(
+        database=database,
+        processing_active=processing_active,
+    )
     reason_counts: dict[str, Counter[str]] = defaultdict(Counter)
     for bucket in report.all_buckets:
         for reason in bucket.reasons:
@@ -385,6 +391,7 @@ def get_accounting_health(database: DBHandler) -> dict[str, Any]:
             'negative_balance_dust_threshold': str(settings.negative_balance_dust_threshold),
         },
         'processing': processing_state | {
+            'active': processing_active,
             'has_unprocessed_events': report.processing,
             'last_remediation_ts_s': last_remediation,
             'last_current_balance_detection_ts_s': last_detection,

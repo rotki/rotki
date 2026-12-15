@@ -1621,3 +1621,27 @@ def test_explain_exchange_transfer_match_ineligible_anchors_and_reference_metada
         assert by_id[candidate_id]['eligible_for_auto_match'] is False
         if anchor_id == auto_ignored_dep_id:
             assert result['metadata'] == {'tx_ref': 'kraken-ref-123', 'address': None}
+
+
+def test_accounting_health_reports_active_processing(database: DBHandler) -> None:
+    """Active processing keeps status unprocessed before the first pass and processing_pending
+    on later refreshes, while exposing processing.active."""
+    before = get_accounting_health(database, processing_active=True)
+    assert before['status'] == 'unprocessed'
+    assert before['processing']['active'] is True
+    assert before['processing']['has_unprocessed_events'] is True
+    assert before['processing']['last_processing_ts_s'] is None
+
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+
+    idle = get_accounting_health(database, processing_active=False)
+    assert idle['status'] == 'healthy'
+    assert idle['processing']['active'] is False
+    assert idle['processing']['has_unprocessed_events'] is False
+    assert idle['processing']['last_processing_ts_s'] is not None
+
+    during_refresh = get_accounting_health(database, processing_active=True)
+    assert during_refresh['status'] == 'processing_pending'
+    assert during_refresh['processing']['active'] is True
+    assert during_refresh['processing']['has_unprocessed_events'] is True
+    assert during_refresh['processing']['last_processing_ts_s'] is not None
