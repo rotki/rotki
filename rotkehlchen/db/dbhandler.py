@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 
     from rotkehlchen.chain.substrate.types import SubstrateAddress
+    from rotkehlchen.db.constants import HistoryEventLinkType
     from rotkehlchen.db.filtering import UserNotesFilterQuery
     from rotkehlchen.history.price import Price
     from rotkehlchen.user_messages import MessagesAggregator
@@ -332,6 +333,11 @@ class DBHandler:
         # stale, so no write path needs to know about this cache to invalidate it.
         self._history_events_count_cache: dict[str | None, tuple[int, int]] = {}
         self._matched_group_reduction_cache: tuple[int, int] | None = None
+        self._history_event_links_exist_cache: dict[HistoryEventLinkType, tuple[bool, int]] = {}
+        self._history_events_ts_bounds_cache: tuple[int | None, int | None, int] | None = None
+        self._unfiltered_history_events_count_cache: dict[
+            tuple[bool, bool, bool, bool], tuple[int, int],
+        ] = {}
         # tracks, in memory, which chains may have transactions pending receipt fetching or
         # decoding so the periodic scheduler can skip its full-table "is there work?" scans
         self.pending_txs_tracker = PendingTransactionsTracker()
@@ -719,6 +725,12 @@ class DBHandler:
         if conn:
             conn.close()
             setattr(self, conn_attribute, None)
+        if conn_attribute == 'conn':
+            self._history_events_count_cache.clear()
+            self._matched_group_reduction_cache = None
+            self._history_event_links_exist_cache.clear()
+            self._history_events_ts_bounds_cache = None
+            self._unfiltered_history_events_count_cache.clear()
 
     def db_integrity_check(self) -> tuple[bool, str | None]:
         """Run `PRAGMA integrity_check` on the user DB.

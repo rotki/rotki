@@ -705,16 +705,19 @@ class DBNotEqualFilter(DBFilter):
 class DBEqualsFilter(DBNotEqualFilter):
     """Filter a column by comparing its column to its value for equality.
     For nullable columns that's where we want to include the null rows set
-    include_null_values to true.
+    include_null_values to true. Set disable_index to true to wrap the column
+    with unary `+` so SQLite does not pick a low-selectivity index on it.
     """
     include_null_values: bool = False
+    disable_index: bool = False
 
     def prepare(self) -> tuple[list[str], list[Any]]:
         key_name = self.key_name()
+        lhs = f'+{key_name}' if self.disable_index else key_name
         if self.include_null_values is False:
-            return [f'{key_name}=?'], [self.value]
+            return [f'{lhs}=?'], [self.value]
 
-        return [f'{key_name}=? OR ({key_name} IS NULL)'], [self.value]
+        return [f'{lhs}=? OR ({key_name} IS NULL)'], [self.value]
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
@@ -1180,10 +1183,13 @@ class HistoryBaseEntryFilterQuery(DBFilterQuery, FilterWithTimestamp, FilterWith
                 ),
             )
         if exclude_ignored_assets is True:
+            # Nearly all rows have ignored=0, so prevent SQLite from choosing
+            # idx_history_events_ignored over more selective indexes or timestamp order.
             filters.append(DBEqualsFilter(
                 and_op=True,
                 column='ignored',
                 value=0,
+                disable_index=True,
             ))
         if exclude_ignored_actions is True:
             filters.append(DBIgnoredActionsFilter(and_op=True))

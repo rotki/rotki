@@ -48,7 +48,12 @@ from rotkehlchen.db.filtering import (
     ALL_EVENTS_DATA_JOIN,
     EVENTS_BY_COUNTERPARTY_JOIN,
     EVENTS_WITH_COUNTERPARTY_JOIN,
+    DBEqualsFilter,
+    DBIgnoredActionsFilter,
+    DBIgnoredAssetsFilter,
     DBMultiIntegerFilter,
+    DBTimestampFilter,
+    DBUntrackedWithdrawalsFilter,
     EthDepositEventFilterQuery,
     EthWithdrawalFilterQuery,
     EvmEventFilterQuery,
@@ -2494,6 +2499,7 @@ class DBHistoryEvents:
             match_exact_events: bool = True,
             include_order: bool = True,
             include_entries_with_limit_count: bool = False,
+            has_matched_movement_links: bool = True,
     ) -> tuple[str, list]:
         """Returns the sql queries and bindings for the history events without pagination."""
         chain_fields, staking_fields, join_clause = DBHistoryEvents._build_events_query_parts(
@@ -2511,16 +2517,19 @@ class DBHistoryEvents:
             prepared_conditions = filter_query.prepare_conditions(
                 without_ignored_asset_filter=True,
             )
-            exclusion_sql, exclusion_bindings = _build_matched_movement_exclusion(
-                filter_query=filter_query,
-                prepared_conditions=prepared_conditions,
-            )
+            extra_conditions: list[tuple[str, list[Any]]] | None = None
+            if has_matched_movement_links:
+                exclusion_sql, exclusion_bindings = _build_matched_movement_exclusion(
+                    filter_query=filter_query,
+                    prepared_conditions=prepared_conditions,
+                )
+                extra_conditions = [(exclusion_sql, exclusion_bindings)]
             filters, query_bindings = filter_query.prepare(
                 with_group_by=True,
                 with_pagination=False,
                 with_order=match_exact_events is True and include_order is True,  # skip order when we want the whole group of events since we order in an outer part of the query later  # noqa: E501
                 without_ignored_asset_filter=True,
-                extra_conditions=[(exclusion_sql, exclusion_bindings)],
+                extra_conditions=extra_conditions,
                 prepared_conditions=prepared_conditions,
             )
             prefix = 'SELECT COUNT(*), *'
@@ -2631,6 +2640,7 @@ class DBHistoryEvents:
             entries_limit: int | None,
             aggregate_by_group_ids: bool = False,
             prepared_conditions: tuple[list[str], list[str], list[Any]] | None = None,
+            has_matched_movement_links: bool = True,
     ) -> tuple[str, list]:
         """Returns a lightweight sql query for counting history events."""
         base_suffix = f'{filter_query.get_columns()} {filter_query.get_join_query()}'
@@ -2639,10 +2649,6 @@ class DBHistoryEvents:
                 prepared_conditions = filter_query.prepare_conditions(
                     without_ignored_asset_filter=True,
                 )
-            exclusion_sql, exclusion_bindings = _build_matched_movement_exclusion(
-                filter_query=filter_query,
-                prepared_conditions=prepared_conditions,
-            )
             # Check if there are actual user filters (location, asset, etc.)
             base_filters, _ = filter_query.prepare(
                 with_group_by=False,
@@ -2654,17 +2660,33 @@ class DBHistoryEvents:
             if not base_filters and entries_limit is None:
                 # Unfiltered: query group_identifier directly so SQLite can use the
                 # covering index without fetching full rows from the table.
+                if has_matched_movement_links:
+                    exclusion_sql, exclusion_bindings = _build_matched_movement_exclusion(
+                        filter_query=filter_query,
+                        prepared_conditions=prepared_conditions,
+                    )
+                    return (
+                        f'SELECT group_identifier FROM history_events WHERE ({exclusion_sql}) GROUP BY group_identifier',  # noqa: E501
+                        exclusion_bindings,
+                    )
                 return (
-                    f'SELECT group_identifier FROM history_events WHERE ({exclusion_sql}) GROUP BY group_identifier',  # noqa: E501
-                    exclusion_bindings,
+                    'SELECT group_identifier FROM history_events GROUP BY group_identifier',
+                    [],
                 )
 
+            extra_conditions: list[tuple[str, list[Any]]] | None = None
+            if has_matched_movement_links:
+                exclusion_sql, exclusion_bindings = _build_matched_movement_exclusion(
+                    filter_query=filter_query,
+                    prepared_conditions=prepared_conditions,
+                )
+                extra_conditions = [(exclusion_sql, exclusion_bindings)]
             filters, query_bindings = filter_query.prepare(
                 with_group_by=True,
                 with_pagination=False,
                 with_order=False,
                 without_ignored_asset_filter=True,
-                extra_conditions=[(exclusion_sql, exclusion_bindings)],
+                extra_conditions=extra_conditions,
                 prepared_conditions=prepared_conditions,
             )
         else:
@@ -2887,6 +2909,13 @@ class DBHistoryEvents:
             include_entries_with_limit_count: bool = False,
             include_ignored_group_identifiers: bool = True,
     ) -> HistoryEventsResult:
+        has_matched_movement_links = (
+            self._has_event_links(
+                cursor=cursor,
+                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+            )
+            if aggregate_by_group_ids else False
+        )
         base_query, filters_bindings = self._create_history_events_query(
             filter_query=filter_query,
             aggregate_by_group_ids=aggregate_by_group_ids,
@@ -2894,6 +2923,7 @@ class DBHistoryEvents:
             entries_limit=entries_limit,
             include_order=True,
             include_entries_with_limit_count=include_entries_with_limit_count,
+            has_matched_movement_links=has_matched_movement_links,
         )
         if filter_query.pagination is not None:
             # Append LIMIT/OFFSET to the same SELECT as the ORDER BY instead of wrapping
@@ -3408,6 +3438,10 @@ class DBHistoryEvents:
                 entries_limit=None,
                 aggregate_by_group_ids=True,
                 include_order=False,
+                has_matched_movement_links=self._has_event_links(
+                    cursor=cursor,
+                    link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+                ),
             )
 
             # Get the target group's max timestamp from the filtered groups
@@ -3431,6 +3465,272 @@ class DBHistoryEvents:
                 query_bindings + [target_group_ts, target_group_ts, group_identifier],
             ).fetchone()[0]
 
+    @staticmethod
+    def _classify_unfiltered_flags(
+            query_filter: HistoryBaseEntryFilterQuery,
+            aggregate_by_group_ids: bool,
+    ) -> tuple[bool, bool, bool, int | None, int | None] | None:
+        """If ``query_filter`` has no user filters beyond the default boolean exclusion flags
+        (exclude_ignored_assets, exclude_untracked_withdrawals, exclude_ignored_actions) and
+        optional timestamp bounds, return
+        ``(exclude_ignored, exclude_untracked_withdrawals, exclude_ignored_actions, from_min, to_max)``.
+        Otherwise return None.
+        """  # noqa: E501
+        if (
+            query_filter.and_op is False or
+            query_filter.join_clause is not None or
+            query_filter.get_join_query().strip() != 'FROM history_events'
+        ):
+            return None
+
+        exclude_ignored = False
+        exclude_untracked_withdrawals = False
+        exclude_ignored_actions = False
+        from_min: int | None = None
+        to_max: int | None = None
+        for fil in query_filter.filters:
+            if aggregate_by_group_ids and isinstance(fil, DBIgnoredAssetsFilter):
+                continue
+            if (
+                isinstance(fil, DBEqualsFilter) and
+                fil.and_op is True and
+                fil.column == 'ignored' and
+                fil.value == 0 and
+                fil.include_null_values is False and
+                fil.alias is None
+            ):
+                exclude_ignored = True
+            elif isinstance(fil, DBUntrackedWithdrawalsFilter) and fil.and_op is True:
+                exclude_untracked_withdrawals = True
+            elif isinstance(fil, DBIgnoredActionsFilter) and fil.and_op is True:
+                exclude_ignored_actions = True
+            elif (
+                isinstance(fil, DBTimestampFilter) and
+                fil.and_op is True and
+                fil.timestamp_field is None
+            ):
+                ts_conds, ts_bindings = fil.prepare()
+                for cond, bound in zip(ts_conds, ts_bindings, strict=True):
+                    if cond == 'timestamp >= ?':
+                        from_min = bound if from_min is None else max(from_min, bound)
+                    elif cond == 'timestamp <= ?':
+                        to_max = bound if to_max is None else min(to_max, bound)
+                    elif cond == 'timestamp < ?':
+                        inclusive_bound = bound - 1
+                        to_max = (
+                            inclusive_bound
+                            if to_max is None else min(to_max, inclusive_bound)
+                        )
+                    else:
+                        return None
+            else:
+                conds, _ = fil.prepare()
+                if len(conds) != 0:
+                    return None
+
+        return (
+            exclude_ignored,
+            exclude_untracked_withdrawals,
+            exclude_ignored_actions,
+            from_min,
+            to_max,
+        )
+
+    def _get_history_events_timestamp_bounds(
+            self,
+            cursor: DBCursor,
+    ) -> tuple[int | None, int | None]:
+        """Return ``(MIN(timestamp), MAX(timestamp))`` for history_events via index seeks,
+        memoized on the write connection's total_changes counter.
+        """
+        total_changes = self.db.conn.total_changes
+        write_in_progress = (
+            self.db.conn.write_task_ident is not None or
+            self.db.conn.savepoint_task_ident is not None
+        )
+        if (
+            write_in_progress is False and
+            (cache_entry := self.db._history_events_ts_bounds_cache) is not None and
+            cache_entry[2] == total_changes
+        ):
+            return cache_entry[0], cache_entry[1]
+
+        # Separate scalar subqueries let SQLite resolve both bounds via O(log N)
+        # index seeks on idx_history_events_timestamp instead of scanning the index.
+        min_ts, max_ts = cursor.execute(
+            'SELECT '
+            '(SELECT MIN(timestamp) FROM history_events), '
+            '(SELECT MAX(timestamp) FROM history_events)',
+        ).fetchone()
+        if (
+            write_in_progress is False and
+            self.db.conn.total_changes == total_changes and
+            self.db.conn.write_task_ident is None and
+            self.db.conn.savepoint_task_ident is None
+        ):
+            self.db._history_events_ts_bounds_cache = (min_ts, max_ts, total_changes)
+        return min_ts, max_ts
+
+    def _get_unfiltered_history_events_count(
+            self,
+            cursor: DBCursor,
+            query_filter: HistoryBaseEntryFilterQuery,
+            aggregate_by_group_ids: bool,
+            prepared_conditions: tuple[list[str], list[str], list[Any]],
+            has_matched_movement_links: bool,
+    ) -> int | None:
+        """Compute and memoize unfiltered history_events counts keyed on total_changes.
+
+        Returns None when user filters, partial timestamp bounds, or non-base table joins
+        are active.
+        """
+        if (flags := self._classify_unfiltered_flags(
+            query_filter=query_filter,
+            aggregate_by_group_ids=aggregate_by_group_ids,
+        )) is None:
+            return None
+
+        exclude_ignored, exclude_untracked_wd, exclude_ignored_actions, from_min, to_max = flags
+        if from_min is not None or to_max is not None:
+            min_ts, max_ts = self._get_history_events_timestamp_bounds(cursor=cursor)
+            if min_ts is None or max_ts is None:
+                return 0
+            if (
+                (from_min is not None and min_ts < from_min) or
+                (to_max is not None and max_ts > to_max)
+            ):
+                return None
+        cache_key = (
+            aggregate_by_group_ids,
+            exclude_ignored,
+            exclude_untracked_wd,
+            exclude_ignored_actions,
+        )
+        total_changes = self.db.conn.total_changes
+        write_in_progress = (
+            self.db.conn.write_task_ident is not None or
+            self.db.conn.savepoint_task_ident is not None
+        )
+        if (
+            write_in_progress is False and
+            (cache_entry := self.db._unfiltered_history_events_count_cache.get(cache_key)) is not None and  # noqa: E501
+            cache_entry[1] == total_changes
+        ):
+            return cache_entry[0]
+
+        eth_wd_entry_type = HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db()
+        has_ignored_events = (
+            cursor.execute(
+                'SELECT 1 FROM history_events WHERE ignored > 0 '
+                'UNION ALL SELECT 1 FROM history_events WHERE ignored < 0 LIMIT 1',
+            ).fetchone() is not None
+            if exclude_ignored else False
+        )
+        has_eth_withdrawals = (
+            cursor.execute(
+                'SELECT 1 FROM history_events WHERE entry_type = ? LIMIT 1',
+                (eth_wd_entry_type,),
+            ).fetchone() is not None
+            if exclude_untracked_wd else False
+        )
+        has_ignored_actions = (
+            cursor.execute('SELECT 1 FROM ignored_actions LIMIT 1').fetchone() is not None
+            if exclude_ignored_actions else False
+        )
+
+        if not (has_ignored_events or has_eth_withdrawals or has_ignored_actions):
+            if aggregate_by_group_ids is False:
+                count = self.db.get_entries_count(cursor=cursor, entries_table='history_events')
+            elif has_matched_movement_links:
+                exclusion_sql, exclusion_bindings = _build_matched_movement_exclusion(
+                    filter_query=query_filter,
+                    prepared_conditions=([], [], []),
+                )
+                count = cursor.execute(
+                    'SELECT COUNT(*) FROM ('
+                    f'SELECT group_identifier FROM history_events WHERE ({exclusion_sql}) '
+                    'GROUP BY group_identifier)',
+                    exclusion_bindings,
+                ).fetchone()[0]
+            else:
+                count = self.db.get_entries_count(
+                    cursor=cursor,
+                    entries_table='history_events',
+                    group_by='group_identifier',
+                )
+        elif aggregate_by_group_ids is False and has_ignored_actions is False:
+            total_rows = self.db.get_entries_count(cursor=cursor, entries_table='history_events')
+            excluded_subqueries: list[str] = []
+            excluded_bindings: list[Any] = []
+            if has_ignored_events:
+                excluded_subqueries.extend((
+                    'SELECT identifier FROM history_events WHERE ignored > 0',
+                    'SELECT identifier FROM history_events WHERE ignored < 0',
+                ))
+            if has_eth_withdrawals:
+                excluded_subqueries.append(
+                    'SELECT identifier FROM history_events '
+                    'WHERE entry_type = ? AND NOT EXISTS ('
+                    'SELECT 1 FROM blockchain_accounts '
+                    'WHERE blockchain = ? AND account = history_events.location_label)',
+                )
+                excluded_bindings.extend((
+                    eth_wd_entry_type,
+                    SupportedBlockchain.ETHEREUM.value,
+                ))
+            excluded_rows = cursor.execute(
+                f'SELECT COUNT(*) FROM ({" UNION ".join(excluded_subqueries)})',
+                excluded_bindings,
+            ).fetchone()[0]
+            count = total_rows - excluded_rows
+        else:
+            where_parts: list[str] = []
+            count_bindings: list[Any] = []
+            if has_ignored_events:
+                where_parts.append('+ignored=?')
+                count_bindings.append(0)
+            if has_eth_withdrawals:
+                where_parts.append(
+                    '(entry_type!=? OR location_label IN '
+                    '(SELECT account FROM blockchain_accounts WHERE blockchain=?))',
+                )
+                count_bindings.extend((eth_wd_entry_type, SupportedBlockchain.ETHEREUM.value))
+            if has_ignored_actions:
+                where_parts.append(
+                    'NOT EXISTS (SELECT 1 FROM ignored_actions '
+                    'WHERE ignored_actions.identifier = group_identifier)',
+                )
+            if aggregate_by_group_ids:
+                if has_matched_movement_links:
+                    exclusion_sql, exclusion_bindings = _build_matched_movement_exclusion(
+                        filter_query=query_filter,
+                        prepared_conditions=prepared_conditions,
+                    )
+                    where_parts.append(f'({exclusion_sql})')
+                    count_bindings.extend(exclusion_bindings)
+                # Use +group_identifier so SQLite does a sequential table scan + temp B-tree
+                # instead of random rowid lookups through sqlite_autoindex_history_events_1.
+                count = cursor.execute(
+                    'SELECT COUNT(*) FROM ('
+                    f'SELECT 1 FROM history_events WHERE {" AND ".join(where_parts)} '
+                    'GROUP BY +group_identifier)',
+                    count_bindings,
+                ).fetchone()[0]
+            else:
+                count = cursor.execute(
+                    f'SELECT COUNT(*) FROM history_events WHERE {" AND ".join(where_parts)}',
+                    count_bindings,
+                ).fetchone()[0]
+
+        if (
+            write_in_progress is False and
+            self.db.conn.total_changes == total_changes and
+            self.db.conn.write_task_ident is None and
+            self.db.conn.savepoint_task_ident is None
+        ):
+            self.db._unfiltered_history_events_count_cache[cache_key] = (count, total_changes)
+        return count
+
     def get_history_events_count(
             self,
             cursor: DBCursor,
@@ -3448,24 +3748,52 @@ class DBHistoryEvents:
         prepared_conditions = query_filter.prepare_conditions(
             without_ignored_asset_filter=aggregate_by_group_ids,
         )
-        if need_count_without_limit:
-            query_without_limit, query_without_limit_bindings = (
-                self._create_history_events_count_query(
-                    filter_query=query_filter,
-                    aggregate_by_group_ids=aggregate_by_group_ids,
-                    entries_limit=None,
-                    prepared_conditions=prepared_conditions,
-                )
+        has_matched_movement_links = (
+            self._has_event_links(
+                cursor=cursor,
+                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
             )
-            count_without_limit = cursor.execute(
-                f'SELECT COUNT(*) FROM ({query_without_limit})',
-                query_without_limit_bindings,
-            ).fetchone()[0]
+            if aggregate_by_group_ids else False
+        )
+        if need_count_without_limit:
+            unfiltered_count = self._get_unfiltered_history_events_count(
+                cursor=cursor,
+                query_filter=query_filter,
+                aggregate_by_group_ids=aggregate_by_group_ids,
+                prepared_conditions=prepared_conditions,
+                has_matched_movement_links=has_matched_movement_links,
+            )
+            if unfiltered_count is not None:
+                count_without_limit = unfiltered_count
+            else:
+                query_without_limit, query_without_limit_bindings = (
+                    self._create_history_events_count_query(
+                        filter_query=query_filter,
+                        aggregate_by_group_ids=aggregate_by_group_ids,
+                        entries_limit=None,
+                        prepared_conditions=prepared_conditions,
+                        has_matched_movement_links=has_matched_movement_links,
+                    )
+                )
+                count_without_limit = cursor.execute(
+                    f'SELECT COUNT(*) FROM ({query_without_limit})',
+                    query_without_limit_bindings,
+                ).fetchone()[0]
 
             if entries_limit is None:
                 return count_without_limit, count_without_limit
         else:
             count_without_limit = 0
+            if entries_limit is None:
+                unfiltered_count = self._get_unfiltered_history_events_count(
+                    cursor=cursor,
+                    query_filter=query_filter,
+                    aggregate_by_group_ids=aggregate_by_group_ids,
+                    prepared_conditions=prepared_conditions,
+                    has_matched_movement_links=has_matched_movement_links,
+                )
+                if unfiltered_count is not None:
+                    return count_without_limit, unfiltered_count
 
         # Otherwise, get the limited count
         query_with_limit, query_with_limit_bindings = self._create_history_events_count_query(
@@ -3473,6 +3801,7 @@ class DBHistoryEvents:
             aggregate_by_group_ids=aggregate_by_group_ids,
             entries_limit=entries_limit,
             prepared_conditions=prepared_conditions,
+            has_matched_movement_links=has_matched_movement_links,
         )
         count_with_limit = cursor.execute(
             f'SELECT COUNT(*) FROM ({query_with_limit})',
@@ -3604,9 +3933,9 @@ class DBHistoryEvents:
         # staking group with more than 2 events. The COUNT subquery is over the whole group
         # (correct regardless of scoping) since group membership does not depend on the page.
         base_query = (
-            'SELECT E.identifier FROM history_events E LEFT JOIN eth_staking_events_info S '
+            'SELECT E.identifier FROM history_events E JOIN eth_staking_events_info S '
             'ON E.identifier=S.identifier WHERE {extra}E.sequence_index=1 '
-            'AND S.identifier IS NOT NULL AND (SELECT COUNT(*) FROM history_events E2 WHERE '
+            'AND (SELECT COUNT(*) FROM history_events E2 WHERE '
             'E2.group_identifier=E.group_identifier) > 2'
         )
         if entry_identifiers is None:
@@ -3770,6 +4099,41 @@ class DBHistoryEvents:
             'transactions_per_protocol': transactions_per_protocol,
         }
 
+    def _has_event_links(
+            self,
+            cursor: DBCursor,
+            link_type: HistoryEventLinkType,
+    ) -> bool:
+        """Return whether history_event_links has any rows for ``link_type``.
+
+        Memoized on the write connection's total_changes counter using the same
+        invalidation protocol as DBHandler.get_entries_count.
+        """
+        total_changes = self.db.conn.total_changes
+        write_in_progress = (
+            self.db.conn.write_task_ident is not None or
+            self.db.conn.savepoint_task_ident is not None
+        )
+        if (
+            write_in_progress is False and
+            (cache_entry := self.db._history_event_links_exist_cache.get(link_type)) is not None and  # noqa: E501
+            cache_entry[1] == total_changes
+        ):
+            return cache_entry[0]
+
+        has_links = cursor.execute(
+            'SELECT 1 FROM history_event_links WHERE link_type = ? LIMIT 1',
+            (link_type.serialize_for_db(),),
+        ).fetchone() is not None
+        if (
+            write_in_progress is False and
+            self.db.conn.total_changes == total_changes and
+            self.db.conn.write_task_ident is None and
+            self.db.conn.savepoint_task_ident is None
+        ):
+            self.db._history_event_links_exist_cache[link_type] = (has_links, total_changes)
+        return has_links
+
     def get_matched_joined_group_reduction(self, cursor: DBCursor) -> int:
         """Return how many group_identifiers are merged into joined matched groups across the DB.
 
@@ -3862,7 +4226,10 @@ class DBHistoryEvents:
         """
         joined_group_ids: dict[str, str] = {}
         event_to_pair: dict[int, int] = {}
-        if len(events_result) == 0:
+        if (
+            len(events_result) == 0 or
+            self._has_event_links(cursor=cursor, link_type=link_type) is False
+        ):
             return (
                 events_result,
                 joined_group_ids,
