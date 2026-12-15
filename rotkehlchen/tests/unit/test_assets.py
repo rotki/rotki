@@ -28,9 +28,12 @@ from rotkehlchen.assets.types import AssetData, AssetType
 from rotkehlchen.assets.utils import (
     get_crypto_asset_by_symbol,
     get_or_create_evm_token,
+    normalized_fval_value_decimals,
+    token_normalized_value_decimals,
+    token_raw_value_decimals,
 )
 from rotkehlchen.chain.evm.types import string_to_evm_address
-from rotkehlchen.constants import ONE
+from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_DAI, A_USDT
 from rotkehlchen.constants.misc import GLOBALDB_NAME
 from rotkehlchen.constants.resolver import evm_address_to_identifier, strethaddress_to_identifier
@@ -40,6 +43,7 @@ from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.externalapis.coingecko import DELISTED_ASSETS, Coingecko
+from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.constants import IssueKind
@@ -986,3 +990,42 @@ def test_merge_assets_timed_balances(database: DBHandler) -> None:
             (4, 'BTC', '0.3', BalanceType.ASSET.serialize_for_db()),  # 0.1 + 0.2 exactly, not 0.3000..04  # noqa: E501
             (5, 'BTC', '123456789.123456789123456789', BalanceType.ASSET.serialize_for_db()),  # full precision kept  # noqa: E501
         ]
+
+
+def test_token_decimal_scaling_helpers() -> None:
+    """Verify exact decimal scaling and zero/edge-case semantics for token value helpers."""
+    # Zero short-circuits cleanly to ZERO so repr() is FVal(0), not FVal(0E-18)
+    for decimals in (None, 0, 6, 18, -2):
+        zero_norm = token_normalized_value_decimals(0, decimals)
+        assert zero_norm == ZERO
+        assert repr(zero_norm) == 'FVal(0)'
+        assert str(zero_norm) == '0'
+
+    assert token_normalized_value_decimals(10 ** 18, None) == ONE
+    assert token_normalized_value_decimals(1_500_000, 6) == FVal('1.5')
+    assert token_normalized_value_decimals(-1_500_000, 6) == FVal('-1.5')
+    assert token_normalized_value_decimals(42, 0) == FVal(42)
+    assert token_normalized_value_decimals(42, -2) == FVal(4200)
+    max_uint256 = (1 << 256) - 1
+    assert token_normalized_value_decimals(max_uint256, 18) == FVal(max_uint256) / FVal(10 ** 18)
+
+    for zero_val in (ZERO, FVal('-0'), FVal('0.000')):
+        res = normalized_fval_value_decimals(zero_val, 18)
+        assert res == ZERO
+        assert repr(res) == 'FVal(0)'
+        assert token_raw_value_decimals(zero_val, 18) == 0
+        assert token_raw_value_decimals(zero_val, None) == 0
+
+    assert normalized_fval_value_decimals(FVal('12345.6789'), 2) == FVal('123.456789')
+    assert normalized_fval_value_decimals(FVal('123.45'), 0) == FVal('123.45')
+    assert normalized_fval_value_decimals(FVal('1.5'), -2) == FVal('150')
+
+    assert token_raw_value_decimals(FVal('1.5'), None) == 1_500_000_000_000_000_000
+    assert token_raw_value_decimals(FVal('1.999'), 2) == 199
+    assert token_raw_value_decimals(FVal('-1.999'), 2) == -199
+    assert token_raw_value_decimals(FVal('42.7'), 0) == 42
+    assert token_raw_value_decimals(FVal('12345'), -2) == 123
+    assert token_raw_value_decimals(
+        token_normalized_value_decimals(max_uint256, 18),
+        18,
+    ) == max_uint256
