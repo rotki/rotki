@@ -619,6 +619,32 @@ def _get_or_create_token(
         * if both token_kind and chain_inquirer are None and the token is not in the DB.
     - InputError if there is an error while editing the token
     """
+    if (
+        identifier is not None and
+        name is None and
+        symbol is None and
+        decimals is None and
+        started is None and
+        underlying_tokens is None and
+        coingecko is None and
+        cryptocompare is None and
+        protocol is None
+    ):
+        try:
+            token: EvmToken | SolanaToken = (
+                AssetResolver.resolve_asset_to_class(identifier=identifier, expected_type=EvmToken)
+                if token_class is EvmToken else
+                AssetResolver.resolve_asset_to_class(
+                    identifier=identifier,
+                    expected_type=SolanaToken,
+                )
+            )
+        except (UnknownAsset, DeserializationError):
+            pass
+        else:
+            if token.name != token.identifier:
+                return token
+
     with userdb.get_or_create_token_lock:
         if identifier is not None:
             try:  # Attempt to edit the (possibly) existing token using the provided arguments.

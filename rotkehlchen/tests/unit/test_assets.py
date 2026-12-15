@@ -19,7 +19,9 @@ from rotkehlchen.assets.asset import (
     CustomAsset,
     EvmToken,
     FiatAsset,
+    HyperliquidToken,
     Nft,
+    SolanaToken,
     UnderlyingToken,
 )
 from rotkehlchen.assets.converters import asset_from_nexo
@@ -28,6 +30,7 @@ from rotkehlchen.assets.types import AssetData, AssetType
 from rotkehlchen.assets.utils import (
     get_crypto_asset_by_symbol,
     get_or_create_evm_token,
+    get_or_create_solana_token,
     normalized_fval_value_decimals,
     token_normalized_value_decimals,
     token_raw_value_decimals,
@@ -42,6 +45,7 @@ from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import InputError
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.coingecko import DELISTED_ASSETS, Coingecko
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
@@ -57,6 +61,7 @@ from rotkehlchen.types import (
     CacheType,
     ChainID,
     ChecksumEvmAddress,
+    HyperliquidTokenAddress,
     SolanaAddress,
     TimestampMS,
     TokenKind,
@@ -1029,3 +1034,109 @@ def test_token_decimal_scaling_helpers() -> None:
         token_normalized_value_decimals(max_uint256, 18),
         18,
     ) == max_uint256
+
+
+def test_token_post_init_single_resolution(globaldb: GlobalDBHandler) -> None:
+    """EvmToken, SolanaToken, and HyperliquidToken resolve only once in __post_init__."""
+    sol_identifier = 'solana/token:So11111111111111111111111111111111111111112'
+    hl_token = HyperliquidToken.initialize(
+        address=HyperliquidTokenAddress('0x' + 'ab' * 16),
+        name='Hyper Token',
+        symbol='HYPE_TEST',
+        decimals=8,
+    )
+    globaldb.add_asset(hl_token)
+
+    for token_cls, identifier in (
+        (EvmToken, A_DAI.identifier),
+        (SolanaToken, sol_identifier),
+        (HyperliquidToken, hl_token.identifier),
+    ):
+        with patch.object(
+            AssetResolver,
+            'resolve_asset_to_class',
+            wraps=AssetResolver.resolve_asset_to_class,
+        ) as resolve_spy:
+            constructed = token_cls(identifier)
+            assert resolve_spy.call_count == 1
+            assert constructed.to_dict() == AssetResolver.resolve_asset(identifier).to_dict()
+
+    # Case normalization and error contracts still hold
+    assert EvmToken(A_DAI.identifier.lower()).identifier == A_DAI.identifier
+    with pytest.raises(DeserializationError):
+        EvmToken(123)  # type: ignore[arg-type]
+    with pytest.raises(WrongAssetType):
+        EvmToken('USD')
+
+
+def test_symbol_or_name_fast_paths(database: DBHandler) -> None:
+    """symbol_or_name() resolves once for custom assets and short-circuits on AssetWithSymbol."""
+    db_custom_assets = DBCustomAssets(database)
+    db_custom_assets.add_custom_asset(CustomAsset.initialize(
+        identifier='custom_fast_path',
+        name='Custom Fast',
+        custom_asset_type='real_estate',
+    ))
+
+    with patch.object(
+        AssetResolver,
+        'resolve_asset',
+        wraps=AssetResolver.resolve_asset,
+    ) as resolve_spy:
+        assert Asset('custom_fast_path').symbol_or_name() == 'Custom Fast'
+        assert resolve_spy.call_count == 1
+
+    eth_resolved = CryptoAsset('ETH')
+    with patch.object(
+        AssetResolver,
+        'resolve_asset',
+        wraps=AssetResolver.resolve_asset,
+    ) as resolve_spy:
+        assert eth_resolved.symbol_or_name() == 'ETH'
+        assert resolve_spy.call_count == 0
+
+    assert Asset('_nft_foo').symbol_or_name() == 'foo'
+
+
+def test_get_or_create_token_read_only_fast_path(
+        globaldb: GlobalDBHandler,
+        database: DBHandler,
+) -> None:
+    """Read-only get_or_create_*_token skips the lock/edit path for complete cached tokens,
+    but falls back to the locked path for placeholder tokens (name == identifier)."""
+    dai_token = A_DAI.resolve_to_evm_token()
+    with patch('rotkehlchen.assets.utils.edit_token_and_clean_cache') as edit_mock:
+        result = get_or_create_evm_token(
+            userdb=database,
+            evm_address=dai_token.evm_address,
+            chain_id=ChainID.ETHEREUM,
+        )
+        assert result == dai_token
+        assert edit_mock.call_count == 0
+
+    # Placeholder token (name == identifier) must still enter the locked edit path
+    placeholder_address = make_evm_address()
+    globaldb.add_asset(EvmToken.initialize(
+        address=placeholder_address,
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC20,
+    ))
+    with patch('rotkehlchen.assets.utils.edit_token_and_clean_cache') as edit_mock:
+        get_or_create_evm_token(
+            userdb=database,
+            evm_address=placeholder_address,
+            chain_id=ChainID.ETHEREUM,
+        )
+        assert edit_mock.call_count == 1
+
+    # Solana token read-only fast path (uses existing USDC SPL token in globaldb)
+    sol_addr = SolanaAddress('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
+    expected_sol = SolanaToken(f'solana/token:{sol_addr}')
+    with patch('rotkehlchen.assets.utils.edit_token_and_clean_cache') as edit_mock:
+        res_sol = get_or_create_solana_token(
+            userdb=database,
+            address=sol_addr,
+            token_kind=TokenKind.SPL_TOKEN,
+        )
+        assert res_sol == expected_sol
+        assert edit_mock.call_count == 0
