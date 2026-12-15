@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import threading
 from enum import Enum
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -614,7 +615,10 @@ class PremiumSyncManager(LockableQueryMixIn):
         else:
             if isinstance(original_exception, PremiumPermissionError):
                 error_prefix = 'Could not activate premium on this device.'
-            elif isinstance(original_exception, RemoteError):
+            elif (
+                isinstance(original_exception, RemoteError) and
+                original_exception.error_code != HTTPStatus.UNAUTHORIZED
+            ):
                 error_prefix = 'Could not reach the rotki server to verify premium keys.'
             else:
                 error_prefix = 'Could not verify keys for the new account.'

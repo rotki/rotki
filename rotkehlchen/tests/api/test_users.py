@@ -27,7 +27,7 @@ from rotkehlchen.errors.api import (
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.inquirer import Inquirer
-from rotkehlchen.premium.premium import Premium, PremiumCredentials
+from rotkehlchen.premium.premium import Premium, PremiumCredentials, _key_rejected_error
 from rotkehlchen.tests.fixtures.rotkehlchen import patch_no_op_unlock
 from rotkehlchen.tests.utils.api import (
     api_url_for,
@@ -39,6 +39,7 @@ from rotkehlchen.tests.utils.api import (
     wait_for_async_task,
     wait_for_async_task_with_result,
 )
+from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.tests.utils.premium import (
     VALID_PREMIUM_KEY,
     VALID_PREMIUM_SECRET,
@@ -344,6 +345,7 @@ def test_user_creation_with_invalid_premium_credentials(
         (PremiumAuthenticationError('Wrong key or secret'), 'Could not verify keys for the new account. Wrong key or secret.'),  # noqa: E501
         (PremiumPermissionError('Device limit of 4 exceeded'), 'Could not activate premium on this device. Device limit of 4 exceeded. _DEVICE_LIMIT_LINK_'),  # noqa: E501
         (RemoteError('Rotki server unavailable'), 'Could not reach the rotki server to verify premium keys. Rotki server unavailable.'),  # noqa: E501
+        (_key_rejected_error(MockResponse(HTTPStatus.UNAUTHORIZED, '{"error":"API key not found"}')), 'Could not verify keys for the new account. The rotki server rejected the premium API key: API key not found.'),  # type: ignore[arg-type]  # noqa: E501
     ):
         with (
             ExitStack() as stack,
@@ -366,7 +368,7 @@ def test_user_creation_with_invalid_premium_credentials(
     assert not Path(users_dir / username).exists(), 'The directory should not have been created'
     # But check that a backup of the directory was made just in case
     backups = list(Path(users_dir).glob('auto_backup_*'))
-    assert len(backups) == 3
+    assert len(backups) == 4
     assert all('auto_backup_Anja_' in str(x) for x in backups), 'Automatic backups should have been made'  # noqa: E501
 
     # But then try to create a normal-non premium user and see it works
@@ -384,9 +386,9 @@ def test_user_creation_with_invalid_premium_credentials(
     # Query users and make sure the new user is logged in
     response = requests.get(api_url_for(rotkehlchen_api_server, 'usersresource'))
     result = assert_proper_sync_response_with_result(response)
-    # The three auto backups made above are kept for recovery but are not login profiles
+    # The four auto backups made above are kept for recovery but are not login profiles
     assert result == {username: 'loggedin'}
-    assert len(list(users_dir.glob('auto_backup_Anja_*'))) == 3
+    assert len(list(users_dir.glob('auto_backup_Anja_*'))) == 4
 
     # Check that the directory was created
     assert (users_dir / username / USERDB_NAME).exists()
