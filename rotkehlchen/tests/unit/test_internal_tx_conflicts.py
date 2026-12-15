@@ -108,7 +108,10 @@ def test_repull_internal_tx_conflicts_batch_limit(database) -> None:
             entries,
         )
 
-    with patch(
+    with (
+        patch('rotkehlchen.tasks.internal_tx_conflicts.REPULL_LAUNCH_STAGGER_SECONDS', 0),
+        patch('rotkehlchen.tasks.internal_tx_conflicts.REPULL_BETWEEN_BATCH_DELAY_SECONDS', 0),
+        patch(
             'rotkehlchen.tasks.internal_tx_conflicts._repull_single_conflict',
             side_effect=lambda **kwargs: _RepullResult(
                 chain_id=kwargs['chain_id'],
@@ -116,7 +119,8 @@ def test_repull_internal_tx_conflicts_batch_limit(database) -> None:
                 needs_decode=False,
                 error=None,
             ),
-    ) as repull_mock:
+        ) as repull_mock,
+    ):
         repull_internal_tx_conflicts(
             database=database,
             chains_aggregator=cast('ChainsAggregator', object()),  # not used by the patched call
