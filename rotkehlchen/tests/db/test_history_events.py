@@ -2468,6 +2468,140 @@ def test_get_counterparties_at_location_scopes_by_location_and_entry_type(
             location=LOCATION_BASE,
             entry_types=(HistoryBaseEntryType.EVM_EVENT,),
         ) == set()
+        assert DBHistoryEvents.get_counterparties_at_location(
+            cursor=cursor,
+            location=LOCATION_ETHEREUM,
+            entry_types=(),
+        ) == set()
+
+
+def test_get_counterparties_at_location_edge_cases_and_plan(database: DBHandler) -> None:
+    """Verify empty-location short-circuit, small-location index plan, and large-location
+    loose index skip-scan plan plus NULL-only/cross-chain edge cases."""
+    executed_queries: list[tuple[str, tuple]] = []
+
+    class _RecordingCursor:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params=()):
+            executed_queries.append((sql, tuple(params)))
+            return self._inner.execute(sql, params)
+
+    # 1. Empty location short-circuits after the single covering-index probe
+    with database.conn.read_ctx() as cursor:
+        assert DBHistoryEvents.get_counterparties_at_location(
+            cursor=_RecordingCursor(cursor),  # type: ignore[arg-type]
+            location=LOCATION_ETHEREUM,
+            entry_types=(HistoryBaseEntryType.EVM_EVENT,),
+        ) == set()
+
+    assert len(executed_queries) == 1
+    probe_sql, probe_params = executed_queries[0]
+    with database.conn.read_ctx() as cursor:
+        probe_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {probe_sql}', probe_params)
+        ]
+    assert any(
+        'USING COVERING INDEX idx_history_events_location' in line for line in probe_plan
+    ), probe_plan
+
+    # 2. Only NULL counterparties (both small-location and large-location skip-scan paths)
+    db_events = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        db_events.add_history_events(
+            write_cursor=write_cursor,
+            history=[make_ethereum_event(index=1, counterparty=None)],
+        )
+    with database.conn.read_ctx() as cursor:
+        assert DBHistoryEvents.get_counterparties_at_location(
+            cursor=cursor,
+            location=LOCATION_ETHEREUM,
+            entry_types=(HistoryBaseEntryType.EVM_EVENT,),
+        ) == set()
+        with patch('rotkehlchen.db.history_events._COUNTERPARTY_SKIP_SCAN_LOCATION_THRESHOLD', 0):
+            assert DBHistoryEvents.get_counterparties_at_location(
+                cursor=cursor,
+                location=LOCATION_ETHEREUM,
+                entry_types=(HistoryBaseEntryType.EVM_EVENT,),
+            ) == set()
+
+    # 3. Populate events on Ethereum and Optimism; Base stays empty
+    with database.user_write() as write_cursor:
+        db_events.add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                make_ethereum_event(index=2, counterparty=CPT_ONEINCH_V6),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2),
+                    location=LOCATION_OPTIMISM,
+                    event_type=HistoryEventType.TRADE,
+                    event_subtype=HistoryEventSubType.SPEND,
+                    asset=A_ETH,
+                    amount=ONE,
+                    counterparty=CPT_AAVE_V3,
+                ),
+            ],
+        )
+
+    # Empty chain (Base) still short-circuits even when other chains have counterparties
+    executed_queries.clear()
+    with database.conn.read_ctx() as cursor:
+        assert DBHistoryEvents.get_counterparties_at_location(
+            cursor=_RecordingCursor(cursor),  # type: ignore[arg-type]
+            location=LOCATION_BASE,
+            entry_types=(HistoryBaseEntryType.EVM_EVENT,),
+        ) == set()
+    assert len(executed_queries) == 1
+
+    # Small chain (<= threshold): uses idx_history_events_location, not entry_type index
+    executed_queries.clear()
+    with database.conn.read_ctx() as cursor:
+        assert DBHistoryEvents.get_counterparties_at_location(
+            cursor=_RecordingCursor(cursor),  # type: ignore[arg-type]
+            location=LOCATION_ETHEREUM,
+            entry_types=(HistoryBaseEntryType.EVM_EVENT,),
+        ) == {CPT_ONEINCH_V6}
+    assert len(executed_queries) == 2
+    small_sql, small_params = executed_queries[1]
+    with database.conn.read_ctx() as cursor:
+        small_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {small_sql}', small_params)
+        ]
+    assert any(
+        'USING INDEX idx_history_events_location' in line for line in small_plan
+    ), small_plan
+    assert not any('idx_history_events_entry_type' in line for line in small_plan), small_plan
+
+    # Large chain (> threshold): uses WITH RECURSIVE loose index skip-scan
+    executed_queries.clear()
+    with (
+        patch('rotkehlchen.db.history_events._COUNTERPARTY_SKIP_SCAN_LOCATION_THRESHOLD', 1),
+        database.conn.read_ctx() as cursor,
+    ):
+        assert DBHistoryEvents.get_counterparties_at_location(
+            cursor=_RecordingCursor(cursor),  # type: ignore[arg-type]
+            location=LOCATION_ETHEREUM,
+            entry_types=(HistoryBaseEntryType.EVM_EVENT,),
+        ) == {CPT_ONEINCH_V6}
+        assert DBHistoryEvents.get_counterparties_at_location(
+            cursor=cursor,
+            location=LOCATION_OPTIMISM,
+            entry_types=(HistoryBaseEntryType.EVM_EVENT,),
+        ) == {CPT_AAVE_V3}
+    assert len(executed_queries) == 2
+    skip_sql, skip_params = executed_queries[1]
+    with database.conn.read_ctx() as cursor:
+        skip_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {skip_sql}', skip_params)
+        ]
+    assert any(
+        'USING COVERING INDEX idx_chain_events_info_counterparty' in line for line in skip_plan
+    ), skip_plan
+    assert not any('TEMP B-TREE FOR DISTINCT' in line for line in skip_plan), skip_plan
+    assert not any('history_events USING' in line for line in skip_plan), skip_plan
 
 
 @pytest.mark.parametrize('purge_all', [False, True])
