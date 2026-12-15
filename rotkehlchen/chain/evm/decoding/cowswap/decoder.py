@@ -201,36 +201,75 @@ class CowswapCommonDecoder(EvmDecoderInterface, abc.ABC):
 
         return trades
 
-    @staticmethod
-    def _find_matching_transfer_event(
-            primary_candidates: list[EvmEvent] | None,
-            secondary_candidates: list[EvmEvent] | None,
-            preferred_account: ChecksumEvmAddress | None,
-            consumed_event_ids: set[int],
-            *,
-            require_account_match: bool = False,
-    ) -> EvmEvent | None:
-        """Return the first unconsumed settlement event matching the swap leg.
+    def _settlement_transfers(
+            self,
+            events: list[EvmEvent],
+    ) -> dict[tuple[EventDirection, Asset, FVal], list[EvmEvent]]:
+        """Index transfers in log order, including pool withdrawals claimed by Curve.
 
-        Prefers an event belonging to `preferred_account` across primary then secondary
-        candidates, breaking ties by log order. When `require_account_match` is False,
-        falls back to the first unconsumed event in log order (for native-flow orders or
-        custom receivers).
+        Use the same Monerium mapping as _find_trades even for pre-migration transfers.
         """
-        candidate_lists = (primary_candidates or (), secondary_candidates or ())
-        if preferred_account is not None:
-            for candidates in candidate_lists:
-                for event in candidates:
-                    if id(event) not in consumed_event_ids and event.location_label == preferred_account:  # noqa: E501
-                        return event
-            if require_account_match:
-                return None
+        transfers: dict[tuple[EventDirection, Asset, FVal], list[EvmEvent]] = defaultdict(list)
+        for event in events:
+            if (
+                event.address != self.settlement_address or
+                event.location_label is None or
+                event.event_subtype == HistoryEventSubType.FEE or
+                not self.base.is_tracked(string_to_evm_address(event.location_label))
+            ):
+                continue
 
-        for candidates in candidate_lists:
-            for event in candidates:
-                if id(event) not in consumed_event_ids:
-                    return event
-        return None
+            if (direction := event.maybe_get_direction(for_movement_matching=True)) in (
+                EventDirection.IN, EventDirection.OUT,
+            ):
+                asset = self.base.exceptions_mappings.get(event.asset.identifier, event.asset)
+                transfers[direction, asset, event.amount].append(event)
+
+        return transfers
+
+    def _match_transfers(
+            self,
+            swaps: list[CowswapSwapData],
+            events: list[EvmEvent],
+    ) -> dict[int, tuple[EvmEvent | None, EvmEvent]]:
+        """Reserve owner matches before custom receivers, then give EthFlow the leftovers.
+
+        An EthFlow order has no tracked owner or spend to prove whose receipt it is.
+        Remove transfers only once both required legs are available.
+        """
+        transfers = self._settlement_transfers(events)
+        matches: dict[int, tuple[EvmEvent | None, EvmEvent]] = {}
+        for exact_owner in (True, False):
+            for idx, swap in enumerate(swaps):
+                if idx in matches or swap.owner is None:
+                    continue
+
+                receipts = transfers[EventDirection.IN, swap.to_asset, swap.to_amount]
+                receive = next((
+                    e for e in receipts if not exact_owner or e.location_label == swap.owner
+                ), None)
+                if receive is None:
+                    continue
+
+                total = swap.from_amount + swap.fee_amount
+                spends = transfers[EventDirection.OUT, swap.from_asset, total]
+                spend = next((e for e in spends if e.location_label == swap.owner), None)
+                if spend is None:
+                    if not exact_owner:
+                        log.error('Missing CoW Swap spend for order %s', swap.order_uid)
+                    continue
+
+                spends.remove(spend)
+                receipts.remove(receive)
+                matches[idx] = spend, receive
+
+        for idx, swap in enumerate(swaps):
+            if swap.owner is None and swap.from_asset == self.node_inquirer.native_token and (
+                receipts := transfers[EventDirection.IN, swap.to_asset, swap.to_amount]
+            ):
+                matches[idx] = None, receipts.pop(0)
+
+        return matches
 
     def _detect_relevant_trades(
             self,
@@ -238,112 +277,27 @@ class CowswapCommonDecoder(EvmDecoderInterface, abc.ABC):
             all_swap_data: list[CowswapSwapData],
             decoded_events: list[EvmEvent],
     ) -> list[tuple[EvmEvent, EvmEvent, EvmEvent | None, CowswapSwapData]]:
-        """
-        This function does the following
-        1. Detect trades that are relevant to the tracked accounts.
-        2. For each trade, find the corresponding spend event and receive event. For swaps where
-        native asset is spent creates a new native asset spend event.
-        3. Create a fee event, using either the onchain fee data, or by querying the cowswap API.
-
-        Each relevant trade has an optional spend event (since sometimes native asset is spent,
-        and in these cases there is no spend event) and a mandatory receive event, so to detect
-        relevant trades we check which trades have a decoded native_asset/token receive event.
-
-        Returns a list of pairs (spend_event, receive_event, fee_event, swap_data)
-        which represent the relevant trades.
-        """
-        related_transfer_events: dict[tuple[EventDirection, str, FVal], list[EvmEvent]] = defaultdict(list)  # noqa: E501
-        # Secondary index for events at the settlement that were already claimed by
-        # other decoders (e.g. Curve marking a native receive as a pool withdrawal).
-        # Keyed by (symbol, amount) only, without direction.
-        settlement_events_by_asset: dict[tuple[str, FVal], list[EvmEvent]] = defaultdict(list)
-        for event in decoded_events:
-            if event.address != self.settlement_address:
-                continue
-
-            if (
-                    event.event_type in (HistoryEventType.SPEND, HistoryEventType.RECEIVE) or
-                    (event.event_type == HistoryEventType.TRADE and event.event_subtype in (HistoryEventSubType.SPEND, HistoryEventSubType.RECEIVE))  # noqa: E501
-            ):
-                direction = event.maybe_get_direction()
-                if direction is None:
-                    log.error(f'Could not find direction of event {event}. Should never happen')
-                    continue
-
-                # use symbols due to Monerium and its different versions
-                related_transfer_events[direction, event.asset.resolve_to_asset_with_symbol().symbol, event.amount].append(event)  # noqa: E501
-            elif event.location_label is not None and self.base.is_tracked(string_to_evm_address(event.location_label)):  # noqa: E501
-                settlement_events_by_asset[event.asset.resolve_to_asset_with_symbol().symbol, event.amount].append(event)  # noqa: E501
-
-        consumed_event_ids: set[int] = set()
-        matched_legs: dict[int, tuple[EvmEvent, EvmEvent]] = {}
-        # Pass 1: match trades whose receive event belongs to the trade owner (and eth-flow trades
-        # where owner is None). Pass 2: fallback for trades with a custom tracked receiver so they
-        # cannot steal another tracked owner's receive event of the same amount.
-        for require_receive_owner in (True, False):
-            for idx, swap_data in enumerate(all_swap_data):
-                if idx in matched_legs:
-                    continue
-                if not require_receive_owner and swap_data.owner is None:
-                    continue
-
-                to_symbol = swap_data.to_asset.resolve_to_asset_with_symbol().symbol
-                receive_event = self._find_matching_transfer_event(
-                    primary_candidates=related_transfer_events.get((EventDirection.IN, to_symbol, swap_data.to_amount)),  # noqa: E501
-                    secondary_candidates=settlement_events_by_asset.get((to_symbol, swap_data.to_amount)),  # noqa: E501
-                    preferred_account=swap_data.owner,
-                    consumed_event_ids=consumed_event_ids,
-                    require_account_match=require_receive_owner,
-                )
-                if receive_event is None:
-                    continue
-
-                if swap_data.from_asset != self.node_inquirer.native_token:
-                    # If a token is spent, there has to be an event for that.
-                    from_symbol = swap_data.from_asset.resolve_to_asset_with_symbol().symbol
-                    total_from_amount = swap_data.from_amount + swap_data.fee_amount
-                    spend_event = self._find_matching_transfer_event(
-                        primary_candidates=related_transfer_events.get((EventDirection.OUT, from_symbol, total_from_amount)),  # noqa: E501
-                        secondary_candidates=settlement_events_by_asset.get((from_symbol, total_from_amount)),  # noqa: E501
-                        preferred_account=swap_data.owner,
-                        consumed_event_ids=consumed_event_ids,
-                        require_account_match=swap_data.owner is not None,
-                    )
-                    if spend_event is None:
-                        if not require_receive_owner:
-                            log.error(
-                                'Could not find a spend event of %s %s in a %s cowswap transaction %s',  # noqa: E501
-                                swap_data.from_amount,
-                                swap_data.from_asset,
-                                self.node_inquirer.chain_name,
-                                transaction.tx_hash,
-                            )
-                        continue
-                    consumed_event_ids.add(id(spend_event))
-                else:
-                    # If native asset is spent, then there will not be a decoded transfer. Thus we create it.  # noqa: E501
-                    spend_event = self.base.make_event_next_index(
-                        tx_ref=transaction.tx_hash,
-                        timestamp=transaction.timestamp,
-                        event_type=HistoryEventType.SPEND,  # Is customized later
-                        event_subtype=HistoryEventSubType.NONE,
-                        asset=swap_data.from_asset,
-                        amount=swap_data.from_amount,
-                        location_label=receive_event.location_label,
-                        notes=None,  # Is set later
-                        counterparty=CPT_COWSWAP,
-                        address=transaction.to_address,
-                    )
-                    decoded_events.append(spend_event)
-
-                consumed_event_ids.add(id(receive_event))
-                matched_legs[idx] = (spend_event, receive_event)
-
+        """Emit matched trades in settlement order, adding native spends and fees as needed."""
+        matches = self._match_transfers(all_swap_data, decoded_events)
         trades_events: list[tuple[EvmEvent, EvmEvent, EvmEvent | None, CowswapSwapData]] = []
         for idx, swap_data in enumerate(all_swap_data):
-            if (legs := matched_legs.get(idx)) is None:
+            if (legs := matches.get(idx)) is None:
                 continue
             spend_event, receive_event = legs
+            if spend_event is None:
+                spend_event = self.base.make_event_next_index(
+                    tx_ref=transaction.tx_hash,
+                    timestamp=transaction.timestamp,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=swap_data.from_asset,
+                    amount=swap_data.from_amount,
+                    location_label=receive_event.location_label,
+                    notes=None,
+                    counterparty=CPT_COWSWAP,
+                    address=transaction.to_address,
+                )
+                decoded_events.append(spend_event)
 
             if swap_data.fee_amount == ZERO:
                 try:

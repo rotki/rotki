@@ -1,13 +1,18 @@
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
 
 import pytest
 
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.airdrops import AIRDROP_IDENTIFIER_KEY
+from rotkehlchen.chain.ethereum.modules.cowswap.decoder import CowswapDecoder
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
-from rotkehlchen.chain.evm.decoding.cowswap.decoder import GPV2_SETTLEMENT_ADDRESS
+from rotkehlchen.chain.evm.decoding.cowswap.decoder import (
+    GPV2_SETTLEMENT_ADDRESS,
+    CowswapSwapData,
+)
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.types import WeightedNode, string_to_evm_address
 from rotkehlchen.constants.assets import (
@@ -37,7 +42,13 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.unit.test_binance_sc_inquirer import ONE_RPC_BINANCE_SC_NODE
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.types import ChecksumEvmAddress, TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.tests.utils.factories import make_ethereum_event, make_ethereum_transaction
+from rotkehlchen.types import (
+    ChecksumEvmAddress,
+    SupportedBlockchain,
+    TimestampMS,
+    deserialize_evm_tx_hash,
+)
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.binance_sc.node_inquirer import BinanceSCInquirer
@@ -1519,88 +1530,54 @@ def test_equal_spends_same_owner(ethereum_inquirer, ethereum_accounts):
         evm_inquirer=ethereum_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash('0x838fea0f5979d37dd71aed4333f3d54468990b0b4ba67ffbe950611c4a5dd60a')),  # noqa: E501
     )
-    user_address = ethereum_accounts[0]
+    owner = ethereum_accounts[0]
     spend_amount, receive_amount, fee_amount = FVal('249993.127908'), FVal('249896.192298'), FVal('6.872092')  # noqa: E501
     assert sum(
         (e.amount for e in events if e.event_subtype in (HistoryEventSubType.SPEND, HistoryEventSubType.FEE)),  # noqa: E501
         FVal(0),
     ) == FVal('500000')
-    assert all(e.location_label == user_address for e in events)
-    assert events == [
-        EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=88,
-            timestamp=(timestamp := TimestampMS(1731757319000)),
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.SPEND,
-            asset=A_USDC,
-            amount=spend_amount,
-            location_label=user_address,
-            notes=f'Swap {spend_amount} USDC in a cowswap market order',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=89,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.RECEIVE,
-            asset=A_USDT,
-            amount=receive_amount,
-            location_label=user_address,
-            notes=f'Receive {receive_amount} USDT as the result of a cowswap market order',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=90,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.FEE,
-            asset=A_USDC,
-            amount=fee_amount,
-            location_label=user_address,
-            notes=f'Spend {fee_amount} USDC as a cowswap fee',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=91,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.SPEND,
-            asset=A_USDC,
-            amount=spend_amount,
-            location_label=user_address,
-            notes=f'Swap {spend_amount} USDC in a cowswap market order',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=92,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.RECEIVE,
-            asset=A_USDT,
-            amount=receive_amount,
-            location_label=user_address,
-            notes=f'Receive {receive_amount} USDT as the result of a cowswap market order',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=93,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.FEE,
-            asset=A_USDC,
-            amount=fee_amount,
-            location_label=user_address,
-            notes=f'Spend {fee_amount} USDC as a cowswap fee',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ),
-    ]
+    expected = []
+    for start in (88, 91):
+        expected.extend([
+            EvmSwapEvent(
+                tx_ref=tx_hash,
+                sequence_index=start,
+                timestamp=(timestamp := TimestampMS(1731757319000)),
+                location=LOCATION_ETHEREUM,
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_USDC,
+                amount=spend_amount,
+                location_label=owner,
+                notes=f'Swap {spend_amount} USDC in a cowswap market order',
+                counterparty=CPT_COWSWAP,
+                address=GPV2_SETTLEMENT_ADDRESS,
+            ), EvmSwapEvent(
+                tx_ref=tx_hash,
+                sequence_index=start + 1,
+                timestamp=timestamp,
+                location=LOCATION_ETHEREUM,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=A_USDT,
+                amount=receive_amount,
+                location_label=owner,
+                notes=f'Receive {receive_amount} USDT as the result of a cowswap market order',
+                counterparty=CPT_COWSWAP,
+                address=GPV2_SETTLEMENT_ADDRESS,
+            ), EvmSwapEvent(
+                tx_ref=tx_hash,
+                sequence_index=start + 2,
+                timestamp=timestamp,
+                location=LOCATION_ETHEREUM,
+                event_subtype=HistoryEventSubType.FEE,
+                asset=A_USDC,
+                amount=fee_amount,
+                location_label=owner,
+                notes=f'Spend {fee_amount} USDC as a cowswap fee',
+                counterparty=CPT_COWSWAP,
+                address=GPV2_SETTLEMENT_ADDRESS,
+            ),
+        ])
+    assert events == expected
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
@@ -1618,82 +1595,85 @@ def test_equal_trades_different_tracked_owners(ethereum_inquirer, ethereum_accou
         evm_inquirer=ethereum_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash('0x8a38c607d7961110712a498b29d08921a6274bae02628dd966001106fed7362c')),  # noqa: E501
     )
-    owner1, owner2 = ethereum_accounts
     tqqq = Asset('eip155:1/erc20:0xa45cd7ac9865b9539166ebaf2aBc362Df4736580')
     spend_amount, receive_amount, fee_amount = FVal('2997.955758'), FVal('43.490924675680358324'), FVal('2.044242')  # noqa: E501
-    assert all(e.location_label in (owner1, owner2) for e in events)
-    assert events == [
-        EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=103,
-            timestamp=(timestamp := TimestampMS(1792173719000)),
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.SPEND,
-            asset=A_USDT,
-            amount=spend_amount,
-            location_label=owner1,
-            notes=f'Swap {spend_amount} USDT in a cowswap limit order',
-            counterparty=CPT_COWSWAP,
+    expected = []
+    for i, owner in enumerate(ethereum_accounts):
+        start = 103 + 3 * i
+        expected.extend([
+            EvmSwapEvent(
+                tx_ref=tx_hash,
+                sequence_index=start,
+                timestamp=(timestamp := TimestampMS(1792173719000)),
+                location=LOCATION_ETHEREUM,
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_USDT,
+                amount=spend_amount,
+                location_label=owner,
+                notes=f'Swap {spend_amount} USDT in a cowswap limit order',
+                counterparty=CPT_COWSWAP,
+                address=GPV2_SETTLEMENT_ADDRESS,
+            ), EvmSwapEvent(
+                tx_ref=tx_hash,
+                sequence_index=start + 1,
+                timestamp=timestamp,
+                location=LOCATION_ETHEREUM,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                asset=tqqq,
+                amount=receive_amount,
+                location_label=owner,
+                notes=f'Receive {receive_amount} TQQQon as the result of a cowswap limit order',
+                counterparty=CPT_COWSWAP,
+                address=GPV2_SETTLEMENT_ADDRESS,
+            ), EvmSwapEvent(
+                tx_ref=tx_hash,
+                sequence_index=start + 2,
+                timestamp=timestamp,
+                location=LOCATION_ETHEREUM,
+                event_subtype=HistoryEventSubType.FEE,
+                asset=A_USDT,
+                amount=fee_amount,
+                location_label=owner,
+                notes=f'Spend {fee_amount} USDT as a cowswap fee',
+                counterparty=CPT_COWSWAP,
+                address=GPV2_SETTLEMENT_ADDRESS,
+            ),
+        ])
+    assert events == expected
+
+
+@pytest.mark.parametrize('flow_first', [False, True])
+def test_ethflow_cannot_claim_tracked_order_receipt(flow_first: bool) -> None:
+    """Only the tracked token order has a corresponding spend in this settlement."""
+    tx = make_ethereum_transaction()
+    decoder = CowswapDecoder(
+        ethereum_inquirer=MagicMock(native_token=A_ETH, blockchain=SupportedBlockchain.ETHEREUM),
+        base_tools=MagicMock(exceptions_mappings={}),
+        msg_aggregator=MagicMock(),
+    )
+    spend, receive = events = [
+        make_ethereum_event(
+            index=idx,
+            tx_ref=tx.tx_hash,
+            location_label=tx.from_address,
             address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=104,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.RECEIVE,
-            asset=tqqq,
-            amount=receive_amount,
-            location_label=owner1,
-            notes=f'Receive {receive_amount} TQQQon as the result of a cowswap limit order',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=105,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.FEE,
-            asset=A_USDT,
-            amount=fee_amount,
-            location_label=owner1,
-            notes=f'Spend {fee_amount} USDT as a cowswap fee',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=106,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.SPEND,
-            asset=A_USDT,
-            amount=spend_amount,
-            location_label=owner2,
-            notes=f'Swap {spend_amount} USDT in a cowswap limit order',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=107,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.RECEIVE,
-            asset=tqqq,
-            amount=receive_amount,
-            location_label=owner2,
-            notes=f'Receive {receive_amount} TQQQon as the result of a cowswap limit order',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ), EvmSwapEvent(
-            tx_ref=tx_hash,
-            sequence_index=108,
-            timestamp=timestamp,
-            location=LOCATION_ETHEREUM,
-            event_subtype=HistoryEventSubType.FEE,
-            asset=A_USDT,
-            amount=fee_amount,
-            location_label=owner2,
-            notes=f'Spend {fee_amount} USDT as a cowswap fee',
-            counterparty=CPT_COWSWAP,
-            address=GPV2_SETTLEMENT_ADDRESS,
-        ),
+            asset=asset,
+            event_type=event_type,
+        ) for idx, (asset, event_type) in enumerate((
+            (A_USDC, HistoryEventType.SPEND), (A_USDT, HistoryEventType.RECEIVE),
+        ))
     ]
+    token = CowswapSwapData(
+        A_USDC, FVal('0.99'), A_USDT, ONE, FVal('0.01'), 'token', owner=tx.from_address,
+    )
+    flow = CowswapSwapData(A_ETH, FVal('0.001'), A_USDT, ONE, FVal('0.0001'), 'flow')
+    trades = decoder._detect_relevant_trades(
+        transaction=tx,
+        all_swap_data=[flow, token] if flow_first else [token, flow],
+        decoded_events=events,
+    )
+    assert len(trades) == 1
+    assert trades[0][0] is spend
+    assert trades[0][1] is receive
+    assert trades[0][3] is token
+    assert len(events) == 3  # only the fee was added
