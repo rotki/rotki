@@ -53,6 +53,7 @@ from rotkehlchen.utils.data_structures import LRUCacheWithRemove
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
@@ -1567,3 +1568,42 @@ def test_total_changes_caches_bypassed_in_pooled_snapshot(database: DBHandler) -
             query_filter=HistoryEventFilterQuery.make(),
         ) == (2, 2)
         assert events_db._get_history_events_timestamp_bounds(cursor=cursor) == (1_000, 2_000)
+
+
+def test_export_prefetches_assets_per_window(
+        rotkehlchen_instance: Rotkehlchen,
+        tmp_path: Path,
+) -> None:
+    """The CSV export prefetches assets per window of events, so an export with more
+    distinct assets than assets_cache holds still serializes every event from the cache."""
+    db = rotkehlchen_instance.data.db
+    with db.user_write() as write_cursor:
+        DBHistoryEvents(db).add_history_events(write_cursor=write_cursor, history=[
+            make_ethereum_event(index=idx, asset=asset, timestamp=TimestampMS(1710000000000 + idx))
+            for idx, asset in enumerate((A_DAI, A_USDT, A_BAT, A_BTC))
+        ])
+
+    AssetResolver.clean_memory_cache()
+    event_asset_ids = {A_DAI.identifier, A_USDT.identifier, A_BAT.identifier, A_BTC.identifier}
+    with (
+        patch('rotkehlchen.api.services.history.EXPORT_ASSET_PREFETCH_WINDOW', 2),
+        patch.object(AssetResolver.assets_cache, 'maxsize', 2),
+        patch('rotkehlchen.api.services.history.PriceHistorian.query_multiple_prices', return_value={}),  # noqa: E501
+        patch.object(
+            GlobalDBHandler,
+            'resolve_asset',
+            wraps=GlobalDBHandler.resolve_asset,
+        ) as spy_single,
+    ):
+        result = HistoryService(rotkehlchen_instance).export_history_events(
+            filter_query=HistoryEventFilterQuery.make(),
+            directory_path=tmp_path,
+            match_exact_events=True,
+        )
+
+    assert result.result is True
+    assert len(list(tmp_path.glob('*.csv'))) == 1
+    assert [
+        identifier for call in spy_single.call_args_list
+        if (identifier := call.kwargs.get('identifier')) in event_asset_ids
+    ] == []
