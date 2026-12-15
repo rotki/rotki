@@ -93,17 +93,26 @@ describe('useDataIssues', () => {
     expect(listIssues).toHaveBeenCalledWith({ limit: 10, offset: 0 });
   });
 
-  it('should scale unix-second period bounds to milliseconds before calling listIssues', async () => {
+  it('should forward unix-second period bounds unchanged to listIssues without scaling to milliseconds', async () => {
     listIssues.mockResolvedValue({ ok: true, value: { data: [], found: 0, limit: 10, total: 0 } });
     const { fetchData } = useDataIssues();
 
-    await fetchData({ fromTimestamp: 1700000000, limit: 10, offset: 0, toTimestamp: 1700086400 });
+    await fetchData({ fromTimestamp: 1672531200, limit: 10, offset: 0, toTimestamp: 1704067199 });
 
-    expect(listIssues).toHaveBeenCalledWith({
-      fromTimestamp: 1700000000000,
+    expect(listIssues).toHaveBeenLastCalledWith({
+      fromTimestamp: 1672531200,
       limit: 10,
       offset: 0,
-      toTimestamp: 1700086400999,
+      toTimestamp: 1704067199,
+    });
+
+    await fetchData({ kind: IssueKind.MISSING_PRICE, limit: 10, offset: 0, toTimestamp: 1704067199 });
+
+    expect(listIssues).toHaveBeenLastCalledWith({
+      kind: IssueKind.MISSING_PRICE,
+      limit: 10,
+      offset: 0,
+      toTimestamp: 1704067199,
     });
   });
 

@@ -711,12 +711,13 @@ def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
         rotkehlchen_api_server: APIServer,
 ) -> None:
     """`from_timestamp`/`to_timestamp` (Unix seconds) filter `data_issues.ts_start`/`ts_end` (ms)
-    using interval overlap (`ts_end >= from_ts * 1000` and `ts_start <= to_ts * 1000`)."""
+    using interval overlap (`ts_end >= from_ts * 1000` and `ts_start < (to_ts + 1) * 1000`),
+    including events up to +999 ms inside `to_timestamp` and excluding the next second."""
     jan_1_2025 = 1_735_689_600  # 2025-01-01T00:00:00Z
     dec_31_2025 = 1_767_225_599  # 2025-12-31T23:59:59Z
 
     # Strictly before 2025
-    _write_issue(
+    before_id = _write_issue(
         rotkehlchen_api_server,
         event_identifier=10,
         asset='BTC',
@@ -739,18 +740,40 @@ def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
         ts_start=(jan_1_2025 + 86_400) * 1000,
         ts_end=(jan_1_2025 + 86_400) * 1000,
     )
-    # Strictly after 2025
-    _write_issue(
+    # Final millisecond of 2025 (2025-12-31T23:59:59.999Z) -> included
+    final_ms_id = _write_issue(
         rotkehlchen_api_server,
         event_identifier=13,
+        asset='LINK',
+        ts_start=dec_31_2025 * 1000 + 999,
+        ts_end=dec_31_2025 * 1000 + 999,
+    )
+    # First millisecond of 2026 (2026-01-01T00:00:00.000Z) -> excluded
+    _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=14,
         asset='USDC',
-        ts_start=(dec_31_2025 + 100) * 1000,
-        ts_end=(dec_31_2025 + 200) * 1000,
+        ts_start=(dec_31_2025 + 1) * 1000,
+        ts_end=(dec_31_2025 + 1) * 1000,
     )
 
+    # Two-sided filter in Unix seconds
     result = assert_proper_sync_response_with_result(requests.get(
         api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
         params={'from_timestamp': jan_1_2025, 'to_timestamp': dec_31_2025},
     ))
-    assert result['entries_found'] == 2
-    assert [entry['id'] for entry in result['entries']] == [inside_id, spanning_id]
+    assert result['entries_found'] == 3
+    assert [entry['id'] for entry in result['entries']] == [final_ms_id, inside_id, spanning_id]
+
+    # End-only filter (matches PnL cutoff links): includes older issues and +999 ms, excludes 2026
+    end_only = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={'to_timestamp': dec_31_2025},
+    ))
+    assert end_only['entries_found'] == 4
+    assert [entry['id'] for entry in end_only['entries']] == [
+        final_ms_id,
+        inside_id,
+        spanning_id,
+        before_id,
+    ]

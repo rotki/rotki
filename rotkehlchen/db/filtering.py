@@ -2699,6 +2699,7 @@ class DataIssuesFilterQuery(DBFilterQuery):
                 to_ts=to_ts,
                 scaling_factor=FVal(1000),  # ts_start is stored in MS
                 timestamp_field='ts_start',
+                inclusive_end_second=True,
             ))
 
         filter_query.filters = filters

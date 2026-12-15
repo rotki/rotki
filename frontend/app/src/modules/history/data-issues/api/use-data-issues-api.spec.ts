@@ -51,6 +51,34 @@ describe('useDataIssuesApi request shape', () => {
     expect(sent?.has('ascending')).toBe(false);
   });
 
+  it('should forward unix-second timestamp bounds on the wire for two-sided and end-only queries', async () => {
+    const capturedQueries: URLSearchParams[] = [];
+    server.use(http.get(LIST_URL, ({ request }) => {
+      capturedQueries.push(new URL(request.url).searchParams);
+      return HttpResponse.json({ message: '', result: { entries: [], entriesFound: 0, entriesLimit: -1 } });
+    }));
+
+    await useDataIssuesApi().listIssues({
+      fromTimestamp: 1672531200,
+      limit: 10,
+      offset: 0,
+      toTimestamp: 1704067199,
+    });
+    await useDataIssuesApi().listIssues({
+      kind: 'missing_price',
+      limit: 10,
+      offset: 0,
+      toTimestamp: 1704067199,
+    });
+
+    expect(capturedQueries).toHaveLength(2);
+    expect(capturedQueries[0]?.get('from_timestamp')).toBe('1672531200');
+    expect(capturedQueries[0]?.get('to_timestamp')).toBe('1704067199');
+    expect(capturedQueries[1]?.get('from_timestamp')).toBeNull();
+    expect(capturedQueries[1]?.get('to_timestamp')).toBe('1704067199');
+    expect(capturedQueries[1]?.get('kind')).toBe('missing_price');
+  });
+
   it('should forward manual_only query parameter when filtering confirmed issues', async () => {
     let sent: URLSearchParams | undefined;
     server.use(http.get(LIST_URL, ({ request }) => {
