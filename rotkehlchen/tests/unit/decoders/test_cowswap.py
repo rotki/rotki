@@ -1507,3 +1507,193 @@ def test_identical_trade_of_untracked_owner(ethereum_inquirer, ethereum_accounts
         counterparty=CPT_COWSWAP,
         address=GPV2_SETTLEMENT_ADDRESS,
     )]
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('ethereum_accounts', [['0x6f08f6234126A288E612796CbeA6Ab39aC8d31bE']])
+def test_equal_spends_same_owner(ethereum_inquirer, ethereum_accounts):
+    """A single settlement with two equal spends from the same tracked owner must consume each
+    transfer once and produce two complete swaps with attributed fees and no orphan/unlabeled fee.
+    """
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=ethereum_inquirer,
+        tx_hash=(tx_hash := deserialize_evm_tx_hash('0x838fea0f5979d37dd71aed4333f3d54468990b0b4ba67ffbe950611c4a5dd60a')),  # noqa: E501
+    )
+    user_address = ethereum_accounts[0]
+    spend_amount, receive_amount, fee_amount = FVal('249993.127908'), FVal('249896.192298'), FVal('6.872092')  # noqa: E501
+    assert sum(
+        (e.amount for e in events if e.event_subtype in (HistoryEventSubType.SPEND, HistoryEventSubType.FEE)),  # noqa: E501
+        FVal(0),
+    ) == FVal('500000')
+    assert all(e.location_label == user_address for e in events)
+    assert events == [
+        EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=88,
+            timestamp=(timestamp := TimestampMS(1731757319000)),
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.SPEND,
+            asset=A_USDC,
+            amount=spend_amount,
+            location_label=user_address,
+            notes=f'Swap {spend_amount} USDC in a cowswap market order',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=89,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            asset=A_USDT,
+            amount=receive_amount,
+            location_label=user_address,
+            notes=f'Receive {receive_amount} USDT as the result of a cowswap market order',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=90,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_USDC,
+            amount=fee_amount,
+            location_label=user_address,
+            notes=f'Spend {fee_amount} USDC as a cowswap fee',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=91,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.SPEND,
+            asset=A_USDC,
+            amount=spend_amount,
+            location_label=user_address,
+            notes=f'Swap {spend_amount} USDC in a cowswap market order',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=92,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            asset=A_USDT,
+            amount=receive_amount,
+            location_label=user_address,
+            notes=f'Receive {receive_amount} USDT as the result of a cowswap market order',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=93,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_USDC,
+            amount=fee_amount,
+            location_label=user_address,
+            notes=f'Spend {fee_amount} USDC as a cowswap fee',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ),
+    ]
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize(
+    'ethereum_accounts',
+    [[
+        '0x52D447d4a8fB9c81d28Ea4Ee583Dff0b81f7b0Bb',
+        '0x006a3aD7251db5D12992B62cce26252ac58492Dd',
+    ]],
+)
+def test_equal_trades_different_tracked_owners(ethereum_inquirer, ethereum_accounts):
+    """Equal-amount trades by two different tracked owners in the same settlement must each
+    consume their own owner's transfers and attribute fees to the matching owner."""
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=ethereum_inquirer,
+        tx_hash=(tx_hash := deserialize_evm_tx_hash('0x8a38c607d7961110712a498b29d08921a6274bae02628dd966001106fed7362c')),  # noqa: E501
+    )
+    owner1, owner2 = ethereum_accounts
+    tqqq = Asset('eip155:1/erc20:0xa45cd7ac9865b9539166ebaf2aBc362Df4736580')
+    spend_amount, receive_amount, fee_amount = FVal('2997.955758'), FVal('43.490924675680358324'), FVal('2.044242')  # noqa: E501
+    assert all(e.location_label in (owner1, owner2) for e in events)
+    assert events == [
+        EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=103,
+            timestamp=(timestamp := TimestampMS(1792173719000)),
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.SPEND,
+            asset=A_USDT,
+            amount=spend_amount,
+            location_label=owner1,
+            notes=f'Swap {spend_amount} USDT in a cowswap limit order',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=104,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            asset=tqqq,
+            amount=receive_amount,
+            location_label=owner1,
+            notes=f'Receive {receive_amount} TQQQon as the result of a cowswap limit order',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=105,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_USDT,
+            amount=fee_amount,
+            location_label=owner1,
+            notes=f'Spend {fee_amount} USDT as a cowswap fee',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=106,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.SPEND,
+            asset=A_USDT,
+            amount=spend_amount,
+            location_label=owner2,
+            notes=f'Swap {spend_amount} USDT in a cowswap limit order',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=107,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            asset=tqqq,
+            amount=receive_amount,
+            location_label=owner2,
+            notes=f'Receive {receive_amount} TQQQon as the result of a cowswap limit order',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ), EvmSwapEvent(
+            tx_ref=tx_hash,
+            sequence_index=108,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_USDT,
+            amount=fee_amount,
+            location_label=owner2,
+            notes=f'Spend {fee_amount} USDT as a cowswap fee',
+            counterparty=CPT_COWSWAP,
+            address=GPV2_SETTLEMENT_ADDRESS,
+        ),
+    ]
