@@ -1,7 +1,9 @@
 import json
 import logging
 import shutil
+from bisect import bisect_left
 from collections import defaultdict
+from operator import itemgetter
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -1459,7 +1461,7 @@ class GlobalDBHandler:
             sources=sources,
             timestamp=timestamp,
         )
-        querystr += order_str
+        querystr += f'{order_str} LIMIT 1'
         querylist += order_bindings
 
         with GlobalDBHandler().conn.read_ctx() as cursor:
@@ -1486,38 +1488,109 @@ class GlobalDBHandler:
         """Given a list of from/to/timestamp data to query returns all values
         that could be found in the DB and None for those that could not be found.
         """
-        querystr = (
+        if len(query_data) == 0:
+            return []
+        if max_seconds_distance < 0:
+            return [None] * len(query_data)
+
+        # Group queries by case-insensitive (from_asset, to_asset) pair so each pair
+        # runs range query(ies) over idx_price_history_pair_timestamp instead of N queries.
+        grouped: defaultdict[tuple[str, str], list[tuple[Timestamp, int]]] = defaultdict(list)
+        canonical_ids: dict[tuple[str, str], tuple[str, str]] = {}
+        for idx, (from_asset, to_asset, timestamp) in enumerate(query_data):
+            key = (from_asset.identifier.lower(), to_asset.identifier.lower())
+            if key not in canonical_ids:
+                canonical_ids[key] = (from_asset.identifier, to_asset.identifier)
+            grouped[key].append((timestamp, idx))
+
+        base_query = (
             'SELECT from_asset, to_asset, source_type, timestamp, price '
             'FROM price_history WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ?'
         )
-        querylist: list[tuple] = []
-        if source is not None:
-            querystr += ' AND source_type=? '
-            serialized_source = source.serialize_for_db()
-            for from_asset, to_asset, timestamp in query_data:
-                querylist.append((from_asset.identifier, to_asset.identifier, timestamp - max_seconds_distance, timestamp + max_seconds_distance, serialized_source))  # noqa: E501
+        serialized_source = source.serialize_for_db() if source is not None else None
+        if serialized_source is not None:
+            base_query += ' AND source_type=?'
+        base_query += ' ORDER BY timestamp ASC'
 
-        else:
-            for from_asset, to_asset, timestamp in query_data:
-                querylist.append((from_asset.identifier, to_asset.identifier, timestamp - max_seconds_distance, timestamp + max_seconds_distance))  # noqa: E501
+        # Merge nearby query windows into one range scan while avoiding multi-year
+        # scans between far-apart timestamps.
+        merge_gap = max(max_seconds_distance, DAY_IN_SECONDS)
+        prices_results: list[HistoricalPrice | None] = [None] * len(query_data)
 
-        prices_results: list[HistoricalPrice | None] = []
         with GlobalDBHandler().conn.read_ctx() as cursor:
-            for query_entry, (_, _, queried_timestamp) in zip(querylist, query_data, strict=True):
-                order_str, order_bindings = _prioritize_manual_balances_query(timestamp=queried_timestamp)  # noqa: E501
-                result = cursor.execute(querystr + order_str, query_entry + tuple(order_bindings)).fetchone()  # noqa: E501
-                if result is None:
-                    prices_results.append(None)
-                    continue
+            for key, entries in grouped.items():
+                entries.sort(key=itemgetter(0))
+                from_id, to_id = canonical_ids[key]
 
-                db_price = HistoricalPrice.deserialize_from_db(result)
-                prices_results.append(HistoricalPrice(
-                    from_asset=db_price.from_asset,
-                    to_asset=db_price.to_asset,
-                    source=db_price.source,
-                    timestamp=queried_timestamp,  # Use original queried timestamp
-                    price=db_price.price,
-                ))
+                # Build merged (range_lo, range_hi, interval_entries) chunks
+                intervals: list[tuple[int, int, list[tuple[Timestamp, int]]]] = []
+                for ts, idx in entries:
+                    lo, hi = ts - max_seconds_distance, ts + max_seconds_distance
+                    if len(intervals) != 0 and lo <= intervals[-1][1] + merge_gap:
+                        prev_lo, prev_hi, prev_entries = intervals[-1]
+                        intervals[-1] = (prev_lo, max(prev_hi, hi), prev_entries)
+                        prev_entries.append((ts, idx))
+                    else:
+                        intervals.append((lo, hi, [(ts, idx)]))
+
+                for range_lo, range_hi, interval_entries in intervals:
+                    bindings: tuple[Any, ...] = (
+                        (from_id, to_id, range_lo, range_hi, serialized_source)
+                        if serialized_source is not None
+                        else (from_id, to_id, range_lo, range_hi)
+                    )
+                    # Collapse rows with identical timestamps in one pass, keeping
+                    # MANUAL over non-manual (matches _prioritize_manual_balances_query).
+                    timestamps: list[int] = []
+                    best_rows: list[tuple[tuple[str, str, str, int, str], bool]] = []
+                    for row in cursor.execute(base_query, bindings):
+                        row_ts = row[3]
+                        is_manual = row[2] == MANUAL_SERIALIZED
+                        if len(timestamps) != 0 and timestamps[-1] == row_ts:
+                            if is_manual and not best_rows[-1][1]:
+                                best_rows[-1] = (row, True)
+                        else:
+                            timestamps.append(row_ts)
+                            best_rows.append((row, is_manual))
+
+                    if len(timestamps) == 0:
+                        continue
+
+                    deserialized_cache: dict[int, HistoricalPrice] = {}
+                    num_ts = len(timestamps)
+                    for queried_timestamp, orig_idx in interval_entries:
+                        pos = bisect_left(timestamps, queried_timestamp)
+                        best_idx: int | None = None
+                        best_key: tuple[int, int] | None = None
+
+                        if pos > 0:
+                            left_idx = pos - 1
+                            left_dist = queried_timestamp - timestamps[left_idx]
+                            if left_dist <= max_seconds_distance:
+                                best_idx = left_idx
+                                best_key = (left_dist, 0 if best_rows[left_idx][1] else 1)
+
+                        if pos < num_ts:
+                            right_dist = timestamps[pos] - queried_timestamp
+                            if right_dist <= max_seconds_distance:
+                                right_key = (right_dist, 0 if best_rows[pos][1] else 1)
+                                if best_key is None or right_key < best_key:
+                                    best_idx = pos
+
+                        if best_idx is None:
+                            continue
+
+                        if (db_price := deserialized_cache.get(best_idx)) is None:
+                            db_price = HistoricalPrice.deserialize_from_db(best_rows[best_idx][0])
+                            deserialized_cache[best_idx] = db_price
+
+                        prices_results[orig_idx] = HistoricalPrice(
+                            from_asset=db_price.from_asset,
+                            to_asset=db_price.to_asset,
+                            source=db_price.source,
+                            timestamp=queried_timestamp,  # Use original queried timestamp
+                            price=db_price.price,
+                        )
 
         return prices_results
 

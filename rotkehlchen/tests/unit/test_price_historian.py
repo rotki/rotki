@@ -1,5 +1,5 @@
 import logging
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
@@ -2017,3 +2017,126 @@ def test_fiat_rate_source_outage_is_flagged_when_other_lacks_rate(
     assert xratescom.call_count == frankfurter.call_count == 1
     assert exception.rate_limited is rate_limited
     assert exception.remote_error is remote_error
+
+
+def test_price_historian_skips_fiat_resolve_for_crypto_and_resolves_evm_token_once(
+        globaldb: GlobalDBHandler,
+        fake_price_historian: PriceHistorian,
+        inquirer: Inquirer,  # pylint: disable=unused-argument
+) -> None:
+    """Crypto lookups must not raise WrongAssetType via resolve_to_fiat_asset,
+    and get_price_for_special_asset must resolve an EVM token at most once."""
+    ts = Timestamp(1720000000)
+    expected = Price(FVal('2500'))
+    globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_ETH,
+        to_asset=A_USD,
+        price=expected,
+        timestamp=ts,
+        source=HistoricalPriceOracle.MANUAL,
+    ))
+    with patch.object(
+        Asset,
+        'resolve_to_fiat_asset',
+        side_effect=AssertionError('should not call resolve_to_fiat_asset for crypto'),
+    ):
+        assert fake_price_historian.query_historical_price(A_ETH, A_USD, ts) == expected
+
+    # Regular ERC20 token (A_AAVE) should resolve_to_evm_token only once in special-asset check
+    aave_asset = Asset(A_AAVE.identifier)
+    with patch.object(
+        Asset,
+        'resolve_to_evm_token',
+        wraps=Asset.resolve_to_evm_token,
+        autospec=True,
+    ) as resolve_spy:
+        fake_price_historian.get_price_for_special_asset(
+            from_asset=aave_asset,
+            to_asset=A_USD,
+            timestamp=ts,
+        )
+        assert resolve_spy.call_count == 1
+
+
+def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
+        globaldb: GlobalDBHandler,
+) -> None:
+    """get_historical_prices batches contiguous queries per pair via bisect while preserving
+    exact distance bounds, equidistant MANUAL priority, case-insensitivity, and ordering."""
+    assert globaldb.get_historical_prices([], max_seconds_distance=DAY_IN_SECONDS) == []
+    assert globaldb.get_historical_prices(
+        [(A_BTC, A_USD, Timestamp(1000))],
+        max_seconds_distance=-1,
+    ) == [None]
+
+    base_ts = Timestamp(1700000000)
+    # Seed equidistant points:
+    # - base_ts - 100: COINGECKO (100)
+    # - base_ts + 100: MANUAL (200) -> must beat equidistant COINGECKO at base_ts!
+    # - base_ts + 500: MANUAL (300) and COINGECKO (301) -> MANUAL must win at base_ts + 500
+    # - base_ts + 700: COINGECKO (400) -> equidistant MANUAL(500) must beat CG(700) at +600
+    # - base_ts + 760: COINGECKO (450) -> closer non-manual beats farther MANUAL
+    entries = [
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts - 100), Price(FVal(100))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 100), Price(FVal(200))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 500), Price(FVal(301))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 500), Price(FVal(300))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 700), Price(FVal(400))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 760), Price(FVal(450))),  # noqa: E501
+        # Far-apart point (30 days later) to verify interval splitting works cleanly
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 30 * DAY_IN_SECONDS), Price(FVal(999))),  # noqa: E501
+    ]
+    globaldb.add_historical_prices(entries)
+
+    # Unsorted + mixed-case queries within one contiguous interval
+    contiguous_queries = [
+        (Asset('btc'), Asset('usd'), Timestamp(base_ts + 600)),  # equidistant 500(MANUAL) vs 700
+        (A_BTC, A_USD, Timestamp(base_ts)),                      # equidistant -100 vs +100(MANUAL)
+        (A_BTC, A_USD, Timestamp(base_ts + 500)),                # exact match: MANUAL beats CG
+        (A_BTC, A_USD, Timestamp(base_ts + 720)),                # closer CG(700) vs CG(760)
+        (A_BTC, A_USD, Timestamp(base_ts + 500)),                # duplicate query
+    ]
+    orig_read_ctx = globaldb.conn.read_ctx
+    execute_count = 0
+
+    class _CountingCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            nonlocal execute_count
+            if 'price_history' in sql:
+                execute_count += 1
+            return self._inner.execute(sql, *args, **kwargs)
+
+    @contextmanager
+    def _counting_read_ctx():
+        with orig_read_ctx() as cursor:
+            yield _CountingCursor(cursor)
+
+    with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+        res = globaldb.get_historical_prices(contiguous_queries, max_seconds_distance=200)
+
+    # All 5 queries on the same pair within merge gap must execute as 1 single SQL query!
+    assert execute_count == 1
+    assert [(r.price, r.source, r.timestamp) if r else None for r in res] == [
+        (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 600)),
+        (Price(FVal(200)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts)),
+        (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 500)),
+        (Price(FVal(400)), HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 720)),
+        (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 500)),
+    ]
+
+    # Far-apart timestamps (30 days apart with max_distance=200) split into separate queries
+    execute_count = 0
+    with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+        far_res = globaldb.get_historical_prices(
+            [
+                (A_BTC, A_USD, Timestamp(base_ts + 30 * DAY_IN_SECONDS)),
+                (A_BTC, A_USD, Timestamp(base_ts)),
+                (A_BTC, A_USD, Timestamp(base_ts + 15 * DAY_IN_SECONDS)),
+            ],
+            max_seconds_distance=200,
+        )
+    assert execute_count == 3
+    assert [r.price if r else None for r in far_res] == [Price(FVal(999)), Price(FVal(200)), None]
