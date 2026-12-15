@@ -1,4 +1,5 @@
 import itertools
+from contextlib import contextmanager
 from pathlib import Path
 from shutil import copyfile
 from typing import TYPE_CHECKING
@@ -1310,3 +1311,92 @@ def test_resolve_asset_from_packaged_and_store_edit_solana_token(globaldb: Globa
     restored_asset = catino_asset.resolve_to_solana_token()
     assert restored_asset.asset_type == AssetType.SOLANA_TOKEN
     assert restored_asset.name != 'Modified Test Name'  # Should be restored to original name
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_globaldb_nocase_join_query_plans(globaldb: GlobalDBHandler) -> None:
+    """Verify joins between BINARY and COLLATE NOCASE identifier columns use indexes, not scans."""
+    executed_queries: list[tuple[str, tuple]] = []
+    original_read_ctx = globaldb.conn.read_ctx
+
+    class _RecordingCursor:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params=()):
+            executed_queries.append((sql, tuple(params)))
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def __iter__(self):
+            return iter(self._inner)
+
+    @contextmanager
+    def recording_read_ctx():
+        with original_read_ctx() as cursor:
+            yield _RecordingCursor(cursor)
+
+    with globaldb.conn.read_ctx() as cursor:
+        parent_id = cursor.execute(
+            'SELECT parent_token_entry FROM underlying_tokens_list LIMIT 1',
+        ).fetchone()[0]
+        recording = _RecordingCursor(cursor)
+        underlying = globaldb.fetch_underlying_tokens(recording, parent_id)  # type: ignore[arg-type]
+
+    assert len(underlying) > 0
+    fetch_sql, fetch_params = executed_queries[-1]
+    with globaldb.conn.read_ctx() as cursor:
+        plan_lines = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {fetch_sql}', fetch_params)
+        ]
+    assert any('idx_underlying_tokens_parent_entry' in line for line in plan_lines), plan_lines
+    assert any('sqlite_autoindex_evm_tokens_1' in line for line in plan_lines), plan_lines
+    assert not any(line.startswith('SCAN ') for line in plan_lines), plan_lines
+
+    # Check _get_tokens_from_db underlying tokens query plan
+    executed_queries.clear()
+    with patch.object(globaldb.conn, 'read_ctx', recording_read_ctx):
+        tokens = globaldb.get_evm_tokens(chain_id=ChainID.ETHEREUM, protocol=CPT_COMPOUND)
+    assert len(tokens) > 0
+    underlying_queries = [
+        (sql, params) for sql, params in executed_queries if 'underlying_tokens_list' in sql
+    ]
+    assert len(underlying_queries) == 1
+    bulk_sql, bulk_params = underlying_queries[0]
+    with globaldb.conn.read_ctx() as cursor:
+        bulk_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {bulk_sql}', bulk_params)
+        ]
+    assert any('idx_underlying_tokens_parent_entry' in line for line in bulk_plan), bulk_plan
+    assert any('sqlite_autoindex_evm_tokens_1' in line for line in bulk_plan), bulk_plan
+    assert not any('SCAN ' in line or 'AUTOMATIC' in line for line in bulk_plan), bulk_plan
+
+    # Check custom_assets join plans in resolve_asset and retrieve_assets_optimized
+    custom_asset = CustomAsset.initialize(
+        identifier=f'custom_{uuid4().hex}',
+        name='Plan Test Custom',
+        custom_asset_type='collectible',
+        notes='note',
+    )
+    globaldb.add_asset(custom_asset)
+    executed_queries.clear()
+    with patch.object(globaldb.conn, 'read_ctx', recording_read_ctx):
+        resolved = globaldb.resolve_asset(custom_asset.identifier)
+        retrieved = list(
+            globaldb.retrieve_assets_optimized(asset_ids=[custom_asset.identifier]),
+        )
+    assert resolved == custom_asset
+    assert retrieved == [custom_asset]
+    custom_queries = [(sql, params) for sql, params in executed_queries if 'custom_assets' in sql]
+    assert len(custom_queries) == 2
+    with globaldb.conn.read_ctx() as cursor:
+        for custom_sql, custom_params in custom_queries:
+            custom_plan = [
+                row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {custom_sql}', custom_params)
+            ]
+            assert any(
+                'sqlite_autoindex_custom_assets_1' in line for line in custom_plan
+            ), custom_plan
+            assert not any('SCAN B' in line for line in custom_plan), custom_plan
