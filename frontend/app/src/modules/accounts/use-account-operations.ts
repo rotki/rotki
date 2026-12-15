@@ -52,7 +52,7 @@ export interface FetchAccountsParams {
   refreshEns?: boolean;
   /**
    * For the full walk: also wait for every chain's cached balances, eth2's included, instead of
-   * returning once the accounts are read. The login load needs them all to judge the cached total.
+   * returning once the accounts are read. The login load needs them all for the cached total.
    */
   awaitBalances?: boolean;
 }

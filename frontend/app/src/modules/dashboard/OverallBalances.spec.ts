@@ -121,7 +121,7 @@ describe('overallBalances', () => {
     expect(delta.classes()).not.toContain('text-rui-success!');
   });
 
-  it('should show a complete cached total muted while the first load runs', () => {
+  it('should show a cached total muted while the first load runs', () => {
     setActivePinia(createPinia());
     state.netWorthLoading = false;
     state.chart = { data: [bigNumberify('1000'), bigNumberify('1500.5')], snapshotCount: 1, times: [1, 2] };

@@ -37,16 +37,16 @@ function removeChain(chains: Ref<Set<string>>, chain: string): void {
  * Until then an empty store says nothing about the portfolio, so "nothing tracked" and a zero total
  * wait on it. Accounts alone are not enough: they usually land before manual and exchange balances.
  *
- * `cachedLoadComplete` is decided once, as that latch flips: whether the database already held
- * balances for every chain with accounts. Only then is the cached total the whole portfolio at its
- * last known value, worth showing before the network query; otherwise it is a fraction that jumps.
+ * `hasCachedBalances` is decided once, as that latch flips: whether the database already held
+ * balances for any chain with accounts. Then there is a last known total worth showing before the
+ * network query; without it the total is only the manual and exchange balances, and would jump.
  */
 export const useBalanceRefreshState = defineStore('balances/refresh-state', () => {
   const refreshingChains = ref<Set<string>>(new Set());
   const hydratingChains = ref<Set<string>>(new Set());
   const firstLoadSettled = ref<boolean>(false);
   const cachedLoadSettled = ref<boolean>(false);
-  const cachedLoadComplete = ref<boolean>(false);
+  const hasCachedBalances = ref<boolean>(false);
   const appliedNetworkResults = new Map<string, number>();
 
   /**
@@ -105,9 +105,9 @@ export const useBalanceRefreshState = defineStore('balances/refresh-state', () =
     set(firstLoadSettled, true);
   };
 
-  /** @param complete - Whether every chain with accounts had cached balances. */
-  const settleCachedLoad = (complete = false): void => {
-    set(cachedLoadComplete, complete);
+  /** @param hasBalances - Whether any chain with accounts had cached balances. */
+  const settleCachedLoad = (hasBalances = false): void => {
+    set(hasCachedBalances, hasBalances);
     set(cachedLoadSettled, true);
   };
 
@@ -118,14 +118,14 @@ export const useBalanceRefreshState = defineStore('balances/refresh-state', () =
     set(hydratingChains, new Set());
     set(firstLoadSettled, false);
     set(cachedLoadSettled, false);
-    set(cachedLoadComplete, false);
+    set(hasCachedBalances, false);
   };
 
   return {
     busyChains,
-    cachedLoadComplete,
     cachedLoadSettled,
     firstLoadSettled,
+    hasCachedBalances,
     hydratingChains,
     isHydrating,
     isRefreshing,

@@ -1,4 +1,3 @@
-import { Blockchain } from '@rotki/common';
 import { createSharedComposable } from '@vueuse/core';
 import { useBlockchainAccountManagement } from '@/modules/accounts/use-blockchain-account-management';
 import { useBlockchainAccountsStore } from '@/modules/accounts/use-blockchain-accounts-store';
@@ -15,7 +14,6 @@ import { useSnapshotSchedule } from '@/modules/balances/use-snapshot-schedule';
 import { useBanks } from '@/modules/banks/use-banks';
 import { toChainKey } from '@/modules/core/common/chains';
 import { logger } from '@/modules/core/common/logging/logging';
-import { useBlockchainValidatorsStore } from '@/modules/staking/use-blockchain-validators-store';
 import { useStatisticsDataFetching } from '@/modules/statistics/use-statistics-data-fetching';
 
 export const useBalanceFetching = createSharedComposable(() => {
@@ -38,33 +36,31 @@ export const useBalanceFetching = createSharedComposable(() => {
   const { fetchBalances, queueSnapshot } = useAllBalancesQuery();
 
   /**
-   * Whether every chain with accounts holds balances from the database. The backend sends a chain's
-   * refresh timestamp only with balances a past query stored, so a chain without one (never queried,
-   * or its accounts changed since) is missing from the cached total. The eth2 validators are read
-   * apart from the other accounts and may not have landed, so with the module on they must be known.
+   * Whether the database held balances for any chain with accounts.
+   *
+   * @remarks
+   * Never require every chain: the backend sends no refresh timestamp for a chain whose last query
+   * found nothing, or that the user disabled, so one empty account would hide the whole total.
    */
-  const cachedChainsComplete = (): boolean => {
+  const hasCachedChainBalances = (): boolean => {
     const { refreshTimestamps: timestamps } = useBlockchainRefreshTimestampsStore();
     const { accounts } = useBlockchainAccountsStore();
-    if (useBlockchainValidatorsStore().isEth2Enabled() && accounts[Blockchain.ETH2] === undefined)
-      return false;
-
-    const tracked = Object.entries(accounts).filter(([, chainAccounts]) => chainAccounts.length > 0);
-    return tracked.length > 0 && tracked.every(([chain]) => timestamps[toChainKey(chain)] !== undefined);
+    return Object.entries(accounts).some(([chain, chainAccounts]) =>
+      chainAccounts.length > 0 && timestamps[toChainKey(chain)] !== undefined);
   };
 
   /**
    * `fetchAccounts`, not `refreshAccounts`. Passing no chain made the latter an accounts read and
    * nothing else (both halves of its balance decision need one), so the name promised work it
    * never did here. Each chain's hydration still starts inside the walk, as its accounts land, and
-   * the read waits for all of them (eth2's too) so the completeness answer sees every chain.
+   * the read waits for all of them (eth2's too) so the cached total has every chain the database knows.
    *
-   * @returns Whether every chain with accounts had cached balances, so the cached total is whole.
+   * @returns Whether any chain with accounts had cached balances, so there is a total to show.
    */
   const fetchCached = async (): Promise<boolean> => {
     await fetchExchangeRates();
     await Promise.allSettled([fetchManualBalances(), fetchAccounts({ awaitBalances: true, refreshEns: true }), fetchConnectedExchangeBalances(), fetchBanks()]);
-    return cachedChainsComplete();
+    return hasCachedChainBalances();
   };
 
   /**

@@ -342,24 +342,24 @@ describe('composables::session::load', () => {
       expect(get(cachedLoadSettled)).toBe(true);
     });
 
-    it('should pass on that the cached total is complete', async () => {
+    it('should pass on that the database held balances', async () => {
       mockFetchCached.mockResolvedValue(true);
-      const { cachedLoadComplete } = storeToRefs(useBalanceRefreshState());
+      const { hasCachedBalances } = storeToRefs(useBalanceRefreshState());
 
       useDataLoader().load();
       await flushPromises();
 
-      expect(get(cachedLoadComplete)).toBe(true);
+      expect(get(hasCachedBalances)).toBe(true);
     });
 
-    it('should treat a failed cached read as incomplete', async () => {
+    it('should treat a failed cached read as holding no balances', async () => {
       mockFetchCached.mockRejectedValue(new Error('Fetch failed'));
-      const { cachedLoadComplete } = storeToRefs(useBalanceRefreshState());
+      const { hasCachedBalances } = storeToRefs(useBalanceRefreshState());
 
       useDataLoader().load();
       await flushPromises();
 
-      expect(get(cachedLoadComplete)).toBe(false);
+      expect(get(hasCachedBalances)).toBe(false);
     });
   });
 });

@@ -59,17 +59,17 @@ export function useDataLoader(): UseDataLoaderReturn {
     logger.info('Refreshing data');
 
     await fetchAssetLists();
-    let cacheComplete = false;
+    let hasCachedBalances = false;
     try {
       const [cached] = await Promise.allSettled([
         fetchCached(),
         fetchNetValue(),
       ]);
-      cacheComplete = cached.status === 'fulfilled' && cached.value;
+      hasCachedBalances = cached.status === 'fulfilled' && cached.value;
     }
     finally {
       releaseAccountLoad();
-      settleCachedLoad(cacheComplete);
+      settleCachedLoad(hasCachedBalances);
     }
     await seedFromHistoric();
     startPromise(refreshFromNetwork());

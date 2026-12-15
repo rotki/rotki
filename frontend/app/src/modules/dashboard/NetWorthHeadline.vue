@@ -22,7 +22,7 @@ import PercentageDisplay from '@/modules/shell/components/display/PercentageDisp
  * secondary text colour until the load settles: a refresh that dips red halfway would otherwise
  * read as a real loss. Only the first load, with no total yet, shows a skeleton.
  *
- * A first load that starts from a complete cached total shows that total at once, muted as
+ * A first load that starts from a cached total shows that total at once, muted as
  * `provisional` until the load settles, so the last known value does not read as the current one.
  */
 const { approximate = false, balanceDelta, busy, loadingNetWorth, percentage, provisional = false } = defineProps<{
