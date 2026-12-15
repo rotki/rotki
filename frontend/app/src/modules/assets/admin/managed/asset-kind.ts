@@ -14,6 +14,11 @@ interface AssetKind {
   readonly requiresAddress: ComputedRef<boolean>;
 }
 
+/** Whether a token of this kind is an EVM collectible, which is identified by its contract and an id. */
+export function isEvmCollectibleKind(tokenKind: string | null | undefined): boolean {
+  return tokenKind === EvmTokenKind.ERC721 || tokenKind === EvmTokenKind.ERC1155;
+}
+
 /**
  * Which fields an asset has, derived from its type and token kind.
  *
@@ -31,7 +36,7 @@ export function useAssetKind(
   return {
     isEvmToken,
     isHyperliquidToken,
-    isNft: computed<boolean>(() => toValue(tokenKind) === EvmTokenKind.ERC721),
+    isNft: computed<boolean>(() => isEvmCollectibleKind(toValue(tokenKind))),
     isSolanaToken,
     requiresAddress: computed<boolean>(
       () => get(isEvmToken) || get(isHyperliquidToken) || get(isSolanaToken),

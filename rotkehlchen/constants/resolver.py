@@ -59,7 +59,7 @@ def identifier_to_evm_address(identifier: str) -> ChecksumEvmAddress | None:
         return None
 
     try:
-        return deserialize_evm_address(parts[2].split('/')[0])  # Don't include the token id for erc721  # noqa: E501
+        return deserialize_evm_address(parts[2].split('/')[0])  # Don't include the token id of nfts  # noqa: E501
     except DeserializationError:
         return None
 
@@ -76,8 +76,11 @@ def identifier_to_evm_chain(identifier: str) -> ChainID | None:
 
 
 def tokenid_to_collectible_id(identifier: str) -> str | None:
-    """Get erc721 collectible id from the asset identifier."""
-    if 'erc721' not in identifier or len(id_parts := identifier.split('/')) != 3:
+    """Get the collectible id of an erc721 or erc1155 token from the asset identifier."""
+    if (
+        ('erc721' not in identifier and 'erc1155' not in identifier) or
+        len(id_parts := identifier.split('/')) != 3
+    ):
         return None
 
     return id_parts[-1]

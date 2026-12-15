@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 from uuid import uuid4
 
 import webargs
@@ -32,12 +32,16 @@ from rotkehlchen.assets.asset import (
 from rotkehlchen.assets.types import AssetType
 from rotkehlchen.constants import ONE
 from rotkehlchen.errors.misc import RemoteError, RequestFieldRemoteError
-from rotkehlchen.types import TokenKind
+from rotkehlchen.types import EVM_NFT_KINDS, EVM_TOKEN_KINDS, TokenKind
 
 if TYPE_CHECKING:
     from rotkehlchen.externalapis.coingecko import Coingecko
     from rotkehlchen.externalapis.cryptocompare import Cryptocompare
     from rotkehlchen.interfaces import HistoricalPriceOracleWithCoinListInterface
+
+
+MAX_COLLECTIBLE_ID: Final = 2 ** 256 - 1  # token ids are uint256 in both ERC721 and ERC1155
+MAX_COLLECTIBLE_ID_DIGITS: Final = len(str(MAX_COLLECTIBLE_ID))
 
 
 def _validate_single_oracle_id(
@@ -229,7 +233,7 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
     token_kind = SerializableEnumField(
         enum_class=TokenKind,
         required=True,
-        allow_only=[TokenKind.ERC20, TokenKind.ERC721],
+        allow_only=EVM_TOKEN_KINDS,
     )
     collectible_id = EmptyAsNoneStringField(load_default=None)
     underlying_tokens = DelimitedOrNormalList(
@@ -257,20 +261,26 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
                     f'is {weight_sum * 100} and does not add up to 100%',
                 )
 
-        if data['token_kind'] == TokenKind.ERC721:
+        if data['token_kind'] in EVM_NFT_KINDS:
             if (collectible_id := data['collectible_id']) is None:
                 raise ValidationError(
-                    message='collectible_id is required for ERC721 tokens',
+                    message='collectible_id is required for ERC721 and ERC1155 tokens',
                     field_name='collectible_id',
                 )
-            if not collectible_id.isdigit():
+            if (  # only the canonical form, since any other makes an id that matches no token
+                len(collectible_id) > MAX_COLLECTIBLE_ID_DIGITS or
+                not collectible_id.isdigit() or
+                not collectible_id.isascii() or
+                str(int(collectible_id)) != collectible_id or
+                int(collectible_id) > MAX_COLLECTIBLE_ID
+            ):
                 raise ValidationError(
                     message='collectible_id must be a valid positive integer',
                     field_name='collectible_id',
                 )
         elif data['collectible_id'] is not None:
             raise ValidationError(
-                message='collectible_id can only be specified for ERC721 tokens',
+                message='collectible_id can only be specified for ERC721 and ERC1155 tokens',
                 field_name='collectible_id',
             )
 
@@ -291,7 +301,7 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
             swapped_for=data['swapped_for'],
             coingecko=data['coingecko'],
             cryptocompare=data['cryptocompare'],
-            decimals=data['decimals'],
+            decimals=0 if data['token_kind'] in EVM_NFT_KINDS else data['decimals'],
             protocol=data['protocol'],
             underlying_tokens=tuple(UnderlyingToken(
                 address=entry['address'],

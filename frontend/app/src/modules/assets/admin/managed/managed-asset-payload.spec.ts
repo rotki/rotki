@@ -144,13 +144,16 @@ describe('buildManagedAssetPayload', () => {
     expect(payload).not.toHaveProperty('collectibleId');
   });
 
-  it('should keep the collectible id of an nft, which cannot rebase', () => {
+  it.each([
+    EvmTokenKind.ERC721,
+    EvmTokenKind.ERC1155,
+  ])('should keep the collectible id of an %s nft, which has no decimals and cannot rebase', (tokenKind) => {
     const payload = buildManagedAssetPayload(
-      evmToken({ collectibleId: '42', isRebasing: true, tokenKind: EvmTokenKind.ERC721 }),
+      evmToken({ collectibleId: '42', decimals: 18, isRebasing: true, tokenKind }),
       [],
     );
 
-    expect(payload).toMatchObject({ collectibleId: '42', isRebasing: false });
+    expect(payload).toMatchObject({ collectibleId: '42', decimals: 0, isRebasing: false });
   });
 
   it('should reshape a non-evm asset and stop it rebasing', () => {

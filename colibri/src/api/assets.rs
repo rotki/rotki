@@ -873,7 +873,7 @@ fn read_all_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawAllAssetRo
 }
 
 fn tokenid_to_collectible_id(identifier: &str) -> Option<&str> {
-    if !identifier.contains("erc721") {
+    if !identifier.contains("erc721") && !identifier.contains("erc1155") {
         return None;
     }
     let parts: Vec<&str> = identifier.split('/').collect();
@@ -1316,7 +1316,7 @@ async fn query_all_assets_from_db(
                 map.insert("underlying_tokens".to_string(), JsonValue::Null);
                 map.insert("protocol".to_string(), json!(row.protocol));
                 insert_common(&mut map);
-                if token_kind == TokenKind::Erc721 {
+                if matches!(token_kind, TokenKind::Erc721 | TokenKind::Erc1155) {
                     map.insert(
                         "collectible_id".to_string(),
                         json!(tokenid_to_collectible_id(&row.identifier)),
@@ -2597,6 +2597,8 @@ mod tests {
         let u3_id = format!("eip155:1/erc20:{u3_addr}");
         let nft_addr = "0x5555555555555555555555555555555555555555";
         let nft_id = format!("eip155:1/erc721:{nft_addr}/42");
+        let multi_addr = "0x6666666666666666666666666666666666666666";
+        let multi_id = format!("eip155:1/erc1155:{multi_addr}/7");
         let sol_addr = "11111111111111111111111111111112";
         let sol_id = format!("solana/token:{sol_addr}");
         let hl_addr = "0xabcdef1234567890abcdef1234567890";
@@ -2652,6 +2654,24 @@ mod tests {
                 "INSERT INTO evm_tokens(identifier, token_kind, chain, address, decimals) \
                  VALUES(?, 'B', 1, ?, 0)",
                 rusqlite::params![&nft_id, nft_addr],
+            )
+            .unwrap();
+
+            // ERC1155 token
+            conn.execute(
+                "INSERT INTO assets(identifier, type, name) VALUES(?, 'C', 'Test Multi')",
+                rusqlite::params![&multi_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO common_asset_details(identifier, symbol) VALUES(?, 'TMULTI')",
+                rusqlite::params![&multi_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO evm_tokens(identifier, token_kind, chain, address, decimals) \
+                 VALUES(?, 'F', 1, ?, 0)",
+                rusqlite::params![&multi_id, multi_addr],
             )
             .unwrap();
 
@@ -2751,6 +2771,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["entries"][0]["token_kind"], "erc721");
         assert_eq!(body["result"]["entries"][0]["collectible_id"], "42");
+
+        // ERC1155 collectible_id
+        let (status, body) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                identifiers: Some(vec![multi_id.clone()]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries"][0]["token_kind"], "erc1155");
+        assert_eq!(body["result"]["entries"][0]["collectible_id"], "7");
 
         // Solana token lookup by address
         let (status, body) = call_query_all(

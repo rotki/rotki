@@ -55,7 +55,16 @@ export const evmTokenKindsData: EvmTokenData[] = [
     identifier: EvmTokenKind.ERC721,
     label: 'ERC721',
   },
+  {
+    identifier: EvmTokenKind.ERC1155,
+    label: 'ERC1155',
+  },
 ];
+
+/** An underlying token is given by its address alone, which does not identify an ERC1155 token. */
+export const underlyingTokenKindsData: EvmTokenData[] = evmTokenKindsData.filter(
+  ({ identifier }) => identifier !== EvmTokenKind.ERC1155,
+);
 
 interface SolanaTokenData {
   identifier: SolanaTokenKind;

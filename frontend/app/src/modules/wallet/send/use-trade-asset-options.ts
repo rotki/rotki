@@ -32,7 +32,7 @@ export const ALL_CHAINS = 'all';
 
 /**
  * Collectibles cannot be sent through this form, which moves a fungible amount. The legacy `_nft_`
- * identifiers and the CAIP `eip155:1/erc721:0x…/123` form are both in circulation.
+ * identifiers and the CAIP `eip155:1/erc721:0x…/123` form, also used for ERC1155, are both in circulation.
  */
 function isCollectible(identifier: string): boolean {
   return isNonFungible(identifier);

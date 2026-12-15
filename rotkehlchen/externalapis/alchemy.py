@@ -255,7 +255,7 @@ class Alchemy(
         """
         if asset.is_evm_token() is True:
             asset = asset.resolve_to_evm_token()
-            if asset.token_kind == TokenKind.ERC721:  # the price api is per contract and can't price a collectible  # noqa: E501
+            if asset.token_kind != TokenKind.ERC20:  # the price api is per contract and can't price a collectible  # noqa: E501
                 raise UnsupportedAsset(asset.identifier)
 
             if asset.chain_id == ChainID.POLYGON_POS:

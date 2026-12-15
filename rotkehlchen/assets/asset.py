@@ -24,6 +24,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
+    EVM_NFT_KINDS,
     EVM_TOKEN_KINDS_TYPE,
     SOLANA_TOKEN_KINDS_TYPE,
     ChecksumEvmAddress,
@@ -727,7 +728,7 @@ class EvmToken(CryptoAsset):
                 if len(self.underlying_tokens) != 0 else None
             ),
         }
-        if self.token_kind == TokenKind.ERC721:  # only include collectible_id for ERC721 tokens
+        if self.token_kind in EVM_NFT_KINDS:  # the only ones with a collectible_id
             result['collectible_id'] = tokenid_to_collectible_id(self.identifier)
 
         return result

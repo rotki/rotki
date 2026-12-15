@@ -749,8 +749,9 @@ def maybe_detect_new_tokens(database: DBHandler) -> None:
                 event.location not in EVM_LOCATIONS or
                 not event.asset.is_evm_token() or
                 # erc721 need an ownerOf check so they are only cached by
-                # detect_tokens_from_decoded_events or a full token detection
-                event.asset.resolve_to_evm_token().token_kind == TokenKind.ERC721 or
+                # detect_tokens_from_decoded_events or a full token detection.
+                # The balances of erc1155 are not queried.
+                event.asset.resolve_to_evm_token().token_kind != TokenKind.ERC20 or
                 event.maybe_get_direction() != EventDirection.IN
             ):
                 continue
@@ -905,7 +906,7 @@ def detect_tokens_from_decoded_events(
 
         if token.token_kind == TokenKind.ERC721:
             erc721_tokens.append((address, token))
-        else:
+        elif token.token_kind == TokenKind.ERC20:  # the balances of erc1155 are not queried
             fungible_tokens.append((address, token))
 
     ownership = query_owned_erc721_tokens(evm_inquirer=evm_inquirer, candidates=erc721_tokens)

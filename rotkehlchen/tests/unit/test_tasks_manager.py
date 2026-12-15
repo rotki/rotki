@@ -1697,6 +1697,15 @@ def test_maybe_detect_new_tokens_filters_events(
         symbol=f'DTECT{idx}',
         decimals=18,
     ) for idx in range(3)]
+    tokens.append(erc1155_token := EvmToken.initialize(
+        address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC1155,
+        name='Detection test erc1155',
+        symbol='DTECT1155',
+        decimals=0,
+        collectible_id='7',
+    ))
     for token in tokens:
         globaldb.add_asset(asset=token)
 
@@ -1724,6 +1733,7 @@ def test_maybe_detect_new_tokens_filters_events(
             (detected_token, last_save_ts + 60),  # after the last save -> detected
             (ignored_token, last_save_ts + 60),  # ignored asset -> skipped
             (old_token, last_save_ts - 3600),  # before the last save -> skipped
+            (erc1155_token, last_save_ts + 60),  # its balance isn't queried -> skipped
         )])
 
     maybe_detect_new_tokens(database)
@@ -1763,6 +1773,13 @@ def test_detect_tokens_from_decoded_events(
         symbol=name,
         decimals=18,
     ) for name in ('PROTO', 'SENT', 'SPAM'))
+    erc1155_token = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ARBITRUM_ONE,
+        token_kind=TokenKind.ERC1155,
+        collectible_id='7',
+    )
     with database.user_write() as write_cursor:  # snapshot newer than all the events
         database.add_multiple_location_data(write_cursor=write_cursor, location_data=[
             LocationData(time=ts_now(), location=LOCATION_TOTAL, usd_value='1'),
@@ -1804,6 +1821,7 @@ def test_detect_tokens_from_decoded_events(
         (protocol_token, 'uniswap-v4', make_evm_tx_hash()),  # duplicated events are deduplicated
         (user_sent_token, None, user_sent_tx),  # no counterparty but sent by the user -> cached
         (spam_token, None, make_evm_tx_hash()),  # no counterparty, sent by others -> skipped
+        (erc1155_token, 'uniswap-v4', make_evm_tx_hash()),  # its balance isn't queried -> skipped
     ))]
     detect_tokens_from_decoded_events(
         database=database,

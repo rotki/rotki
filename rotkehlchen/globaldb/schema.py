@@ -101,6 +101,8 @@ INSERT OR IGNORE INTO token_kinds(token_kind, seq) VALUES ('C', 3);
 INSERT OR IGNORE INTO token_kinds(token_kind, seq) VALUES ('D', 4);
 /* SPL NFT */
 INSERT OR IGNORE INTO token_kinds(token_kind, seq) VALUES ('E', 5);
+/* ERC1155 */
+INSERT OR IGNORE INTO token_kinds(token_kind, seq) VALUES ('F', 6);
 """
 
 # The common_asset_details contains information common for all the crypto-assets

@@ -166,6 +166,18 @@ describe('managedAssetForm', () => {
     expect(await wrapper.vm.validate()).toBe(false);
   });
 
+  it.each([
+    [EvmTokenKind.ERC20, EVM_TOKEN, true],
+    [EvmTokenKind.ERC721, EVM_TOKEN, false],
+    [EvmTokenKind.ERC1155, EVM_TOKEN, false],
+    [EvmTokenKind.ERC1155, SOLANA_TOKEN, true],
+  ] as const)('should show decimals for %s of type %s: %s', async (tokenKind, assetType, shown) => {
+    wrapper = createWrapper(evmToken({ assetType, collectibleId: '1', tokenKind }));
+    await vi.advanceTimersToNextTimerAsync();
+
+    expect(wrapper.find('[data-testid=decimal-input]').exists()).toBe(shown);
+  });
+
   it('should not ask a fungible token for a collectible id', async () => {
     wrapper = createWrapper(evmToken({ collectibleId: '' }));
     await vi.advanceTimersToNextTimerAsync();

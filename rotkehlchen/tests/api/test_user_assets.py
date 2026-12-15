@@ -1257,67 +1257,76 @@ def test_importing_user_assets_list(
     assert stinch.decimals == 18
 
 
-def test_add_edit_erc721_token(rotkehlchen_api_server: APIServer) -> None:
-    """Test ERC721 collectible ID validation, addition and editing"""
-    valid_erc721_token_data = {
+@pytest.mark.parametrize('token_kind', ['erc721', 'erc1155'])
+def test_add_edit_nft_token(rotkehlchen_api_server: APIServer, token_kind: str) -> None:
+    """Test collectible ID validation, addition and editing of ERC721 and ERC1155 tokens"""
+    valid_token_data = {
         'asset_type': 'evm token',
         'address': '0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D',
         'evm_chain': 'ethereum',
-        'token_kind': 'erc721',
+        'token_kind': token_kind,
         'name': 'Bored Ape Yacht Club',
         'symbol': 'BAYC',
         'collectible_id': '1234',
         'decimals': 0,
     }
 
-    # collectible_id should be rejected for non-ERC721 tokens
-    erc721_with_invalid_token_kind = valid_erc721_token_data.copy()
-    erc721_with_invalid_token_kind['token_kind'] = 'erc20'
+    # collectible_id should be rejected for fungible tokens
+    token_with_invalid_token_kind = valid_token_data.copy()
+    token_with_invalid_token_kind['token_kind'] = 'erc20'
     assert_error_response(
         response=requests.put(
             api_url_for(rotkehlchen_api_server, 'allassetsresource'),
-            json=erc721_with_invalid_token_kind,
+            json=token_with_invalid_token_kind,
         ),
-        contained_in_msg='collectible_id can only be specified for ERC721 tokens',
+        contained_in_msg='collectible_id can only be specified for ERC721 and ERC1155 tokens',
         status_code=HTTPStatus.BAD_REQUEST,
     )
 
-    # invalid collectible_id format should be rejected
-    erc721_with_invalid_collectible_id = valid_erc721_token_data.copy()
-    erc721_with_invalid_collectible_id['collectible_id'] = 'invalid123'
+    # collectible_id that is not the plain form of a uint256 should be rejected
+    for invalid_collectible_id in ('invalid123', '-1', '007', '²', str(2 ** 256), '1' * 5000):
+        assert_error_response(
+            response=requests.put(
+                api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+                json=valid_token_data | {'collectible_id': invalid_collectible_id},
+            ),
+            contained_in_msg='collectible_id must be a valid positive integer',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+    # token without collectible_id should be rejected
+    token_without_collectible_id = valid_token_data.copy()
+    del token_without_collectible_id['collectible_id']
     assert_error_response(
         response=requests.put(
             api_url_for(rotkehlchen_api_server, 'allassetsresource'),
-            json=erc721_with_invalid_collectible_id,
+            json=token_without_collectible_id,
         ),
-        contained_in_msg='collectible_id must be a valid positive integer',
+        contained_in_msg='collectible_id is required for ERC721 and ERC1155 tokens',
         status_code=HTTPStatus.BAD_REQUEST,
     )
 
-    # ERC721 token without collectible_id should be rejected
-    erc721_without_collectible_id = valid_erc721_token_data.copy()
-    del erc721_without_collectible_id['collectible_id']
-    assert_error_response(
-        response=requests.put(
-            api_url_for(rotkehlchen_api_server, 'allassetsresource'),
-            json=erc721_without_collectible_id,
-        ),
-        contained_in_msg='collectible_id is required for ERC721 tokens',
-        status_code=HTTPStatus.BAD_REQUEST,
-    )
-
-    # Test adding ERC721 token with collectible ID
+    # Test adding the token with collectible ID
     result = assert_proper_sync_response_with_result(requests.put(
         api_url_for(rotkehlchen_api_server, 'allassetsresource'),
-        json=valid_erc721_token_data,
+        json=valid_token_data,
     ))
-    assert (asset_id := result['identifier']) == 'eip155:1/erc721:0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D/1234'  # noqa: E501
+    assert (asset_id := result['identifier']) == f'eip155:1/{token_kind}:0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D/1234'  # noqa: E501
     token_dict = EvmToken(asset_id).to_dict()
-    assert token_dict['collectible_id'] == valid_erc721_token_data['collectible_id']
-    assert token_dict['token_kind'] == valid_erc721_token_data['token_kind']
+    assert token_dict['collectible_id'] == valid_token_data['collectible_id']
+    assert token_dict['token_kind'] == valid_token_data['token_kind']
 
-    # Test editing the same ERC721 token
-    edited_token_data = valid_erc721_token_data.copy()
+    # The biggest possible id is accepted, and decimals are always 0 for a collectible
+    result = assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json=valid_token_data | {'collectible_id': (max_id := str(2 ** 256 - 1)), 'decimals': 18},
+    ))
+    max_id_token = EvmToken(result['identifier'])
+    assert max_id_token.identifier.endswith(f'/{max_id}')
+    assert max_id_token.decimals == 0
+
+    # Test editing the same token
+    edited_token_data = valid_token_data.copy()
     edited_token_data['identifier'] = asset_id
     edited_token_data['name'] = 'Bored Ape Yacht Club Updated'
     assert assert_proper_sync_response_with_result(requests.patch(

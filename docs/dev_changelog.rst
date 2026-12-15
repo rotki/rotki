@@ -92,6 +92,13 @@ Frontend Settings Moved To Their Own Resource
 
   - ``frontend_settings`` is **no longer accepted** and is rejected as an unknown field. ``PATCH /settings/frontend`` is the only way to write it.
 
+ERC1155 Tokens
+--------------
+
+* **Changed Endpoints**: ``PUT/PATCH /api/(version)/assets/all`` accept ``"erc1155"`` as ``token_kind``, with the same required ``collectible_id`` as ``"erc721"``. ``collectible_id`` is also returned for these tokens. An underlying token can't be of this kind.
+* **Identifier**: ``eip155:<chain id>/erc1155:<contract address>/<token id>``.
+* **Global DB v19**: The unreleased v18-to-v19 upgrade and the fresh database schema now include the ``ERC1155`` token kind. No additional database version is introduced.
+
 Asset Search NFT Handling
 -------------------------
 

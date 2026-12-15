@@ -8,7 +8,7 @@ import { computed, type ComputedRef, type MaybeRef, ref, shallowReadonly, shallo
 import { CURRENCY_USD, type SupportedCurrency } from '@/modules/assets/amount-display/currencies';
 import { useAmountDisplaySettings } from '@/modules/assets/amount-display/use-amount-display-settings';
 import { useNumberScrambler } from '@/modules/assets/amount-display/use-number-scrambler';
-import { isErc721OrSolanaNft } from '@/modules/assets/nft-utils';
+import { isTokenNft } from '@/modules/assets/nft-utils';
 import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
 import { useAggregatedBalances } from '@/modules/balances/use-aggregated-balances';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
@@ -81,7 +81,7 @@ export const useStatisticsStore = defineStore('statistics', () => {
     const nftTotal = get(includeNft) ? get(nftValue) : Zero;
     const balances = get(includeNft)
       ? getBalances()
-      : getBalances().filter(item => !isErc721OrSolanaNft(item.asset));
+      : getBalances().filter(item => !isTokenNft(item.asset));
     return calculateSum(balances).plus(nftTotal).minus(calculateSum(getLiabilities()));
   });
 
