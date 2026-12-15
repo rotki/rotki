@@ -5170,7 +5170,8 @@
           "taxable": "Taxable"
         },
         "unruled_note": "(1 event in period had no matching rule and realized 0) | ({count} events in period had no matching rule and realized 0)"
-      }
+      },
+      "updating": "Updating PnL report"
     }
   },
   "history_event_action": {

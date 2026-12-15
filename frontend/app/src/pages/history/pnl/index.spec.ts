@@ -57,6 +57,8 @@ vi.mock('@/modules/history/pnl/use-pnl-report', () => ({
     customRangeError: computed<CustomRangeError | null>(() => get(customRangeErrorRef)),
     error: readonly(errorRef),
     isInvalidCustomRange: computed<boolean>(() => get(isInvalidCustomRangeRef)),
+    isSnapshotUpdating: computed<boolean>(() =>
+      get(loadingRef) && Boolean(get(summaryRef)) && !get(errorRef) && !get(isInvalidCustomRangeRef)),
     loadedFilter: computed<PnlSummaryFilter | undefined>(() => get(loadedFilterRef)),
     loading: readonly(loadingRef),
     modelCustomEnd,
@@ -108,6 +110,7 @@ const PnlPeriodBarStub = defineComponent({
 const PnlBreakdownSectionStub = defineComponent({
   inheritAttrs: false,
   props: {
+    disabled: { default: false, type: Boolean },
     fromTimestamp: { default: undefined, type: Number },
     totals: { required: true, type: Object },
     toTimestamp: { default: undefined, type: Number },
@@ -119,11 +122,11 @@ const PnlHealthAlertsStub = defineComponent({
   emits: ['process-now'],
   inheritAttrs: false,
   props: {
-    fromTimestamp: { default: undefined, type: Number },
+    filter: { default: undefined, type: Object },
     hasRealizedEvents: { default: true, type: Boolean },
     health: { default: undefined, type: Object },
-    toTimestamp: { default: undefined, type: Number },
     unruledEventsCount: { default: 0, type: Number },
+    updating: { default: false, type: Boolean },
   },
   template: '<button data-testid="pnl-health-stub" @click="$emit(\'process-now\')" />',
 });
@@ -149,6 +152,7 @@ const PnlKpiCardsStub = defineComponent({
 const PnlRulesAndSettingsSectionStub = defineComponent({
   inheritAttrs: false,
   props: {
+    disabled: { default: false, type: Boolean },
     hasRealizedEvents: { default: true, type: Boolean },
     periodKey: { required: true, type: String },
     rulesAttributionComplete: { required: true, type: Boolean },
@@ -237,9 +241,8 @@ describe('history pnl report page', () => {
       toTimestamp: 1767225599,
     });
     expect(wrapper.getComponent(PnlHealthAlertsStub).props()).toMatchObject({
-      fromTimestamp: 1735689600,
+      filter: { fromTimestamp: 1735689600, toTimestamp: 1767225599 },
       hasRealizedEvents: true,
-      toTimestamp: 1767225599,
       unruledEventsCount: 3,
     });
     expect(wrapper.get('[data-testid="pnl-rules-stub"]').attributes('data-attribution-complete')).toBe('false');
@@ -374,11 +377,32 @@ describe('history pnl report page', () => {
     const reloading = mountPage();
     const reloadingBar = reloading.get('[data-testid="pnl-report-reloading"]');
     expect(reloadingBar.classes()).toContain('absolute');
+    expect(reloadingBar.attributes('role')).toBe('status');
+    expect(reloadingBar.attributes('aria-label')).toBe('history.pnl.updating');
     expect(reloading.find('[data-testid="pnl-report-loading"]').exists()).toBe(false);
-    expect(reloading.get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('true');
+    expect(reloading.getComponent(PnlHealthAlertsStub).props('updating')).toBe(true);
+    expect(reloading.getComponent(PnlBreakdownSectionStub).props('disabled')).toBe(true);
+    expect(reloading.getComponent(PnlRulesAndSettingsSectionStub).props('disabled')).toBe(true);
+    const reloadingContent = reloading.get('[data-testid="pnl-report-content"]');
+    expect(reloadingContent.attributes('aria-busy')).toBe('true');
+    expect(reloadingContent.attributes('inert')).toBeDefined();
 
+    set(summaryRef, makePnlSummary({ totals: makePnlTotals({ numEvents: 0 }) }));
+    const reloadingEmpty = mountPage();
+    const disabledInspectLink = reloadingEmpty.get('[data-testid="pnl-empty-inspect-events"]');
+    expect(disabledInspectLink.attributes('role')).toBe('link');
+    expect(disabledInspectLink.attributes('aria-disabled')).toBe('true');
+    expect(disabledInspectLink.attributes('href')).toBeUndefined();
+    expect(disabledInspectLink.attributes('tabindex')).toBeUndefined();
+
+    set(summaryRef, makePnlSummary());
     set(loadingRef, false);
-    expect(mountPage().get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('false');
+    const idlePage = mountPage();
+    expect(idlePage.get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('false');
+    expect(idlePage.get('[data-testid="pnl-report-content"]').attributes('inert')).toBeUndefined();
+    expect(idlePage.getComponent(PnlHealthAlertsStub).props('updating')).toBe(false);
+    expect(idlePage.getComponent(PnlBreakdownSectionStub).props('disabled')).toBe(false);
+    expect(idlePage.getComponent(PnlRulesAndSettingsSectionStub).props('disabled')).toBe(false);
 
     set(errorRef, 'Period query failed');
     const reloadError = mountPage();

@@ -7,7 +7,6 @@ import {
   type DataTableSortData,
   RuiChip,
   RuiDataTable,
-  RuiIcon,
   RuiMenuSelect,
   RuiTab,
   RuiTabs,
@@ -35,6 +34,7 @@ import {
   MONEY_COLUMNS,
   PnlBreakdownTab,
 } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
+import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
 interface DisplayBreakdownRow extends PnlBreakdownRow {
@@ -46,8 +46,9 @@ interface TabSelectOption {
   tab: PnlBreakdownTab;
 }
 
-const { breakdowns, fromTimestamp, profitCurrency, totals, toTimestamp } = defineProps<{
+const { breakdowns, disabled = false, fromTimestamp, profitCurrency, totals, toTimestamp } = defineProps<{
   breakdowns: PnlBreakdowns;
+  disabled?: boolean;
   profitCurrency: string;
   totals: PnlTotals;
   fromTimestamp?: number;
@@ -223,18 +224,14 @@ watch(() => breakdowns, resetPaginationPage);
             <h2 class="text-base font-semibold text-rui-text">
               {{ t('history.pnl.breakdown.title') }}
             </h2>
-            <RouterLink
+            <PnlActionLink
               v-if="activeTab === PnlBreakdownTab.CATEGORY"
               :to="periodEventsRoute"
-              class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+              :disabled="disabled"
               data-testid="pnl-breakdown-inspect-all-link"
             >
               {{ t('history.pnl.breakdown.inspect_all_events') }}
-              <RuiIcon
-                name="lu-arrow-up-right"
-                size="14"
-              />
-            </RouterLink>
+            </PnlActionLink>
           </div>
           <div class="flex w-full min-w-0 flex-wrap items-center gap-3 sm:w-auto sm:max-w-full">
             <span
@@ -360,17 +357,13 @@ watch(() => breakdowns, resetPaginationPage);
       </template>
 
       <template #item.inspect="{ row }">
-        <RouterLink
+        <PnlActionLink
           :to="inspectRoute(row.key)"
-          class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+          :disabled="disabled"
           data-testid="pnl-breakdown-inspect-link"
         >
           {{ t('common.events') }}
-          <RuiIcon
-            name="lu-arrow-up-right"
-            size="14"
-          />
-        </RouterLink>
+        </PnlActionLink>
       </template>
 
       <template #no-data>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
-import type { PnlHealth } from '@/modules/history/pnl/types';
-import { RuiAlert, RuiButton, RuiIcon } from '@rotki/ui-library';
+import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
+import { RuiAlert, RuiButton } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -10,27 +10,28 @@ import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-f
 import { dataIssuesRoute as buildDataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
+import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
 import { formatUtcDate, isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 const {
-  fromTimestamp,
+  filter,
   hasRealizedEvents = true,
   health,
   numUnpricedEvents = 0,
   processingFailure,
   processingState,
-  toTimestamp,
   unruledEventsCount = 0,
+  updating = false,
 } = defineProps<{
-  fromTimestamp?: number;
+  filter?: PnlSummaryFilter;
   hasRealizedEvents?: boolean;
   health?: PnlHealth;
   numUnpricedEvents?: number;
   processingFailure?: string;
   processingState: ProcessingState;
-  toTimestamp?: number;
   unruledEventsCount?: number;
+  updating?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -52,7 +53,7 @@ const unprocessedFromDate = computed<string | null>(() => {
 });
 
 const staleAfterPeriod = computed<boolean>(() =>
-  get(isStale) && isStaleAfterPeriod(health?.unprocessedFromTs, toTimestamp));
+  get(isStale) && isStaleAfterPeriod(health?.unprocessedFromTs, filter?.toTimestamp));
 
 const staleAlertType = computed<'info' | 'warning'>(() => (get(staleAfterPeriod) ? 'info' : 'warning'));
 
@@ -132,6 +133,7 @@ const hasOpenMissingPriceIssues = computed<boolean>(() =>
   (health?.openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0) > 0);
 
 const unpricedEventsRoute = computed<RouteLocationRaw>(() => {
+  const toTimestamp = filter?.toTimestamp;
   if (get(hasOpenMissingPriceIssues)) {
     return buildDataIssuesRoute({
       [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE,
@@ -139,22 +141,33 @@ const unpricedEventsRoute = computed<RouteLocationRaw>(() => {
     });
   }
 
-  return buildCostBasisEventsRoute({ fromTimestamp, toTimestamp });
+  return buildCostBasisEventsRoute({ fromTimestamp: filter?.fromTimestamp, toTimestamp });
 });
 
 const dataIssuesRoute = computed<RouteLocationRaw>(() => {
   const kinds = get(openIssueEntries).map(([kind]) => kind);
+  const toTimestamp = filter?.toTimestamp;
   return buildDataIssuesRoute({
     ...(kinds.length > 0 ? { [DataIssuesFilterKeys.KIND]: kinds } : {}),
     ...(toTimestamp !== undefined ? { [DataIssuesFilterKeys.END]: String(toTimestamp) } : {}),
   });
 });
+
+function onProcessNow(): void {
+  if (updating)
+    return;
+  emit('process-now');
+}
 </script>
 
 <template>
   <RuiAlert
     v-if="isStale && !isProcessing"
     :type="staleAlertType"
+    class="transition-opacity"
+    :class="{ 'opacity-60 pointer-events-none select-none': updating }"
+    :aria-busy="updating"
+    :inert="updating"
     data-testid="pnl-stale-alert"
   >
     <div class="flex flex-wrap items-center justify-between gap-3">
@@ -165,8 +178,9 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
       <RuiButton
         size="sm"
         color="primary"
+        :disabled="updating"
         data-testid="pnl-process-now"
-        @click="emit('process-now')"
+        @click="onProcessNow()"
       >
         {{ t('history.pnl.health.process_now') }}
       </RuiButton>
@@ -204,6 +218,10 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
   <RuiAlert
     v-if="showIncompleteInputs"
     type="warning"
+    class="transition-opacity"
+    :class="{ 'opacity-60 pointer-events-none select-none': updating }"
+    :aria-busy="updating"
+    :inert="updating"
     data-testid="pnl-incomplete-alert"
   >
     <div class="flex flex-col gap-2">
@@ -217,17 +235,13 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
           <span>
             {{ t('history.pnl.health.unpriced_events', { count: numUnpricedEvents }, numUnpricedEvents) }}
           </span>
-          <RouterLink
+          <PnlActionLink
             :to="unpricedEventsRoute"
-            class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+            :disabled="updating"
             data-testid="pnl-unpriced-link"
           >
             {{ hasOpenMissingPriceIssues ? t('history.pnl.health.review_missing_prices') : t('history.pnl.health.inspect_unpriced') }}
-            <RuiIcon
-              name="lu-arrow-up-right"
-              size="14"
-            />
-          </RouterLink>
+          </PnlActionLink>
         </div>
 
         <div
@@ -238,17 +252,13 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
           <span>
             {{ t('history.pnl.health.open_data_issues', { breakdown: issueBreakdownText, count: openDataIssuesTotal }, openDataIssuesTotal) }}
           </span>
-          <RouterLink
+          <PnlActionLink
             :to="dataIssuesRoute"
-            class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+            :disabled="updating"
             data-testid="pnl-data-issues-link"
           >
             {{ t('history.pnl.health.inspect_data_issues') }}
-            <RuiIcon
-              name="lu-arrow-up-right"
-              size="14"
-            />
-          </RouterLink>
+          </PnlActionLink>
         </div>
 
         <div
@@ -259,17 +269,13 @@ const dataIssuesRoute = computed<RouteLocationRaw>(() => {
           <span>
             {{ t('history.pnl.health.unruled_events', { count: unruledEventsCount }, unruledEventsCount) }}
           </span>
-          <RouterLink
+          <PnlActionLink
             :to="{ name: '/settings/accounting/' }"
-            class="inline-flex items-center gap-1 text-xs font-medium text-rui-primary hover:underline whitespace-nowrap"
+            :disabled="updating"
             data-testid="pnl-unruled-rules-link"
           >
             {{ t('history.pnl.health.review_accounting_rules') }}
-            <RuiIcon
-              name="lu-arrow-up-right"
-              size="14"
-            />
-          </RouterLink>
+          </PnlActionLink>
         </div>
       </div>
     </div>

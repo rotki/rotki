@@ -1,4 +1,4 @@
-import type { PnlHealth } from '@/modules/history/pnl/types';
+import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
@@ -23,8 +23,11 @@ vi.mock('vue-i18n', async () => {
 
 const RuiButtonStub = defineComponent({
   inheritAttrs: false,
-  props: { loading: { default: false, type: Boolean } },
-  template: '<button v-bind="$attrs" :data-loading="String(loading)"><slot /></button>',
+  props: {
+    disabled: { default: false, type: Boolean },
+    loading: { default: false, type: Boolean },
+  },
+  template: '<button v-bind="$attrs" :disabled="disabled" :data-loading="String(loading)"><slot /></button>',
 });
 
 const JAN_15_2026_MS = Date.UTC(2026, 0, 15, 10, 0, 0);
@@ -41,6 +44,7 @@ function makeHealth(overrides: Partial<PnlHealth> = {}): PnlHealth {
 }
 
 function mountAlerts(props: {
+  filter?: PnlSummaryFilter;
   fromTimestamp?: number;
   hasRealizedEvents?: boolean;
   health?: PnlHealth;
@@ -49,7 +53,14 @@ function mountAlerts(props: {
   processingState?: ProcessingState;
   toTimestamp?: number;
   unruledEventsCount?: number;
+  updating?: boolean;
 } = {}): VueWrapper {
+  const { filter, fromTimestamp, toTimestamp, ...rest } = props;
+  const resolvedFilter = filter ?? (
+    fromTimestamp !== undefined || toTimestamp !== undefined
+      ? { fromTimestamp, toTimestamp }
+      : undefined
+  );
   return mount(PnlHealthAlerts, {
     global: {
       stubs: {
@@ -59,10 +70,11 @@ function mountAlerts(props: {
       },
     },
     props: {
+      filter: resolvedFilter,
       health: makeHealth(),
       numUnpricedEvents: 0,
       processingState: ProcessingState.IDLE,
-      ...props,
+      ...rest,
     },
   });
 }
@@ -379,5 +391,68 @@ describe('pnl health alerts', () => {
     expect(emptyWithUnpriced.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(true);
     expect(emptyWithUnpriced.find('[data-testid="pnl-unpriced-row"]').exists()).toBe(true);
     expect(emptyWithUnpriced.find('[data-testid="pnl-unruled-row"]').exists()).toBe(false);
+  });
+
+  it('should mark snapshot alerts as updating and disable pointer and keyboard activation while keeping global processing banner active', async () => {
+    const wrapper = mountAlerts({
+      fromTimestamp: 1672531200,
+      hasRealizedEvents: true,
+      health: makeHealth({
+        openDataIssues: { byKind: { [IssueKind.MISSING_PRICE]: 2, [IssueKind.NEGATIVE_BALANCE]: 1 }, total: 3 },
+        stale: true,
+        unprocessedFromTs: JAN_15_2026_MS,
+      }),
+      numUnpricedEvents: 2,
+      toTimestamp: 1704067199,
+      unruledEventsCount: 1,
+      updating: true,
+    });
+
+    const staleAlert = wrapper.get('[data-testid="pnl-stale-alert"]');
+    expect(staleAlert.attributes('aria-busy')).toBe('true');
+    expect(staleAlert.attributes('inert')).toBeDefined();
+    expect(staleAlert.classes()).toContain('opacity-60');
+    expect(staleAlert.classes()).toContain('pointer-events-none');
+
+    const processButton = wrapper.get('[data-testid="pnl-process-now"]');
+    expect(processButton.attributes('disabled')).toBeDefined();
+    await processButton.trigger('click');
+    expect(wrapper.emitted('process-now')).toBeUndefined();
+
+    const incompleteAlert = wrapper.get('[data-testid="pnl-incomplete-alert"]');
+    expect(incompleteAlert.attributes('aria-busy')).toBe('true');
+    expect(incompleteAlert.attributes('inert')).toBeDefined();
+    expect(incompleteAlert.classes()).toContain('opacity-60');
+    expect(incompleteAlert.classes()).toContain('pointer-events-none');
+    expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0);
+
+    for (const testId of ['pnl-unpriced-link', 'pnl-data-issues-link', 'pnl-unruled-rules-link']) {
+      const disabledLink = wrapper.get(`[data-testid="${testId}"]`);
+      expect(disabledLink.attributes('role')).toBe('link');
+      expect(disabledLink.attributes('aria-disabled')).toBe('true');
+      expect(disabledLink.attributes('href')).toBeUndefined();
+      expect(disabledLink.attributes('tabindex')).toBeUndefined();
+    }
+
+    await wrapper.setProps({ filter: { fromTimestamp: 1735689600, toTimestamp: 1767225599 }, updating: false });
+    expect(wrapper.get('[data-testid="pnl-incomplete-alert"]').attributes('aria-busy')).toBe('false');
+    expect(wrapper.get('[data-testid="pnl-incomplete-alert"]').attributes('inert')).toBeUndefined();
+    expect(getLink(wrapper, 'pnl-data-issues-link').props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: {
+        kind: [IssueKind.MISSING_PRICE, IssueKind.NEGATIVE_BALANCE],
+        toTimestamp: '1767225599',
+      },
+    });
+
+    const runningWhileUpdating = mountAlerts({
+      health: makeHealth({ stale: true }),
+      processingState: ProcessingState.RUNNING,
+      updating: true,
+    });
+    const runningAlert = runningWhileUpdating.get('[data-testid="pnl-processing-running-alert"]');
+    expect(runningAlert.attributes('inert')).toBeUndefined();
+    expect(runningAlert.classes()).not.toContain('opacity-60');
   });
 });

@@ -446,4 +446,21 @@ describe('pnlBreakdownSection', () => {
     expect(wrapper.text()).toContain('Februar 2025'); // spellchecker:disable-line
     expect(wrapper.get('[data-testid="pnl-breakdown-month-raw-key"]').text()).toBe('2025-02');
   });
+
+  it('should disable inspect links for pointer and keyboard activation while updating', async () => {
+    const wrapper = mountSection({ disabled: true });
+
+    expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0);
+    const inspectAll = wrapper.get('[data-testid="pnl-breakdown-inspect-all-link"]');
+    expect(inspectAll.attributes('role')).toBe('link');
+    expect(inspectAll.attributes('aria-disabled')).toBe('true');
+    expect(inspectAll.attributes('tabindex')).toBeUndefined();
+
+    await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
+    expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0);
+    const rowInspect = wrapper.get('[data-testid="pnl-breakdown-inspect-link"]');
+    expect(rowInspect.attributes('role')).toBe('link');
+    expect(rowInspect.attributes('aria-disabled')).toBe('true');
+    expect(rowInspect.attributes('tabindex')).toBeUndefined();
+  });
 });
