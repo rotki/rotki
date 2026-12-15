@@ -946,6 +946,15 @@ class DBHistoryEvents:
         ).fetchone()[0]
         if location.is_bitcoin():
             join_or_where = 'WHERE'
+            base_bindings: tuple = ()
+        elif location.is_evm():
+            join_or_where = (
+                'INNER JOIN chain_events_info C ON H.identifier=C.identifier '
+                'AND EXISTS ('
+                'SELECT 1 FROM evm_transactions T WHERE T.tx_hash = C.tx_ref AND T.chain_id = ?'
+                ') AND'
+            )
+            base_bindings = (location.to_chain_id(),)
         else:
             sub_query = (
                 'SELECT signature FROM solana_transactions'
@@ -956,9 +965,10 @@ class DBHistoryEvents:
                 'INNER JOIN chain_events_info C ON H.identifier=C.identifier '
                 f'AND C.tx_ref IN ({sub_query}) AND'
             )
+            base_bindings = ()
 
         base_query = f'SELECT H.identifier from history_events H {join_or_where} H.location = ?'
-        bindings: tuple = (location.serialize_for_db(),)
+        bindings: tuple = (*base_bindings, location.serialize_for_db())
         filter_conditions = ''
         if events_to_keep_num != 0:
             if customized_handling == 'preserve_transactions':
@@ -966,11 +976,12 @@ class DBHistoryEvents:
                     ' AND group_identifier NOT IN ('
                     'SELECT H2.group_identifier FROM history_events H2 '
                     'INNER JOIN history_events_mappings M ON H2.identifier = M.parent_identifier '
-                    'WHERE M.name=? AND M.value IN (?, ?))'
+                    'WHERE H2.location=? AND M.name=? AND M.value IN (?, ?))'
                 )
+                bindings += (location.serialize_for_db(), *customized_bindings)
             else:
                 filter_conditions += ' AND identifier NOT IN (SELECT parent_identifier FROM history_events_mappings WHERE name=? AND value IN (?, ?))'  # noqa: E501
-            bindings += customized_bindings
+                bindings += customized_bindings
         if address is not None:
             filter_conditions += ' AND location_label = ?'
             bindings += (address,)
@@ -1008,7 +1019,9 @@ class DBHistoryEvents:
         join_bindings: tuple = ()
         if location.is_evm():
             mappings_table, tx_table = 'evm_tx_mappings', 'evm_transactions'
-            join_on = 'T.tx_hash = C.tx_ref'
+            join_on = 'T.tx_hash = C.tx_ref AND T.chain_id = ?'
+            tx_where = ' WHERE chain_id=?'
+            tx_where_bindings = join_bindings = (location.to_chain_id(),)
         elif location == Location.SOLANA:
             mappings_table, tx_table = 'solana_tx_mappings', 'solana_transactions'
             join_on = 'T.signature = C.tx_ref'
@@ -1041,10 +1054,11 @@ class DBHistoryEvents:
                 f' AND tx_id NOT IN ('
                 f'SELECT DISTINCT T.identifier FROM {tx_table} T '
                 f'INNER JOIN chain_events_info C ON {join_on} '
+                f'INNER JOIN history_events H ON C.identifier = H.identifier '
                 f'INNER JOIN history_events_mappings M ON C.identifier = M.parent_identifier '
-                f'WHERE M.name=? AND M.value IN (?, ?))'
+                f'WHERE H.location=? AND M.name=? AND M.value IN (?, ?))'
             )
-            bindings += (*join_bindings, *customized_bindings)
+            bindings += (*join_bindings, location.serialize_for_db(), *customized_bindings)
 
         write_cursor.execute(query, bindings)
 
