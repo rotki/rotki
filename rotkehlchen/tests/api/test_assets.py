@@ -1377,6 +1377,36 @@ def test_only_ignored_assets(rotkehlchen_api_server: APIServer) -> None:
     assert {entry['identifier'] for entry in result['entries']} == set(ignored_assets)
 
 
+def test_mark_token_of_unsupported_chain_as_spam(
+        rotkehlchen_api_server: APIServer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Tokens of chains that rotki has no accounts in have no balances, but can still be marked
+    as spam, also together with tokens of other chains.
+    """
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    tokens = [EvmToken.initialize(
+        address=make_evm_address(),
+        chain_id=chain_id,
+        token_kind=TokenKind.ERC20,
+        name='Token',
+        symbol='TOKEN',
+        decimals=18,
+    ) for chain_id in (ChainID.LINEA, ChainID.ETHEREUM)]
+    for token in tokens:
+        globaldb.add_asset(token)
+    with db.user_write() as write_cursor:
+        db.add_asset_identifiers(write_cursor, identifiers := [x.identifier for x in tokens])
+
+    assert_proper_response(requests.post(
+        url=api_url_for(rotkehlchen_api_server, 'spamtokenresource'),
+        json={'tokens': identifiers},
+    ))
+    assert [EvmToken(identifier).protocol for identifier in identifiers] == [SPAM_PROTOCOL] * 2
+    with db.conn.read_ctx() as cursor:
+        assert db.get_ignored_asset_ids(cursor).issuperset(identifiers)
+
+
 def test_false_positive(rotkehlchen_api_server: APIServer, globaldb: GlobalDBHandler) -> None:
     """Test the endpoint to add/remove an asset from the whitelist of spam assets"""
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen

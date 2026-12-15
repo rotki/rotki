@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`-` Marking a token as spam no longer fails for tokens of chains that rotki does not track accounts in, such as Linea.
 * :bug:`-` When the rotki server rejects a premium API key, rotki now shows the reason the server gave instead of "Failed to contact rotki server", which read like a network problem.
 * :bug:`-` Debug logs no longer contain premium API keys, exchange and external service API keys, Monerium tokens, API keys in the URLs of RPC nodes or the password given when changing it. These are now redacted in logged requests and responses, as the login password already was.
 * :bug:`-` Hyperliquid transaction queries no longer try the discontinued Hyperscan (Blockscout) API. Etherscan is now the only Hyperliquid indexer, existing Hyperliquid indexer settings are migrated automatically, and Hyperliquid explorer links now open on HyperEVMScan (hyperevmscan.io).
