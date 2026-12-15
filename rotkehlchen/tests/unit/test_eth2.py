@@ -1,6 +1,7 @@
 import os
 import socket
 import threading
+from contextlib import contextmanager
 from time import monotonic
 from typing import TYPE_CHECKING, Final
 from unittest.mock import patch
@@ -855,6 +856,76 @@ def test_combine_block_with_tx_events_without_relay_data(eth2, database):
         extra_data={'validator_index': vindex},
     )
     assert modified_event == events[1]
+
+
+def test_combine_block_with_tx_events_short_circuit_and_query_plan(database: DBHandler) -> None:
+    """Verify early exit when eth_staking_events_info is empty and INNER JOIN plan otherwise."""
+    dbeth2 = DBEth2(database)
+    dbevents = DBHistoryEvents(database)
+    executed_queries: list[tuple[str, tuple]] = []
+    original_read_ctx = database.conn.read_ctx
+
+    class _RecordingCursor:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params=()):
+            executed_queries.append((sql, tuple(params)))
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def __iter__(self):
+            return iter(self._inner)
+
+    @contextmanager
+    def recording_read_ctx():
+        with original_read_ctx() as cursor:
+            yield _RecordingCursor(cursor)
+
+    # With no eth_staking_events_info rows, combine_block_with_tx_events short-circuits
+    # after the single existence probe without executing relay_query or fallback_query.
+    with patch.object(database.conn, 'read_ctx', recording_read_ctx):
+        dbeth2.combine_block_with_tx_events()
+
+    assert len(executed_queries) == 1
+    assert 'eth_staking_events_info' in executed_queries[0][0]
+    assert 'LIMIT 1' in executed_queries[0][0]
+
+    # Insert a non-MEV staking event so eth_staking_events_info is non-empty, then verify
+    # both CTE queries materialize and use INNER JOIN (never LEFT-JOIN).
+    with database.user_write() as write_cursor:
+        dbevents.add_history_events(
+            write_cursor=write_cursor,
+            history=[EthWithdrawalEvent(
+                validator_index=101,
+                timestamp=TimestampMS(1666693607000),
+                amount=ONE,
+                withdrawal_address=ADDR1,
+                is_exit=False,
+            )],
+        )
+
+    executed_queries.clear()
+    with patch.object(database.conn, 'read_ctx', recording_read_ctx):
+        dbeth2.combine_block_with_tx_events()
+
+    assert len(executed_queries) == 3
+    relay_sql, relay_params = executed_queries[1]
+    fallback_sql, fallback_params = executed_queries[2]
+    with database.conn.read_ctx() as cursor:
+        relay_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {relay_sql}', relay_params)
+        ]
+        fallback_plan = [
+            row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {fallback_sql}', fallback_params)
+        ]
+
+    assert any('MATERIALIZE mev_rewards' in line for line in relay_plan), relay_plan
+    assert not any('LEFT-JOIN' in line for line in relay_plan), relay_plan
+    assert any('MATERIALIZE block_productions' in line for line in fallback_plan), fallback_plan
+    assert not any('LEFT-JOIN' in line for line in fallback_plan), fallback_plan
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
