@@ -81,7 +81,6 @@ KEY_REJECTED_SKIP_SECONDS: Final = 600
 BLOCKSCOUT_INCOMPLETE_RANGE_COOLDOWN: Final = HOUR_IN_SECONDS
 # Backstop on how many failed ranges are remembered per chain. The oldest are dropped first.
 BLOCKSCOUT_INCOMPLETE_RANGES_PER_CHAIN: Final = 50
-AUTOSCOUT_INSTANCES: Final[dict[ChainID, str]] = {}  # self launched instances by chains. Not in the PRO apis  # noqa: E501
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -134,12 +133,8 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         self.incomplete_internal_ranges: dict[ChainID, list[tuple[int, int, Timestamp]]] = {}
         self._incomplete_ranges_lock = threading.Lock()
         for chain_id in BLOCKSCOUT_SUPPORTED_CHAINS:
-            if chain_id in AUTOSCOUT_INSTANCES:
-                self.api_urls[chain_id] = f'{AUTOSCOUT_INSTANCES[chain_id]}/api'
-                self.rpc_urls[chain_id] = f'{AUTOSCOUT_INSTANCES[chain_id]}/api/eth-rpc'
-            else:
-                self.api_urls[chain_id] = f'{BLOCKSCOUT_PRO_API_BASE_URL}/{chain_id.serialize()}/api'  # noqa: E501
-                self.rpc_urls[chain_id] = f'{BLOCKSCOUT_PRO_API_BASE_URL}/{chain_id.serialize()}/json-rpc'  # noqa: E501
+            self.api_urls[chain_id] = f'{BLOCKSCOUT_PRO_API_BASE_URL}/{chain_id.serialize()}/api'
+            self.rpc_urls[chain_id] = f'{BLOCKSCOUT_PRO_API_BASE_URL}/{chain_id.serialize()}/json-rpc'  # noqa: E501
 
     def on_api_key_changed(self) -> None:
         with self._key_change_lock:
@@ -237,7 +232,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         if (url := url_map.get(chain_id)) is None:
             raise ChainNotSupported(f'Blockscout does not support {chain_id.name}')
 
-        if chain_id not in AUTOSCOUT_INSTANCES and self._get_api_key() is None:
+        if self._get_api_key() is None:
             # The PRO endpoints reject keyless queries, so a request without a key can only
             # fail. Bail out before spending it (and a rate limiter slot) so the node inquirer
             # moves straight on to the next indexer. This is what lets a user who only has a
@@ -260,11 +255,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
 
     def needs_api_key_for_chain(self, chain_id: ChainID) -> bool:
         """Whether adding a Blockscout api key would let the given chain be queried."""
-        return (
-            chain_id in self.api_urls and
-            chain_id not in AUTOSCOUT_INSTANCES and
-            self._get_api_key() is None
-        )
+        return chain_id in self.api_urls and self._get_api_key() is None
 
     def _get_api_key_for_chain(self, chain_id: ChainID) -> ApiKey | None:
         """Blockscout uses the same api key for all supported chains."""
@@ -379,10 +370,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                 cancellable_sleep(sleep_seconds)
                 continue
 
-            if (
-                response.status_code in KEY_REJECTED_STATUS_CODES and
-                chain_id not in AUTOSCOUT_INSTANCES
-            ):
+            if response.status_code in KEY_REJECTED_STATUS_CODES:
                 # Keyless queries never get this far (_get_url bails out first), so reaching
                 # here means the configured key was rejected as invalid, expired or out of
                 # quota, or its plan does not cover this chain. Distinguish that from a missing
