@@ -5,6 +5,7 @@ import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-iss
 
 const backendUrl = process.env.VITE_BACKEND_URL;
 const LIST_URL = `${backendUrl}/api/1/data_issues`;
+const HEALTH_URL = `${backendUrl}/api/1/data_issues/diagnostics/health`;
 const DISMISS_URL = `${backendUrl}/api/1/data_issues/1/dismiss`;
 const REOPEN_URL = `${backendUrl}/api/1/data_issues/1/reopen`;
 const RESOLVE_URL = `${backendUrl}/api/1/data_issues/1/resolve_manually`;
@@ -82,6 +83,42 @@ describe('useDataIssuesApi request shape', () => {
 
     assert(result.ok);
     expect(result.value.state).toBe('open');
+  });
+
+  it('should GET /diagnostics/health and parse snake_case processing readiness fields', async () => {
+    server.use(http.get(HEALTH_URL, () => HttpResponse.json({
+      message: '',
+      result: {
+        feature_enabled: true,
+        pending_decoding: { total: 41, transactions_by_chain_id: { 1: 41 } },
+        processing: {
+          active: true,
+          has_unprocessed_events: true,
+          last_current_balance_detection_ts_s: null,
+          last_processing_ts_s: null,
+          last_remediation_ts_s: null,
+          observed_at_ts_s: 1710000000,
+          revision: '0:0',
+          stale_from_ts_ms: 0,
+        },
+        status: 'unprocessed',
+      },
+    })));
+
+    const result = await useDataIssuesApi().getAccountingHealth();
+
+    assert(result.ok);
+    expect(result.value).toStrictEqual({
+      featureEnabled: true,
+      pendingDecoding: { total: 41 },
+      processing: {
+        active: true,
+        hasUnprocessedEvents: true,
+        lastProcessingTsS: null,
+        staleFromTsMs: 0,
+      },
+      status: 'unprocessed',
+    });
   });
 });
 

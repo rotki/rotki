@@ -3347,7 +3347,8 @@
       "all_clear_title": "No data issues detected",
       "clear_filters": "Clear filters",
       "filtered": "No issues match these filters.",
-      "none": "No open issues. Everything rotki flagged has been handled."
+      "none": "No open issues. Everything rotki flagged has been handled.",
+      "waiting_processing_title": "Waiting for history processing"
     },
     "filter": {
       "account": "Account",
@@ -3362,6 +3363,9 @@
       "kind": "Kind",
       "protocol": "Protocol",
       "state": "State"
+    },
+    "health": {
+      "error": "Could not check accounting processing status"
     },
     "inline_actions": {
       "add_acquisition": "Add acquisition",
@@ -3412,6 +3416,19 @@
       "highlighting_event": "Highlighting the selected issue's event",
       "title": "Data issues",
       "view_all": "View all"
+    },
+    "processing": {
+      "action": "Process now",
+      "failed": "History processing failed: {message}",
+      "failed_generic": "History processing failed. Try processing again.",
+      "not_started": "History processing could not start right now. Another history task may be running.",
+      "pending_decoding": "{count} transaction is still waiting to be decoded before history processing can finish. | {count} transactions are still waiting to be decoded before history processing can finish.",
+      "phase_balances": "Processing historical balances…",
+      "phase_cost_basis": "Calculating cost basis…",
+      "progress": "{current} of {total} events processed",
+      "running_subtitle": "History is being processed. Data issues will appear here once processing finishes.",
+      "stale_subtitle": "Your history changed since the last processing pass. Process history to check for data issues.",
+      "unprocessed_subtitle": "Your history has not been processed yet. Process history so rotki can check your accounting data for issues."
     },
     "reconciliation": {
       "account_summary": {

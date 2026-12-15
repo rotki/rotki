@@ -8,6 +8,7 @@ import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import DataIssueDetailDrawer from '@/modules/history/data-issues/components/DataIssueDetailDrawer.vue';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
+import DataIssuesProcessingState from '@/modules/history/data-issues/components/DataIssuesProcessingState.vue';
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
 import ResolveManuallyDialog from '@/modules/history/data-issues/components/ResolveManuallyDialog.vue';
@@ -50,8 +51,12 @@ const {
   fetchIssue,
   fields,
   hasActiveFilters,
+  healthError,
+  healthFailed,
   isAllClear,
   isEmpty,
+  isSummaryReady,
+  isWaitingForProcessing,
   modelActionBusy,
   modelDrawerOpen,
   modelEventForm,
@@ -68,6 +73,8 @@ const {
   onResolveRequest,
   onRetry,
   openDetail,
+  processingStatus,
+  processNow,
   reloadAll,
   remediationModalOpen,
   resolveFailure,
@@ -75,6 +82,7 @@ const {
   selectConfirmed,
   selectState,
   showLoading,
+  showWaitingForProcessing,
   summaryFailed,
 } = useDataIssuesPageList(() => mainPage);
 
@@ -189,6 +197,15 @@ onMounted(async () => {
       @retry="detect()"
     />
 
+    <FailureStrip
+      v-if="healthFailed"
+      class="mb-4"
+      :title="t('data_issues.health.error')"
+      :failure="healthError"
+      data-testid="data-issues-health-failure"
+      @retry="reloadAll()"
+    />
+
     <RuiAlert
       v-if="deepLinkError"
       type="warning"
@@ -212,15 +229,30 @@ onMounted(async () => {
       {{ t('data_issues.empty.all_clear_subtitle') }}
     </NoDataScreen>
 
+    <DataIssuesProcessingState
+      v-else-if="showWaitingForProcessing"
+      variant="screen"
+      :status="processingStatus"
+      @process="processNow()"
+    />
+
     <div
       v-else
       class="flex flex-col gap-4"
     >
+      <DataIssuesProcessingState
+        v-if="isWaitingForProcessing"
+        variant="banner"
+        :status="processingStatus"
+        @process="processNow()"
+      />
+
       <DataIssueSummaryBar
         :counts="counts"
         :confirmed-count="confirmedCount"
         :confirmed-active="confirmedActive"
         :failed="summaryFailed"
+        :ready="isSummaryReady"
         :active-states="activeStates"
         @select="selectState($event)"
         @select-confirmed="selectConfirmed()"

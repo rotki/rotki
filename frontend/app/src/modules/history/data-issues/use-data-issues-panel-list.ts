@@ -10,6 +10,7 @@ import { IssueState } from '@/modules/history/data-issues/constants';
 import { buildPanelPayload, PANEL_PAGE_SIZE } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { describeIssue } from '@/modules/history/data-issues/transforms';
 import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
+import { type DataIssuesProcessingSnapshot, useDataIssuesHealth } from '@/modules/history/data-issues/use-data-issues-health';
 import { useDataIssuesSpamAssessments } from '@/modules/history/data-issues/use-data-issues-spam-assessments';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 import { useIssueEventRoute } from '@/modules/history/data-issues/use-issue-retry-state';
@@ -25,11 +26,18 @@ export interface PanelRow {
 interface UseDataIssuesPanelListReturn {
   /** The last load's failure, cleared when the next load starts. */
   error: Readonly<Ref<RequestFailure | undefined>>;
+  healthError: ReturnType<typeof useDataIssuesHealth>['healthError'];
+  healthFailed: ReturnType<typeof useDataIssuesHealth>['healthFailed'];
+  isHealthCurrent: ComputedRef<boolean>;
+  isWaitingForProcessing: ComputedRef<boolean>;
+  loadedOnce: Readonly<Ref<boolean>>;
   loading: Readonly<Ref<boolean>>;
   loadingMore: Readonly<Ref<boolean>>;
+  processingStatus: ComputedRef<DataIssuesProcessingSnapshot>;
   rows: ComputedRef<PanelRow[]>;
   isEmpty: ComputedRef<boolean>;
   hasRemediatingRows: ComputedRef<boolean>;
+  processNow: () => Promise<void>;
   refreshList: () => Promise<void>;
   loadMore: () => Promise<void>;
   reloadAll: () => Promise<void>;
@@ -37,15 +45,25 @@ interface UseDataIssuesPanelListReturn {
 
 /**
  * The panel's paged issue list: one page at a time, appending as the user scrolls.
- * `reloadAll` refreshes the list and the badge summary together, so every caller
- * that changes an issue keeps both in step from a single place.
+ * `reloadAll` refreshes the list, badge summary, and accounting health together, so every caller
+ * that changes an issue keeps them in step from a single place.
  */
 export function useDataIssuesPanelList(filters: MaybeRefOrGetter<Filters>): UseDataIssuesPanelListReturn {
   const { fetchData } = useDataIssues();
   const { refreshSummary } = useDataIssuesSummary();
+  const {
+    healthError,
+    healthFailed,
+    isHealthCurrent,
+    isWaitingForProcessing,
+    processingStatus,
+    processNow,
+    refreshHealth,
+  } = useDataIssuesHealth();
   const issueEventRoute = useIssueEventRoute();
 
   const issues = ref<DataIssue[]>([]);
+  const loadedOnce = shallowRef<boolean>(false);
   const loading = shallowRef<boolean>(false);
   const loadingMore = shallowRef<boolean>(false);
   const offset = shallowRef<number>(0);
@@ -101,16 +119,28 @@ export function useDataIssuesPanelList(filters: MaybeRefOrGetter<Filters>): UseD
   }
 
   async function reloadAll(): Promise<void> {
-    await Promise.all([refreshList(), refreshSummary()]);
+    try {
+      await Promise.all([refreshList(), refreshSummary(), refreshHealth()]);
+    }
+    finally {
+      set(loadedOnce, true);
+    }
   }
 
   return {
     error: shallowReadonly(error),
     hasRemediatingRows,
+    healthError,
+    healthFailed,
     isEmpty,
+    isHealthCurrent,
+    isWaitingForProcessing,
+    loadedOnce: readonly(loadedOnce),
     loading: readonly(loading),
     loadingMore: readonly(loadingMore),
     loadMore,
+    processingStatus,
+    processNow,
     refreshList,
     reloadAll,
     rows,

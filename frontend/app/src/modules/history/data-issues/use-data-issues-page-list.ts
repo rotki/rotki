@@ -16,6 +16,7 @@ import { useDataIssueSurfaceActions, type UseDataIssueSurfaceActionsReturn } fro
 import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { type DetectionResult, useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
+import { type DataIssuesProcessingSnapshot, useDataIssuesHealth } from '@/modules/history/data-issues/use-data-issues-health';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 
 interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsReturn, 'detailBusy' | 'detailFailure'> {
@@ -31,6 +32,9 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   drawerBusy: ComputedRef<boolean>;
   /** Failure scoped to the currently selected issue in the drawer. */
   drawerFailure: UseDataIssueSurfaceActionsReturn['detailFailure'];
+  /** The last accounting health check failed, so a 0 cannot affirm health. */
+  healthError: ReturnType<typeof useDataIssuesHealth>['healthError'];
+  healthFailed: ReturnType<typeof useDataIssuesHealth>['healthFailed'];
   /** The last summary refresh failed, so `counts` are stale and a 0 does not mean all clear. */
   summaryFailed: Ref<boolean>;
   dismissInlinePanels: () => void;
@@ -42,12 +46,21 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   modelPagination: WritableComputedRef<TablePaginationData>;
   /** Whether the loading indicator shows, held up for a minimum time. */
   showLoading: Readonly<Ref<boolean>>;
-  /** All clear only when both the table and the summary read succeeded. */
+  /** All clear only when table, summary, and health reads succeeded and history processing is current. */
   isAllClear: ComputedRef<boolean>;
+  /** Whether the summary bar may affirm all clear (loaded, no failures, processing current). */
+  isSummaryReady: ComputedRef<boolean>;
+  /** Whether history processing is outstanding, running, or failed. */
+  isWaitingForProcessing: ComputedRef<boolean>;
+  /** Snapshot driving the waiting screen and inline refresh banner. */
+  processingStatus: ComputedRef<DataIssuesProcessingSnapshot>;
+  /** True when the full-page waiting screen should replace the table (no existing issues yet). */
+  showWaitingForProcessing: ComputedRef<boolean>;
   activeStates: ComputedRef<string[]>;
   hasActiveFilters: ComputedRef<boolean>;
   isEmpty: ComputedRef<boolean>;
-  /** Reloads the table and the summary together. */
+  processNow: () => Promise<void>;
+  /** Reloads the table, summary, and accounting health together. */
   reloadAll: () => Promise<void>;
   selectConfirmed: () => void;
   selectState: (issueState: IssueState) => void;
@@ -64,6 +77,15 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
   const router = useRouter();
   const { fetchData, fetchIssue } = useDataIssues();
   const { baselineTotal, confirmedCount, counts, dismissInlinePanels, refreshSummary, summaryFailed } = useDataIssuesSummary();
+  const {
+    healthError,
+    healthFailed,
+    isHealthCurrent,
+    isWaitingForProcessing,
+    processingStatus,
+    processNow,
+    refreshHealth,
+  } = useDataIssuesHealth();
   const fields = useDataIssueFields();
   const tableFilters = ref<Filters>({});
 
@@ -122,7 +144,7 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
 
   async function reloadAll(): Promise<void> {
     try {
-      await Promise.all([refresh(), refreshSummary()]);
+      await Promise.all([refresh(), refreshSummary(), refreshHealth()]);
     }
     finally {
       set(loadedOnce, true);
@@ -131,8 +153,18 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
 
   const hasAnyIssues = computed<boolean>(() => get(baselineTotal) > 0);
 
-  /** All clear only when both the table and the summary read succeeded: a failed one leaves the table up to say why. */
-  const isAllClear = computed<boolean>(() => get(loadedOnce) && !get(hasAnyIssues) && !get(fetchError) && !get(summaryFailed));
+  /** True once loaded with no read failures and completed, current history processing. */
+  const isSummaryReady = computed<boolean>(() =>
+    get(loadedOnce) && !get(fetchError) && !get(summaryFailed) && get(isHealthCurrent),
+  );
+
+  /** All clear only when table, summary, and health reads succeeded and history processing is current. */
+  const isAllClear = computed<boolean>(() => get(isSummaryReady) && !get(hasAnyIssues));
+
+  /** Full-page waiting screen only when no existing issues are present to keep visible. */
+  const showWaitingForProcessing = computed<boolean>(() =>
+    get(loadedOnce) && !get(hasAnyIssues) && !get(fetchError) && get(isWaitingForProcessing),
+  );
 
   // Holding the indicator this long keeps a fast fetch, or the remediation poll, from flickering it.
   const MIN_LOADING_MS = 500;
@@ -207,14 +239,21 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     fetchIssue,
     fields,
     hasActiveFilters,
+    healthError,
+    healthFailed,
     isAllClear,
     isEmpty,
+    isSummaryReady,
+    isWaitingForProcessing,
     modelFilters,
     modelPagination,
+    processingStatus,
+    processNow,
     reloadAll,
     selectConfirmed,
     selectState,
     showLoading: readonly(showLoading),
+    showWaitingForProcessing,
     summaryFailed,
   };
 }

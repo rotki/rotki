@@ -1,7 +1,9 @@
 import type { SpamPrediction, SpamPredictionResponse, SpamPredictionToken } from '@/modules/assets/api/use-asset-spam-prediction-api';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { DataIssueError } from '@/modules/history/data-issues/types';
 import type { UseDataIssueRemediationActionsOptions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { DetectionResult } from '@/modules/history/data-issues/use-data-issues-detection';
+import type { DataIssuesProcessingSnapshot } from '@/modules/history/data-issues/use-data-issues-health';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
@@ -11,7 +13,9 @@ import { nextTick, type Ref, ref, shallowRef } from 'vue';
 import { RequestFailed, type RequestFailure } from '@/modules/core/api/request-result';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import DataIssueDetailDrawer from '@/modules/history/data-issues/components/DataIssueDetailDrawer.vue';
+import DataIssuesProcessingState from '@/modules/history/data-issues/components/DataIssuesProcessingState.vue';
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
+import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import DataIssuesView from '@/modules/history/data-issues/DataIssuesView.vue';
 import NoDataScreen from '@/modules/shell/components/NoDataScreen.vue';
@@ -28,15 +32,40 @@ interface MockState {
   detectFailure?: NamedFailure;
   error?: RequestFailure;
   filters: Record<string, unknown>;
+  healthError?: DataIssueError;
+  healthFailed: boolean;
+  isHealthCurrent: boolean;
   isLoading: boolean;
+  isWaitingForProcessing: boolean;
+  processingStatus: DataIssuesProcessingSnapshot;
   rows: DataIssue[];
   summaryFailed: boolean;
+}
+
+function defaultProcessingStatus(): DataIssuesProcessingSnapshot {
+  return {
+    active: false,
+    failed: false,
+    hasCompletedFirstPass: true,
+    notStarted: false,
+    pendingDecodingCount: 0,
+  };
 }
 
 const state = vi.hoisted((): MockState => ({
   baselineTotal: 0,
   filters: {},
+  healthFailed: false,
+  isHealthCurrent: true,
   isLoading: false,
+  isWaitingForProcessing: false,
+  processingStatus: {
+    active: false,
+    failed: false,
+    hasCompletedFirstPass: true,
+    notStarted: false,
+    pendingDecodingCount: 0,
+  },
   rows: [],
   summaryFailed: false,
 }));
@@ -99,6 +128,8 @@ const spies = vi.hoisted(() => ({
   detect: vi.fn<() => Promise<DetectionResult>>(),
   dismiss: vi.fn<(id: number) => Promise<unknown>>(),
   predictSpam: vi.fn<(tokens: SpamPredictionToken[]) => Promise<SpamPredictionResponse>>(),
+  processNow: vi.fn<() => Promise<void>>(),
+  refreshHealth: vi.fn<() => Promise<void>>(),
 }));
 
 vi.mock(import('@/modules/assets/api/use-asset-spam-prediction-api'), async importOriginal => ({
@@ -172,6 +203,18 @@ vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
   },
 }));
 
+vi.mock('@/modules/history/data-issues/use-data-issues-health', () => ({
+  useDataIssuesHealth: (): Record<string, unknown> => ({
+    healthError: shallowRef(state.healthError),
+    healthFailed: ref(state.healthFailed),
+    isHealthCurrent: ref(state.isHealthCurrent),
+    isWaitingForProcessing: ref(state.isWaitingForProcessing),
+    processingStatus: ref(state.processingStatus),
+    processNow: spies.processNow,
+    refreshHealth: spies.refreshHealth,
+  }),
+}));
+
 function createIssue(id: number, issueState: IssueState): DataIssue {
   return {
     asset: 'ETH',
@@ -200,6 +243,7 @@ async function createWrapper(mainPage = true): Promise<VueWrapper<InstanceType<t
       stubs: {
         DataIssueDetailDrawer: true,
         DataIssueRemediationModals: true,
+        DataIssuesProcessingState: true,
         DataIssuesTable: true,
         DataIssuesTabs: true,
         DataIssueSummaryBar: true,
@@ -222,11 +266,18 @@ describe('data-issues view empty states', () => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
     spies.predictSpam.mockResolvedValue({});
+    spies.processNow.mockResolvedValue(undefined);
+    spies.refreshHealth.mockResolvedValue(undefined);
     state.baselineTotal = 0;
     state.detectFailure = undefined;
     state.error = undefined;
     state.filters = {};
+    state.healthError = undefined;
+    state.healthFailed = false;
+    state.isHealthCurrent = true;
     state.isLoading = false;
+    state.isWaitingForProcessing = false;
+    state.processingStatus = defaultProcessingStatus();
     state.rows = [];
     state.summaryFailed = false;
   });
@@ -295,6 +346,91 @@ describe('data-issues view empty states', () => {
     expect(table.props('emptyDescription')).toBe('data_issues.empty.none');
     expect(table.props('showClearFilters')).toBe(false);
   });
+
+  it('should show waiting for history processing before the first pass instead of affirming health', async () => {
+    state.baselineTotal = 0;
+    state.isHealthCurrent = false;
+    state.isWaitingForProcessing = true;
+    state.processingStatus = { ...defaultProcessingStatus(), hasCompletedFirstPass: false };
+    const wrapper = await createWrapper();
+
+    expect(wrapper.findComponent(NoDataScreen).exists()).toBe(false);
+    expect(wrapper.findComponent(DataIssuesTable).exists()).toBe(false);
+    const processing = wrapper.findComponent(DataIssuesProcessingState);
+    expect(processing.exists()).toBe(true);
+    expect(processing.props('variant')).toBe('screen');
+    expect(processing.props('status')).toStrictEqual(state.processingStatus);
+
+    processing.vm.$emit('process');
+    expect(spies.processNow).toHaveBeenCalledOnce();
+  });
+
+  it('should show waiting progress during an active pass with zero issues and never affirm health', async () => {
+    state.baselineTotal = 0;
+    state.isHealthCurrent = false;
+    state.isWaitingForProcessing = true;
+    state.processingStatus = {
+      ...defaultProcessingStatus(),
+      active: true,
+      hasCompletedFirstPass: false,
+      progress: { current: 100, total: 500 },
+    };
+    const wrapper = await createWrapper();
+
+    expect(wrapper.findComponent(NoDataScreen).exists()).toBe(false);
+    const processing = wrapper.findComponent(DataIssuesProcessingState);
+    expect(processing.exists()).toBe(true);
+    expect(processing.props('variant')).toBe('screen');
+    expect(processing.props('status')).toMatchObject({ active: true, progress: { current: 100, total: 500 } });
+  });
+
+  it('should show the waiting screen with failure state after a failed pass instead of affirming health', async () => {
+    state.baselineTotal = 0;
+    state.isHealthCurrent = false;
+    state.isWaitingForProcessing = true;
+    state.processingStatus = {
+      ...defaultProcessingStatus(),
+      failed: true,
+      failure: 'processing crashed',
+      hasCompletedFirstPass: false,
+    };
+    const wrapper = await createWrapper();
+
+    expect(wrapper.findComponent(NoDataScreen).exists()).toBe(false);
+    const processing = wrapper.findComponent(DataIssuesProcessingState);
+    expect(processing.exists()).toBe(true);
+    expect(processing.props('status')).toMatchObject({ failed: true, failure: 'processing crashed' });
+  });
+
+  it('should show a health failure strip and refuse all clear when checking health fails', async () => {
+    state.baselineTotal = 0;
+    state.isHealthCurrent = false;
+    state.healthFailed = true;
+    state.healthError = { cause: new Error('health down'), message: 'health down', type: 'network' };
+    const wrapper = await createWrapper();
+
+    expect(wrapper.findComponent(NoDataScreen).exists()).toBe(false);
+    const strip = wrapper.find('[data-testid="data-issues-health-failure"]');
+    expect(strip.exists()).toBe(true);
+    expect(strip.text()).toContain('data_issues.health.error');
+    expect(wrapper.findComponent(DataIssueSummaryBar).props('ready')).toBe(false);
+  });
+
+  it('should keep existing issues visible with an inline banner during later refreshes and prevent summary all-clear', async () => {
+    state.baselineTotal = 3;
+    state.rows = [createIssue(1, IssueState.OPEN)];
+    state.isHealthCurrent = false;
+    state.isWaitingForProcessing = true;
+    state.processingStatus = { ...defaultProcessingStatus(), active: true, hasCompletedFirstPass: true };
+    const wrapper = await createWrapper();
+
+    expect(wrapper.findComponent(NoDataScreen).exists()).toBe(false);
+    expect(wrapper.findComponent(DataIssuesTable).exists()).toBe(true);
+    expect(wrapper.findComponent(DataIssueSummaryBar).props('ready')).toBe(false);
+    const banner = wrapper.findComponent(DataIssuesProcessingState);
+    expect(banner.exists()).toBe(true);
+    expect(banner.props('variant')).toBe('banner');
+  });
 });
 
 describe('data-issues view failures', () => {
@@ -305,10 +441,16 @@ describe('data-issues view failures', () => {
     state.detectFailure = undefined;
     state.error = undefined;
     state.filters = {};
+    state.healthError = undefined;
+    state.healthFailed = false;
+    state.isHealthCurrent = true;
     state.isLoading = false;
+    state.isWaitingForProcessing = false;
+    state.processingStatus = defaultProcessingStatus();
     state.rows = [];
     state.summaryFailed = false;
     spies.detect.mockResolvedValue({ cancelled: false, conflict: false, success: true });
+    spies.refreshHealth.mockResolvedValue(undefined);
   });
 
   it('should name a failed balance check on the page, with a retry that checks again', async () => {
@@ -435,11 +577,17 @@ describe('data-issues view loading and polling', () => {
     // `flushPromises` waits on `setImmediate`, so only the timers the view schedules are faked.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     spies.predictSpam.mockResolvedValue({});
+    spies.refreshHealth.mockResolvedValue(undefined);
     state.baselineTotal = 4;
     state.detectFailure = undefined;
     state.error = undefined;
     state.filters = {};
+    state.healthError = undefined;
+    state.healthFailed = false;
+    state.isHealthCurrent = true;
     state.isLoading = false;
+    state.isWaitingForProcessing = false;
+    state.processingStatus = defaultProcessingStatus();
     state.rows = [createIssue(1, IssueState.OPEN)];
     state.summaryFailed = false;
   });
@@ -524,8 +672,14 @@ describe('data-issues view spam estimates', () => {
     state.detectFailure = undefined;
     state.error = undefined;
     state.filters = {};
+    state.healthError = undefined;
+    state.healthFailed = false;
+    state.isHealthCurrent = true;
     state.isLoading = false;
+    state.isWaitingForProcessing = false;
+    state.processingStatus = defaultProcessingStatus();
     state.summaryFailed = false;
+    spies.refreshHealth.mockResolvedValue(undefined);
     state.rows = [{
       asset: token,
       autoRemediationAttempts: [],

@@ -29,7 +29,11 @@ export function useDataIssuesPanelPolling(
   reload: () => Promise<void>,
 ): void {
   const { syncCompleted } = useSyncCompleted();
-  const { currentBalanceDetectionCompleted, historicalBalanceProcessingCompleted } = storeToRefs(useHistoricalBalanceProcessingStore());
+  const {
+    currentBalanceDetectionCompleted,
+    historicalBalanceProcessingCompleted,
+    historicalBalanceProcessingFailed,
+  } = storeToRefs(useHistoricalBalanceProcessingStore());
   const { remediationCompleted } = storeToRefs(useDataIssueRemediationStore());
   const inboxStore = useDataIssuesInboxStore();
   const { issuesInvalidated } = storeToRefs(inboxStore);
@@ -59,7 +63,13 @@ export function useDataIssuesPanelPolling(
       set(pendingRefresh, true);
   });
 
-  watch([historicalBalanceProcessingCompleted, currentBalanceDetectionCompleted, remediationCompleted, issuesInvalidated], () => {
+  watch([
+    historicalBalanceProcessingCompleted,
+    historicalBalanceProcessingFailed,
+    currentBalanceDetectionCompleted,
+    remediationCompleted,
+    issuesInvalidated,
+  ], () => {
     if (get(active))
       startPromise(reload());
     else

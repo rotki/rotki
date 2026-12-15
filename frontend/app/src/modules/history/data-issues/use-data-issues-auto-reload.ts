@@ -17,7 +17,11 @@ import { useSyncCompleted } from '@/modules/shell/sync-progress/use-sync-complet
  * @param reload - reloads the list and its summary
  */
 export function useDataIssuesAutoReload(reload: () => Promise<void>): void {
-  const { currentBalanceDetectionCompleted, historicalBalanceProcessingCompleted } = storeToRefs(useHistoricalBalanceProcessingStore());
+  const {
+    currentBalanceDetectionCompleted,
+    historicalBalanceProcessingCompleted,
+    historicalBalanceProcessingFailed,
+  } = storeToRefs(useHistoricalBalanceProcessingStore());
   const { remediationCompleted } = storeToRefs(useDataIssueRemediationStore());
   const inboxStore = useDataIssuesInboxStore();
   const { issuesInvalidated } = storeToRefs(inboxStore);
@@ -26,7 +30,14 @@ export function useDataIssuesAutoReload(reload: () => Promise<void>): void {
   inboxStore.incrementReloadListeners();
   onScopeDispose(() => inboxStore.decrementReloadListeners());
 
-  watch([syncCompleted, historicalBalanceProcessingCompleted, currentBalanceDetectionCompleted, remediationCompleted, issuesInvalidated], () => {
+  watch([
+    syncCompleted,
+    historicalBalanceProcessingCompleted,
+    historicalBalanceProcessingFailed,
+    currentBalanceDetectionCompleted,
+    remediationCompleted,
+    issuesInvalidated,
+  ], () => {
     startPromise(reload());
   });
 }

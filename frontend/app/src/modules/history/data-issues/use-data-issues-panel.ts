@@ -3,11 +3,13 @@ import type { RequestFailure } from '@/modules/core/api/request-result';
 import type { FieldDef } from '@/modules/core/table/pill/core/types';
 import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { DataIssuesProcessingSnapshot, UseDataIssuesHealthReturn } from '@/modules/history/data-issues/use-data-issues-health';
 import { startPromise } from '@shared/utils';
 import { useScroll, useVirtualList, type UseVirtualListReturn } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, watch } from 'vue';
 import { panelFilterFields } from '@/modules/history/data-issues/data-issues-panel-utils';
+import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssueFields } from '@/modules/history/data-issues/use-data-issue-fields';
 import { useDataIssueSurfaceActions, type UseDataIssueSurfaceActionsReturn } from '@/modules/history/data-issues/use-data-issue-surface-actions';
 import { type PanelRow, useDataIssuesPanelList } from '@/modules/history/data-issues/use-data-issues-panel-list';
@@ -24,12 +26,20 @@ const ROW_GAP = 8;
 export const ITEM_HEIGHT = CARD_HEIGHT + ROW_GAP;
 
 interface UseDataIssuesPanelReturn extends UseDataIssueSurfaceActionsReturn {
+  allIssuesRoute: RouteLocationRaw;
   /** The last load's failure, cleared when the next load starts. */
   error: Readonly<Ref<RequestFailure | undefined>>;
+  healthError: UseDataIssuesHealthReturn['healthError'];
+  healthFailed: UseDataIssuesHealthReturn['healthFailed'];
   isEmpty: ComputedRef<boolean>;
+  isHealthCurrent: ComputedRef<boolean>;
+  isWaitingForProcessing: ComputedRef<boolean>;
+  loadedOnce: Readonly<Ref<boolean>>;
   loading: Readonly<Ref<boolean>>;
   loadingMore: Readonly<Ref<boolean>>;
   panelFields: FieldDef[];
+  processingStatus: ComputedRef<DataIssuesProcessingSnapshot>;
+  processNow: () => Promise<void>;
   refreshList: () => Promise<void>;
   reloadAll: () => Promise<void>;
   selectedSpamAssessment: ComputedRef<PanelRow['spamAssessment']>;
@@ -57,10 +67,17 @@ export function useDataIssuesPanel(panelFilters: MaybeRefOrGetter<Filters>): Use
   const {
     error,
     hasRemediatingRows,
+    healthError,
+    healthFailed,
     isEmpty,
+    isHealthCurrent,
+    isWaitingForProcessing,
+    loadedOnce,
     loading,
     loadingMore,
     loadMore,
+    processingStatus,
+    processNow,
     refreshList,
     reloadAll,
     rows,
@@ -117,17 +134,25 @@ export function useDataIssuesPanel(panelFilters: MaybeRefOrGetter<Filters>): Use
 
   return {
     ...surfaceActions,
+    allIssuesRoute: dataIssuesRoute(),
     clearSelection,
     containerProps,
     error,
     goToEvent,
     hasActiveSelection,
+    healthError,
+    healthFailed,
     isActiveRow,
     isEmpty,
+    isHealthCurrent,
+    isWaitingForProcessing,
+    loadedOnce,
     loading,
     loadingMore,
     onResolveFromCard,
     panelFields,
+    processingStatus,
+    processNow,
     refreshList,
     reloadAll,
     selectedSpamAssessment,

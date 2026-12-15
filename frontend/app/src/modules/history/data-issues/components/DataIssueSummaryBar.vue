@@ -7,13 +7,15 @@ import { useI18n } from 'vue-i18n';
 import { IssueState, STATE_META } from '@/modules/history/data-issues/constants';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 
-const { activeStates, confirmedActive = false, confirmedCount = 0, counts, failed = false } = defineProps<{
+const { activeStates, confirmedActive = false, confirmedCount = 0, counts, failed = false, ready = false } = defineProps<{
   counts: StateCounts;
   activeStates: string[];
   confirmedCount?: number;
   confirmedActive?: boolean;
   /** The counts could not be refreshed, so zeros do not mean all clear. */
   failed?: boolean;
+  /** History processing has completed and is current, so zero open issues means all clear. */
+  ready?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -45,7 +47,7 @@ const cards = computed(() => SUMMARY_STATES.map((state) => {
   };
 }));
 
-const allClear = computed<boolean>(() => !failed && SUMMARY_STATES.every(state => counts[state] === 0));
+const allClear = computed<boolean>(() => ready && !failed && SUMMARY_STATES.every(state => counts[state] === 0));
 </script>
 
 <template>

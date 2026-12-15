@@ -8,7 +8,14 @@ import { ApiValidationError } from '@/modules/core/api/types/errors';
 import { HTTPStatus } from '@/modules/core/api/types/http';
 import { mapCollectionResponse } from '@/modules/core/common/data/collection-utils';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
-import { type DataIssue, DataIssue as DataIssueSchema, DataIssuesCollectionResponse, type DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
+import {
+  type AccountingHealth,
+  AccountingHealth as AccountingHealthSchema,
+  type DataIssue,
+  DataIssue as DataIssueSchema,
+  DataIssuesCollectionResponse,
+  type DataIssuesRequestPayload,
+} from '@/modules/history/data-issues/schemas';
 
 const BASE = '/data_issues';
 
@@ -39,6 +46,7 @@ function toDataIssueError(cause: unknown): DataIssueError {
 }
 
 interface UseDataIssuesApiReturn {
+  getAccountingHealth: () => ResultAsync<AccountingHealth, DataIssueError>;
   listIssues: (payload: DataIssuesRequestPayload) => ResultAsync<Collection<DataIssue>, DataIssueError>;
   getIssue: (id: number) => ResultAsync<DataIssue, DataIssueError>;
   dismissIssue: (id: number) => ResultAsync<DataIssue, DataIssueError>;
@@ -48,6 +56,12 @@ interface UseDataIssuesApiReturn {
 }
 
 export function useDataIssuesApi(): UseDataIssuesApiReturn {
+  const getAccountingHealth = async (): ResultAsync<AccountingHealth, DataIssueError> =>
+    fromAsync(async () => {
+      const response = await api.get<unknown>(`${BASE}/diagnostics/health`, VALID_STATUSES);
+      return AccountingHealthSchema.parse(response);
+    }, toDataIssueError);
+
   const listIssues = async (
     payload: DataIssuesRequestPayload,
   ): ResultAsync<Collection<DataIssue>, DataIssueError> =>
@@ -106,6 +120,7 @@ export function useDataIssuesApi(): UseDataIssuesApiReturn {
 
   return {
     dismissIssue,
+    getAccountingHealth,
     getIssue,
     listIssues,
     reopenIssue,

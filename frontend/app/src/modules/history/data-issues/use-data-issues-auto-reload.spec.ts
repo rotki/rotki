@@ -49,6 +49,16 @@ describe('useDataIssuesAutoReload', () => {
     expect(reload).toHaveBeenCalledOnce();
   });
 
+  it('should reload when historical balance processing fails', async () => {
+    const reload = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    mountView(reload);
+
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingFailed('boom');
+    await nextTick();
+
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
   it('should reload when current balance detection completes', async () => {
     const reload = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
     mountView(reload);
