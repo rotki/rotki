@@ -16,7 +16,6 @@ from rotkehlchen.chain.evm.constants import (
 from rotkehlchen.chain.evm.decoding.interfaces import (
     EvmDecoderInterface,
     ReloadableDecoderMixin,
-    get_globaldb_change_state,
 )
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
@@ -25,7 +24,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
     EvmDecodingOutput,
 )
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
-from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.handler import GlobalDBHandler, GlobalDBState
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChecksumEvmAddress
@@ -83,7 +82,7 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         )
         self.pools: set[ChecksumEvmAddress] = set()
         self.sy_tokens: set[ChecksumEvmAddress] = set()
-        self._loaded_globaldb_state: tuple[int, int] | None = None
+        self._loaded_globaldb_state: GlobalDBState | None = None
 
     def _decode_pendle_events(self, context: DecoderContext) -> EvmDecodingOutput:
         """This method decodes the following pendle events:
@@ -699,12 +698,12 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         elif (
             len(self.pools) != 0 and
             len(self.sy_tokens) != 0 and
-            (current_state := get_globaldb_change_state()) is not None and
+            (current_state := GlobalDBHandler().get_change_state()) is not None and
             self._loaded_globaldb_state == current_state
         ):
             return None  # we didn't update the globaldb cache, and we have the data already
 
-        pre_read_state = get_globaldb_change_state()
+        pre_read_state = GlobalDBHandler().get_change_state()
         with GlobalDBHandler().conn.read_ctx() as cursor:
             self.pools = set(globaldb_get_general_cache_values(  # type: ignore[arg-type]  # addresses are always checksummed
                 cursor=cursor,
@@ -715,11 +714,8 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 key_parts=(CacheType.PENDLE_SY_TOKENS, chain_id_str),
             ))
 
-        post_read_state = get_globaldb_change_state()
         self._loaded_globaldb_state = (
-            pre_read_state
-            if pre_read_state is not None and post_read_state == pre_read_state
-            else None
+            pre_read_state if pre_read_state == GlobalDBHandler().get_change_state() else None
         )
         return self.addresses_to_decoders()
 

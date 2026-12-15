@@ -65,7 +65,7 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
-from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.handler import GlobalDBHandler, GlobalDBState
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address, deserialize_timestamp
@@ -140,7 +140,7 @@ class VelodromeLikeDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderM
         self.voter_address = voter_address
         self.drome_rotki_address = drome_rotki_address
         self.token_symbol = token_symbol
-        self._loaded_fee_bribe_state: tuple[int, int] | None = None
+        self._loaded_fee_bribe_state: GlobalDBState | None = None
 
     @property
     def pools(self) -> set[ChecksumEvmAddress]:

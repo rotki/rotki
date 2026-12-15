@@ -6,6 +6,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from operator import itemgetter
 from pathlib import Path
+from string import ascii_lowercase, ascii_uppercase
 from threading import Lock
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
@@ -70,6 +71,7 @@ from rotkehlchen.types import (
     Timestamp,
     TokenKind,
 )
+from rotkehlchen.utils.data_structures import LRUCacheWithRemove
 from rotkehlchen.utils.misc import (
     timestamp_to_date,
     timestamp_to_daystart_timestamp,
@@ -104,6 +106,16 @@ HISTORICAL_PRICE_MISS_PRUNE_INTERVAL_SECONDS: Final = DAY_IN_SECONDS
 MANUAL_PRICE_CHANGES_RETENTION_MS: Final = 30 * DAY_IN_MILLISECONDS
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+type GlobalDBState = tuple[DBConnection, int]
+type ManualPrice = tuple[Asset, Asset, Price]
+_ASCII_LOWER: Final = str.maketrans(ascii_uppercase, ascii_lowercase)
+
+
+def _price_asset_key(identifier: str) -> str:
+    """Match price_history's SQLite NOCASE collation, which only folds ASCII letters."""
+    return identifier.lower() if identifier.isascii() else identifier.translate(_ASCII_LOWER)
 
 
 class ManualPriceChanges(NamedTuple):
@@ -183,14 +195,12 @@ class GlobalDBHandler:
     # connection may first be needed concurrently from any two threads
     _packaged_db_conn_lock: Lock = Lock()
     _price_misses_guard_lock: Lock = Lock()
-    _manual_current_prices_lock: Lock = Lock()
     msg_aggregator: MessagesAggregator | None = None
     _price_misses_global_generation: int = 0
     _price_misses_asset_generation: defaultdict[str, int]
     _price_misses_last_prune_ts: int  # when expired misses were last deleted by this process
-    _manual_current_prices_cache: tuple[int, dict[str, tuple[Asset, Asset, Price]]] | None = None
-    _manual_current_prices_generation: int = 0
-    _collections_revision_cache: tuple[int, int, str] | None = None
+    _manual_current_prices_cache: LRUCacheWithRemove[str, tuple[GlobalDBState, ManualPrice | None]]
+    _collections_revision_cache: tuple[GlobalDBState, str] | None = None
 
     def __new__(   # noqa: PYI034  # singleton is an exception
             cls,
@@ -225,8 +235,7 @@ class GlobalDBHandler:
         GlobalDBHandler.__instance._price_misses_global_generation = 0
         GlobalDBHandler.__instance._price_misses_asset_generation = defaultdict(int)
         GlobalDBHandler.__instance._price_misses_last_prune_ts = 0
-        GlobalDBHandler.__instance._manual_current_prices_cache = None
-        GlobalDBHandler.__instance._manual_current_prices_generation = 0
+        GlobalDBHandler.__instance._manual_current_prices_cache = LRUCacheWithRemove(maxsize=4096)
         GlobalDBHandler.__instance._collections_revision_cache = None
 
         global_dir = data_dir / GLOBALDIR_NAME
@@ -260,10 +269,20 @@ class GlobalDBHandler:
         """This should only be called after initialization of the global DB"""
         return self._data_directory / GLOBALDIR_NAME / GLOBALDB_NAME  # type: ignore [operator]
 
+    def get_change_state(self) -> GlobalDBState | None:
+        """Only reuse cached rows on the same connection, outside writes and savepoints.
+
+        Check the state before and after loading so a concurrent write cannot make
+        old rows appear current. Rolled back writes can only cause an extra read.
+        """
+        conn = self.conn
+        changes = conn.total_changes
+        if conn.write_task_ident is not None or conn.savepoint_task_ident is not None:
+            return None
+        return conn, changes
+
     def cleanup(self) -> None:
-        with GlobalDBHandler._manual_current_prices_lock:
-            self._manual_current_prices_generation += 1
-            self._manual_current_prices_cache = None
+        self._manual_current_prices_cache.clear()
         self._collections_revision_cache = None
         self.conn.close()
         if self._packaged_db_conn is not None:
@@ -1353,7 +1372,6 @@ class GlobalDBHandler:
                     f'but it was not found in the DB',
                 )
             GlobalDBHandler.bump_price_misses_generation((identifier,))
-        GlobalDBHandler.invalidate_manual_current_prices_cache()
 
     @staticmethod
     def get_assets_with_symbol(
@@ -1500,11 +1518,8 @@ class GlobalDBHandler:
         # Group queries by case-insensitive (from_asset, to_asset) pair so each pair
         # runs range query(ies) over idx_price_history_pair_timestamp instead of N queries.
         grouped: defaultdict[tuple[str, str], list[tuple[Timestamp, int]]] = defaultdict(list)
-        canonical_ids: dict[tuple[str, str], tuple[str, str]] = {}
         for idx, (from_asset, to_asset, timestamp) in enumerate(query_data):
-            key = (from_asset.identifier.lower(), to_asset.identifier.lower())
-            if key not in canonical_ids:
-                canonical_ids[key] = (from_asset.identifier, to_asset.identifier)
+            key = (_price_asset_key(from_asset.identifier), _price_asset_key(to_asset.identifier))
             grouped[key].append((timestamp, idx))
 
         base_query = (
@@ -1522,9 +1537,8 @@ class GlobalDBHandler:
         prices_results: list[HistoricalPrice | None] = [None] * len(query_data)
 
         with GlobalDBHandler().conn.read_ctx() as cursor:
-            for key, entries in grouped.items():
+            for (from_id, to_id), entries in grouped.items():
                 entries.sort(key=itemgetter(0))
-                from_id, to_id = canonical_ids[key]
 
                 # Build merged (range_lo, range_hi, interval_entries) chunks
                 intervals: list[tuple[int, int, list[tuple[Timestamp, int]]]] = []
@@ -1604,9 +1618,6 @@ class GlobalDBHandler:
 
         If any addition causes a DB error it's skipped and an error is logged
         """
-        has_manual_current = any(
-            entry.source == HistoricalPriceOracle.MANUAL_CURRENT for entry in entries
-        )
         try:
             with GlobalDBHandler().conn.write_ctx() as write_cursor:
                 write_cursor.executemany(
@@ -1635,9 +1646,6 @@ class GlobalDBHandler:
                         log.error(
                             f'Failed to add {entry!s} due to {entry_error!s}. Skipping entry addition',  # noqa: E501
                         )
-        finally:
-            if has_manual_current:
-                GlobalDBHandler.invalidate_manual_current_prices_cache()
 
     @staticmethod
     def add_single_historical_price(entry: HistoricalPrice) -> bool:
@@ -1669,8 +1677,6 @@ class GlobalDBHandler:
             )
             return False
 
-        if entry.source == HistoricalPriceOracle.MANUAL_CURRENT:
-            GlobalDBHandler.invalidate_manual_current_prices_cache()
         return True
 
     @staticmethod
@@ -1766,8 +1772,6 @@ class GlobalDBHandler:
                         to_asset=entry.to_asset,
                         timestamp=entry.timestamp,
                     )
-        if any(entry.source == HistoricalPriceOracle.MANUAL_CURRENT for entry in entries):
-            GlobalDBHandler.invalidate_manual_current_prices_cache()
 
     @staticmethod
     def add_manual_latest_price(from_asset: Asset, to_asset: Asset, price: Price) -> set[Asset]:
@@ -1840,95 +1844,57 @@ class GlobalDBHandler:
                 'SELECT from_asset, to_asset FROM price_history WHERE source_type=? AND (from_asset=? OR to_asset=?)',  # noqa: E501
                 (HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(), from_asset.identifier, from_asset.identifier),  # noqa: E501
             )
-            assets_to_invalidate = {Asset(asset) for entry in write_cursor for asset in entry}
-
-        GlobalDBHandler.invalidate_manual_current_prices_cache()
-        return assets_to_invalidate
-
-    @staticmethod
-    def invalidate_manual_current_prices_cache() -> None:
-        """Clear the in-memory manual current prices map after a committed write."""
-        if (instance := GlobalDBHandler.__instance) is None:
-            return
-        with GlobalDBHandler._manual_current_prices_lock:
-            instance._manual_current_prices_generation += 1
-            instance._manual_current_prices_cache = None
-
-    @staticmethod
-    def _get_cached_manual_current_prices() -> dict[str, tuple[Asset, Asset, Price]]:
-        """Return the cached lowercase-keyed map of manual current prices, loading once on miss.
-
-        Bypasses both cache read and cache write while a write transaction or savepoint is
-        active on the connection so uncommitted/rolled-back rows are seen by the writer and
-        never leak into the shared cache.
-        """
-        instance = GlobalDBHandler()
-        conn = instance.conn
-        conn_id = id(conn)
-        write_in_progress = (
-            conn.write_task_ident is not None or
-            conn.savepoint_task_ident is not None
-        )
-        if (
-            write_in_progress is False and
-            (cached := instance._manual_current_prices_cache) is not None and
-            cached[0] == conn_id
-        ):
-            return cached[1]
-
-        generation = instance._manual_current_prices_generation
-        with conn.read_ctx() as read_cursor:
-            loaded = {
-                from_asset.lower(): (
-                    Asset(from_asset),
-                    Asset(to_asset),
-                    deserialize_price(price),
-                )
-                for from_asset, to_asset, price in read_cursor.execute(
-                    'SELECT from_asset, to_asset, price FROM price_history WHERE source_type=?',
-                    (HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(),),
-                )
-            }
-
-        if write_in_progress is False:
-            with GlobalDBHandler._manual_current_prices_lock:
-                if (
-                    instance.conn is conn and
-                    instance._manual_current_prices_generation == generation and
-                    conn.write_task_ident is None and
-                    conn.savepoint_task_ident is None
-                ):
-                    instance._manual_current_prices_cache = (conn_id, loaded)
-
-        return loaded
+            return {Asset(asset) for entry in write_cursor for asset in entry}
 
     @staticmethod
     def get_manual_current_price(asset: Asset) -> tuple[Asset, Price] | None:
-        """Reads manual current price of an asset. If no price is found returns None."""
-        if (entry := GlobalDBHandler._get_cached_manual_current_prices().get(
-            asset.identifier.lower(),
-        )) is None:
-            return None
-
-        return entry[1], entry[2]
+        """The stored identifier may differ in casing from the requested asset."""
+        return next(iter(GlobalDBHandler.get_manual_current_prices([asset]).values()), None)
 
     @staticmethod
     def get_manual_current_prices(
             assets: Sequence[Asset],
     ) -> dict[Asset, tuple[Asset, Price]]:
-        """Read the manual current prices for assets in bulk."""
+        """Cache hits and misses per asset. Query only missing keys via the pair index.
+
+        Filtering by source alone would scan all historical prices on every cold lookup.
+        Keep the database spelling of each asset in the returned mapping.
+        """
         if len(assets) == 0:
             return {}
 
-        cached = GlobalDBHandler._get_cached_manual_current_prices()
-        if len(cached) == 0:
-            return {}
-
+        instance = GlobalDBHandler()
+        state = instance.get_change_state()
         prices: dict[Asset, tuple[Asset, Price]] = {}
+        missing: dict[str, ManualPrice | None] = {}
         for asset in assets:
-            if (entry := cached.get(asset.identifier.lower())) is not None:
+            key = _price_asset_key(asset.identifier)
+            if (
+                state is None or
+                (cached := instance._manual_current_prices_cache.get(key)) is None or
+                cached[0] != state
+            ):
+                missing[key] = None
+            elif (entry := cached[1]) is not None:
                 prices[entry[0]] = (entry[1], entry[2])
 
+        if len(missing) == 0:
+            return prices
+
+        with instance.conn.read_ctx() as cursor:
+            for chunk, placeholders in get_query_chunks(data=list(missing)):
+                for from_id, to_id, raw_price in cursor.execute(
+                    'SELECT from_asset, to_asset, price FROM price_history '
+                    f'WHERE source_type=? AND from_asset IN ({placeholders})',
+                    (HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(), *chunk),
+                ):
+                    entry = (Asset(from_id), Asset(to_id), deserialize_price(raw_price))
+                    missing[_price_asset_key(from_id)] = entry
+                    prices[entry[0]] = (entry[1], entry[2])
+
+        if state is not None and state == instance.get_change_state():
+            for key, entry in missing.items():
+                instance._manual_current_prices_cache.add(key, (state, entry))
         return prices
 
     @staticmethod
@@ -1976,8 +1942,7 @@ class GlobalDBHandler:
                     f'Not found manual current price to delete for asset {asset!s}',
                 )
 
-        GlobalDBHandler.invalidate_manual_current_prices_cache()
-        return assets_to_invalidate
+            return assets_to_invalidate
 
     @staticmethod
     def get_manual_prices(
@@ -2044,8 +2009,6 @@ class GlobalDBHandler:
             )
             return False
 
-        if entry.source == HistoricalPriceOracle.MANUAL_CURRENT:
-            GlobalDBHandler.invalidate_manual_current_prices_cache()
         return True
 
     @staticmethod
@@ -2094,8 +2057,6 @@ class GlobalDBHandler:
                 timestamp=timestamp,
             )
 
-        if source_type == HistoricalPriceOracle.MANUAL_CURRENT:
-            GlobalDBHandler.invalidate_manual_current_prices_cache()
         return True
 
     @staticmethod
@@ -2122,8 +2083,6 @@ class GlobalDBHandler:
                         (from_asset.identifier, source.serialize_for_db()),
                     )
                     GlobalDBHandler.bump_price_misses_generation((from_asset.identifier,))
-            if source is None or source == HistoricalPriceOracle.MANUAL_CURRENT:
-                GlobalDBHandler.invalidate_manual_current_prices_cache()
         except rsqlite.IntegrityError as e:
             log.error(
                 f'Failed to delete historical prices from {from_asset} to {to_asset} '
@@ -2410,7 +2369,6 @@ class GlobalDBHandler:
                         user_db_cursor.execute(f'INSERT INTO assets(identifier) VALUES {ids_processed};')  # noqa: E501
                         user_db_cursor.switch_foreign_keys('ON')
 
-                    GlobalDBHandler.invalidate_manual_current_prices_cache()
                     with user_db.conn.read_ctx() as cursor:
                         # Update the owned assets table
                         user_db.update_owned_assets_in_globaldb(cursor)
@@ -2498,7 +2456,6 @@ class GlobalDBHandler:
                     write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
                     # TODO: think about how to implement multiassets insertion
                     write_cursor.switch_foreign_keys('ON')
-                GlobalDBHandler.invalidate_manual_current_prices_cache()
             except rsqlite.Error as e:
                 log.error(f'Failed to restore assets in globaldb due to {e!s}')
                 return False, 'Failed to restore assets. Read logs to get more information.'
@@ -2800,30 +2757,18 @@ class GlobalDBHandler:
 
     @staticmethod
     def get_collections_revision() -> str:
-        """Return a deterministic digest of GlobalDB asset collection mappings.
-
-        Memoized per connection ``total_changes`` (matching ``DBHandler.get_entries_count``)
-        so idle scheduler ticks and PnL reads avoid scanning ``multiasset_mappings`` and
-        re-hashing on every call, while any committed write to GlobalDB invalidates it.
-        """
+        """Memoize the collection digest until the next GlobalDB write."""
         instance = GlobalDBHandler()
-        conn = instance.conn
-        conn_id = id(conn)
-        total_changes = conn.total_changes
-        write_in_progress = (
-            conn.write_task_ident is not None or
-            conn.savepoint_task_ident is not None
-        )
+        state = instance.get_change_state()
         if (
-            write_in_progress is False and
+            state is not None and
             (cached := instance._collections_revision_cache) is not None and
-            cached[0] == conn_id and
-            cached[1] == total_changes
+            cached[0] == state
         ):
-            return cached[2]
+            return cached[1]
 
         digest = hashlib.blake2b(digest_size=16)
-        with conn.read_ctx() as cursor:
+        with instance.conn.read_ctx() as cursor:
             for collection_id, asset_id in cursor.execute(
                 'SELECT mm.collection_id, mm.asset '
                 'FROM multiasset_mappings AS mm '
@@ -2833,13 +2778,8 @@ class GlobalDBHandler:
                 digest.update(f'{collection_id}:{asset_id}\n'.encode())
         revision = digest.hexdigest()
 
-        if (
-            write_in_progress is False and
-            conn.total_changes == total_changes and
-            conn.write_task_ident is None and
-            conn.savepoint_task_ident is None
-        ):
-            instance._collections_revision_cache = (conn_id, total_changes, revision)
+        if state is not None and state == instance.get_change_state():
+            instance._collections_revision_cache = (state, revision)
 
         return revision
 

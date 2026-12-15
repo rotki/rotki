@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.chain.optimism.node_inquirer import OptimismInquirer
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
 
 
 UNDERLYING_ASSET_PRICES = {
@@ -2916,6 +2917,7 @@ def test_manual_current_prices_memory_cache_and_invalidation(globaldb: GlobalDBH
     # Add a manual price -> cache invalidated and reloaded
     manual_price = Price(FVal('50000'))
     GlobalDBHandler.add_manual_latest_price(from_asset=A_BTC, to_asset=A_USD, price=manual_price)
+    assert globaldb.get_manual_current_prices([A_BTC, A_ETH]) == {A_BTC: (A_USD, manual_price)}
     assert GlobalDBHandler.get_manual_current_price(Asset('btc')) == (A_USD, manual_price)
     with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
         assert GlobalDBHandler.get_manual_current_prices([Asset('btc'), A_ETH]) == {
@@ -2928,80 +2930,49 @@ def test_manual_current_prices_memory_cache_and_invalidation(globaldb: GlobalDBH
     assert GlobalDBHandler.get_manual_current_price(A_BTC) is None
 
 
+def _insert_manual_eth_price(cursor: DBCursor, price: str) -> None:
+    cursor.execute(
+        'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+        'VALUES (?, ?, ?, ?, ?)',
+        ('ETH', 'USD', HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(), ts_now(), price),
+    )
+
+
+@pytest.mark.parametrize('warm_cache', [True, False])
+@pytest.mark.parametrize('use_savepoint', [True, False])
 def test_manual_current_prices_cache_skips_uncommitted_and_rolled_back_writes(
         globaldb: GlobalDBHandler,
+        warm_cache: bool,
+        use_savepoint: bool,
 ) -> None:
-    """Active write/savepoint transactions must read live rows and never poison the cache."""
-    manual_current_source = HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db()
-    uncommitted_price = Price(FVal('9999'))
+    """Active writes must see their own changes without caching rolled-back rows."""
+    if warm_cache:
+        assert globaldb.get_manual_current_price(A_ETH) is None
 
-    def insert_uncommitted_and_rollback(
-            ctx_factory: Any,
-            *,
-            expect_cache_empty: bool,
-            check_bulk: bool = False,
-            error_msg: str,
-    ) -> None:
-        with ctx_factory() as cursor:
-            cursor.execute(
-                'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
-                'VALUES (?, ?, ?, ?, ?)',
-                (A_ETH.identifier, A_USD.identifier, manual_current_source, ts_now(), '9999'),
-            )
-            assert GlobalDBHandler.get_manual_current_price(A_ETH) == (A_USD, uncommitted_price)
-            if check_bulk:
-                assert GlobalDBHandler.get_manual_current_prices([A_ETH]) == {
-                    A_ETH: (A_USD, uncommitted_price),
-                }
-            if expect_cache_empty:
-                assert globaldb._manual_current_prices_cache is None
-            raise RuntimeError(error_msg)
+    with (  # noqa: PT012  # rollback must follow the reads inside the transaction
+        pytest.raises(RuntimeError, match='rollback'),
+        (globaldb.conn.savepoint_ctx() if use_savepoint else globaldb.conn.write_ctx()) as cursor,
+    ):
+        _insert_manual_eth_price(cursor, '9999')
+        expected = (A_USD, Price(FVal('9999')))
+        assert globaldb.get_manual_current_price(A_ETH) == expected
+        assert globaldb.get_manual_current_prices([A_ETH]) == {A_ETH: expected}
+        raise RuntimeError('rollback')
 
-    # 1. Warm cache: uncommitted write inside write_ctx is visible, and rollback leaves it clean
-    assert GlobalDBHandler.get_manual_current_price(A_ETH) is None
-    with pytest.raises(RuntimeError, match='rollback warm'):
-        insert_uncommitted_and_rollback(
-            globaldb.conn.write_ctx,
-            expect_cache_empty=False,
-            check_bulk=True,
-            error_msg='rollback warm',
-        )
-    assert GlobalDBHandler.get_manual_current_price(A_ETH) is None
-
-    # 2. Cold cache: reading inside write_ctx must not populate cache with uncommitted data
-    GlobalDBHandler.invalidate_manual_current_prices_cache()
-    with pytest.raises(RuntimeError, match='rollback cold'):
-        insert_uncommitted_and_rollback(
-            globaldb.conn.write_ctx,
-            expect_cache_empty=True,
-            error_msg='rollback cold',
-        )
-    assert GlobalDBHandler.get_manual_current_price(A_ETH) is None
+    assert globaldb.get_manual_current_price(A_ETH) is None
     with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
-        assert GlobalDBHandler.get_manual_current_price(A_ETH) is None
+        assert globaldb.get_manual_current_price(A_ETH) is None
         read_spy.assert_not_called()
 
-    # 3. Savepoint: reading inside a rolled-back savepoint sees live data and does not cache it
-    GlobalDBHandler.invalidate_manual_current_prices_cache()
-    with pytest.raises(RuntimeError, match='rollback savepoint'):
-        insert_uncommitted_and_rollback(
-            globaldb.conn.savepoint_ctx,
-            expect_cache_empty=True,
-            error_msg='rollback savepoint',
-        )
-    assert GlobalDBHandler.get_manual_current_price(A_ETH) is None
 
-    # 4. Concurrent invalidation mid-load must prevent storing stale data into the cache
-    GlobalDBHandler.invalidate_manual_current_prices_cache()
-    original_read_ctx = globaldb.conn.read_ctx
-
-    def invalidating_read_ctx():
-        GlobalDBHandler.invalidate_manual_current_prices_cache()
-        return original_read_ctx()
-
-    with patch.object(globaldb.conn, 'read_ctx', side_effect=invalidating_read_ctx):
-        assert GlobalDBHandler.get_manual_current_price(A_ETH) is None
-    assert globaldb._manual_current_prices_cache is None
+def test_manual_prices_skip_cache_if_state_changes_during_read(globaldb: GlobalDBHandler) -> None:
+    """Do not publish rows read across a concurrent write."""
+    states = [globaldb.get_change_state(), None]
+    with patch.object(globaldb, 'get_change_state', side_effect=states):
+        assert globaldb.get_manual_current_price(A_ETH) is None
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert globaldb.get_manual_current_price(A_ETH) is None
+        read_spy.assert_called_once()
 
 
 def test_manual_current_oracle_processing_pairs_thread_local(globaldb: GlobalDBHandler) -> None:
@@ -3034,3 +3005,34 @@ def test_manual_current_oracle_processing_pairs_thread_local(globaldb: GlobalDBH
 
     assert errors == []
     assert results == [Price(FVal('200')), Price(FVal('200'))]
+
+
+def test_manual_prices_follow_committed_writes(globaldb: GlobalDBHandler) -> None:
+    """A committed change outside the price helpers must invalidate an already warm cache."""
+    assert globaldb.get_manual_current_price(A_ETH) is None
+    with globaldb.conn.write_ctx() as cursor:
+        _insert_manual_eth_price(cursor, '42')
+    assert globaldb.get_manual_current_price(A_ETH) == (A_USD, Price(FVal(42)))
+
+
+def test_manual_price_lookup_isolates_invalid_rows(globaldb: GlobalDBHandler) -> None:
+    """An invalid price for an unrelated pair must not break all current price lookups."""
+    with globaldb.conn.write_ctx() as cursor:
+        _insert_manual_eth_price(cursor, 'bad')
+    assert globaldb.get_manual_current_prices([A_BTC]) == {}
+    assert globaldb.get_manual_current_price(A_BTC) is None
+
+
+def test_price_cache_keys_match_sqlite_nocase(globaldb: GlobalDBHandler) -> None:
+    """SQLite NOCASE folds ASCII letters only. The Kelvin sign is distinct from K."""
+    asset, other = Asset('KRW'), Asset('\N{KELVIN SIGN}RW')
+    price, ts = Price(FVal(2)), ts_now()
+    globaldb.add_manual_latest_price(from_asset=asset, to_asset=A_USD, price=price)
+    assert globaldb.get_manual_current_price(Asset('krw')) == (A_USD, price)
+    assert globaldb.get_manual_current_price(other) is None
+    result = globaldb.get_historical_prices(
+        [(asset, A_USD, ts), (other, A_USD, ts)],
+        max_seconds_distance=60,
+    )
+    assert result[0] is not None and result[0].price == price
+    assert result[1] is None

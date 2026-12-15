@@ -14,7 +14,6 @@ from rotkehlchen.chain.ethereum.utils import should_update_protocol_cache
 from rotkehlchen.chain.evm.decoding.interfaces import (
     EvmDecoderInterface,
     ReloadableDecoderMixin,
-    get_globaldb_change_state,
 )
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
@@ -33,7 +32,7 @@ from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
-from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.handler import GlobalDBHandler, GlobalDBState
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChecksumEvmAddress, TokenKind
@@ -65,7 +64,7 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
     ):
         super().__init__(evm_inquirer, base_tools, msg_aggregator)
         self.supertoken_addresses: dict[ChecksumEvmAddress, ChecksumEvmAddress | None] = {}
-        self._loaded_globaldb_state: tuple[int, int] | None = None
+        self._loaded_globaldb_state: GlobalDBState | None = None
         assert self.node_inquirer.chain_id in CFA_V1_ADDRESSES, f'No Superfluid CFA address defined for {self.node_inquirer.chain_id.name}'  # noqa: E501
         self.cfa_v1_address = CFA_V1_ADDRESSES[self.node_inquirer.chain_id]
 
@@ -82,12 +81,12 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
             query_superfluid_tokens(chain_id=self.node_inquirer.chain_id)
         elif (
             len(self.supertoken_addresses) != 0 and
-            (current_state := get_globaldb_change_state()) is not None and
+            (current_state := GlobalDBHandler().get_change_state()) is not None and
             self._loaded_globaldb_state == current_state
         ):
             return None
 
-        pre_read_state = get_globaldb_change_state()
+        pre_read_state = GlobalDBHandler().get_change_state()
         with GlobalDBHandler().conn.read_ctx() as cursor:
             cached_super_tokens = globaldb_get_general_cache_values(
                 cursor=cursor,
@@ -101,11 +100,8 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 if underlying_address != 'native' else None
             )
 
-        post_read_state = get_globaldb_change_state()
         self._loaded_globaldb_state = (
-            pre_read_state
-            if pre_read_state is not None and post_read_state == pre_read_state
-            else None
+            pre_read_state if pre_read_state == GlobalDBHandler().get_change_state() else None
         )
         return self.addresses_to_decoders()
 
