@@ -1,10 +1,11 @@
 import logging
-from typing import TYPE_CHECKING
 
+import pytest
+
+from rotkehlchen.chain.evm.types import NodeName
 from rotkehlchen.logging import RotkehlchenLogsAdapter, redact_sensitive
-
-if TYPE_CHECKING:
-    import pytest
+from rotkehlchen.types import SupportedBlockchain
+from rotkehlchen.utils.redaction import redact_url
 
 
 def test_sensitive_key_redaction(caplog: pytest.LogCaptureFixture) -> None:
@@ -78,8 +79,36 @@ def test_redact_sensitive() -> None:
     }
     assert data['api_key'] == 'key'  # the input is not modified
 
-    # containers without secrets come back as the same objects, so nothing is copied
+    # values that are not sensitive are preserved
     clean = {'entries': [{'asset': 'ETH', 'amount': '1'}], 'total': None}
     assert redact_sensitive(clean) == clean
     assert redact_sensitive(None) is None
     assert redact_sensitive(b'raw body') == b'raw body'
+
+
+@pytest.mark.parametrize(('url', 'expected'), [
+    ('https://mainnet.helius-rpc.com/?api-key=SECRET', 'https://mainnet.helius-rpc.com/?[REDACTED]'),
+    ('https://mainnet.infura.io/v3/SECRET', 'https://mainnet.infura.io/[REDACTED]'),
+    ('https://node.example/v2?key=/v2SECRET', 'https://node.example/[REDACTED]?[REDACTED]'),
+    ('https://user:SECRET@node.example:8545', 'https://[REDACTED]@node.example:8545'),
+    ('node.example/SECRET', 'node.example/[REDACTED]'),
+    ('http://[SECRET', '[REDACTED]'),
+    ('http://localhost:8545', 'http://localhost:8545'),
+    ('localhost:8545', 'localhost:8545'),
+    ('', ''),
+])
+def test_redact_url(url: str, expected: str) -> None:
+    """Only the host of a url is kept, in the url itself, in errors and in a logged node"""
+    assert redact_url(url) == expected
+    assert 'SECRET' not in redact_url(url, f'401 Client Error: Unauthorized for url: {url}')
+    node = NodeName(name='node', endpoint=url, owned=True, blockchain=SupportedBlockchain.ETHEREUM)
+    assert 'SECRET' not in f'{node} {node!r} {[node]}'
+    assert node.endpoint == url
+
+
+def test_redact_url_in_connection_error() -> None:
+    """Connection errors repeat only the path and the query of the url"""
+    assert redact_url(
+        'https://mainnet.infura.io/v3/SECRET',
+        "HTTPSConnectionPool(host='mainnet.infura.io', port=443): Max retries exceeded with url: /v3/SECRET",  # noqa: E501
+    ) == "HTTPSConnectionPool(host='mainnet.infura.io', port=443): Max retries exceeded with url: /[REDACTED]"  # noqa: E501

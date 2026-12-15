@@ -1,3 +1,4 @@
+import logging
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -6,6 +7,7 @@ import pytest
 import requests
 
 from rotkehlchen.chain.evm.types import EvmIndexer
+from rotkehlchen.chain.mixins.rpc_nodes import SolanaNodeCapabilities
 from rotkehlchen.constants.misc import ONE
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.externalapis.helius import HELIUS_RPC_URL
@@ -439,3 +441,41 @@ def test_disconnect_monerium_forgets_previous_connection(
     with db.conn.read_ctx() as cursor:
         for name in (DBCacheStatic.MONERIUM_OAUTH_CREDENTIALS, DBCacheStatic.LAST_MONERIUM_QUERY_TS):  # noqa: E501
             assert db.get_static_cache(cursor=cursor, name=name) is None
+
+
+def test_helius_key_is_not_logged(
+        rotkehlchen_api_server: APIServer,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The Helius key is part of the endpoint of its solana node. Clients get the configured
+    endpoint, but the key stays out of the api logs and out of the node connection logs."""
+    caplog.set_level(logging.DEBUG)
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    node_inquirer = rotki.chains_aggregator.solana.node_inquirer
+    endpoint = f'{HELIUS_RPC_URL}?api-key={(api_key := "helius-key-not-for-logs")}'
+    with patch.object(node_inquirer, 'connect_to_multiple_nodes'):
+        assert_proper_sync_response_with_result(requests.put(
+            api_url_for(rotkehlchen_api_server, 'externalservicesresource'),
+            json={'services': [{'name': 'helius', 'api_key': api_key}]},
+        ))
+
+    nodes = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'rpcnodesresource', blockchain='solana'),
+    ))
+    assert next(node['endpoint'] for node in nodes if node['name'] == 'Helius') == endpoint
+    assert "'endpoint': 'https://mainnet.helius-rpc.com/?[REDACTED]'" in caplog.text
+
+    node = next(
+        node.node_info for node in rotki.data.db.get_rpc_nodes(SupportedBlockchain.SOLANA)
+        if node.node_info.name == 'Helius'
+    )
+    assert node.endpoint == endpoint
+    with (
+        patch('rotkehlchen.chain.mixins.rpc_nodes.Client.is_connected', return_value=True),
+        patch.dict(node_inquirer.known_node_capabilities, {
+            'Helius': SolanaNodeCapabilities(is_archive=True, supports_program_accounts=True),
+        }),
+    ):
+        assert node_inquirer.attempt_connect(node=node) == (True, '')
+    assert 'Connected Solana node' in caplog.text
+    assert api_key not in caplog.text

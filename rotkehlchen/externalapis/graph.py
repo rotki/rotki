@@ -17,6 +17,7 @@ from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.interface import ExternalServiceWithApiKey
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import ApiKey, ExternalService
+from rotkehlchen.utils.network import redact_secret
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -116,7 +117,7 @@ class Graph(ExternalServiceWithApiKey):
                 # https://gql.readthedocs.io/en/latest/advanced/error_handling.html
                 # Kind of guessing here ... these may be the only ones we can backoff for
                 base_msg = f'The Graph query to {self.graph_label}({self.subgraph_id}) failed'
-                error_msg = str(e)
+                error_msg = redact_secret(str(e), self.api_key)
                 if 'Subgraph not authorized by user' in error_msg:
                     raise RemoteError(f'{base_msg} because subgraph is not authorized. {error_msg}') from e  # noqa: E501
                 if 'invalid bearer token: invalid auth token' in error_msg:
@@ -144,7 +145,10 @@ class Graph(ExternalServiceWithApiKey):
                     raise RemoteError(f'{base_msg}. No retries left.') from e
 
             except (GraphQLError, TransportError) as e:
-                raise RemoteError(f'Failed to query the graph for {querystr} due to {e}') from e
+                raise RemoteError(
+                    f'Failed to query the graph for {querystr} due to '
+                    f'{redact_secret(str(e), self.api_key)}',
+                ) from e
             else:
                 break
 

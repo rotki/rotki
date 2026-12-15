@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.utils.misc import is_production, timestamp_to_date, ts_now
+from rotkehlchen.utils.redaction import REDACTED_VALUE, redact_url
 
 PYWSGI_RE = re.compile(r'\[(.*)\] ')
 
@@ -27,19 +28,33 @@ SENSITIVE_KEYS: Final = frozenset((
     'access_token',
     'refresh_token',
 ))
+# Keys whose values are node urls. Providers put the credentials in the url itself.
+URL_KEYS: Final = frozenset((
+    'endpoint',
+    'ksm_rpc_endpoint',
+    'dot_rpc_endpoint',
+    'beacon_rpc_endpoint',
+    'btc_mempool_api',
+))
 # The log kwargs that carry API request bodies and responses
 REDACTED_KWARGS: Final = ('json_data', 'result')
-REDACTED_VALUE: Final = '[REDACTED]'
 
 
 def redact_sensitive(data: Any) -> Any:
-    """Return a copy of data with the value of every key in SENSITIVE_KEYS replaced, at
-    any depth. The input is not modified."""
+    """Return a copy of data with the value of every key in SENSITIVE_KEYS replaced, and the
+    credentials in the value of every key in URL_KEYS, at any depth. The input is not
+    modified."""
     if isinstance(data, dict):
-        return {
-            key: REDACTED_VALUE if key in SENSITIVE_KEYS else redact_sensitive(value)
-            for key, value in data.items()
-        }
+        redacted = {}
+        for key, value in data.items():
+            if key in SENSITIVE_KEYS:
+                redacted[key] = REDACTED_VALUE
+            elif key in URL_KEYS and isinstance(value, str):
+                redacted[key] = redact_url(value)
+            else:
+                redacted[key] = redact_sensitive(value)
+
+        return redacted
 
     if isinstance(data, list | tuple):
         return type(data)(redact_sensitive(item) for item in data)
