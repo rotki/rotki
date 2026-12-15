@@ -79,6 +79,38 @@ describe('useDataIssuesApi request shape', () => {
     expect(capturedQueries[1]?.get('kind')).toBe('missing_price');
   });
 
+  it('should forward PnL report scope params in unix seconds on the wire', async () => {
+    const capturedQueries: URLSearchParams[] = [];
+    server.use(http.get(LIST_URL, ({ request }) => {
+      capturedQueries.push(new URL(request.url).searchParams);
+      return HttpResponse.json({ message: '', result: { entries: [], entriesFound: 0, entriesLimit: -1 } });
+    }));
+
+    await useDataIssuesApi().listIssues({
+      limit: 10,
+      offset: 0,
+      pnlFromTimestamp: 1672531200,
+      pnlReportScope: true,
+      pnlToTimestamp: 1704067199,
+    });
+    await useDataIssuesApi().listIssues({
+      kind: 'missing_price',
+      limit: 10,
+      offset: 0,
+      pnlReportScope: true,
+      pnlToTimestamp: 1704067199,
+    });
+
+    expect(capturedQueries).toHaveLength(2);
+    expect(capturedQueries[0]?.get('pnl_report_scope')).toBe('true');
+    expect(capturedQueries[0]?.get('pnl_from_timestamp')).toBe('1672531200');
+    expect(capturedQueries[0]?.get('pnl_to_timestamp')).toBe('1704067199');
+    expect(capturedQueries[1]?.get('pnl_report_scope')).toBe('true');
+    expect(capturedQueries[1]?.get('pnl_from_timestamp')).toBeNull();
+    expect(capturedQueries[1]?.get('pnl_to_timestamp')).toBe('1704067199');
+    expect(capturedQueries[1]?.get('kind')).toBe('missing_price');
+  });
+
   it('should forward manual_only query parameter when filtering confirmed issues', async () => {
     let sent: URLSearchParams | undefined;
     server.use(http.get(LIST_URL, ({ request }) => {

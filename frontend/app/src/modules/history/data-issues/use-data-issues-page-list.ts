@@ -9,7 +9,7 @@ import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue, watch, type WritableComputedRef } from 'vue';
 import { useRouter } from 'vue-router';
 import { useServerTable } from '@/modules/core/table/use-server-table';
-import { DEFAULT_LIST_STATES, IssueState } from '@/modules/history/data-issues/constants';
+import { DEFAULT_LIST_STATES, IssueState, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
 import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssueFields } from '@/modules/history/data-issues/use-data-issue-fields';
 import { useDataIssueSurfaceActions, type UseDataIssueSurfaceActionsReturn } from '@/modules/history/data-issues/use-data-issue-surface-actions';
@@ -17,6 +17,7 @@ import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesAutoReload, useDataIssuesReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { type DetectionResult, useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
 import { type DataIssuesProcessingSnapshot, useDataIssuesHealth } from '@/modules/history/data-issues/use-data-issues-health';
+import { type DataIssuesPnlScope, useDataIssuesPnlScope } from '@/modules/history/data-issues/use-data-issues-pnl-scope';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 
 interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsReturn, 'detailBusy' | 'detailFailure'> {
@@ -60,6 +61,12 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   activeStates: ComputedRef<string[]>;
   hasActiveFilters: ComputedRef<boolean>;
   isEmpty: ComputedRef<boolean>;
+  /** Removes the Realized PnL report scope from the URL and table query. */
+  clearPnlScope: () => void;
+  /** Active Realized PnL report scope, when navigated from a Realized PnL review link. */
+  pnlScope: Readonly<Ref<DataIssuesPnlScope | undefined>>;
+  /** Formatted UTC range label for the active Realized PnL scope, or `null` for all-time. */
+  pnlScopeRangeLabel: ComputedRef<string | null>;
   processNow: () => Promise<void>;
   /** Reloads the table, summary, and accounting health together. */
   reloadAll: () => Promise<void>;
@@ -89,12 +96,14 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
   } = useDataIssuesHealth();
   const fields = useDataIssueFields();
   const tableFilters = ref<Filters>({});
+  const { pnlScope, pnlScopeParamSource, pnlScopeRangeLabel, resetPnlScope } = useDataIssuesPnlScope(() => toValue(mainPage));
 
   const {
     collection: state,
     error: fetchError,
     filter: modelFilters,
     isLoading,
+    markUserIntent,
     pagination: modelPagination,
     refetch: refresh,
     setFilter: updateFilter,
@@ -102,11 +111,18 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     fetch: fetchData,
     fields,
     filters: tableFilters,
-    params: [{
-      isDefault: true,
-      to: 'request',
-      values: computed<Record<string, unknown>>(() => (isManualOnlyFilter(get(tableFilters).manualOnly) ? {} : { state: [...DEFAULT_LIST_STATES] })),
-    }],
+    params: [
+      {
+        isDefault: true,
+        to: 'request',
+        values: computed<Record<string, unknown>>(() => {
+          if (isManualOnlyFilter(get(tableFilters).manualOnly))
+            return {};
+          return { state: [...(get(pnlScope) ? NON_TERMINAL_STATES : DEFAULT_LIST_STATES)] };
+        }),
+      },
+      pnlScopeParamSource,
+    ],
     urlState: toValue(mainPage) ? { keep: ['issue'], mode: 'route' } : { mode: 'none' },
   });
 
@@ -118,25 +134,38 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
   });
 
   const confirmedActive = computed<boolean>(() => isManualOnlyFilter(get(modelFilters).manualOnly));
-  const hasActiveFilters = computed<boolean>(() => Object.keys(get(modelFilters)).length > 0);
+  const hasActiveFilters = computed<boolean>(() => Object.keys(get(modelFilters)).length > 0 || Boolean(get(pnlScope)));
   const isEmpty = computed<boolean>(() => get(state).data.length === 0);
   const hasRemediatingRows = computed<boolean>(() =>
     get(state).data.some(issue => issue.state === IssueState.AUTO_REMEDIATING),
   );
 
+  function clearPnlScope(): void {
+    if (!get(pnlScope))
+      return;
+    markUserIntent();
+    resetPnlScope();
+  }
+
   function selectState(issueState: IssueState): void {
     const next = { ...get(modelFilters) };
     delete next.manualOnly;
+    if (get(pnlScope) && !NON_TERMINAL_STATES.includes(issueState))
+      resetPnlScope();
     updateFilter({ ...next, state: [issueState] }, 'user');
   }
 
   function selectConfirmed(): void {
     const next = { ...get(modelFilters) };
     delete next.state;
+    if (get(pnlScope))
+      resetPnlScope();
     updateFilter({ ...next, manualOnly: true }, 'user');
   }
 
   function clearFilters(): void {
+    if (get(pnlScope))
+      resetPnlScope();
     updateFilter({}, 'user');
   }
 
@@ -221,6 +250,7 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     ...surfaceActions,
     activeStates,
     clearFilters,
+    clearPnlScope,
     collection: state,
     confirmedActive,
     confirmedCount,
@@ -243,6 +273,8 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     isWaitingForProcessing,
     modelFilters,
     modelPagination,
+    pnlScope,
+    pnlScopeRangeLabel,
     processingStatus,
     processNow,
     reloadAll,

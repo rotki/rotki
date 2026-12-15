@@ -1,11 +1,15 @@
+import type { LocationQuery } from 'vue-router';
 import type { SpamPrediction, SpamPredictionResponse, SpamPredictionToken } from '@/modules/assets/api/use-asset-spam-prediction-api';
+import type { ParamSource } from '@/modules/core/table/param-sources';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { DataIssueError } from '@/modules/history/data-issues/types';
 import type { UseDataIssueRemediationActionsOptions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { DetectionResult } from '@/modules/history/data-issues/use-data-issues-detection';
 import type { DataIssuesProcessingSnapshot } from '@/modules/history/data-issues/use-data-issues-health';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
+import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { err } from 'plainfp/result';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
@@ -17,7 +21,9 @@ import DataIssuesProcessingState from '@/modules/history/data-issues/components/
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
+import { DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
 import DataIssuesView from '@/modules/history/data-issues/DataIssuesView.vue';
+import { formatUtcRangeLabel } from '@/modules/history/pnl/pnl-period';
 import NoDataScreen from '@/modules/shell/components/NoDataScreen.vue';
 
 /**
@@ -51,6 +57,24 @@ function defaultProcessingStatus(): DataIssuesProcessingSnapshot {
     pendingDecodingCount: 0,
   };
 }
+
+const { currentRoute, pushRoute, replaceRoute } = await vi.hoisted(async () => {
+  const { ref: vueRef } = await import('vue');
+  const route = vueRef<{ query: LocationQuery }>({ query: {} });
+  const push = vi.fn();
+  const replace = vi.fn<(location: { query: LocationQuery }) => Promise<void>>().mockImplementation(async ({ query }) => {
+    route.value = { query };
+  });
+  return { currentRoute: route, pushRoute: push, replaceRoute: replace };
+});
+
+vi.mock('vue-router', () => ({
+  useRouter: (): Record<string, unknown> => ({
+    currentRoute,
+    push: pushRoute,
+    replace: replaceRoute,
+  }),
+}));
 
 const state = vi.hoisted((): MockState => ({
   baselineTotal: 0,
@@ -99,7 +123,9 @@ function collectionOf(rows: DataIssue[]): Collection {
 
 vi.mock('@/modules/core/table/use-server-table', () => ({
   routeWhen: (): { mode: 'route' } => ({ mode: 'route' }),
-  useServerTable: (): Record<string, unknown> => {
+  useServerTable: (options?: { params?: ParamSource[] }): Record<string, unknown> => {
+    for (const source of options?.params ?? [])
+      source.fromQuery?.(get(currentRoute).query);
     table.collection = ref(collectionOf(state.rows));
     table.isLoading = ref(state.isLoading);
     table.refetch = vi.fn().mockResolvedValue(undefined);
@@ -108,6 +134,7 @@ vi.mock('@/modules/core/table/use-server-table', () => ({
       error: shallowRef(state.error),
       filter: ref(state.filters),
       isLoading: table.isLoading,
+      markUserIntent: vi.fn(),
       pagination: ref({}),
       refetch: table.refetch,
       setFilter: vi.fn(),
@@ -250,6 +277,7 @@ async function createWrapper(mainPage = true): Promise<VueWrapper<InstanceType<t
         NoDataScreen: true,
         PillFilterBar: true,
         ResolveManuallyDialog: true,
+        RuiAlert: RuiAlertStub,
         TablePageLayout: { template: '<div><slot /></div>' },
       },
     },
@@ -750,5 +778,62 @@ describe('data-issues view spam estimates', () => {
     const wrapper = await createWrapper();
 
     expect(wrapper.findComponent(DataIssuesTable).props('spamUnavailable')).toBe(true);
+  });
+});
+
+describe('data-issues view PnL report scope banner', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setActivePinia(createPinia());
+    set(currentRoute, { query: {} });
+    state.baselineTotal = 2;
+    state.detectFailure = undefined;
+    state.error = undefined;
+    state.filters = {};
+    state.healthError = undefined;
+    state.healthFailed = false;
+    state.isHealthCurrent = true;
+    state.isLoading = false;
+    state.isWaitingForProcessing = false;
+    state.processingStatus = defaultProcessingStatus();
+    state.rows = [createIssue(1, IssueState.OPEN)];
+    state.summaryFailed = false;
+    spies.refreshHealth.mockResolvedValue(undefined);
+    spies.predictSpam.mockResolvedValue({});
+  });
+
+  it('should show the scoped period banner and hide it when Show all issues is clicked', async () => {
+    set(currentRoute, {
+      query: {
+        kind: IssueKind.MISSING_PRICE,
+        [DataIssuesPnlScopeKeys.END]: '1704067199',
+        [DataIssuesPnlScopeKeys.SCOPE]: 'true',
+        [DataIssuesPnlScopeKeys.START]: '1672531200',
+      },
+    });
+    const wrapper = await createWrapper();
+
+    const banner = wrapper.get('[data-testid="data-issues-pnl-scope-banner"]');
+    expect(banner.text()).toContain('data_issues.pnl_scope.title');
+    expect(banner.text()).toContain('data_issues.pnl_scope.description_range');
+    expect(banner.text()).toContain(formatUtcRangeLabel(1672531200, 1704067199, 'en'));
+
+    await wrapper.get('[data-testid="data-issues-clear-pnl-scope"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="data-issues-pnl-scope-banner"]').exists()).toBe(false);
+  });
+
+  it('should show the all-time description when scoped without timestamp bounds and hide when unscoped', async () => {
+    set(currentRoute, {
+      query: { [DataIssuesPnlScopeKeys.SCOPE]: 'true' },
+    });
+    const scopedWrapper = await createWrapper();
+    const banner = scopedWrapper.get('[data-testid="data-issues-pnl-scope-banner"]');
+    expect(banner.text()).toContain('data_issues.pnl_scope.description_all_time');
+
+    set(currentRoute, { query: {} });
+    const unscopedWrapper = await createWrapper();
+    expect(unscopedWrapper.find('[data-testid="data-issues-pnl-scope-banner"]').exists()).toBe(false);
   });
 });

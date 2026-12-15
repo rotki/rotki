@@ -8,6 +8,7 @@ import requests
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.base import HistoryEvent
@@ -21,7 +22,14 @@ from rotkehlchen.tests.utils.api import (
     assert_error_response,
     assert_proper_sync_response_with_result,
 )
-from rotkehlchen.types import TimestampMS
+from rotkehlchen.tests.utils.cost_basis_report import (
+    add_accounting_rule,
+    add_nontaxable_receive_rule,
+    make_evm_event,
+    run_cost_basis,
+)
+from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
+from rotkehlchen.types import Price, Timestamp, TimestampMS
 
 pytestmark = pytest.mark.accounting_update
 
@@ -777,3 +785,220 @@ def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
         spanning_id,
         before_id,
     ]
+
+
+def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_accounts(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """`pnl_report_scope=true` returns the exact open issues counted by
+    `POST /history/events/pnl/summary`: an older acquisition feeding a current-period disposal
+    is included, while an older issue on an unrelated account with the same kind is excluded."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+
+    jan_1_2023 = Timestamp(1_672_531_200)   # 2023-01-01T00:00:00Z
+    dec_31_2023 = Timestamp(1_704_067_199)  # 2023-12-31T23:59:59Z
+    jun_15_2022 = Timestamp(1_655_251_200)  # 2022-06-15T00:00:00Z
+    jul_15_2023 = Timestamp(1_689_379_200)  # 2023-07-15T00:00:00Z
+    feb_15_2024 = Timestamp(1_707_955_200)  # 2024-02-15T00:00:00Z
+
+    event_ids = run_cost_basis(
+        database=database,
+        events=[
+            # Older acquisition on Account A (2022) feeding the 2023 disposal on Account A
+            make_evm_event(
+                jun_15_2022,
+                HistoryEventType.RECEIVE,
+                asset=A_ETH,
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+            ),
+            # Older unrelated acquisition on Account B (2022), never disposed in 2023
+            make_evm_event(
+                Timestamp(jun_15_2022 + 60),
+                HistoryEventType.RECEIVE,
+                asset=A_ETH,
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR2,
+            ),
+            # In-period disposal on Account A (2023) consuming the 2022 Account A lot
+            make_evm_event(
+                jul_15_2023,
+                HistoryEventType.SPEND,
+                asset=A_ETH,
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+            ),
+            # Post-period receive on Account A (2024)
+            make_evm_event(
+                feb_15_2024,
+                HistoryEventType.RECEIVE,
+                asset=A_ETH,
+                location=LOCATION_ETHEREUM,
+                location_label=TEST_ADDR1,
+            ),
+        ],
+        price_map=lambda _from, _to, _ts: Price(FVal('100')),
+    )
+    older_lineage_event_id, unrelated_event_id, in_period_event_id, future_event_id = event_ids
+
+    older_lineage_issue_id = _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=older_lineage_event_id,
+        kind=IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_ETH.identifier,
+        ts_start=jun_15_2022 * 1000,
+        ts_end=jun_15_2022 * 1000,
+    )
+    # Same kind & same older year, but on an unrelated account -> must be excluded from 2023 scope
+    unrelated_issue_id = _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=unrelated_event_id,
+        kind=IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR2,
+        asset=A_ETH.identifier,
+        ts_start=(jun_15_2022 + 60) * 1000,
+        ts_end=(jun_15_2022 + 60) * 1000,
+    )
+    in_period_issue_id = _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=in_period_event_id,
+        kind=IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_ETH.identifier,
+        ts_start=jul_15_2023 * 1000,
+        ts_end=jul_15_2023 * 1000,
+    )
+    # Issue in 2024 -> outside 2023 report
+    _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=future_event_id,
+        kind=IssueKind.MISSING_PRICE,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        asset=A_ETH.identifier,
+        ts_start=feb_15_2024 * 1000,
+        ts_end=feb_15_2024 * 1000,
+    )
+
+    summary = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'pnlreportsummaryresource'),
+        json={'from_timestamp': jan_1_2023, 'to_timestamp': dec_31_2023},
+    ))
+    assert summary['health']['open_data_issues'] == {
+        'total': 2,
+        'by_kind': {
+            IssueKind.MISSING_PRICE.value: 1,
+            IssueKind.NEGATIVE_BALANCE.value: 1,
+        },
+    }
+
+    # Unscoped cutoff query still sees the unrelated 2022 account issue (control)
+    unscoped = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={'to_timestamp': dec_31_2023},
+    ))
+    assert unscoped['entries_found'] == 3
+    assert unrelated_issue_id in {entry['id'] for entry in unscoped['entries']}
+
+    # PnL-scoped query matches the report's exact contributing issues
+    scoped = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={
+            'pnl_report_scope': 'true',
+            'pnl_from_timestamp': str(jan_1_2023),
+            'pnl_to_timestamp': str(dec_31_2023),
+        },
+    ))
+    assert scoped['entries_found'] == 2
+    assert [entry['id'] for entry in scoped['entries']] == [
+        in_period_issue_id,
+        older_lineage_issue_id,
+    ]
+
+    # Composes with kind filter (Review missing prices) and pagination
+    scoped_missing_prices = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={
+            'pnl_report_scope': 'true',
+            'pnl_from_timestamp': str(jan_1_2023),
+            'pnl_to_timestamp': str(dec_31_2023),
+            'kind': IssueKind.MISSING_PRICE.value,
+        },
+    ))
+    assert scoped_missing_prices['entries_found'] == 1
+    assert [entry['id'] for entry in scoped_missing_prices['entries']] == [older_lineage_issue_id]
+
+    paginated = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={
+            'pnl_report_scope': 'true',
+            'pnl_from_timestamp': str(jan_1_2023),
+            'pnl_to_timestamp': str(dec_31_2023),
+            'limit': '1',
+            'offset': '1',
+        },
+    ))
+    assert paginated['entries_found'] == 2
+    assert [entry['id'] for entry in paginated['entries']] == [older_lineage_issue_id]
+
+    # Diagnosis endpoint honors the same PnL report scope
+    diagnosis = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesdiagnosisresource'),
+        params={
+            'pnl_report_scope': 'true',
+            'pnl_from_timestamp': str(jan_1_2023),
+            'pnl_to_timestamp': str(dec_31_2023),
+        },
+    ))
+    assert diagnosis['entries_found'] == 2
+    assert [entry['id'] for entry in diagnosis['entries']] == [
+        in_period_issue_id,
+        older_lineage_issue_id,
+    ]
+
+    # All-time PnL scope (no timestamp bounds) includes all 4 open issues affecting all-time PnL
+    all_time_scoped = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={'pnl_report_scope': 'true'},
+    ))
+    assert all_time_scoped['entries_found'] == 4
+
+    # Empty PnL period returns zero rows cleanly
+    empty_period = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={
+            'pnl_report_scope': 'true',
+            'pnl_from_timestamp': '1577836800',  # 2020-01-01
+            'pnl_to_timestamp': '1609459199',    # 2020-12-31
+        },
+    ))
+    assert empty_period['entries_found'] == 0
+    assert empty_period['entries'] == []
+
+    # Validation errors on invalid PnL scope combinations
+    assert_error_response(
+        response=requests.get(
+            api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+            params={'pnl_from_timestamp': str(jan_1_2023)},
+        ),
+        contained_in_msg='pnl_from_timestamp and pnl_to_timestamp require pnl_report_scope=true',
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+    assert_error_response(
+        response=requests.get(
+            api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+            params={
+                'pnl_report_scope': 'true',
+                'pnl_from_timestamp': str(dec_31_2023),
+                'pnl_to_timestamp': str(jan_1_2023),
+            },
+        ),
+        contained_in_msg='pnl_from_timestamp must be less than or equal to pnl_to_timestamp',
+        status_code=HTTPStatus.BAD_REQUEST,
+    )

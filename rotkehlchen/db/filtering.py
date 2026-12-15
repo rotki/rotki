@@ -1,3 +1,5 @@
+import copy
+import json
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -2637,6 +2639,18 @@ class DBDataIssueManualResolutionFilter(DBFilter):
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
+class DBJsonIntSetFilter(DBFilter):
+    """Filter an integer column against an arbitrarily large ID set via `json_each`."""
+    column: str
+    values: tuple[int, ...]
+
+    def prepare(self) -> tuple[list[str], list[Any]]:
+        if len(self.values) == 0:
+            return ['1 = 0'], []
+        return [f'{self.column} IN (SELECT value FROM json_each(?))'], [json.dumps(self.values)]
+
+
+@dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=False)
 class DataIssuesFilterQuery(DBFilterQuery):
     """Filter query for data issues inbox rows."""
 
@@ -2655,6 +2669,7 @@ class DataIssuesFilterQuery(DBFilterQuery):
             location_label: str | None = None,
             asset: Asset | None = None,
             manual_only: bool = False,
+            issue_ids: Collection[int] | None = None,
     ) -> Self:
         filter_query = cls.create(
             and_op=and_op,
@@ -2701,9 +2716,24 @@ class DataIssuesFilterQuery(DBFilterQuery):
                 timestamp_field='ts_start',
                 inclusive_end_second=True,
             ))
+        if issue_ids is not None:
+            filters.append(DBJsonIntSetFilter(
+                and_op=True,
+                column='id',
+                values=tuple(sorted(set(issue_ids))),
+            ))
 
         filter_query.filters = filters
         return filter_query
+
+    def with_issue_ids(self, issue_ids: Collection[int]) -> Self:
+        """Return a shallow copy restricted to rows whose `id` is in `issue_ids`."""
+        scoped = copy.copy(self)
+        scoped.filters = [
+            *self.filters,
+            DBJsonIntSetFilter(and_op=True, column='id', values=tuple(sorted(set(issue_ids)))),
+        ]
+        return scoped
 
 
 class PaginatedFilterQuery(DBFilterQuery):

@@ -11,6 +11,13 @@ export const DataIssuesFilterKeys = {
   STATE: 'state',
 } as const;
 
+/** URL and API query keys that scope the data issues list to a Realized PnL report. */
+export const DataIssuesPnlScopeKeys = {
+  END: 'pnlToTimestamp',
+  SCOPE: 'pnlReportScope',
+  START: 'pnlFromTimestamp',
+} as const;
+
 type DataIssuesFilterKey = typeof DataIssuesFilterKeys[keyof typeof DataIssuesFilterKeys];
 
 export type Filters = MatchedKeyword<DataIssuesFilterKey>;

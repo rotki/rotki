@@ -5046,6 +5046,9 @@ class UpdateCalendarReminderSchema(NewCalendarReminderSchema, IntegerIdentifierS
 class DataIssuesFilterSchema(DBPaginationSchema):
     from_timestamp = TimestampField(load_default=None)
     to_timestamp = TimestampField(load_default=None)
+    pnl_report_scope = fields.Boolean(load_default=False)
+    pnl_from_timestamp = TimestampField(load_default=None)
+    pnl_to_timestamp = TimestampField(load_default=None)
     state = DelimitedOrNormalList(
         StrEnumField(enum_class=IssueState),
         load_default=lambda: list(OPEN_ISSUE_STATES),
@@ -5072,6 +5075,25 @@ class DataIssuesFilterSchema(DBPaginationSchema):
                 message='from_timestamp must be less than or equal to to_timestamp',
                 field_name='to_timestamp',
             )
+        if (
+                not data['pnl_report_scope'] and (
+                    data['pnl_from_timestamp'] is not None or
+                    data['pnl_to_timestamp'] is not None
+                )
+        ):
+            raise ValidationError(
+                message='pnl_from_timestamp and pnl_to_timestamp require pnl_report_scope=true',
+                field_name='pnl_report_scope',
+            )
+        if (
+                data['pnl_from_timestamp'] is not None and
+                data['pnl_to_timestamp'] is not None and
+                data['pnl_from_timestamp'] > data['pnl_to_timestamp']
+        ):
+            raise ValidationError(
+                message='pnl_from_timestamp must be less than or equal to pnl_to_timestamp',
+                field_name='pnl_to_timestamp',
+            )
 
     @post_load
     def make_data_issues_filter_query(
@@ -5079,19 +5101,29 @@ class DataIssuesFilterSchema(DBPaginationSchema):
             data: dict[str, Any],
             **_kwargs: Any,
     ) -> dict[str, Any]:
-        return {'filter_query': DataIssuesFilterQuery.make(
-            limit=data['limit'],
-            offset=data['offset'],
-            from_ts=data['from_timestamp'],
-            to_ts=data['to_timestamp'],
-            states=data['state'],
-            kinds=data['kind'],
-            location=data['location'],
-            location_scope=data['location_scope'],
-            location_label=data['location_label'],
-            asset=data['asset'],
-            manual_only=data['manual_only'],
-        )}
+        pnl_report_filter = (
+            HistoryEventFilterQuery.make(
+                from_ts=data['pnl_from_timestamp'],
+                to_ts=data['pnl_to_timestamp'],
+            )
+            if data['pnl_report_scope'] else None
+        )
+        return {
+            'filter_query': DataIssuesFilterQuery.make(
+                limit=data['limit'],
+                offset=data['offset'],
+                from_ts=data['from_timestamp'],
+                to_ts=data['to_timestamp'],
+                states=data['state'],
+                kinds=data['kind'],
+                location=data['location'],
+                location_scope=data['location_scope'],
+                location_label=data['location_label'],
+                asset=data['asset'],
+                manual_only=data['manual_only'],
+            ),
+            'pnl_report_filter': pnl_report_filter,
+        }
 
 
 class DataIssueManualResolveSchema(Schema):
