@@ -211,19 +211,24 @@ def _process_dict_response(
     return result_dict
 
 
-def _extract_error_msg(response: requests.Response) -> str:
-    """Returns the reason the server gave in its json body ('msg' or 'error'), or the raw
-    response text if the body is not a json object with one of those."""
+def _extract_error_reason(response: requests.Response) -> str | None:
+    """Returns the reason the server gave in its json body ('msg' or 'error'), or None if
+    the body is not a json object with one of those."""
     try:
         body = jsonloads_dict(response.text)
     except JSONDecodeError:
-        return response.text
+        return None
 
     for key in ('msg', 'error'):
-        if isinstance(reason := body.get(key), str) and reason != '':
+        if isinstance(reason := body.get(key), str) and reason.strip() != '':
             return reason
 
-    return response.text
+    return None
+
+
+def _extract_error_msg(response: requests.Response) -> str:
+    """Returns the reason the server gave, or the raw response text if it gave none."""
+    return _extract_error_reason(response) or response.text
 
 
 def _key_rejected_error(response: requests.Response) -> RemoteError:
@@ -231,7 +236,8 @@ def _key_rejected_error(response: requests.Response) -> RemoteError:
 
     The server rejected the API key, so the message gives its reason instead of the
     generic "Failed to contact rotki server", which reads like a network problem. It stays
-    a RemoteError so the periodic premium check keeps retrying before it deactivates.
+    a RemoteError so the periodic premium check keeps retrying before it deactivates. The
+    error code lets callers tell it apart from a connection failure.
     """
     log.error(
         'rotki server rejected the premium API key at %s with status %s and text %r',
@@ -239,9 +245,11 @@ def _key_rejected_error(response: requests.Response) -> RemoteError:
         response.status_code,
         response.text,
     )
-    return RemoteError(
-        f'The rotki server rejected the premium API key: {_extract_error_msg(response)}',
-    )
+    message = 'The rotki server rejected the premium API key'
+    if (reason := _extract_error_reason(response)) is not None:
+        message += f': {reason}'
+
+    return RemoteError(message=message, error_code=response.status_code)
 
 
 def _is_backup_size_limit_rejection(response: requests.Response) -> bool:

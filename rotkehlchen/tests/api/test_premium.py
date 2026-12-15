@@ -16,7 +16,7 @@ from rotkehlchen.constants.limits import FREE_HISTORY_EVENTS_LIMIT
 from rotkehlchen.data_handler import RemoteBackup
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.errors.misc import RemoteBackupDowngrade, RemoteError
-from rotkehlchen.premium.premium import get_free_capabilities
+from rotkehlchen.premium.premium import _key_rejected_error, get_free_capabilities
 from rotkehlchen.premium.sync import (
     PASSWORD_CHANGE_SIZE_TOLERANCE_BYTES,
     PremiumSyncManager,
@@ -930,6 +930,14 @@ def test_set_premium_credentials_rejected_key(rotkehlchen_api_server: APIServer)
         status_code=HTTPStatus.FORBIDDEN,
     )
     assert 'Failed to contact rotki server' not in response.json()['message']
+
+
+@pytest.mark.parametrize('body', ['', '{}', '{"error":" "}', '<html>Unauthorized</html>'])
+def test_key_rejected_error_without_reason(body: str) -> None:
+    """A 401 without a usable reason gives a complete message, without the raw body"""
+    error = _key_rejected_error(MockResponse(HTTPStatus.UNAUTHORIZED, body))  # type: ignore[arg-type]
+    assert str(error) == 'The rotki server rejected the premium API key'
+    assert error.error_code == HTTPStatus.UNAUTHORIZED
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
