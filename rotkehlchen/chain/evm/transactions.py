@@ -1549,7 +1549,7 @@ class EvmTransactions(ABC):  # noqa: B024
         with self.database.conn.read_ctx() as cursor:
             ignored_assets = self.database.get_ignored_asset_ids(cursor)
 
-        log.debug(f'Address detection: querying {self.evm_inquirer.chain_name} {action} transfers for {address} -> {start_ts} - {end_ts}')  # noqa: E501
+        log.debug('Address detection: querying %s %s transfers for %s -> %s - %s', self.evm_inquirer.chain_name, action, address, start_ts, end_ts)  # noqa: E501
         try:
             from_block = self.evm_inquirer.get_blocknumber_by_time(ts=start_ts)
             to_block = self.evm_inquirer.get_blocknumber_by_time(ts=end_ts)
@@ -1572,7 +1572,7 @@ class EvmTransactions(ABC):  # noqa: B024
                         try:
                             topic = hexstring_to_bytes(topic_raw)
                         except DeserializationError as e:
-                            log.error(f'Failed to read topic {topic_raw} in the receipt of transaction {tx_hash!s}. {e!s}. Skipping')  # noqa: E501
+                            log.error('Failed to read topic %s in the receipt of transaction %s. %s. Skipping', topic_raw, tx_hash, e)  # noqa: E501
                             continue
 
                         if topic != ERC20_OR_ERC721_TRANSFER:
@@ -1628,7 +1628,7 @@ class EvmTransactions(ABC):  # noqa: B024
                         # this token is not ignored, is not spam and exists in the database
                         return False
 
-                    log.debug(f'Address detection: queried {self.evm_inquirer.chain_name} {action} transfers for {address} -> range {start_ts} - {end_ts}')  # noqa: E501
+                    log.debug('Address detection: queried %s %s transfers for %s -> range %s - %s', self.evm_inquirer.chain_name, action, address, start_ts, end_ts)  # noqa: E501
         except (KeyError, DeserializationError) as e:
             raise RemoteError(
                 f'Unexpected data {e!r} in {self.evm_inquirer.chain_name} {action} transfers of {address}',  # noqa: E501
