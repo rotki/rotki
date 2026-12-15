@@ -3771,6 +3771,47 @@ class DBHistoryEvents:
         self.db._unfiltered_history_events_count_cache[cache_key] = (count, total_changes)
         return count
 
+    def _query_history_events_count(
+            self,
+            cursor: DBCursor,
+            query_filter: HistoryBaseEntryFilterQuery,
+            aggregate_by_group_ids: bool,
+            entries_limit: int | None,
+            prepared_conditions: tuple[list[str], list[str], list[Any]],
+    ) -> int:
+        """Count events using the exact query, rechecking links after grouped counts.
+
+        The links probe and count are separate statements. If the first matched
+        movement link commits between them, rerun with the exclusion so both sides
+        of the pair are not counted as separate groups.
+        """
+        def count_events(has_matched_movement_links: bool) -> int:
+            query, bindings = self._create_history_events_count_query(
+                filter_query=query_filter,
+                aggregate_by_group_ids=aggregate_by_group_ids,
+                entries_limit=entries_limit,
+                prepared_conditions=prepared_conditions,
+                has_matched_movement_links=has_matched_movement_links,
+            )
+            return cursor.execute(f'SELECT COUNT(*) FROM ({query})', bindings).fetchone()[0]
+
+        if aggregate_by_group_ids is False:
+            return count_events(has_matched_movement_links=False)
+
+        has_links = partial(
+            self._has_event_links,
+            cursor=cursor,
+            link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+        )
+        if has_links():
+            return count_events(has_matched_movement_links=True)
+
+        count = count_events(has_matched_movement_links=False)
+        if has_links():
+            return count_events(has_matched_movement_links=True)
+
+        return count
+
     def get_history_events_count(
             self,
             cursor: DBCursor,
@@ -3798,26 +3839,13 @@ class DBHistoryEvents:
             if unfiltered_count is not None:
                 count_without_limit = unfiltered_count
             else:
-                has_matched_movement_links = (
-                    self._has_event_links(
-                        cursor=cursor,
-                        link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-                    )
-                    if aggregate_by_group_ids else False
+                count_without_limit = self._query_history_events_count(
+                    cursor=cursor,
+                    query_filter=query_filter,
+                    aggregate_by_group_ids=aggregate_by_group_ids,
+                    entries_limit=None,
+                    prepared_conditions=prepared_conditions,
                 )
-                query_without_limit, query_without_limit_bindings = (
-                    self._create_history_events_count_query(
-                        filter_query=query_filter,
-                        aggregate_by_group_ids=aggregate_by_group_ids,
-                        entries_limit=None,
-                        prepared_conditions=prepared_conditions,
-                        has_matched_movement_links=has_matched_movement_links,
-                    )
-                )
-                count_without_limit = cursor.execute(
-                    f'SELECT COUNT(*) FROM ({query_without_limit})',
-                    query_without_limit_bindings,
-                ).fetchone()[0]
 
             if entries_limit is None:
                 return count_without_limit, count_without_limit
@@ -3834,24 +3862,13 @@ class DBHistoryEvents:
                     return count_without_limit, unfiltered_count
 
         # Otherwise, get the limited count
-        has_matched_movement_links = (
-            self._has_event_links(
-                cursor=cursor,
-                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-            )
-            if aggregate_by_group_ids else False
-        )
-        query_with_limit, query_with_limit_bindings = self._create_history_events_count_query(
-            filter_query=query_filter,
+        count_with_limit = self._query_history_events_count(
+            cursor=cursor,
+            query_filter=query_filter,
             aggregate_by_group_ids=aggregate_by_group_ids,
             entries_limit=entries_limit,
             prepared_conditions=prepared_conditions,
-            has_matched_movement_links=has_matched_movement_links,
         )
-        count_with_limit = cursor.execute(
-            f'SELECT COUNT(*) FROM ({query_with_limit})',
-            query_with_limit_bindings,
-        ).fetchone()[0]
 
         # If we're grouping by event IDs and got 0 results but should have some,
         # fall back to using the minimum of limit and total

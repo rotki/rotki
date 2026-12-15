@@ -3,6 +3,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
 from rotkehlchen.api.services.history import HistoryService
@@ -1527,6 +1529,43 @@ def test_grouped_queries_rerun_when_first_link_committed_after_probe(
             group_identifier=evm_group,
             filter_query=HistoryEventFilterQuery.make(),
         ) is None  # the matched side is hidden behind its movement
+
+
+@pytest.mark.parametrize('limited', [False, True], ids=['filtered', 'limited'])
+def test_grouped_counts_rerun_when_first_link_committed_after_probe(
+        database: DBHandler,
+        limited: bool,
+) -> None:
+    """Both filtered and limited grouped counts recheck the first matched movement link."""
+    events_db = DBHistoryEvents(database)
+    move_id, tx_id, _ = _add_movement_and_matched_event(database)
+    real_has_event_links = events_db._has_event_links
+    link_pending = True
+
+    def probe_then_commit_link_once(cursor: DBCursor, link_type: HistoryEventLinkType) -> bool:
+        nonlocal link_pending
+        result = real_has_event_links(cursor=cursor, link_type=link_type)
+        if link_pending:
+            link_pending = False
+            with database.user_write() as write_cursor:
+                write_cursor.execute(
+                    'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                    'VALUES (?, ?, ?)',
+                    (move_id, tx_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+                )
+        return result
+
+    with (
+        patch.object(events_db, '_has_event_links', side_effect=probe_then_commit_link_once),
+        database.conn.read_ctx() as cursor,
+    ):
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(assets=None if limited else (A_ETH,)),
+            aggregate_by_group_ids=True,
+            entries_limit=10 if limited else None,
+            need_count_without_limit=not limited,
+        ) == (0 if limited else 1, 1)
 
 
 def test_total_changes_caches_bypassed_in_pooled_snapshot(database: DBHandler) -> None:
