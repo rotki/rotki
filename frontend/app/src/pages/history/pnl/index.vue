@@ -72,7 +72,7 @@ const isEmptyPeriod = computed<boolean>(() => {
 
 const isStaleEmptyPeriod = computed<boolean>(() => {
   const current = get(summary);
-  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0;
+  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0 && !get(isProcessing);
 });
 
 const showReportSections = computed<boolean>(() => {

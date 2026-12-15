@@ -5,7 +5,7 @@ import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
-import { computed, defineComponent, h, readonly, type VNodeChild } from 'vue';
+import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } from 'vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
@@ -103,8 +103,9 @@ const PnlPeriodBarStub = defineComponent({
     customRangeError: { default: null, type: String },
     method: { default: undefined, type: String },
     profitCurrency: { default: undefined, type: String },
+    year: { default: undefined, type: String },
   },
-  template: '<div data-testid="pnl-period-stub" />',
+  template: '<div data-testid="pnl-period-stub" :data-year="year" />',
 });
 
 const PnlBreakdownSectionStub = defineComponent({
@@ -362,6 +363,7 @@ describe('history pnl report page', () => {
       customRangeError: CustomRangeError.INVERTED,
       method: undefined,
       profitCurrency: undefined,
+      year: '2025',
     });
   });
 
@@ -422,5 +424,80 @@ describe('history pnl report page', () => {
     const initialError = mountPage();
     expect(initialError.get('[data-testid="pnl-report-error"]').text()).toContain('Backend offline');
     expect(initialError.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
+  });
+
+  it('should show one progress state while running on a stale empty period and handle populated, genuinely empty, and failed outcomes', async () => {
+    const staleEmpty2023 = makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: Date.UTC(2023, 0, 1) },
+      totals: makePnlTotals({ numEvents: 0 }),
+    });
+    set(modelYear, '2023');
+    set(loadedFilterRef, { fromTimestamp: 1672531200, toTimestamp: 1704067199 });
+    set(summaryRef, staleEmpty2023);
+    set(processingStateRef, ProcessingState.RUNNING);
+
+    const wrapper = mount(PnlReportPage, { global: { stubs: { ...PAGE_STUBS, PnlHealthAlerts: false } } });
+    expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-process-now"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="pnl-recalculate-button"]').attributes('disabled')).toBeDefined();
+
+    // running -> populated
+    set(processingStateRef, ProcessingState.DONE);
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numEvents: 4 }),
+    }));
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(true);
+
+    // running -> genuinely empty
+    set(processingStateRef, ProcessingState.RUNNING);
+    set(summaryRef, staleEmpty2023);
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+
+    set(processingStateRef, ProcessingState.DONE);
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numEvents: 0 }),
+    }));
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(true);
+
+    // running -> failed (Process now becomes actionable again)
+    set(processingStateRef, ProcessingState.RUNNING);
+    set(summaryRef, staleEmpty2023);
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-process-now"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+
+    set(processingFailureRef, 'Database locked');
+    set(processingStateRef, ProcessingState.FAILED);
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="pnl-process-failed"]').text()).toContain('Database locked');
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(true);
+    const retryProcessButton = wrapper.get('[data-testid="pnl-process-now"]');
+    expect(retryProcessButton.attributes('disabled')).toBeUndefined();
+    await retryProcessButton.trigger('click');
+    expect(processNow).toHaveBeenCalledTimes(1);
   });
 });
