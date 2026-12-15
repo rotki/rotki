@@ -1,6 +1,6 @@
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.accounting.cost_basis import CostBasisCalculator
 from rotkehlchen.accounting.cost_basis.prefork import (
@@ -457,16 +457,10 @@ class AccountingPot(CustomizableDateMixin):
         """
         Calculates the prices for assets going in and out of a swap/trade.
 
-        The algorithm is:
-        1. Query oracles for prices of asset_out and asset_in.
-        2.1 If either of the assets is fiat -- use its amount and price for calculations.
-        2.2. If neither of the assets is fiat -- use `out_price` if `out_price` is known,
-        otherwise `in_price`.
-        3.1 If `fee_info` is provided and it's included in the cost basis,
-        fee is included in the price of one of the assets.
-        3.2. If `asset_out` is fiat -- fee is added to `calculated_in_price`.
-        3.3. If `asset_in` is fiat -- fee is subtracted from `calculated_out_price`.
-        3.4. Otherwise fee is added to the price of the asset that was bought.
+        Prefer the fiat leg, or the outgoing leg if both have the same type. Only
+        query the other leg if the first price is unavailable. When fees are included
+        in the cost basis, subtract them from proceeds for a sale into fiat and add
+        them to the acquired asset's cost otherwise.
 
         Returns (calculated_out_price, calculated_in_price) or None if it can't find proper prices.
         """
@@ -476,42 +470,25 @@ class AccountingPot(CustomizableDateMixin):
                 f'{asset_out=} {amount_out=}. Skipping ...')
             return None
 
-        out_is_fiat = asset_out.is_fiat()
         in_is_fiat = asset_in.is_fiat()
-
-        def query_leg(asset: Asset) -> tuple[Price | None, NoPriceForGivenTimestamp | None]:
-            try:
-                return self.get_rate_in_profit_currency(
-                    asset=asset,
-                    timestamp=timestamp,
-                ), None
-            except (PriceQueryUnsupportedAsset, RemoteError):
-                return None, None
-            except NoPriceForGivenTimestamp as e:
-                return None, e if e.rate_limited is True else None
-
-        # Evaluate legs lazily in priority order: (1) fiat out, (2) fiat in, (3) out, (4) in.
-        leg_order: tuple[tuple[Literal['in', 'out'], Asset], tuple[Literal['in', 'out'], Asset]]
-        if not out_is_fiat and in_is_fiat:
-            leg_order = (('in', asset_in), ('out', asset_out))
-        else:
-            leg_order = (('out', asset_out), ('in', asset_in))
-
-        price_to_use: Literal['in', 'out'] | None = None
-        chosen_price: Price | None = None
+        prefer_in = in_is_fiat and not asset_out.is_fiat()
         rate_limited_error: NoPriceForGivenTimestamp | None = None
-        for leg, asset in leg_order:
-            leg_price, leg_rate_limited = query_leg(asset)
-            if leg_price is not None:
-                price_to_use = leg
-                chosen_price = leg_price
+        for use_in in (prefer_in, not prefer_in):
+            try:
+                chosen_price = self.get_rate_in_profit_currency(
+                    asset=asset_in if use_in else asset_out,
+                    timestamp=timestamp,
+                )
                 break
-            if leg_rate_limited is not None:
-                rate_limited_error = leg_rate_limited
-
-        if price_to_use is None or chosen_price is None:
+            except (PriceQueryUnsupportedAsset, RemoteError):
+                continue
+            except NoPriceForGivenTimestamp as e:
+                # When both legs are rate limited, always report the incoming asset.
+                if e.rate_limited and (use_in or rate_limited_error is None):
+                    rate_limited_error = e
+        else:
             if rate_limited_error is not None:
-                raise rate_limited_error  # in_price = out_price = None -> notify user
+                raise rate_limited_error
             return None
 
         # when `self.settings.include_fees_in_cost_basis == False` we completely ignore fees in
@@ -525,7 +502,7 @@ class AccountingPot(CustomizableDateMixin):
                         timestamp=timestamp,
                     )
 
-        total_paid = (amount_in if price_to_use == 'in' else amount_out) * chosen_price
+        total_paid = (amount_in if use_in else amount_out) * chosen_price
 
         if in_is_fiat:
             for fee_info in fees_info:
@@ -534,7 +511,7 @@ class AccountingPot(CustomizableDateMixin):
 
             calculated_out_price = Price(total_paid / amount_out)
 
-            if price_to_use == 'in':
+            if use_in:
                 calculated_in_price = chosen_price
             else:
                 calculated_in_price = Price((amount_out * chosen_price) / amount_in)
@@ -546,7 +523,7 @@ class AccountingPot(CustomizableDateMixin):
 
             calculated_in_price = Price(total_paid / amount_in)
 
-            if price_to_use == 'out':
+            if not use_in:
                 calculated_out_price = chosen_price
             else:
                 calculated_out_price = Price((amount_in * chosen_price) / amount_out)

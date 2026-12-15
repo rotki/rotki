@@ -608,3 +608,30 @@ def test_get_prices_for_swap_evaluates_legs_lazily(accountant: Accountant) -> No
         )
         assert result == (Price(FVal('2000')), Price(FVal('1')))
         assert queried == [A_ETH, A_USDT]
+
+
+@pytest.mark.parametrize('accounting_initialize_parameters', [True])
+def test_swap_reports_incoming_rate_limit_when_both_legs_fail(accountant: Accountant) -> None:
+    """Keep reporting the incoming asset even when the fiat leg is queried first."""
+    pot, ts = accountant.pots[0], Timestamp(1609537953)
+    errors = [
+        NoPriceForGivenTimestamp(
+            from_asset=asset,
+            to_asset=pot.profit_currency,
+            time=ts,
+            rate_limited=True,
+        ) for asset in (A_GBP, A_ETH)
+    ]
+    with (
+        patch.object(pot, 'get_rate_in_profit_currency', side_effect=errors),
+        pytest.raises(NoPriceForGivenTimestamp) as exc_info,
+    ):
+        pot.get_prices_for_swap(
+            timestamp=ts,
+            amount_in=FVal('2000'),
+            asset_in=A_GBP,
+            amount_out=ONE,
+            asset_out=A_ETH,
+            fees_info=[],
+        )
+    assert exc_info.value.from_asset == A_GBP
