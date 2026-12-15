@@ -1,6 +1,6 @@
 from decimal import Decimal, DefaultContext, InvalidOperation, setcontext
 from math import ceil, log10
-from typing import Any, Union
+from typing import Any, Final, Union
 
 from rotkehlchen.errors.serialization import ConversionError
 
@@ -10,6 +10,10 @@ AcceptableFValOtherInput = Union[int, 'FVal']
 
 DefaultContext.prec = ceil(log10(2 ** 256))  # support up to uint256 max value
 setcontext(DefaultContext)
+
+_ZERO_DECIMAL: Final = Decimal(0)
+_DEFAULT_IS_CLOSE_MAX_DIFF: Final = Decimal('1e-6')
+_new_fval: Final = object.__new__
 
 
 class FVal:
@@ -23,30 +27,43 @@ class FVal:
     """
 
     __slots__ = ('num',)
+    num: Decimal
 
     def __init__(self, data: AcceptableFValInitInput = 0):
-
+        t = type(data)
         try:
-            if isinstance(data, float):
+            if t is str:
+                self.num = _ZERO_DECIMAL if data == '0' else Decimal(data)  # type: ignore[arg-type]
+            elif t is int:
+                self.num = _ZERO_DECIMAL if data == 0 else Decimal(data)  # type: ignore[arg-type]
+            elif t is Decimal:
+                self.num = data  # type: ignore[assignment]
+            elif t is FVal:
+                self.num = data.num  # type: ignore[union-attr]
+            elif t is float:
                 self.num = Decimal(str(data))
-            elif isinstance(data, bytes):
+            elif t is bytes:
                 # assume it's an ascii string and try to decode the bytes to one
-                self.num = Decimal(data.decode())
-            elif isinstance(data, bool):
+                self.num = Decimal(data.decode())  # type: ignore[union-attr]
+            elif t is bool:
                 # This elif has to come before the isinstance(int) check due to
                 # https://stackoverflow.com/questions/37888620/comparing-boolean-and-int-using-isinstance
                 raise ValueError('Invalid type bool for data given to FVal constructor')
+            elif isinstance(data, float):
+                self.num = Decimal(str(data))
+            elif isinstance(data, bytes):
+                self.num = Decimal(data.decode())
             elif isinstance(data, Decimal | int | str):
                 self.num = Decimal(data)
             elif isinstance(data, FVal):
                 self.num = data.num
             else:
-                raise ValueError(f'Invalid type {type(data)} of data given to FVal constructor')
+                raise ValueError(f'Invalid type {t} of data given to FVal constructor')
 
         except InvalidOperation as e:
             raise ValueError(
                 'Expected string, int, float, or Decimal to initialize an FVal.'
-                f'Found {type(data)}.',
+                f'Found {t}.',
             ) from e
 
     @classmethod
@@ -54,11 +71,13 @@ class FVal:
         """Wrap an already-final Decimal without re-running __init__'s type dispatch and
         its redundant Decimal() copy. The arithmetic operators below all produce a finished
         Decimal, so this is a safe, byte-identical fast path."""
-        instance = cls.__new__(cls)
+        instance = _new_fval(cls)
         instance.num = num
         return instance
 
     def __str__(self) -> str:
+        if self.num.is_zero():
+            return '0'
         s = format(self.num.normalize(), 'f')
         return '0' if s == '-0' else s
 
@@ -69,18 +88,22 @@ class FVal:
         return hash(self.num)
 
     def __gt__(self, other: AcceptableFValOtherInput) -> bool:
-        return self.num > _evaluate_input(other)
+        return self.num > (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
 
     def __lt__(self, other: AcceptableFValOtherInput) -> bool:
-        return self.num < _evaluate_input(other)
+        return self.num < (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
 
     def __le__(self, other: AcceptableFValOtherInput) -> bool:
-        return self.num <= _evaluate_input(other)
+        return self.num <= (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
 
     def __ge__(self, other: AcceptableFValOtherInput) -> bool:
-        return self.num >= _evaluate_input(other)
+        return self.num >= (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
 
     def __eq__(self, other: object) -> bool:
+        if type(other) is FVal:
+            return self.num == other.num
+        if type(other) is int:
+            return self.num == other
         if isinstance(other, FVal):
             return self.num == other.num
         if isinstance(other, int):  # note: bool is an int subclass, matching prior behavior
@@ -88,46 +111,88 @@ class FVal:
         return False
 
     def __add__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(self.num + _evaluate_input(other))
+        num = self.num + (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __sub__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(self.num - _evaluate_input(other))
+        num = self.num - (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __mul__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(self.num * _evaluate_input(other))
+        num = self.num * (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __truediv__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(self.num / _evaluate_input(other))
+        num = self.num / (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __floordiv__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(self.num // _evaluate_input(other))
+        num = self.num // (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __pow__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(self.num ** _evaluate_input(other))
+        num = self.num ** (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __radd__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(_evaluate_input(other) + self.num)
+        num = (other if type(other) is int else _evaluate_input(other)) + self.num
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __rsub__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(_evaluate_input(other) - self.num)
+        num = (other if type(other) is int else _evaluate_input(other)) - self.num
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __rmul__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(_evaluate_input(other) * self.num)
+        num = (other if type(other) is int else _evaluate_input(other)) * self.num
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __rtruediv__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(_evaluate_input(other) / self.num)
+        num = (other if type(other) is int else _evaluate_input(other)) / self.num
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __rfloordiv__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(_evaluate_input(other) // self.num)
+        num = (other if type(other) is int else _evaluate_input(other)) // self.num
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __mod__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(self.num % _evaluate_input(other))
+        num = self.num % (other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other))  # noqa: E501
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __rmod__(self, other: AcceptableFValOtherInput) -> FVal:
-        return FVal._from_decimal(_evaluate_input(other) % self.num)
+        num = (other if type(other) is int else _evaluate_input(other)) % self.num
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __round__(self, ndigits: int) -> FVal:
-        return FVal._from_decimal(round(self.num, ndigits))
+        num = round(self.num, ndigits)
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def __float__(self) -> float:
         return float(self.num)
@@ -135,10 +200,14 @@ class FVal:
     # --- Unary operands
 
     def __neg__(self) -> FVal:
-        return FVal._from_decimal(-self.num)
+        instance = _new_fval(FVal)
+        instance.num = -self.num
+        return instance
 
     def __abs__(self) -> FVal:
-        return FVal._from_decimal(self.num.copy_abs())
+        instance = _new_fval(FVal)
+        instance.num = self.num.copy_abs()
+        return instance
 
     # --- Other operations
 
@@ -147,9 +216,12 @@ class FVal:
         Fused multiply-add. Return self*other+third with no rounding of the
         intermediate product self*other
         """
-        evaluated_other = _evaluate_input(other)
-        evaluated_third = _evaluate_input(third)
-        return FVal(self.num.fma(evaluated_other, evaluated_third))
+        evaluated_other = other.num if type(other) is FVal else other if type(other) is int else _evaluate_input(other)  # noqa: E501
+        evaluated_third = third.num if type(third) is FVal else third if type(third) is int else _evaluate_input(third)  # noqa: E501
+        num = self.num.fma(evaluated_other, evaluated_third)
+        instance = _new_fval(FVal)
+        instance.num = num
+        return instance
 
     def to_percentage(self, precision: int = 4, with_perc_sign: bool = True) -> str:
         return f'{self.num * 100:.{precision}f}{"%" if with_perc_sign else ""}'
@@ -167,13 +239,9 @@ class FVal:
         return int(self.num)
 
     def is_close(self, other: AcceptableFValInitInput, max_diff: str = '1e-6') -> bool:
-        evaluated_max_diff = FVal(max_diff)
-
-        if not isinstance(other, FVal):
-            other = FVal(other)
-
-        diff_num = abs(self.num - other.num)
-        return diff_num <= evaluated_max_diff.num
+        max_diff_num = _DEFAULT_IS_CLOSE_MAX_DIFF if max_diff == '1e-6' else FVal(max_diff).num
+        other_num = other.num if type(other) is FVal else FVal(other).num
+        return (self.num - other_num).copy_abs() <= max_diff_num
 
 
 def _evaluate_input(other: Any) -> Decimal | int:

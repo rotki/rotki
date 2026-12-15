@@ -1,5 +1,6 @@
 import math
-from decimal import InvalidOperation
+from decimal import Decimal, InvalidOperation
+from enum import IntEnum, StrEnum
 
 import pytest
 
@@ -228,3 +229,64 @@ def test_calculations_with_large_values():
     assert FVal(
         115792089237316195423570985008687907853269984665640564039457584007913129639936,
     ) + 1 == FVal(115792089237316195423570985008687907853269984665640564039457584007913129639937)
+
+
+def test_fval_subclasses_bool_and_edge_cases():
+    """Verify fast-path dispatch preserves subclass, bool, str, fma, and is_close semantics."""
+    class MyIntEnum(IntEnum):
+        TWO = 2
+
+    class MyDecimal(Decimal):
+        pass
+
+    class MyStrEnum(StrEnum):
+        TWO_FIVE = '2.5'
+
+    class MyFloat(float):
+        pass
+
+    class MyBytes(bytes):
+        pass
+
+    assert FVal() == ZERO
+    assert FVal(0) == ZERO
+    assert FVal('0') == ZERO
+    assert FVal(Decimal('1.25')) == FVal('1.25')
+    assert FVal(FVal('1.25')) == FVal('1.25')
+
+    # Subclasses fall through to isinstance branches
+    assert FVal(MyIntEnum.TWO) == FVal(2)
+    dec_val = FVal(MyDecimal('1.5'))
+    assert dec_val == FVal('1.5')
+    assert type(dec_val.num) is Decimal
+    assert FVal(MyStrEnum.TWO_FIVE) == FVal('2.5')
+    assert FVal(MyFloat(1.25)) == FVal('1.25')
+    assert FVal(MyBytes(b'3.5')) == FVal('3.5')
+
+    # IntEnum in arithmetic and comparisons
+    assert FVal(1) + MyIntEnum.TWO == FVal(3)
+    assert MyIntEnum.TWO + FVal(1) == FVal(3)
+    assert FVal(2) == MyIntEnum.TWO
+    assert FVal(3) > MyIntEnum.TWO
+
+    # bool equality preserved (while bool construction remains rejected)
+    assert FVal(1) == True  # noqa: E712
+    assert FVal(0) == False  # noqa: E712
+    assert FVal(2) != True  # noqa: E712
+
+    # __str__ zero fast path and negative subnormal underflow
+    for val in (FVal(0), FVal('-0'), FVal('0.000'), FVal('-0.000'), FVal('-1E-10000000')):
+        assert str(val) == '0'
+
+    # fma returns an FVal instance and works with FVal and int inputs
+    fma_res = FVal('2.5').fma(FVal('4'), 1)
+    assert type(fma_res) is FVal
+    assert fma_res == FVal('11')
+    with pytest.raises(NotImplementedError):
+        FVal('2.5').fma(1.5, 1)
+
+    # is_close default and custom tolerance
+    assert FVal('1.0000005').is_close(FVal('1.0'))
+    assert not FVal('1.000002').is_close(FVal('1.0'))
+    assert FVal('1.005').is_close('1.0', max_diff='1e-2')
+    assert FVal('1.0000005').is_close(1)
