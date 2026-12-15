@@ -17,6 +17,7 @@ from rotkehlchen.balances.dust import clamp_dust_negative_balance, is_dust_short
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.gnosis.modules.gnosisdao.constants import CPT_GNOSISDAO
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_ETH2
@@ -60,6 +61,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventType,
 )
 from rotkehlchen.locations.chains import (
+    BLOCKCHAIN_LOCATIONS,
     location_to_chain_id,
 )
 from rotkehlchen.locations.constants import (
@@ -374,6 +376,45 @@ class Bucket(NamedTuple):
                     asset=asset,
                 ), EventDirection.IN if transfer_direction == 'in' else EventDirection.OUT)]
             return BucketEffectRule.IGNORED_EXCHANGE_TRANSFER, []
+
+        if (  # Legacy on-chain DeFi deposits/withdrawals before migration 46dbfb6ead
+            event_key in (
+                (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_ASSET),
+                (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REMOVE_ASSET),
+            ) and
+            event.location in BLOCKCHAIN_LOCATIONS and
+            counterparty not in (None, '') and
+            counterparty not in ALL_SUPPORTED_EXCHANGES
+        ):
+            legacy_wallet_direction: Literal[EventDirection.IN, EventDirection.OUT] = (
+                EventDirection.OUT
+                if event_key == (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_ASSET)
+                else EventDirection.IN
+            )
+            if (
+                (event.extra_data or {}).get('liquidity_pool') is True or
+                counterparty == CPT_GNOSISDAO
+            ):
+                return BucketEffectRule.WALLET, [(cls(
+                    location=location,
+                    location_label=location_label,
+                    protocol=wallet_protocol,
+                    asset=asset,
+                ), legacy_wallet_direction)]
+            return BucketEffectRule.PROTOCOL_DEPOSIT_WITHDRAWAL, [
+                (cls(
+                    location=location,
+                    location_label=location_label,
+                    protocol=wallet_protocol,
+                    asset=asset,
+                ), legacy_wallet_direction),
+                (cls(
+                    location=location,
+                    location_label=location_label,
+                    protocol=counterparty,
+                    asset=asset,
+                ), EventDirection.IN if legacy_wallet_direction == EventDirection.OUT else EventDirection.OUT),  # noqa: E501
+            ]
 
         if (  # Depositing/withdrawing to protocols affects both wallet and protocol buckets
             event_key in DUAL_BUCKET_PROTOCOL_EVENTS and
