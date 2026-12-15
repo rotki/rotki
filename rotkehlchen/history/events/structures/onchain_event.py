@@ -184,11 +184,12 @@ class OnchainEvent[T_TxRef, T_Address](HistoryBaseEntry):
         return self._serialize_onchain_event_tuple_for_db()
 
     def serialize(self) -> dict[str, Any]:
-        return HistoryBaseEntry.serialize(self) | {  # not using super() since it has unexpected results due to diamond shaped inheritance.  # noqa: E501
-            'tx_ref': str(self.tx_ref),
-            'counterparty': self.counterparty,
-            'address': str(self.address) if self.address is not None else None,
-        }
+        # not using super() since it has unexpected results due to diamond shaped inheritance.
+        serialized_data = HistoryBaseEntry.serialize(self)
+        serialized_data['tx_ref'] = str(self.tx_ref)
+        serialized_data['counterparty'] = self.counterparty
+        serialized_data['address'] = str(self.address) if self.address is not None else None
+        return serialized_data
 
     def serialize_for_api(
             self,

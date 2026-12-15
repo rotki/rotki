@@ -189,7 +189,10 @@ class EthWithdrawalEvent(EthStakingEvent):
         return self._serialize_staking_tuple_for_db()
 
     def serialize(self) -> dict[str, Any]:
-        return super().serialize() | {'validator_index': self.validator_index, 'is_exit': self.is_exit_or_blocknumber}  # noqa: E501
+        serialized_data = super().serialize()
+        serialized_data['validator_index'] = self.validator_index
+        serialized_data['is_exit'] = self.is_exit_or_blocknumber
+        return serialized_data
 
     @classmethod
     def deserialize_from_db(
@@ -421,7 +424,10 @@ class EthBlockEvent(EthStakingEvent):
         return self._serialize_staking_tuple_for_db()
 
     def serialize(self) -> dict[str, Any]:
-        return super().serialize() | {'validator_index': self.validator_index, 'block_number': self.is_exit_or_blocknumber}  # noqa: E501
+        serialized_data = super().serialize()
+        serialized_data['validator_index'] = self.validator_index
+        serialized_data['block_number'] = self.is_exit_or_blocknumber
+        return serialized_data
 
     @classmethod
     def deserialize_from_db(cls: type[EthBlockEvent], entry: tuple, fee_recipient_tracked: bool) -> EthBlockEvent:  # type: ignore[override]  # noqa: E501
@@ -567,7 +573,9 @@ class EthDepositEvent(EvmEvent, EthStakingEvent):  # noqa: PLW1641  # hash in su
         )
 
     def serialize(self) -> dict[str, Any]:
-        return super().serialize() | {'validator_index': self.validator_index}
+        serialized_data = super().serialize()
+        serialized_data['validator_index'] = self.validator_index
+        return serialized_data
 
     @classmethod
     def deserialize_from_db(

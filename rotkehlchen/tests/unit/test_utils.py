@@ -36,6 +36,7 @@ from rotkehlchen.serialization.deserialize import deserialize_timestamp_from_dat
 from rotkehlchen.serialization.serialize import process_result
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.mock import MockResponse
+from rotkehlchen.utils.hexbytes import HexBytes as RotkiHexBytes
 from rotkehlchen.utils.misc import (
     combine_dicts,
     combine_nested_dicts_inplace,
@@ -745,3 +746,24 @@ def test_serializable_enum_mixins_and_event_category() -> None:
     assert EventCategory.LIQUIDITY_PROVISION_LOSS.serialize() == 'liquidity provision loss'
     assert EventCategory.LIQUIDITY_PROVISION_LOSS.direction is EventDirection.OUT
     assert EventCategory.LIQUIDITY_PROVISION_LOSS.group is EventCategoryGroup.LOSS
+
+
+def test_rotki_hexbytes_construction() -> None:
+    """Verify HexBytes bytes fast path and Web3HexBytes/bytearray/str/error fallbacks."""
+    raw = b'\xde\xad\xbe\xef'
+    from_raw = RotkiHexBytes(raw)
+    assert type(from_raw) is RotkiHexBytes
+    assert from_raw == raw
+    assert from_raw.hex() == '0xdeadbeef'
+    assert str(from_raw) == '0xdeadbeef'
+
+    assert RotkiHexBytes(HexBytes(raw)) == from_raw
+    assert RotkiHexBytes(bytearray(raw)) == from_raw
+    assert RotkiHexBytes('0xdeadbeef') == from_raw
+    assert RotkiHexBytes('deadbeef') == from_raw
+    assert RotkiHexBytes(from_raw) == from_raw
+    assert RotkiHexBytes.from_bytes(raw) == from_raw
+
+    for bad in (123, 'not-valid-hex'):
+        with pytest.raises(DeserializationError):
+            RotkiHexBytes(bad)  # type: ignore[arg-type]

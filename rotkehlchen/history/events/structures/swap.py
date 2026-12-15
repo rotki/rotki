@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
 from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.constants import ZERO
@@ -60,6 +60,13 @@ class SwapEventEntryData(TypedDict):
     extra_data: dict[str, Any] | None
 
 
+_SWAP_SUBTYPE_TO_SEQUENCE_INDEX: Final[dict[HistoryEventSubType, int]] = {
+    HistoryEventSubType.SPEND: 0,
+    HistoryEventSubType.RECEIVE: 1,
+    HistoryEventSubType.FEE: 2,
+}
+
+
 class SwapEvent(HistoryBaseEntry):
     """Swap event representing trades on exchanges, defi, and more."""
 
@@ -91,11 +98,10 @@ class SwapEvent(HistoryBaseEntry):
         """
         super().__init__(
             group_identifier=group_identifier,
-            sequence_index=sequence_index if sequence_index is not None else {
-                HistoryEventSubType.SPEND: 0,
-                HistoryEventSubType.RECEIVE: 1,
-                HistoryEventSubType.FEE: 2,
-            }[event_subtype],
+            sequence_index=(
+                sequence_index if sequence_index is not None else
+                _SWAP_SUBTYPE_TO_SEQUENCE_INDEX[event_subtype]
+            ),
             timestamp=timestamp,
             location=location,
             event_type=HistoryEventType.TRADE,

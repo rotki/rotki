@@ -47,8 +47,10 @@ class HexBytes(bytes):
             cls: type[Self],
             val: Web3HexBytes | (bytearray | (bytes | str)),
     ) -> Self:
+        if type(val) is bytes:
+            return bytes.__new__(cls, val)
         bytesval = to_bytes(val)
-        return cast('HexBytes', super().__new__(cls, bytesval))  # type: ignore  # https://github.com/python/typeshed/issues/2630
+        return cast('HexBytes', bytes.__new__(cls, bytesval))  # type: ignore  # https://github.com/python/typeshed/issues/2630
 
     def hex(self) -> str:  # type: ignore
         """
@@ -82,7 +84,7 @@ class HexBytes(bytes):
     @classmethod
     def from_bytes(cls: type[HexBytes], value: bytes) -> HexBytes:
         """Creates a new HexBytes instance directly from bytes, skipping deserialization"""
-        return super().__new__(cls, value)
+        return bytes.__new__(cls, value)
 
     def __str__(self) -> str:
         return self.hex()
