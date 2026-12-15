@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -1568,15 +1569,19 @@ def test_grouped_counts_rerun_when_first_link_committed_after_probe(
         ) == (0 if limited else 1, 1)
 
 
-def test_total_changes_caches_bypassed_in_pooled_snapshot(database: DBHandler) -> None:
+@pytest.mark.parametrize('warm_caches', [False, True], ids=['cold', 'warm'])
+def test_total_changes_caches_bypassed_in_pooled_snapshot(
+        database: DBHandler,
+        warm_caches: bool,
+) -> None:
     """Reads through a pooled snapshot that started before a commit must neither fill nor
     be served the caches validated against total_changes, since the commit already moved
     total_changes past the snapshot."""
     events_db = DBHistoryEvents(database)
 
-    def add_event(timestamp: int) -> None:
+    def add_event(timestamp: int) -> int:
         with database.user_write() as write_cursor:
-            events_db.add_history_events(write_cursor=write_cursor, history=[HistoryEvent(
+            identifier = events_db.add_history_event(write_cursor=write_cursor, event=HistoryEvent(
                 group_identifier=f'grp_{timestamp}',
                 sequence_index=0,
                 timestamp=TimestampMS(timestamp),
@@ -1585,28 +1590,57 @@ def test_total_changes_caches_bypassed_in_pooled_snapshot(database: DBHandler) -
                 event_subtype=HistoryEventSubType.NONE,
                 asset=A_ETH,
                 amount=ONE,
-            )])
+            ))
+        assert identifier is not None
+        return identifier
 
-    add_event(1_000)
+    def assert_current_values() -> None:
+        with database.conn.read_ctx() as cursor:
+            assert cursor.in_pooled_snapshot is False
+            assert database.get_entries_count(cursor=cursor, entries_table='history_events') == 2
+            assert events_db.get_history_events_count(
+                cursor=cursor,
+                query_filter=HistoryEventFilterQuery.make(),
+            ) == (2, 2)
+            assert events_db._get_history_events_timestamp_bounds(cursor=cursor) == (1_000, 2_000)
+            assert events_db._has_event_links(
+                cursor=cursor,
+                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+            ) is True
+            assert events_db.get_matched_joined_group_reduction(cursor=cursor) == 1
+
+    first_id = add_event(1_000)
     with database.conn.read_snapshot_ctx() as snapshot:
         assert snapshot.in_pooled_snapshot is True
         assert snapshot.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 1
-        add_event(2_000)  # committed after the snapshot started
+        second_id = add_event(2_000)  # committed after the snapshot started
+        with database.user_write() as write_cursor:
+            write_cursor.execute(
+                'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                'VALUES (?, ?, ?)',
+                (
+                    first_id, second_id,
+                    HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+                ),
+            )
+        if warm_caches:
+            # A same-thread read_ctx would reuse the snapshot's borrowed reader.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(assert_current_values).result(timeout=10)
+
         assert database.get_entries_count(cursor=snapshot, entries_table='history_events') == 1
         assert events_db.get_history_events_count(
             cursor=snapshot,
             query_filter=HistoryEventFilterQuery.make(),
         ) == (1, 1)
         assert events_db._get_history_events_timestamp_bounds(cursor=snapshot) == (1_000, 1_000)
+        assert events_db._has_event_links(
+            cursor=snapshot,
+            link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+        ) is False
+        assert events_db.get_matched_joined_group_reduction(cursor=snapshot) == 0
 
-    with database.conn.read_ctx() as cursor:
-        assert cursor.in_pooled_snapshot is False
-        assert database.get_entries_count(cursor=cursor, entries_table='history_events') == 2
-        assert events_db.get_history_events_count(
-            cursor=cursor,
-            query_filter=HistoryEventFilterQuery.make(),
-        ) == (2, 2)
-        assert events_db._get_history_events_timestamp_bounds(cursor=cursor) == (1_000, 2_000)
+    assert_current_values()
 
 
 def test_export_prefetches_assets_per_window(
