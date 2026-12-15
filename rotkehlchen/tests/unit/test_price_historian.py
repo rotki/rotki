@@ -94,11 +94,14 @@ mocked_prices = {
 
 
 @pytest.fixture(name='fake_price_historian')
-def fixture_fake_price_historian(historical_price_oracles_order):
+def fixture_fake_price_historian(
+        historical_price_oracles_order,
+        inquirer: Inquirer,  # pylint: disable=unused-argument  # initializes pegged assets
+):
     # NB: custom fixture for quick unit testing. Do not export.
     # Since this is a singleton and we want it initialized everytime the fixture
     # is called make sure its instance is always starting from scratch
-    PriceHistorian._PriceHistorian__instance = None
+    PriceHistorian._PriceHistorian__instance = None  # type: ignore[attr-defined]
     price_historian = PriceHistorian(
         data_directory=MagicMock(spec=Path),
         cryptocompare=MagicMock(spec=Cryptocompare),
@@ -111,7 +114,8 @@ def fixture_fake_price_historian(historical_price_oracles_order):
         uniswapv3=MagicMock(spec=UniswapV3Oracle),
     )
     price_historian.set_oracles_order(historical_price_oracles_order)
-    return price_historian
+    yield price_historian
+    PriceHistorian._PriceHistorian__instance = None  # type: ignore[attr-defined]
 
 
 def test_all_common_methods_implemented():
