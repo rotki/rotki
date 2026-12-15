@@ -10521,3 +10521,81 @@ def test_cost_basis_other_constraint_with_deleted_event(database: DBHandler) -> 
             cursor=cursor,
             name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
         ) is not None
+
+
+def test_price_swap_evaluates_legs_lazily(database: DBHandler) -> None:
+    """Cost-basis swap pricing only queries the preferred leg and skips the unused leg."""
+    swap1_tx = make_evm_tx_hash()
+    swap2_tx = make_evm_tx_hash()
+    swap3_tx = make_evm_tx_hash()
+    queried_pairs: list[tuple[Asset, Timestamp]] = []
+
+    def fake_query(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        queried_pairs.append((from_asset, timestamp))
+        if from_asset == A_ETH and timestamp == _ts(3):
+            # Must never be reached because USD (fiat in-leg) wins priority!
+            raise NoPriceForGivenTimestamp(
+                from_asset=from_asset,
+                to_asset=to_asset,
+                time=timestamp,
+                rate_limited=True,
+            )
+        if from_asset == A_BTC and timestamp == _ts(2):
+            # Must never be reached because ETH (out-leg) succeeds at t=2!
+            raise AssertionError('unexpected secondary leg query for BTC')
+        if from_asset == A_DAI and timestamp == _ts(4):
+            # Must never be reached because USD (fiat out-leg) succeeds at t=4!
+            raise AssertionError('unexpected secondary leg query for DAI')
+        if from_asset == A_USD:
+            return Price(FVal('0.9'))
+        return Price(FVal('2000'))
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = fake_query
+        _process(
+            database=database,
+            method=CostBasisMethod.FIFO,
+            events=[
+                _event(at=1, amount='2', asset=A_ETH, event_type=HistoryEventType.RECEIVE),
+                # Crypto -> crypto: out (ETH) preferred, in (BTC) must not be queried
+                _event(
+                    at=2, amount='1', asset=A_ETH,
+                    event_type=HistoryEventType.TRADE, event_subtype=HistoryEventSubType.SPEND,
+                    tx_ref=swap1_tx, sequence_index=0,
+                ),
+                _event(
+                    at=2, amount='2000', asset=A_BTC,
+                    event_type=HistoryEventType.TRADE, event_subtype=HistoryEventSubType.RECEIVE,
+                    tx_ref=swap1_tx, sequence_index=1,
+                ),
+                # Crypto -> fiat: in (USD) preferred, out (ETH) must not be queried
+                _event(
+                    at=3, amount='1', asset=A_ETH,
+                    event_type=HistoryEventType.TRADE, event_subtype=HistoryEventSubType.SPEND,
+                    tx_ref=swap2_tx, sequence_index=0,
+                ),
+                _event(
+                    at=3, amount='3000', asset=A_USD,
+                    event_type=HistoryEventType.TRADE, event_subtype=HistoryEventSubType.RECEIVE,
+                    tx_ref=swap2_tx, sequence_index=1,
+                ),
+                # Fiat -> crypto: out (USD) preferred, in (DAI) must not be queried
+                _event(
+                    at=4, amount='1000', asset=A_USD,
+                    event_type=HistoryEventType.TRADE, event_subtype=HistoryEventSubType.SPEND,
+                    tx_ref=swap3_tx, sequence_index=0,
+                ),
+                _event(
+                    at=4, amount='1000', asset=A_DAI,
+                    event_type=HistoryEventType.TRADE, event_subtype=HistoryEventSubType.RECEIVE,
+                    tx_ref=swap3_tx, sequence_index=1,
+                ),
+            ],
+        )
+
+    assert queried_pairs == [
+        (A_ETH, _ts(1)),
+        (A_ETH, _ts(2)),
+        (A_USD, _ts(3)),
+        (A_USD, _ts(4)),
+    ]

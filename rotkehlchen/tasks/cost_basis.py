@@ -610,19 +610,24 @@ class _CostBasisPass:
         """
         assert out_event.identifier is not None
         assert in_event.identifier is not None
-        out_price = self.get_price(asset=out_event.asset, timestamp=timestamp)
-        in_price = self.get_price(asset=in_event.asset, timestamp=timestamp)
         out_is_fiat = self._is_fiat(out_event.asset)
         in_is_fiat = self._is_fiat(in_event.asset)
         source = BasisSource.PRICE_ORACLE
         out_priced_receipt = True
-        if out_is_fiat and out_price is not None:
-            base_total, source = out_event.amount * out_price, BasisSource.EVENT_AMOUNT
-        elif in_is_fiat and in_price is not None:
-            base_total, out_priced_receipt = in_event.amount * in_price, False
-        elif out_price is not None:
+        # Evaluate the preferred leg first so the secondary leg is only queried on fallback:
+        # priority is (1) fiat out, (2) fiat in, (3) out, (4) in.
+        if not out_is_fiat and in_is_fiat:
+            if (in_price := self.get_price(asset=in_event.asset, timestamp=timestamp)) is not None:
+                base_total, out_priced_receipt = in_event.amount * in_price, False
+            elif (out_price := self.get_price(asset=out_event.asset, timestamp=timestamp)) is not None:  # noqa: E501
+                base_total = out_event.amount * out_price
+            else:
+                base_total, source = ZERO, BasisSource.ZERO_COST
+        elif (out_price := self.get_price(asset=out_event.asset, timestamp=timestamp)) is not None:
             base_total = out_event.amount * out_price
-        elif in_price is not None:
+            if out_is_fiat:
+                source = BasisSource.EVENT_AMOUNT
+        elif (in_price := self.get_price(asset=in_event.asset, timestamp=timestamp)) is not None:
             base_total, out_priced_receipt = in_event.amount * in_price, False
         else:
             base_total, source = ZERO, BasisSource.ZERO_COST
