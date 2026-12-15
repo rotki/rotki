@@ -391,6 +391,50 @@ def test_get_assets_mappings(rotkehlchen_api_server: APIServer) -> None:
     assert all(identifier in {'BTC', 'TRY'} for identifier in assets)
 
 
+@pytest.mark.parametrize(('method', 'endpoint'), [
+    ('post', 'falsepositivespamtokenresource'),
+    ('delete', 'spamtokenresource'),
+])
+def test_unmarking_spam_nft_resets_ranges(
+        rotkehlchen_api_server: APIServer,
+        globaldb: GlobalDBHandler,
+        method: str,
+        endpoint: str,
+) -> None:
+    """Marking an NFT as not spam queries the ERC721 transfers of its chain again, since those of
+    its contract may have been skipped. The other ranges and chains are kept.
+    """
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    nft = EvmToken.initialize(
+        address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721,
+        collectible_id='1',
+        name='NFT',
+        symbol='NFT',
+        decimals=0,
+        protocol=SPAM_PROTOCOL,
+    )
+    globaldb.add_asset(nft)
+    address = make_evm_address()
+    with db.user_write() as write_cursor:
+        db.add_asset_identifiers(write_cursor, [nft.identifier])
+        write_cursor.executemany(
+            'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES(?, 0, 1)',
+            [(f'{name}_{address}',) for name in ('ETHnfttxs', 'ETHtokentxs', 'GNOSISnfttxs')],
+        )
+
+    assert_proper_response(requests.request(
+        method=method,
+        url=api_url_for(rotkehlchen_api_server, endpoint),
+        json={'token': nft.identifier},
+    ))
+    with db.conn.read_ctx() as cursor:
+        assert {row[0] for row in cursor.execute(
+            'SELECT name FROM used_query_ranges WHERE name LIKE ?', (f'%{address}',),
+        )} == {f'ETHtokentxs_{address}', f'GNOSISnfttxs_{address}'}
+
+
 def test_false_positive(rotkehlchen_api_server: APIServer, globaldb: GlobalDBHandler) -> None:
     """Test the endpoint to add/remove an asset from the whitelist of spam assets"""
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen

@@ -25,6 +25,7 @@ from web3.exceptions import (
 )
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
+from rotkehlchen.assets.spam_assets import make_spam_nft_transfer_filter
 from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN, token_normalized_value_decimals
 from rotkehlchen.chain.constants import DEFAULT_RPC_TIMEOUT, SAFE_BASIC_ABI
 from rotkehlchen.chain.ethereum.constants import EVM_INDEXERS_NODE_NAME
@@ -2525,17 +2526,20 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
     ) -> Iterator[list[EVMTxHash]]:
         """Return token transaction hash batches for an account.
 
-        ``action`` picks ERC20 (``tokentx``) or ERC721 (``tokennfttx``) transfers.
+        ``action`` picks ERC20 (``tokentx``) or ERC721 (``tokennfttx``) transfers. Transfers of
+        spam NFTs are left out, so that the transactions airdropping them are never fetched.
 
         The underlying indexer response also contains timestamps and block numbers, those are
         cached in `self.block_to_timestamp_cache` while only transaction hashes are yielded.
         """
+        is_spam_transfer = make_spam_nft_transfer_filter(self.chain_id) if action == 'tokennfttx' else None  # noqa: E501
         for tx_data_batch in self._try_indexers_iterable(func=lambda indexer: indexer.get_token_transaction_data(  # noqa: E501
                 chain_id=self.chain_id,
                 account=account,
                 from_block=from_block,
                 to_block=to_block,
                 action=action,
+                is_spam_transfer=is_spam_transfer,
         )):
             for _, timestamp, block_number in tx_data_batch:
                 self.block_to_timestamp_cache.add(key=block_number, value=timestamp)

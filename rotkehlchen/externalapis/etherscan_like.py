@@ -60,7 +60,7 @@ from rotkehlchen.utils.serialization import jsonloads_dict
 TokenTransferAction = Literal['tokentx', 'tokennfttx']
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from web3.types import BlockIdentifier
 
@@ -803,10 +803,13 @@ class EtherscanLikeApi(ABC):
             from_block: int | None = None,
             to_block: int | None = None,
             action: TokenTransferAction = 'tokentx',
+            is_spam_transfer: Callable[[dict[str, Any]], bool] | None = None,
     ) -> Iterator[list[tuple[EVMTxHash, Timestamp, int]]]:
         """Return token tx data batches as ``(tx_hash, timestamp, block_number)``.
 
         ``action`` picks the transfers: ``tokentx`` for ERC20 and ``tokennfttx`` for ERC721.
+        Transfers for which ``is_spam_transfer`` returns True are left out. A transaction that
+        also has other transfers is still returned.
 
         A set is used to deduplicate results across paginated responses, so we sort each yielded
         batch by tuple index ``1`` (timestamp) to keep chronological ordering.
@@ -823,6 +826,7 @@ class EtherscanLikeApi(ABC):
             options['endblock'] = str(to_block)
 
         tx_data: set[tuple[EVMTxHash, Timestamp, int]] = set()
+        skipped_spam = 0
         while True:
             result = self._query(
                 chain_id=chain_id,
@@ -832,6 +836,10 @@ class EtherscanLikeApi(ABC):
             )
             last_ts = deserialize_timestamp(result[0]['timeStamp']) if (result and len(result) != 0) else None  # noqa: E501
             for entry in result:
+                if is_spam_transfer is not None and is_spam_transfer(entry):
+                    skipped_spam += 1
+                    continue
+
                 try:
                     timestamp = deserialize_timestamp(entry['timeStamp'])
                 except DeserializationError as e:
@@ -864,6 +872,9 @@ class EtherscanLikeApi(ABC):
             if (new_options := self._maybe_paginate(result=result, options=options)) is None:
                 break  # no need to paginate further
             options = new_options
+
+        if skipped_spam != 0:
+            log.debug('Skipped %s spam %s transfers of %s in %s', skipped_spam, action, account, chain_id)  # noqa: E501
 
         # Keep deterministic chronological order after set deduplication.
         # item 1 is timestamp in (tx_hash, timestamp, block_number).

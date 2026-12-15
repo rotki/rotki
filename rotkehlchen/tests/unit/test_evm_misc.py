@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.chain.evm.constants import EVM_ADDRESS_REGEX
 from rotkehlchen.chain.evm.contracts import EvmContract
 from rotkehlchen.chain.evm.decoding.weth.constants import (
@@ -19,7 +20,12 @@ from rotkehlchen.chain.evm.types import (
 )
 from rotkehlchen.constants import ONE
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import RemoteError, RequestTooLargeError
+from rotkehlchen.errors.misc import (
+    RemoteError,
+    RequestTooLargeError,
+)
+from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.serialization.deserialize import deserialize_evm_transaction
 from rotkehlchen.tests.utils.ethereum import (
     ETHEREUM_WEB3_AND_ETHERSCAN_TEST_PARAMETERS,
@@ -28,17 +34,23 @@ from rotkehlchen.tests.utils.ethereum import (
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.types import (
     EVM_CHAIN_IDS_WITH_TRANSACTIONS,
+    SPAM_PROTOCOL,
     SUPPORTED_CHAIN_IDS,
+    CacheType,
     ChainID,
     EvmTransaction,
+    EVMTxHash,
     SupportedBlockchain,
     Timestamp,
+    TokenKind,
 )
 
 if TYPE_CHECKING:
+
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.chain.gnosis.node_inquirer import GnosisInquirer
+    from rotkehlchen.externalapis.etherscan_like import TokenTransferAction
 
 
 def test_asset_id_is_evm_token():
@@ -242,6 +254,68 @@ def test_get_token_transaction_hashes_populates_block_timestamp_cache(
 
     assert result == [[tx_hash]]
     assert ethereum_inquirer.block_to_timestamp_cache.get(block_number) == timestamp
+
+
+def test_spam_nft_transfers_are_not_returned(ethereum_inquirer: EthereumInquirer) -> None:
+    """Transactions that only transfer spam NFTs are left out, so they are never fetched.
+
+    Contracts are spam if their name and symbol lure to a site, or if all their known NFTs are
+    marked as spam. The user's choice that an NFT is not spam wins for its whole contract.
+    """
+    marked, partly_marked, whitelisted, legit = (make_evm_address() for _ in range(4))
+    for address, collectible_id, protocol in (
+        (marked, '1', SPAM_PROTOCOL),
+        (partly_marked, '1', SPAM_PROTOCOL),
+        (partly_marked, '2', None),
+    ):
+        GlobalDBHandler.add_asset(EvmToken.initialize(
+            address=address,
+            chain_id=ChainID.ETHEREUM,
+            token_kind=TokenKind.ERC721,
+            collectible_id=collectible_id,
+            name='NFT',
+            symbol='NFT',
+            decimals=0,
+            protocol=protocol,
+        ))
+    with GlobalDBHandler().conn.write_ctx() as write_cursor:
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.SPAM_ASSET_FALSE_POSITIVE,),
+            values=(f'eip155:1/erc721:{whitelisted}/7',),
+        )
+
+    spam_name = '10,000 USDT (Claim at https://t.ly/claiming)'
+    hashes = [make_evm_tx_hash() for _ in range(9)]
+    entries = [{
+        'hash': str(hashes[idx]),
+        'timeStamp': str(1700000000 + idx),
+        'blockNumber': str(18000000 + idx),
+        'contractAddress': address.lower(),
+        'tokenName': name,
+        'tokenSymbol': symbol,
+        'tokenID': '99',
+    } for idx, address, name, symbol in (
+        (0, legit, 'Meebits', 'MEEBIT'),
+        (1, make_evm_address(), spam_name, 'USDT'),
+        (2, make_evm_address(), '', 'visit x.com'),
+        (3, marked, 'Meebits', 'MEEBIT'),
+        (4, partly_marked, 'Meebits', 'MEEBIT'),
+        (5, whitelisted, spam_name, 'USDT'),
+        (6, make_evm_address(), 'Guild.xyz Pins', 'GUILD'),  # a domain without a lure
+        (7, make_evm_address(), 'OG Claim Pass', 'CLAIM'),  # a lure without a domain
+        (8, make_evm_address(), '$5000 in BRETT', 'https://t.me/s/brett'),
+        (0, make_evm_address(), spam_name, 'USDT'),  # same transaction as a real NFT
+    )]
+    with patch.object(ethereum_inquirer.etherscan, '_query', return_value=entries):
+        def query(action: TokenTransferAction) -> list[EVMTxHash]:
+            return [tx_hash for batch in ethereum_inquirer.get_token_transaction_hashes(
+                account=make_evm_address(),
+                action=action,
+            ) for tx_hash in batch]
+
+        assert query('tokennfttx') == [hashes[0], *hashes[4:8]]
+        assert query('tokentx') == hashes  # ERC20 transfers are not filtered
 
 
 def test_deserialize_evm_transaction_uses_cached_block_timestamp(

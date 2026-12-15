@@ -64,6 +64,7 @@ from rotkehlchen.constants.timing import ENS_AVATARS_REFRESH
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.ens import DBEns
+from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset, WrongAssetType
 from rotkehlchen.errors.cause import FailureCause
@@ -103,6 +104,7 @@ from rotkehlchen.types import (
     ProtocolsWithCache,
     SupportedBlockchain,
     Timestamp,
+    TokenKind,
 )
 from rotkehlchen.utils.misc import ts_now
 
@@ -122,6 +124,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
     from rotkehlchen.chain.evm.manager import EvmManager
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.filtering import (
         ConnectorAssetMappingsFilterQuery,
         CounterpartyAssetMappingsFilterQuery,
@@ -991,6 +994,18 @@ class AssetsService:
 
         return OkResult(True)
 
+    @staticmethod
+    def _requery_nft_transfers(write_cursor: DBCursor, token: EvmToken | SolanaToken) -> None:
+        """Forget which ERC721 transfers were queried in the chain of an NFT that is no longer
+        spam, since transfers of its contract may have been skipped. No-op for other tokens.
+        """
+        if isinstance(token, EvmToken) and token.token_kind == TokenKind.ERC721:
+            DBEvmTx.delete_query_ranges(
+                write_cursor=write_cursor,
+                chains=(token.chain_id.to_blockchain(),),  # type: ignore[arg-type]  # ranges of other chains don't exist
+                range_types=('nfttxs',),
+            )
+
     def add_to_spam_assets_false_positive(self, token: EvmToken | SolanaToken) -> ApiResult:
         globaldb = GlobalDBHandler()
         with globaldb.conn.write_ctx() as write_cursor:
@@ -1008,6 +1023,7 @@ class AssetsService:
                 write_cursor=write_cursor,
                 asset=token,
             )
+            self._requery_nft_transfers(write_cursor=write_cursor, token=token)
 
         return OkResult(True)
 
@@ -1075,6 +1091,8 @@ class AssetsService:
                 set_token_spam_protocol(write_cursor=write_cursor, token=token, is_spam=False)
 
         self.rotkehlchen.data.remove_ignored_assets(assets=[token])
+        with self.rotkehlchen.data.db.user_write() as write_cursor:
+            self._requery_nft_transfers(write_cursor=write_cursor, token=token)
         AssetResolver().clean_memory_cache(token.identifier)
         return OkResult(True)
 
