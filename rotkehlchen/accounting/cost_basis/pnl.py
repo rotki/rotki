@@ -29,7 +29,7 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -404,6 +404,7 @@ def get_unprocessed_from_ts(
         cursor: DBCursor,
         database: DBHandler,
         collections_revision: str | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> TimestampMS | None:
     """The timestamp from which events still need cost basis processing, or None if none do.
 
@@ -442,6 +443,7 @@ def get_unprocessed_from_ts(
         cursor=cursor,
         database=database,
         collections_revision=collections_revision,
+        single_exchange_labels=single_exchange_labels,
     )) is not None:
         unprocessed_from_ts = (
             int(collections_stale_from_ts)

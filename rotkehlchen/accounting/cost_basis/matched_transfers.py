@@ -5,7 +5,6 @@ Separated into two layers:
   (`AssetMovementMatch`, `AssetMovementMatches`, `load_asset_movement_matches`).
 - Stateful transfer application and reverse-timestamp deferral/replay (`MatchedTransferState`).
 """
-import hashlib
 import json
 import threading
 from collections import defaultdict, deque
@@ -37,7 +36,7 @@ from rotkehlchen.tasks.events import (
     SKY_ASSET,
     get_match_compatible_assets,
 )
-from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
 from rotkehlchen.types import Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_ms_to_sec
 
@@ -643,16 +642,7 @@ def get_global_collections_revision() -> str:
     Covers every mutation path (asset updates, resets, and direct edits) so cached match
     validation and early-return checks detect collection membership changes.
     """
-    digest = hashlib.blake2b(digest_size=16)
-    with GlobalDBHandler().conn.read_ctx() as cursor:
-        for collection_id, asset_id in cursor.execute(
-            'SELECT mm.collection_id, mm.asset '
-            'FROM multiasset_mappings AS mm '
-            'JOIN asset_collections AS ac ON mm.collection_id = ac.id '
-            'ORDER BY mm.collection_id, mm.asset',
-        ):
-            digest.update(f'{collection_id}:{asset_id}\n'.encode())
-    return digest.hexdigest()
+    return GlobalDBHandler.get_collections_revision()
 
 
 def get_or_load_asset_movement_matches(
@@ -721,6 +711,7 @@ def get_collections_stale_from_ts(
         cursor: DBCursor,
         database: DBHandler,
         collections_revision: str | None = None,
+        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> TimestampMS | None:
     """Earliest timestamp invalidated by a GlobalDB asset collection change, or None.
 
@@ -753,6 +744,8 @@ def get_collections_stale_from_ts(
     settings = database.get_settings(cursor)
     tracked_eth_accounts: set[str] = set(database.get_blockchain_accounts(cursor).eth)
     ignored_asset_ids = database.get_ignored_asset_ids(cursor=cursor)
+    if single_exchange_labels is None:
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
     asset_movement_matches, serialized_match_snapshot = get_or_load_asset_movement_matches(
         database=database,
         cursor=cursor,
@@ -760,6 +753,7 @@ def get_collections_stale_from_ts(
         tracked_eth_accounts=tracked_eth_accounts,
         ignored_asset_ids=ignored_asset_ids,
         collections_revision=collections_revision,
+        single_exchange_labels=single_exchange_labels,
     )
     if raw_stored_snapshot == serialized_match_snapshot:
         return None

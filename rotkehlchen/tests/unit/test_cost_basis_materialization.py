@@ -9,6 +9,12 @@ import pytest
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, BucketLots
+from rotkehlchen.accounting.cost_basis.matched_transfers import (
+    _MATCH_CACHE,
+    get_collections_stale_from_ts,
+    get_global_collections_revision,
+    load_asset_movement_matches,
+)
 from rotkehlchen.accounting.cost_basis.pnl import (
     get_unprocessed_from_ts,
     query_events_cost_basis,
@@ -107,6 +113,8 @@ from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.tests.utils.hyperliquid import query_history_events
 from rotkehlchen.types import (
+    ApiKey,
+    ApiSecret,
     CacheType,
     ChainID,
     CostBasisMethod,
@@ -10599,3 +10607,92 @@ def test_price_swap_evaluates_legs_lazily(database: DBHandler) -> None:
         (A_USD, _ts(3)),
         (A_USD, _ts(4)),
     ]
+
+
+def test_collections_revision_memoized_and_match_cache_key_consistent(
+        database: DBHandler,
+) -> None:
+    """GlobalDB collections revision is memoized between writes and get_collections_stale_from_ts
+    populates _MATCH_CACHE with the same single_exchange_labels key as process_cost_basis."""
+    globaldb = GlobalDBHandler()
+    first_rev = get_global_collections_revision()
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert get_global_collections_revision() == first_rev
+        read_spy.assert_not_called()
+
+    # Verify a direct GlobalDB write to multiasset_mappings invalidates the memoized revision
+    with globaldb.conn.read_ctx() as cursor:
+        row = cursor.execute(
+            'SELECT collection_id, asset FROM multiasset_mappings LIMIT 1',
+        ).fetchone()
+    assert row is not None
+    collection_id, asset_id = row
+    try:
+        with globaldb.conn.write_ctx() as write_cursor:
+            write_cursor.execute(
+                'DELETE FROM multiasset_mappings WHERE collection_id = ? AND asset = ?',
+                (collection_id, asset_id),
+            )
+        changed_rev = get_global_collections_revision()
+        assert changed_rev != first_rev
+    finally:
+        with globaldb.conn.write_ctx() as write_cursor:
+            write_cursor.execute(
+                'INSERT OR IGNORE INTO multiasset_mappings(collection_id, asset) VALUES (?, ?)',
+                (collection_id, asset_id),
+            )
+    assert get_global_collections_revision() == first_rev
+
+    # Verify get_collections_stale_from_ts does not thrash _MATCH_CACHE when a single exchange
+    # account is connected (i.e. single_exchange_labels is non-empty).
+    dbevents = _init_cost_basis_db(database)
+    database.add_exchange(
+        name='Kraken1',
+        connector=LOCATION_KRAKEN,
+        api_key=ApiKey('key'),
+        api_secret=ApiSecret(b'secret'),
+    )
+    with database.user_write() as write_cursor:
+        _add_exchange_event(
+            write_cursor, dbevents, at=1, event_type=HistoryEventType.RECEIVE, amount='1',
+            location_label='Kraken1',
+        )
+        wd = _add_asset_movement(
+            write_cursor, dbevents, at=2, event_subtype=HistoryEventSubType.SPEND, amount='1',
+            location_label='Kraken1',
+        )
+        recv = _add_evm_event(
+            write_cursor, dbevents, at=3, event_type=HistoryEventType.RECEIVE, amount='1',
+        )
+    update_asset_movement_matched_event(
+        events_db=dbevents,
+        asset_movement=wd,
+        fee_event=None,
+        matched_event=recv,
+        is_deposit=False,
+    )
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = lambda *_, **__: Price(FVal('1000'))
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    # Simulate a collection revision mismatch so get_collections_stale_from_ts enters slow path
+    with database.user_write() as write_cursor:
+        database.set_static_cache(
+            write_cursor=write_cursor,
+            name=DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION,
+            value='stale-revision',
+        )
+
+    _MATCH_CACHE.pop(database.conn, None)
+    with (
+        patch(
+            'rotkehlchen.accounting.cost_basis.matched_transfers.load_asset_movement_matches',
+            wraps=load_asset_movement_matches,
+        ) as load_spy,
+        database.conn.read_ctx() as cursor,
+    ):
+        assert get_collections_stale_from_ts(cursor=cursor, database=database) is None
+        assert load_spy.call_count == 1
+        cached_entry = _MATCH_CACHE.get(database.conn)
+        assert cached_entry is not None
+        assert cached_entry.cache_key[-1] == (('kraken', 'Kraken1'),)

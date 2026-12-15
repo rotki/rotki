@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import shutil
@@ -189,6 +190,7 @@ class GlobalDBHandler:
     _price_misses_last_prune_ts: int  # when expired misses were last deleted by this process
     _manual_current_prices_cache: tuple[int, dict[str, tuple[Asset, Asset, Price]]] | None = None
     _manual_current_prices_generation: int = 0
+    _collections_revision_cache: tuple[int, int, str] | None = None
 
     def __new__(   # noqa: PYI034  # singleton is an exception
             cls,
@@ -225,6 +227,7 @@ class GlobalDBHandler:
         GlobalDBHandler.__instance._price_misses_last_prune_ts = 0
         GlobalDBHandler.__instance._manual_current_prices_cache = None
         GlobalDBHandler.__instance._manual_current_prices_generation = 0
+        GlobalDBHandler.__instance._collections_revision_cache = None
 
         global_dir = data_dir / GLOBALDIR_NAME
         global_dir.mkdir(parents=True, exist_ok=True)
@@ -261,6 +264,7 @@ class GlobalDBHandler:
         with GlobalDBHandler._manual_current_prices_lock:
             self._manual_current_prices_generation += 1
             self._manual_current_prices_cache = None
+        self._collections_revision_cache = None
         self.conn.close()
         if self._packaged_db_conn is not None:
             self._packaged_db_conn.close()
@@ -2793,6 +2797,51 @@ class GlobalDBHandler:
             raise UnknownAsset(identifier)
 
         return normalized_id[0]
+
+    @staticmethod
+    def get_collections_revision() -> str:
+        """Return a deterministic digest of GlobalDB asset collection mappings.
+
+        Memoized per connection ``total_changes`` (matching ``DBHandler.get_entries_count``)
+        so idle scheduler ticks and PnL reads avoid scanning ``multiasset_mappings`` and
+        re-hashing on every call, while any committed write to GlobalDB invalidates it.
+        """
+        instance = GlobalDBHandler()
+        conn = instance.conn
+        conn_id = id(conn)
+        total_changes = conn.total_changes
+        write_in_progress = (
+            conn.write_task_ident is not None or
+            conn.savepoint_task_ident is not None
+        )
+        if (
+            write_in_progress is False and
+            (cached := instance._collections_revision_cache) is not None and
+            cached[0] == conn_id and
+            cached[1] == total_changes
+        ):
+            return cached[2]
+
+        digest = hashlib.blake2b(digest_size=16)
+        with conn.read_ctx() as cursor:
+            for collection_id, asset_id in cursor.execute(
+                'SELECT mm.collection_id, mm.asset '
+                'FROM multiasset_mappings AS mm '
+                'JOIN asset_collections AS ac ON mm.collection_id = ac.id '
+                'ORDER BY mm.collection_id, mm.asset',
+            ):
+                digest.update(f'{collection_id}:{asset_id}\n'.encode())
+        revision = digest.hexdigest()
+
+        if (
+            write_in_progress is False and
+            conn.total_changes == total_changes and
+            conn.write_task_ident is None and
+            conn.savepoint_task_ident is None
+        ):
+            instance._collections_revision_cache = (conn_id, total_changes, revision)
+
+        return revision
 
     @staticmethod
     def get_collection_main_asset(identifier: str) -> str | None:

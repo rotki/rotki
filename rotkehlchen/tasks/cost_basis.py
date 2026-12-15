@@ -2806,10 +2806,12 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             cursor=cursor,
             name=DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
         )
+        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         unprocessed_from_ts = get_unprocessed_from_ts(
             cursor=cursor,
             database=database,
             collections_revision=collections_revision,
+            single_exchange_labels=single_exchange_labels,
         )
         if unprocessed_from_ts is None:
             return True
@@ -2824,7 +2826,6 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         ignored_action_ids = database.get_ignored_action_ids(cursor)
         standalone_resolutions = _load_standalone_swap_resolutions(cursor)
         tracked_eth_accounts: set[str] = set(database.get_blockchain_accounts(cursor).eth)
-        single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         serialized_single_exchange_labels = json.dumps(sorted(single_exchange_labels.items()))
         previous_single_exchange_labels = database.get_static_cache(
             cursor=cursor,
