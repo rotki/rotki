@@ -1369,17 +1369,22 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             strict: bool = False,
     ) -> EvmDecodingOutput:
         if (
+            len(tx_log.topics) < 3 or
             tx_log.topics[0] != ERC20_OR_ERC721_TRANSFER or
             (token_kind_and_id := self._get_transfer_or_approval_token_kind_and_id(tx_log=tx_log)) is None  # noqa: E501
         ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         token_kind, collectible_id = token_kind_and_id
-        # NOTE: We resolve/create the token here for *every* ERC20/721 transfer log, even ones
-        # where neither side is a tracked address (e.g. a pool->router or pool-internal hop in
-        # the user's swap). This must not be gated on tracked addresses: protocol decoders
-        # (AMM/aggregator swaps such as Uniswap V4) rely on these intermediate tokens existing
-        # in the global DB to read their metadata and reconstruct the swap's amounts and fees.
+        # Each ERC721 id creates a separate asset and notification in a batch transfer.
+        # Keep resolving untracked ERC20 hops for swap decoders such as Uniswap V4, which
+        # need the intermediate tokens' metadata to reconstruct amounts and fees.
+        if token_kind == TokenKind.ERC721 and not self.base.any_tracked((
+            bytes_to_address(tx_log.topics[1]),
+            bytes_to_address(tx_log.topics[2]),
+        )):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if token is None:
             try:
                 found_token = get_or_create_evm_token(

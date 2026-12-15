@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.utils import get_evm_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
@@ -10,6 +11,7 @@ from rotkehlchen.chain.ethereum.constants import CPT_KRAKEN
 from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
 from rotkehlchen.chain.ethereum.transactions import EthereumTransactions
 from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -29,7 +31,11 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.utils.constants import A_OPTIMISM_USDT
 from rotkehlchen.tests.utils.ethereum import INFURA_ETH_NODE, get_decoded_events_of_transaction
-from rotkehlchen.tests.utils.factories import make_ethereum_event
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_event,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.tests.utils.messages import consume_errors, consume_warnings
 from rotkehlchen.types import (
     ChainID,
@@ -39,10 +45,12 @@ from rotkehlchen.types import (
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.hexbytes import hexstring_to_bytes
-from rotkehlchen.utils.misc import ts_sec_to_ms
+from rotkehlchen.utils.misc import address_to_bytes32, ts_sec_to_ms
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
+    from rotkehlchen.chain.gnosis.manager import GnosisManager
+    from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.types import ChecksumEvmAddress
 
 # Have to use a constant instead of make_evm_address() because vcr doesn't work otherwise.
@@ -539,6 +547,81 @@ def test_decode_skips_db_query_for_known_tx_id(
         )
 
     db_id_mock.assert_not_called()  # db_id was already known, so no re-query happens
+
+
+@pytest.mark.parametrize('gnosis_accounts', [[make_evm_address()]])
+@pytest.mark.parametrize('event_type', [HistoryEventType.RECEIVE, HistoryEventType.SPEND])
+def test_erc721_batch_only_detects_tracked_transfers(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        gnosis_manager: GnosisManager,
+        event_type: HistoryEventType,
+) -> None:
+    """A distributor's batch should only create the collectible sent to or from our account."""
+    user = gnosis_accounts[0]
+    decoder = gnosis_manager.transactions_decoder
+    transaction = EvmTransaction(
+        tx_hash=make_evm_tx_hash(),
+        chain_id=ChainID.GNOSIS,
+        timestamp=Timestamp(1700000000),
+        block_number=31000000,
+        from_address=make_evm_address(),
+        to_address=(collection := make_evm_address()),
+        value=0,
+        gas=10000000,
+        gas_price=1,
+        gas_used=9000000,
+        input_data=b'',
+        nonce=0,
+    )
+    with database.user_write() as cursor:
+        DBEvmTx(database).add_transactions(cursor, [transaction], relevant_address=user)
+
+    sender = address_to_bytes32(transaction.from_address)
+    receipt = EvmTxReceipt(
+        tx_hash=transaction.tx_hash,
+        chain_id=ChainID.GNOSIS,
+        contract_address=None,
+        status=True,
+        tx_type=0,
+        logs=[
+            EvmTxReceiptLog(
+                log_index=i,
+                data=b'',
+                address=collection,
+                topics=[ERC20_OR_ERC721_TRANSFER, sender, (i + 1).to_bytes(32), i.to_bytes(32)],
+            ) for i in range(3000)
+        ],
+    )
+    tracked_id = 2876
+    user_topic = 2 if event_type == HistoryEventType.RECEIVE else 1
+    receipt.logs[tracked_id].topics[user_topic] = address_to_bytes32(user)
+    identifier = f'eip155:100/erc721:{collection}/{tracked_id}'
+    database.msg_aggregator.add_message(WSMessageType.DATA_ISSUES_REMOVED, {'assets': ['ETH']})
+    with patch.object(
+        decoder.evm_inquirer,
+        'get_erc721_contract_info',
+        return_value={'name': 'Test', 'symbol': 'T'},
+    ) as query:
+        events = decoder.decode_transaction_without_persistence(transaction, receipt, reload=False)
+        assert [(e.event_type, e.location_label, e.asset.identifier) for e in events] == [
+            (event_type, user, identifier),
+        ]
+        messages, dropped = database.msg_aggregator.consume_held()
+        assert dropped == 0
+        assert [(m['type'], m['data']) for m in messages] == [
+            (WSMessageType.DATA_ISSUES_REMOVED, {'assets': ['ETH']}),
+            (WSMessageType.NEW_TOKEN_DETECTED, {
+                'token_identifier': identifier,
+                'token_kind': 'evm',
+                'seen_tx_reference': str(transaction.tx_hash),
+            }),
+        ]
+        assert decoder.decode_transaction_without_persistence(
+            transaction, receipt, reload=False,
+        ) == events
+        assert database.msg_aggregator.consume_held() == ([], 0)
+        query.assert_called_once_with(collection)
 
 
 @pytest.mark.parametrize('ethereum_accounts', [['0x4bBa290826C253BD854121346c370a9886d1bC26']])
