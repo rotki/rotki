@@ -731,6 +731,7 @@ class AssetsUpdater:
             AssetResolver.clean_memory_cache(identifier)
         if len(changed_assets) != 0:
             self.globaldb.bump_price_misses_generation(list(changed_assets))
+        self.globaldb.invalidate_manual_current_prices_cache()
 
         self.local_assets_version = self.globaldb.get_setting_value(ASSETS_VERSION_KEY, 0)
         return None

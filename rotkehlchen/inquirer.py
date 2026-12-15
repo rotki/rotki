@@ -1938,16 +1938,27 @@ class Inquirer:
             return from_assets, {}
 
         non_fiat_assets, found_prices = [], {}
+        now = ts_now()
+        quote: FiatAsset | None = None
         for from_asset in from_assets:
-            if (
-                from_asset.is_fiat() and
-                (price_and_oracle := Inquirer._query_fiat_pair(
+            if from_asset.is_fiat():
+                if quote is None:
+                    quote = to_asset.resolve_to_fiat_asset()
+                if (price_and_oracle := Inquirer._query_fiat_pair(
                     base=from_asset.resolve_to_fiat_asset(),
-                    quote=to_asset.resolve_to_fiat_asset(),
-                )) is not None
-            ):
-                found_prices[from_asset] = price_and_oracle
-                continue
+                    quote=quote,
+                )) is not None:
+                    found_prices[from_asset] = price_and_oracle
+                    if price_and_oracle[0] != ZERO_PRICE:
+                        Inquirer.set_cached_price(
+                            cache_key=(from_asset, to_asset),
+                            cached_price=CachedPriceEntry(
+                                price=price_and_oracle[0],
+                                time=now,
+                                oracle=price_and_oracle[1],
+                            ),
+                        )
+                    continue
 
             non_fiat_assets.append(from_asset)
 
