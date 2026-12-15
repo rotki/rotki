@@ -168,6 +168,8 @@ class EventCategory(Enum):
 
     From 3.11 and on we will be able to adjust.
     """
+    _serialized: str
+
     SEND = 1, EventDirection.OUT, EventCategoryGroup.TRANSFER
     RECEIVE = 2, EventDirection.IN, EventCategoryGroup.TRANSFER
     SWAP_OUT = 3, EventDirection.OUT, EventCategoryGroup.TRADE
@@ -235,6 +237,14 @@ class EventCategory(Enum):
     BRIDGE_SPEND = 64, EventDirection.OUT, EventCategoryGroup.BRIDGE
     BRIDGE_RECEIVE = 65, EventDirection.IN, EventCategoryGroup.BRIDGE
 
+    def __init__(
+            self,
+            _id: int,
+            _direction: EventDirection,
+            _group: EventCategoryGroup,
+    ) -> None:
+        self._serialized = self.name.lower().replace('_', ' ')
+
     @property
     def direction(self) -> EventDirection:
         return self.value[1]
@@ -244,7 +254,7 @@ class EventCategory(Enum):
         return self.value[2]
 
     def __str__(self) -> str:
-        return ' '.join(word.lower() for word in self.name.split('_'))  # pylint: disable=no-member
+        return self._serialized
 
     def serialize(self) -> str:
-        return str(self)
+        return self._serialized

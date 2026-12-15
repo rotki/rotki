@@ -4,6 +4,7 @@ import sys
 import threading
 from collections import defaultdict
 from datetime import datetime
+from enum import StrEnum, auto
 from json.decoder import JSONDecodeError
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -23,9 +24,14 @@ from rotkehlchen.constants.resolver import identifier_to_evm_address, identifier
 from rotkehlchen.constants.timing import TOKEN_QUERY_FAILURE_COOLDOWN
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, TokenQueryFailed
-from rotkehlchen.errors.serialization import ConversionError
+from rotkehlchen.errors.serialization import ConversionError, DeserializationError
 from rotkehlchen.externalapis.github import Github
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.types import (
+    EventCategory,
+    EventCategoryGroup,
+    EventDirection,
+)
 from rotkehlchen.serialization.deserialize import deserialize_timestamp_from_date
 from rotkehlchen.serialization.serialize import process_result
 from rotkehlchen.tests.utils.factories import make_evm_address
@@ -42,6 +48,12 @@ from rotkehlchen.utils.misc import (
     ts_now,
 )
 from rotkehlchen.utils.mixins.cacheable import CacheableMixIn, cache_response_timewise
+from rotkehlchen.utils.mixins.enums import (
+    DBCharEnumMixIn,
+    DBIntEnumMixIn,
+    SerializableEnumNameMixin,
+    SerializableEnumValueMixin,
+)
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 from rotkehlchen.utils.serialization import jsonloads_dict, jsonloads_list
 from rotkehlchen.utils.version_check import get_current_version
@@ -663,3 +675,73 @@ def test_skip_if_running():
     assert task3.get() is None  # skipped - already running
     assert call_count == 1
     assert execution_order == ['start_1', 'end_1']
+
+
+def test_serializable_enum_mixins_and_event_category() -> None:
+    """Verify precomputed enum serialization/deserialization caches and edge cases."""
+    class SampleNameEnum(SerializableEnumNameMixin):
+        FIRST_ITEM = 1
+        SECOND_ITEM = 2
+        SECOND_ALIAS = 2
+
+    class SampleValueEnum(SerializableEnumValueMixin):
+        ALPHA_KEY = 'VALUE_ONE'
+        BETA_KEY = 'VALUE_TWO'
+
+    class SampleDBCharEnum(DBCharEnumMixIn):
+        ONE_VAL = auto()
+        TWO_VAL = auto()
+
+    class SampleDBIntEnum(DBIntEnumMixIn):
+        ZERO_VAL = 0
+        ONE_VAL = 1
+
+    class StrSub(StrEnum):
+        FIRST = 'first item'
+
+    # SerializableEnumNameMixin
+    assert str(SampleNameEnum.FIRST_ITEM) == 'first item'
+    assert SampleNameEnum.FIRST_ITEM.serialize() == 'first item'
+    assert SampleNameEnum.deserialize('first item') is SampleNameEnum.FIRST_ITEM
+    assert SampleNameEnum.deserialize('FIRST_ITEM') is SampleNameEnum.FIRST_ITEM
+    assert SampleNameEnum.deserialize('first_item') is SampleNameEnum.FIRST_ITEM
+    assert SampleNameEnum.deserialize('First Item') is SampleNameEnum.FIRST_ITEM
+    assert SampleNameEnum.deserialize(StrSub.FIRST) is SampleNameEnum.FIRST_ITEM
+    assert SampleNameEnum.deserialize('second alias') is SampleNameEnum.SECOND_ITEM
+    for bad in (123, None, ['unhashable'], {'k': 'v'}, 'unknown', 'deserialize'):
+        with pytest.raises(DeserializationError):
+            SampleNameEnum.deserialize(bad)  # type: ignore[arg-type]
+
+    # SerializableEnumValueMixin
+    assert str(SampleValueEnum.ALPHA_KEY) == 'alpha key'
+    assert SampleValueEnum.ALPHA_KEY.serialize() == 'value one'
+    assert SampleValueEnum.deserialize('value one') is SampleValueEnum.ALPHA_KEY
+    assert SampleValueEnum.deserialize('VALUE_ONE') is SampleValueEnum.ALPHA_KEY
+    assert SampleValueEnum.deserialize('value_one') is SampleValueEnum.ALPHA_KEY
+    assert SampleValueEnum.deserialize('Value One') is SampleValueEnum.ALPHA_KEY
+    for bad in (123, ['unhashable'], 'alpha key', 'unknown'):
+        with pytest.raises(DeserializationError):
+            SampleValueEnum.deserialize(bad)  # type: ignore[arg-type]
+
+    # DBCharEnumMixIn
+    assert SampleDBCharEnum.ONE_VAL.serialize_for_db() == 'A'
+    assert SampleDBCharEnum.TWO_VAL.serialize_for_db() == 'B'
+    assert SampleDBCharEnum.deserialize_from_db('A') is SampleDBCharEnum.ONE_VAL
+    assert SampleDBCharEnum.deserialize_from_db('B') is SampleDBCharEnum.TWO_VAL
+    for bad_db in (123, ['unhashable'], '', 'AB', '@', 'C'):
+        with pytest.raises(DeserializationError):
+            SampleDBCharEnum.deserialize_from_db(bad_db)  # type: ignore[arg-type]
+
+    # DBIntEnumMixIn
+    assert SampleDBIntEnum.ZERO_VAL.serialize_for_db() == 0
+    assert SampleDBIntEnum.deserialize_from_db(0) is SampleDBIntEnum.ZERO_VAL
+    assert SampleDBIntEnum.deserialize_from_db(1) is SampleDBIntEnum.ONE_VAL
+    for bad_int in (99, 'bad'):
+        with pytest.raises(DeserializationError):
+            SampleDBIntEnum.deserialize_from_db(bad_int)  # type: ignore[arg-type]
+
+    # EventCategory cached __str__ and serialize
+    assert str(EventCategory.LIQUIDITY_PROVISION_LOSS) == 'liquidity provision loss'
+    assert EventCategory.LIQUIDITY_PROVISION_LOSS.serialize() == 'liquidity provision loss'
+    assert EventCategory.LIQUIDITY_PROVISION_LOSS.direction is EventDirection.OUT
+    assert EventCategory.LIQUIDITY_PROVISION_LOSS.group is EventCategoryGroup.LOSS
