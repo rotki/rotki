@@ -43,13 +43,21 @@ from rotkehlchen.locations.constants import (
     LOCATION_POLYGON_POS,
     LOCATION_SCROLL,
 )
-from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
+from rotkehlchen.tasks.historical_balances import (
+    Bucket,
+    BucketEffectRule,
+    process_historical_balances,
+)
 from rotkehlchen.tests.unit.decoders.test_paraswap import A_BRIDGED_USDC
 from rotkehlchen.tests.unit.decoders.test_zerox import A_BASE_USDC
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.types import EventMetricKey, TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.types import (
+    EventMetricKey,
+    TimestampMS,
+    deserialize_evm_tx_hash,
+)
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
@@ -818,33 +826,38 @@ def test_compound_v3_liquidation(
         ethereum_accounts: list[ChecksumEvmAddress],
 ) -> None:
     """Test that a liquidation of a tracked borrower triggered by a third party (absorb)
-    decodes the collateral loss, the debt repayment and the surplus received, and that
-    the collateral and debt positions are closed in the historical balances.
+    decodes the collateral loss, the protocol-settled debt as SPEND/PAYBACK_DEBT with
+    extra_data={'is_liquidation': True}, and the surplus received, while keeping wallet USDC
+    balance continuity intact even when the borrowed USDC has already been spent before the
+    liquidation.
 
     The seized 50 WETH were supplied as native ETH through the bulker. Both transactions are
     decoded in the same batch, so the deposit is not yet committed to the DB when the
-    liquidation is decoded. The wallet funding and the borrows happened in transactions not
-    relevant here, so they are seeded."""
+    liquidation is decoded. The wallet funding, borrow, pre-liquidation spend of the borrowed
+    USDC, and a post-liquidation USDC receive are seeded."""
     comet = string_to_evm_address('0xc3d688B66703497DAA19211EEdff47f25384cdc3')
+    liquidation_ts = TimestampMS(1744007795000)
     with database.user_write() as write_cursor:
         DBHistoryEvents(database).add_history_events(
             write_cursor=write_cursor,
             history=[EvmEvent(
                 tx_ref=make_evm_tx_hash(),
                 sequence_index=0,
-                timestamp=TimestampMS(1000 + idx),
+                timestamp=ts,
                 location=LOCATION_ETHEREUM,
-                event_type=HistoryEventType.RECEIVE,
+                event_type=event_type,
                 event_subtype=event_subtype,
                 asset=asset,
                 amount=FVal(amount),
                 location_label=(user_address := ethereum_accounts[0]),
                 counterparty=counterparty,
                 address=comet,
-            ) for idx, (event_subtype, asset, amount, counterparty) in enumerate((
-                (HistoryEventSubType.NONE, A_ETH, '51', None),
-                (HistoryEventSubType.GENERATE_DEBT, A_USDC, '66336.36794', CPT_COMPOUND_V3),
-            ))],
+            ) for ts, event_type, event_subtype, asset, amount, counterparty in (
+                (TimestampMS(1000), HistoryEventType.RECEIVE, HistoryEventSubType.NONE, A_ETH, '51', None),  # noqa: E501
+                (TimestampMS(1001), HistoryEventType.RECEIVE, HistoryEventSubType.GENERATE_DEBT, A_USDC, '66336.36794', CPT_COMPOUND_V3),  # noqa: E501
+                (TimestampMS(1002), HistoryEventType.SPEND, HistoryEventSubType.NONE, A_USDC, '66336.36794', None),  # noqa: E501
+                (TimestampMS(liquidation_ts + 1000), HistoryEventType.RECEIVE, HistoryEventSubType.NONE, A_USDC, '250', None),  # noqa: E501
+            )],
         )
 
     supply_tx_hash = deserialize_evm_tx_hash('0x7e408bda46de590bf319430e1c6e5ba4c1d3724fc95e0483f6f2029214ca037a')  # noqa: E501
@@ -861,11 +874,11 @@ def test_compound_v3_liquidation(
         (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, A_ETH, FVal(50)),
         (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL, A_WETH, FVal(50)),
     ]
-    assert [event for event in decoded_events if event.tx_ref == tx_hash] == [
+    assert (liquidation_events := [event for event in decoded_events if event.tx_ref == tx_hash]) == [  # noqa: E501
         EvmEvent(
             tx_ref=tx_hash,
             sequence_index=218,
-            timestamp=(timestamp := TimestampMS(1744007795000)),
+            timestamp=(timestamp := liquidation_ts),
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.NONE,
@@ -901,8 +914,13 @@ def test_compound_v3_liquidation(
             notes='Repay 66336.36794 USDC in a Compound v3 liquidation',
             counterparty=CPT_COMPOUND_V3,
             address=comet,
+            extra_data={'is_liquidation': True},
         ),
     ]
+    assert Bucket.effects_with_rule(liquidation_events[2]) == (
+        BucketEffectRule.IGNORED_PROTOCOL_DEBT_SETTLEMENT,
+        [],
+    )
 
     process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
     with database.conn.read_ctx() as cursor:
@@ -914,8 +932,194 @@ def test_compound_v3_liquidation(
             (None, A_ETH.identifier): FVal('0.99550293491099844'),  # 51 - 50 supplied - gas
             (None, A_WETH.identifier): ZERO,  # wrapped for the supply
             (None, c_usdc_v3.identifier): FVal('3988.386646'),
-            (None, A_USDC.identifier): ZERO,  # borrowed and repaid from the wallet
+            (None, A_USDC.identifier): FVal('250'),  # liquidation did not debit wallet USDC
             (CPT_COMPOUND_V3, A_WETH.identifier): ZERO,
+        }
+        assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('ethereum_accounts', [['0xFF0D69776991607a34bDe5a4Ec44dD7E901E3bB9']])
+def test_compound_v3_liquidation_without_surplus(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Real on-chain AbsorbDebt without a following cToken surplus mint records the full
+    basePaidOut as SPEND/PAYBACK_DEBT with extra_data={'is_liquidation': True}, without debiting
+    wallet USDC or creating a surplus event."""
+    borrower = ethereum_accounts[0]
+    comet = string_to_evm_address('0xc3d688B66703497DAA19211EEdff47f25384cdc3')
+    liquidation_ts = TimestampMS(1692309167000)
+    tx_hash = deserialize_evm_tx_hash('0x8085e8167756c36da2e49d313b16c6013b6f6a9a6eaa918cd3b88adad9e3f578')  # noqa: E501
+
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=ts,
+                location=LOCATION_ETHEREUM,
+                event_type=event_type,
+                event_subtype=event_subtype,
+                asset=asset,
+                amount=FVal(amount),
+                location_label=borrower,
+                counterparty=counterparty,
+                address=comet,
+            ) for ts, event_type, event_subtype, asset, amount, counterparty in (
+                (TimestampMS(liquidation_ts - 4000), HistoryEventType.RECEIVE, HistoryEventSubType.NONE, A_WETH, '0.26', None),  # noqa: E501
+                (TimestampMS(liquidation_ts - 3000), HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL, A_WETH, '0.26', CPT_COMPOUND_V3),  # noqa: E501
+                (TimestampMS(liquidation_ts - 2000), HistoryEventType.RECEIVE, HistoryEventSubType.GENERATE_DEBT, A_USDC, '402.507916', CPT_COMPOUND_V3),  # noqa: E501
+                (TimestampMS(liquidation_ts - 1000), HistoryEventType.SPEND, HistoryEventSubType.NONE, A_USDC, '402.507916', None),  # noqa: E501
+                (TimestampMS(liquidation_ts + 1000), HistoryEventType.RECEIVE, HistoryEventSubType.NONE, A_USDC, '300', None),  # noqa: E501
+            )],
+        )
+
+    events = ethereum_transaction_decoder.decode_and_get_transaction_hashes(
+        ignore_cache=True,
+        tx_hashes=[tx_hash],
+    )
+    assert events == [
+        EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=16,
+            timestamp=liquidation_ts,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.LOSS,
+            event_subtype=HistoryEventSubType.LIQUIDATE,
+            asset=A_WETH,
+            amount=FVal('0.26'),
+            location_label=borrower,
+            notes='Lost 0.26 WETH in a Compound v3 forced liquidation',
+            counterparty=CPT_COMPOUND_V3,
+            address=comet,
+        ),
+        EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=17,
+            timestamp=liquidation_ts,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+            asset=A_USDC,
+            amount=FVal('402.507916'),
+            location_label=borrower,
+            notes='Repay 402.507916 USDC in a Compound v3 liquidation',
+            counterparty=CPT_COMPOUND_V3,
+            address=comet,
+            extra_data={'is_liquidation': True},
+        ),
+    ]
+    assert Bucket.effects_with_rule(events[1]) == (
+        BucketEffectRule.IGNORED_PROTOCOL_DEBT_SETTLEMENT,
+        [],
+    )
+
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    with database.conn.read_ctx() as cursor:
+        assert {(row[0], row[1]): FVal(row[2]) for row in cursor.execute(
+            'SELECT protocol, asset, metric_value, MAX(sort_key) FROM event_metrics '
+            'WHERE metric_key = ? GROUP BY location, location_label, protocol, asset',
+            (EventMetricKey.BALANCE.serialize(),),
+        )} == {
+            (None, A_WETH.identifier): ZERO,
+            (CPT_COMPOUND_V3, A_WETH.identifier): ZERO,
+            (None, A_USDC.identifier): FVal('300'),
+        }
+        assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('ethereum_accounts', [['0x8853E43C94D3848Af2062D6F4b3fC237A6D8201a']])
+def test_compound_v3_ordinary_repay_debits_wallet_balance(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """A real on-chain wallet-funded Compound v3 USDC repayment still decodes as
+    SPEND/PAYBACK_DEBT and debits the borrower's wallet USDC bucket."""
+    borrower = ethereum_accounts[0]
+    comet = string_to_evm_address('0xc3d688B66703497DAA19211EEdff47f25384cdc3')
+    repay_ts = TimestampMS(1743823847000)
+    tx_hash = deserialize_evm_tx_hash('0x01dcbf8370b8001f9cc2c9cf9c0253425347537ce7a6ef4407fa39a9263f34c0')  # noqa: E501
+
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=ts,
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=event_subtype,
+                asset=asset,
+                amount=FVal(amount),
+                location_label=borrower,
+                counterparty=counterparty,
+                address=comet,
+            ) for ts, event_subtype, asset, amount, counterparty in (
+                (TimestampMS(repay_ts - 2000), HistoryEventSubType.NONE, A_ETH, '1', None),
+                (TimestampMS(repay_ts - 1000), HistoryEventSubType.GENERATE_DEBT, A_USDC, '250', CPT_COMPOUND_V3),  # noqa: E501
+            )],
+        )
+
+    events = ethereum_transaction_decoder.decode_and_get_transaction_hashes(
+        ignore_cache=True,
+        tx_hashes=[tx_hash],
+    )
+    assert events == [
+        EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=0,
+            timestamp=repay_ts,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_ETH,
+            amount=FVal('0.000089412860562624'),
+            location_label=borrower,
+            counterparty=CPT_GAS,
+        ),
+        EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=202,
+            timestamp=repay_ts,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+            asset=A_USDC,
+            amount=FVal('103.89'),
+            location_label=borrower,
+            notes='Repay 103.89 USDC on Compound v3',
+            counterparty=CPT_COMPOUND_V3,
+            address=comet,
+        ),
+    ]
+    assert events[1].extra_data is None
+    rule, effects = Bucket.effects_with_rule(events[1])
+    assert rule == BucketEffectRule.WALLET
+    assert effects == [(
+        Bucket(
+            location=LOCATION_ETHEREUM,
+            location_label=borrower,
+            protocol=None,
+            asset=A_USDC.identifier,
+        ),
+        EventDirection.OUT,
+    )]
+
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    with database.conn.read_ctx() as cursor:
+        assert {(row[0], row[1]): FVal(row[2]) for row in cursor.execute(
+            'SELECT protocol, asset, metric_value, MAX(sort_key) FROM event_metrics '
+            'WHERE metric_key = ? GROUP BY location, location_label, protocol, asset',
+            (EventMetricKey.BALANCE.serialize(),),
+        )} == {
+            (None, A_ETH.identifier): FVal('0.999910587139437376'),
+            (None, A_USDC.identifier): FVal('146.11'),
         }
         assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
 

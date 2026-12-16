@@ -63,6 +63,7 @@ from rotkehlchen.history.data_issues.types import (
     RebasingTokenIssuePayload,
     UnmatchedBridgeIssuePayload,
 )
+from rotkehlchen.history.events.structures.base import is_protocol_liquidation_debt_settlement
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.types import (
@@ -261,6 +262,7 @@ class BucketEffectRule(StrEnum):
     IGNORED_COWSWAP_ESCROW = 'ignored_cowswap_escrow'
     IGNORED_EXCHANGE_INTERNAL_STAKING = 'ignored_exchange_internal_staking'
     IGNORED_EXCHANGE_TRANSFER = 'ignored_exchange_transfer'
+    IGNORED_PROTOCOL_DEBT_SETTLEMENT = 'ignored_protocol_debt_settlement'
     PROTOCOL_DEPOSIT_WITHDRAWAL = 'protocol_deposit_withdrawal'
     OWNED_ADDRESS_TRANSFER = 'owned_address_transfer'
     NO_BALANCE_DIRECTION = 'no_balance_direction'
@@ -332,7 +334,9 @@ class Bucket(NamedTuple):
         - Transfers: affects sender (OUT) and receiver (IN) wallet buckets.
         - Wrapped token deposits/redemptions: tracked as wallet-held asset conversions
         - Borrowing/repaying debt: the borrowed assets are held by the wallet, so these are
-          tracked in the wallet bucket like any other receive/spend
+          tracked in the wallet bucket like any other receive/spend. Compound v3 protocol-settled
+          liquidation debt (SPEND/PAYBACK_DEBT with ``extra_data={'is_liquidation': True}`` or
+          legacy Compound v3 liquidation rows) never leaves the wallet and has no bucket effect
         - Liquidations of protocol held collateral: tracked in protocol bucket
         - Everything else: tracked in wallet bucket, which for HyperCore activity is its own
           hyperliquid bucket (see _get_wallet_protocol)
@@ -520,6 +524,9 @@ class Bucket(NamedTuple):
                 protocol=counterparty,
                 asset=asset,
             ), direction)]
+
+        if is_protocol_liquidation_debt_settlement(event):
+            return BucketEffectRule.IGNORED_PROTOCOL_DEBT_SETTLEMENT, []
 
         # Everything else: wallet bucket. Token protocol metadata describes asset identity,
         # not custody.

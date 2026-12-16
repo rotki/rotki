@@ -20,7 +20,12 @@ from rotkehlchen.errors.misc import NotFoundError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
-from rotkehlchen.history.events.structures.base import HistoryEvent, get_event_direction
+from rotkehlchen.history.events.structures.base import (
+    HistoryBaseEntry,
+    HistoryEvent,
+    get_event_direction,
+    is_protocol_liquidation_debt_settlement,
+)
 from rotkehlchen.history.events.structures.types import EventDirection, HistoryEventSubType
 from rotkehlchen.locations.chains import (
     location_from_chain_id,
@@ -1051,7 +1056,7 @@ class HistoricalBalancesManager:
 
     @staticmethod
     def _update_balances(
-            event: HistoryEvent,
+            event: HistoryBaseEntry,
             current_balances: dict[Asset, FVal],
             dust_threshold: FVal,
     ) -> tuple[str | int | None, str | None] | None:
@@ -1063,7 +1068,8 @@ class HistoricalBalancesManager:
         """
         if (
             (direction := event.maybe_get_direction()) is None or
-            direction == EventDirection.NEUTRAL
+            direction == EventDirection.NEUTRAL or
+            is_protocol_liquidation_debt_settlement(event)
         ):
             return None
 

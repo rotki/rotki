@@ -106,6 +106,7 @@ from rotkehlchen.history.data_issues.types import (
     UnmatchedExchangeTransferIssuePayload,
 )
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
+from rotkehlchen.history.events.structures.base import is_protocol_liquidation_debt_settlement
 from rotkehlchen.history.events.structures.eth2 import (
     EthBlockEvent,
     EthDepositEvent,
@@ -1616,7 +1617,7 @@ class _CostBasisPass:
         ):
             return
 
-        if event.amount == ZERO:
+        if event.amount == ZERO or is_protocol_liquidation_debt_settlement(event):
             return
 
         if (

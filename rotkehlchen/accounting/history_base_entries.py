@@ -6,7 +6,10 @@ from rotkehlchen.accounting.rules import AccountingRulesManager
 from rotkehlchen.api.websockets.typedefs import UserMessageFeature
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ONE, ZERO
-from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+from rotkehlchen.history.events.structures.base import (
+    HistoryBaseEntry,
+    is_protocol_liquidation_debt_settlement,
+)
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.solana_event import SolanaEvent
 from rotkehlchen.history.events.structures.types import (
@@ -72,6 +75,10 @@ class EventsAccountant:
 
         if event_direction == EventDirection.NEUTRAL:
             log.debug(f'Skipping neutral event {event.identifier=}')
+            return 1
+
+        if is_protocol_liquidation_debt_settlement(event):
+            log.debug('Skipping protocol-settled liquidation debt event %s', event.identifier)
             return 1
 
         timestamp = event.get_timestamp_in_sec()
