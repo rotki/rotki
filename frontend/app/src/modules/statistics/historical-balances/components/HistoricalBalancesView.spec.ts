@@ -1,11 +1,14 @@
 import { bigNumberify } from '@rotki/common';
 import { type DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils';
-import { set } from '@vueuse/shared';
+import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type MaybeRefOrGetter, toValue } from 'vue';
+import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
+import HistoricalBalancesTable from '@/modules/statistics/historical-balances/components/HistoricalBalancesTable.vue';
 import HistoricalBalancesView from '@/modules/statistics/historical-balances/components/HistoricalBalancesView.vue';
+import HistoricalBalancesWaitingState from '@/modules/statistics/historical-balances/components/HistoricalBalancesWaitingState.vue';
 import { createRuiPlugin } from '@/plugins/rui';
 
 const {
@@ -14,8 +17,11 @@ const {
   error,
   exportCsv,
   filtered,
+  groups,
   loadedAt,
+  loading,
   processingRequired,
+  provisional,
   refresh,
   restamp,
   rows,
@@ -23,18 +29,26 @@ const {
   triggerProcessing,
   valuedAt,
   valuedIsToday,
+  waitingForProcessing,
 } = await vi.hoisted(async () => {
-  const { ref } = await import('vue');
+  const { computed, ref } = await import('vue');
+  const { get: unwrap } = await import('@vueuse/shared');
   const valuedAt: { current?: MaybeRefOrGetter<number> } = {};
   const valuedIsToday: { current?: MaybeRefOrGetter<boolean> } = {};
+  const errorRef = ref<string>();
+  const groupsRef = ref<unknown[]>([]);
+  const processingRequiredRef = ref<boolean>(false);
   return {
     blockedReason: ref<string>(),
     empty: ref<boolean>(false),
-    error: ref<string>(),
+    error: errorRef,
     exportCsv: vi.fn<() => void>(),
     filtered: ref<boolean>(false),
+    groups: groupsRef,
     loadedAt: ref<number>(),
-    processingRequired: ref<boolean>(false),
+    loading: ref<boolean>(false),
+    processingRequired: processingRequiredRef,
+    provisional: computed<boolean>(() => !unwrap(errorRef) && unwrap(processingRequiredRef) && unwrap(groupsRef).length > 0),
     refresh: vi.fn<() => Promise<void>>(),
     restamp: vi.fn<() => boolean>(),
     rows: ref<unknown[]>([]),
@@ -42,6 +56,7 @@ const {
     triggerProcessing: vi.fn<() => Promise<boolean>>(),
     valuedAt,
     valuedIsToday,
+    waitingForProcessing: computed<boolean>(() => !unwrap(errorRef) && unwrap(processingRequiredRef) && unwrap(groupsRef).length === 0),
   };
 });
 
@@ -49,12 +64,19 @@ vi.mock('@/modules/statistics/historical-balances/use-as-of-date', async () => {
   const { ref } = await import('vue');
   return { useAsOfDate: (): Record<string, unknown> => ({ modelDay: ref('2024-12-31'), restamp, timestamp }) };
 });
-vi.mock('@/modules/statistics/historical-balances/use-historical-balances-at', async () => {
-  const { ref } = await import('vue');
-  return {
-    useHistoricalBalancesAt: (): Record<string, unknown> => ({ empty, error, groups: ref([]), loadedAt, loading: ref(false), processingRequired, refresh }),
-  };
-});
+vi.mock('@/modules/statistics/historical-balances/use-historical-balances-at', () => ({
+  useHistoricalBalancesAt: (): Record<string, unknown> => ({
+    empty,
+    error,
+    groups,
+    loadedAt,
+    loading,
+    processingRequired,
+    provisional,
+    refresh,
+    waitingForProcessing,
+  }),
+}));
 vi.mock('@/modules/statistics/historical-balances/use-historical-balance-values', async (importOriginal) => {
   const { ref } = await import('vue');
   return {
@@ -100,7 +122,16 @@ function createWrapper(): VueWrapper<InstanceType<typeof HistoricalBalancesView>
   return mount(HistoricalBalancesView, {
     global: {
       plugins: [createPinia(), createRuiPlugin({})],
-      stubs: { DateDisplay: true, FiatDisplay: true, HistoricalBalancesAsOf: true, HistoricalBalancesFilters: true, HistoricalBalancesTable: true },
+      stubs: {
+        DateDisplay: true,
+        FiatDisplay: true,
+        HistoricalBalancesAsOf: true,
+        HistoricalBalancesFilters: true,
+        HistoricalBalancesTable: true,
+        NoDataScreen: {
+          template: '<div><slot name="title" /><slot /></div>',
+        },
+      },
     },
   });
 }
@@ -113,7 +144,9 @@ describe('historical balances view', () => {
     set(error, undefined);
     set(filtered, false);
     exportCsv.mockReset();
+    set(groups, [{ asset: 'ETH' }]);
     set(loadedAt, undefined);
+    set(loading, false);
     set(processingRequired, false);
     set(rows, [{ amount: bigNumberify('1'), asset: 'ETH' }]);
     set(timestamp, 1735689599);
@@ -281,6 +314,174 @@ describe('historical balances view', () => {
     expect(wrapper.find('[data-testid=historical-balances-total-filtered]').exists()).toBe(true);
   });
 
+  it('should show a single waiting state without the table or warning banner on an unprocessed day with no rows', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(processingRequired, true);
+    set(blockedReason, 'historical_balances.export.blocked.processing');
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    expect(wrapper.findComponent(HistoricalBalancesWaitingState).exists()).toBe(true);
+    expect(wrapper.get('[data-testid=historical-balances-waiting]').text()).toContain('historical_balances.processing.waiting_title');
+    expect(wrapper.find('[data-testid=historical-balances-processing]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-total]').exists()).toBe(false);
+    expect(wrapper.findComponent(HistoricalBalancesTable).exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('historical_balances.empty');
+    expect(wrapper.get('[data-testid=historical-balances-export]').attributes('disabled')).toBeDefined();
+
+    await wrapper.get('[data-testid=historical-balances-process]').trigger('click');
+    await flushPromises();
+
+    expect(triggerProcessing).toHaveBeenCalledOnce();
+    expect(wrapper.find('[data-testid=historical-balances-waiting-progress]').exists()).toBe(true);
+  });
+
+  it('should pass background processing progress and phase to the waiting state when processing is already running', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingProgressed(
+      HistoricalBalanceProcessingPhase.BALANCES,
+      { current: 40, total: 100 },
+    );
+    await flushPromises();
+
+    const waiting = wrapper.getComponent(HistoricalBalancesWaitingState);
+    expect(waiting.props('processing')).toBe(true);
+    expect(waiting.props('phase')).toBe(HistoricalBalanceProcessingPhase.BALANCES);
+    expect(waiting.props('progress')).toEqual({ current: 40, total: 100 });
+    expect(wrapper.get('[data-testid=historical-balances-waiting]').text()).toContain('historical_balances.processing.phase_balances');
+    expect(wrapper.get('[data-testid=historical-balances-waiting-progress]').text()).toContain('historical_balances.processing.progress');
+  });
+
+  it('should stay busy on the waiting state while reloading after processing completes', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    const store = useHistoricalBalanceProcessingStore();
+
+    await wrapper.get('[data-testid=historical-balances-process]').trigger('click');
+    await flushPromises();
+    store.notifyHistoricalBalanceProcessingStarted();
+    await flushPromises();
+
+    set(loading, true);
+    store.notifyHistoricalBalanceProcessingCompleted();
+    await flushPromises();
+
+    const waiting = wrapper.getComponent(HistoricalBalancesWaitingState);
+    expect(waiting.props('processing')).toBe(true);
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-waiting-progress]').exists()).toBe(true);
+
+    set(loading, false);
+    await flushPromises();
+
+    expect(wrapper.getComponent(HistoricalBalancesWaitingState).props('processing')).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+  });
+
+  it('should report a failed background processing pass on the waiting screen', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    const store = useHistoricalBalanceProcessingStore();
+
+    await wrapper.get('[data-testid=historical-balances-process]').trigger('click');
+    await flushPromises();
+    store.notifyHistoricalBalanceProcessingStarted();
+    store.notifyHistoricalBalanceProcessingCompleted();
+    store.notifyHistoricalBalanceProcessingFailed('database is locked');
+    await flushPromises();
+
+    expect(wrapper.getComponent(HistoricalBalancesWaitingState).props('processing')).toBe(false);
+    expect(wrapper.get('[data-testid=historical-balances-process-failed]').text()).toContain('historical_balances.processing.run_failed');
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+  });
+
+  it('should clear a stale not-started message when a background pass starts', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(processingRequired, true);
+    triggerProcessing.mockResolvedValueOnce(false);
+    const wrapper = createWrapper();
+
+    await wrapper.get('[data-testid=historical-balances-process]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid=historical-balances-process-not-started]').exists()).toBe(true);
+
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingStarted();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid=historical-balances-process-not-started]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-waiting-progress]').exists()).toBe(true);
+  });
+
+  it('should show a failed background pass in the provisional banner', async () => {
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingFailed('database is locked');
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid=historical-balances-process-failed]').text()).toContain('historical_balances.processing.run_failed');
+  });
+
+  it('should label existing rows and total as provisional while events are unprocessed', async () => {
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    expect(wrapper.findComponent(HistoricalBalancesWaitingState).exists()).toBe(false);
+    expect(wrapper.get('[data-testid=historical-balances-processing]').text()).toContain('historical_balances.processing.message');
+    expect(wrapper.get('[data-testid=historical-balances-provisional-badge]').text()).toBe('historical_balances.provisional.badge');
+    const table = wrapper.getComponent(HistoricalBalancesTable);
+    expect(table.props('rows')).toEqual(get(rows));
+  });
+
+  it('should keep the table and warning banner when a filter hides all provisional rows', async () => {
+    set(rows, []);
+    set(filtered, true);
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    expect(wrapper.findComponent(HistoricalBalancesWaitingState).exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-processing]').exists()).toBe(true);
+    const table = wrapper.getComponent(HistoricalBalancesTable);
+    expect(table.props('filtered')).toBe(true);
+  });
+
+  it('should render the table as processed and empty on a date before the first event', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(empty, true);
+    set(filtered, true);
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    expect(wrapper.findComponent(HistoricalBalancesWaitingState).exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-provisional-badge]').exists()).toBe(false);
+    const table = wrapper.getComponent(HistoricalBalancesTable);
+    expect(table.props('filtered')).toBe(false);
+    expect(table.props('rows')).toEqual([]);
+  });
+
+  it('should pass filtered state to the table when filters match no rows on a processed day', async () => {
+    set(rows, []);
+    set(filtered, true);
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    expect(wrapper.findComponent(HistoricalBalancesWaitingState).exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-processing]').exists()).toBe(false);
+    const table = wrapper.getComponent(HistoricalBalancesTable);
+    expect(table.props('filtered')).toBe(true);
+  });
+
   it('should show a failure in place of the total', async () => {
     set(error, 'backend down');
     const wrapper = createWrapper();
@@ -288,6 +489,7 @@ describe('historical balances view', () => {
 
     expect(wrapper.find('[data-testid=historical-balances-error]').text()).toContain('backend down');
     expect(wrapper.find('[data-testid=historical-balances-total]').exists()).toBe(false);
+    expect(wrapper.findComponent(HistoricalBalancesWaitingState).exists()).toBe(false);
     expect(wrapper.findComponent({ name: 'HistoricalBalancesTable' }).exists()).toBe(false);
   });
 });

@@ -31,6 +31,10 @@ const expanded = ref<HistoricalBalanceRow[]>([]);
 
 const sorted = computed<HistoricalBalanceRow[]>(() => sortRows(rows));
 
+const emptyDescription = computed<string>(() => (
+  filtered ? t('historical_balances.empty_filtered') : t('historical_balances.empty')
+));
+
 const cols = computed<DataTableColumn<HistoricalBalanceRow>[]>(() => [
   { cellClass: 'py-0', class: 'w-full', key: 'asset', label: t('common.asset') },
   { align: 'end', cellClass: 'py-0', class: 'text-no-wrap', key: 'locations', label: t('historical_balances.table.locations') },
@@ -58,7 +62,7 @@ function toggle(row: HistoricalBalanceRow): void {
     :rows="sorted"
     :loading="loading"
     :expanded="expanded"
-    :empty="{ description: filtered ? t('historical_balances.empty_filtered') : t('historical_balances.empty') }"
+    :empty="{ description: emptyDescription }"
     row-attr="asset"
     single-expand
     dense

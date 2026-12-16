@@ -5,6 +5,7 @@ import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type EffectScope, effectScope, type Ref, ref } from 'vue';
+import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useHistoricalBalancesAt } from './use-historical-balances-at';
 
@@ -68,12 +69,44 @@ describe('useHistoricalBalancesAt', () => {
     expect(get(processingRequired)).toBe(false);
   });
 
-  it('should report that events still need processing', async () => {
+  it('should report provisional rows when balances exist alongside unprocessed events', async () => {
     fetchHistoricalBalances.mockResolvedValue(response('ETH', true));
-    const { processingRequired } = create(ref<number>(100));
+    const { empty, processingRequired, provisional, waitingForProcessing } = create(ref<number>(100));
     await flushPromises();
 
     expect(get(processingRequired)).toBe(true);
+    expect(get(provisional)).toBe(true);
+    expect(get(waitingForProcessing)).toBe(false);
+    expect(get(empty)).toBe(false);
+  });
+
+  it('should report waiting for processing instead of empty when no rows exist and events are unprocessed', async () => {
+    fetchHistoricalBalances.mockResolvedValue({ entries: [], processingRequired: true });
+    const { empty, processingRequired, provisional, waitingForProcessing } = create(ref<number>(100));
+    await flushPromises();
+
+    expect(get(processingRequired)).toBe(true);
+    expect(get(waitingForProcessing)).toBe(true);
+    expect(get(provisional)).toBe(false);
+    expect(get(empty)).toBe(false);
+  });
+
+  it('should keep waiting for processing while reloading an unprocessed empty day', async () => {
+    fetchHistoricalBalances.mockResolvedValueOnce({ entries: [], processingRequired: true });
+    const { empty, loading, refresh, waitingForProcessing } = create(ref<number>(100));
+    await flushPromises();
+
+    const next = deferred();
+    fetchHistoricalBalances.mockReturnValueOnce(next.promise);
+    const pending = refresh();
+    expect(get(loading)).toBe(true);
+    expect(get(waitingForProcessing)).toBe(true);
+    expect(get(empty)).toBe(false);
+
+    next.resolve({ entries: [], processingRequired: false });
+    await pending;
+    expect(get(waitingForProcessing)).toBe(false);
+    expect(get(empty)).toBe(true);
   });
 
   it('should reload when the timestamp changes', async () => {
@@ -104,6 +137,24 @@ describe('useHistoricalBalancesAt', () => {
     useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
     await flushPromises();
 
+    expect(fetchHistoricalBalances).toHaveBeenCalledTimes(2);
+  });
+
+  it('should reload once when processing advances to cost basis', async () => {
+    create(ref<number>(100));
+    await flushPromises();
+    const store = useHistoricalBalanceProcessingStore();
+
+    store.notifyHistoricalBalanceProcessingProgressed(HistoricalBalanceProcessingPhase.BALANCES, { current: 5, total: 10 });
+    await flushPromises();
+    expect(fetchHistoricalBalances).toHaveBeenCalledTimes(1);
+
+    store.notifyHistoricalBalanceProcessingProgressed(HistoricalBalanceProcessingPhase.COST_BASIS, { current: 1, total: 10 });
+    await flushPromises();
+    expect(fetchHistoricalBalances).toHaveBeenCalledTimes(2);
+
+    store.notifyHistoricalBalanceProcessingProgressed(HistoricalBalanceProcessingPhase.COST_BASIS, { current: 2, total: 10 });
+    await flushPromises();
     expect(fetchHistoricalBalances).toHaveBeenCalledTimes(2);
   });
 
@@ -141,7 +192,7 @@ describe('useHistoricalBalancesAt', () => {
 
   it('should show a failure and clear the previous date\'s balances', async () => {
     const timestamp = ref<number>(100);
-    const { empty, error, groups } = create(timestamp);
+    const { empty, error, groups, provisional, waitingForProcessing } = create(timestamp);
     await flushPromises();
 
     fetchHistoricalBalances.mockRejectedValueOnce(new Error('backend down'));
@@ -151,13 +202,17 @@ describe('useHistoricalBalancesAt', () => {
     expect(get(error)).toBe('backend down');
     expect(get(groups)).toEqual([]);
     expect(get(empty)).toBe(false);
+    expect(get(waitingForProcessing)).toBe(false);
+    expect(get(provisional)).toBe(false);
   });
 
-  it('should call a date with no holdings empty', async () => {
+  it('should call a processed date with no holdings empty', async () => {
     fetchHistoricalBalances.mockResolvedValue({ entries: [], processingRequired: false });
-    const { empty } = create(ref<number>(100));
+    const { empty, provisional, waitingForProcessing } = create(ref<number>(100));
     await flushPromises();
 
     expect(get(empty)).toBe(true);
+    expect(get(waitingForProcessing)).toBe(false);
+    expect(get(provisional)).toBe(false);
   });
 });

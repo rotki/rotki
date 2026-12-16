@@ -26,7 +26,11 @@ const collectionLookup = {
   mainAssetOf: (): string => 'USDC-mainnet',
 };
 
-function createWrapper(assets: HistoricalAssetRow[], mode: HistoricalBalancesMode = HistoricalBalancesMode.FLAT): VueWrapper<InstanceType<typeof HistoricalBalancesTable>> {
+function createWrapper(
+  assets: HistoricalAssetRow[],
+  mode: HistoricalBalancesMode = HistoricalBalancesMode.FLAT,
+  filtered = false,
+): VueWrapper<InstanceType<typeof HistoricalBalancesTable>> {
   const rows = toViewRows(assets, mode, collectionLookup);
   return mount(HistoricalBalancesTable, {
     global: {
@@ -38,7 +42,10 @@ function createWrapper(assets: HistoricalAssetRow[], mode: HistoricalBalancesMod
         ValueDisplay: true,
       },
     },
-    props: { rows },
+    props: {
+      filtered,
+      rows,
+    },
   });
 }
 
@@ -106,12 +113,15 @@ describe('historical balances table', () => {
     expect(wrapper.find('[data-testid=historical-balances-partial]').exists()).toBe(true);
   });
 
-  it('should say nothing matched when a filter emptied the table', () => {
-    const wrapper = mount(HistoricalBalancesTable, {
-      global: { plugins: [createPinia(), createRuiPlugin({})] },
-      props: { filtered: true, rows: [] },
-    });
+  it('should say there were no balances on an empty day', () => {
+    const wrapper = createWrapper([]);
 
-    expect(wrapper.text()).toContain('historical_balances.empty_filtered');
+    expect(wrapper.get('tbody').text()).toBe('historical_balances.empty');
+  });
+
+  it('should say nothing matched when a filter emptied the table', () => {
+    const wrapper = createWrapper([], HistoricalBalancesMode.FLAT, true);
+
+    expect(wrapper.get('tbody').text()).toBe('historical_balances.empty_filtered');
   });
 });

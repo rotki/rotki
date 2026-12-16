@@ -5020,8 +5020,19 @@
       "done_empty": "Your history events are processed, and there were no balances on this day.",
       "empty_message": "If you expected balances on this day, your history events may not have been processed yet.",
       "failed": "Could not start processing: {message}",
-      "message": "Some history events have not been processed yet, so these balances may be out of date.",
-      "not_started": "Processing can't start while a profit and loss report is being generated. Try again once the report finishes."
+      "message": "These balances are provisional because some history events have not been processed yet.",
+      "not_started": "Processing can't start while a profit and loss report is being generated. Try again once the report finishes.",
+      "phase_balances": "Processing historical balances…",
+      "phase_cost_basis": "Calculating cost basis…",
+      "progress": "{current} of {total} events processed",
+      "run_failed": "History processing failed: {message}",
+      "run_failed_generic": "History processing failed. Try processing again.",
+      "running_message": "History events are being processed. Balances for this day will appear here once processing finishes.",
+      "waiting_message": "Your history events have not been processed yet, so balances for this day cannot be shown yet.",
+      "waiting_title": "Waiting for history processing"
+    },
+    "provisional": {
+      "badge": "Provisional"
     },
     "table": {
       "locations": "Locations"

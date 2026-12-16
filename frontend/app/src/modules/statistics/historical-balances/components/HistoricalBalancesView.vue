@@ -1,15 +1,18 @@
 <script setup lang="ts">
-import { RuiAlert, RuiButton, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
+import { RuiAlert, RuiButton, RuiChip, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
+import { storeToRefs } from 'pinia';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 import { toDateKey } from '@/modules/statistics/historical-balances/as-of-date';
 import HistoricalBalancesAsOf from '@/modules/statistics/historical-balances/components/HistoricalBalancesAsOf.vue';
 import HistoricalBalancesFilters from '@/modules/statistics/historical-balances/components/HistoricalBalancesFilters.vue';
 import HistoricalBalancesTable from '@/modules/statistics/historical-balances/components/HistoricalBalancesTable.vue';
+import HistoricalBalancesWaitingState from '@/modules/statistics/historical-balances/components/HistoricalBalancesWaitingState.vue';
 import { useAsOfDate } from '@/modules/statistics/historical-balances/use-as-of-date';
 import { useHistoricalBalanceValues } from '@/modules/statistics/historical-balances/use-historical-balance-values';
 import { useHistoricalBalancesAt } from '@/modules/statistics/historical-balances/use-historical-balances-at';
@@ -20,7 +23,17 @@ import { useHistoricalBalancesView } from '@/modules/statistics/historical-balan
 const { t } = useI18n({ useScope: 'global' });
 
 const { modelDay, restamp, timestamp } = useAsOfDate();
-const { empty, error, groups, loadedAt, loading, processingRequired, refresh } = useHistoricalBalancesAt(timestamp);
+const {
+  empty,
+  error,
+  groups,
+  loadedAt,
+  loading,
+  processingRequired,
+  provisional,
+  refresh,
+  waitingForProcessing,
+} = useHistoricalBalancesAt(timestamp);
 const shownAt = computed<number>(() => get(loadedAt) ?? get(timestamp));
 const shownIsToday = computed<boolean>(() => toDateKey(get(shownAt)) === toDateKey(Math.floor(Date.now() / 1000)));
 const { rows: pricedRows } = useHistoricalBalanceValues(groups, shownAt, shownIsToday);
@@ -45,7 +58,27 @@ const { blockedReason, exportCsv } = useHistoricalBalancesExport({
   summary,
   timestamp: shownAt,
 });
+const { processingPhase, processingProgress } = storeToRefs(useHistoricalBalanceProcessingStore());
 const { failure, processNow, state: processingState } = useHistoricalBalancesProcessing();
+
+const isProcessing = computed<boolean>(() =>
+  get(processingState) === ProcessingState.RUNNING
+  || (get(processingState) === ProcessingState.DONE && get(loading)),
+);
+
+const processingFailureMessage = computed<string | undefined>(() => {
+  if (get(isProcessing))
+    return undefined;
+  if (get(processingState) === ProcessingState.FAILED)
+    return t('historical_balances.processing.failed', { message: get(failure) });
+  if (get(processingState) === ProcessingState.RUN_FAILED) {
+    const message = get(failure);
+    return message
+      ? t('historical_balances.processing.run_failed', { message })
+      : t('historical_balances.processing.run_failed_generic');
+  }
+  return undefined;
+});
 
 /** A day came back empty after events were processed, so there is nothing left to offer. */
 const emptyAfterProcessing = computed<boolean>(() => !get(processingRequired) && get(processingState) === ProcessingState.DONE);
@@ -99,19 +132,19 @@ async function reload(): Promise<void> {
       <HistoricalBalancesAsOf v-model="modelDay" />
 
       <RuiAlert
-        v-if="processingRequired || empty"
-        :type="processingRequired ? 'warning' : 'info'"
+        v-if="provisional || empty"
+        :type="provisional ? 'warning' : 'info'"
         data-testid="historical-balances-processing"
       >
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <span v-if="processingRequired">{{ t('historical_balances.processing.message') }}</span>
+          <span v-if="provisional">{{ t('historical_balances.processing.message') }}</span>
           <span v-else-if="emptyAfterProcessing">{{ t('historical_balances.processing.done_empty') }}</span>
           <span v-else>{{ t('historical_balances.processing.empty_message') }}</span>
           <RuiButton
             v-if="!emptyAfterProcessing"
             size="sm"
             color="primary"
-            :loading="processingState === ProcessingState.RUNNING"
+            :loading="isProcessing"
             data-testid="historical-balances-process"
             @click="processNow()"
           >
@@ -119,18 +152,18 @@ async function reload(): Promise<void> {
           </RuiButton>
         </div>
         <div
-          v-if="processingState === ProcessingState.NOT_STARTED"
+          v-if="!isProcessing && processingState === ProcessingState.NOT_STARTED"
           class="mt-2 text-body-2"
           data-testid="historical-balances-process-not-started"
         >
           {{ t('historical_balances.processing.not_started') }}
         </div>
         <div
-          v-else-if="processingState === ProcessingState.FAILED"
+          v-else-if="processingFailureMessage"
           class="mt-2 text-body-2"
           data-testid="historical-balances-process-failed"
         >
-          {{ t('historical_balances.processing.failed', { message: failure }) }}
+          {{ processingFailureMessage }}
         </div>
       </RuiAlert>
 
@@ -142,12 +175,22 @@ async function reload(): Promise<void> {
         {{ t('historical_balances.error', { message: error }) }}
       </RuiAlert>
 
+      <HistoricalBalancesWaitingState
+        v-else-if="waitingForProcessing"
+        :processing="isProcessing"
+        :processing-state="processingState"
+        :failure="failure"
+        :phase="processingPhase"
+        :progress="processingProgress"
+        @process="processNow()"
+      />
+
       <div
         v-else-if="rows.length > 0"
         class="flex flex-col gap-1"
         data-testid="historical-balances-total"
       >
-        <div class="text-sm text-rui-text-secondary">
+        <div class="flex flex-wrap items-center gap-2 text-sm text-rui-text-secondary">
           <i18n-t
             keypath="historical_balances.total.title"
             scope="global"
@@ -161,11 +204,19 @@ async function reload(): Promise<void> {
           </i18n-t>
           <span
             v-if="filtered"
-            class="ml-1"
             data-testid="historical-balances-total-filtered"
           >
             {{ t('historical_balances.total.filtered') }}
           </span>
+          <RuiChip
+            v-if="provisional"
+            size="sm"
+            variant="outlined"
+            color="warning"
+            data-testid="historical-balances-provisional-badge"
+          >
+            {{ t('historical_balances.provisional.badge') }}
+          </RuiChip>
         </div>
         <FiatDisplay
           class="self-start min-w-48 text-h5 font-medium leading-8"
@@ -211,10 +262,10 @@ async function reload(): Promise<void> {
       </div>
 
       <HistoricalBalancesTable
-        v-if="!error"
+        v-if="!error && !waitingForProcessing"
         :rows="rows"
         :loading="loading"
-        :filtered="filtered"
+        :filtered="filtered && !empty"
       >
         <template #toolbar>
           <HistoricalBalancesFilters

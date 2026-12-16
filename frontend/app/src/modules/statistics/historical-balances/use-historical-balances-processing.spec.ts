@@ -126,4 +126,88 @@ describe('useHistoricalBalancesProcessing', () => {
     expect(get(state)).toBe(ProcessingState.FAILED);
     expect(get(failure)).toBe('wipe failed');
   });
+
+  it('should report a failed run when the backend sends completion followed by task failure', async () => {
+    const { failure, processNow, state } = setup();
+    const store = useHistoricalBalanceProcessingStore();
+
+    await processNow();
+    store.notifyHistoricalBalanceProcessingStarted();
+    await nextTick();
+    expect(get(state)).toBe(ProcessingState.RUNNING);
+
+    store.notifyHistoricalBalanceProcessingCompleted();
+    store.notifyHistoricalBalanceProcessingFailed('database is locked');
+    await nextTick();
+
+    expect(get(state)).toBe(ProcessingState.RUN_FAILED);
+    expect(get(failure)).toBe('database is locked');
+  });
+
+  it('should report a failed run without an error message when the backend omits one', async () => {
+    const { failure, state } = setup();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingFailed();
+    await nextTick();
+
+    expect(get(state)).toBe(ProcessingState.RUN_FAILED);
+    expect(get(failure)).toBeUndefined();
+  });
+
+  it('should clear stale not-started and failed trigger states when a background run starts', async () => {
+    triggerProcessing.mockResolvedValueOnce(false);
+    const { failure, processNow, state } = setup();
+    const store = useHistoricalBalanceProcessingStore();
+
+    await processNow();
+    expect(get(state)).toBe(ProcessingState.NOT_STARTED);
+
+    store.notifyHistoricalBalanceProcessingStarted();
+    await nextTick();
+    expect(get(state)).toBe(ProcessingState.RUNNING);
+
+    store.notifyHistoricalBalanceProcessingStopped();
+    await nextTick();
+    expect(get(state)).toBe(ProcessingState.IDLE);
+
+    triggerProcessing.mockRejectedValueOnce(new Error('backend down'));
+    await processNow();
+    expect(get(state)).toBe(ProcessingState.FAILED);
+    expect(get(failure)).toBe('backend down');
+
+    store.notifyHistoricalBalanceProcessingStarted();
+    await nextTick();
+    expect(get(state)).toBe(ProcessingState.RUNNING);
+    expect(get(failure)).toBeUndefined();
+
+    store.notifyHistoricalBalanceProcessingStopped();
+    await nextTick();
+    expect(get(state)).toBe(ProcessingState.IDLE);
+    expect(get(failure)).toBeUndefined();
+  });
+
+  it('should enter running immediately when retrying after a failed background run', async () => {
+    const { failure, processNow, state } = setup();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingFailed('db locked');
+    await nextTick();
+    expect(get(state)).toBe(ProcessingState.RUN_FAILED);
+
+    await processNow();
+
+    expect(get(state)).toBe(ProcessingState.RUNNING);
+    expect(get(failure)).toBeUndefined();
+  });
+
+  it('should leave running if a triggered pass stops without completing', async () => {
+    const { processNow, state } = setup();
+    const store = useHistoricalBalanceProcessingStore();
+
+    await processNow();
+    store.notifyHistoricalBalanceProcessingStarted();
+    await nextTick();
+    expect(get(state)).toBe(ProcessingState.RUNNING);
+
+    store.notifyHistoricalBalanceProcessingStopped();
+    await nextTick();
+    expect(get(state)).toBe(ProcessingState.IDLE);
+  });
 });
