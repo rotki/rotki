@@ -100,10 +100,97 @@ ERC1155 Tokens
 * **Identifier**: ``eip155:<chain id>/erc1155:<contract address>/<token id>``.
 * **Global DB v19**: The unreleased v18-to-v19 upgrade and the fresh database schema now include the ``ERC1155`` token kind. A global DB data migration adds it to databases that were already upgraded to v19. No additional database version is introduced.
 
+Connector Asset Mappings
+------------------------
+
+* **Renamed Endpoint**: ``/api/(version)/assets/locationmappings`` is now ``/api/(version)/assets/connectormappings``, for ``POST``, ``PUT``, ``PATCH`` and ``DELETE``. ``location`` is now ``connector`` and ``location_symbol`` is now ``connector_symbol``, in requests and responses.
+* **New Endpoint**: ``POST /api/(version)/assets/connectormappings/resolve`` returns which of the given connector symbols now resolve to an asset.
+
+Exchange Connection Identifiers
+-------------------------------
+
+Every exchange connection now has a stable ``identifier``, returned by ``GET /api/(version)/exchanges``. It replaces ``name`` and ``location`` for addressing a connection and survives renames.
+
+* **Changed Endpoint**: ``PUT /api/(version)/exchanges`` takes ``connector`` instead of ``location``.
+* **Changed Endpoints**: ``PATCH/DELETE /api/(version)/exchanges`` take ``identifier`` instead of ``name`` and ``location``.
+* **Changed Endpoint**: ``GET /api/(version)/exchanges/binance/pairs/(identifier)`` takes the connection's identifier instead of its name, and no longer takes ``location``.
+* **Changed Endpoint**: ``POST /api/(version)/history/events/query/exchange`` takes either ``identifier``, for one connection, or ``location``, for all connections of an exchange. ``name`` is no longer accepted.
+* **Changed Endpoint**: ``POST /api/(version)/history/events/query/exchange/range`` takes ``identifier`` instead of ``name`` and ``location``.
+* **Changed Setting**: ``non_syncing_exchanges`` is now a list of connection identifiers instead of objects with ``name`` and ``location``.
+* **Changed Endpoints**: ``PUT/PATCH /api/(version)/exchanges`` accept ``region``, the regional entity of the account, for exchanges that have more than one. ``gate_location`` and ``okx_location`` are still accepted.
+* **New Endpoint**: ``GET /api/(version)/exchanges/supported`` lists the supported exchanges with what each needs to be set up.
+
+Asset Queries Moved To Colibri
+------------------------------
+
+* **Moved Endpoints**: ``POST /api/(version)/assets/all`` and ``POST /api/(version)/assets/search/levenshtein`` are now served only by colibri, as ``POST /assets/all`` and ``POST /assets/search/levenshtein``. ``PUT``, ``PATCH`` and ``DELETE`` on ``/api/(version)/assets/all`` stay where they were.
+* **Removed Endpoint**: ``POST /api/(version)/assets/search``. Use colibri's ``POST /assets/search/levenshtein``.
+* **New Endpoint**: ``POST /api/(version)/assets/details`` returns the details of the given asset identifiers. It exists for the MCP server.
+* **New Endpoint**: ``POST /assets/spam/predict`` on colibri returns an advisory spam estimate for tokens.
+
+Assets Excluded From Valuation
+------------------------------
+
+* **New Endpoint**: ``GET/PUT/DELETE /api/(version)/assets/valuation_excluded`` lists, adds and removes the assets excluded from current valuation.
+
+Bank Connections
+----------------
+
+* **New Endpoint**: ``GET /api/(version)/banks/supported`` lists the bank connectors and the credentials each needs.
+* **New Endpoint**: ``GET/PUT/PATCH/DELETE /api/(version)/banks`` lists, adds, edits and removes bank connections.
+* **New Endpoint**: ``POST/DELETE /api/(version)/banks/auth`` answers or drops the authentication a bank is waiting on, such as a TAN.
+* **New Endpoint**: ``POST /api/(version)/banks/sync`` pulls new transactions into the history events.
+* **New Endpoint**: ``GET /api/(version)/banks/balances`` returns the balances of all bank connections, or of one connector with ``/banks/balances/(connector)``.
+
+Realized PnL and Historical Balances
+------------------------------------
+
+These endpoints are only available when the experimental accounting update is enabled.
+
+* **New Endpoint**: ``POST /api/(version)/history/events/pnl`` returns the realized PnL of the events matching a filter.
+* **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report.
+* **New Endpoint**: ``POST /api/(version)/history/events/pnl/export`` exports the PnL report.
+* **New Endpoint**: ``POST /api/(version)/history/events/cost_basis`` returns the cost basis saved for the given events.
+* **New Endpoint**: ``POST /api/(version)/balances/historical/assets`` lists every asset an account ever had a positive balance in.
+* **New Endpoint**: ``POST /api/(version)/balances/historical/events`` returns the balances after each of the given events.
+* **New Endpoint**: ``GET /api/(version)/balances/historical/reconciliation`` reports which derived balances agree with the observed ones, and why the others don't.
+* **New Setting**: ``negative_balance_dust_threshold``, the largest shortfall that is treated as dust instead of a negative balance.
+* **Changed Endpoints**: History-event queries, exports, deletion and group positioning accept ``inclusive_end_second``, which includes all of the second given in ``to_timestamp``.
+
+Data Issue Diagnostics and Repairs
+----------------------------------
+
+These endpoints are only available when the experimental accounting update is enabled.
+
+* **New Endpoints**: ``/api/(version)/data_issues/diagnostics/``: ``GET health`` and ``issues``, ``POST bucket_trace``, ``transaction``, ``bridge_match`` and ``exchange_transfer_match``.
+* **New Endpoint**: ``GET /api/(version)/data_issues/(issue_id)/explanation`` explains one issue.
+* **New Endpoint**: ``PATCH /api/(version)/data_issues/(issue_id)/reopen`` reopens a resolved or dismissed issue.
+* **New Endpoints**: ``POST /api/(version)/data_issues/remediation_plans`` previews a repair, ``GET .../(plan_id)`` returns it, ``POST .../(plan_id)/apply`` applies it, ``PATCH .../(plan_id)/reject`` declines it and ``GET .../(plan_id)/verification`` reports whether it worked.
+* **Changed Endpoint**: ``GET /api/(version)/data_issues`` accepts ``manual_only``, and ``pnl_report_scope`` with ``pnl_from_timestamp`` and ``pnl_to_timestamp`` to list the open issues affecting a PnL report.
+* **Changed Endpoint**: ``PATCH /api/(version)/data_issues/(issue_id)/resolve_manually`` accepts ``disposition``.
+
+Other New Endpoints
+-------------------
+
+* **New Endpoint**: ``GET/DELETE /api/(version)/premium/sync`` returns or deletes the database backup stored on the rotki server.
+* **New Endpoint**: ``GET /api/(version)/statistics/address_interactions`` returns the transactions that link tracked accounts to each other.
+* **New Endpoint**: ``GET /api/(version)/blockchains/solana/stake/accounts`` returns the stake accounts of the tracked solana addresses.
+* **New Endpoint**: ``GET /api/(version)/blockchains/hyperliquid/stake/summary`` returns the staked HYPE of the tracked hyperliquid addresses.
+* **Changed Endpoint**: ``PUT /api/(version)/history/events/match/asset_movements`` accepts ``external``, which resolves the movement as going to or coming from an untracked address.
+
+New Websocket Messages
+----------------------
+
+* **New Message**: ``background_task_status`` is sent when a background task starts or ends.
+* **New Message**: ``historical_balance_processing_completed`` is sent when historical balance processing ends.
+* **New Message**: ``current_balance_detection_completed`` is sent when a comparison of derived and chain balances ends.
+* **New Message**: ``data_issues_removed`` is sent when ignoring spam assets removed their data issues.
+* **Changed Message**: ``progress_updates`` has the new subtypes ``data_issue_remediation`` and ``staking_events_query``. The ``historical_balance_processing`` subtype gained ``phase``, either ``balances`` or ``cost_basis``.
+
 Asset Search NFT Handling
 -------------------------
 
-* **Changed Endpoint**: ``POST /api/(version)/assets/search/levenshtein``
+* **Changed Endpoint**: ``POST /assets/search/levenshtein`` on colibri
 
   - The boolean ``search_nfts`` is replaced by ``nft_handling``, which takes ``'exclude'`` (the default, matching ``search_nfts: false``), ``'include'`` (matching ``search_nfts: true``) and the new ``'show_only'``. Callers sending ``search_nfts`` must migrate; the field is no longer accepted.
   - ``'show_only'`` searches nfts alone. It cannot be reproduced by filtering an ``'include'`` response: assets and nfts are searched by separate queries whose results are merged and truncated to ``limit`` together, so the nfts can be cut off entirely when enough assets sort ahead of them.
