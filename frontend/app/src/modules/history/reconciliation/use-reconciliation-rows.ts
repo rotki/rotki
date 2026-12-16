@@ -129,13 +129,14 @@ function accountUrgency(account: ReconciliationAccount): number {
  *
  * @remarks
  * An account with nothing needing attention is absent from the Needs-attention view entirely, not
- * rendered with an empty list. Its counts still sit in the footer.
+ * rendered with an empty list. Accounts with zero buckets at all are also omitted from All balances
+ * so the table never renders empty expandable groups.
  */
 export function visibleAccounts(accounts: ReconciliationAccount[], view: ReconciliationView): ReconciliationAccount[] {
-  const rows = accounts.filter(account => view === 'all'
-    || account.counts.mismatch + account.counts.blocked > 0);
+  const count = view === 'attention' ? attentionCount : totalBuckets;
+  const rows = accounts.filter(account => count(account.counts) > 0);
 
-  return [...rows].sort((a, b) => {
+  return rows.sort((a, b) => {
     const urgency = accountUrgency(a) - accountUrgency(b);
     if (urgency !== 0)
       return urgency;
@@ -286,10 +287,20 @@ export function latestComparedAt(accounts: ReconciliationAccount[]): number | nu
   }, null);
 }
 
-/** Whether nothing has ever been compared, so there is no table worth showing. */
+/**
+ * Whether nothing has ever been compared, so there is no table worth showing.
+ *
+ * @remarks
+ * Covers both an unchecked report with pending buckets and an unchecked empty report whose
+ * accounts have zero buckets yet. A report with only `not_compared` buckets is unsupported rather
+ * than waiting for a first check, so it still renders the table.
+ */
 export function neverCompared(accounts: ReconciliationAccount[], totals: StatusCounts): boolean {
+  if (accounts.length === 0)
+    return false;
   const compared = accounts.some(account => !account.isExchange && account.lastComparedAt !== null);
-  return !compared && totals.pending > 0 && totals.reconciled + totals.mismatch + totals.blocked === 0;
+  const checked = totals.reconciled + totals.mismatch + totals.blocked;
+  return !compared && checked === 0 && (totals.pending > 0 || totalBuckets(totals) === 0);
 }
 
 /** Matches an account against a lowercased search query across location, chain name, and label. */

@@ -1,7 +1,9 @@
+import type { useAddressNameResolution } from '@/modules/accounts/address-book/use-address-name-resolution';
 import type { DetectionResult, UseDataIssuesDetectionReturn } from '@/modules/history/data-issues/use-data-issues-detection';
 import type { UseBucketReconciliationApiReturn } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
 import type { ReconciliationAccount, ReconciliationResponse, StatusCounts } from '@/modules/history/reconciliation/schemas';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
+import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { FetchError } from 'ofetch';
 import { createPinia, setActivePinia } from 'pinia';
@@ -19,6 +21,13 @@ const { detectMock, fetchAccount, fetchSummary } = vi.hoisted(() => ({
   detectMock: vi.fn<() => Promise<DetectionResult>>(async () => ({ cancelled: false, conflict: false, success: true })),
   fetchAccount: vi.fn<() => Promise<ReconciliationAccount | undefined>>(),
   fetchSummary: vi.fn<(asset?: string) => Promise<ReconciliationResponse>>(),
+}));
+
+vi.mock('@/modules/accounts/address-book/use-address-name-resolution', () => ({
+  useAddressNameResolution: (): ReturnType<typeof useAddressNameResolution> =>
+    createMock<ReturnType<typeof useAddressNameResolution>>({
+      getAddressName: () => undefined,
+    }),
 }));
 
 vi.mock('@/modules/history/reconciliation/api/use-bucket-reconciliation-api', () => ({
@@ -498,5 +507,87 @@ describe('reconciliationView', () => {
     finally {
       vi.useRealTimers();
     }
+  });
+
+  it('should show a single waiting state with zero account toggles for an unchecked empty report', async () => {
+    const emptyAccounts = Array.from({ length: 5 }, (_, index) => account({
+      counts: counts(),
+      lastComparedAt: null,
+      lastEventTs: null,
+      locationLabel: `0x${(index + 1).toString(16).padStart(40, '0')}`,
+    }));
+    const emptyReport = report(false, {
+      accounts: emptyAccounts,
+      bucketsTotal: 0,
+      processing: true,
+      totals: counts(),
+    });
+    fetchSummary.mockResolvedValue(emptyReport);
+
+    const wrapper = mountView({ seed: emptyReport, stubTable: false });
+    await flushPromises();
+
+    const waiting = wrapper.get('[data-testid="reconciliation-never-checked"]');
+    expect(waiting.text()).toContain('data_issues.reconciliation.empty.waiting_processing');
+    expect(wrapper.find('[data-testid="reconciliation-table"]').exists()).toBe(false);
+    expect(wrapper.findAll('[data-testid="reconciliation-account-toggle"]')).toHaveLength(0);
+
+    const idleReport = { ...emptyReport, processing: false };
+    fetchSummary.mockResolvedValue(idleReport);
+    const [[reload]] = vi.mocked(useDataIssuesAutoReload).mock.calls;
+    await reload();
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="reconciliation-never-checked"]').text())
+      .toContain('data_issues.reconciliation.empty.waiting_no_balances');
+    expect(wrapper.findAll('[data-testid="reconciliation-account-toggle"]')).toHaveLength(0);
+  });
+
+  it('should suppress zero-bucket accounts when balances exist while retaining unchecked, blocked, and live-only holdings and accurate footer counts', async () => {
+    const emptyAcc = account({
+      counts: counts(),
+      lastComparedAt: 100,
+      lastEventTs: null,
+      locationLabel: '0x0000000000000000000000000000000000000001',
+    });
+    const uncheckedAcc = account({
+      counts: counts({ pending: 2 }),
+      lastComparedAt: null,
+      locationLabel: '0x0000000000000000000000000000000000000002',
+    });
+    const blockedAcc = account({
+      counts: counts({ blocked: 1 }),
+      lastComparedAt: null,
+      locationLabel: '0x0000000000000000000000000000000000000003',
+    });
+    const liveOnlyAcc = account({
+      counts: counts({ mismatch: 1 }),
+      lastComparedAt: 100,
+      lastEventTs: null,
+      locationLabel: '0x0000000000000000000000000000000000000004',
+    });
+    const mixedReport = report(false, {
+      accounts: [emptyAcc, uncheckedAcc, blockedAcc, liveOnlyAcc],
+      bucketsTotal: 4,
+      totals: counts({ blocked: 1, mismatch: 1, pending: 2 }),
+    });
+    fetchSummary.mockResolvedValue(mixedReport);
+
+    const wrapper = mountView({ seed: mixedReport, stubTable: false });
+    await flushPromises();
+
+    // Default attention view shows blocked + live-only mismatch, and footer counts only the 1 non-empty hidden account
+    expect(wrapper.findAll('[data-testid="reconciliation-account-toggle"]')).toHaveLength(2);
+    expect(wrapper.get('[data-testid="reconciliation-hidden-footer"]').text())
+      .toContain('data_issues.reconciliation.footer.accounts::1');
+
+    await wrapper.get('[data-testid="reconciliation-show-all"]').trigger('click');
+    await flushPromises();
+
+    // All balances view shows unchecked + blocked + live-only, suppressing the zero-bucket account
+    const toggles = wrapper.findAll('[data-testid="reconciliation-account-toggle"]');
+    expect(toggles).toHaveLength(3);
+    for (const toggle of toggles)
+      expect(toggle.attributes('disabled')).toBeUndefined();
   });
 });

@@ -23,6 +23,7 @@ import { useDataIssuesDetection } from '@/modules/history/data-issues/use-data-i
 import { useBucketReconciliation } from '@/modules/history/reconciliation/use-bucket-reconciliation';
 import { type AccountDetailState, useBucketReconciliationStore } from '@/modules/history/reconciliation/use-bucket-reconciliation-store';
 import {
+  attentionCount,
   buildReconciliationQuery,
   latestComparedAt,
   matchesAccountQuery,
@@ -31,6 +32,7 @@ import {
   readQueryText,
   type ReconciliationView,
   statusFilterFor,
+  totalBuckets,
   visibleAccounts,
 } from '@/modules/history/reconciliation/use-reconciliation-rows';
 
@@ -149,7 +151,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
   const hiddenSummary = computed<string>(() => {
     const balances = get(hiddenBalanceCount);
     const hiddenAccounts = get(accounts)
-      .filter(account => account.counts.mismatch + account.counts.blocked === 0)
+      .filter(account => totalBuckets(account.counts) > 0 && attentionCount(account.counts) === 0)
       .length;
     const parts = [t('data_issues.reconciliation.footer.hidden', { count: balances }, balances)];
     if (hiddenAccounts > 0)

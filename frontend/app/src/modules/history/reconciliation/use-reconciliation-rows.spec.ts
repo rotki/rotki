@@ -93,6 +93,34 @@ describe('reconciliation row rules', () => {
     expect(accounts).toStrictEqual([unsupported, blocked, mismatch]);
   });
 
+  it('should suppress zero-bucket accounts while retaining unchecked, blocked, unsupported, reconciled, and live-only accounts', () => {
+    const empty = account({ counts: counts(), location: 'ethereum', locationLabel: '0xEmpty' });
+    const unchecked = account({ counts: counts({ pending: 2 }), location: 'ethereum', locationLabel: '0xPending' });
+    const blocked = account({ counts: counts({ blocked: 1 }), location: 'arbitrum_one', locationLabel: '0xBlocked' });
+    const liveOnly = account({
+      counts: counts({ mismatch: 1 }),
+      lastEventTs: null,
+      location: 'optimism',
+      locationLabel: '0xLiveOnly',
+    });
+    const unsupported = account({ counts: counts({ notCompared: 1 }), isExchange: true, location: 'kraken', locationLabel: 'Kraken 1' });
+    const reconciled = account({ counts: counts({ reconciled: 3 }), location: 'bitcoin', locationLabel: 'bc1' });
+
+    const allAccounts = [empty, unchecked, blocked, liveOnly, unsupported, reconciled];
+
+    expect(visibleAccounts(allAccounts, 'all').map(item => item.locationLabel)).toStrictEqual([
+      '0xLiveOnly',
+      '0xBlocked',
+      'bc1',
+      '0xPending',
+      'Kraken 1',
+    ]);
+    expect(visibleAccounts(allAccounts, 'attention').map(item => item.locationLabel)).toStrictEqual([
+      '0xLiveOnly',
+      '0xBlocked',
+    ]);
+  });
+
   it('should count the balances a Needs-attention account hides', () => {
     const value = account({ counts: counts({ blocked: 1, mismatch: 2, notCompared: 1, pending: 1, reconciled: 4 }) });
 
@@ -224,8 +252,11 @@ describe('reconciliation account facts', () => {
     ])).toBe(80);
   });
 
-  it('should call a pending-only report never compared but a not_compared one unsupported', () => {
+  it('should call a pending-only or unchecked empty report never compared, but not empty accounts, compared, or not_compared-only reports', () => {
     expect(neverCompared([account({ counts: counts({ pending: 1 }) })], counts({ pending: 1 }))).toBe(true);
+    expect(neverCompared([account({ counts: counts() })], counts())).toBe(true);
+    expect(neverCompared([], counts())).toBe(false);
+    expect(neverCompared([account({ counts: counts(), lastComparedAt: 100 })], counts())).toBe(false);
     expect(neverCompared([account({ counts: counts({ notCompared: 1 }) })], counts({ notCompared: 1 }))).toBe(false);
   });
 });

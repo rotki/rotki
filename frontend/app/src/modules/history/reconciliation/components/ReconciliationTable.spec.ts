@@ -1,3 +1,4 @@
+import type { useAddressNameResolution } from '@/modules/accounts/address-book/use-address-name-resolution';
 import type { SpamPrediction, SpamPredictionResponse, SpamPredictionToken } from '@/modules/assets/api/use-asset-spam-prediction-api';
 import type { useLocations } from '@/modules/core/common/use-locations';
 import type { useSupportedChains } from '@/modules/core/common/use-supported-chains';
@@ -9,11 +10,13 @@ import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { computed, defineComponent } from 'vue';
+import { computed, defineComponent, nextTick, toValue } from 'vue';
 import SpamLabel from '@/modules/assets/spam/SpamLabel.vue';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
 import ReconciliationTable from '@/modules/history/reconciliation/components/ReconciliationTable.vue';
 import { accountKeyOf } from '@/modules/history/reconciliation/use-reconciliation-rows';
+import { PrivacyMode } from '@/modules/session/types';
+import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { createRuiPlugin } from '@/plugins/rui';
 
 const { predictSpam, trust } = await vi.hoisted(async () => {
@@ -39,9 +42,19 @@ vi.mock('@/modules/history/events/mapping/use-history-event-counterparty-mapping
     }),
 }));
 
+vi.mock('@/modules/accounts/address-book/use-address-name-resolution', () => ({
+  useAddressNameResolution: (): ReturnType<typeof useAddressNameResolution> =>
+    createMock<ReturnType<typeof useAddressNameResolution>>({
+      getAddressName: () => undefined,
+    }),
+}));
+
 vi.mock('@/modules/core/common/use-locations', () => ({
   useLocations: (): ReturnType<typeof useLocations> => createMock<ReturnType<typeof useLocations>>({
-    useLocationData: () => computed(() => undefined),
+    useLocationData: location => computed(() => {
+      const id = toValue(location);
+      return id === 'ethereum' ? { identifier: 'ethereum', name: 'Ethereum' } : undefined;
+    }),
   }),
 }));
 
@@ -374,5 +387,65 @@ describe('reconciliationTable', () => {
 
     expect(wrapper.get('[data-testid="reconciliation-spam-unavailable"]').text()).toBe('spam_estimate.unavailable_notice');
     expect(wrapper.findAllComponents(SpamLabel)).toHaveLength(0);
+  });
+
+  it('should expose distinct accessible toggle buttons for two same-chain accounts, toggle aria-expanded, and respect privacy mode', async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const addr1 = '0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B';
+    const addr2 = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+    const account1 = { ...makeAccount(1), locationLabel: addr1 };
+    const account2 = { ...makeAccount(2), locationLabel: addr2 };
+
+    const wrapper = mount(ReconciliationTable, {
+      global: {
+        plugins: [pinia, createRuiPlugin({})],
+        stubs: {
+          AssetDetails,
+          CounterpartyDisplay: true,
+          HashLink: true,
+          RouterLink: RouterLinkStub,
+        },
+      },
+      props: {
+        accounts: [account1, account2],
+        details: {},
+        view: 'all',
+      },
+    });
+
+    const toggles = wrapper.findAll('[data-testid="reconciliation-account-toggle"]');
+    expect(toggles).toHaveLength(2);
+    expect(toggles[0].element.tagName).toBe('BUTTON');
+    expect(toggles[1].element.tagName).toBe('BUTTON');
+    expect(toggles[0].attributes('aria-expanded')).toBe('false');
+    expect(toggles[1].attributes('aria-expanded')).toBe('false');
+
+    const label1 = toggles[0].attributes('aria-label');
+    const label2 = toggles[1].attributes('aria-label');
+    expect(label1).toBe('data_issues.reconciliation.action.toggle_account::0xAb58...eC9B, Ethereum');
+    expect(label2).toBe('data_issues.reconciliation.action.toggle_account::0xd8dA...6045, Ethereum');
+    expect(label1).not.toBe(label2);
+
+    await toggles[0].trigger('click');
+    expect(toggles[0].attributes('aria-expanded')).toBe('true');
+    expect(toggles[0].attributes('aria-label')).toBe(label1);
+    expect(wrapper.emitted('expand')?.[0]).toStrictEqual([account1]);
+
+    await toggles[0].trigger('click');
+    expect(toggles[0].attributes('aria-expanded')).toBe('false');
+
+    useSettingsRepo(pinia).updateFrontend({ privacyMode: PrivacyMode.PRIVATE, scrambleMultiplier: 3 });
+    await nextTick();
+
+    const privateLabel1 = toggles[0].attributes('aria-label') ?? '';
+    const privateLabel2 = toggles[1].attributes('aria-label') ?? '';
+    expect(privateLabel1).toContain('Ethereum');
+    expect(privateLabel2).toContain('Ethereum');
+    expect(privateLabel1).not.toBe(privateLabel2);
+    expect(privateLabel1).not.toContain('0xAb58');
+    expect(privateLabel1).not.toContain('eC9B');
+    expect(privateLabel2).not.toContain('0xd8dA');
+    expect(privateLabel2).not.toContain('6045');
   });
 });

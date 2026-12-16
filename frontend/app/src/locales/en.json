@@ -3449,6 +3449,7 @@
         "mark_spam": "Mark as spam",
         "open_issue": "Open issue",
         "sync_hint": "Sync this account's history, then check again.",
+        "toggle_account": "Toggle balances for {network}, {account}",
         "view_event": "View event",
         "view_events": "View events"
       },
@@ -3466,7 +3467,10 @@
         "never_checked": "Run a check to compare the balances rotki derived from your history with the balances on chain.",
         "no_accounts": "Add a blockchain account to compare its history with the balances on chain.",
         "no_accounts_title": "No accounts to check",
-        "nothing_attention": "No balances need your attention."
+        "nothing_attention": "No balances need your attention.",
+        "waiting_no_balances": "No balances have been recorded yet. Wait for rotki to finish processing your history before running a check.",
+        "waiting_processing": "You can run a check once rotki finishes processing your history.",
+        "waiting_stale": "Your history has changed. rotki will automatically recalculate your balances before you can run a check."
       },
       "failure": {
         "account": "Couldn't load this account's balances",
@@ -3548,7 +3552,7 @@
       },
       "table": {
         "difference": "Difference",
-        "empty_all": "This account has no balances for this view.",
+        "empty_all": "No balances to show for this view.",
         "empty_attention": "No balance mismatches or blocked processing were found. Show all balances to see what was checked.",
         "empty_placeholder": "Nothing to show for this view.",
         "error": "Could not load this account's balances.",
