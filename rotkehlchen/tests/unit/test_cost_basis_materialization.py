@@ -768,7 +768,11 @@ def test_rate_limited_prices_keep_the_pass_stale(database: DBHandler) -> None:
 
 
 @pytest.mark.usefixtures('queried_prices')
-def test_unfinished_pass_keeps_progress_until_events_change(database: DBHandler) -> None:
+@pytest.mark.parametrize('delete_flushed', [False, True])
+def test_unfinished_pass_keeps_progress_until_events_change(
+        database: DBHandler,
+        delete_flushed: bool,
+) -> None:
     def unprocessed_from_ts() -> TimestampMS | None:
         with database.conn.read_ctx() as cursor:
             return get_unprocessed_from_ts(cursor=cursor, database=database)
@@ -811,10 +815,15 @@ def test_unfinished_pass_keeps_progress_until_events_change(database: DBHandler)
     assert _rows(database, 'event_identifier') == [(identifier,) for identifier in identifiers[:2]]
 
     with database.user_write() as write_cursor:  # a change may make what the pass wrote outdated
-        DBHistoryEvents(database).add_history_event(
-            write_cursor=write_cursor,
-            event=_event(at=5, amount='1', event_type=HistoryEventType.RECEIVE),
-        )
+        if delete_flushed:
+            write_cursor.execute(
+                'DELETE FROM history_events WHERE identifier=?', (identifiers[0],),
+            )
+        else:
+            DBHistoryEvents(database).add_history_event(
+                write_cursor=write_cursor,
+                event=_event(at=5, amount='1', event_type=HistoryEventType.RECEIVE),
+            )
     assert unprocessed_from_ts() == 0
 
     _set_method(database, CostBasisMethod.LIFO)  # also before any pass finished
@@ -10109,6 +10118,55 @@ def test_hyperliquid_perp_fills_cost_basis_and_pnl(database: DBHandler) -> None:
     )
     assert pnl['num_unruled_events'] == 0
     assert pnl['report_readiness']['ready'] is True
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_raw_deletion_invalidates_materialized_history(database: DBHandler) -> None:
+    """Reusing a deleted rowid must not hide a change, and a rollback must undo invalidation."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        events_db.add_history_events(cursor, [
+            _event(at=2, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=3, amount='1', event_type=HistoryEventType.SPEND),
+        ])
+        identifier = events_db.add_history_event(
+            cursor, _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
+        )
+    assert identifier is not None
+    assert process_balances_and_cost_basis(database, database.msg_aggregator) is True
+    with database.conn.savepoint_ctx() as cursor:
+        version = database.get_static_cache(cursor, DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION)
+        cursor.execute('DELETE FROM history_events')
+        database.conn.rollback_savepoint()
+
+    with database.user_write() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is None
+        assert get_unprocessed_from_ts(cursor=cursor, database=database) is None
+        assert database.get_static_cache(
+            cursor, DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
+        ) == version
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (identifier,))
+        assert events_db.add_history_event(
+            cursor, _event(at=4, amount='1', event_type=HistoryEventType.RECEIVE),
+            skip_tracking=True,
+        ) == identifier
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor, DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) == str(_ts_ms(1))
+        assert get_unprocessed_from_ts(cursor=cursor, database=database) == _ts_ms(1)
+        assert int(database.get_static_cache(
+            cursor, DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
+        ) or 0) > int(version or 0)
+    assert process_balances_and_cost_basis(database, database.msg_aggregator, from_ts=_ts_ms(1))
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE timestamp=?', (_ts_ms(3),),
+        ).fetchone() == ('0',)
+        assert cursor.execute(
+            "SELECT basis_removed FROM event_cost_basis WHERE direction='spend'",
+        ).fetchone() == ('3000',)
 
 
 @pytest.mark.usefixtures('queried_prices')

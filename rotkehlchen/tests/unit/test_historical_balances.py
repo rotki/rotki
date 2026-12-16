@@ -5177,7 +5177,8 @@ def _liquity_event(timestamp: int, amount: str, deposit: bool = False) -> EvmEve
 
 
 @pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
-def test_profit_adjustment_rechecks_scheduled_range(database: DBHandler) -> None:
+@pytest.mark.parametrize('raw_delete', [False, True])
+def test_profit_adjustment_rechecks_scheduled_range(database: DBHandler, raw_delete: bool) -> None:
     """A deletion before the worker starts can invalidate its opening protocol balance."""
     events_db = DBHistoryEvents(database)
     with database.user_write() as cursor:
@@ -5194,7 +5195,11 @@ def test_profit_adjustment_rechecks_scheduled_range(database: DBHandler) -> None
         events_db.add_history_event(cursor, _liquity_event(5000, '2'))
     scheduled = _get_stale_cache_values(database)[0]
     assert scheduled == 5000
-    assert events_db.delete_history_events_by_identifier([earlier], force_delete=True) is None
+    if raw_delete:
+        with database.user_write() as cursor:
+            cursor.execute('DELETE FROM history_events WHERE identifier=?', (earlier,))
+    else:
+        assert events_db.delete_history_events_by_identifier([earlier], force_delete=True) is None
     assert _get_stale_cache_values(database)[0] == 3000
 
     assert process_historical_balances(
@@ -5211,6 +5216,45 @@ def test_profit_adjustment_rechecks_scheduled_range(database: DBHandler) -> None
             'SELECT metric_value FROM event_metrics WHERE protocol=? AND timestamp=5000',
             (CPT_LIQUITY,),
         ).fetchone() == ('1',)
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+@pytest.mark.parametrize('withdrawn', ['5', '4'])
+def test_profit_adjustment_after_flushed_deletion(database: DBHandler, withdrawn: str) -> None:
+    """A committed metric can disappear before a later full or partial profit adjustment."""
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [
+            _make_balance_event(1000),
+            _liquity_event(2000, '5', deposit=True),
+            _liquity_event(3000, withdrawn),
+            _liquity_event(4000, '2'),
+        ])
+
+    def delete_flushed_withdrawal() -> None:
+        with database.user_write() as cursor:
+            cursor.execute(
+                'DELETE FROM history_events WHERE timestamp=3000 AND identifier IN '
+                '(SELECT event_identifier FROM event_metrics)',
+            )
+
+    with (
+        patch('rotkehlchen.tasks.historical_balances.METRICS_BATCH_SIZE', 1),
+        patch('rotkehlchen.tasks.historical_balances.checkpoint', delete_flushed_withdrawal),
+    ):
+        processed = process_historical_balances(database, database.msg_aggregator)
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT type, subtype, amount, sequence_index FROM history_events '
+            'WHERE timestamp>=3000',
+        ).fetchall() == [('withdrawal', 'withdraw from protocol', '2', 0)]
+    assert processed is False
+    _assert_resume_from_stale_timestamp(database, database.msg_aggregator, expected_from_ts=0)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE protocol=? AND timestamp=4000',
+            (CPT_LIQUITY,),
+        ).fetchone() == ('3',)
 
 
 @pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])

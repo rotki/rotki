@@ -912,7 +912,6 @@ def process_historical_balances(
                         bucket_directions=bucket_directions,
                         negative_balance_dust_threshold=negative_balance_dust_threshold,
                         expected_modification_ts=expected_modification_ts,
-                        metrics_batch=metrics_batch,
                     )
                 except StaleHistoryError:
                     _mark_balances_for_retry(database, from_ts)
@@ -1609,12 +1608,11 @@ def _maybe_add_profit_event(
         negative_balance_dust_threshold: FVal,
         bucket_directions: BucketEffects,
         expected_modification_ts: str | None,
-        metrics_batch: list[MetricRow],
 ) -> tuple[tuple[OnchainEvent, ...], str | None] | None:
     """Return adjusted events and the history marker after our own writes, if yield was earned.
 
-    Profit adjustments change source history permanently. Verify the input under the writer
-    lock before changing the withdrawal, even if its identifier still exists.
+    Profit adjustments change source history permanently. Check the revision under the writer
+    lock: a deletion can invalidate the opening balance or any batch, even if IDs were reused.
     """
     for bucket, direction in bucket_directions:
         if (current_balance := bucket_balances.get(bucket, ZERO)) < ZERO:
@@ -1650,8 +1648,7 @@ def _maybe_add_profit_event(
                     event.identifier, event.group_identifier, event.event_type.serialize(),
                     event.event_subtype.serialize(), event.asset.identifier, event.timestamp,
                 ),
-            ).fetchone() is None or
-            _has_missing_events(write_cursor, metrics_batch)
+            ).fetchone() is None
         ):
             raise StaleHistoryError
 
