@@ -580,10 +580,17 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         """Query historical ERC20 token balance at a specific block from the archive nodes.
 
         May raise:
-        - RemoteError if there is no archive node, with REMOTE_REJECTED if the contract call
+        - RemoteError if there is no archive node or the token is an ERC1155, whose balanceOf also
+        needs the token id, with REMOTE_REJECTED if the contract call
         reverted (such as a token not deployed yet at that block), or with the cause the
         nodes failed for
         """
+        if token.token_kind == TokenKind.ERC1155:
+            raise RemoteError(
+                f'Historical balances of ERC1155 tokens are not supported: {token.identifier}',
+                cause=FailureCause.UNSUPPORTED,
+            )
+
         with self.database.conn.read_ctx() as cursor:
             if (cached_balance := self.database.get_historical_balance_cache(
                 cursor=cursor,

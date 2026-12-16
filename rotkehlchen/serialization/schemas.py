@@ -241,6 +241,32 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
         load_default=None,
     )
 
+    def __init__(
+            self,
+            is_new_token: bool,
+            coingecko: Coingecko | None = None,
+            cryptocompare: Cryptocompare | None = None,
+    ) -> None:
+        """If is_new_token is False, so for an edit or an import, the ERC721 ids that rotki
+        accepted in the past are still valid, such as 007. The id is kept as is, since it is part
+        of the identifier of the existing token.
+        """
+        super().__init__(coingecko=coingecko, cryptocompare=cryptocompare)
+        self.is_new_token = is_new_token
+
+    def _is_valid_collectible_id(self, collectible_id: str, token_kind: TokenKind) -> bool:
+        if not collectible_id.isdigit():
+            return False
+        if not self.is_new_token and token_kind == TokenKind.ERC721:
+            return True
+
+        return (  # only the canonical form, since any other makes an id that matches no token
+            len(collectible_id) <= MAX_COLLECTIBLE_ID_DIGITS and
+            collectible_id.isascii() and
+            str(id_number := int(collectible_id)) == collectible_id and
+            id_number <= MAX_COLLECTIBLE_ID
+        )
+
     @validates_schema
     def validate_schema(
             self,
@@ -267,13 +293,7 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
                     message='collectible_id is required for ERC721 and ERC1155 tokens',
                     field_name='collectible_id',
                 )
-            if (  # only the canonical form, since any other makes an id that matches no token
-                len(collectible_id) > MAX_COLLECTIBLE_ID_DIGITS or
-                not collectible_id.isdigit() or
-                not collectible_id.isascii() or
-                str(int(collectible_id)) != collectible_id or
-                int(collectible_id) > MAX_COLLECTIBLE_ID
-            ):
+            if not self._is_valid_collectible_id(collectible_id, data['token_kind']):
                 raise ValidationError(
                     message='collectible_id must be a valid positive integer',
                     field_name='collectible_id',
@@ -419,7 +439,8 @@ class AssetSchema(Schema):
         """
         Initializes an asset schema depending on the given asset type.
 
-        If identifier_required is True then the identifier field is required.
+        If identifier_required is True then the identifier field is required. This is the case
+        for edits and imports, where the asset may have been created by an older version.
         Provided asset_type must not be in disallowed_asset_types list.
         If coingecko is not None then the coingecko identifier has to be valid.
         If cryptocompare has an API key then the cryptocompare identifier has to be valid.
@@ -455,6 +476,7 @@ class AssetSchema(Schema):
             ).load(data)
         elif asset_type == AssetType.EVM_TOKEN:
             asset = EvmTokenSchema(
+                is_new_token=not self.identifier_required,
                 coingecko=self.coingecko_obj,
                 cryptocompare=self.cryptocompare_obj,
             ).load(data)

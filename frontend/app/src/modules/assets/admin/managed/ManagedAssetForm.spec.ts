@@ -371,6 +371,21 @@ describe('managedAssetForm', () => {
     });
   });
 
+  it.each([
+    EvmTokenKind.ERC721,
+    EvmTokenKind.ERC1155,
+  ])('should not ask for the collectible id of an %s token after switching to another type', async (tokenKind) => {
+    wrapper = createWrapper(evmToken({ collectibleId: '', tokenKind }));
+    await vi.advanceTimersToNextTimerAsync();
+    expect(await wrapper.vm.validate()).toBe(false);
+
+    field('type-select').vm.$emit('update:modelValue', CUSTOM_ASSET);
+    await vi.advanceTimersToNextTimerAsync();
+
+    expect(wrapper.find('[data-testid=collectible-id-input]').exists()).toBe(false);
+    expect(await wrapper.vm.validate()).toBe(true);
+  });
+
   it('should clear the server errors when the asset type changes', async () => {
     const errorMessages: ValidationErrors = { symbol: ['already taken'] };
     wrapper = createWrapper(evmToken(), { errorMessages });

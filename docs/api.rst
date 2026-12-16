@@ -4997,7 +4997,7 @@ Adding user assets
    :reqjson string evm_chain: The EVM chain name such as ``"ethereum"``, ``"optimism"``. Required when asset_type is ``"evm token"``.
    :reqjson string token_kind: The token standard. For EVM tokens: ``"erc20"``, ``"erc721"`` or ``"erc1155"``. For Solana tokens: ``"spl_token"`` or ``"spl_nft"``. Required when asset_type is ``"evm token"`` or ``"solana token"``.
    :reqjson integer decimals: The number of decimal places the token uses. Required when asset_type is ``"evm token"`` or ``"solana token"``. Always saved as 0 for ``"erc721"`` and ``"erc1155"`` tokens.
-   :reqjson string collectible_id: The NFT token ID. Must be a positive integer. Required when token_kind is ``"erc721"`` or ``"erc1155"``, and not valid for other kinds. It can't have leading zeros or exceed 2^256-1.
+   :reqjson string collectible_id: The NFT token ID. Must be a positive integer. Required when token_kind is ``"erc721"`` or ``"erc1155"``, and not valid for other kinds. For a new token it can't have leading zeros or exceed 2^256-1.
    :reqjson integer started: The time the asset started existing. Optional.
    :reqjson string forked: The identifier of an asset from which this asset got forked. For example ETC would have ETH as forked. Optional.
    :reqjson string swapped_for: The identifier of an asset for which this asset got swapped for. For example GNT got swapped for GLM. Optional.

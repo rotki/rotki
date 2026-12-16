@@ -5,6 +5,7 @@ from copy import deepcopy
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import pytest
@@ -29,6 +30,7 @@ from rotkehlchen.constants.resolver import (
     strethaddress_to_identifier,
 )
 from rotkehlchen.errors.asset import UnknownAsset
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GLOBAL_DB_VERSION, GlobalDBHandler
 from rotkehlchen.locations.constants import (
@@ -1337,3 +1339,159 @@ def test_add_edit_nft_token(rotkehlchen_api_server: APIServer, token_kind: str) 
     updated_dict = updated_token.to_dict()
     assert updated_dict['collectible_id'] == edited_token_data['collectible_id']
     assert updated_dict['name'] == edited_token_data['name']
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('start_with_logged_in_user', [True])
+def test_import_and_edit_legacy_collectible_ids(
+        rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
+) -> None:
+    """Test that ERC721 tokens with ids that are no longer accepted for new tokens can still be
+    imported and edited, and that they are not merged with the token of the canonical id.
+    """
+    nft = {
+        'asset_type': 'evm token',
+        'address': (nft_address := make_evm_address()),
+        'evm_chain': 'ethereum',
+        'token_kind': 'erc721',
+        'name': 'Canonical',
+        'symbol': 'NFT',
+        'decimals': 0,
+        'collectible_id': '7',
+    }
+    canonical_id = assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json=nft,
+    ))['identifier']
+    legacy_id = f'eip155:1/erc721:{nft_address}/007'
+    legacy_nft = nft | {'identifier': legacy_id, 'name': 'Legacy', 'collectible_id': '007'}
+    erc20_id = f'eip155:1/erc20:{(erc20_address := make_evm_address())}'
+    (filepath := tmp_path / 'assets.json').write_text(json.dumps({
+        'version': str(GLOBAL_DB_VERSION),
+        'assets': [legacy_nft, {
+            'identifier': erc20_id,
+            'asset_type': 'evm token',
+            'address': erc20_address,
+            'evm_chain': 'ethereum',
+            'token_kind': 'erc20',
+            'name': 'Fungible',
+            'symbol': 'FUN',
+            'decimals': 18,
+        }],
+    }), encoding='utf8')
+    with open(filepath, 'rb') as infile:
+        assert_simple_ok_response(requests.post(
+            api_url_for(rotkehlchen_api_server, 'userassetsresource'),
+            files={'file': infile},
+        ))
+    assert EvmToken(erc20_id).name == 'Fungible'
+    assert EvmToken(legacy_id).name == 'Legacy'
+
+    assert assert_proper_sync_response_with_result(requests.patch(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json=legacy_nft | {'name': 'Legacy edited'},
+    ))
+    assert EvmToken(legacy_id).name == 'Legacy edited'
+    assert EvmToken(canonical_id).name == 'Canonical'
+
+    assert_error_response(  # ERC1155 is new, so there are no old ids to keep working
+        response=requests.patch(
+            api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+            json=legacy_nft | {'token_kind': 'erc1155'},
+        ),
+        contained_in_msg='collectible_id must be a valid positive integer',
+        status_code=HTTPStatus.BAD_REQUEST,
+    )
+
+
+@pytest.mark.parametrize('saved_kind', ['erc721', 'erc1155'])
+def test_underlying_token_is_found_by_kind(
+        rotkehlchen_api_server: APIServer,
+        saved_kind: str,
+) -> None:
+    """Test that an ERC20 underlying token is not linked to a collectible that is already saved
+    with the same address.
+    """
+    token = {
+        'asset_type': 'evm token',
+        'address': (address := make_evm_address()),
+        'evm_chain': 'ethereum',
+        'token_kind': saved_kind,
+        'name': 'Collectible',
+        'symbol': 'COL',
+        'decimals': 0,
+        'collectible_id': '7',
+    }
+    url = api_url_for(rotkehlchen_api_server, 'allassetsresource')
+    assert_proper_sync_response_with_result(requests.put(url, json=token))
+    parent_id = assert_proper_sync_response_with_result(requests.put(url, json={
+        'asset_type': 'evm token',
+        'address': make_evm_address(),
+        'evm_chain': 'ethereum',
+        'token_kind': 'erc20',
+        'name': 'Parent',
+        'symbol': 'PAR',
+        'decimals': 18,
+        'underlying_tokens': [{'address': address, 'token_kind': 'erc20', 'weight': '100'}],
+    }))['identifier']
+    with GlobalDBHandler().conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT identifier FROM underlying_tokens_list WHERE parent_token_entry=?',
+            (parent_id,),
+        ).fetchall() == [(f'eip155:1/erc20:{address}',)]
+    assert EvmToken(parent_id).underlying_tokens[0].token_kind == TokenKind.ERC20
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_erc1155_balance_and_transfer_are_rejected(rotkehlchen_api_server: APIServer) -> None:
+    """Test that endpoints that only know the ERC20 balanceOf and transfer reject ERC1155 tokens
+    without querying a node.
+    """
+    token_id = assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'allassetsresource'),
+        json={
+            'asset_type': 'evm token',
+            'address': make_evm_address(),
+            'evm_chain': 'ethereum',
+            'token_kind': 'erc1155',
+            'name': 'Multi',
+            'symbol': 'MUL',
+            'decimals': 0,
+            'collectible_id': '7',
+        },
+    ))['identifier']
+    node_inquirer = rotkehlchen_api_server.rest_api.rotkehlchen.chains_aggregator.ethereum.node_inquirer  # noqa: E501
+    balance_args = {'address': (address := make_evm_address()), 'evm_chain': 'ethereum', 'asset': token_id}  # noqa: E501
+    with (
+        patch.object(node_inquirer, '_query') as query_mock,
+        patch.object(node_inquirer, 'has_archive_node', return_value=True),
+    ):
+        for endpoint, payload in (
+            ('accounttokenbalanceresource', balance_args),
+            ('onchainhistoricalbalanceresource', balance_args | {'timestamp': 1609459200}),
+            ('onchainhistoricalbalancedivergenceresource', balance_args),
+            ('preparetokentransferresource', {
+                'from_address': address,
+                'to_address': make_evm_address(),
+                'token': token_id,
+                'amount': '1',
+            }),
+        ):
+            assert_error_response(
+                response=requests.post(
+                    api_url_for(rotkehlchen_api_server, endpoint),
+                    json=payload,
+                ),
+                contained_in_msg='ERC1155 tokens are not supported here',
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+
+        # code that does not go through the API is also stopped
+        with pytest.raises(RemoteError, match='Historical balances of ERC1155 tokens'):
+            node_inquirer.query_historical_token_balance(
+                address=address,
+                token=EvmToken(token_id),
+                block_number=1,
+            )
+    query_mock.assert_not_called()

@@ -52,6 +52,7 @@ from rotkehlchen.history.deserialization import deserialize_price
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
+    EVM_TOKEN_KINDS_TYPE,
     SPAM_PROTOCOL,
     CacheType,
     ChainID,
@@ -523,6 +524,7 @@ class GlobalDBHandler:
                 cursor=write_cursor,
                 address=underlying_token.address,
                 chain_id=chain_id,
+                token_kind=underlying_token.token_kind,
             )
             if asset_id is None:
                 try:  # underlying token does not exist. Track it
@@ -573,11 +575,25 @@ class GlobalDBHandler:
             cursor: DBCursor,
             address: ChecksumEvmAddress,
             chain_id: ChainID,
+            token_kind: EVM_TOKEN_KINDS_TYPE,
     ) -> str | None:
-        """Returns the asset identifier of an EVM token by address if it can be found"""
+        """Returns the asset identifier of an EVM token by address and kind if it can be found.
+
+        For collectibles the one saved without an id is preferred over the ones with an id.
+        """
         query = cursor.execute(
-            'SELECT identifier from evm_tokens WHERE address=? AND chain=?;',
-            (address, chain_id.serialize_for_db()),
+            'SELECT identifier from evm_tokens WHERE address=? AND chain=? AND token_kind=? '
+            'ORDER BY identifier=? DESC;',
+            (
+                address,
+                chain_id.serialize_for_db(),
+                token_kind.serialize_for_db(),
+                evm_address_to_identifier(
+                    address=address,
+                    chain_id=chain_id,
+                    token_type=token_kind,
+                ),
+            ),
         )
         result = query.fetchall()
         if len(result) == 0:

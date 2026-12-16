@@ -36,7 +36,7 @@ export function useAssetKind(
   return {
     isEvmToken,
     isHyperliquidToken,
-    isNft: computed<boolean>(() => isEvmCollectibleKind(toValue(tokenKind))),
+    isNft: computed<boolean>(() => get(isEvmToken) && isEvmCollectibleKind(toValue(tokenKind))),
     isSolanaToken,
     requiresAddress: computed<boolean>(
       () => get(isEvmToken) || get(isHyperliquidToken) || get(isSolanaToken),

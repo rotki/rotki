@@ -65,7 +65,7 @@ const {
 });
 
 /** A collectible is counted in whole units, so there are no decimals to ask for. */
-const hasDecimals = computed<boolean>(() => get(isTokenRequiresAddress) && !(get(isEvmToken) && get(isNft)));
+const hasDecimals = computed<boolean>(() => get(isTokenRequiresAddress) && !get(isNft));
 
 /** Uploads the chosen icon for the saved asset; `ok` straight away when the icon form is not there. */
 async function saveIcon(identifier: string): Promise<Result<void, unknown>> {

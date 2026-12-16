@@ -95,7 +95,8 @@ Frontend Settings Moved To Their Own Resource
 ERC1155 Tokens
 --------------
 
-* **Changed Endpoints**: ``PUT/PATCH /api/(version)/assets/all`` accept ``"erc1155"`` as ``token_kind``, with the same required ``collectible_id`` as ``"erc721"``. ``collectible_id`` is also returned for these tokens. An underlying token can't be of this kind.
+* **Changed Endpoints**: ``PUT/PATCH /api/(version)/assets/all`` accept ``"erc1155"`` as ``token_kind``, with the same required ``collectible_id`` as ``"erc721"``. ``collectible_id`` is also returned for these tokens. An underlying token can't be of this kind. New ``"erc721"`` and ``"erc1155"`` tokens are rejected if ``collectible_id`` has leading zeros or exceeds 2^256-1. Existing ``"erc721"`` tokens with such an id can still be edited and imported.
+* **Not supported yet**: ``POST /api/(version)/wallet/balance``, ``/wallet/transfer/token``, ``/balances/historical/onchain`` and ``/balances/historical/onchain/divergence`` reject ERC1155 tokens with a 400 error.
 * **Identifier**: ``eip155:<chain id>/erc1155:<contract address>/<token id>``.
 * **Global DB v19**: The unreleased v18-to-v19 upgrade and the fresh database schema now include the ``ERC1155`` token kind. No additional database version is introduced.
 
