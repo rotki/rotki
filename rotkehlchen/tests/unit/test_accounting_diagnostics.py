@@ -834,7 +834,15 @@ def test_bridge_link_preview_applies_the_matcher_scope(database: DBHandler) -> N
         assert cursor.execute('SELECT COUNT(*) FROM remediation_plans').fetchone()[0] == 1
 
 
-def test_redecode_apply_and_verify_only_count_applied_items(database: DBHandler) -> None:
+@pytest.mark.parametrize(('processed', 'reprocessing'), [
+    (None, 'deferred_another_pass_running'),
+    (False, 'interrupted'),
+])
+def test_redecode_apply_and_verify_only_count_applied_items(
+        database: DBHandler,
+        processed: bool | None,
+        reprocessing: str,
+) -> None:
     """An item with nothing to change neither makes a clean apply partial nor widens the
     range a processing pass must cover before the plan can be judged."""
     tx_hashes = [make_evm_tx_hash(), make_evm_tx_hash()]
@@ -869,16 +877,16 @@ def test_redecode_apply_and_verify_only_count_applied_items(database: DBHandler)
         )
     assert [x['status'] for x in plan['plan']['items']] == ['no_change', 'ready']
 
-    with patch(  # another pass is running, so this apply only marks the range stale
+    with patch(
         'rotkehlchen.history.data_issues.remediation.plans.process_historical_balances',
-        return_value=False,
+        return_value=processed,
     ) as process_mock:
         result = apply_plan(database, chains_aggregator, plan['plan_id'], 'mcp_elicitation', ts_now())  # noqa: E501
     assert process_mock.call_args.kwargs['from_ts'] == 5_000
     assert result['state'] == PlanState.APPLIED
-    assert result['result']['reprocessing'] == 'deferred_another_pass_running'
+    assert result['result']['reprocessing'] == reprocessing
 
-    with database.user_write() as write_cursor:  # the running pass ends with the redecode stale
+    with database.user_write() as write_cursor:  # the redecode is still stale
         database.set_static_cache(write_cursor, DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, ts_now())  # noqa: E501
         database.set_static_cache(write_cursor, DBCacheStatic.STALE_BALANCES_FROM_TS, '5000')
     verified = verify_plan(database, plan['plan_id'])

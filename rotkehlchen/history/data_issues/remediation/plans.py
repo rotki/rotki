@@ -716,12 +716,16 @@ def apply_plan(
             _apply_bridge_link(database, plan, outcomes)
         if (from_ts := _earliest_applied_ts(outcomes)) is not None:
             try:
-                reprocessing = 'completed' if process_historical_balances(
+                processed = process_historical_balances(
                     database=database,
                     msg_aggregator=database.msg_aggregator,
                     from_ts=from_ts,
                     chains_aggregator=chains_aggregator,
-                ) is True else 'deferred_another_pass_running'
+                )
+                if processed is None:
+                    reprocessing = 'deferred_another_pass_running'
+                else:
+                    reprocessing = 'completed' if processed else 'interrupted'
             except (RemoteError, DeserializationError) as e:
                 log.error('Reprocessing after applying remediation plan failed', plan_id=plan_id, error=str(e))  # noqa: E501
                 reprocessing = 'failed'
