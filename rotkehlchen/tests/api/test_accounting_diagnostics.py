@@ -11,6 +11,11 @@ from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN, LOCATION_OPTIMISM
+from rotkehlchen.tasks.manager import (
+    CURRENT_BALANCE_DETECTION_TASK_NAME,
+    DATA_ISSUE_REMEDIATION_TASK_NAME,
+    HISTORICAL_BALANCE_PROCESSING_TASK_NAME,
+)
 from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_response,
@@ -26,6 +31,26 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
 
 pytestmark = pytest.mark.accounting_update
+
+
+@pytest.mark.parametrize(('running', 'active'), [
+    (HISTORICAL_BALANCE_PROCESSING_TASK_NAME, True),
+    (CURRENT_BALANCE_DETECTION_TASK_NAME, False),
+    (DATA_ISSUE_REMEDIATION_TASK_NAME, False),
+])
+def test_accounting_health_processing_task(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+        running: str,
+        active: bool,
+) -> None:
+    manager = rotkehlchen_api_server.rest_api.rotkehlchen.task_manager
+    assert manager is not None
+    monkeypatch.setattr(manager.task_supervisor, 'has_task', lambda name: name == running)
+    health = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'accountinghealthresource'),
+    ))
+    assert health['processing']['active'] is active
 
 
 def test_diagnosis_endpoints(rotkehlchen_api_server: APIServer) -> None:

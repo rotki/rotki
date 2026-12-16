@@ -7,6 +7,7 @@ import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ComputedRef, ref, type Ref } from 'vue';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { DEFAULT_LIST_STATES, IssueState } from '@/modules/history/data-issues/constants';
 import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssuesPageList } from '@/modules/history/data-issues/use-data-issues-page-list';
@@ -99,7 +100,8 @@ vi.mock('@/modules/history/data-issues/use-data-issues-health', () => ({
   }),
 }));
 
-vi.mock('@/modules/history/data-issues/use-data-issues-auto-reload', () => ({
+vi.mock(import('@/modules/history/data-issues/use-data-issues-auto-reload'), async importOriginal => ({
+  ...await importOriginal(),
   useDataIssuesAutoReload: vi.fn(),
 }));
 
@@ -203,6 +205,21 @@ describe('useDataIssuesPageList', () => {
 
     list.clearFilters();
     expect(setFilterSpy).toHaveBeenLastCalledWith({}, 'user');
+  });
+
+  it('should wait for all post-processing reads even if an earlier refresh finishes first', async () => {
+    const { result: list } = withSetup(() => useDataIssuesPageList(true));
+    await list.reloadAll();
+    expect(get(list.isAllClear)).toBe(true);
+
+    const earlier = list.reloadAll();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    await earlier;
+    expect(get(list.isAllClear)).toBe(false);
+    const latest = list.reloadAll();
+    expect(get(list.isSummaryReady)).toBe(false);
+    await latest;
+    expect(get(list.isAllClear)).toBe(true);
   });
 
   it('should require a completed current health check before affirming all clear and keep existing issues visible during refreshes', async () => {

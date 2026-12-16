@@ -10,6 +10,7 @@ import { IssueState } from '@/modules/history/data-issues/constants';
 import { buildPanelPayload, PANEL_PAGE_SIZE } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { describeIssue } from '@/modules/history/data-issues/transforms';
 import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
+import { useDataIssuesReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { type DataIssuesProcessingSnapshot, useDataIssuesHealth } from '@/modules/history/data-issues/use-data-issues-health';
 import { useDataIssuesSpamAssessments } from '@/modules/history/data-issues/use-data-issues-spam-assessments';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
@@ -63,7 +64,6 @@ export function useDataIssuesPanelList(filters: MaybeRefOrGetter<Filters>): UseD
   const issueEventRoute = useIssueEventRoute();
 
   const issues = ref<DataIssue[]>([]);
-  const loadedOnce = shallowRef<boolean>(false);
   const loading = shallowRef<boolean>(false);
   const loadingMore = shallowRef<boolean>(false);
   const offset = shallowRef<number>(0);
@@ -118,14 +118,7 @@ export function useDataIssuesPanelList(filters: MaybeRefOrGetter<Filters>): UseD
     await loadList(true);
   }
 
-  async function reloadAll(): Promise<void> {
-    try {
-      await Promise.all([refreshList(), refreshSummary(), refreshHealth()]);
-    }
-    finally {
-      set(loadedOnce, true);
-    }
-  }
+  const { loadedOnce, reloadAll } = useDataIssuesReload(refreshList, refreshSummary, refreshHealth);
 
   return {
     error: shallowReadonly(error),
@@ -135,7 +128,7 @@ export function useDataIssuesPanelList(filters: MaybeRefOrGetter<Filters>): UseD
     isEmpty,
     isHealthCurrent,
     isWaitingForProcessing,
-    loadedOnce: readonly(loadedOnce),
+    loadedOnce,
     loading: readonly(loading),
     loadingMore: readonly(loadingMore),
     loadMore,

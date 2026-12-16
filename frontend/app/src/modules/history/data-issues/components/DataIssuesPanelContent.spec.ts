@@ -374,7 +374,9 @@ describe('dataIssuesPanelContent', () => {
     expect(processNow).toHaveBeenCalledOnce();
   });
 
-  it('should show a health failure retry instead of all clear when checking health fails', async () => {
+  it.each([0, 1])('should show a health retry over stale progress with %i rows', async (count) => {
+    state.issues = Array.from({ length: count }, () => createIssue(1));
+    state.isWaitingForProcessing = true;
     state.isHealthCurrent = false;
     state.healthFailed = true;
     state.healthError = { cause: new Error('health failed'), message: 'health failed', type: 'network' };
@@ -384,9 +386,18 @@ describe('dataIssuesPanelContent', () => {
     expect(wrapper.text()).not.toContain('data_issues.empty.all_clear_title');
     const errorBlock = wrapper.get('[data-testid=data-issues-panel-health-error]');
     expect(errorBlock.text()).toContain('health failed');
+    expect(wrapper.findComponent(DataIssuesProcessingState).exists()).toBe(false);
+    expect(wrapper.findAllComponents(DataIssuePanelCard)).toHaveLength(count);
 
     await errorBlock.get('button').trigger('click');
     expect(reloadAll).toHaveBeenCalledOnce();
+  });
+
+  it('should show a neutral empty inbox when reconciliation is incomplete', async () => {
+    state.isHealthCurrent = false;
+    const wrapper = await createWrapper();
+    expect(wrapper.text()).toContain('data_issues.empty.none');
+    expect(wrapper.text()).not.toContain('data_issues.empty.all_clear_title');
   });
 
   it('should not show all clear before the initial load settles', async () => {

@@ -93,6 +93,7 @@ describe('useDataIssuesApi request shape', () => {
         pending_decoding: { total: 41, transactions_by_chain_id: { 1: 41 } },
         processing: {
           active: true,
+          cost_basis_stalled_reason: 'rate_limited',
           has_unprocessed_events: true,
           last_current_balance_detection_ts_s: null,
           last_processing_ts_s: null,
@@ -113,6 +114,7 @@ describe('useDataIssuesApi request shape', () => {
       pendingDecoding: { total: 41 },
       processing: {
         active: true,
+        costBasisStalledReason: 'rate_limited',
         hasUnprocessedEvents: true,
         lastProcessingTsS: null,
         staleFromTsMs: 0,

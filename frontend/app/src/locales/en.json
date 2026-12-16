@@ -3347,7 +3347,7 @@
       "all_clear_title": "No data issues detected",
       "clear_filters": "Clear filters",
       "filtered": "No issues match these filters.",
-      "none": "No open issues. Everything rotki flagged has been handled.",
+      "none": "No open issues.",
       "waiting_processing_title": "Waiting for history processing"
     },
     "filter": {

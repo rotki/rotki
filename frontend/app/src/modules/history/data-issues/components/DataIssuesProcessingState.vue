@@ -4,6 +4,7 @@ import { RuiAlert, RuiButton, RuiIcon, RuiProgress } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { FailureCause } from '@/modules/core/api/failure-cause';
 import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import NoDataScreen from '@/modules/shell/components/NoDataScreen.vue';
 
@@ -41,6 +42,12 @@ const phaseLabel = computed<string | undefined>(() => {
 const subtitle = computed<string>(() => {
   if (status.active)
     return get(phaseLabel) ?? t('data_issues.processing.running_subtitle');
+  if (status.costBasisStalledReason === FailureCause.RATE_LIMITED)
+    return t('task_center.cost_basis_stalled.rate_limited');
+  if (status.costBasisStalledReason === FailureCause.NETWORK)
+    return t('task_center.cost_basis_stalled.network');
+  if (status.costBasisStalledReason)
+    return t('task_center.cost_basis_stalled.unknown');
   if (status.pendingDecodingCount > 0)
     return t('data_issues.processing.pending_decoding', { count: status.pendingDecodingCount }, status.pendingDecodingCount);
   if (!status.hasCompletedFirstPass)

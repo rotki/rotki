@@ -139,17 +139,22 @@ describe('useDataIssuesHealth', () => {
     expect(get(result.isHealthCurrent)).toBe(false);
   });
 
-  it('should affirm health only after a completed, current pass (including unverified non-onchain accounts)', async () => {
+  it.each([
+    AccountingHealthStatus.UNVERIFIED,
+    AccountingHealthStatus.BLOCKED,
+    AccountingHealthStatus.MISMATCH,
+    AccountingHealthStatus.OBSERVED_ONLY_MISMATCH,
+  ])('should keep a processed but %s inbox neutral', async (status) => {
     const { result } = withSetup(() => useDataIssuesHealth());
 
     getAccountingHealth.mockResolvedValueOnce(ok(healthSnapshot({
-      status: AccountingHealthStatus.UNVERIFIED,
+      status,
     })));
     await result.refreshHealth();
 
     expect(get(result.hasCompletedFirstPass)).toBe(true);
     expect(get(result.isWaitingForProcessing)).toBe(false);
-    expect(get(result.isHealthCurrent)).toBe(true);
+    expect(get(result.isHealthCurrent)).toBe(false);
 
     getAccountingHealth.mockResolvedValueOnce(ok(healthSnapshot({
       status: AccountingHealthStatus.HEALTHY,
@@ -212,12 +217,36 @@ describe('useDataIssuesHealth', () => {
     expect(get(result.isHealthCurrent)).toBe(false);
     expect(get(result.isWaitingForProcessing)).toBe(true);
 
-    // Retrying clears the earlier background failure immediately rather than masking not-started or running state.
     triggerHistoricalBalancesProcessing.mockResolvedValueOnce(false);
     await result.processNow();
-    expect(get(result.processingHasFailed)).toBe(false);
-    expect(get(result.processingFailure)).toBeUndefined();
     expect(get(result.processingNotStarted)).toBe(true);
+    expect(get(result.isWaitingForProcessing)).toBe(true);
+    expect(get(result.isHealthCurrent)).toBe(false);
+
+    processingStore.notifyHistoricalBalanceProcessingStarted();
+    processingStore.notifyHistoricalBalanceProcessingCompleted();
+    await nextTick();
+    await result.refreshHealth();
+    expect(get(result.isHealthCurrent)).toBe(true);
+  });
+
+  it('should reject a healthy response requested before the latest completion', async () => {
+    const { result } = withSetup(() => useDataIssuesHealth());
+    await result.refreshHealth();
+    const previous = result.refreshHealth();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    await previous;
+    expect(get(result.isHealthCurrent)).toBe(false);
+
+    getAccountingHealth.mockResolvedValueOnce(err({
+      cause: new RequestCancelledError('cancelled'),
+      message: 'cancelled',
+      type: 'network',
+    }));
+    await result.refreshHealth();
+    expect(get(result.isHealthCurrent)).toBe(false);
+    await result.refreshHealth();
+    expect(get(result.isHealthCurrent)).toBe(true);
   });
 
   it('should report not-started when the backend declines to start processing', async () => {

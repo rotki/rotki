@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 import { RequestCancelled, type RequestError, RequestFailed } from '@/modules/core/api/request-result';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import { PANEL_PAGE_SIZE } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssuesPanelList } from '@/modules/history/data-issues/use-data-issues-panel-list';
@@ -324,6 +325,11 @@ describe('useDataIssuesPanelList', () => {
     expect(fetchData).toHaveBeenCalledOnce();
     expect(refreshSummary).toHaveBeenCalledOnce();
     expect(refreshHealth).toHaveBeenCalledOnce();
+    expect(get(loadedOnce)).toBe(true);
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    expect(get(loadedOnce)).toBe(false);
+    fetchData.mockResolvedValueOnce(page(0, 0));
+    await reloadAll();
     expect(get(loadedOnce)).toBe(true);
   });
 

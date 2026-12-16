@@ -60,6 +60,11 @@ describe('dataIssuesProcessingState', () => {
     expect(wrapper.find('[data-testid=data-issues-process-now]').exists()).toBe(false);
   });
 
+  it('should explain why cost basis is paused while waiting for prices', () => {
+    const wrapper = createWrapper({ costBasisStalledReason: 'rate_limited', hasCompletedFirstPass: true });
+    expect(wrapper.text()).toContain('task_center.cost_basis_stalled.rate_limited');
+  });
+
   it('should show pending decoding copy when transactions await decoding', () => {
     const wrapper = createWrapper({
       active: false,

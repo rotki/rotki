@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RuiAlert, RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
+import { RuiAlert, RuiButton, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -54,6 +54,7 @@ const {
   healthError,
   healthFailed,
   isAllClear,
+  isChecking,
   isEmpty,
   isSummaryReady,
   isWaitingForProcessing,
@@ -216,8 +217,22 @@ onMounted(async () => {
       {{ deepLinkError }}
     </RuiAlert>
 
+    <div
+      v-if="isChecking"
+      class="flex flex-1 items-center justify-center py-12"
+      aria-busy="true"
+      data-testid="data-issues-checking"
+    >
+      <RuiProgress
+        variant="indeterminate"
+        circular
+        color="primary"
+        size="32"
+      />
+    </div>
+
     <NoDataScreen
-      v-if="isAllClear"
+      v-else-if="isAllClear"
       full
       variant="success"
       icon="lu-shield-check"

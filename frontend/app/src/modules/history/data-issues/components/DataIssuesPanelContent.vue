@@ -88,7 +88,7 @@ const {
 } = useDataIssuesPanel(panelFilters);
 
 const isAllClear = computed<boolean>(() =>
-  get(loadedOnce) && get(isEmpty) && !get(hasPanelFilters) && !get(error) && get(isHealthCurrent),
+  get(loadedOnce) && get(isEmpty) && !get(hasPanelFilters) && !get(error) && !get(healthFailed) && get(isHealthCurrent),
 );
 
 watch([modelDrawerOpen, modelResolveOpen, filterEngaged, review, remediationModalOpen], ([drawer, resolve, filter, comparison, modal]) => {
@@ -165,8 +165,17 @@ onMounted(() => {
       data-testid="data-issues-panel-action-failure"
     />
 
+    <FailureStrip
+      v-if="healthFailed"
+      class="mx-3 mt-2 shrink-0"
+      :title="t('data_issues.health.error')"
+      :failure="healthError"
+      data-testid="data-issues-panel-health-error"
+      @retry="reloadAll()"
+    />
+
     <DataIssuesProcessingState
-      v-if="!isEmpty && isWaitingForProcessing"
+      v-else-if="!isEmpty && isWaitingForProcessing"
       variant="banner"
       class="mx-3 mt-2 shrink-0"
       :status="processingStatus"
@@ -225,39 +234,11 @@ onMounted(() => {
     </div>
 
     <DataIssuesProcessingState
-      v-else-if="isEmpty && isWaitingForProcessing"
+      v-else-if="isEmpty && !healthFailed && isWaitingForProcessing"
       variant="panel"
       :status="processingStatus"
       @process="processNow()"
     />
-
-    <div
-      v-else-if="isEmpty && healthFailed"
-      class="flex flex-col items-center justify-center flex-1 px-6 text-center gap-2"
-      data-testid="data-issues-panel-health-error"
-    >
-      <RuiIcon
-        size="40px"
-        color="error"
-        name="lu-circle-alert"
-      />
-      <div class="text-rui-text text-body-1">
-        {{ t('data_issues.health.error') }}
-      </div>
-      <div
-        v-if="healthError"
-        class="text-rui-text-secondary text-body-2 break-words"
-      >
-        {{ healthError.message }}
-      </div>
-      <RuiButton
-        variant="text"
-        color="primary"
-        @click="startPromise(reloadAll())"
-      >
-        {{ t('common.actions.retry') }}
-      </RuiButton>
-    </div>
 
     <div
       v-else-if="isEmpty && !loadedOnce"
@@ -296,10 +277,10 @@ onMounted(() => {
     >
       <RuiIcon
         size="40px"
-        name="lu-clock"
+        name="lu-inbox"
       />
       <div class="text-body-2">
-        {{ t('data_issues.empty.waiting_processing_title') }}
+        {{ t('data_issues.empty.none') }}
       </div>
     </div>
 

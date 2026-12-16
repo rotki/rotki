@@ -16,6 +16,7 @@ from collections import Counter, defaultdict
 from itertools import starmap
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag
@@ -303,7 +304,9 @@ def get_accounting_health(
     (a bucket stopped), ``mismatch`` (a comparison of a bucket with history disagrees with the
     chain), ``observed_only_mismatch`` (the only disagreements are holdings the account has no
     history of at all), ``unverified`` (some buckets were never compared or can't be),
-    ``healthy``. An unverified bucket is not a healthy one: only ``reconciled`` buckets have
+    ``healthy``. An unfinished cost basis pass also yields ``processing_pending`` unless
+    a blocked or mismatched balance already explains what needs attention.
+    An unverified bucket is not a healthy one: only ``reconciled`` buckets have
     been checked against an observation.
 
     Observed-only holdings are kept apart because they are usually unsolicited airdrops, while
@@ -317,6 +320,11 @@ def get_accounting_health(
     settings = CachedSettings().get_settings()
     with database.conn.read_ctx() as cursor:
         processing_state = get_processing_state(cursor=cursor, database=database)
+        cost_basis_pending = get_unprocessed_from_ts(cursor=cursor, database=database) is not None
+        stalled_reason = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_STALLED_REASON,
+        ) if cost_basis_pending else None
         pending_decoding = _count_pending_decoding(cursor)
         issue_counts: Counter[tuple[str, str]] = Counter({
             (kind, state): count for kind, state, count in cursor.execute(
@@ -369,6 +377,8 @@ def get_accounting_health(
         status = 'mismatch'
     elif mismatch_breakdown['observed_only'] != 0:
         status = 'observed_only_mismatch'
+    elif cost_basis_pending:
+        status = 'processing_pending'
     elif (
         totals.get(BucketStatus.PENDING.value, 0) != 0 or
         totals.get(BucketStatus.NOT_COMPARED.value, 0) != 0 or
@@ -392,6 +402,7 @@ def get_accounting_health(
         },
         'processing': processing_state | {
             'active': processing_active,
+            'cost_basis_stalled_reason': stalled_reason,
             'has_unprocessed_events': report.processing,
             'last_remediation_ts_s': last_remediation,
             'last_current_balance_detection_ts_s': last_detection,

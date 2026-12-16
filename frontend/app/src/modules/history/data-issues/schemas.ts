@@ -262,6 +262,7 @@ export type AccountingHealthStatus = typeof AccountingHealthStatus[keyof typeof 
 /** Freshness of the derived historical balances in `GET /data_issues/diagnostics/health`. */
 const AccountingHealthProcessing = z.object({
   active: z.boolean().optional(),
+  costBasisStalledReason: z.string().nullish(),
   hasUnprocessedEvents: z.boolean(),
   lastProcessingTsS: z.number().nullable(),
   staleFromTsMs: z.number().nullable(),

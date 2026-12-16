@@ -17,6 +17,7 @@ import { useDataIssuesHealthStore } from '@/modules/history/data-issues/use-data
 /** Plain snapshot passed to {@link DataIssuesProcessingState} so views don't forward 8 separate props. */
 export interface DataIssuesProcessingSnapshot {
   readonly active: boolean;
+  readonly costBasisStalledReason?: string;
   readonly failed: boolean;
   readonly failure?: string;
   readonly hasCompletedFirstPass: boolean;
@@ -65,7 +66,7 @@ onSessionEnd('data-issues-health', () => {
 export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
   const { getAccountingHealth } = useDataIssuesApi();
   const healthStore = useDataIssuesHealthStore();
-  const { health, healthError, healthFailed } = storeToRefs(healthStore);
+  const { checkedPass, health: snapshotForPass, healthError, healthFailed } = storeToRefs(healthStore);
   const processingStore = useHistoricalBalanceProcessingStore();
   const {
     historicalBalanceProcessingCompleted,
@@ -83,6 +84,9 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
   const localFailed = shallowRef<boolean>(false);
   const localFailure = shallowRef<string>();
 
+  const health = computed<AccountingHealth | undefined>(() =>
+    !get(healthFailed) && get(checkedPass) === get(historicalBalanceProcessingCompleted) ? get(snapshotForPass) : undefined,
+  );
   const pendingDecodingCount = computed<number>(() => get(health)?.pendingDecoding?.total ?? 0);
 
   const isFeatureDisabled = computed<boolean>(() => {
@@ -114,25 +118,29 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
       || snapshot.processing.lastProcessingTsS === null
       || snapshot.processing.staleFromTsMs !== null
       || snapshot.processing.hasUnprocessedEvents
+      || !!snapshot.processing.costBasisStalledReason
       || get(pendingDecodingCount) > 0;
   });
 
-  const processingHasFailed = computed<boolean>(() => get(localFailed) || get(processingFailed));
+  const processingHasFailed = computed<boolean>(() =>
+    !get(processingNotStarted) && get(triggerState) === 'idle' && (get(localFailed) || get(processingFailed)),
+  );
   const processingFailure = computed<string | undefined>(() => get(localFailure) ?? get(processingError));
 
-  const isHealthCurrent = computed<boolean>(() => {
-    const snapshot = get(health);
-    if (!snapshot || get(healthFailed) || get(isFeatureDisabled) || !snapshot.processing)
-      return false;
-    return !get(isProcessingActive) && !get(isProcessingPending) && !get(processingHasFailed);
-  });
-
   const isWaitingForProcessing = computed<boolean>(() =>
-    !get(isFeatureDisabled) && (get(isProcessingActive) || get(isProcessingPending) || get(processingHasFailed)),
+    !get(isFeatureDisabled) && (
+      get(isProcessingActive) || get(isProcessingPending) || get(processingHasFailed) || get(processingNotStarted)
+    ),
+  );
+
+  const isHealthCurrent = computed<boolean>(() =>
+    get(health)?.status === AccountingHealthStatus.HEALTHY
+    && !get(isFeatureDisabled) && !get(isWaitingForProcessing),
   );
 
   const processingStatus = computed<DataIssuesProcessingSnapshot>(() => ({
     active: get(isProcessingActive),
+    costBasisStalledReason: get(health)?.processing?.costBasisStalledReason ?? undefined,
     failed: get(processingHasFailed),
     failure: get(processingFailure),
     hasCompletedFirstPass: get(hasCompletedFirstPass),
@@ -144,12 +152,13 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
 
   async function fetchAndStore(): Promise<void> {
     const sameSession = captureSession();
+    const pass = get(historicalBalanceProcessingCompleted);
     const result = await getAccountingHealth();
-    if (!sameSession())
+    if (!sameSession() || pass !== get(historicalBalanceProcessingCompleted))
       return;
 
     if (result.ok) {
-      healthStore.setHealth(result.value);
+      healthStore.setHealth(result.value, pass);
       return;
     }
 
@@ -181,7 +190,6 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
   };
 
   async function processNow(): Promise<void> {
-    processingStore.clearHistoricalBalanceProcessingFailure();
     set(localFailed, false);
     set(localFailure, undefined);
     set(processingNotStarted, false);
@@ -233,7 +241,7 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
 
   return {
     hasCompletedFirstPass,
-    health: readonly(health),
+    health,
     healthError: readonly(healthError),
     healthFailed: readonly(healthFailed),
     isHealthCurrent,

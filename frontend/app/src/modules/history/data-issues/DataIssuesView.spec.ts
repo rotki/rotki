@@ -282,6 +282,20 @@ describe('data-issues view empty states', () => {
     state.summaryFailed = false;
   });
 
+  it('should withhold empty counts until the health read settles', async () => {
+    let finish = (): void => {};
+    spies.refreshHealth.mockReturnValueOnce(new Promise<void>((resolve) => {
+      finish = resolve;
+    }));
+    const wrapper = await createWrapper();
+    expect(wrapper.find('[data-testid=data-issues-checking]').exists()).toBe(true);
+    expect(wrapper.findComponent(DataIssueSummaryBar).exists()).toBe(false);
+    expect(wrapper.findComponent(DataIssuesTable).exists()).toBe(false);
+    finish();
+    await flushPromises();
+    expect(wrapper.findComponent(NoDataScreen).exists()).toBe(true);
+  });
+
   it('should show the table, not the all-clear screen, when counting the issues failed', async () => {
     state.baselineTotal = 0;
     state.summaryFailed = true;
@@ -414,6 +428,17 @@ describe('data-issues view empty states', () => {
     expect(strip.exists()).toBe(true);
     expect(strip.text()).toContain('data_issues.health.error');
     expect(wrapper.findComponent(DataIssueSummaryBar).props('ready')).toBe(false);
+  });
+
+  it('should preserve loaded rows when counting issues fails during processing', async () => {
+    state.rows = [createIssue(1, IssueState.OPEN)];
+    state.summaryFailed = true;
+    state.isHealthCurrent = false;
+    state.isWaitingForProcessing = true;
+    const wrapper = await createWrapper();
+
+    expect(wrapper.getComponent(DataIssuesTable).props('rows')).toEqual(state.rows);
+    expect(wrapper.getComponent(DataIssuesProcessingState).props('variant')).toBe('banner');
   });
 
   it('should keep existing issues visible with an inline banner during later refreshes and prevent summary all-clear', async () => {

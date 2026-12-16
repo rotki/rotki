@@ -66,6 +66,7 @@ from rotkehlchen.externalapis.hyperliquid import HyperliquidAPI
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import MANUAL_PRICE_CHANGES_RETENTION_MS, GlobalDBHandler
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.diagnostics import get_accounting_health
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
@@ -2472,6 +2473,12 @@ def test_rate_limit_persists_stalled_info_and_clears_on_wipe(
             'since': stalled_since,
             'retry_at': stalled_since + COST_BASIS_RATE_LIMIT_RETRY,
         }
+
+    # A completed balance pass must not mask the interrupted cost basis pass.
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    health = get_accounting_health(database)
+    assert health['status'] == 'processing_pending'
+    assert health['processing']['cost_basis_stalled_reason'] == FailureCause.RATE_LIMITED.value
 
     # Wiping cost basis clears both persisted stall keys.
     with database.user_write() as write_cursor:

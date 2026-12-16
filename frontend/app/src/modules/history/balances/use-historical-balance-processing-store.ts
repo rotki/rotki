@@ -26,8 +26,7 @@ export const useHistoricalBalanceProcessingStore = defineStore('history/historic
 
   function notifyHistoricalBalanceProcessingStarted(): void {
     set(processingRunning, true);
-    set(processingFailed, false);
-    set(processingError, undefined);
+    clearHistoricalBalanceProcessingFailure();
   }
 
   function notifyHistoricalBalanceProcessingCompleted(): void {
@@ -77,7 +76,6 @@ export const useHistoricalBalanceProcessingStore = defineStore('history/historic
   }
 
   return {
-    clearHistoricalBalanceProcessingFailure,
     currentBalanceDetectionCompleted,
     historicalBalanceProcessingCompleted,
     historicalBalanceProcessingFailed,

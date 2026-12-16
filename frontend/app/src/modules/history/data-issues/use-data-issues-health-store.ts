@@ -10,11 +10,13 @@ import { ref } from 'vue';
  */
 export const useDataIssuesHealthStore = defineStore('history/data-issues-health', () => {
   const health = ref<AccountingHealth>();
+  const checkedPass = ref<number>();
   /** The last health check failed, so a zero-issue list cannot affirm accounting health. */
   const healthFailed = ref<boolean>(false);
   const healthError = ref<DataIssueError>();
 
-  function setHealth(snapshot: AccountingHealth): void {
+  function setHealth(snapshot: AccountingHealth, pass: number): void {
+    set(checkedPass, pass);
     set(health, snapshot);
     set(healthFailed, false);
     set(healthError, undefined);
@@ -26,6 +28,7 @@ export const useDataIssuesHealthStore = defineStore('history/data-issues-health'
   }
 
   return {
+    checkedPass,
     health,
     healthError,
     healthFailed,

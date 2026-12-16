@@ -64,6 +64,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
     LOCATION_OPTIMISM,
 )
+from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.historical_balances import (
     Bucket,
     BucketEffectRule,
@@ -1633,6 +1634,11 @@ def test_accounting_health_reports_active_processing(database: DBHandler) -> Non
     assert before['processing']['last_processing_ts_s'] is None
 
     process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+
+    pending = get_accounting_health(database)
+    assert pending['status'] == 'processing_pending'
+    assert pending['processing']['has_unprocessed_events'] is False
+    process_cost_basis(database=database, msg_aggregator=database.msg_aggregator)
 
     idle = get_accounting_health(database, processing_active=False)
     assert idle['status'] == 'healthy'

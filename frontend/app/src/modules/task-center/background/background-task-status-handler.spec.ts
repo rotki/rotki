@@ -19,7 +19,7 @@ function makeMessage(overrides: Partial<BackgroundTaskStatusData>): BackgroundTa
     name: 'Process historical balances',
     startedAt: 1710000000,
     status: BackgroundTaskStatus.STARTED,
-    subject: {},
+    subject: { operation: 'processing' },
     ...overrides,
   };
 }
@@ -57,6 +57,21 @@ describe('createBackgroundTaskStatusHandler', () => {
     await handler.handle(makeMessage({ status: BackgroundTaskStatus.CANCELLED }));
     expect(get(store.processingRunning)).toBe(false);
     expect(get(store.processingFailed)).toBe(false);
+  });
+
+  it.each(['Detect current balance mismatches', 'Auto-remediate data issues'])('should keep %s separate from balance processing', async (name) => {
+    const handler = createBackgroundTaskStatusHandler();
+    const store = useHistoricalBalanceProcessingStore();
+    store.notifyHistoricalBalanceProcessingFailed('processing error');
+    await handler.handle(makeMessage({ name, subject: {} }));
+    expect(get(store.processingRunning)).toBe(false);
+    expect(get(store.processingError)).toBe('processing error');
+
+    store.notifyHistoricalBalanceProcessingStarted();
+    await handler.handle(makeMessage({ error: 'unrelated', name, status: BackgroundTaskStatus.FAILED, subject: {} }));
+    expect(get(store.processingRunning)).toBe(true);
+    expect(get(store.processingFailed)).toBe(false);
+    expect(onStatus).toHaveBeenCalledTimes(2);
   });
 
   it('should ignore unrelated background task kinds for historical balance processing state', async () => {
