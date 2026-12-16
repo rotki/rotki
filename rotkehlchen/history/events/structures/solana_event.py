@@ -5,6 +5,7 @@ from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.history.events.structures.auto_notes import (
     OUTGOING_TRANSFER_TYPES,
+    SOLANA_FAILED_FEE_TEMPLATE,
     SOLANA_FEE_TEMPLATE,
     SOLANA_TRANSFER_TEMPLATE,
     TRANSFER_VERBS,
@@ -96,12 +97,11 @@ class SolanaEvent(OnchainEvent[Signature, SolanaAddress]):  # hash in superclass
     def auto_notes(self) -> str | None:
         """Notes of the events every Solana transaction produces before protocol specific
         decoding: the transaction fee and plain transfers."""
-        if (
-            self.counterparty == CPT_GAS and
-            self.event_type == HistoryEventType.SPEND and
-            self.event_subtype == HistoryEventSubType.FEE
-        ):
-            return SOLANA_FEE_TEMPLATE.format(amount=self.amount, symbol=self.asset.symbol_or_name())  # noqa: E501
+        if self.counterparty == CPT_GAS and self.event_subtype == HistoryEventSubType.FEE:
+            if self.event_type == HistoryEventType.SPEND:
+                return SOLANA_FEE_TEMPLATE.format(amount=self.amount, symbol=self.asset.symbol_or_name())  # noqa: E501
+            if self.event_type == HistoryEventType.FAIL:
+                return SOLANA_FAILED_FEE_TEMPLATE.format(amount=self.amount, symbol=self.asset.symbol_or_name())  # noqa: E501
 
         if is_plain_transfer(self.event_type, self.event_subtype, self.counterparty):
             if (counterparty_or_address := self.counterparty or self.address) is not None:

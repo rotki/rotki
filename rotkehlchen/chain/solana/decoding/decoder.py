@@ -295,7 +295,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
         return self.base.make_event_next_index(  # notes are generated, see SolanaEvent.auto_notes
             tx_ref=transaction.signature,
             timestamp=transaction.block_time,
-            event_type=HistoryEventType.SPEND,
+            event_type=HistoryEventType.SPEND if transaction.success else HistoryEventType.FAIL,
             event_subtype=HistoryEventSubType.FEE,
             asset=A_SOL,
             amount=lamports_to_sol(transaction.fee),
@@ -706,6 +706,17 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
 
         self.base.reset_sequence_counter(tx_data=transaction)
         self.base.event_instructions.clear()
+        if not transaction.success:
+            fee_event = self._maybe_decode_fee_event(transaction=transaction)
+            events = [fee_event] if fee_event is not None else []
+            self._write_new_tx_events_to_the_db(
+                events=events,
+                action_id=str(transaction.signature),
+                db_id=tx_id,
+                write_buffer=write_buffer,
+            )
+            return events, False, None
+
         events, transfer_events, undecoded_instructions, ata_data = self._decode_basic_events(
             transaction=transaction,
         )
