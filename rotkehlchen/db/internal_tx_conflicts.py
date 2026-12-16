@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING, Final
 
+from rotkehlchen.db.cache import invalidate_deleted_event_caches
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, TX_DECODED, HistoryMappingState
 from rotkehlchen.db.filtering import INTERNAL_TX_CONFLICTS_JOIN
 from rotkehlchen.locations.chains import (
@@ -169,14 +170,18 @@ def clean_internal_tx_conflict(
     """
     clean_internal_tx_rows(write_cursor, tx_hash, chain_id)
 
-    write_cursor.execute(
-        'DELETE FROM history_events WHERE identifier IN ('
-        'SELECT h.identifier FROM history_events h '
-        'INNER JOIN chain_events_info c ON h.identifier = c.identifier '
-        'WHERE c.tx_ref = ? AND h.location = ?'
-        ')',
-        (tx_hash, location_from_chain_id(chain_id)),
-    )
+    deleted_timestamps = [
+        row[0] for row in write_cursor.execute(
+            'DELETE FROM history_events WHERE identifier IN ('
+            'SELECT h.identifier FROM history_events h '
+            'INNER JOIN chain_events_info c ON h.identifier = c.identifier '
+            'WHERE c.tx_ref = ? AND h.location = ?'
+            ') RETURNING timestamp',
+            (tx_hash, location_from_chain_id(chain_id)),
+        )
+    ]
+    if len(deleted_timestamps) != 0:
+        invalidate_deleted_event_caches(write_cursor=write_cursor, from_ts=min(deleted_timestamps))
 
     write_cursor.execute(
         'DELETE FROM evm_tx_mappings WHERE tx_id IN ('

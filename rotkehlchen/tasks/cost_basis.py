@@ -80,7 +80,7 @@ from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
-from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
@@ -129,10 +129,12 @@ from rotkehlchen.tasks.events import (
 from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
     Bucket,
+    StaleHistoryError,
     _get_wallet_protocol,
     get_single_exchange_labels,
     process_historical_balances,
     resolve_bucket_asset_ids,
+    write_event_rows,
 )
 from rotkehlchen.types import (
     CHAINID_TO_SUPPORTED_BLOCKCHAIN,
@@ -1864,7 +1866,8 @@ def _write_rows(
                 (DBCacheStatic.COST_BASIS_COLLECTIONS_REVISION.value, collections_revision),
             )
 
-    write_cursor.executemany(
+    write_event_rows(
+        write_cursor,
         'INSERT OR REPLACE INTO event_cost_basis(event_identifier, location, location_label, '
         'protocol, asset, timestamp, sequence_index, direction, lot_created_id, basis_per_unit, '
         'basis_source, lots_consumed_json, proceeds, realized_pnl, taxfree_pnl, basis_removed, '
@@ -2668,6 +2671,23 @@ def _finalize_processing(
         )
 
 
+def _abort_stale_pass(database: DBHandler, from_ts: TimestampMS | None) -> None:
+    """Discard progress and retry the entire affected range, including any committed batches."""
+    log.info('History changed during cost basis processing, retrying from %s', from_ts or 0)
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?, ?, ?)',
+            (
+                DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS.value,
+                DBCacheStatic.COST_BASIS_PASS_MODIFICATION_TS.value,
+                DBCacheStatic.LAST_COST_BASIS_FAILURE_TS.value,
+                DBCacheStatic.COST_BASIS_STALLED_REASON.value,
+                DBCacheStatic.COST_BASIS_STALLED_SINCE.value,
+            ),
+        )
+        invalidate_deleted_event_caches(write_cursor=write_cursor, from_ts=from_ts or 0)
+
+
 def _record_failure(
         database: DBHandler,
         cost_basis_pass: _CostBasisPass,
@@ -2744,9 +2764,8 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
     that only redoes a part starts from the last checkpoint of the lots before that part, so
     it reads and replays only the events after the checkpoint.
 
-    Returns True once the pass ran to completion, and False if it stopped because the price
-    oracles are rate limited or failed transiently. In that case the stale marker is kept and the
-    next pass redoes the same range, by then with the prices that were found cached. The
+    Returns True on completion, or False after a concurrent deletion or transient price
+    failure. The stale marker is kept so the next pass redoes the affected range. The
     ``skip_if_running`` decorator returns None instead when another pass is running.
     """
     collections_revision = get_global_collections_revision()
@@ -3207,6 +3226,10 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             serialized_single_exchange_labels=serialized_single_exchange_labels,
         )
         record_failure = False
+    except StaleHistoryError:
+        _abort_stale_pass(database, from_ts)
+        record_failure = False
+        return False
     except TaskCancelledError:
         record_failure = False  # what the pass committed is resumed as it is
         raise
@@ -3268,6 +3291,9 @@ def process_balances_and_cost_basis(
         )) is None:
             ran = False
             return None
+
+        if not processed:
+            return False
 
         process_cost_basis(
             database=database,

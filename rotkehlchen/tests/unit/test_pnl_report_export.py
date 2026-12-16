@@ -1681,9 +1681,14 @@ def test_year_end_subsecond_timestamps_included_in_period_and_excluded_from_next
     assert summary_2025['export_counts']['pnl_events'] == 1
     assert summary_2025['totals']['total_pnl'] == '2000'
 
-    # When the origin acquisition event is unavailable, fall back to the lot's stored seconds
+    # When the origin acquisition event is unavailable, fall back to the lot's stored seconds.
+    # Clear the stale marker written by the delete trigger so the fallback path can be exported.
     with database.user_write() as write_cursor:
         write_cursor.execute('DELETE FROM history_events WHERE identifier = ?', (id_buy,))
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        )
     parsed_fallback = _export_and_parse(
         database,
         tmp_path / '2024_fallback',

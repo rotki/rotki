@@ -65,6 +65,7 @@ from rotkehlchen.db.cache import (
     SignatureArgType,
     bump_cost_basis_match_cache_version,
     mark_stale_from_ts,
+    track_history_event_deletions,
 )
 from rotkehlchen.db.connections import DBConnections
 from rotkehlchen.db.constants import (
@@ -475,6 +476,9 @@ class DBHandler:
         # run checks on the database
         self.conn.schema_sanity_check()
         self._check_settings()
+        if is_accounting_update_enabled():
+            with self.conn.write_ctx() as write_cursor:
+                track_history_event_deletions(write_cursor)
 
         # This logic executes only for the transient db
         self._connect(conn_attribute='conn_transient')

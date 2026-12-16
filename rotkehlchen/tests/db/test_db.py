@@ -397,6 +397,8 @@ def test_export_unencrypted_failure_detaches_export_db(
     would keep the file open and make every later export fail"""
     data = DataHandler(data_dir, MessagesAggregator(), sql_vm_instructions_cb)
     data.unlock(username, '123', create_new=True, resume_from_backup=False)
+    with data.db.conn.cursor() as cursor:
+        attached_before = cursor.execute('PRAGMA database_list').fetchall()
     with tempfile.NamedTemporaryFile(suffix='.db', delete_on_close=False) as tempdbfile:
         # a table the export also creates makes sqlcipher_export fail midway
         with closing(sqlite3.connect(tempdbfile.name)) as conn:
@@ -407,7 +409,7 @@ def test_export_unencrypted_failure_detaches_export_db(
 
     # not read_ctx(), which may read on a pooled connection instead of the one exporting
     with data.db.conn.cursor() as cursor:
-        assert [row[1] for row in cursor.execute('PRAGMA database_list')] == ['main']
+        assert cursor.execute('PRAGMA database_list').fetchall() == attached_before
 
     with tempfile.NamedTemporaryFile(suffix='.db', delete_on_close=False) as tempdbfile:
         assert plaintext_db_integrity_check(data.db.export_unencrypted(tempdbfile)) == (True, None)

@@ -300,6 +300,39 @@ class DBCacheDynamic(Enum):
         return self.value[1]
 
 
+_KEEP_EARLIEST_TS: Final = (
+    'ON CONFLICT(name) DO UPDATE SET value = excluded.value '
+    'WHERE CAST(key_value_cache.value AS INTEGER) > CAST(excluded.value AS INTEGER)'
+)
+_ADVANCE_VERSION: Final = (
+    'ON CONFLICT(name) DO UPDATE SET value = CAST('
+    'MAX(CAST(key_value_cache.value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)) AS TEXT)'
+)
+
+
+def track_history_event_deletions(write_cursor: DBCursor) -> None:
+    """Invalidate accounting in the deleting transaction, even for direct SQL and reused IDs.
+
+    All user DB writes share one connection. A temporary trigger on that writer covers
+    committed batches and incremental opening balances without rescanning past events before
+    each profit adjustment. The regular deletion helper also accounts for linked events.
+    """
+    now_ms = "CAST(unixepoch('subsec') * 1000 AS INTEGER)"
+    write_cursor.execute(
+        'CREATE TEMP TRIGGER IF NOT EXISTS track_history_event_deletions '
+        'AFTER DELETE ON main.history_events BEGIN '
+        'INSERT INTO key_value_cache(name, value) VALUES '
+        f"('{DBCacheStatic.STALE_BALANCES_FROM_TS.value}', OLD.timestamp), "
+        f"('{DBCacheStatic.STALE_COST_BASIS_FROM_TS.value}', OLD.timestamp) "
+        f'{_KEEP_EARLIEST_TS}; '
+        'INSERT INTO key_value_cache(name, value) VALUES '
+        f"('{DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value}', {now_ms}), "
+        f"('{DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS.value}', {now_ms}), "
+        f"('{DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION.value}', {now_ms}) "
+        f'{_ADVANCE_VERSION}; END',
+    )
+
+
 def mark_stale_from_ts(
         write_cursor: DBCursor,
         from_ts: int,
@@ -325,17 +358,12 @@ def mark_stale_from_ts(
 
     from_ts_str = str(from_ts)
     write_cursor.executemany(
-        'INSERT INTO key_value_cache(name, value) VALUES (?, ?) '
-        'ON CONFLICT(name) DO UPDATE SET value = excluded.value '
-        'WHERE CAST(key_value_cache.value AS INTEGER) > CAST(excluded.value AS INTEGER)',
+        f'INSERT INTO key_value_cache(name, value) VALUES (?, ?) {_KEEP_EARLIEST_TS}',
         [(key, from_ts_str) for key in from_ts_keys],
     )
     now_str = str(ts_now_in_ms())
     write_cursor.executemany(
-        'INSERT INTO key_value_cache(name, value) VALUES (?, ?) '
-        'ON CONFLICT(name) DO UPDATE SET value = CAST('
-        'MAX(CAST(key_value_cache.value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)) '
-        'AS TEXT)',
+        f'INSERT INTO key_value_cache(name, value) VALUES (?, ?) {_ADVANCE_VERSION}',
         [(key, now_str) for key in mod_ts_keys],
     )
 
@@ -344,9 +372,12 @@ def bump_cost_basis_match_cache_version(write_cursor: DBCursor) -> None:
     """Monotonically advance the cached asset-movement-match invalidation marker."""
     now_str = str(ts_now_in_ms())
     write_cursor.execute(
-        'INSERT INTO key_value_cache(name, value) VALUES (?, ?) '
-        'ON CONFLICT(name) DO UPDATE SET value = CAST('
-        'MAX(CAST(key_value_cache.value AS INTEGER) + 1, CAST(excluded.value AS INTEGER)) '
-        'AS TEXT)',
+        f'INSERT INTO key_value_cache(name, value) VALUES (?, ?) {_ADVANCE_VERSION}',
         (DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION.value, now_str),
     )
+
+
+def invalidate_deleted_event_caches(write_cursor: DBCursor, from_ts: int) -> None:
+    """A raw deletion can invalidate both passes and any matches involving the deleted events."""
+    mark_stale_from_ts(write_cursor=write_cursor, from_ts=from_ts)
+    bump_cost_basis_match_cache_version(write_cursor)

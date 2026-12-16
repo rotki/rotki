@@ -180,6 +180,8 @@ def _init_db_with_target_version(
         stack.enter_context(target_patch(target_version=target_version))
         stack.enter_context(mock_db_schema_sanity_check())
         stack.enter_context(no_tables_created_after_init)
+        if target_version < 41:  # the deletion trigger needs history_events and key_value_cache
+            stack.enter_context(patch('rotkehlchen.db.dbhandler.track_history_event_deletions'))
         if target_version <= 50:
             stack.enter_context(mock_dbhandler_update_owned_assets())
         if target_version < 53:
