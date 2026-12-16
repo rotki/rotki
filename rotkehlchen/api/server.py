@@ -12,7 +12,7 @@ from flask import Blueprint, Flask, Response, abort, g, jsonify, request
 from flask.views import MethodView
 from flask_cors import CORS
 from webargs.flaskparser import parser
-from werkzeug.exceptions import NotFound
+from werkzeug.exceptions import BadRequest, NotFound
 
 from rotkehlchen.api.asgi import create_asgi_app
 from rotkehlchen.api.request_guards import host_is_loopback, origin_is_allowed
@@ -726,14 +726,21 @@ class APIServer:
                 if cookie_is_active:
                     g.rotki_session_exp = claims.exp
 
-        if log.isEnabledFor(logging.DEBUG):
+        # Some endpoints interpret an absent body as a request to delete all entries.
+        # Reject malformed JSON before dispatch, regardless of the logging level.
+        try:
+            json_data = request.get_json() if request.is_json else None
+        except BadRequest:
+            return api_response(wrap_in_fail_result('Invalid JSON body'), HTTPStatus.BAD_REQUEST)
+
+        if __debug__ and log.isEnabledFor(logging.DEBUG):
             log.debug(
                 'start rotki api',
                 method=request.method,
                 path=request.path,
                 view_args=request.view_args,
                 query_string=request.query_string,
-                json_data=request.json if request.is_json else None,
+                json_data=json_data,
             )
         return None
 
@@ -804,7 +811,7 @@ class APIServer:
         # In packaged builds the backend runs at CRITICAL, and even in DEBUG mode
         # avoid parsing/copying/repr()-formatting JSON payloads that cannot contain
         # any redacted key.
-        if log.isEnabledFor(logging.DEBUG):
+        if __debug__ and log.isEnabledFor(logging.DEBUG):
             if not log_result:
                 logged_result: Any = 'redacted'
             elif not response.is_json or response.direct_passthrough:

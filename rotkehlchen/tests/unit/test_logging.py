@@ -1,11 +1,47 @@
 import logging
+from http import HTTPStatus
+from unittest.mock import MagicMock
 
 import pytest
 
+from rotkehlchen.api.server import APIServer
 from rotkehlchen.chain.evm.types import NodeName
 from rotkehlchen.logging import REDACTED_JSON_KEY_RE, RotkehlchenLogsAdapter, redact_sensitive
-from rotkehlchen.types import SupportedBlockchain
+from rotkehlchen.types import ExchangePurgeType, SupportedBlockchain
 from rotkehlchen.utils.redaction import redact_url
+
+
+@pytest.mark.parametrize('level', [logging.DEBUG, logging.INFO])
+def test_api_json_validation_independent_of_logging(
+        caplog: pytest.LogCaptureFixture,
+        level: int,
+) -> None:
+    """Invalid JSON must not turn a scoped deletion into a request to delete everything."""
+    caplog.set_level(level, logger='rotkehlchen.api.server')
+    rest_api = MagicMock(session_key=None)
+    rest_api.session_usage.return_value.__enter__.return_value = True
+    rest_api.clear_icons_cache.return_value = rest_api.purge_exchange_data.return_value = {
+        'result': True, 'message': '',
+    }
+    client = APIServer(rest_api=rest_api, ws_notifier=MagicMock()).flask_app.test_client()
+
+    response = client.post(
+        '/api/1/cache/icons/clear', data='{"entries":["ETH"', content_type='application/json',
+    )
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json == {'result': None, 'message': 'Invalid JSON body'}
+    rest_api.clear_icons_cache.assert_not_called()
+
+    response = client.delete('/api/1/exchanges/data', content_type='application/json')
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json == {'result': None, 'message': 'Invalid JSON body'}
+    rest_api.purge_exchange_data.assert_not_called()
+
+    # A bodyless request without a JSON content type is a valid explicit purge.
+    assert client.delete('/api/1/exchanges/data').status_code == HTTPStatus.OK
+    rest_api.purge_exchange_data.assert_called_once_with(
+        location=None, data_type=ExchangePurgeType.ALL,
+    )
 
 
 def test_sensitive_key_redaction(caplog: pytest.LogCaptureFixture) -> None:

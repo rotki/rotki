@@ -1396,10 +1396,14 @@ def test_api_debug_log_redacts_secrets(
         api_url_for(rotkehlchen_api_server, 'externalservicesresource'),
     ))['cryptocompare'] == {'api_key': service_key}
 
-    assert "json_data={'premium_api_key': '[REDACTED]', 'premium_api_secret': '[REDACTED]'}" in caplog.text  # noqa: E501
-    assert "'current_password': '[REDACTED]'" in caplog.text
-    assert "'new_password': '[REDACTED]'" in caplog.text
-    assert "'services': [{'name': 'cryptocompare', 'api_key': '[REDACTED]'}]" in caplog.text
-    assert "'cryptocompare': {'api_key': '[REDACTED]'}" in caplog.text
+    if __debug__:
+        assert "json_data={'premium_api_key': '[REDACTED]', 'premium_api_secret': '[REDACTED]'}" in caplog.text  # noqa: E501
+        assert "'current_password': '[REDACTED]'" in caplog.text
+        assert "'new_password': '[REDACTED]'" in caplog.text
+        assert "'services': [{'name': 'cryptocompare', 'api_key': '[REDACTED]'}]" in caplog.text
+        assert "'cryptocompare': {'api_key': '[REDACTED]'}" in caplog.text
+    else:
+        assert 'start rotki api' not in caplog.text
+        assert 'end rotki api' not in caplog.text
     for secret in secrets:
         assert secret not in caplog.text
