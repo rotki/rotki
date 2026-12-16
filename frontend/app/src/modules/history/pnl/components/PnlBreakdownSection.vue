@@ -16,6 +16,7 @@ import { get, set } from '@vueuse/shared';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { NO_COLLECTION_RESOLVE, useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { useLocations } from '@/modules/core/common/use-locations';
@@ -59,6 +60,7 @@ const LABEL_COL_PADDING = 'px-2.5 2xl:px-4';
 const DATA_COL_PADDING = 'px-2 2xl:px-3';
 
 const { locale, t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 const { getAssetInfo } = useAssetInfoRetrieval();
 const { getLocationData } = useLocations();
 
@@ -94,7 +96,7 @@ const displayedRows = computed<readonly DisplayBreakdownRow[]>(() => {
   }));
 });
 
-const showInspectColumn = computed<boolean>(() => get(activeTab) !== PnlBreakdownTab.CATEGORY);
+const hasRowLinks = computed<boolean>(() => get(activeTab) !== PnlBreakdownTab.CATEGORY);
 
 const isPaginated = computed<boolean>(() => get(displayedRows).length > BREAKDOWN_PAGINATION_THRESHOLD);
 
@@ -117,45 +119,31 @@ const tabSelectOptions = computed<TabSelectOption[]>(() =>
     tab: entry.tab,
   })));
 
-const cols = computed<DataTableColumn<DisplayBreakdownRow>[]>(() => {
-  const base: DataTableColumn<DisplayBreakdownRow>[] = [
-    {
-      cellClass: LABEL_COL_PADDING,
-      class: `${LABEL_COL_PADDING} min-w-36`,
-      key: 'sortLabel',
-      label: t(get(activeTabConfig).columnLabelKey),
-      sortable: true,
-    },
-    {
-      align: 'end',
-      cellClass: `${DATA_COL_PADDING} whitespace-nowrap`,
-      class: DATA_COL_PADDING,
-      key: 'numEvents',
-      label: t('common.events'),
-      sortable: true,
-    },
-    ...MONEY_COLUMNS.map<DataTableColumn<DisplayBreakdownRow>>(column => ({
-      align: 'end',
-      cellClass: `${DATA_COL_PADDING} whitespace-nowrap`,
-      class: DATA_COL_PADDING,
-      key: column.rowKey,
-      label: t(column.labelKey),
-      sortable: true,
-    })),
-  ];
-
-  if (get(showInspectColumn)) {
-    base.push({
-      align: 'end',
-      cellClass: `${DATA_COL_PADDING} whitespace-nowrap w-px`,
-      class: `${DATA_COL_PADDING} w-px`,
-      key: 'inspect',
-      label: t('history.pnl.breakdown.columns.inspect'),
-    });
-  }
-
-  return base;
-});
+const cols = computed<DataTableColumn<DisplayBreakdownRow>[]>(() => [
+  {
+    cellClass: LABEL_COL_PADDING,
+    class: `${LABEL_COL_PADDING} min-w-36`,
+    key: 'sortLabel',
+    label: t(get(activeTabConfig).columnLabelKey),
+    sortable: true,
+  },
+  {
+    align: 'end',
+    cellClass: `${DATA_COL_PADDING} whitespace-nowrap`,
+    class: DATA_COL_PADDING,
+    key: 'numEvents',
+    label: t('common.events'),
+    sortable: true,
+  },
+  ...MONEY_COLUMNS.map<DataTableColumn<DisplayBreakdownRow>>(column => ({
+    align: 'end',
+    cellClass: `${DATA_COL_PADDING} whitespace-nowrap`,
+    class: DATA_COL_PADDING,
+    key: column.rowKey,
+    label: t(column.labelKey),
+    sortable: true,
+  })),
+]);
 
 function categoryTitle(key: string): string {
   return isPnlEventCategory(key) ? t(CATEGORY_META[key].titleKey) : toHumanReadable(key, 'sentence');
@@ -176,6 +164,13 @@ function resolveSortLabel(rowKey: string): string {
     case PnlBreakdownTab.MONTH:
       return rowKey;
   }
+}
+
+function inspectLabel(row: DisplayBreakdownRow): string {
+  return t('history.pnl.breakdown.inspect_row_events', {
+    count: formatCount(row.numEvents),
+    label: get(activeTab) === PnlBreakdownTab.MONTH ? monthLabel(row.key) : row.sortLabel,
+  }, row.numEvents);
 }
 
 function inspectRoute(rowKey: string): RouteLocationRaw {
@@ -239,7 +234,7 @@ watch(() => breakdowns, resetPaginationPage);
               class="text-xs text-rui-text-secondary tabular-nums whitespace-nowrap"
               data-testid="pnl-breakdown-search-count"
             >
-              {{ t('history.pnl.breakdown.showing_count', { shown: displayedRows.length, total: activeRows.length }) }}
+              {{ t('history.pnl.breakdown.showing_count', { shown: formatCount(displayedRows.length), total: formatCount(activeRows.length) }) }}
             </span>
             <TableSearchField
               v-if="activeTab === PnlBreakdownTab.ASSET"
@@ -254,7 +249,7 @@ watch(() => breakdowns, resetPaginationPage);
                 text-attr="label"
                 dense
                 details="hidden"
-                :aria-label="t('history.pnl.breakdown.title')"
+                :label="t('history.pnl.breakdown.group_by')"
                 data-testid="pnl-breakdown-tab-select"
               />
             </div>
@@ -279,7 +274,10 @@ watch(() => breakdowns, resetPaginationPage);
         </div>
       </template>
       <template #item.sortLabel="{ row }">
-        <div class="flex flex-wrap items-center gap-2 min-w-0 py-0.5">
+        <div
+          class="flex flex-wrap items-center gap-2 min-w-0 py-0.5"
+          :class="{ 'max-w-38 2xl:max-w-none': activeTab === PnlBreakdownTab.ASSET }"
+        >
           <div
             v-if="activeTab === PnlBreakdownTab.CATEGORY"
             class="flex flex-col min-w-0"
@@ -298,6 +296,7 @@ watch(() => breakdowns, resetPaginationPage);
           <AssetDetails
             v-else-if="activeTab === PnlBreakdownTab.ASSET"
             :asset="row.key"
+            class="min-w-0 max-w-full"
           />
 
           <LocationIcon
@@ -331,14 +330,28 @@ watch(() => breakdowns, resetPaginationPage);
             class="shrink-0"
             data-testid="pnl-breakdown-unpriced-chip"
           >
-            {{ t('history.pnl.kpi.unpriced_count', { count: row.numUnpricedEvents }) }}
+            {{ t('history.pnl.kpi.unpriced_count', { count: formatCount(row.numUnpricedEvents) }) }}
           </RuiChip>
         </div>
       </template>
 
       <template #item.numEvents="{ row }">
-        <span class="tabular-nums text-rui-text">
-          {{ row.numEvents }}
+        <PnlActionLink
+          v-if="hasRowLinks"
+          :to="inspectRoute(row.key)"
+          :disabled="disabled"
+          size="sm"
+          class="tabular-nums"
+          :aria-label="inspectLabel(row)"
+          data-testid="pnl-breakdown-inspect-link"
+        >
+          {{ formatCount(row.numEvents) }}
+        </PnlActionLink>
+        <span
+          v-else
+          class="tabular-nums text-rui-text"
+        >
+          {{ formatCount(row.numEvents) }}
         </span>
       </template>
 
@@ -354,16 +367,6 @@ watch(() => breakdowns, resetPaginationPage);
           class="tabular-nums"
           :class="{ 'font-medium': column.bold }"
         />
-      </template>
-
-      <template #item.inspect="{ row }">
-        <PnlActionLink
-          :to="inspectRoute(row.key)"
-          :disabled="disabled"
-          data-testid="pnl-breakdown-inspect-link"
-        >
-          {{ t('common.events') }}
-        </PnlActionLink>
       </template>
 
       <template #no-data>
@@ -395,7 +398,19 @@ watch(() => breakdowns, resetPaginationPage);
             :class="DATA_COL_PADDING"
             data-testid="pnl-breakdown-total-events"
           >
-            {{ totals.numEvents }}
+            <PnlActionLink
+              v-if="hasRowLinks"
+              :to="periodEventsRoute"
+              :disabled="disabled"
+              size="sm"
+              :aria-label="t('history.pnl.breakdown.inspect_all_events')"
+              data-testid="pnl-breakdown-total-link"
+            >
+              {{ formatCount(totals.numEvents) }}
+            </PnlActionLink>
+            <template v-else>
+              {{ formatCount(totals.numEvents) }}
+            </template>
           </td>
           <td
             v-for="column in MONEY_COLUMNS"
@@ -412,10 +427,6 @@ watch(() => breakdowns, resetPaginationPage);
               :class="{ 'font-medium': column.bold }"
             />
           </td>
-          <td
-            v-if="showInspectColumn"
-            :class="DATA_COL_PADDING"
-          />
         </tr>
       </template>
     </RuiDataTable>

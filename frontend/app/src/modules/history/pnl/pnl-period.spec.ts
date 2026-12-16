@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ALL_TIME_YEAR,
+  buildPeriodSlug,
   CUSTOM_YEAR,
   CustomRangeError,
   formatUtcDate,
@@ -19,11 +20,21 @@ import {
 } from '@/modules/history/pnl/pnl-period';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 
+describe('buildPeriodSlug', () => {
+  it('should name full years, partial and open-ended periods like the backend does', () => {
+    expect(buildPeriodSlug({})).toBe('all_time');
+    expect(buildPeriodSlug(getQuarterUtcBounds(2025, Quarter.ALL))).toBe('2025');
+    expect(buildPeriodSlug(getQuarterUtcBounds(2025, Quarter.Q3))).toBe('20250701_to_20250930');
+    expect(buildPeriodSlug({ fromTimestamp: 1736467200 })).toBe('from_20250110');
+    expect(buildPeriodSlug({ toTimestamp: 1750377600 })).toBe('until_20250620');
+  });
+});
+
 describe('pnl period helpers', () => {
   it('should split recent five years and older years back to 2009 in UTC', () => {
     const now = new Date('2025-06-15T12:00:00Z');
-    expect(getRecentYears(now)).toEqual(['2025', '2024', '2023', '2022', '2021']);
-    expect(getOlderYears(now)).toEqual(Array.from({ length: 12 }, (_, i) => String(2020 - i)));
+    expect(getRecentYears(now)).toEqual(['2025', '2024', '2023', '2022']);
+    expect(getOlderYears(now)).toEqual(Array.from({ length: 13 }, (_, i) => String(2021 - i)));
   });
 
   it('should compute exact inclusive UTC bounds for full years and leap-year Q1', () => {

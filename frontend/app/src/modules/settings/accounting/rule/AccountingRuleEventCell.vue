@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import HistoryEventTypeCombination from '@/modules/history/events/HistoryEventTypeCombination.vue';
 import { useHistoryEventMappings } from '@/modules/history/events/mapping/use-history-event-mappings';
 
@@ -11,6 +12,9 @@ const { eventType, eventSubtype } = defineProps<{
 const { getEventTypeData, getHistoryEventSubTypeName, getHistoryEventTypeName } = useHistoryEventMappings();
 
 const type = getEventTypeData(() => ({ eventSubtype, eventType }));
+
+const typeName = computed<string>(() => getHistoryEventTypeName(eventType));
+const subtypeName = computed<string>(() => getHistoryEventSubTypeName(eventSubtype));
 </script>
 
 <template>
@@ -23,10 +27,13 @@ const type = getEventTypeData(() => ({ eventSubtype, eventType }));
       >
         {{ type.label }}
       </span>
-      <span class="flex items-center gap-1.5 text-xs text-rui-text-secondary truncate">
-        <span data-testid="accounting-rule-event-type">{{ getHistoryEventTypeName(eventType) }}</span>
-        <span class="size-0.5 shrink-0 rounded-full bg-current" />
-        <span data-testid="accounting-rule-event-subtype">{{ getHistoryEventSubTypeName(eventSubtype) }}</span>
+      <span
+        class="text-xs text-rui-text-secondary truncate"
+        :title="`${typeName} · ${subtypeName}`"
+      >
+        <span data-testid="accounting-rule-event-type">{{ typeName }}</span>
+        <span class="inline-block align-middle mx-1.5 size-0.5 rounded-full bg-current" />
+        <span data-testid="accounting-rule-event-subtype">{{ subtypeName }}</span>
       </span>
     </div>
   </div>

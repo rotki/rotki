@@ -3,6 +3,8 @@ import { RuiTooltip } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
+import BucketAccount from '@/modules/history/balances/BucketAccount.vue';
+import { useHistoryEventCounterpartyMappings } from '@/modules/history/events/mapping/use-history-event-counterparty-mappings';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
 const { location, locationLabel, method, protocol } = defineProps<{
@@ -14,11 +16,12 @@ const { location, locationLabel, method, protocol } = defineProps<{
 
 const { t } = useI18n({ useScope: 'global' });
 const { getChainName, matchChain } = useSupportedChains();
+const { getBaseCounterpartyData } = useHistoryEventCounterpartyMappings();
 
 /** The protocol holding the asset, or the wallet itself on a chain. An exchange has neither. */
 const holder = computed<string | undefined>(() => {
   if (protocol)
-    return protocol;
+    return getBaseCounterpartyData(protocol)?.label ?? protocol;
   return matchChain(location) ? t('accounting_overlay.wallet') : undefined;
 });
 
@@ -50,13 +53,23 @@ const methodName = computed<string>(() => {
       />
       <div class="flex flex-col min-w-0 leading-tight">
         <span class="text-sm font-medium truncate">{{ getChainName(location) }}</span>
-        <span
+        <div
           v-if="holder || locationLabel"
-          class="text-xs text-rui-text-secondary truncate"
+          class="flex items-center gap-1 min-w-0 text-xs text-rui-text-secondary"
           data-testid="cost-basis-bucket-holder"
         >
-          {{ [holder, locationLabel].filter(Boolean).join(' · ') }}
-        </span>
+          <span
+            v-if="holder"
+            class="truncate"
+          >
+            {{ locationLabel ? `${holder} ·` : holder }}
+          </span>
+          <BucketAccount
+            v-if="locationLabel"
+            :account="locationLabel"
+            :location="location"
+          />
+        </div>
       </div>
     </div>
     <RuiTooltip

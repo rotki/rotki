@@ -14,7 +14,7 @@ export const CustomRangeError = {
 export type CustomRangeError = typeof CustomRangeError[keyof typeof CustomRangeError];
 
 const MIN_PNL_YEAR = 2009;
-const RECENT_YEAR_COUNT = 5;
+const RECENT_YEAR_COUNT = 4;
 const PNL_PERIOD_QUERY_KEYS = ['year', 'quarter', 'from', 'to'] as const;
 const MANAGED_QUERY_KEYS: ReadonlySet<string> = new Set(PNL_PERIOD_QUERY_KEYS);
 const VALID_QUARTERS: ReadonlySet<string> = new Set<string>(Object.values(Quarter));
@@ -329,4 +329,28 @@ export function mergePeriodQuery(
   }
 
   return { changed, query: { ...preserved, ...nextPeriod } };
+}
+
+function formatUtcCompactDate(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toISOString().slice(0, 10).replaceAll('-', '');
+}
+
+/**
+ * Formats a period slug from UTC timestamp bounds matching backend `_format_period_slug`:
+ * `all_time`, `YYYY` (exact UTC full year), `YYYYMMDD_to_YYYYMMDD`, `from_YYYYMMDD`, or `until_YYYYMMDD`.
+ */
+export function buildPeriodSlug({ fromTimestamp, toTimestamp }: PnlSummaryFilter): string {
+  if (fromTimestamp !== undefined && toTimestamp !== undefined) {
+    const year = new Date(fromTimestamp * 1000).getUTCFullYear();
+    const fullYear = getQuarterUtcBounds(year, Quarter.ALL);
+    if (fullYear.fromTimestamp === fromTimestamp && fullYear.toTimestamp === toTimestamp)
+      return String(year);
+    return `${formatUtcCompactDate(fromTimestamp)}_to_${formatUtcCompactDate(toTimestamp)}`;
+  }
+
+  if (fromTimestamp !== undefined)
+    return `from_${formatUtcCompactDate(fromTimestamp)}`;
+  if (toTimestamp !== undefined)
+    return `until_${formatUtcCompactDate(toTimestamp)}`;
+  return 'all_time';
 }

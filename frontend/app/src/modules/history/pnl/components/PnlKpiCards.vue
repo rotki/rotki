@@ -5,24 +5,28 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
 import { IssueKind } from '@/modules/history/data-issues/constants';
+import PnlPartialChip from '@/modules/history/pnl/components/PnlPartialChip.vue';
 
 const {
   openDataIssues,
+  partial = false,
   profitCurrency,
   taxfreeAfterPeriod,
   totals,
 } = defineProps<{
   openDataIssues?: PnlHealth['openDataIssues'];
+  /** Whether the totals cover only the events processed so far. */
+  partial?: boolean;
   profitCurrency: string;
   taxfreeAfterPeriod: number | null;
   totals: PnlTotals;
 }>();
 
-const SEPARATOR = '·';
-
 const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 
 const hasFees = computed<boolean>(() => !totals.feesTaxablePnl.isZero());
 
@@ -51,21 +55,22 @@ const showOpenIssuesTotal = computed<boolean>(() => get(openDataIssuesTotal) > g
     data-testid="pnl-kpi-cards"
   >
     <div
-      class="flex min-w-0 flex-col justify-between gap-2 rounded-rui-card border border-rui-divider bg-rui-surface p-3 sm:p-4"
+      class="grid min-w-0 grid-cols-1 row-span-3 grid-rows-subgrid items-start gap-2 rounded-rui-card border border-rui-divider bg-rui-surface p-3 sm:p-4"
       data-testid="pnl-kpi-taxable"
     >
-      <div class="text-xs font-medium text-rui-text-secondary">
-        {{ t('history.pnl.kpi.taxable_pnl') }}
+      <div class="flex items-center justify-between gap-2 text-xs font-medium text-rui-text-secondary">
+        <span>{{ t('history.pnl.kpi.taxable_pnl') }}</span>
+        <PnlPartialChip v-if="partial" />
       </div>
       <FiatDisplay
         :value="totals.taxablePnl"
         :currency="profitCurrency"
         pnl
-        class="text-lg sm:text-h5 font-semibold tabular-nums"
+        class="text-base sm:text-h6 2xl:text-h5 font-semibold tabular-nums"
         data-testid="pnl-kpi-taxable-value"
       />
-      <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-rui-text-secondary tabular-nums">
-        <span class="inline-flex items-center gap-1 whitespace-nowrap">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-rui-text-secondary tabular-nums">
+        <span class="inline-flex max-w-full flex-wrap items-center gap-x-1">
           {{ t('history.pnl.kpi.disposals_short') }}
           <FiatDisplay
             :value="totals.disposalsTaxablePnl"
@@ -73,42 +78,38 @@ const showOpenIssuesTotal = computed<boolean>(() => get(openDataIssuesTotal) > g
             pnl
           />
         </span>
-        <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-          <span aria-hidden="true">{{ SEPARATOR }}</span>
-          <span class="inline-flex items-center gap-1">
-            {{ t('history.pnl.kpi.income_short') }}
-            <FiatDisplay
-              :value="totals.incomeTaxablePnl"
-              :currency="profitCurrency"
-              pnl
-            />
-          </span>
+        <span class="inline-flex max-w-full flex-wrap items-center gap-x-1">
+          {{ t('history.pnl.kpi.income_short') }}
+          <FiatDisplay
+            :value="totals.incomeTaxablePnl"
+            :currency="profitCurrency"
+            pnl
+          />
         </span>
         <span
           v-if="hasFees"
-          class="inline-flex items-center gap-1.5 whitespace-nowrap"
+          class="inline-flex max-w-full flex-wrap items-center gap-x-1"
           data-testid="pnl-kpi-fees-subtext"
         >
-          <span aria-hidden="true">{{ SEPARATOR }}</span>
-          <span class="inline-flex items-center gap-1">
-            {{ t('history.pnl.kpi.fees_short') }}
-            <FiatDisplay
-              :value="totals.feesTaxablePnl"
-              :currency="profitCurrency"
-              pnl
-            />
-          </span>
+          {{ t('history.pnl.kpi.fees_short') }}
+          <FiatDisplay
+            :value="totals.feesTaxablePnl"
+            :currency="profitCurrency"
+            pnl
+          />
         </span>
       </div>
     </div>
 
     <div
-      class="flex min-w-0 flex-col justify-between gap-2 rounded-rui-card border border-rui-divider bg-rui-surface p-3 sm:p-4"
+      class="grid min-w-0 grid-cols-1 row-span-3 grid-rows-subgrid items-start gap-2 rounded-rui-card border border-rui-divider bg-rui-surface p-3 sm:p-4"
       data-testid="pnl-kpi-taxfree"
     >
       <div class="flex items-center justify-between gap-2 text-xs font-medium text-rui-text-secondary">
         <span>{{ t('history.pnl.kpi.taxfree_pnl') }}</span>
+        <PnlPartialChip v-if="partial" />
         <RuiIcon
+          v-else
           name="lu-leaf"
           size="16"
           color="success"
@@ -118,7 +119,7 @@ const showOpenIssuesTotal = computed<boolean>(() => get(openDataIssuesTotal) > g
         :value="totals.taxfreePnl"
         :currency="profitCurrency"
         pnl
-        class="text-lg sm:text-h5 font-semibold tabular-nums"
+        class="text-base sm:text-h6 2xl:text-h5 font-semibold tabular-nums"
         data-testid="pnl-kpi-taxfree-value"
       />
       <div
@@ -130,7 +131,7 @@ const showOpenIssuesTotal = computed<boolean>(() => get(openDataIssuesTotal) > g
             {{ t('history.pnl.kpi.taxfree_threshold', { days: taxfreeDays }) }}
           </span>
           <span class="whitespace-nowrap">
-            {{ t('history.pnl.kpi.taxfree_long_term_lots', { count: totals.taxfreeLotsCount }, totals.taxfreeLotsCount) }}
+            {{ t('history.pnl.kpi.taxfree_long_term_lots', { count: formatCount(totals.taxfreeLotsCount) }, totals.taxfreeLotsCount) }}
           </span>
         </template>
         <template v-else>
@@ -140,104 +141,83 @@ const showOpenIssuesTotal = computed<boolean>(() => get(openDataIssuesTotal) > g
     </div>
 
     <div
-      class="flex min-w-0 flex-col justify-between gap-2 rounded-rui-card border border-rui-divider bg-rui-surface p-3 sm:p-4"
+      class="grid min-w-0 grid-cols-1 row-span-3 grid-rows-subgrid items-start gap-2 rounded-rui-card border border-rui-divider bg-rui-surface p-3 sm:p-4"
       data-testid="pnl-kpi-total"
     >
-      <div class="text-xs font-medium text-rui-text-secondary">
-        {{ t('history.pnl.kpi.total_pnl') }}
+      <div class="flex items-center justify-between gap-2 text-xs font-medium text-rui-text-secondary">
+        <span>{{ t('history.pnl.kpi.total_pnl') }}</span>
+        <PnlPartialChip v-if="partial" />
       </div>
       <FiatDisplay
         :value="totals.totalPnl"
         :currency="profitCurrency"
         pnl
-        class="text-lg sm:text-h5 font-semibold tabular-nums"
+        class="text-base sm:text-h6 2xl:text-h5 font-semibold tabular-nums"
         data-testid="pnl-kpi-total-value"
       />
-      <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-rui-text-secondary tabular-nums">
-        <span class="inline-flex items-center gap-1 whitespace-nowrap">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-rui-text-secondary tabular-nums">
+        <span class="inline-flex max-w-full flex-wrap items-center gap-x-1">
           {{ t('history.pnl.kpi.proceeds_short') }}
           <FiatDisplay
             :value="totals.proceeds"
             :currency="profitCurrency"
           />
         </span>
-        <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-          <span aria-hidden="true">{{ SEPARATOR }}</span>
-          <span class="inline-flex items-center gap-1">
-            {{ t('history.pnl.kpi.cost_basis_short') }}
-            <FiatDisplay
-              :value="totals.basisRemoved"
-              :currency="profitCurrency"
-            />
-          </span>
+        <span class="inline-flex max-w-full flex-wrap items-center gap-x-1">
+          {{ t('history.pnl.kpi.cost_basis_short') }}
+          <FiatDisplay
+            :value="totals.basisRemoved"
+            :currency="profitCurrency"
+          />
         </span>
       </div>
     </div>
 
     <div
-      class="flex min-w-0 flex-col justify-between gap-2 rounded-rui-card border border-rui-divider bg-rui-surface p-3 sm:p-4"
+      class="grid min-w-0 grid-cols-1 row-span-3 grid-rows-subgrid items-start gap-2 rounded-rui-card border border-rui-divider bg-rui-surface p-3 sm:p-4"
       data-testid="pnl-kpi-events"
     >
-      <div class="text-xs font-medium text-rui-text-secondary">
-        {{ t('history.pnl.kpi.events_health') }}
+      <div class="flex items-center justify-between gap-2 text-xs font-medium text-rui-text-secondary">
+        <span>{{ t('history.pnl.kpi.events_health') }}</span>
+        <PnlPartialChip v-if="partial" />
       </div>
       <div
-        class="text-lg sm:text-h5 font-semibold tabular-nums text-rui-text"
+        class="text-base sm:text-h6 2xl:text-h5 font-semibold tabular-nums text-rui-text"
         data-testid="pnl-kpi-events-value"
       >
-        {{ totals.numEvents }}
+        {{ formatCount(totals.numEvents) }}
       </div>
-      <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-rui-text-secondary tabular-nums">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-rui-text-secondary tabular-nums">
         <span class="whitespace-nowrap">
-          {{ t('history.pnl.kpi.lots_consumed', { count: totals.lotsConsumedCount }, totals.lotsConsumedCount) }}
+          {{ t('history.pnl.kpi.lots_consumed', { count: formatCount(totals.lotsConsumedCount) }, totals.lotsConsumedCount) }}
         </span>
         <span
           v-if="allPricedAndComplete"
-          class="inline-flex items-center gap-1.5 whitespace-nowrap"
+          class="text-rui-success font-medium whitespace-nowrap"
+          data-testid="pnl-kpi-priced-ok"
         >
-          <span aria-hidden="true">{{ SEPARATOR }}</span>
-          <span
-            class="text-rui-success font-medium"
-            data-testid="pnl-kpi-priced-ok"
-          >
-            {{ t('history.pnl.kpi.all_priced') }}
-          </span>
+          {{ t('history.pnl.kpi.all_priced') }}
         </span>
         <span
           v-if="hasUnpricedEvents"
-          class="inline-flex items-center gap-1.5 whitespace-nowrap"
+          class="text-rui-warning font-medium whitespace-nowrap"
+          data-testid="pnl-kpi-unpriced-count"
         >
-          <span aria-hidden="true">{{ SEPARATOR }}</span>
-          <span
-            class="text-rui-warning font-medium"
-            data-testid="pnl-kpi-unpriced-count"
-          >
-            {{ t('history.pnl.kpi.unpriced_count', { count: totals.numUnpricedEvents }, totals.numUnpricedEvents) }}
-          </span>
+          {{ t('history.pnl.kpi.unpriced_count', { count: formatCount(totals.numUnpricedEvents) }, totals.numUnpricedEvents) }}
         </span>
         <span
           v-if="hasMissingCostBasis"
-          class="inline-flex items-center gap-1.5 whitespace-nowrap"
+          class="text-rui-warning font-medium whitespace-nowrap"
+          data-testid="pnl-kpi-missing-basis-count"
         >
-          <span aria-hidden="true">{{ SEPARATOR }}</span>
-          <span
-            class="text-rui-warning font-medium"
-            data-testid="pnl-kpi-missing-basis-count"
-          >
-            {{ t('history.pnl.kpi.missing_basis_count', { count: missingCostBasisCount }, missingCostBasisCount) }}
-          </span>
+          {{ t('history.pnl.kpi.missing_basis_count', { count: formatCount(missingCostBasisCount) }, missingCostBasisCount) }}
         </span>
         <span
           v-if="showOpenIssuesTotal"
-          class="inline-flex items-center gap-1.5 whitespace-nowrap"
+          class="text-rui-warning font-medium whitespace-nowrap"
+          data-testid="pnl-kpi-open-issues"
         >
-          <span aria-hidden="true">{{ SEPARATOR }}</span>
-          <span
-            class="text-rui-warning font-medium"
-            data-testid="pnl-kpi-open-issues"
-          >
-            {{ t('history.pnl.kpi.open_issues_count', { count: openDataIssuesTotal }, openDataIssuesTotal) }}
-          </span>
+          {{ t('history.pnl.kpi.open_issues_count', { count: formatCount(openDataIssuesTotal) }, openDataIssuesTotal) }}
         </span>
       </div>
     </div>

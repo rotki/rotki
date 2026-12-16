@@ -1,8 +1,13 @@
 import { server } from '@test/setup-files/server';
 import { type DefaultBodyType, http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { DOWNLOAD_TIMEOUT } from '@/modules/core/api/constants';
 import { api } from '@/modules/core/api/rotki-api';
-import { usePnlReportApi } from '@/modules/history/pnl/use-pnl-report-api';
+import { downloadFileByBlob } from '@/modules/core/common/file/download';
+import { getQuarterUtcBounds } from '@/modules/history/pnl/pnl-period';
+import { PnlExportFile } from '@/modules/history/pnl/types';
+import { buildPnlExportFilename, usePnlReportApi } from '@/modules/history/pnl/use-pnl-report-api';
+import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 
 const backendUrl = process.env.VITE_BACKEND_URL;
@@ -40,6 +45,13 @@ const summaryWireResponse = {
     by_category: [],
     by_location: [],
     by_month: [],
+  },
+  export_counts: {
+    acquisitions_and_transfers: 4,
+    lot_disposals: 2,
+    pnl_events: 2,
+    rules_and_settings: 11,
+    summary: 5,
   },
   health: {
     open_data_issues: {
@@ -84,6 +96,50 @@ const summaryWireResponse = {
   },
   unruled_events_count: 0,
 };
+
+vi.mock('@/modules/core/common/file/download', () => ({
+  downloadFileByBlob: vi.fn<(blob: Blob, filename: string) => void>(),
+}));
+
+describe('buildPnlExportFilename', () => {
+  it('should use the file name directly when exporting a single CSV', () => {
+    expect(buildPnlExportFilename({
+      ...getQuarterUtcBounds(2025, Quarter.ALL),
+      files: [PnlExportFile.LOT_DISPOSALS],
+      method: CostBasisMethod.FIFO,
+      profitCurrency: 'USD',
+    })).toBe('lot_disposals.csv');
+  });
+
+  it('should build backend-compatible zip archive names for full year, quarter, all-time, and open-ended bounds', () => {
+    expect(buildPnlExportFilename({
+      ...getQuarterUtcBounds(2025, Quarter.ALL),
+      files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
+      method: CostBasisMethod.FIFO,
+      profitCurrency: 'USD',
+    })).toBe('rotki_pnl_2025_usd_fifo.zip');
+
+    expect(buildPnlExportFilename({
+      ...getQuarterUtcBounds(2025, Quarter.Q1),
+      files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
+      method: CostBasisMethod.HIFO,
+      profitCurrency: 'EUR',
+    })).toBe('rotki_pnl_20250101_to_20250331_eur_hifo.zip');
+
+    expect(buildPnlExportFilename({
+      files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
+      method: CostBasisMethod.FIFO,
+      profitCurrency: 'USD',
+    })).toBe('rotki_pnl_all_time_usd_fifo.zip');
+
+    expect(buildPnlExportFilename({
+      files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
+      fromTimestamp: Math.floor(Date.UTC(2025, 2, 15) / 1000),
+      method: CostBasisMethod.LIFO,
+      profitCurrency: 'GBP',
+    })).toBe('rotki_pnl_from_20250315_gbp_lifo.zip');
+  });
+});
 
 describe('usePnlReportApi', () => {
   it('should post snake_case filters, parse BigNumbers, and preserve snake_case enum keys in byKind', async () => {
@@ -154,12 +210,99 @@ describe('usePnlReportApi', () => {
         {},
         expect.objectContaining({
           signal: controller.signal,
-          skipCamelCaseKeys: ['by_kind'],
+          skipCamelCaseKeys: ['by_kind', 'export_counts'],
         }),
       );
     }
     finally {
       postSpy.mockRestore();
     }
+  });
+
+  it('should export files to a local directory in Electron mode', async () => {
+    let capturedBody: DefaultBodyType = null;
+    server.use(http.post(`${backendUrl}/api/1/history/events/pnl/export`, async ({ request }) => {
+      capturedBody = await request.json();
+      return HttpResponse.json({
+        message: '',
+        result: { files: ['/tmp/out/pnl_events.csv', '/tmp/out/summary.csv'] },
+      });
+    }));
+
+    const response = await usePnlReportApi().exportPnlReportToDirectory({
+      directoryPath: '/tmp/out',
+      files: [PnlExportFile.PNL_EVENTS, PnlExportFile.SUMMARY],
+      fromTimestamp: 1735689600,
+      toTimestamp: 1767225599,
+    });
+
+    expect(capturedBody).toEqual({
+      directory_path: '/tmp/out',
+      files: ['pnl_events', 'summary'],
+      from_timestamp: 1735689600,
+      to_timestamp: 1767225599,
+    });
+    expect(response.files).toEqual(['/tmp/out/pnl_events.csv', '/tmp/out/summary.csv']);
+  });
+
+  it('should give a directory export as long as a download, since the backend answers after writing the files', async () => {
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ files: [] });
+
+    try {
+      await usePnlReportApi().exportPnlReportToDirectory({ directoryPath: '/tmp/out', files: [PnlExportFile.SUMMARY] });
+      expect(postSpy).toHaveBeenCalledExactlyOnceWith(
+        '/history/events/pnl/export',
+        expect.anything(),
+        expect.objectContaining({ timeout: DOWNLOAD_TIMEOUT }),
+      );
+    }
+    finally {
+      postSpy.mockRestore();
+    }
+  });
+
+  it('should download the streamed CSV or ZIP blob in web mode', async () => {
+    let capturedBody: DefaultBodyType = null;
+    server.use(http.post(`${backendUrl}/api/1/history/events/pnl/export`, async ({ request }) => {
+      capturedBody = await request.json();
+      return new HttpResponse('event_id,date\n1,2025-03-01\n', {
+        headers: { 'content-type': 'text/csv' },
+        status: 200,
+      });
+    }));
+
+    const result = await usePnlReportApi().downloadPnlReport(
+      { files: [PnlExportFile.PNL_EVENTS], fromTimestamp: 1735689600 },
+      'pnl_events.csv',
+    );
+
+    expect(capturedBody).toEqual({
+      files: ['pnl_events'],
+      from_timestamp: 1735689600,
+    });
+    expect(result).toEqual({ success: true });
+    expect(downloadFileByBlob).toHaveBeenCalledTimes(1);
+    const [blob, filename] = vi.mocked(downloadFileByBlob).mock.calls[0];
+    expect(blob).toBeInstanceOf(Blob);
+    expect(filename).toBe('pnl_events.csv');
+  });
+
+  it('should surface the backend error message when web download fails', async () => {
+    server.use(http.post(`${backendUrl}/api/1/history/events/pnl/export`, () =>
+      HttpResponse.json(
+        { message: 'Cost basis is stale and must be reprocessed before exporting.', result: null },
+        { status: 409 },
+      )));
+
+    const result = await usePnlReportApi().downloadPnlReport(
+      { files: [PnlExportFile.PNL_EVENTS] },
+      'pnl_events.csv',
+    );
+
+    expect(result).toEqual({
+      message: 'Cost basis is stale and must be reprocessed before exporting.',
+      success: false,
+    });
+    expect(downloadFileByBlob).not.toHaveBeenCalled();
   });
 });

@@ -12,6 +12,7 @@ import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, onMounted, readonly, type Ref, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { useSpamAsset } from '@/modules/assets/use-spam-asset';
 import { useDebounceFn } from '@/modules/core/common/async/scoped-timers';
@@ -115,6 +116,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
   const { getAssetField } = useAssetInfoRetrieval();
   const { markAssetsAsSpam } = useSpamAsset();
   const { ask } = useConfirm();
+  const { formatCount } = useCountFormatter();
   const { detect, detecting } = useDataIssuesDetection(async () => refresh());
 
   const queriedView = computed<ReconciliationView | undefined>(() => {
@@ -151,9 +153,9 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     const hiddenAccounts = get(accounts)
       .filter(account => totalBuckets(account.counts) > 0 && attentionCount(account.counts) === 0)
       .length;
-    const parts = [t('data_issues.reconciliation.footer.hidden', { count: balances }, balances)];
+    const parts = [t('data_issues.reconciliation.footer.hidden', { count: formatCount(balances) }, balances)];
     if (hiddenAccounts > 0)
-      parts.push(t('data_issues.reconciliation.footer.accounts', { count: hiddenAccounts }, hiddenAccounts));
+      parts.push(t('data_issues.reconciliation.footer.accounts', { count: formatCount(hiddenAccounts) }, hiddenAccounts));
     return parts.join(' · ');
   });
 

@@ -5,6 +5,7 @@ import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
+import { createPinia, setActivePinia } from 'pinia';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
 import { PnlBreakdownTab } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
@@ -172,6 +173,7 @@ function mountSection(props: Partial<InstanceType<typeof PnlBreakdownSection>['$
 
 describe('pnlBreakdownSection', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     set(localeRef, '');
   });
 
@@ -188,7 +190,7 @@ describe('pnlBreakdownSection', () => {
 
     // Footer renders backend totals directly (6 unique events, not row-summed 4+3=7)
     expect(wrapper.get('[data-testid="pnl-breakdown-total-label"]').text()).toBe('common.total');
-    expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toBe('6');
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toContain('6');
     expect(wrapper.get('[data-testid="pnl-breakdown-total-proceeds"]').text()).toBe('3500.75');
     expect(wrapper.get('[data-testid="pnl-breakdown-total-cost-basis"]').text()).toBe('2000.25');
     expect(wrapper.get('[data-testid="pnl-breakdown-total-taxfree"]').text()).toBe('300');
@@ -291,7 +293,7 @@ describe('pnlBreakdownSection', () => {
     expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual(['eip155:1/erc20:0xA0b8']);
     expect(wrapper.get('[data-testid="pnl-breakdown-total-label"]').text()).toBe('history.pnl.breakdown.period_total');
     expect(wrapper.get('[data-testid="pnl-breakdown-search-count"]').text()).toContain('history.pnl.breakdown.showing_count');
-    expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toBe('6');
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toContain('6');
     expect(wrapper.get('[data-testid="pnl-breakdown-total-pnl"]').text()).toBe('1200');
 
     await searchInput.setValue('NONEXISTENT');
@@ -369,13 +371,13 @@ describe('pnlBreakdownSection', () => {
     });
 
     await wrapper.get('[data-testid="pnl-breakdown-tab-month"]').trigger('click');
-    expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(12);
+    expect(wrapper.findAll('[data-testid="pnl-breakdown-inspect-link"]')).toHaveLength(12);
     expect(wrapper.get('[data-testid="pnl-breakdown-total-label"]').text()).toBe('common.total');
 
     await wrapper.get('[data-testid="pnl-breakdown-tab-asset"]').trigger('click');
     expect(wrapper.findAll('[data-testid="asset-details"]')).toHaveLength(25);
     expect(wrapper.get('[data-testid="pnl-breakdown-total-label"]').text()).toBe('history.pnl.breakdown.period_total');
-    expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toBe('30');
+    expect(wrapper.get('[data-testid="pnl-breakdown-total-events"]').text()).toContain('30');
 
     await wrapper.get('[data-id="table-pagination-next"]').trigger('click');
     expect(wrapper.findAll('[data-testid="asset-details"]').map(el => el.text())).toEqual([

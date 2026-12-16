@@ -7,7 +7,6 @@ import { get, set } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
-import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import { useHistoryEventCounterpartyMappings } from '@/modules/history/events/mapping/use-history-event-counterparty-mappings';
 import ReconciliationAccountIdentity from '@/modules/history/reconciliation/components/ReconciliationAccountIdentity.vue';
 import ReconciliationAmount from '@/modules/history/reconciliation/components/ReconciliationAmount.vue';
@@ -28,13 +27,12 @@ const { target } = defineProps<{
 
 const ROW_STATUS_TONES: Record<string, string> = {
   negative_awaiting_rebase_reconciliation: 'text-rui-warning font-medium',
-  skipped_after_stop: 'text-rui-text-disabled',
+  skipped_after_stop: 'text-rui-text-secondary',
   stop: 'text-rui-error font-medium',
 };
 
 const { t } = useI18n({ useScope: 'global' });
 
-const { matchChain } = useSupportedChains();
 const { getBaseCounterpartyData } = useHistoryEventCounterpartyMappings();
 const {
   earlierCount,
@@ -104,7 +102,6 @@ function close(): void {
 function eventsRouteFor(item: InspectedBucket): RouteLocationRaw {
   return bucketEventsRoute({
     asset: item.bucket.asset,
-    isChainAccount: matchChain(item.account.location) !== undefined,
     location: item.account.location,
     locationLabel: item.account.locationLabel,
   });
@@ -204,7 +201,7 @@ function eventTypeLabel(row: BucketTraceRow): string {
           />
           <span
             v-else
-            class="text-sm text-rui-text-disabled"
+            class="text-sm text-rui-text-secondary"
           >
             {{ t('data_issues.reconciliation.no_value') }}
           </span>

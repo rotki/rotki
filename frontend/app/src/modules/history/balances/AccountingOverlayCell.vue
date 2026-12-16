@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import type { BigNumber } from '@rotki/common';
 import type { HistoricalBalanceStop } from '@/modules/history/balances/types';
 import type { HistoryEventEntry } from '@/modules/history/events/schemas';
+import { type BigNumber, HistoryEventEntryType } from '@rotki/common';
 import { RuiButton, RuiIcon, RuiMenu, RuiSkeletonLoader, RuiTooltip } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed, onWatcherCleanup, ref, watch } from 'vue';
@@ -16,6 +16,9 @@ import { type EventDirection, getEventDirectionIcon, getEventDirectionTextClass 
 import { useHistoryEventMappings } from '@/modules/history/events/mapping/use-history-event-mappings';
 
 const { event } = defineProps<{ event: HistoryEventEntry }>();
+
+/** The bucket the backend keeps Hyperliquid activity outside its EVM chain in. */
+const HYPERCORE_BUCKET_PROTOCOL = 'bucket_hypercore';
 
 const { t } = useI18n({ useScope: 'global' });
 const modelBreakdownOpen = ref<boolean>(false);
@@ -33,14 +36,21 @@ const account = computed<string | undefined>(() => event.locationLabel ?? undefi
  *
  * @remarks
  * Undefined means the plain wallet bucket. Gas reaches here as a counterparty but is paid out of
- * the wallet rather than a held protocol position, so it resolves to the wallet too.
+ * the wallet rather than a held protocol position, so it resolves to the wallet too. Hyperliquid
+ * keeps what is not on its EVM chain in a bucket of its own.
  */
 const eventProtocol = computed<string | undefined>(() => {
   const counterparty = 'counterparty' in event ? event.counterparty : undefined;
+  if (event.location === 'hyperliquid' && !isEvmEntry(event.entryType))
+    return HYPERCORE_BUCKET_PROTOCOL;
   if (!counterparty || counterparty === 'gas')
     return undefined;
   return counterparty;
 });
+
+function isEvmEntry(entryType: HistoryEventEntryType): boolean {
+  return entryType === HistoryEventEntryType.EVM_EVENT || entryType === HistoryEventEntryType.EVM_SWAP_EVENT;
+}
 
 const status = computed<EventOverlayStatus | undefined>(() => {
   const acct = get(account);

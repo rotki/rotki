@@ -16,15 +16,15 @@ describe('reconciliation routes', () => {
 
   it.each([
     [
-      { asset: 'ETH', isChainAccount: true, location: 'ethereum', locationLabel: '0x1111' },
-      { addresses: '0x1111', asset: 'ETH', location: 'ethereum' },
+      { asset: 'ETH', location: 'ethereum', locationLabel: '0x1111' },
+      { asset: 'ETH', location: 'ethereum', locationLabels: '0x1111' },
     ],
     [
-      { asset: 'BTC', isChainAccount: false, location: 'kraken', locationLabel: 'Kraken 1' },
+      { asset: 'BTC', location: 'kraken', locationLabel: 'Kraken 1' },
       { asset: 'BTC', location: 'kraken', locationLabels: 'Kraken 1' },
     ],
     [
-      { asset: 'USDC', isChainAccount: false, location: 'aave', locationLabel: null },
+      { asset: 'USDC', location: 'aave', locationLabel: null },
       { asset: 'USDC', location: 'aave' },
     ],
   ])('should build bucket events route for %o', (input, query) => {

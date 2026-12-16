@@ -51,7 +51,7 @@ const { t } = useI18n({ useScope: 'global' });
       <RuiButton
         variant="text"
         icon
-        class="ml-6 w-12"
+        class="md:ml-6 w-12"
         @click="goBack()"
       >
         <RuiIcon name="lu-arrow-left" />
@@ -61,6 +61,6 @@ const { t } = useI18n({ useScope: 'global' });
   </RuiTooltip>
   <div
     v-else
-    class="ml-6 w-12"
+    class="md:ml-6 w-12"
   />
 </template>

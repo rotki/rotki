@@ -20,6 +20,28 @@ export const PnlRuleScope = {
 
 export type PnlRuleScope = typeof PnlRuleScope[keyof typeof PnlRuleScope];
 
+export const PnlExportFile = {
+  ACQUISITIONS_AND_TRANSFERS: 'acquisitions_and_transfers',
+  LOT_DISPOSALS: 'lot_disposals',
+  PNL_EVENTS: 'pnl_events',
+  RULES_AND_SETTINGS: 'rules_and_settings',
+  SUMMARY: 'summary',
+} as const;
+
+export type PnlExportFile = typeof PnlExportFile[keyof typeof PnlExportFile];
+
+export const DEFAULT_PNL_EXPORT_FILES: readonly PnlExportFile[] = [
+  PnlExportFile.PNL_EVENTS,
+  PnlExportFile.LOT_DISPOSALS,
+  PnlExportFile.SUMMARY,
+  PnlExportFile.RULES_AND_SETTINGS,
+] as const;
+
+export const ALL_PNL_EXPORT_FILES: readonly PnlExportFile[] = [
+  ...DEFAULT_PNL_EXPORT_FILES,
+  PnlExportFile.ACQUISITIONS_AND_TRANSFERS,
+] as const;
+
 const CostBasisMethodSchema = z.enum(CostBasisMethod);
 const PnlRuleScopeSchema = z.enum(PnlRuleScope);
 const AccountingTreatmentSchema = z.enum(AccountingTreatment);
@@ -123,9 +145,20 @@ const PnlHealthSchema = z.object({
 
 export type PnlHealth = z.infer<typeof PnlHealthSchema>;
 
+const PnlExportCountsSchema = z.object({
+  [PnlExportFile.PNL_EVENTS]: z.number(),
+  [PnlExportFile.LOT_DISPOSALS]: z.number(),
+  [PnlExportFile.SUMMARY]: z.number(),
+  [PnlExportFile.RULES_AND_SETTINGS]: z.number(),
+  [PnlExportFile.ACQUISITIONS_AND_TRANSFERS]: z.number(),
+});
+
+export type PnlExportCounts = z.infer<typeof PnlExportCountsSchema>;
+
 export const PnlReportSummarySchema = z.object({
   appliedRules: z.array(PnlAppliedRuleSchema),
   breakdowns: PnlBreakdownsSchema,
+  exportCounts: PnlExportCountsSchema,
   health: PnlHealthSchema,
   insights: PnlInsightsSchema,
   method: CostBasisMethodSchema,
@@ -143,4 +176,18 @@ export interface PnlSummaryFilter {
   fromTimestamp?: number;
   /** Period end in Unix seconds (inclusive). Omit for all-time end. */
   toTimestamp?: number;
+}
+
+export const PnlExportDirectoryResponseSchema = z.object({
+  files: z.array(z.string()),
+});
+
+export type PnlExportDirectoryResponse = z.infer<typeof PnlExportDirectoryResponseSchema>;
+
+export interface PnlExportDownloadRequest extends PnlSummaryFilter {
+  files: PnlExportFile[];
+}
+
+export interface PnlExportDirectoryRequest extends PnlExportDownloadRequest {
+  directoryPath: string;
 }

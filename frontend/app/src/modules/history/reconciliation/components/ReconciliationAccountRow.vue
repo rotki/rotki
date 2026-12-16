@@ -6,6 +6,7 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAddressNameResolution } from '@/modules/accounts/address-book/use-address-name-resolution';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { isBlockchain } from '@/modules/core/common/chains';
 import { truncateAddress } from '@/modules/core/common/display/truncate';
 import { useLocations } from '@/modules/core/common/use-locations';
@@ -32,6 +33,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 
 const { getAddressName } = useAddressNameResolution();
 const { useLocationData } = useLocations();
@@ -108,7 +110,7 @@ const summaryParts = computed<string[]>(() => {
 
   return counts
     .filter(({ count }) => count > 0)
-    .map(({ count, key }) => t(ACCOUNT_SUMMARY_LABEL[key], { count }, count));
+    .map(({ count, key }) => t(ACCOUNT_SUMMARY_LABEL[key], { count: formatCount(count) }, count));
 });
 </script>
 

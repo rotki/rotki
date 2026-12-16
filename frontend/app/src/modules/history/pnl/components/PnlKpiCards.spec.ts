@@ -3,7 +3,8 @@ import { BigNumber, Zero } from '@rotki/common';
 import { makePnlTotals } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { mount, type VueWrapper } from '@vue/test-utils';
-import { describe, expect, it } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
 
@@ -25,6 +26,10 @@ function makeCardTotals(overrides: Partial<PnlTotals> = {}): PnlTotals {
 }
 
 describe('pnl kpi cards', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
   function mountCards(
     totals: PnlTotals,
     taxfreeAfterPeriod: number | null = 31536000,
@@ -66,13 +71,12 @@ describe('pnl kpi cards', () => {
     ]);
     for (const span of taxfreeSpans)
       expect(span.classes()).toContain('whitespace-nowrap');
+  });
 
-    // Every separator lives inside a whitespace-nowrap wrapper alongside its following item
-    const separators = wrapper.findAll('span[aria-hidden="true"]');
-    expect(separators.length).toBeGreaterThan(0);
-    for (const separator of separators) {
-      expect(separator.element.parentElement?.classList.contains('whitespace-nowrap')).toBe(true);
-    }
+  it('should group the digits of large event counts', () => {
+    const wrapper = mountCards(makeCardTotals({ numEvents: 76743 }));
+
+    expect(wrapper.get('[data-testid="pnl-kpi-events-value"]').text()).toBe('76,743');
   });
 
   it('should show fees subtext, disabled tax-free state, unpriced warning, and open data issues warning when present', () => {

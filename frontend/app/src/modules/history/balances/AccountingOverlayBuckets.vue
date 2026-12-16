@@ -8,8 +8,9 @@ import { useI18n } from 'vue-i18n';
 import { AssetAmountDisplay, AssetValueDisplay } from '@/modules/assets/amount-display/components';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import AccountingOverlayBucketIcon from '@/modules/history/balances/AccountingOverlayBucketIcon.vue';
+import BucketAccount from '@/modules/history/balances/BucketAccount.vue';
+import { useHistoryEventCounterpartyMappings } from '@/modules/history/events/mapping/use-history-event-counterparty-mappings';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
-import EnsAvatar from '@/modules/shell/components/display/EnsAvatar.vue';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
 const { buckets, asset, timestamp, account, eventLocation, eventProtocol } = defineProps<{
@@ -27,6 +28,7 @@ const { buckets, asset, timestamp, account, eventLocation, eventProtocol } = def
 
 const { t } = useI18n({ useScope: 'global' });
 const { getChainName } = useSupportedChains();
+const { getBaseCounterpartyData } = useHistoryEventCounterpartyMappings();
 
 // A per-protocol breakdown only earns a total row once there is more than one row to sum.
 const showTotal = computed<boolean>(() => buckets.length > 1);
@@ -71,6 +73,13 @@ const affectedIndex = computed<number>(() => {
   return buckets.findIndex(bucket =>
     bucket.location === eventLocation && (bucket.protocol ?? '') === (eventProtocol ?? ''));
 });
+
+/** Names what holds the bucket: its protocol, or the account's own wallet. */
+function holderLabel({ protocol }: AccountingOverlayBucket): string {
+  if (!protocol)
+    return t('accounting_overlay.wallet');
+  return getBaseCounterpartyData(protocol)?.label ?? protocol;
+}
 </script>
 
 <template>
@@ -107,17 +116,10 @@ const affectedIndex = computed<number>(() => {
             v-if="timestamp"
             class="size-0.5 rounded-full bg-current"
           />
-          <EnsAvatar
-            :address="account"
-            avatar
-            size="14px"
+          <BucketAccount
+            :account="account"
+            :location="eventLocation"
           />
-          <span
-            class="font-mono"
-            :title="account"
-          >
-            {{ account.slice(0, 8) }}
-          </span>
         </template>
       </div>
     </div>
@@ -152,7 +154,7 @@ const affectedIndex = computed<number>(() => {
               size="12"
               class="shrink-0"
             />
-            <span class="truncate">{{ bucket.protocol ?? t('accounting_overlay.wallet') }}</span>
+            <span class="truncate">{{ holderLabel(bucket) }}</span>
           </span>
         </div>
         <div

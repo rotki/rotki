@@ -14,9 +14,9 @@ import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type MessageKey, msg } from '@/message-key';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { onePage } from '@/modules/core/table/pagination-filter-utils';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
-import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
 import { type PnlAppliedRule, type PnlCostBasisSettings, PnlRuleScope } from '@/modules/history/pnl/types';
 import AccountingSettingsDisplay, { type DisplayableAccountingSettings } from '@/modules/reports/AccountingSettingsDisplay.vue';
 import AccountingRuleEventCell from '@/modules/settings/accounting/rule/AccountingRuleEventCell.vue';
@@ -25,7 +25,6 @@ import CounterpartyDisplay from '@/modules/shell/components/display/Counterparty
 
 const {
   appliedRules,
-  disabled = false,
   hasRealizedEvents = true,
   periodKey,
   profitCurrency,
@@ -35,7 +34,6 @@ const {
 } = defineProps<{
   settings: PnlCostBasisSettings;
   appliedRules: PnlAppliedRule[];
-  disabled?: boolean;
   hasRealizedEvents?: boolean;
   periodKey: string;
   rulesAttributionComplete: boolean;
@@ -80,6 +78,7 @@ const RULE_FILTER_TABS: readonly { labelKey: MessageKey; testId: string; value: 
 const RULES_AUTO_EXPAND_LIMIT = 15;
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 
 const userExpanded = ref<boolean | null>(null);
 const activeFilter = ref<RulesFilter>(RulesFilter.ALL);
@@ -156,26 +155,15 @@ watch(
 
 <template>
   <div
-    class="flex flex-col gap-6"
+    class="flex flex-col gap-4"
     data-testid="pnl-rules-and-settings-section"
   >
     <AccountingSettingsDisplay
       :accounting-settings="displaySettings"
-      :subtitle="t('history.pnl.rules.settings_subtitle')"
+      collapsible
       test-id-prefix="pnl-setting"
       data-testid="pnl-calculation-settings"
-    >
-      <template #header-action>
-        <PnlActionLink
-          :to="{ name: '/settings/accounting/' }"
-          :disabled="disabled"
-          size="sm"
-          data-testid="pnl-edit-rules-settings-link"
-        >
-          {{ t('history.pnl.rules.edit_rules_and_settings') }}
-        </PnlActionLink>
-      </template>
-    </AccountingSettingsDisplay>
+    />
 
     <TableFrame
       v-if="appliedRules.length > 0"
@@ -212,7 +200,7 @@ watch(
               class="text-xs text-rui-warning"
               data-testid="pnl-rules-unruled-note"
             >
-              {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}
+              {{ t('history.pnl.rules.unruled_note', { count: formatCount(unruledEventsCount) }, unruledEventsCount) }}
             </span>
             <span
               v-if="!rulesAttributionComplete"
@@ -328,7 +316,7 @@ watch(
 
         <template #item.matchedEvents="{ row }">
           <span class="tabular-nums text-rui-text">
-            {{ row.matchedEvents }}
+            {{ formatCount(row.matchedEvents) }}
           </span>
         </template>
 
@@ -364,21 +352,14 @@ watch(
         class="text-sm text-rui-text-secondary"
         data-testid="pnl-rules-empty"
       >
-        {{ t('history.pnl.rules.empty') }}
+        {{ rulesAttributionComplete ? t('history.pnl.rules.empty') : t('history.pnl.rules.empty_pending') }}
       </span>
       <span
         v-if="unruledEventsCount > 0"
         class="text-xs text-rui-warning"
         data-testid="pnl-rules-unruled-note"
       >
-        {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}
-      </span>
-      <span
-        v-if="!rulesAttributionComplete"
-        class="text-xs text-rui-warning"
-        data-testid="pnl-rules-incomplete-note"
-      >
-        {{ t('history.pnl.rules.attribution_incomplete_note') }}
+        {{ t('history.pnl.rules.unruled_note', { count: formatCount(unruledEventsCount) }, unruledEventsCount) }}
       </span>
     </div>
   </div>

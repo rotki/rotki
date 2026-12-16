@@ -10,6 +10,7 @@ import { useI18n } from 'vue-i18n';
 import { useAmountDisplaySettings } from '@/modules/assets/amount-display';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { useCurrencies } from '@/modules/assets/amount-display/currencies';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { buildBreakdownInspectRoute, PnlBreakdownTab } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import {
   buildPnlChartBars,
@@ -68,6 +69,7 @@ const [DefineBarTooltip, ReuseBarTooltip] = createReusableTemplate<{ bar: PnlCha
 const [DefineBarTrack, ReuseBarTrack] = createReusableTemplate<{ entry: ChartBarEntry }>();
 
 const { locale, t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 const {
   abbreviateNumber,
   currencyLocation,
@@ -97,7 +99,10 @@ function barLabel(index: number, bar: PnlChartBar): string {
   return index % get(labelStep) === 0 ? bar.shortLabel : '';
 }
 
+/** A label that fits its slot sits under its bar; once labels are thinned out, the outer two stay inside the plot. */
 function labelAlignClass(index: number): string {
+  if (get(labelStep) === 1)
+    return 'justify-center';
   if (index === 0)
     return 'justify-start';
   if (index === get(chartData).bars.length - 1)
@@ -278,6 +283,7 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
     class="lg:col-span-2 flex flex-col gap-3 rounded-rui-card border border-rui-divider bg-rui-surface p-4"
     data-testid="pnl-monthly-chart"
   >
+    <!-- The bubble is dark in both themes, where themed gain and loss colors fall below readable contrast. -->
     <DefineBarTooltip #default="{ bar }">
       <div class="flex flex-col gap-1 text-xs tabular-nums">
         <div class="font-semibold">
@@ -288,7 +294,6 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
           <FiatDisplay
             :value="bar.realizedPnl"
             :currency="profitCurrency"
-            pnl
           />
         </div>
         <div
@@ -300,23 +305,21 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
           <FiatDisplay
             :value="bar.taxfreePnl"
             :currency="profitCurrency"
-            pnl
           />
         </div>
         <div
           v-if="!bar.taxfreePnl.isZero()"
-          class="flex items-center justify-between gap-3 border-t border-rui-divider pt-1 font-medium"
+          class="flex items-center justify-between gap-3 border-t border-white/20 pt-1 font-medium"
           data-testid="pnl-chart-tooltip-total"
         >
           <span>{{ t('history.pnl.insights.tooltip_total') }}</span>
           <FiatDisplay
             :value="bar.totalPnl"
             :currency="profitCurrency"
-            pnl
           />
         </div>
-        <div class="text-rui-text-secondary">
-          {{ t('history.pnl.insights.tooltip_events', { count: bar.numEvents }, bar.numEvents) }}
+        <div class="text-white/80">
+          {{ t('history.pnl.insights.tooltip_events', { count: formatCount(bar.numEvents) }, bar.numEvents) }}
         </div>
       </div>
     </DefineBarTooltip>
@@ -345,7 +348,7 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
         />
       </component>
     </DefineBarTrack>
-    <div class="flex items-center justify-between gap-2">
+    <div class="flex flex-wrap items-baseline justify-between gap-x-2">
       <h2 class="text-base font-semibold text-rui-text">
         {{ chartData.groupedByYear ? t('history.pnl.insights.yearly_chart_title') : t('history.pnl.insights.monthly_chart_title') }}
       </h2>
@@ -435,7 +438,7 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
               v-for="entry in barEntries"
               :key="entry.bar.key"
               :open-delay="100"
-              class="relative z-10 flex-1 min-w-4 flex justify-center"
+              class="relative z-10 flex-1 min-w-3 flex justify-center"
               :data-testid="`pnl-chart-bar-${entry.bar.key}`"
             >
               <template #activator>
@@ -448,7 +451,7 @@ function buildBarEntry(bar: PnlChartBar, groupedByYear: boolean): ChartBarEntry 
             <span
               v-for="(bar, index) in chartData.bars"
               :key="bar.key"
-              class="flex flex-1 min-w-4 whitespace-nowrap text-xs text-rui-text-secondary"
+              class="flex flex-1 min-w-3 whitespace-nowrap text-xs text-rui-text-secondary"
               :class="labelAlignClass(index)"
               data-testid="pnl-chart-bar-label"
             >

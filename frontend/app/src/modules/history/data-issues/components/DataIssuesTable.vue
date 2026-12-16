@@ -65,9 +65,8 @@ const { spamMarker } = useSpamMarker();
 
 const headers = computed<DataTableColumn<DataIssue>[]>(() => [
   { key: 'kind', label: t('data_issues.headers.kind') },
-  { key: 'asset', label: t('common.asset') },
+  { cellClass: 'max-w-50', key: 'asset', label: t('common.asset') },
   { key: 'account', label: t('common.account') },
-  { key: 'protocol', label: t('data_issues.headers.protocol') },
   { key: 'state', label: t('data_issues.headers.state') },
   { key: 'createdAt', label: t('data_issues.headers.detected') },
   { align: 'end', key: 'actions', label: '' },
@@ -104,15 +103,16 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => [
     <template #item.asset="{ row }">
       <div
         v-if="row.asset"
-        class="flex flex-wrap items-center gap-1.5"
+        class="flex items-center min-w-0"
       >
         <AssetDetails
+          class="min-w-0 max-w-full"
           :asset="row.asset"
           :display="{ ring: spamMarker(row.asset, spamAssessments?.[row.asset])?.ring }"
         >
           <template
             v-if="spamMarker(row.asset, spamAssessments?.[row.asset])"
-            #title-suffix
+            #subtitle
           >
             <SpamLabel
               :assessment="spamAssessments?.[row.asset]"
@@ -129,27 +129,22 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => [
       </span>
     </template>
     <template #item.account="{ row }">
-      <HistoryEventAccount
-        v-if="row.locationLabel"
-        :location="row.location"
-        :location-label="row.locationLabel"
-      />
-      <LocationDisplay
-        v-else
-        :identifier="row.location"
-      />
-    </template>
-    <template #item.protocol="{ row }">
-      <CounterpartyDisplay
-        v-if="row.protocol"
-        :counterparty="row.protocol"
-      />
-      <span
-        v-else
-        class="text-rui-text-secondary"
-      >
-        -
-      </span>
+      <div class="flex flex-col items-start gap-0.5">
+        <HistoryEventAccount
+          v-if="row.locationLabel"
+          :location="row.location"
+          :location-label="row.locationLabel"
+        />
+        <LocationDisplay
+          v-else
+          :identifier="row.location"
+        />
+        <CounterpartyDisplay
+          v-if="row.protocol"
+          class="text-caption text-rui-text-secondary"
+          :counterparty="row.protocol"
+        />
+      </div>
     </template>
     <template #item.state="{ row }">
       <DataIssueStateChip :state="row.state" />

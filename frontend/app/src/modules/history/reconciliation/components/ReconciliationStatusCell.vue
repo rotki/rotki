@@ -6,7 +6,6 @@ import { RuiButton, RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import { highlightedIssueKindQuery } from '@/modules/history/data-issues/transforms';
 import ReconciliationAmount from '@/modules/history/reconciliation/components/ReconciliationAmount.vue';
 import { blockedReasonLabel, reasonLabel, STATUS_LABEL } from '@/modules/history/reconciliation/messages';
@@ -36,7 +35,6 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
-const { matchChain } = useSupportedChains();
 
 const status = computed<DisplayStatus>(() => displayStatus(bucket.status));
 const amounts = computed<BucketAmounts>(() => amountsFor(bucket));
@@ -81,7 +79,6 @@ const eventRoute = computed<RouteLocationRaw | undefined>(() => {
 /** Filtered history events link for this bucket, offered whenever there is no stopping-event jump. */
 const bucketEventsRoute = computed<RouteLocationRaw>(() => buildBucketEventsRoute({
   asset: bucket.asset,
-  isChainAccount: !!location && matchChain(location) !== undefined,
   location,
   locationLabel,
 }));
@@ -151,7 +148,7 @@ function openIssue(): void {
 
     <div
       v-if="comparedAt !== null"
-      class="text-xs text-rui-text-disabled"
+      class="text-xs text-rui-text-secondary"
     >
       <i18n-t
         keypath="data_issues.reconciliation.compared_at"
@@ -165,7 +162,7 @@ function openIssue(): void {
     </div>
     <div
       v-else-if="observedAt !== null && bucket.status !== 'blocked'"
-      class="text-xs text-rui-text-disabled"
+      class="text-xs text-rui-text-secondary"
     >
       <i18n-t
         keypath="data_issues.reconciliation.observed_at"

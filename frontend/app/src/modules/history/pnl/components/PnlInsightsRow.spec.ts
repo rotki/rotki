@@ -122,11 +122,10 @@ describe('pnl insights row', () => {
     expect(wrapper.emitted('select-year')).toEqual([['2024']]);
   });
 
-  it('should render top gainer, largest loss, net fee PnL, and taxable split with aligned compact card layout', () => {
+  it('should render top gainer, largest loss, net fee PnL, and taxable split in the key insights card', () => {
     const wrapper = mountRow();
 
     const keyInsights = wrapper.get('[data-testid="pnl-key-insights"]');
-    expect(keyInsights.classes()).toContain('self-start');
     expect(keyInsights.get('h2').classes()).toContain('text-base');
     expect(wrapper.get('[data-testid="pnl-insight-top-gainer"]').text()).toContain('USDC');
     expect(wrapper.get('[data-testid="pnl-insight-top-gainer"]').text()).toContain('400');

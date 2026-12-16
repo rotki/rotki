@@ -9,7 +9,15 @@ vi.mock('@/modules/core/common/use-supported-chains', () => ({
   }),
 }));
 
+vi.mock('@/modules/history/events/mapping/use-history-event-counterparty-mappings', () => ({
+  useHistoryEventCounterpartyMappings: (): Record<string, unknown> => ({
+    getBaseCounterpartyData: (protocol: string): { label: string } | undefined =>
+      protocol === 'bucket_hypercore' ? { label: 'HyperCore' } : undefined,
+  }),
+}));
+
 const stubs = {
+  BucketAccount: { props: ['account', 'location'], template: '<i class="bucket-account" :data-location="location">{{ account }}</i>' },
   LocationIcon: true,
   RuiTooltip: { template: '<div><slot name="activator" /><div class="tooltip"><slot /></div></div>' },
 };
@@ -33,7 +41,10 @@ describe('costBasisBucketLabel.vue', () => {
   });
 
   it('should name the protocol when there is one, and join the account label to it', () => {
-    expect(holder(mountLabel({ location: 'ethereum', locationLabel: '0xA', protocol: 'aave' }))).toBe('aave · 0xA');
+    const wrapper = mountLabel({ location: 'ethereum', locationLabel: '0xA', protocol: 'aave' });
+    expect(holder(wrapper)?.replaceAll(/\s/g, '')).toBe('aave·0xA');
+    expect(wrapper.get('.bucket-account').attributes('data-location')).toBe('ethereum');
+    expect(holder(mountLabel({ location: 'hyperliquid', protocol: 'bucket_hypercore' }))).toBe('HyperCore');
     expect(holder(mountLabel({ location: 'kraken', locationLabel: 'main' }))).toBe('main');
   });
 

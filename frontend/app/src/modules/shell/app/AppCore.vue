@@ -99,7 +99,7 @@ onBeforeMount(() => {
     <header
       class="fixed top-0 left-0 w-full bg-rui-surface md:h-16 h-14 border-b border-rui-grey-300 dark:border-rui-grey-800"
     >
-      <nav class="flex items-center md:h-16 h-14 pl-2 px-4">
+      <nav class="flex items-center md:h-16 h-14 pl-2 pr-1 md:pr-4">
         <RuiButton
           icon
           variant="text"

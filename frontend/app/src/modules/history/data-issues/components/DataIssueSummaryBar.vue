@@ -4,6 +4,7 @@ import { RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { IssueState, STATE_META } from '@/modules/history/data-issues/constants';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 const { stateLabel } = useDataIssuesFormat();
 
 const SUMMARY_STATES: IssueState[] = [
@@ -48,11 +50,16 @@ const cards = computed(() => SUMMARY_STATES.map((state) => {
 }));
 
 const allClear = computed<boolean>(() => ready && !failed && SUMMARY_STATES.every(state => counts[state] === 0));
+
+/** A zero left by a failed count is unknown, so it shows as a dash rather than as "none". */
+function countLabel(count: number): string {
+  return failed && count === 0 ? '-' : formatCount(count);
+}
 </script>
 
 <template>
   <div
-    class="grid grid-cols-1 sm:grid-cols-4 gap-4"
+    class="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4"
     data-testid="data-issue-summary"
   >
     <button
@@ -75,7 +82,7 @@ const allClear = computed<boolean>(() => ready && !failed && SUMMARY_STATES.ever
         />
         {{ card.label }}
       </span>
-      <span class="text-h5 font-semibold text-rui-text tabular-nums">{{ card.count }}</span>
+      <span class="text-h5 font-semibold text-rui-text tabular-nums">{{ countLabel(card.count) }}</span>
     </button>
 
     <button
@@ -95,12 +102,12 @@ const allClear = computed<boolean>(() => ready && !failed && SUMMARY_STATES.ever
         />
         {{ t('data_issues.filter.confirmed') }}
       </span>
-      <span class="text-h5 font-semibold text-rui-text tabular-nums">{{ confirmedCount }}</span>
+      <span class="text-h5 font-semibold text-rui-text tabular-nums">{{ countLabel(confirmedCount) }}</span>
     </button>
 
     <div
       v-if="allClear"
-      class="sm:col-span-4 text-caption text-rui-text-secondary flex items-center gap-1.5"
+      class="col-span-full text-caption text-rui-text-secondary flex items-center gap-1.5"
     >
       <RuiIcon
         name="lu-circle-check"

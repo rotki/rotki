@@ -4,6 +4,7 @@ import { RuiAlert } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import ReconciliationCheckButton from '@/modules/history/reconciliation/components/ReconciliationCheckButton.vue';
 import { HEADLINE_LABEL, SUBLINE_LABEL } from '@/modules/history/reconciliation/messages';
 import { type Headline, headlineFor, notCheckedCount } from '@/modules/history/reconciliation/use-reconciliation-rows';
@@ -36,6 +37,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 
 const headline = computed<Headline>(() => headlineFor(totals));
 
@@ -52,6 +54,7 @@ const headlineColor = computed<string>(() => {
   }
 });
 
+/** The counts the headline leaves out, so no number is said twice. */
 const sublineCounts = computed<string[]>(() => countsParts(totals));
 
 function countsParts(counts: StatusCounts): string[] {
@@ -61,8 +64,8 @@ function countsParts(counts: StatusCounts): string[] {
     { count: notCheckedCount(counts), key: 'not_checked' },
   ];
   return parts
-    .filter(({ count }) => count > 0)
-    .map(({ count, key }) => t(SUBLINE_LABEL[key], { count }, count));
+    .filter(({ count, key }) => count > 0 && key !== get(headline).kind)
+    .map(({ count, key }) => t(SUBLINE_LABEL[key], { count: formatCount(count) }, count));
 }
 
 const disabledReason = computed<string | undefined>(() => {
@@ -90,7 +93,7 @@ const disabledReason = computed<string | undefined>(() => {
             {{ t('data_issues.reconciliation.headline.never') }}
           </template>
           <template v-else>
-            {{ t(HEADLINE_LABEL[headline.kind], { count: headline.count }, headline.count) }}
+            {{ t(HEADLINE_LABEL[headline.kind], { count: formatCount(headline.count) }, headline.count) }}
           </template>
         </div>
         <div
@@ -100,7 +103,7 @@ const disabledReason = computed<string | undefined>(() => {
         >
           {{ sublineCounts.join(' · ') }}
         </div>
-        <div class="text-xs text-rui-text-disabled">
+        <div class="text-xs text-rui-text-secondary">
           {{ t('data_issues.reconciliation.subline.explanation') }}
         </div>
       </div>

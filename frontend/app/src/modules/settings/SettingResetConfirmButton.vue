@@ -51,6 +51,7 @@ function cancel(): void {
             icon
             :size="compact ? 'sm' : undefined"
             :disabled="disabled"
+            :aria-label="tooltipText"
             v-bind="attrs"
           >
             <RuiIcon name="lu-history" />

@@ -5,6 +5,7 @@ import { RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { STATUS_LABEL } from '@/modules/history/reconciliation/messages';
 import { notCheckedCount, totalBuckets } from '@/modules/history/reconciliation/use-reconciliation-rows';
 
@@ -13,6 +14,7 @@ const { totals } = defineProps<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 
 interface Segment {
   key: 'mismatch' | 'blocked' | 'matches' | 'not_checked';
@@ -100,7 +102,7 @@ function widthOf(segment: Segment): string {
           :class="segment.iconClass"
         />
         <span class="text-rui-text-secondary">{{ t(segment.label) }}</span>
-        <span class="font-medium tabular-nums">{{ segment.count }}</span>
+        <span class="font-medium tabular-nums">{{ formatCount(segment.count) }}</span>
       </div>
     </div>
   </div>

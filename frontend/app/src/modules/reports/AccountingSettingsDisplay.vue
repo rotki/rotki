@@ -2,8 +2,8 @@
 import type { BaseAccountingSettings } from '@/modules/settings/types/user-settings';
 import { BigNumber } from '@rotki/common';
 import { RuiIcon } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
-import { computed } from 'vue';
+import { get, set } from '@vueuse/shared';
+import { computed, ref, useId } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
 import { useCostBasisMethod } from '@/modules/reports/use-reports';
@@ -22,20 +22,20 @@ interface SettingDisplayItem {
 
 const {
   accountingSettings,
-  subtitle,
+  collapsible = false,
   testIdPrefix,
 } = defineProps<{
   accountingSettings: DisplayableAccountingSettings;
-  subtitle?: string;
+  /** Starts as one line with the settings that shape the figures most, opened on click. */
+  collapsible?: boolean;
   testIdPrefix?: string;
-}>();
-
-defineSlots<{
-  'header-action'?: () => unknown;
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
 const { costBasisMethodData } = useCostBasisMethod();
+
+const detailsId = useId();
+const expanded = ref<boolean>(false);
 
 function formatTaxfreeValue(): boolean | string {
   const period = accountingSettings.taxfreeAfterPeriod;
@@ -142,28 +142,80 @@ const items = computed<SettingDisplayItem[]>(() => {
   return entries;
 });
 
+const summary = computed<string>(() => {
+  const taxfree = formatTaxfreeValue();
+  return t('account_settings_display.summary', {
+    currency: accountingSettings.profitCurrency,
+    method: accountingSettings.costBasisMethod?.toUpperCase(),
+    taxfree: taxfree
+      ? t('account_settings_display.summary_taxfree', { period: taxfree })
+      : t('account_settings_display.summary_no_taxfree'),
+  });
+});
+
 const gridColsClass = computed<string>(() => (get(items).length % 4 === 1 ? '@3xl:grid-cols-3' : '@3xl:grid-cols-4'));
+
+function toggle(): void {
+  set(expanded, !get(expanded));
+}
 </script>
 
 <template>
   <section
-    class="@container flex flex-col gap-3"
+    class="@container flex flex-col"
+    :class="collapsible ? 'rounded-rui-card border border-rui-divider bg-rui-surface' : 'gap-3'"
     data-testid="report-accounting-settings-display"
   >
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-col gap-0.5">
+    <div
+      class="flex flex-wrap items-center justify-between gap-2"
+      :class="{ 'p-3': collapsible }"
+    >
+      <div
+        v-if="collapsible"
+        class="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0"
+      >
+        <h2 class="text-base font-semibold text-rui-text">
+          <button
+            type="button"
+            class="inline-flex items-center gap-2 text-left cursor-pointer rounded-sm focus-visible:focus-ring"
+            :aria-expanded="expanded"
+            :aria-controls="detailsId"
+            data-testid="accounting-settings-toggle"
+            @click="toggle()"
+          >
+            <RuiIcon
+              name="lu-chevron-down"
+              size="18"
+              class="shrink-0 text-rui-text-secondary transition-transform"
+              :class="{ '-rotate-90': !expanded }"
+            />
+            <span>{{ t('account_settings_display.title') }}</span>
+          </button>
+        </h2>
+        <span
+          class="text-xs text-rui-text-secondary tabular-nums"
+          data-testid="accounting-settings-summary"
+        >
+          {{ summary }}
+        </span>
+      </div>
+      <div
+        v-else
+        class="flex flex-col gap-0.5"
+      >
         <h2 class="text-base font-semibold text-rui-text">
           {{ t('account_settings_display.title') }}
         </h2>
         <p class="text-sm text-rui-text-secondary">
-          {{ subtitle ?? t('account_settings_display.subtitle') }}
+          {{ t('account_settings_display.subtitle') }}
         </p>
       </div>
-      <slot name="header-action" />
     </div>
     <dl
-      class="grid grid-cols-2 gap-x-6 gap-y-4 p-4 rounded-rui-card border border-rui-divider bg-rui-surface"
-      :class="gridColsClass"
+      v-if="!collapsible || expanded"
+      :id="detailsId"
+      class="grid grid-cols-2 gap-x-6 gap-y-4 p-4 border-rui-divider"
+      :class="[gridColsClass, collapsible ? 'border-t' : 'rounded-rui-card border bg-rui-surface']"
     >
       <div
         v-for="item in items"

@@ -2632,7 +2632,6 @@
     "headers": {
       "detected": "Tespit zamanı",
       "kind": "Tür",
-      "protocol": "Protokol",
       "state": "Durum"
     },
     "kind": {

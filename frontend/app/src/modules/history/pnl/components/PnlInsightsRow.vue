@@ -175,7 +175,7 @@ const assetHighlights = computed<AssetHighlightRow[]>(() => {
     />
 
     <section
-      class="flex flex-col gap-4 rounded-rui-card border border-rui-divider bg-rui-surface p-4 self-start"
+      class="flex flex-col gap-4 rounded-rui-card border border-rui-divider bg-rui-surface p-4"
       data-testid="pnl-key-insights"
     >
       <h2 class="text-base font-semibold text-rui-text">
@@ -240,7 +240,7 @@ const assetHighlights = computed<AssetHighlightRow[]>(() => {
 
       <div
         v-if="taxableSplit && shouldShowAmount"
-        class="flex flex-col gap-1.5 pt-3 border-t border-rui-divider"
+        class="mt-auto flex flex-col gap-1.5 pt-3 border-t border-rui-divider"
         data-testid="pnl-insight-tax-split"
       >
         <div class="flex items-center justify-between text-xs text-rui-text-secondary tabular-nums">

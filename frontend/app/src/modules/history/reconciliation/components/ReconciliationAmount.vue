@@ -22,7 +22,7 @@ const showPlus = computed<boolean>(() => signed && !!amount && amount.gt(0) && g
 <template>
   <span
     v-if="amount === null"
-    class="text-rui-text-disabled"
+    class="text-rui-text-secondary"
     :title="t('data_issues.reconciliation.not_available')"
     data-testid="reconciliation-amount-unavailable"
   >
