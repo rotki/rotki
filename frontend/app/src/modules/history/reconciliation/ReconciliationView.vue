@@ -274,7 +274,6 @@ const neverCheckedDescription = computed<string>(() => {
               />
               <span>{{ t('data_issues.reconciliation.empty.nothing_attention') }}</span>
               <RuiButton
-                v-if="totalBuckets(totals) > 0"
                 size="sm"
                 variant="text"
                 color="primary"

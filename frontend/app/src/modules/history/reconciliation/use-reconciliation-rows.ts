@@ -124,11 +124,6 @@ function accountUrgency(account: ReconciliationAccount): number {
   return account.counts.blocked > 0 ? 1 : 2;
 }
 
-/** Buckets shown for an account in the given view. */
-export function visibleBucketCount(account: ReconciliationAccount, view: ReconciliationView): number {
-  return view === 'attention' ? attentionCount(account.counts) : totalBuckets(account.counts);
-}
-
 /**
  * The accounts the current view lists, most urgent first.
  *
@@ -138,9 +133,10 @@ export function visibleBucketCount(account: ReconciliationAccount, view: Reconci
  * so the table never renders empty expandable groups.
  */
 export function visibleAccounts(accounts: ReconciliationAccount[], view: ReconciliationView): ReconciliationAccount[] {
-  const rows = accounts.filter(account => visibleBucketCount(account, view) > 0);
+  const count = view === 'attention' ? attentionCount : totalBuckets;
+  const rows = accounts.filter(account => count(account.counts) > 0);
 
-  return [...rows].sort((a, b) => {
+  return rows.sort((a, b) => {
     const urgency = accountUrgency(a) - accountUrgency(b);
     if (urgency !== 0)
       return urgency;

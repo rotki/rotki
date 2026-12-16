@@ -389,31 +389,6 @@ describe('reconciliationTable', () => {
     expect(wrapper.findAllComponents(SpamLabel)).toHaveLength(0);
   });
 
-  it('should not auto-expand zero-bucket accounts when filtered', () => {
-    const empty = { ...makeAccount(1), counts: makeCounts({ pending: 0 }) };
-    const populated = makeAccount(2);
-
-    const wrapper = mount(ReconciliationTable, {
-      global: {
-        plugins: [createPinia(), createRuiPlugin({})],
-        stubs: {
-          AssetDetails,
-          CounterpartyDisplay: true,
-          HashLink: true,
-          RouterLink: RouterLinkStub,
-        },
-      },
-      props: {
-        accounts: [empty, populated],
-        autoExpand: true,
-        details: {},
-        view: 'all',
-      },
-    });
-
-    expect(wrapper.emitted('expand')).toStrictEqual([[populated]]);
-  });
-
   it('should expose distinct accessible toggle buttons for two same-chain accounts, toggle aria-expanded, and respect privacy mode', async () => {
     const pinia = createPinia();
     setActivePinia(pinia);

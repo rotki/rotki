@@ -12,12 +12,7 @@ import { useLocations } from '@/modules/core/common/use-locations';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import ReconciliationAccountIdentity from '@/modules/history/reconciliation/components/ReconciliationAccountIdentity.vue';
 import { ACCOUNT_SUMMARY_LABEL } from '@/modules/history/reconciliation/messages';
-import {
-  type AccountSummary,
-  accountSummaryFor,
-  type ReconciliationView,
-  visibleBucketCount,
-} from '@/modules/history/reconciliation/use-reconciliation-rows';
+import { type AccountSummary, accountSummaryFor, type ReconciliationView } from '@/modules/history/reconciliation/use-reconciliation-rows';
 import { useScramble } from '@/modules/settings/use-scramble';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
@@ -48,7 +43,6 @@ const chain = computed<Blockchain | undefined>(() => (
   isBlockchain(account.location) ? account.location : matchChain(account.location)
 ));
 const locationName = computed<string>(() => get(locationData)?.name ?? account.location);
-const canExpand = computed<boolean>(() => isOpen || visibleBucketCount(account, view) > 0);
 const summary = computed<AccountSummary>(() => accountSummaryFor(account, view));
 
 /** Privacy-respecting account label matching `ReconciliationAccountIdentity` and `HashLink`. */
@@ -112,11 +106,6 @@ const summaryParts = computed<string[]>(() => {
     .filter(({ count }) => count > 0)
     .map(({ count, key }) => t(ACCOUNT_SUMMARY_LABEL[key], { count }, count));
 });
-
-function onToggle(): void {
-  if (get(canExpand))
-    emit('toggle');
-}
 </script>
 
 <template>
@@ -131,11 +120,10 @@ function onToggle(): void {
         variant="text"
         size="sm"
         class="shrink-0"
-        :disabled="!canExpand"
         :aria-expanded="isOpen"
         :aria-label="toggleLabel"
         data-testid="reconciliation-account-toggle"
-        @click="onToggle()"
+        @click="emit('toggle')"
       >
         <RuiIcon :name="isOpen ? 'lu-chevron-down' : 'lu-chevron-right'" />
       </RuiButton>
@@ -177,7 +165,7 @@ function onToggle(): void {
             v-else
             data-testid="reconciliation-account-summary"
           >
-            {{ summaryParts.length > 0 ? summaryParts.join(' · ') : t('data_issues.reconciliation.account_summary.empty') }}
+            {{ summaryParts.join(' · ') }}
           </span>
         </div>
       </div>

@@ -50,7 +50,7 @@ vi.mock('@/modules/core/common/use-locations', () => ({
   }),
 }));
 
-function counts(overrides: Partial<StatusCounts> = {}): StatusCounts {
+function counts(overrides: Partial<StatusCounts>): StatusCounts {
   return { blocked: 0, mismatch: 0, notCompared: 0, pending: 0, reconciled: 0, ...overrides };
 }
 
@@ -70,8 +70,6 @@ function account(overrides: Partial<ReconciliationAccount> = {}): Reconciliation
 function mountRow(props: {
   account: ReconciliationAccount;
   error?: unknown;
-  isOpen?: boolean;
-  view?: 'all' | 'attention';
 }): VueWrapper {
   return mount(ReconciliationAccountRow, {
     global: { stubs: { HashLink: { template: '<span data-testid="hash-link" />' } } },
@@ -133,26 +131,6 @@ describe('reconciliation account row', () => {
     expect(strip.text()).toContain('data_issues.reconciliation.failure.account');
     expect(strip.text()).toContain('database is locked');
     expect(wrapper.find('[data-testid="reconciliation-account-summary"]').exists()).toBe(false);
-  });
-
-  it('should disable expansion for a closed zero-bucket account and allow collapsing if already open', async () => {
-    const emptyAccount = account({ counts: counts() });
-    const closed = mountRow({ account: emptyAccount, isOpen: false });
-    const closedToggle = closed.get('[data-testid="reconciliation-account-toggle"]');
-
-    expect(closedToggle.attributes('disabled')).toBeDefined();
-    expect(closed.get('[data-testid="reconciliation-account-summary"]').text())
-      .toBe('data_issues.reconciliation.account_summary.empty');
-    await closedToggle.trigger('click');
-    expect(closed.emitted('toggle')).toBeUndefined();
-
-    const open = mountRow({ account: emptyAccount, isOpen: true });
-    const openToggle = open.get('[data-testid="reconciliation-account-toggle"]');
-
-    expect(openToggle.attributes('disabled')).toBeUndefined();
-    expect(openToggle.attributes('aria-expanded')).toBe('true');
-    await openToggle.trigger('click');
-    expect(open.emitted('toggle')).toHaveLength(1);
   });
 
   it('should give the expand toggle a localized accessible name with network and distinct account labels', () => {

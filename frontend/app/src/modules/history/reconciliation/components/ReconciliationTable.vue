@@ -22,7 +22,6 @@ import {
   amountsFor,
   type ReconciliationView,
   sortBuckets,
-  visibleBucketCount,
 } from '@/modules/history/reconciliation/use-reconciliation-rows';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
 
@@ -197,8 +196,7 @@ function syncExpandedAccounts(): void {
   }
 
   const next = [...current];
-  const expandable = accounts.filter(account => visibleBucketCount(account, view) > 0);
-  for (const account of expandable.slice(0, AUTO_EXPAND_LIMIT)) {
+  for (const account of accounts.slice(0, AUTO_EXPAND_LIMIT)) {
     const key = accountKeyOf(account);
     if (!current.has(key))
       next.push(key);
@@ -220,7 +218,6 @@ function onCollapsedUpdate(collapsed: Row[]): void {
   const collapsedKeys = new Set(collapsed.map(row => row.accountKey));
   const previouslyOpen = new Set(get(expandedKeys));
   const opened = accounts
-    .filter(account => visibleBucketCount(account, view) > 0 || previouslyOpen.has(accountKeyOf(account)))
     .map(account => accountKeyOf(account))
     .filter(key => !collapsedKeys.has(key));
 
@@ -228,7 +225,7 @@ function onCollapsedUpdate(collapsed: Row[]): void {
 
   for (const key of opened) {
     const account = get(accountByKey)[key];
-    if (!account || previouslyOpen.has(key) || visibleBucketCount(account, view) === 0)
+    if (!account || previouslyOpen.has(key))
       continue;
     emit('expand', account);
   }

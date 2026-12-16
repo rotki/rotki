@@ -13,7 +13,6 @@ import {
   sortBuckets,
   statusFilterFor,
   visibleAccounts,
-  visibleBucketCount,
 } from '@/modules/history/reconciliation/use-reconciliation-rows';
 
 function counts(overrides: Partial<StatusCounts> = {}): StatusCounts {
@@ -120,9 +119,6 @@ describe('reconciliation row rules', () => {
       '0xLiveOnly',
       '0xBlocked',
     ]);
-    expect(visibleBucketCount(empty, 'all')).toBe(0);
-    expect(visibleBucketCount(unchecked, 'attention')).toBe(0);
-    expect(visibleBucketCount(unchecked, 'all')).toBe(2);
   });
 
   it('should count the balances a Needs-attention account hides', () => {

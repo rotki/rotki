@@ -3439,7 +3439,6 @@
     "reconciliation": {
       "account_summary": {
         "blocked": "{count} blocked",
-        "empty": "No balances yet",
         "hidden": "{count} other balance hidden | {count} other balances hidden",
         "mismatch": "{count} mismatch | {count} mismatches",
         "not_checked": "{count} not checked",
@@ -3469,9 +3468,9 @@
         "no_accounts": "Add a blockchain account to compare its history with the balances on chain.",
         "no_accounts_title": "No accounts to check",
         "nothing_attention": "No balances need your attention.",
-        "waiting_no_balances": "No balances have been recorded for your accounts yet. Sync your accounts or refresh balances, then run a check.",
-        "waiting_processing": "Waiting for history processing to finish. Balances will appear here once processing completes.",
-        "waiting_stale": "Process your history so rotki can derive balances and compare them with the balances on chain."
+        "waiting_no_balances": "No balances have been recorded yet. Wait for rotki to finish processing your history before running a check.",
+        "waiting_processing": "You can run a check once rotki finishes processing your history.",
+        "waiting_stale": "Your history has changed. rotki will automatically recalculate your balances before you can run a check."
       },
       "failure": {
         "account": "Couldn't load this account's balances",
