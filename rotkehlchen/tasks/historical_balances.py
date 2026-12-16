@@ -793,7 +793,7 @@ def process_historical_balances(
     negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     bucket_balances: dict[Bucket, FVal] = {}
     with database.conn.read_ctx() as cursor:
-        # Snapshot before loading events so a writer between the two reads is detected.
+        # Read the marker first so changes after this point are detected even during startup.
         modification_ts_at_start = database.get_static_cache(
             cursor=cursor,
             name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
@@ -801,6 +801,13 @@ def process_historical_balances(
         single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         serialized_single_exchange_labels = json.dumps(sorted(single_exchange_labels.items()))
         if from_ts is not None:
+            # A deletion since scheduling may have invalidated the opening bucket balances.
+            if (stale_from_ts := database.get_static_cache(
+                cursor=cursor,
+                name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+            )) is not None:
+                from_ts = min(from_ts, TimestampMS(int(stale_from_ts)))
+
             previous_single_exchange_labels = database.get_static_cache(
                 cursor=cursor,
                 name=DBCacheStatic.HISTORICAL_BALANCE_SINGLE_EXCHANGE_LABELS,

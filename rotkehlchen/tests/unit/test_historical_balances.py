@@ -5177,6 +5177,43 @@ def _liquity_event(timestamp: int, amount: str, deposit: bool = False) -> EvmEve
 
 
 @pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_profit_adjustment_rechecks_scheduled_range(database: DBHandler) -> None:
+    """A deletion before the worker starts can invalidate its opening protocol balance."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        events_db.add_history_events(cursor, [
+            _make_balance_event(1000),
+            _liquity_event(2000, '5', deposit=True),
+        ])
+        earlier = events_db.add_history_event(cursor, _liquity_event(3000, '3'))
+        events_db.add_history_event(cursor, _liquity_event(4000, '2'))
+    assert earlier is not None
+    assert process_historical_balances(database, database.msg_aggregator) is True
+
+    with database.user_write() as cursor:
+        events_db.add_history_event(cursor, _liquity_event(5000, '2'))
+    scheduled = _get_stale_cache_values(database)[0]
+    assert scheduled == 5000
+    assert events_db.delete_history_events_by_identifier([earlier], force_delete=True) is None
+    assert _get_stale_cache_values(database)[0] == 3000
+
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=database.msg_aggregator,
+        from_ts=TimestampMS(scheduled),
+    ) is True
+    assert _get_stale_cache_values(database) == (None, None)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT type, subtype, amount FROM history_events WHERE timestamp=5000',
+        ).fetchall() == [('withdrawal', 'withdraw from protocol', '2')]
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE protocol=? AND timestamp=5000',
+            (CPT_LIQUITY,),
+        ).fetchone() == ('1',)
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
 @pytest.mark.parametrize('deleted', ['earlier', 'replaced', 'raw'])
 def test_profit_adjustment_rejects_stale_history(database: DBHandler, deleted: str) -> None:
     """A stale protocol balance must never turn a valid withdrawal or reused ID into income."""
