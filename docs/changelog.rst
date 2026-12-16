@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`13907` Balance snapshots that rotki takes on its schedule now show up in the dashboard graph and the snapshot list while the app is open. Before, they only appeared after a restart.
 * :bug:`13509` The history sync panel no longer shows the chains count and the rows of failed chains in green when some chains failed to be queried.
 * :bug:`-` Marking a token as spam no longer fails for tokens of chains that rotki does not track accounts in, such as Linea.
 * :bug:`-` When the rotki server rejects a premium API key, rotki now shows the reason the server gave instead of "Failed to contact rotki server", which read like a network problem.
