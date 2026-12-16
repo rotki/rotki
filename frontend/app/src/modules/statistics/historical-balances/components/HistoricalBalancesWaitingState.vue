@@ -1,18 +1,22 @@
 <script setup lang="ts">
 import type { HistoricalBalanceProcessingProgress } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { RuiAlert, RuiButton, RuiProgress } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import NoDataScreen from '@/modules/shell/components/NoDataScreen.vue';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
-const { failure, processing, processingState, progress } = defineProps<{
-  /** Whether a processing run is active (triggered here or already running in the background). */
+const { failure, phase, processing, processingState, progress } = defineProps<{
+  /** Whether a processing run is active or reloading after completion. */
   processing: boolean;
-  /** Local trigger outcome for reporting not-started or failure messages. */
+  /** Current processing outcome for reporting not-started or failure messages. */
   processingState: ProcessingState;
-  /** Failure reason when starting processing failed. */
+  /** Failure reason when starting or running processing failed. */
   failure?: string;
+  /** Active backend processing phase, if reported. */
+  phase?: HistoricalBalanceProcessingPhase;
   /** Event progress of the active pass, if available. */
   progress?: HistoricalBalanceProcessingProgress;
 }>();
@@ -32,6 +36,33 @@ const progressPercentage = computed<number>(() => {
     return 0;
   return Math.min(100, Math.round((progress.current / progress.total) * 100));
 });
+
+const phaseLabel = computed<string | undefined>(() => {
+  if (phase === HistoricalBalanceProcessingPhase.BALANCES)
+    return t('historical_balances.processing.phase_balances');
+  if (phase === HistoricalBalanceProcessingPhase.COST_BASIS)
+    return t('historical_balances.processing.phase_cost_basis');
+  return undefined;
+});
+
+const message = computed<string>(() => {
+  if (processing)
+    return get(phaseLabel) ?? t('historical_balances.processing.running_message');
+  return t('historical_balances.processing.waiting_message');
+});
+
+const failureMessage = computed<string | undefined>(() => {
+  if (processing)
+    return undefined;
+  if (processingState === ProcessingState.FAILED)
+    return t('historical_balances.processing.failed', { message: failure });
+  if (processingState === ProcessingState.RUN_FAILED) {
+    return failure
+      ? t('historical_balances.processing.run_failed', { message: failure })
+      : t('historical_balances.processing.run_failed_generic');
+  }
+  return undefined;
+});
 </script>
 
 <template>
@@ -44,7 +75,7 @@ const progressPercentage = computed<number>(() => {
     </template>
     <div class="flex flex-col items-center gap-4">
       <span>
-        {{ processing ? t('historical_balances.processing.running_message') : t('historical_balances.processing.waiting_message') }}
+        {{ message }}
       </span>
 
       <div
@@ -83,19 +114,19 @@ const progressPercentage = computed<number>(() => {
       </RuiButton>
 
       <div
-        v-if="processingState === ProcessingState.NOT_STARTED"
+        v-if="!processing && processingState === ProcessingState.NOT_STARTED"
         class="text-body-2 text-rui-warning"
         data-testid="historical-balances-process-not-started"
       >
         {{ t('historical_balances.processing.not_started') }}
       </div>
       <RuiAlert
-        v-else-if="processingState === ProcessingState.FAILED"
+        v-else-if="failureMessage"
         type="error"
         class="w-full text-left"
         data-testid="historical-balances-process-failed"
       >
-        {{ t('historical_balances.processing.failed', { message: failure }) }}
+        {{ failureMessage }}
       </RuiAlert>
     </div>
   </NoDataScreen>

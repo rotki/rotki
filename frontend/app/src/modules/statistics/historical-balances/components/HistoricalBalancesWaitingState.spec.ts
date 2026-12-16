@@ -2,12 +2,14 @@ import type { HistoricalBalanceProcessingProgress } from '@/modules/history/bala
 import { RuiProgress } from '@rotki/ui-library';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
+import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import HistoricalBalancesWaitingState from '@/modules/statistics/historical-balances/components/HistoricalBalancesWaitingState.vue';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 import { createRuiPlugin } from '@/plugins/rui';
 
 interface WaitingStateProps {
   failure?: string;
+  phase?: HistoricalBalanceProcessingPhase;
   processing?: boolean;
   processingState?: ProcessingState;
   progress?: HistoricalBalanceProcessingProgress;
@@ -25,6 +27,7 @@ function createWrapper(props: WaitingStateProps = {}): VueWrapper<InstanceType<t
     },
     props: {
       failure: props.failure,
+      phase: props.phase,
       processing: props.processing ?? false,
       processingState: props.processingState ?? ProcessingState.IDLE,
       progress: props.progress,
@@ -55,6 +58,22 @@ describe('historical balances waiting state', () => {
     expect(wrapper.getComponent(RuiProgress).props('variant')).toBe('indeterminate');
   });
 
+  it('should show the active phase label while processing', () => {
+    const balances = createWrapper({
+      phase: HistoricalBalanceProcessingPhase.BALANCES,
+      processing: true,
+      processingState: ProcessingState.RUNNING,
+    });
+    expect(balances.text()).toContain('historical_balances.processing.phase_balances');
+
+    const costBasis = createWrapper({
+      phase: HistoricalBalanceProcessingPhase.COST_BASIS,
+      processing: true,
+      processingState: ProcessingState.RUNNING,
+    });
+    expect(costBasis.text()).toContain('historical_balances.processing.phase_cost_basis');
+  });
+
   it('should show determinate progress and counts while processing reports progress', () => {
     const wrapper = createWrapper({
       processing: true,
@@ -80,5 +99,26 @@ describe('historical balances waiting state', () => {
 
     expect(wrapper.get('[data-testid=historical-balances-process-failed]').text()).toContain('historical_balances.processing.failed');
     expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+  });
+
+  it('should display a run failure message with or without backend details', () => {
+    const withDetails = createWrapper({ failure: 'database is locked', processingState: ProcessingState.RUN_FAILED });
+    expect(withDetails.get('[data-testid=historical-balances-process-failed]').text()).toContain('historical_balances.processing.run_failed');
+    expect(withDetails.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+
+    const generic = createWrapper({ processingState: ProcessingState.RUN_FAILED });
+    expect(generic.get('[data-testid=historical-balances-process-failed]').text()).toContain('historical_balances.processing.run_failed_generic');
+    expect(generic.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+  });
+
+  it('should hide stale not-started and failure messages while processing is active', () => {
+    const notStarted = createWrapper({ processing: true, processingState: ProcessingState.NOT_STARTED });
+    expect(notStarted.find('[data-testid=historical-balances-process-not-started]').exists()).toBe(false);
+
+    const failed = createWrapper({ failure: 'backend down', processing: true, processingState: ProcessingState.FAILED });
+    expect(failed.find('[data-testid=historical-balances-process-failed]').exists()).toBe(false);
+
+    const runFailed = createWrapper({ failure: 'db locked', processing: true, processingState: ProcessingState.RUN_FAILED });
+    expect(runFailed.find('[data-testid=historical-balances-process-failed]').exists()).toBe(false);
   });
 });

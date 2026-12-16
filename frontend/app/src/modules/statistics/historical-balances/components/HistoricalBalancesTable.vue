@@ -10,13 +10,11 @@ import HistoricalBalancesBuckets from '@/modules/statistics/historical-balances/
 import HistoricalBalanceValueCell from '@/modules/statistics/historical-balances/components/HistoricalBalanceValueCell.vue';
 import { type HistoricalBalanceRow, sortRows } from '@/modules/statistics/historical-balances/historical-balances-view';
 
-const { filtered = false, loading = false, processingRequired = false, rows } = defineProps<{
+const { filtered = false, loading = false, rows } = defineProps<{
   rows: HistoricalBalanceRow[];
   loading?: boolean;
   /** A filter is narrowing the rows, so an empty table means nothing matched. */
   filtered?: boolean;
-  /** Unprocessed events exist, so shown rows are provisional and an empty set is not a confirmed zero. */
-  processingRequired?: boolean;
 }>();
 
 defineSlots<{
@@ -33,13 +31,9 @@ const expanded = ref<HistoricalBalanceRow[]>([]);
 
 const sorted = computed<HistoricalBalanceRow[]>(() => sortRows(rows));
 
-const emptyDescription = computed<string>(() => {
-  if (filtered)
-    return t('historical_balances.empty_filtered');
-  if (processingRequired)
-    return t('historical_balances.empty_unprocessed');
-  return t('historical_balances.empty');
-});
+const emptyDescription = computed<string>(() => (
+  filtered ? t('historical_balances.empty_filtered') : t('historical_balances.empty')
+));
 
 const cols = computed<DataTableColumn<HistoricalBalanceRow>[]>(() => [
   { cellClass: 'py-0', class: 'w-full', key: 'asset', label: t('common.asset') },
@@ -77,19 +71,6 @@ function toggle(row: HistoricalBalanceRow): void {
   >
     <template #toolbar>
       <slot name="toolbar" />
-    </template>
-    <template #status>
-      <div
-        v-if="processingRequired && rows.length > 0"
-        class="flex items-center gap-1.5 px-4 pt-2 text-caption text-rui-warning"
-        data-testid="historical-balances-table-provisional"
-      >
-        <RuiIcon
-          name="lu-clock"
-          size="14"
-        />
-        <span>{{ t('historical_balances.provisional.table_notice') }}</span>
-      </div>
     </template>
     <template #item.asset="{ row }">
       <AssetDetails

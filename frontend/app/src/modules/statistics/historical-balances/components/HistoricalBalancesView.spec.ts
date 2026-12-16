@@ -19,6 +19,7 @@ const {
   filtered,
   groups,
   loadedAt,
+  loading,
   processingRequired,
   provisional,
   refresh,
@@ -45,6 +46,7 @@ const {
     filtered: ref<boolean>(false),
     groups: groupsRef,
     loadedAt: ref<number>(),
+    loading: ref<boolean>(false),
     processingRequired: processingRequiredRef,
     provisional: computed<boolean>(() => !unwrap(errorRef) && unwrap(processingRequiredRef) && unwrap(groupsRef).length > 0),
     refresh: vi.fn<() => Promise<void>>(),
@@ -62,22 +64,19 @@ vi.mock('@/modules/statistics/historical-balances/use-as-of-date', async () => {
   const { ref } = await import('vue');
   return { useAsOfDate: (): Record<string, unknown> => ({ modelDay: ref('2024-12-31'), restamp, timestamp }) };
 });
-vi.mock('@/modules/statistics/historical-balances/use-historical-balances-at', async () => {
-  const { ref } = await import('vue');
-  return {
-    useHistoricalBalancesAt: (): Record<string, unknown> => ({
-      empty,
-      error,
-      groups,
-      loadedAt,
-      loading: ref(false),
-      processingRequired,
-      provisional,
-      refresh,
-      waitingForProcessing,
-    }),
-  };
-});
+vi.mock('@/modules/statistics/historical-balances/use-historical-balances-at', () => ({
+  useHistoricalBalancesAt: (): Record<string, unknown> => ({
+    empty,
+    error,
+    groups,
+    loadedAt,
+    loading,
+    processingRequired,
+    provisional,
+    refresh,
+    waitingForProcessing,
+  }),
+}));
 vi.mock('@/modules/statistics/historical-balances/use-historical-balance-values', async (importOriginal) => {
   const { ref } = await import('vue');
   return {
@@ -147,6 +146,7 @@ describe('historical balances view', () => {
     exportCsv.mockReset();
     set(groups, [{ asset: 'ETH' }]);
     set(loadedAt, undefined);
+    set(loading, false);
     set(processingRequired, false);
     set(rows, [{ amount: bigNumberify('1'), asset: 'ETH' }]);
     set(timestamp, 1735689599);
@@ -337,7 +337,7 @@ describe('historical balances view', () => {
     expect(wrapper.find('[data-testid=historical-balances-waiting-progress]').exists()).toBe(true);
   });
 
-  it('should pass background processing progress to the waiting state when processing is already running', async () => {
+  it('should pass background processing progress and phase to the waiting state when processing is already running', async () => {
     set(groups, []);
     set(rows, []);
     set(processingRequired, true);
@@ -350,8 +350,84 @@ describe('historical balances view', () => {
 
     const waiting = wrapper.getComponent(HistoricalBalancesWaitingState);
     expect(waiting.props('processing')).toBe(true);
+    expect(waiting.props('phase')).toBe(HistoricalBalanceProcessingPhase.BALANCES);
     expect(waiting.props('progress')).toEqual({ current: 40, total: 100 });
+    expect(wrapper.get('[data-testid=historical-balances-waiting]').text()).toContain('historical_balances.processing.phase_balances');
     expect(wrapper.get('[data-testid=historical-balances-waiting-progress]').text()).toContain('historical_balances.processing.progress');
+  });
+
+  it('should stay busy on the waiting state while reloading after processing completes', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    const store = useHistoricalBalanceProcessingStore();
+
+    await wrapper.get('[data-testid=historical-balances-process]').trigger('click');
+    await flushPromises();
+    store.notifyHistoricalBalanceProcessingStarted();
+    await flushPromises();
+
+    set(loading, true);
+    store.notifyHistoricalBalanceProcessingCompleted();
+    await flushPromises();
+
+    const waiting = wrapper.getComponent(HistoricalBalancesWaitingState);
+    expect(waiting.props('processing')).toBe(true);
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-waiting-progress]').exists()).toBe(true);
+
+    set(loading, false);
+    await flushPromises();
+
+    expect(wrapper.getComponent(HistoricalBalancesWaitingState).props('processing')).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+  });
+
+  it('should report a failed background processing pass on the waiting screen', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    const store = useHistoricalBalanceProcessingStore();
+
+    await wrapper.get('[data-testid=historical-balances-process]').trigger('click');
+    await flushPromises();
+    store.notifyHistoricalBalanceProcessingStarted();
+    store.notifyHistoricalBalanceProcessingCompleted();
+    store.notifyHistoricalBalanceProcessingFailed('database is locked');
+    await flushPromises();
+
+    expect(wrapper.getComponent(HistoricalBalancesWaitingState).props('processing')).toBe(false);
+    expect(wrapper.get('[data-testid=historical-balances-process-failed]').text()).toContain('historical_balances.processing.run_failed');
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+  });
+
+  it('should clear a stale not-started message when a background pass starts', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(processingRequired, true);
+    triggerProcessing.mockResolvedValueOnce(false);
+    const wrapper = createWrapper();
+
+    await wrapper.get('[data-testid=historical-balances-process]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid=historical-balances-process-not-started]').exists()).toBe(true);
+
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingStarted();
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid=historical-balances-process-not-started]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-waiting-progress]').exists()).toBe(true);
+  });
+
+  it('should show a failed background pass in the provisional banner', async () => {
+    set(processingRequired, true);
+    const wrapper = createWrapper();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingFailed('database is locked');
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid=historical-balances-process-failed]').text()).toContain('historical_balances.processing.run_failed');
   });
 
   it('should label existing rows and total as provisional while events are unprocessed', async () => {
@@ -363,7 +439,6 @@ describe('historical balances view', () => {
     expect(wrapper.get('[data-testid=historical-balances-processing]').text()).toContain('historical_balances.processing.message');
     expect(wrapper.get('[data-testid=historical-balances-provisional-badge]').text()).toBe('historical_balances.provisional.badge');
     const table = wrapper.getComponent(HistoricalBalancesTable);
-    expect(table.props('processingRequired')).toBe(true);
     expect(table.props('rows')).toEqual(get(rows));
   });
 
@@ -378,7 +453,6 @@ describe('historical balances view', () => {
     expect(wrapper.find('[data-testid=historical-balances-processing]').exists()).toBe(true);
     const table = wrapper.getComponent(HistoricalBalancesTable);
     expect(table.props('filtered')).toBe(true);
-    expect(table.props('processingRequired')).toBe(true);
   });
 
   it('should render the table as processed and empty on a date before the first event', async () => {
@@ -393,7 +467,6 @@ describe('historical balances view', () => {
     expect(wrapper.find('[data-testid=historical-balances-provisional-badge]').exists()).toBe(false);
     const table = wrapper.getComponent(HistoricalBalancesTable);
     expect(table.props('filtered')).toBe(false);
-    expect(table.props('processingRequired')).toBe(false);
     expect(table.props('rows')).toEqual([]);
   });
 
@@ -407,7 +480,6 @@ describe('historical balances view', () => {
     expect(wrapper.find('[data-testid=historical-balances-processing]').exists()).toBe(false);
     const table = wrapper.getComponent(HistoricalBalancesTable);
     expect(table.props('filtered')).toBe(true);
-    expect(table.props('processingRequired')).toBe(false);
   });
 
   it('should show a failure in place of the total', async () => {

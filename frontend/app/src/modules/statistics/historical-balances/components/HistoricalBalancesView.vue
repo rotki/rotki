@@ -58,12 +58,27 @@ const { blockedReason, exportCsv } = useHistoricalBalancesExport({
   summary,
   timestamp: shownAt,
 });
-const { processingProgress, processingRunning } = storeToRefs(useHistoricalBalanceProcessingStore());
+const { processingPhase, processingProgress } = storeToRefs(useHistoricalBalanceProcessingStore());
 const { failure, processNow, state: processingState } = useHistoricalBalancesProcessing();
 
 const isProcessing = computed<boolean>(() =>
-  get(processingState) === ProcessingState.RUNNING || get(processingRunning),
+  get(processingState) === ProcessingState.RUNNING
+  || (get(processingState) === ProcessingState.DONE && get(loading)),
 );
+
+const processingFailureMessage = computed<string | undefined>(() => {
+  if (get(isProcessing))
+    return undefined;
+  if (get(processingState) === ProcessingState.FAILED)
+    return t('historical_balances.processing.failed', { message: get(failure) });
+  if (get(processingState) === ProcessingState.RUN_FAILED) {
+    const message = get(failure);
+    return message
+      ? t('historical_balances.processing.run_failed', { message })
+      : t('historical_balances.processing.run_failed_generic');
+  }
+  return undefined;
+});
 
 /** A day came back empty after events were processed, so there is nothing left to offer. */
 const emptyAfterProcessing = computed<boolean>(() => !get(processingRequired) && get(processingState) === ProcessingState.DONE);
@@ -137,18 +152,18 @@ async function reload(): Promise<void> {
           </RuiButton>
         </div>
         <div
-          v-if="processingState === ProcessingState.NOT_STARTED"
+          v-if="!isProcessing && processingState === ProcessingState.NOT_STARTED"
           class="mt-2 text-body-2"
           data-testid="historical-balances-process-not-started"
         >
           {{ t('historical_balances.processing.not_started') }}
         </div>
         <div
-          v-else-if="processingState === ProcessingState.FAILED"
+          v-else-if="processingFailureMessage"
           class="mt-2 text-body-2"
           data-testid="historical-balances-process-failed"
         >
-          {{ t('historical_balances.processing.failed', { message: failure }) }}
+          {{ processingFailureMessage }}
         </div>
       </RuiAlert>
 
@@ -165,6 +180,7 @@ async function reload(): Promise<void> {
         :processing="isProcessing"
         :processing-state="processingState"
         :failure="failure"
+        :phase="processingPhase"
         :progress="processingProgress"
         @process="processNow()"
       />
@@ -250,7 +266,6 @@ async function reload(): Promise<void> {
         :rows="rows"
         :loading="loading"
         :filtered="filtered && !empty"
-        :processing-required="processingRequired"
       >
         <template #toolbar>
           <HistoricalBalancesFilters

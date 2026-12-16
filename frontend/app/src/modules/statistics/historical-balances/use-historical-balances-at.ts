@@ -1,9 +1,11 @@
+import { startPromise } from '@shared/utils';
 import { watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, type DeepReadonly, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue, watch } from 'vue';
 import { useHistoricalBalancesApi } from '@/modules/balances/api/use-historical-balances-api';
 import { logger } from '@/modules/core/common/logging/logging';
+import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useSyncCompleted } from '@/modules/shell/sync-progress/use-sync-completed';
 import { groupByAsset, type HistoricalAssetGroup } from '@/modules/statistics/historical-balances/historical-balances-grouping';
@@ -47,7 +49,7 @@ export function useHistoricalBalancesAt(timestamp: MaybeRefOrGetter<number>): Us
   const error = ref<string>();
   const processingRequired = shallowRef<boolean>(false);
 
-  const { historicalBalanceProcessingCompleted } = storeToRefs(useHistoricalBalanceProcessingStore());
+  const { historicalBalanceProcessingCompleted, processingPhase } = storeToRefs(useHistoricalBalanceProcessingStore());
   const { fetchHistoricalBalances } = useHistoricalBalancesApi();
   const { syncCompleted } = useSyncCompleted();
 
@@ -99,6 +101,10 @@ export function useHistoricalBalancesAt(timestamp: MaybeRefOrGetter<number>): Us
   watchImmediate(() => toValue(timestamp), refresh);
   watch(syncCompleted, refresh);
   watch(historicalBalanceProcessingCompleted, refresh);
+  watch(processingPhase, (phase, previous) => {
+    if (phase === HistoricalBalanceProcessingPhase.COST_BASIS && previous !== HistoricalBalanceProcessingPhase.COST_BASIS)
+      startPromise(refresh());
+  });
 
   return {
     empty,

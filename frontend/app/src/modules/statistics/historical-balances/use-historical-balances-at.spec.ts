@@ -5,6 +5,7 @@ import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type EffectScope, effectScope, type Ref, ref } from 'vue';
+import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types/status-types';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useHistoricalBalancesAt } from './use-historical-balances-at';
 
@@ -136,6 +137,24 @@ describe('useHistoricalBalancesAt', () => {
     useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
     await flushPromises();
 
+    expect(fetchHistoricalBalances).toHaveBeenCalledTimes(2);
+  });
+
+  it('should reload once when processing advances to cost basis', async () => {
+    create(ref<number>(100));
+    await flushPromises();
+    const store = useHistoricalBalanceProcessingStore();
+
+    store.notifyHistoricalBalanceProcessingProgressed(HistoricalBalanceProcessingPhase.BALANCES, { current: 5, total: 10 });
+    await flushPromises();
+    expect(fetchHistoricalBalances).toHaveBeenCalledTimes(1);
+
+    store.notifyHistoricalBalanceProcessingProgressed(HistoricalBalanceProcessingPhase.COST_BASIS, { current: 1, total: 10 });
+    await flushPromises();
+    expect(fetchHistoricalBalances).toHaveBeenCalledTimes(2);
+
+    store.notifyHistoricalBalanceProcessingProgressed(HistoricalBalanceProcessingPhase.COST_BASIS, { current: 2, total: 10 });
+    await flushPromises();
     expect(fetchHistoricalBalances).toHaveBeenCalledTimes(2);
   });
 
