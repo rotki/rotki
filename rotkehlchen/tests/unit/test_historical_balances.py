@@ -1,9 +1,10 @@
 import json
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
@@ -4999,3 +5000,153 @@ def test_aave_liquidation_payback_debt_still_debits_wallet_bucket(
         dust_threshold=ZERO,
     ) is None
     assert plain_balances == {}
+
+
+def test_concurrent_event_deletion_aborts_historical_balances_cleanly(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """Deleting a loaded, not-yet-flushed event mid-pass aborts historical balances cleanly as
+    stale instead of crashing with IntegrityError, and resuming matches a clean run."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        ev1_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1_000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('5'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+        ev2_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(2_000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('3'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+        ev3_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(3_000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('2'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+        ev4_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(4_000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('1'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+
+    from rotkehlchen.tasks.historical_balances import (
+        _apply_to_buckets as real_apply_to_buckets,
+    )
+
+    deleted = False
+
+    def delete_ev3_when_processing_ev4(*args: Any, **kwargs: Any) -> None:
+        nonlocal deleted
+        event = kwargs['event']
+        if not deleted and event.identifier == ev4_id:
+            deleted = True
+            with database.user_write() as write_cursor:
+                write_cursor.execute('DELETE FROM history_events WHERE identifier = ?', (ev3_id,))
+        real_apply_to_buckets(*args, **kwargs)
+
+    with (
+        patch('rotkehlchen.tasks.historical_balances.METRICS_BATCH_SIZE', 2),
+        patch(
+            'rotkehlchen.tasks.historical_balances._apply_to_buckets',
+            side_effect=delete_ev3_when_processing_ev4,
+        ),
+    ):
+        assert process_historical_balances(database, messages_aggregator) is False
+
+    assert deleted is True
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS,
+        ) is None
+        stale_from_ts = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        )
+        mod_ts = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        )
+        assert stale_from_ts == '0'
+        assert mod_ts is not None
+        assert int(mod_ts) > 0
+
+    assert process_historical_balances(database, messages_aggregator) is True
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) is None
+        assert cursor.execute(
+            'SELECT event_identifier, metric_value FROM event_metrics ORDER BY timestamp',
+        ).fetchall() == [(ev1_id, '5'), (ev2_id, '8'), (ev4_id, '7')]
+
+
+def test_non_missing_event_integrity_error_reraises_in_historical_balances(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """An IntegrityError in _write_metrics_batch when all batch events still exist re-raises."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1_000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('5'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+
+    with (
+        patch(
+            'rotkehlchen.tasks.historical_balances._write_metrics_batch',
+            side_effect=sqlcipher.IntegrityError('UNIQUE constraint failed'),  # pylint: disable=no-member
+        ),
+        pytest.raises(sqlcipher.IntegrityError, match='UNIQUE constraint failed'),  # pylint: disable=no-member
+    ):
+        process_historical_balances(database, messages_aggregator)

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.cost_basis.lots import BasisSource, BucketLots
 from rotkehlchen.accounting.cost_basis.pnl import (
@@ -10108,3 +10109,266 @@ def test_hyperliquid_perp_fills_cost_basis_and_pnl(database: DBHandler) -> None:
     )
     assert pnl['num_unruled_events'] == 0
     assert pnl['report_readiness']['ready'] is True
+
+
+@pytest.mark.parametrize('raw_delete', [False, True])
+def test_concurrent_event_deletion_aborts_cleanly_and_resumes_to_clean_state(
+        database: DBHandler,
+        raw_delete: bool,
+) -> None:
+    """Deleting a loaded, not-yet-flushed event mid-pass aborts cleanly as stale instead of
+    crashing with IntegrityError, and resuming matches a clean run on the final events."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=2, amount='1', event_type=HistoryEventType.SPEND),
+        ])
+
+    def price_lookup(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        if from_asset == A_ETH:
+            return Price(FVal(ETH_PRICES[timestamp]))
+        raise NoPriceForGivenTimestamp(from_asset=from_asset, to_asset=to_asset, time=timestamp)
+
+    # Complete an initial pass so a terminal checkpoint exists before the incremental events.
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price_lookup
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    # Add 4 more events; deleting at=3 mid-pass changes the lot basis consumed by at=5 (from
+    # 2000 to 4000), proving simply skipping the missing row would leave wrong basis downstream.
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            _event(at=3, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=4, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=5, amount='1', event_type=HistoryEventType.SPEND),
+            _event(at=6, amount='1', event_type=HistoryEventType.SPEND),
+        ])
+        id_at_3 = write_cursor.execute(
+            'SELECT identifier FROM history_events WHERE timestamp = ?',
+            (_ts_ms(3),),
+        ).fetchone()[0]
+
+    deleted = False
+
+    def price_lookup_deleting_at_3(
+            from_asset: Asset,
+            to_asset: Asset,
+            timestamp: Timestamp,
+    ) -> Price:
+        nonlocal deleted
+        # Trigger deletion once at=4 is being priced (at=3 is already loaded and applied into
+        # in-memory lots, and at=5 will consume at=3's lot before the batch flushes).
+        if not deleted and timestamp == _ts(4):
+            deleted = True
+            if raw_delete:
+                with database.user_write() as write_cursor:
+                    write_cursor.execute(
+                        'DELETE FROM history_events WHERE identifier = ?',
+                        (id_at_3,),
+                    )
+            else:
+                assert events_db.delete_history_events_by_identifier(
+                    identifiers=[id_at_3],
+                    force_delete=True,
+                ) is None
+        return price_lookup(from_asset, to_asset, timestamp)
+
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_BATCH_SIZE', 10),
+    ):
+        historian.return_value.query_historical_price = price_lookup_deleting_at_3
+        assert process_cost_basis(database, database.msg_aggregator) is False
+
+    assert deleted is True
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+        ) is None
+        assert get_cost_basis_stalled_info(cursor=cursor, database=database) is None
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
+        ) is None
+        stale_from_ts = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        )
+        mod_ts = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
+        )
+        assert stale_from_ts is not None
+        assert int(stale_from_ts) <= _ts_ms(3)
+        assert mod_ts is not None
+        assert int(mod_ts) > 0
+
+    # Resume and verify it completes cleanly and matches a fresh run on the final events.
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price_lookup
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) is None
+        resumed_rows = cursor.execute(
+            f'SELECT {ROW_COLUMNS} FROM event_cost_basis ORDER BY timestamp, event_identifier',
+        ).fetchall()
+        resumed_checkpoints = cursor.execute(
+            'SELECT timestamp, state FROM cost_basis_checkpoints ORDER BY timestamp',
+        ).fetchall()
+
+    # Wipe derived state and run cleanly from scratch on the same final events.
+    with database.user_write() as write_cursor:
+        write_cursor.execute('DELETE FROM event_cost_basis')
+        write_cursor.execute('DELETE FROM cost_basis_checkpoints')
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?)',
+            (
+                DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS.value,
+            ),
+        )
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price_lookup
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    with database.conn.read_ctx() as cursor:
+        clean_rows = cursor.execute(
+            f'SELECT {ROW_COLUMNS} FROM event_cost_basis ORDER BY timestamp, event_identifier',
+        ).fetchall()
+        clean_checkpoints = cursor.execute(
+            'SELECT timestamp, state FROM cost_basis_checkpoints ORDER BY timestamp',
+        ).fetchall()
+
+    assert resumed_rows == clean_rows
+    assert resumed_checkpoints == clean_checkpoints
+    # at=5 must consume the lot from at=4 (basis 4000), not the deleted at=3 lot (basis 2000).
+    spend_rows = [row for row in resumed_rows if row[3] == 'spend']
+    assert spend_rows[1][9] == '4000'
+
+
+def test_concurrent_event_deletion_after_earlier_batch_and_checkpoint_resumes_cleanly(
+        database: DBHandler,
+) -> None:
+    """Deleting a loaded event in a later batch during an initial pass with committed batches and
+    checkpoints aborts cleanly and resumes to the exact same state as a clean run."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        events_db.add_history_events(write_cursor=write_cursor, history=[
+            _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=2, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=3, amount='1', event_type=HistoryEventType.SPEND),
+            _event(at=4, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=5, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=6, amount='1', event_type=HistoryEventType.RECEIVE),
+        ])
+        id_at_5 = write_cursor.execute(
+            'SELECT identifier FROM history_events WHERE timestamp = ?',
+            (_ts_ms(5),),
+        ).fetchone()[0]
+
+    deleted = False
+
+    def price_lookup(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        nonlocal deleted
+        # Batch 1 flushes [at=1, at=2] + checkpoint; Batch 2 flushes [at=3, at=4] + checkpoint;
+        # while building Batch 3 ([at=5, at=6]), delete at=5 before Batch 3 flushes.
+        if not deleted and timestamp == _ts(6):
+            deleted = True
+            assert events_db.delete_history_events_by_identifier(
+                identifiers=[id_at_5],
+                force_delete=True,
+            ) is None
+        if from_asset == A_ETH:
+            return Price(FVal(ETH_PRICES[timestamp]))
+        raise NoPriceForGivenTimestamp(from_asset=from_asset, to_asset=to_asset, time=timestamp)
+
+    # Batch size 2 and checkpoint interval 2 commit earlier batches + checkpoints before failing
+    # on the later batch containing [at=5, at=6].
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_BATCH_SIZE', 2),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 2),
+    ):
+        historian.return_value.query_historical_price = price_lookup
+        assert process_cost_basis(database, database.msg_aggregator) is False
+
+    assert deleted is True
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+        ) is None
+        assert get_cost_basis_stalled_info(cursor=cursor, database=database) is None
+        assert get_unprocessed_from_ts(cursor=cursor, database=database) == TimestampMS(0)
+
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_BATCH_SIZE', 2),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 2),
+    ):
+        historian.return_value.query_historical_price = price_lookup
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    with database.conn.read_ctx() as cursor:
+        resumed_rows = cursor.execute(
+            f'SELECT {ROW_COLUMNS} FROM event_cost_basis ORDER BY timestamp, event_identifier',
+        ).fetchall()
+
+    with database.user_write() as write_cursor:
+        write_cursor.execute('DELETE FROM event_cost_basis')
+        write_cursor.execute('DELETE FROM cost_basis_checkpoints')
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?)',
+            (
+                DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS.value,
+            ),
+        )
+
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_BATCH_SIZE', 2),
+        patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 2),
+    ):
+        historian.return_value.query_historical_price = price_lookup
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    with database.conn.read_ctx() as cursor:
+        clean_rows = cursor.execute(
+            f'SELECT {ROW_COLUMNS} FROM event_cost_basis ORDER BY timestamp, event_identifier',
+        ).fetchall()
+
+    assert resumed_rows == clean_rows
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_non_missing_event_integrity_error_still_fails(database: DBHandler) -> None:
+    """An IntegrityError when all batch events still exist is re-raised and recorded as failed."""
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(write_cursor=write_cursor, history=[
+            _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
+        ])
+
+    with (
+        patch(
+            'rotkehlchen.tasks.cost_basis._write_rows',
+            side_effect=sqlcipher.IntegrityError('CHECK constraint failed: method'),  # pylint: disable=no-member
+        ),
+        pytest.raises(sqlcipher.IntegrityError, match='CHECK constraint failed'),  # pylint: disable=no-member
+    ):
+        process_cost_basis(database, database.msg_aggregator)
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+        ) is not None

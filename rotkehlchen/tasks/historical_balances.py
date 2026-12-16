@@ -6,6 +6,8 @@ from contextlib import suppress
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 
+from sqlcipher3 import dbapi2 as sqlcipher
+
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
@@ -31,7 +33,7 @@ from rotkehlchen.chain.hyperliquid.modules.project_x.constants import CPT_PROJEC
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_ETH2
-from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents, get_bitcoin_counterparty_addresses
@@ -99,7 +101,7 @@ from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.db.dbhandler import DBHandler
@@ -768,8 +770,10 @@ def process_historical_balances(
 ) -> bool:
     """Process events and compute balance metrics.
 
-    Returns True once processing runs to completion. The ``skip_if_running`` decorator returns
-    None instead when another run holds the lock; remediation callers must distinguish that case.
+    Returns True once processing runs to completion, or False if it stopped early because a
+    concurrently deleted event made the loaded batch stale. The ``skip_if_running`` decorator
+    returns None instead when another run holds the lock; remediation callers must distinguish
+    that case.
     When a chain aggregator is supplied, negative rebasing balances can make cached or archive-node
     historical balance queries. Results are cached per address, token and block.
     A caller that has more to do before the processing counts as complete, like the cost basis
@@ -959,25 +963,24 @@ def process_historical_balances(
             )
 
         if len(metrics_batch) >= METRICS_BATCH_SIZE:
-            with database.user_write() as write_cursor:
-                _write_metrics_batch(
-                    write_cursor=write_cursor,
-                    metrics_batch=metrics_batch,
-                    from_ts=from_ts,
-                    first_batch_written=first_batch_written,
-                )
+            if not _flush_metrics_batch(
+                database=database,
+                metrics_batch=metrics_batch,
+                from_ts=from_ts,
+                first_batch_written=first_batch_written,
+            ):
+                return False
             first_batch_written, metrics_batch = True, []
             checkpoint()  # cancellation checkpoint of the balance processing loop
             time.sleep(0)
 
-    if len(metrics_batch) != 0 or not first_batch_written:
-        with database.user_write() as write_cursor:
-            _write_metrics_batch(
-                write_cursor=write_cursor,
-                metrics_batch=metrics_batch,
-                from_ts=from_ts,
-                first_batch_written=first_batch_written,
-            )
+    if (len(metrics_batch) != 0 or not first_batch_written) and not _flush_metrics_batch(
+        database=database,
+        metrics_batch=metrics_batch,
+        from_ts=from_ts,
+        first_batch_written=first_batch_written,
+    ):
+        return False
 
     issues_manager = DataIssuesManager(database)
     issues_manager.resolve_superseded_negative_balance_issues(assets=rebasing_assets)
@@ -1079,6 +1082,9 @@ def retry_rebasing_token_issue(
 
     if processing_completed is None:
         _fail_rebasing_remediation(database, issue_id, 'processing_already_running')
+        return
+    if not processing_completed:
+        _fail_rebasing_remediation(database, issue_id, 'processing_interrupted')
         return
 
     issues_manager = DataIssuesManager(database)
@@ -1215,6 +1221,26 @@ def _finalize_processing(
         )
 
 
+def find_missing_event_ids(
+        database: DBHandler,
+        event_ids: Collection[int],
+) -> set[int]:
+    """Return the subset of `event_ids` that no longer exist in `history_events`."""
+    unique_ids = list(set(event_ids))
+    if len(unique_ids) == 0:
+        return set()
+    existing: set[int] = set()
+    with database.conn.read_ctx() as cursor:
+        for chunk, placeholders in get_query_chunks(data=unique_ids):
+            existing.update(
+                row[0] for row in cursor.execute(
+                    f'SELECT identifier FROM history_events WHERE identifier IN ({placeholders})',
+                    chunk,
+                )
+            )
+    return set(unique_ids) - existing
+
+
 def _write_metrics_batch(
         write_cursor: DBCursor,
         metrics_batch: list[MetricRow],
@@ -1238,6 +1264,53 @@ def _write_metrics_batch(
             'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             metrics_batch,
         )
+
+
+def _flush_metrics_batch(
+        database: DBHandler,
+        metrics_batch: list[MetricRow],
+        from_ts: TimestampMS | None,
+        first_batch_written: bool,
+) -> bool:
+    """Flush `metrics_batch` to DB, aborting cleanly as stale if a loaded event was deleted.
+
+    Returns True on success, or False if a foreign-key `IntegrityError` was caused by one or more
+    events disappearing from `history_events` while the pass ran. Other integrity errors re-raise.
+    """
+    try:
+        with database.user_write() as write_cursor:
+            _write_metrics_batch(
+                write_cursor=write_cursor,
+                metrics_batch=metrics_batch,
+                from_ts=from_ts,
+                first_batch_written=first_batch_written,
+            )
+    except sqlcipher.IntegrityError:  # pylint: disable=no-member
+        missing_ids = find_missing_event_ids(
+            database=database,
+            event_ids=[row[0] for row in metrics_batch if row[0] is not None],
+        )
+        if len(missing_ids) == 0:
+            raise
+        stale_from_ts = (
+            TimestampMS(0)
+            if from_ts is None
+            else TimestampMS(min(from_ts, *(row[7] for row in metrics_batch)))
+        )
+        log.info(
+            'Stopping historical balance processing after concurrent deletion of %s events; '
+            'marking stale from %s',
+            len(missing_ids),
+            stale_from_ts,
+        )
+        with database.user_write() as write_cursor:
+            mark_stale_from_ts(
+                write_cursor=write_cursor,
+                from_ts=stale_from_ts,
+                include_cost_basis=False,
+            )
+        return False
+    return True
 
 
 def _bucket_key(bucket: Bucket) -> BucketKey:
@@ -1598,6 +1671,11 @@ def _maybe_add_profit_event(
 
     db_events = DBHistoryEvents(database)
     with database.user_write() as write_cursor:
+        if write_cursor.execute(
+            'SELECT 1 FROM history_events WHERE identifier=?',
+            (event.identifier,),
+        ).fetchone() is None:
+            return None
         # If the entire amount of the withdrawal is profit, convert the withdrawal itself
         # to an receive/reward event
         if (new_withdraw_amount := event.amount - profit_amount) == ZERO:

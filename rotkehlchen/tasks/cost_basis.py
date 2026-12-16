@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from itertools import starmap
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
+from sqlcipher3 import dbapi2 as sqlcipher
+
 from rotkehlchen.accounting.cost_basis.eth2 import Eth2StakingCostBasis, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_POOL_DEPLETED,
@@ -80,7 +82,7 @@ from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
-from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
@@ -130,6 +132,7 @@ from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
     Bucket,
     _get_wallet_protocol,
+    find_missing_event_ids,
     get_single_exchange_labels,
     process_historical_balances,
     resolve_bucket_asset_ids,
@@ -2668,6 +2671,76 @@ def _finalize_processing(
         )
 
 
+def _stale_abort_from_ts(
+        from_ts: TimestampMS | None,
+        first_batch_written: bool,
+        last_committed_processed_ts: TimestampMS | None,
+        rows: Sequence[CostBasisRow],
+) -> TimestampMS:
+    """Return the earliest timestamp to reprocess after a batch fails due to deleted events."""
+    if from_ts is None and not first_batch_written:
+        return TimestampMS(0)
+    candidates: list[int] = [row[5] for row in rows]
+    if not first_batch_written:
+        assert from_ts is not None
+        candidates.append(from_ts)
+    elif last_committed_processed_ts is not None:
+        candidates.append(last_committed_processed_ts)
+    else:
+        candidates.append(0 if from_ts is None else from_ts)
+    return TimestampMS(min(candidates))
+
+
+def _abort_if_events_deleted(
+        database: DBHandler,
+        from_ts: TimestampMS | None,
+        first_batch_written: bool,
+        last_committed_processed_ts: TimestampMS | None,
+        rows: Sequence[CostBasisRow],
+) -> bool:
+    """Abort the pass cleanly as stale if any row in `rows` references a deleted history event.
+
+    Returns True when missing events were found and the stale markers were updated; returns False
+    when all events still exist so the caller re-raises the original `IntegrityError`.
+    """
+    missing_ids = find_missing_event_ids(
+        database=database,
+        event_ids=[row[0] for row in rows],
+    )
+    if len(missing_ids) == 0:
+        return False
+
+    stale_from_ts = _stale_abort_from_ts(
+        from_ts=from_ts,
+        first_batch_written=first_batch_written,
+        last_committed_processed_ts=last_committed_processed_ts,
+        rows=rows,
+    )
+    log.info(
+        'Stopping cost basis processing after concurrent deletion of %s events; '
+        'marking stale from %s',
+        len(missing_ids),
+        stale_from_ts,
+    )
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?, ?, ?)',
+            (
+                DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS.value,
+                DBCacheStatic.COST_BASIS_PASS_MODIFICATION_TS.value,
+                DBCacheStatic.LAST_COST_BASIS_FAILURE_TS.value,
+                DBCacheStatic.COST_BASIS_STALLED_REASON.value,
+                DBCacheStatic.COST_BASIS_STALLED_SINCE.value,
+            ),
+        )
+        mark_stale_from_ts(
+            write_cursor=write_cursor,
+            from_ts=stale_from_ts,
+            include_balances=False,
+        )
+    return True
+
+
 def _record_failure(
         database: DBHandler,
         cost_basis_pass: _CostBasisPass,
@@ -3019,6 +3092,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         start_ts,
     )
     first_batch_written, total_events = False, len(events)
+    last_committed_processed_ts: TimestampMS | None = None
     resolved_from_ts: TimestampMS | None = from_ts
     max_seen_ts = TimestampMS(0)
     pair_lookup = (
@@ -3103,36 +3177,50 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 len(cost_basis_pass.rows) >= COST_BASIS_BATCH_SIZE
             ):
                 processed_ts: TimestampMS | None = None
-                with database.user_write() as write_cursor:
-                    _write_rows(
-                        write_cursor=write_cursor,
-                        rows=cost_basis_pass.rows,
+                try:
+                    with database.user_write() as write_cursor:
+                        _write_rows(
+                            write_cursor=write_cursor,
+                            rows=cost_basis_pass.rows,
+                            from_ts=from_ts,
+                            first_batch_written=first_batch_written,
+                            match_snapshot=snapshot_to_write,
+                            collections_revision=collections_revision_to_write,
+                        )
+                        if checkpoint_ts is not None:
+                            _write_checkpoint(
+                                write_cursor=write_cursor,
+                                cost_basis_pass=cost_basis_pass,
+                                timestamp=checkpoint_ts,
+                                events_since_interval=0,
+                                replace_timestamp=restored_terminal_ts,
+                            )
+                            restored_terminal_ts = None
+                            events_since_interval = 0
+                        next_idx = idx + 1
+                        if next_idx < total_events:
+                            processed_ts = events[next_idx].timestamp
+                            if (earliest_deferred_ts := cost_basis_pass.earliest_deferred_ts) is not None:  # noqa: E501
+                                processed_ts = min(processed_ts, earliest_deferred_ts)
+                            _record_progress(
+                                write_cursor=write_cursor,
+                                processed_ts=processed_ts,
+                                modification_ts_at_start=modification_ts_at_start,
+                            )
+                except sqlcipher.IntegrityError:  # pylint: disable=no-member
+                    if _abort_if_events_deleted(
+                        database=database,
                         from_ts=from_ts,
                         first_batch_written=first_batch_written,
-                        match_snapshot=snapshot_to_write,
-                        collections_revision=collections_revision_to_write,
-                    )
-                    if checkpoint_ts is not None:
-                        _write_checkpoint(
-                            write_cursor=write_cursor,
-                            cost_basis_pass=cost_basis_pass,
-                            timestamp=checkpoint_ts,
-                            events_since_interval=0,
-                            replace_timestamp=restored_terminal_ts,
-                        )
-                        restored_terminal_ts = None
-                        events_since_interval = 0
-                    next_idx = idx + 1
-                    if next_idx < total_events:
-                        processed_ts = events[next_idx].timestamp
-                        if (earliest_deferred_ts := cost_basis_pass.earliest_deferred_ts) is not None:  # noqa: E501
-                            processed_ts = min(processed_ts, earliest_deferred_ts)
-                        _record_progress(
-                            write_cursor=write_cursor,
-                            processed_ts=processed_ts,
-                            modification_ts_at_start=modification_ts_at_start,
-                        )
+                        last_committed_processed_ts=last_committed_processed_ts,
+                        rows=cost_basis_pass.rows,
+                    ):
+                        record_failure = False
+                        return False
+                    raise
                 first_batch_written, cost_basis_pass.rows = True, []
+                if processed_ts is not None:
+                    last_committed_processed_ts = processed_ts
                 _write_cost_basis_issues(database, cost_basis_pass)
                 if processed_ts is not None and (
                     resolved_from_ts is None or processed_ts > resolved_from_ts
@@ -3147,30 +3235,42 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 checkpoint()  # cancellation checkpoint of the cost basis processing loop
                 time.sleep(0)
 
-        with database.user_write() as write_cursor:  # also when empty, to drop the replaced rows
-            _write_rows(
-                write_cursor=write_cursor,
-                rows=cost_basis_pass.rows,
+        try:
+            with database.user_write() as write_cursor:  # also when empty, to drop the replaced rows  # noqa: E501
+                _write_rows(
+                    write_cursor=write_cursor,
+                    rows=cost_basis_pass.rows,
+                    from_ts=from_ts,
+                    first_batch_written=first_batch_written,
+                    match_snapshot=snapshot_to_write,
+                    collections_revision=collections_revision_to_write,
+                )
+                if (
+                    interrupted is None and
+                    total_events != 0 and
+                    not cost_basis_pass.has_pending_pair
+                ):
+                    _write_checkpoint(
+                        write_cursor=write_cursor,
+                        cost_basis_pass=cost_basis_pass,
+                        timestamp=TimestampMS(max_seen_ts + 1),
+                        events_since_interval=(
+                            0 if events_since_interval >= COST_BASIS_CHECKPOINT_INTERVAL
+                            else events_since_interval
+                        ),
+                        replace_timestamp=restored_terminal_ts,
+                    )
+        except sqlcipher.IntegrityError:  # pylint: disable=no-member
+            if _abort_if_events_deleted(
+                database=database,
                 from_ts=from_ts,
                 first_batch_written=first_batch_written,
-                match_snapshot=snapshot_to_write,
-                collections_revision=collections_revision_to_write,
-            )
-            if (
-                interrupted is None and
-                total_events != 0 and
-                not cost_basis_pass.has_pending_pair
+                last_committed_processed_ts=last_committed_processed_ts,
+                rows=cost_basis_pass.rows,
             ):
-                _write_checkpoint(
-                    write_cursor=write_cursor,
-                    cost_basis_pass=cost_basis_pass,
-                    timestamp=TimestampMS(max_seen_ts + 1),
-                    events_since_interval=(
-                        0 if events_since_interval >= COST_BASIS_CHECKPOINT_INTERVAL
-                        else events_since_interval
-                    ),
-                    replace_timestamp=restored_terminal_ts,
-                )
+                record_failure = False
+                return False
+            raise
         _write_cost_basis_issues(database, cost_basis_pass)
         if interrupted is not None:
             if resolved_from_ts is None or interrupted.at > resolved_from_ts:
@@ -3268,6 +3368,9 @@ def process_balances_and_cost_basis(
         )) is None:
             ran = False
             return None
+
+        if not processed:
+            return False
 
         process_cost_basis(
             database=database,
