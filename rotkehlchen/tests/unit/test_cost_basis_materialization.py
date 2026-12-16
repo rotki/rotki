@@ -10111,6 +10111,60 @@ def test_hyperliquid_perp_fills_cost_basis_and_pnl(database: DBHandler) -> None:
     assert pnl['report_readiness']['ready'] is True
 
 
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('during_balances', [True, False], ids=['balances', 'cost_basis'])
+def test_raw_deletion_retries_both_passes(database: DBHandler, during_balances: bool) -> None:
+    """Either pass can discover an untracked deletion after the other has committed."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        events_db.add_history_events(cursor, [
+            _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=2, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=3, amount='1', event_type=HistoryEventType.SPEND),
+        ])
+    assert process_historical_balances(database, database.msg_aggregator) is True
+    if during_balances:
+        assert process_cost_basis(database, database.msg_aggregator) is True
+
+    with database.conn.read_ctx() as cursor:
+        loaded = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(order_by_rules=[('timestamp', True)]),
+        )
+        version = database.get_static_cache(cursor, DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION)
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM history_events WHERE timestamp=?', (_ts_ms(1),))
+
+    with patch.object(DBHistoryEvents, 'get_history_events_internal', return_value=loaded):
+        process = process_balances_and_cost_basis if during_balances else process_cost_basis
+        assert process(database, database.msg_aggregator) is False
+
+    with database.conn.read_ctx() as cursor:
+        stale, new_version = database.get_static_caches(
+            cursor=cursor,
+            names=(
+                DBCacheStatic.STALE_BALANCES_FROM_TS,
+                DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
+            ),
+        )
+    assert process_balances_and_cost_basis(
+        database=database,
+        msg_aggregator=database.msg_aggregator,
+        from_ts=TimestampMS(int(stale)) if stale is not None else None,
+        skip_balances=stale is None,
+    ) is True
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE timestamp=?', (_ts_ms(3),),
+        ).fetchone() == ('0',)
+        assert cursor.execute(
+            "SELECT basis_removed FROM event_cost_basis WHERE direction='spend'",
+        ).fetchone() == ('3000',)
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is None
+        assert get_unprocessed_from_ts(cursor=cursor, database=database) is None
+    assert int(new_version or 0) > int(version or 0)
+
+
 @pytest.mark.parametrize('raw_delete', [False, True])
 def test_concurrent_event_deletion_aborts_cleanly_and_resumes_to_clean_state(
         database: DBHandler,

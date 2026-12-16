@@ -33,7 +33,7 @@ from rotkehlchen.chain.hyperliquid.modules.project_x.constants import CPT_PROJEC
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_ETH2
-from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
+from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents, get_bitcoin_counterparty_addresses
@@ -1263,11 +1263,7 @@ def write_event_rows(write_cursor: DBCursor, statement: str, rows: Sequence[tupl
 def _mark_balances_for_retry(database: DBHandler, from_ts: TimestampMS | None) -> None:
     log.info('History changed during balance processing, retrying from %s', from_ts or 0)
     with database.user_write() as write_cursor:
-        mark_stale_from_ts(
-            write_cursor=write_cursor,
-            from_ts=from_ts or 0,
-            include_cost_basis=False,
-        )
+        invalidate_deleted_event_caches(write_cursor=write_cursor, from_ts=from_ts or 0)
 
 
 def _write_metrics_batch(

@@ -80,7 +80,7 @@ from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
-from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
+from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
@@ -2685,11 +2685,7 @@ def _abort_stale_pass(database: DBHandler, from_ts: TimestampMS | None) -> None:
                 DBCacheStatic.COST_BASIS_STALLED_SINCE.value,
             ),
         )
-        mark_stale_from_ts(
-            write_cursor=write_cursor,
-            from_ts=from_ts or 0,
-            include_balances=False,
-        )
+        invalidate_deleted_event_caches(write_cursor=write_cursor, from_ts=from_ts or 0)
 
 
 def _record_failure(

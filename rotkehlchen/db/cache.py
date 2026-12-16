@@ -350,3 +350,9 @@ def bump_cost_basis_match_cache_version(write_cursor: DBCursor) -> None:
         'AS TEXT)',
         (DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION.value, now_str),
     )
+
+
+def invalidate_deleted_event_caches(write_cursor: DBCursor, from_ts: int) -> None:
+    """A raw deletion can invalidate both passes and any matches involving the deleted events."""
+    mark_stale_from_ts(write_cursor=write_cursor, from_ts=from_ts)
+    bump_cost_basis_match_cache_version(write_cursor)
