@@ -29,10 +29,3 @@ class StakeInstructionTag(IntEnum):
     REDELEGATE = 15
     MOVE_STAKE = 16
     MOVE_LAMPORTS = 17
-
-
-# System program instruction discriminators (4-byte little-endian enum tags) used to
-# fund new stake accounts.
-# https://github.com/solana-program/system/blob/main/interface/src/instruction.rs
-SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR: Final = b'\x00\x00\x00\x00'
-SYSTEM_CREATE_ACCOUNT_WITH_SEED_DISCRIMINATOR: Final = b'\x03\x00\x00\x00'

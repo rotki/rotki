@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.solana.decoding.constants import (
     NATIVE_TRANSFER_DISCRIMINATOR,
+    SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR,
+    SYSTEM_CREATE_ACCOUNT_WITH_SEED_DISCRIMINATOR,
     SYSTEM_PROGRAM,
 )
 from rotkehlchen.chain.solana.decoding.interfaces import SolanaDecoderInterface
@@ -14,8 +16,6 @@ from rotkehlchen.chain.solana.decoding.structures import (
 from rotkehlchen.chain.solana.modules.stake.constants import (
     CPT_SOLANA_STAKE,
     STAKE_PROGRAM,
-    SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR,
-    SYSTEM_CREATE_ACCOUNT_WITH_SEED_DISCRIMINATOR,
     StakeInstructionTag,
 )
 from rotkehlchen.chain.solana.utils import lamports_to_sol

@@ -2,6 +2,7 @@ import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.assets.utils import (
@@ -32,7 +33,11 @@ from rotkehlchen.errors.misc import ModuleLoadingError, NotSPLConformant, Remote
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.history.events.structures.solana_event import SolanaEvent
 from rotkehlchen.history.events.structures.solana_swap import SolanaSwapEvent
-from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.history.events.structures.types import (
+    EventDirection,
+    HistoryEventSubType,
+    HistoryEventType,
+)
 from rotkehlchen.locations.constants import (
     LOCATION_SOLANA,
 )
@@ -43,6 +48,7 @@ from rotkehlchen.utils.misc import bytes_to_solana_address
 
 from .constants import (
     NATIVE_TRANSFER_DISCRIMINATOR,
+    SPL_TOKEN_ACCOUNT_RENT_RESERVE_LAMPORTS,
     SPL_TOKEN_BURN_DISCRIMINATOR,
     SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR,
     SPL_TOKEN_INITIALIZE_ACCOUNT2_DISCRIMINATOR,
@@ -53,6 +59,8 @@ from .constants import (
     SPL_TOKEN_SYNC_NATIVE_DISCRIMINATOR,
     SPL_TOKEN_TRANSFER_CHECKED_DISCRIMINATORS,
     SPL_TOKEN_TRANSFER_DISCRIMINATOR,
+    SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR,
+    SYSTEM_CREATE_ACCOUNT_WITH_SEED_DISCRIMINATOR,
     SYSTEM_PROGRAM,
     TOKEN_2022_PROGRAM,
 )
@@ -76,6 +84,66 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+def _instruction_order_key(instruction: SolanaInstruction) -> tuple[int, int]:
+    """Return a chronological ordering key for top-level and inner Solana instructions."""
+    if instruction.parent_execution_index is None:
+        return (instruction.execution_index, -1)
+    return (instruction.parent_execution_index, instruction.execution_index)
+
+
+def _is_spl_token_initialize_account(instruction: SolanaInstruction) -> bool:
+    """Return True if `instruction` is a well-formed SPL Token InitializeAccount{,2,3}."""
+    if instruction.program_id != SPL_TOKEN_PROGRAM or len(instruction.data) == 0:
+        return False
+
+    discriminator = instruction.data[:1]
+    if discriminator == SPL_TOKEN_INITIALIZE_ACCOUNT_DISCRIMINATOR:
+        return len(instruction.accounts) >= 3
+    if discriminator in (
+        SPL_TOKEN_INITIALIZE_ACCOUNT2_DISCRIMINATOR,
+        SPL_TOKEN_INITIALIZE_ACCOUNT3_DISCRIMINATOR,
+    ):
+        return len(instruction.accounts) >= 2 and len(instruction.data) >= 33
+    return False
+
+
+def _get_system_funding_lamports(
+        instruction: SolanaInstruction,
+) -> tuple[SolanaAddress, SolanaAddress, int, bool] | None:
+    """Extract `(funder, target, lamports, is_create)` from a System Program funding instruction.
+
+    Supports `CreateAccount`, `CreateAccountWithSeed`, and `Transfer`. Returns `None` when
+    the instruction is not a positive-amount funding instruction or its payload is truncated.
+    """
+    if instruction.program_id != SYSTEM_PROGRAM or len(instruction.accounts) < 2:
+        return None
+
+    discriminator = instruction.data[:4]
+    if discriminator in (SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR, NATIVE_TRANSFER_DISCRIMINATOR):
+        if len(instruction.data) < 12:
+            return None
+        raw_amount = int.from_bytes(instruction.data[4:12], byteorder='little')
+        is_create = discriminator == SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR
+    elif discriminator == SYSTEM_CREATE_ACCOUNT_WITH_SEED_DISCRIMINATOR:
+        if len(instruction.data) < 44:
+            return None
+        seed_len = int.from_bytes(instruction.data[36:44], byteorder='little')
+        if len(instruction.data) < 52 + seed_len:
+            return None
+        raw_amount = int.from_bytes(
+            instruction.data[44 + seed_len:52 + seed_len],
+            byteorder='little',
+        )
+        is_create = True
+    else:
+        return None
+
+    if raw_amount == 0:
+        return None
+
+    return instruction.accounts[0], instruction.accounts[1], raw_amount, is_create
 
 
 @dataclass(init=True, repr=True, eq=True, order=False, unsafe_hash=False, frozen=True)
@@ -734,27 +802,90 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
             )
         return pre_balances
 
+    def _make_wsol_wrap_pair(
+            self,
+            transaction: SolanaTransaction,
+            owner: SolanaAddress,
+            wsol_ata: SolanaAddress,
+            amount: FVal,
+    ) -> list[SolanaEvent]:
+        return [
+            self.base.make_event_next_index(
+                tx_ref=transaction.signature,
+                timestamp=transaction.block_time,
+                event_type=HistoryEventType.DEPOSIT,
+                event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                asset=A_SOL,
+                amount=amount,
+                location_label=owner,
+                address=wsol_ata,
+                notes=f'Wrap {amount} SOL into WSOL',
+            ),
+            self.base.make_event_next_index(
+                tx_ref=transaction.signature,
+                timestamp=transaction.block_time,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                asset=A_WSOL,
+                amount=amount,
+                location_label=owner,
+                address=wsol_ata,
+                notes=f'Receive {amount} WSOL from wrapping SOL',
+            ),
+        ]
+
     def _reconcile_wsol_wrapping(
             self,
             transaction: SolanaTransaction,
             events: list[SolanaEvent],
             ata_data: dict[SolanaAddress, tuple[SolanaAddress, SolanaAddress]],
     ) -> list[SolanaEvent]:
-        """Represent on-chain WSOL wrap (SyncNative) and unwrap (CloseAccount) operations.
+        """Represent on-chain WSOL wrap (InitializeAccount* / SyncNative) and unwrap
+        (CloseAccount) operations.
 
         Preserves the actual on-chain WSOL transfers without rewriting them to native SOL and
-        adds the missing wrap/unwrap legs:
-        - ``SyncNative`` on a tracked WSOL ATA with native SOL funding transfers converts each
-          funding transfer into ``DEPOSIT / DEPOSIT_FOR_WRAPPED`` (SOL) followed immediately by
-          ``RECEIVE / RECEIVE_WRAPPED`` (WSOL).
-        - ``CloseAccount`` on a tracked WSOL ATA returning lamports to its owner unwraps the
-          remaining WSOL balance (``opening + funded + received - spent > 0``) via
+        adds the missing wrap/unwrap legs in chronological instruction order:
+        - Pre-funded tracked WSOL accounts initialized via ``InitializeAccount{,2,3}`` (funded
+          before initialization via SystemProgram ``Transfer``, ``CreateAccount``, or
+          ``CreateAccountWithSeed``) isolate the SPL Token rent-exempt reserve and emit
+          ``DEPOSIT / DEPOSIT_FOR_WRAPPED`` (SOL) + ``RECEIVE / RECEIVE_WRAPPED`` (WSOL) for the
+          wrapped balance before any outgoing WSOL transfer.
+        - ``SyncNative`` on a tracked WSOL ATA converts post-init (or already-initialized) native
+          SOL funding transfers preceding ``SyncNative`` into ``DEPOSIT_FOR_WRAPPED`` /
+          ``RECEIVE_WRAPPED``.
+        - ``CloseAccount`` on a tracked WSOL ATA returning lamports to its owner drops any
+          same-lifecycle rent/unsynced native SOL transfers returned to the owner and unwraps
+          the remaining WSOL balance (``opening + funded + received - spent > 0``) via
           ``SPEND / RETURN_WRAPPED`` (WSOL) followed by ``WITHDRAWAL / REDEEM_WRAPPED`` (SOL).
         """
-        sync_native_atas: set[SolanaAddress] = set()
-        closed_wsol_atas: set[SolanaAddress] = set()
-        initialized_wsol_atas: set[SolanaAddress] = set()
+        inits_by_ata: defaultdict[SolanaAddress, list[tuple[int, int]]] = defaultdict(list)
+        syncs_by_ata: defaultdict[SolanaAddress, list[tuple[int, int]]] = defaultdict(list)
+        closes_by_ata: defaultdict[
+            SolanaAddress,
+            list[tuple[tuple[int, int], SolanaAddress]],
+        ] = defaultdict(list)
+        system_fundings_by_ata: defaultdict[
+            SolanaAddress,
+            list[tuple[tuple[int, int], SolanaAddress, FVal, bool]],
+        ] = defaultdict(list)
+
         for instruction in transaction.instructions:
+            order_key = _instruction_order_key(instruction)
+            if (funding := _get_system_funding_lamports(instruction)) is not None:
+                funder, target, raw_lamports, is_create = funding
+                if (
+                    (target_meta := ata_data.get(target)) is not None and
+                    self.base.is_tracked(target_meta[0]) and
+                    target_meta[1] in A_WSOL.identifier
+                ):
+                    system_fundings_by_ata[target].append((
+                        order_key,
+                        funder,
+                        lamports_to_sol(raw_lamports),
+                        is_create,
+                    ))
+                continue
+
             if instruction.program_id != SPL_TOKEN_PROGRAM or len(instruction.accounts) == 0:
                 continue
 
@@ -767,127 +898,402 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                 continue
 
             if instruction.data == SPL_TOKEN_SYNC_NATIVE_DISCRIMINATOR:
-                sync_native_atas.add(ata_address)
+                syncs_by_ata[ata_address].append(order_key)
             elif (
                 instruction.data == SPL_TOKEN_CLOSE_ACCOUNT_DISCRIMINATOR and
-                len(instruction.accounts) >= 3 and
-                instruction.accounts[1] == owner_mint[0]
+                len(instruction.accounts) >= 3
             ):
-                closed_wsol_atas.add(ata_address)
-            elif instruction.data[:1] in (
-                SPL_TOKEN_INITIALIZE_ACCOUNT_DISCRIMINATOR,
-                SPL_TOKEN_INITIALIZE_ACCOUNT2_DISCRIMINATOR,
-                SPL_TOKEN_INITIALIZE_ACCOUNT3_DISCRIMINATOR,
-            ):
-                initialized_wsol_atas.add(ata_address)
+                closes_by_ata[ata_address].append((order_key, instruction.accounts[1]))
+            elif _is_spl_token_initialize_account(instruction):
+                inits_by_ata[ata_address].append(order_key)
 
-        wsol_atas = sync_native_atas | closed_wsol_atas
+        wsol_atas = set(inits_by_ata) | set(syncs_by_ata) | set(closes_by_ata)
         if len(wsol_atas) == 0:
             return events
 
+        # Build chronological lifecycle segments delimited by CloseAccount for each WSOL ATA.
+        segments_by_ata: dict[
+            SolanaAddress,
+            list[tuple[tuple[int, int] | None, tuple[int, int] | None, SolanaAddress | None]],
+        ] = {}
+        needs_pre_wsol_balances = False
+        for ata in wsol_atas:
+            owner = ata_data[ata][0]
+            closes = sorted(closes_by_ata[ata], key=itemgetter(0))
+            inits = sorted(inits_by_ata[ata])
+            segments: list[
+                tuple[tuple[int, int] | None, tuple[int, int] | None, SolanaAddress | None]
+            ] = []
+            seg_start: tuple[int, int] | None = None
+            for close_key, close_dest in closes:
+                segments.append((seg_start, close_key, close_dest))
+                seg_start = close_key
+            segments.append((seg_start, None, None))
+            segments_by_ata[ata] = segments
+
+            first_end, first_close_dest = segments[0][1], segments[0][2]
+            first_has_init = any(
+                first_end is None or init_key <= first_end
+                for init_key in inits
+            )
+            if first_close_dest == owner and not first_has_init:
+                needs_pre_wsol_balances = True
+
         pre_wsol_balances: dict[SolanaAddress, int] = (
-            self._get_pre_wsol_balances(transaction)
-            if any(ata not in initialized_wsol_atas for ata in closed_wsol_atas)
-            else {}
+            self._get_pre_wsol_balances(transaction) if needs_pre_wsol_balances else {}
         )
 
         # Sort by sequence_index first so inserting wrap/unwrap legs preserves chronological order.
+        # When an ATA has multiple lifecycles in one tx (e.g. close then re-init) and basic
+        # decoding placed a later lifecycle's native transfer before an earlier lifecycle's SPL
+        # transfer, sort instruction-backed events by instruction order so segments don't overlap.
         events = sorted(events, key=lambda x: x.sequence_index)
+        if any(len(closes_by_ata[ata]) > 0 for ata in wsol_atas):
+            has_cross_lifecycle_inversion = False
+            for ata in wsol_atas:
+                for close_key, _ in closes_by_ata[ata]:
+                    seen_after_close = False
+                    for event in events:
+                        if (ix := self.base.event_instructions.get(event)) is None:
+                            continue
+                        if ata not in ix.accounts and event.address != ata:
+                            continue
+                        ev_key = _instruction_order_key(ix)
+                        if ev_key > close_key:
+                            seen_after_close = True
+                        elif seen_after_close:
+                            has_cross_lifecycle_inversion = True
+                            break
+                    if has_cross_lifecycle_inversion:
+                        break
+                if has_cross_lifecycle_inversion:
+                    break
+            if has_cross_lifecycle_inversion:
+                def _event_order_key(ev: SolanaEvent) -> tuple[int, int]:
+                    if (ev_ix := self.base.event_instructions.get(ev)) is not None:
+                        return _instruction_order_key(ev_ix)
+                    return (-1, ev.sequence_index)
+
+                events = sorted(events, key=_event_order_key)
+
+        rent_reserve = lamports_to_sol(SPL_TOKEN_ACCOUNT_RENT_RESERVE_LAMPORTS)
+        events_to_drop: set[int] = set()
+        inserted_before: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
         inserted_after: defaultdict[int, list[SolanaEvent]] = defaultdict(list)
         trailing_events: list[SolanaEvent] = []
+        modified = False
+
         for wsol_ata in wsol_atas:
             owner = ata_data[wsol_ata][0]
-            sol_fundings: list[tuple[int, SolanaEvent]] = []
-            total_wsol_received = ZERO
-            total_wsol_spent = ZERO
-            last_ata_event_idx: int | None = None
-            for idx, event in enumerate(events):
-                if event.location_label != owner:
+            inits = sorted(inits_by_ata[wsol_ata])
+            syncs = sorted(syncs_by_ata[wsol_ata])
+            sys_fundings = sorted(system_fundings_by_ata[wsol_ata], key=itemgetter(0))
+
+            for seg_idx, (seg_start, seg_end, seg_close_dest) in enumerate(segments_by_ata[wsol_ata]):  # noqa: E501
+                closed_to_owner = seg_close_dest == owner
+
+                def _in_segment(
+                        key: tuple[int, int],
+                        start: tuple[int, int] | None = seg_start,
+                        end: tuple[int, int] | None = seg_end,
+                ) -> bool:
+                    return (start is None or key > start) and (end is None or key <= end)
+
+                seg_inits = [k for k in inits if _in_segment(k)]
+                seg_init_key = seg_inits[0] if len(seg_inits) > 0 else None
+                seg_syncs = [k for k in syncs if _in_segment(k)]
+                last_sync_key = seg_syncs[-1] if len(seg_syncs) > 0 else None
+
+                seg_sol_transfers: list[tuple[int, SolanaEvent, tuple[int, int]]] = []
+                seg_wsol_events: list[tuple[int, SolanaEvent, tuple[int, int], EventDirection]] = []  # noqa: E501
+                decoded_as_native_sol = False
+                for idx, event in enumerate(events):
+                    ix = self.base.event_instructions.get(event)
+                    if ix is None or not _in_segment(ev_key := _instruction_order_key(ix)):
+                        continue
+
+                    if (
+                        event.asset == A_SOL and
+                        ix.program_id == SPL_TOKEN_PROGRAM and
+                        wsol_ata in ix.accounts
+                    ):
+                        decoded_as_native_sol = True
+                        break
+
+                    if event.location_label != owner:
+                        continue
+
+                    if (
+                        event.counterparty is None and
+                        event.event_subtype == HistoryEventSubType.NONE and
+                        event.asset == A_SOL and
+                        event.event_type == HistoryEventType.SPEND and
+                        event.address == wsol_ata
+                    ):
+                        seg_sol_transfers.append((idx, event, ev_key))
+                    elif (
+                        event.asset == A_WSOL and
+                        wsol_ata in ix.accounts and
+                        (direction := event.maybe_get_direction(for_balance_tracking=True)) in (
+                            EventDirection.IN,
+                            EventDirection.OUT,
+                        )
+                    ):
+                        seg_wsol_events.append((idx, event, ev_key, direction))
+
+                if decoded_as_native_sol:
                     continue
 
+                seg_sol_transfers.sort(key=itemgetter(2))
+                seg_wsol_events.sort(key=itemgetter(2))
+                seg_sys_fundings = [item for item in sys_fundings if _in_segment(item[0])]
+
+                total_wsol_funded = ZERO
+                synthesized_wrap_target: list[SolanaEvent] | None = None
+
+                # 1. Pre-init funding wrapped immediately by InitializeAccount{,2,3}.
+                if seg_init_key is not None:
+                    pre_init_other = ZERO
+                    pre_init_owner_create = ZERO
+                    for f_key, funder, amount, is_create in seg_sys_fundings:
+                        if f_key >= seg_init_key:
+                            continue
+                        if funder != owner:
+                            pre_init_other += amount
+                        elif is_create:
+                            pre_init_owner_create += amount
+
+                    pre_init_transfers = [
+                        item for item in seg_sol_transfers if item[2] < seg_init_key
+                    ]
+                    pre_init_owner_transfer = sum(
+                        (ev.amount for _, ev, _ in pre_init_transfers),
+                        start=ZERO,
+                    )
+                    total_known_pre_init = (
+                        pre_init_other + pre_init_owner_create + pre_init_owner_transfer
+                    )
+
+                    if total_known_pre_init > ZERO:
+                        post_init_syncs = [k for k in seg_syncs if k > seg_init_key]
+                        sync_credits: list[tuple[tuple[int, int], FVal]] = []
+                        prev_sync_key = seg_init_key
+                        for sync_key in post_init_syncs:
+                            credit = sum(
+                                (
+                                    ev.amount for _, ev, t_key in seg_sol_transfers
+                                    if prev_sync_key < t_key < sync_key
+                                ),
+                                start=ZERO,
+                            )
+                            sync_credits.append((sync_key, credit))
+                            prev_sync_key = sync_key
+
+                        timeline: list[tuple[tuple[int, int], int, FVal]] = [
+                            (
+                                ev_key,
+                                1,
+                                ev.amount if direction == EventDirection.IN else -ev.amount,
+                            )
+                            for _, ev, ev_key, direction in seg_wsol_events
+                            if ev_key > seg_init_key
+                        ]
+                        timeline.extend(
+                            (sync_key, 0, credit) for sync_key, credit in sync_credits
+                        )
+                        timeline.sort(key=itemgetter(0, 1))
+
+                        running_wsol = ZERO
+                        min_running_wsol = ZERO
+                        for _, _, delta in timeline:
+                            running_wsol += delta
+                            min_running_wsol = min(min_running_wsol, running_wsol)
+                        required_wsol_from_init = -min_running_wsol
+
+                        rent_from_known = max(
+                            ZERO,
+                            min(rent_reserve, total_known_pre_init - required_wsol_from_init),
+                        )
+                        other_rent = min(rent_from_known, pre_init_other)
+                        rem_rent = rent_from_known - other_rent
+                        create_rent = min(rem_rent, pre_init_owner_create)
+                        transfer_rent = rem_rent - create_rent
+
+                        if (wrapped_from_create := pre_init_owner_create - create_rent) > ZERO:
+                            total_wsol_funded += wrapped_from_create
+                            wrap_pair = self._make_wsol_wrap_pair(
+                                transaction=transaction,
+                                owner=owner,
+                                wsol_ata=wsol_ata,
+                                amount=wrapped_from_create,
+                            )
+                            first_wsol_idx = min(
+                                (idx for idx, _, _, _ in seg_wsol_events),
+                                default=None,
+                            )
+                            if first_wsol_idx is not None:
+                                synthesized_wrap_target = inserted_before[first_wsol_idx]
+                            else:
+                                first_post_init_idx = next(
+                                    (
+                                        idx for idx, ev in enumerate(events)
+                                        if (ix := self.base.event_instructions.get(ev)) is not None
+                                        and _instruction_order_key(ix) >= seg_init_key
+                                    ),
+                                    None,
+                                )
+                                synthesized_wrap_target = (
+                                    inserted_before[first_post_init_idx]
+                                    if first_post_init_idx is not None
+                                    else trailing_events
+                                )
+                            synthesized_wrap_target.extend(wrap_pair)
+                            modified = True
+
+                        for funding_idx, event, _ in pre_init_transfers:
+                            rent_part = min(transfer_rent, event.amount)
+                            transfer_rent -= rent_part
+                            wrap_part = event.amount - rent_part
+                            if wrap_part > ZERO:
+                                total_wsol_funded += wrap_part
+                                if rent_part == ZERO or closed_to_owner:
+                                    event.amount = wrap_part
+                                    event.event_type = HistoryEventType.DEPOSIT
+                                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+                                    event.notes = f'Wrap {wrap_part} SOL into WSOL'
+                                    inserted_after[funding_idx].append(
+                                        self.base.make_event_next_index(
+                                            tx_ref=transaction.signature,
+                                            timestamp=transaction.block_time,
+                                            event_type=HistoryEventType.RECEIVE,
+                                            event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                                            asset=A_WSOL,
+                                            amount=wrap_part,
+                                            location_label=owner,
+                                            address=wsol_ata,
+                                            notes=f'Receive {wrap_part} WSOL from wrapping SOL',
+                                        ),
+                                    )
+                                else:
+                                    event.amount = rent_part
+                                    event.notes = event.auto_notes()
+                                    inserted_after[funding_idx].extend(
+                                        self._make_wsol_wrap_pair(
+                                            transaction=transaction,
+                                            owner=owner,
+                                            wsol_ata=wsol_ata,
+                                            amount=wrap_part,
+                                        ),
+                                    )
+                                modified = True
+                            elif closed_to_owner:
+                                events_to_drop.add(funding_idx)
+                                modified = True
+
+                # 2. Post-init (or already-initialized) funding synced by SyncNative, plus any
+                # unsynced post-init transfers immediately returned by CloseAccount to owner.
+                for funding_idx, event, ev_key in seg_sol_transfers:
+                    if seg_init_key is not None and ev_key < seg_init_key:
+                        continue
+
+                    if last_sync_key is not None and ev_key < last_sync_key:
+                        total_wsol_funded += event.amount
+                        event.event_type = HistoryEventType.DEPOSIT
+                        event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+                        event.notes = f'Wrap {event.amount} SOL into WSOL'
+                        inserted_after[funding_idx].append(self.base.make_event_next_index(
+                            tx_ref=transaction.signature,
+                            timestamp=transaction.block_time,
+                            event_type=HistoryEventType.RECEIVE,
+                            event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+                            asset=A_WSOL,
+                            amount=event.amount,
+                            location_label=owner,
+                            address=wsol_ata,
+                            notes=f'Receive {event.amount} WSOL from wrapping SOL',
+                        ))
+                        modified = True
+                    elif closed_to_owner:
+                        events_to_drop.add(funding_idx)
+                        modified = True
+
+                # 3. Unwrap any remaining WSOL balance on CloseAccount returning lamports to owner.
+                opening_wsol = (
+                    lamports_to_sol(pre_wsol_balances.get(wsol_ata, 0))
+                    if seg_idx == 0 and seg_init_key is None
+                    else ZERO
+                )
+                total_wsol_received = sum(
+                    (
+                        ev.amount for _, ev, _, direction in seg_wsol_events
+                        if direction == EventDirection.IN
+                    ),
+                    start=ZERO,
+                )
+                total_wsol_spent = sum(
+                    (
+                        ev.amount for _, ev, _, direction in seg_wsol_events
+                        if direction == EventDirection.OUT
+                    ),
+                    start=ZERO,
+                )
                 if (
-                    event.counterparty is None and
-                    event.event_subtype == HistoryEventSubType.NONE and
-                    event.asset == A_SOL and
-                    event.event_type == HistoryEventType.SPEND and
-                    event.address == wsol_ata
+                    closed_to_owner and
+                    (unwrapped_amount := opening_wsol + total_wsol_funded + total_wsol_received - total_wsol_spent) > ZERO  # noqa: E501
                 ):
-                    sol_fundings.append((idx, event))
-                    last_ata_event_idx = idx
-                elif (
-                    event.asset == A_WSOL and
-                    (ix := self.base.event_instructions.get(event)) is not None and
-                    wsol_ata in ix.accounts
-                ):
-                    if event.event_type == HistoryEventType.SPEND:
-                        total_wsol_spent += event.amount
-                        last_ata_event_idx = idx
-                    elif event.event_type == HistoryEventType.RECEIVE:
-                        total_wsol_received += event.amount
-                        last_ata_event_idx = idx
+                    unwrap_pair = [
+                        self.base.make_event_next_index(
+                            tx_ref=transaction.signature,
+                            timestamp=transaction.block_time,
+                            event_type=HistoryEventType.SPEND,
+                            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+                            asset=A_WSOL,
+                            amount=unwrapped_amount,
+                            location_label=owner,
+                            address=wsol_ata,
+                            notes=f'Unwrap {unwrapped_amount} WSOL into SOL',
+                        ),
+                        self.base.make_event_next_index(
+                            tx_ref=transaction.signature,
+                            timestamp=transaction.block_time,
+                            event_type=HistoryEventType.WITHDRAWAL,
+                            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+                            asset=A_SOL,
+                            amount=unwrapped_amount,
+                            location_label=owner,
+                            address=wsol_ata,
+                            notes=f'Receive {unwrapped_amount} SOL from unwrapping WSOL',
+                        ),
+                    ]
+                    kept_seg_indices = [idx for idx, _, _, _ in seg_wsol_events] + [
+                        idx for idx, _, _ in seg_sol_transfers if idx not in events_to_drop
+                    ]
+                    if len(kept_seg_indices) > 0:
+                        inserted_after[max(kept_seg_indices)].extend(unwrap_pair)
+                    elif synthesized_wrap_target is not None:
+                        synthesized_wrap_target.extend(unwrap_pair)
+                    elif seg_end is not None and (first_after_close_idx := next(
+                        (
+                            idx for idx, ev in enumerate(events)
+                            if (ix := self.base.event_instructions.get(ev)) is not None
+                            and _instruction_order_key(ix) > seg_end
+                        ),
+                        None,
+                    )) is not None:
+                        inserted_before[first_after_close_idx].extend(unwrap_pair)
+                    else:
+                        trailing_events.extend(unwrap_pair)
+                    modified = True
 
-            total_wsol_funded = ZERO
-            if wsol_ata in sync_native_atas and len(sol_fundings) > 0:
-                for funding_idx, event in sol_fundings:
-                    total_wsol_funded += event.amount
-                    event.event_type = HistoryEventType.DEPOSIT
-                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
-                    event.notes = f'Wrap {event.amount} SOL into WSOL'
-                    inserted_after[funding_idx].append(self.base.make_event_next_index(
-                        tx_ref=transaction.signature,
-                        timestamp=transaction.block_time,
-                        event_type=HistoryEventType.RECEIVE,
-                        event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
-                        asset=A_WSOL,
-                        amount=event.amount,
-                        location_label=owner,
-                        address=wsol_ata,
-                        notes=f'Receive {event.amount} WSOL from wrapping SOL',
-                    ))
-
-            opening_wsol = (
-                ZERO if wsol_ata in initialized_wsol_atas
-                else lamports_to_sol(pre_wsol_balances.get(wsol_ata, 0))
-            )
-            if (
-                wsol_ata in closed_wsol_atas and
-                (unwrapped_amount := opening_wsol + total_wsol_funded + total_wsol_received - total_wsol_spent) > ZERO  # noqa: E501
-            ):
-                unwrap_pair = [
-                    self.base.make_event_next_index(
-                        tx_ref=transaction.signature,
-                        timestamp=transaction.block_time,
-                        event_type=HistoryEventType.SPEND,
-                        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
-                        asset=A_WSOL,
-                        amount=unwrapped_amount,
-                        location_label=owner,
-                        address=wsol_ata,
-                        notes=f'Unwrap {unwrapped_amount} WSOL into SOL',
-                    ),
-                    self.base.make_event_next_index(
-                        tx_ref=transaction.signature,
-                        timestamp=transaction.block_time,
-                        event_type=HistoryEventType.WITHDRAWAL,
-                        event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
-                        asset=A_SOL,
-                        amount=unwrapped_amount,
-                        location_label=owner,
-                        address=wsol_ata,
-                        notes=f'Receive {unwrapped_amount} SOL from unwrapping WSOL',
-                    ),
-                ]
-                if last_ata_event_idx is not None:
-                    inserted_after[last_ata_event_idx].extend(unwrap_pair)
-                else:
-                    trailing_events.extend(unwrap_pair)
-
-        if len(inserted_after) == 0 and len(trailing_events) == 0:
+        if not modified:
             return events
 
         reconciled: list[SolanaEvent] = []
         for idx, event in enumerate(events):
-            reconciled.append(event)
+            if (before := inserted_before.get(idx)) is not None:
+                reconciled.extend(before)
+            if idx not in events_to_drop:
+                reconciled.append(event)
             if (added := inserted_after.get(idx)) is not None:
                 reconciled.extend(added)
         reconciled.extend(trailing_events)
