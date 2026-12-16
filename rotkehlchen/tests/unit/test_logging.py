@@ -32,6 +32,16 @@ def test_api_json_validation_independent_of_logging(
     assert response.json == {'result': None, 'message': 'Invalid JSON body'}
     rest_api.clear_icons_cache.assert_not_called()
 
+    response = client.post(
+        '/api/1/cache/icons/clear', data='{"entries":["ETH"', content_type='text/plain',
+    )
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json == {'result': None, 'message': 'Invalid JSON body'}
+    rest_api.clear_icons_cache.assert_not_called()
+
+    assert client.post('/api/1/cache/icons/clear').status_code == HTTPStatus.OK
+    rest_api.clear_icons_cache.assert_called_once_with(None)
+
     response = client.delete('/api/1/exchanges/data', content_type='application/json')
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert response.json == {'result': None, 'message': 'Invalid JSON body'}

@@ -733,7 +733,7 @@ class APIServer:
         except BadRequest:
             return api_response(wrap_in_fail_result('Invalid JSON body'), HTTPStatus.BAD_REQUEST)
 
-        if __debug__ and log.isEnabledFor(logging.DEBUG):
+        if log.isEnabledFor(logging.DEBUG):
             log.debug(
                 'start rotki api',
                 method=request.method,
@@ -811,7 +811,7 @@ class APIServer:
         # In packaged builds the backend runs at CRITICAL, and even in DEBUG mode
         # avoid parsing/copying/repr()-formatting JSON payloads that cannot contain
         # any redacted key.
-        if __debug__ and log.isEnabledFor(logging.DEBUG):
+        if log.isEnabledFor(logging.DEBUG):
             if not log_result:
                 logged_result: Any = 'redacted'
             elif not response.is_json or response.direct_passthrough:
