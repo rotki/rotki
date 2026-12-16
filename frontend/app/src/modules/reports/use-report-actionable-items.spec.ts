@@ -201,6 +201,23 @@ describe('useReportActionableStepper', () => {
       expect(get(modelStep)).toBe(1);
     });
 
+    it('should show the given step, and again when the same one is asked for later', async () => {
+      const openAt = ref<{ step: number }>({ step: 2 });
+      const { modelStep } = useReportActionableStepper(
+        { missingAcquisitions: acquisitions(1), missingPrices: prices(1) },
+        selectors,
+        openAt,
+      );
+
+      expect(get(modelStep)).toBe(2);
+
+      set(modelStep, 1);
+      set(openAt, { step: 2 });
+      await nextTick();
+
+      expect(get(modelStep)).toBe(2);
+    });
+
     it('should stay where it is put while both kinds have something', () => {
       const { modelStep } = useReportActionableStepper(
         { missingAcquisitions: acquisitions(1), missingPrices: prices(1) },

@@ -16,10 +16,13 @@ import { usePinnedPanel } from '@/modules/shell/pinned/use-pinned-panel';
 
 const {
   isPinned = false,
+  openAt,
   report,
 } = defineProps<{
   report: Report;
   isPinned?: boolean;
+  /** The step to show, carried over from the card that was pinned. */
+  openAt?: { step: number };
 }>();
 
 const emit = defineEmits<{
@@ -45,10 +48,11 @@ const { actionableItems } = storeToRefs(reportsStore);
 const { counts: actionableItemsLength, modelStep: step, steps: stepperContents } = useReportActionableStepper(
   actionableItems,
   { missingAcquisitions: ReportMissingAcquisitions, missingPrices: ReportMissingPrices },
+  () => openAt,
 );
 
 function pinSection() {
-  pinPanel({ isPinned: true, report });
+  pinPanel({ isPinned: true, openAt: { step: get(step) }, report });
   setDialog(false);
 }
 

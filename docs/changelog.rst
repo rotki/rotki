@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`9642` Each entry in the missing prices list of a profit and loss report now has a button that opens the history events from the moment the price is missing, and keeps the list pinned next to them.
 * :feature:`11789` With scramble or a privacy mode on, the amounts and values in the edit forms of manual balances, history events and snapshots are now blurred until you focus the field. Prices stay visible.
 * :feature:`-` You can now add ERC1155 tokens in the asset manager, by their contract address and collectible ID. Their balances are not queried yet.
 * :feature:`13864` The Missing prices dialog can now exclude an asset from current valuation, such as a leftover balance of a retired protocol. rotki stops looking up its current price and leaves it out of the current balances and totals, while its history, past prices and profit and loss reports stay unchanged. A note under the dashboard assets says how many assets are excluded, and lets you include them again. Each row also offers to ignore the asset, explaining that ignoring changes accounting.

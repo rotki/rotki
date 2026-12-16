@@ -7,7 +7,7 @@ import type {
 import { toSentenceCase } from '@rotki/common';
 import { watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
-import { type Component, computed, type ComputedRef, type MaybeRefOrGetter, type Ref, shallowRef, toValue } from 'vue';
+import { type Component, computed, type ComputedRef, type MaybeRefOrGetter, type Ref, shallowRef, toValue, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { countRateLimited } from '@/modules/reports/report-utils';
 
@@ -130,15 +130,17 @@ export function useMissingPriceFinishPrompt(): { promptFor: (summary: MissingPri
  *
  * @param actionableItems - what the report left outstanding
  * @param selectors - the component each kind is shown with
+ * @param openAt - the step to show, applied again whenever a new object is given, the first step when absent
  * @returns the current step, the counts and the steps to render
  */
 export function useReportActionableStepper(
   actionableItems: MaybeRefOrGetter<ActionableItems | undefined>,
   selectors: Record<ActionableStepKey, Component>,
+  openAt?: MaybeRefOrGetter<{ step: number } | undefined>,
 ): UseReportActionableStepperReturn {
   const { t } = useI18n({ useScope: 'global' });
 
-  const modelStep = shallowRef<number>(1);
+  const modelStep = shallowRef<number>(toValue(openAt)?.step ?? 1);
 
   const counts = computed<ActionableCounts>(() => {
     const items = toValue(actionableItems);
@@ -186,6 +188,11 @@ export function useReportActionableStepper(
     }
 
     return contents;
+  });
+
+  watch(() => toValue(openAt), (target) => {
+    if (target)
+      set(modelStep, target.step);
   });
 
   watchImmediate(counts, ({ missingAcquisitionsLength, missingPricesLength }) => {
