@@ -6,7 +6,7 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { IssueKind } from '@/modules/history/data-issues/constants';
-import { DataIssuesFilterKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { DataIssuesFilterKeys, DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
 import { dataIssuesRoute as buildDataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
@@ -132,26 +132,27 @@ const issueBreakdownText = computed<string>(() =>
 const hasOpenMissingPriceIssues = computed<boolean>(() =>
   (health?.openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0) > 0);
 
+const pnlScopeQuery = computed<Record<string, string>>(() => {
+  const { fromTimestamp, toTimestamp } = filter ?? {};
+  return {
+    [DataIssuesPnlScopeKeys.SCOPE]: 'true',
+    ...(fromTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.START]: String(fromTimestamp) } : {}),
+    ...(toTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.END]: String(toTimestamp) } : {}),
+  };
+});
+
 const unpricedEventsRoute = computed<RouteLocationRaw>(() => {
-  const toTimestamp = filter?.toTimestamp;
   if (get(hasOpenMissingPriceIssues)) {
     return buildDataIssuesRoute({
       [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE,
-      ...(toTimestamp !== undefined ? { [DataIssuesFilterKeys.END]: String(toTimestamp) } : {}),
+      ...get(pnlScopeQuery),
     });
   }
 
-  return buildCostBasisEventsRoute({ fromTimestamp: filter?.fromTimestamp, toTimestamp });
+  return buildCostBasisEventsRoute(filter ?? {});
 });
 
-const dataIssuesRoute = computed<RouteLocationRaw>(() => {
-  const kinds = get(openIssueEntries).map(([kind]) => kind);
-  const toTimestamp = filter?.toTimestamp;
-  return buildDataIssuesRoute({
-    ...(kinds.length > 0 ? { [DataIssuesFilterKeys.KIND]: kinds } : {}),
-    ...(toTimestamp !== undefined ? { [DataIssuesFilterKeys.END]: String(toTimestamp) } : {}),
-  });
-});
+const dataIssuesRoute = computed<RouteLocationRaw>(() => buildDataIssuesRoute(get(pnlScopeQuery)));
 
 function onProcessNow(): void {
   if (updating)

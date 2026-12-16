@@ -17,6 +17,7 @@ from itertools import starmap
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
+from rotkehlchen.accounting.cost_basis.report import query_pnl_report_open_issue_ids
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag
@@ -685,6 +686,7 @@ def serialize_issue(issue: DataIssue) -> dict[str, Any]:
 def list_data_issues(
         database: DBHandler,
         filter_query: DataIssuesFilterQuery,
+        pnl_report_filter: HistoryEventFilterQuery | None = None,
 ) -> dict[str, Any]:
     """The issues matching the filter, with the issues of one transaction grouped together.
 
@@ -695,8 +697,17 @@ def list_data_issues(
     assets whose metadata looks deceptive.
     """
     manager = DataIssuesManager(database)
-    issues = manager.list_issues(filter_query)
-    with database.conn.read_ctx() as cursor:
+    with database.conn.read_snapshot_ctx() as cursor:
+        effective_query = (
+            filter_query.with_issue_ids(query_pnl_report_open_issue_ids(
+                database=database,
+                filter_query=pnl_report_filter,
+                cursor=cursor,
+            ))
+            if pnl_report_filter is not None else filter_query
+        )
+        issues = manager.list_issues(effective_query, cursor=cursor)
+        entries_found = manager.count_issues(effective_query, cursor=cursor)
         event_groups = _event_groups(
             cursor=cursor,
             event_identifiers=[
@@ -719,7 +730,7 @@ def list_data_issues(
 
     return {
         'entries': serialized,
-        'entries_found': manager.count_issues(filter_query),
+        'entries_found': entries_found,
         'asset_signals': asset_signals(
             asset for entry in serialized if (asset := entry['bucket']['asset']) != ''
         ),

@@ -7,7 +7,7 @@ import { watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { isEqual, omit, pick } from 'es-toolkit';
 import { isEmpty } from 'es-toolkit/compat';
-import { type MaybeRefOrGetter, type Ref, toValue } from 'vue';
+import { type MaybeRefOrGetter, readonly, type Ref, shallowRef, toValue } from 'vue';
 import { isNavigationFailure, useRoute, useRouter } from 'vue-router';
 import {
   applyPaginationDefaults,
@@ -78,6 +78,8 @@ interface UseUrlStateSyncOptions<TItem extends NonNullable<unknown>, TFilter> {
 }
 
 interface UseUrlStateSyncReturn {
+  /** Changes only when an external navigation applies its own filters and pagination. */
+  routeRevision: Readonly<Ref<number>>;
   /** Returns the parsed pagination and filter query params. */
   getQuery: () => LocationQuery;
   /** Writes the current state back to the URL, if a user action earned it. */
@@ -118,6 +120,7 @@ export function useUrlStateSync<TItem extends NonNullable<unknown>, TFilter>(
   const route = useRoute();
 
   const syncsUrl = urlState.mode !== 'none';
+  const routeRevision = shallowRef<number>(0);
 
   /**
    * Reads the query this table syncs against, whichever channel it lives in.
@@ -236,8 +239,10 @@ export function useUrlStateSync<TItem extends NonNullable<unknown>, TFilter>(
         await restorePersistedFilter();
       }
 
-      if (source !== 'self')
+      if (source !== 'self') {
         applyUrlState();
+        set(routeRevision, get(routeRevision) + 1);
+      }
 
       /**
        * Capture transient key values after url state is applied, so the values
@@ -250,6 +255,7 @@ export function useUrlStateSync<TItem extends NonNullable<unknown>, TFilter>(
 
   return {
     getQuery,
+    routeRevision: readonly(routeRevision),
     writeUrlState,
   };
 }

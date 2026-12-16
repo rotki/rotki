@@ -29,7 +29,11 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
     query_realized_pnl,
 )
-from rotkehlchen.accounting.cost_basis.report import PnlExportFile, query_pnl_report_summary
+from rotkehlchen.accounting.cost_basis.report import (
+    PnlExportFile,
+    query_pnl_report_open_issue_ids,
+    query_pnl_report_summary,
+)
 from rotkehlchen.accounting.export.csv import (
     FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV,
     CSVWriteError,
@@ -4229,12 +4233,28 @@ class RestAPI:
         }
 
     @accounting_update_required('Data issues are disabled', response=True)
-    def get_data_issues(self, filter_query: DataIssuesFilterQuery) -> Response:
-        manager = DataIssuesManager(self.rotkehlchen.data.db)
-        entries = manager.list_issues(filter_query)
+    def get_data_issues(
+            self,
+            filter_query: DataIssuesFilterQuery,
+            pnl_report_filter: HistoryEventFilterQuery | None = None,
+    ) -> Response:
+        database = self.rotkehlchen.data.db
+        manager = DataIssuesManager(database)
+        if pnl_report_filter is not None:
+            with database.conn.read_snapshot_ctx() as cursor:
+                scoped_query = filter_query.with_issue_ids(query_pnl_report_open_issue_ids(
+                    database=database,
+                    filter_query=pnl_report_filter,
+                    cursor=cursor,
+                ))
+                entries = manager.list_issues(scoped_query, cursor=cursor)
+                entries_found = manager.count_issues(scoped_query, cursor=cursor)
+        else:
+            entries = manager.list_issues(filter_query)
+            entries_found = manager.count_issues(filter_query)
         return api_response(OkResult({
             'entries': [self._serialize_data_issue(issue) for issue in entries],
-            'entries_found': manager.count_issues(filter_query),
+            'entries_found': entries_found,
             'entries_limit': -1,
         }))
 
@@ -4382,10 +4402,15 @@ class RestAPI:
         )))
 
     @accounting_update_required('Data issues are disabled', response=True)
-    def get_data_issues_diagnosis(self, filter_query: DataIssuesFilterQuery) -> Response:
+    def get_data_issues_diagnosis(
+            self,
+            filter_query: DataIssuesFilterQuery,
+            pnl_report_filter: HistoryEventFilterQuery | None = None,
+    ) -> Response:
         return api_response(OkResult(list_data_issues_diagnosis(
             database=self.rotkehlchen.data.db,
             filter_query=filter_query,
+            pnl_report_filter=pnl_report_filter,
         )))
 
     @accounting_update_required('Data issues are disabled', response=True)

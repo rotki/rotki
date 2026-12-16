@@ -135,6 +135,9 @@ export interface DataIssuesRequestPayload extends PaginationRequestPayload<DataI
   readonly fromTimestamp?: number;
   readonly toTimestamp?: number;
   readonly manualOnly?: boolean;
+  readonly pnlReportScope?: boolean;
+  readonly pnlFromTimestamp?: number;
+  readonly pnlToTimestamp?: number;
 }
 
 export const InvalidEventAmountPayload = z.object({

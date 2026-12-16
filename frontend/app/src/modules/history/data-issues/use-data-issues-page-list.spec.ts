@@ -1,24 +1,26 @@
+import type { ParamSource } from '@/modules/core/table/param-sources';
 import type { ChangeSource } from '@/modules/core/table/use-change-intent';
 import type { UrlState } from '@/modules/core/table/use-url-state-sync';
-import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
 import type { DataIssuesProcessingSnapshot } from '@/modules/history/data-issues/use-data-issues-health';
 import { withSetup } from '@test/utils/with-setup';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { type ComputedRef, ref, type Ref } from 'vue';
+import { ref, type Ref, toValue } from 'vue';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
-import { DEFAULT_LIST_STATES, IssueState } from '@/modules/history/data-issues/constants';
+import { DEFAULT_LIST_STATES, IssueState, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
+import { DataIssuesPnlScopeKeys, type Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
 import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssuesPageList } from '@/modules/history/data-issues/use-data-issues-page-list';
 
 interface CapturedTableOptions {
   filters?: Ref<Filters>;
-  params?: Array<{ values: ComputedRef<Record<string, unknown>> }>;
+  params?: ParamSource[];
   urlState?: UrlState;
 }
 
 const captured: CapturedTableOptions = {};
+const markUserIntentSpy = vi.fn();
 const setFilterSpy = vi.fn<(next: Filters, source?: ChangeSource) => void>();
 const refetchSpy = vi.fn().mockResolvedValue(undefined);
 const refreshSummarySpy = vi.fn().mockResolvedValue(undefined);
@@ -52,6 +54,7 @@ vi.mock('@/modules/core/table/use-server-table', () => ({
       error: ref(undefined),
       filter,
       isLoading: ref(false),
+      markUserIntent: markUserIntentSpy,
       pagination: ref({}),
       refetch: refetchSpy,
       setFilter: (next: Filters, source?: ChangeSource): void => {
@@ -145,6 +148,7 @@ describe('useDataIssuesPageList', () => {
     captured.filters = undefined;
     captured.params = undefined;
     captured.urlState = undefined;
+    markUserIntentSpy.mockReset();
     setFilterSpy.mockReset();
     refetchSpy.mockClear();
     refreshSummarySpy.mockClear();
@@ -162,15 +166,15 @@ describe('useDataIssuesPageList', () => {
     const defaultParam = captured.params?.[0]?.values;
 
     expect(get(list.confirmedActive)).toBe(false);
-    expect(get(defaultParam)).toStrictEqual({ state: [...DEFAULT_LIST_STATES] });
+    expect(toValue(defaultParam)).toStrictEqual({ state: [...DEFAULT_LIST_STATES] });
 
     set(captured.filters!, { manualOnly: 'true' });
     expect(get(list.confirmedActive)).toBe(true);
-    expect(get(defaultParam)).toStrictEqual({});
+    expect(toValue(defaultParam)).toStrictEqual({});
 
     set(captured.filters!, { manualOnly: true });
     expect(get(list.confirmedActive)).toBe(true);
-    expect(get(defaultParam)).toStrictEqual({});
+    expect(toValue(defaultParam)).toStrictEqual({});
   });
 
   it('should treat string "false" and undefined as inactive and keep default open states', () => {
@@ -179,18 +183,60 @@ describe('useDataIssuesPageList', () => {
 
     set(captured.filters!, { manualOnly: 'false' });
     expect(get(list.confirmedActive)).toBe(false);
-    expect(get(defaultParam)).toStrictEqual({ state: [...DEFAULT_LIST_STATES] });
+    expect(toValue(defaultParam)).toStrictEqual({ state: [...DEFAULT_LIST_STATES] });
 
     expect(isManualOnlyFilter('false')).toBe(false);
     expect(isManualOnlyFilter(undefined)).toBe(false);
   });
 
-  it('should preserve the issue query param when syncing table state to the route and disable URL sync off the main page', () => {
+  it('should preserve only the issue query param in keep and register PnL scope as a to-both ParamSource', () => {
     withSetup(() => useDataIssuesPageList(true));
     expect(captured.urlState).toStrictEqual({ keep: ['issue'], mode: 'route' });
+    expect(captured.params?.[1]?.to).toBe('both');
 
     withSetup(() => useDataIssuesPageList(() => false));
     expect(captured.urlState).toStrictEqual({ mode: 'none' });
+  });
+
+  it('should forward PnL scope params, default to non-terminal states, and clear scope synchronously on clearPnlScope, clearFilters, or terminal states', () => {
+    const { result: list } = withSetup(() => useDataIssuesPageList(true));
+    const defaultParam = captured.params?.[0]?.values;
+    const scopeSource = captured.params?.[1];
+    const applyScopedQuery = (): void => {
+      scopeSource?.fromQuery?.({
+        [DataIssuesPnlScopeKeys.END]: '1704067199',
+        [DataIssuesPnlScopeKeys.SCOPE]: 'true',
+        [DataIssuesPnlScopeKeys.START]: '1672531200',
+      });
+    };
+
+    applyScopedQuery();
+    expect(get(list.hasActiveFilters)).toBe(true);
+    expect(toValue(defaultParam)).toStrictEqual({ state: [...NON_TERMINAL_STATES] });
+    expect(toValue(scopeSource?.values)).toStrictEqual({
+      pnlFromTimestamp: 1672531200,
+      pnlReportScope: true,
+      pnlToTimestamp: 1704067199,
+    });
+
+    list.selectState(IssueState.OPEN);
+    expect(get(list.pnlScope)).toStrictEqual({ fromTimestamp: 1672531200, toTimestamp: 1704067199 });
+
+    list.selectState(IssueState.RESOLVED);
+    expect(get(list.pnlScope)).toBeUndefined();
+
+    applyScopedQuery();
+    list.selectConfirmed();
+    expect(get(list.pnlScope)).toBeUndefined();
+
+    applyScopedQuery();
+    list.clearFilters();
+    expect(get(list.pnlScope)).toBeUndefined();
+
+    applyScopedQuery();
+    list.clearPnlScope();
+    expect(markUserIntentSpy).toHaveBeenCalledOnce();
+    expect(get(list.pnlScope)).toBeUndefined();
   });
 
   it('should mark selectState, selectConfirmed, and clearFilters updates as user intent so the URL stays in sync', () => {

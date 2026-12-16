@@ -37,6 +37,7 @@ const {
   succeededRemediationAction,
   activeStates,
   clearFilters,
+  clearPnlScope,
   collection: state,
   combinedActionFailure,
   confirmedActive,
@@ -74,6 +75,8 @@ const {
   onResolveRequest,
   onRetry,
   openDetail,
+  pnlScope,
+  pnlScopeRangeLabel,
   processingStatus,
   processNow,
   reloadAll,
@@ -279,6 +282,33 @@ onMounted(async () => {
         :failure="combinedActionFailure.failure"
         data-testid="data-issues-action-failure"
       />
+
+      <RuiAlert
+        v-if="pnlScope"
+        type="info"
+        data-testid="data-issues-pnl-scope-banner"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-col gap-0.5">
+            <span class="font-medium">{{ t('data_issues.pnl_scope.title') }}</span>
+            <span class="text-sm">
+              {{
+                pnlScopeRangeLabel
+                  ? t('data_issues.pnl_scope.description_range', { range: pnlScopeRangeLabel })
+                  : t('data_issues.pnl_scope.description_all_time')
+              }}
+            </span>
+          </div>
+          <RuiButton
+            size="sm"
+            variant="outlined"
+            data-testid="data-issues-clear-pnl-scope"
+            @click="clearPnlScope()"
+          >
+            {{ t('data_issues.pnl_scope.clear') }}
+          </RuiButton>
+        </div>
+      </RuiAlert>
 
       <DataIssuesTable
         v-model:pagination="modelPagination"

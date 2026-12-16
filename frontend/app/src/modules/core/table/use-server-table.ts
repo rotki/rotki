@@ -172,7 +172,7 @@ export function useServerTable<
     },
   });
 
-  const { getQuery, writeUrlState } = useUrlStateSync<SortEntry<TItem>, TFilter>({
+  const { getQuery, routeRevision, writeUrlState } = useUrlStateSync<SortEntry<TItem>, TFilter>({
     captureTransientValues,
     defaultSorting,
     fallbackColumn,
@@ -248,23 +248,27 @@ export function useServerTable<
     () => collectSources(params, 'url', source => source.to === 'url'),
   );
 
-  watch(sharedSourceValues, (values, oldValues) => {
-    if (!isEqual(values, oldValues))
-      dispatch({ to: 'both', type: 'param-changed' });
-  });
+  /**
+   * Restoring a route can change both a source and its derived request defaults.
+   * The route already supplied the page, and pushing it again would discard Forward history.
+   */
+  watch(
+    [routeRevision, sharedSourceValues, requestSourceValues, urlOnlySourceValues],
+    async ([revision, shared, request, url], [previousRevision, oldShared, oldRequest, oldUrl]) => {
+      if (revision !== previousRevision)
+        return;
 
-  watch(requestSourceValues, (values, oldValues) => {
-    if (!isEqual(values, oldValues))
-      dispatch({ to: 'request', type: 'param-changed' });
-  });
+      if (!isEqual(shared, oldShared))
+        dispatch({ to: 'both', type: 'param-changed' });
+      else if (!isEqual(request, oldRequest))
+        dispatch({ to: 'request', type: 'param-changed' });
 
-  watch(urlOnlySourceValues, async (params, oldParams) => {
-    if (isEqual(params, oldParams))
-      return;
-
-    markUserIntent();
-    await writeUrlState();
-  });
+      if (!isEqual(url, oldUrl)) {
+        markUserIntent();
+        await writeUrlState();
+      }
+    },
+  );
 
   const fetchHandler = async (params: TPayload, op: TPayload): Promise<void> => {
     if (isEqual(params, op))

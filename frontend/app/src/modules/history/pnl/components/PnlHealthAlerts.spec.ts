@@ -270,7 +270,7 @@ describe('pnl health alerts', () => {
     expect(standalone.get(`[data-testid="${expectedStatusTestId}"]`).text()).toContain(expectedText);
   });
 
-  it('should route unpriced events to missing_price issues when open, otherwise fall back to cost basis events', () => {
+  it('should route unpriced events to report-scoped missing_price issues when open, otherwise fall back to cost basis events', () => {
     const fallback = mountAlerts({
       fromTimestamp: 1735689600,
       health: makeHealth({
@@ -309,25 +309,48 @@ describe('pnl health alerts', () => {
       params: { tab: 'issues' },
       query: {
         kind: IssueKind.MISSING_PRICE,
-        toTimestamp: '1767225599',
+        pnlFromTimestamp: '1735689600',
+        pnlReportScope: 'true',
+        pnlToTimestamp: '1767225599',
       },
     });
 
-    const missingPriceUnbounded = mountAlerts({
+    const missingPriceStartOnly = mountAlerts({
       fromTimestamp: 1735689600,
       health: makeHealth({
         openDataIssues: { byKind: { [IssueKind.MISSING_PRICE]: 1 }, total: 1 },
       }),
       numUnpricedEvents: 1,
     });
-    expect(getLink(missingPriceUnbounded, 'pnl-unpriced-link').props('to')).toEqual({
+    expect(getLink(missingPriceStartOnly, 'pnl-unpriced-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
-      query: { kind: IssueKind.MISSING_PRICE },
+      query: {
+        kind: IssueKind.MISSING_PRICE,
+        pnlFromTimestamp: '1735689600',
+        pnlReportScope: 'true',
+      },
+    });
+
+    const missingPriceEndOnly = mountAlerts({
+      health: makeHealth({
+        openDataIssues: { byKind: { [IssueKind.MISSING_PRICE]: 1 }, total: 1 },
+      }),
+      numUnpricedEvents: 1,
+      toTimestamp: 1767225599,
+    });
+    expect(getLink(missingPriceEndOnly, 'pnl-unpriced-link').props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: {
+        kind: IssueKind.MISSING_PRICE,
+        pnlReportScope: 'true',
+        pnlToTimestamp: '1767225599',
+      },
     });
   });
 
-  it('should format open data issue kinds and route with non-zero kinds and optional toTimestamp only', () => {
+  it('should format open data issue kinds and route with report scope bounds in unix seconds', () => {
     const bounded = mountAlerts({
       fromTimestamp: 1735689600,
       health: makeHealth({
@@ -348,8 +371,9 @@ describe('pnl health alerts', () => {
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
       query: {
-        kind: ['custom_issue_type', 'negative_balance', 'unmatched_bridge'],
-        toTimestamp: '1767225599',
+        pnlFromTimestamp: '1735689600',
+        pnlReportScope: 'true',
+        pnlToTimestamp: '1767225599',
       },
     });
 
@@ -360,15 +384,34 @@ describe('pnl health alerts', () => {
     expect(getLink(startOnly, 'pnl-data-issues-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
-      query: { kind: ['negative_balance'] },
+      query: {
+        pnlFromTimestamp: '1735689600',
+        pnlReportScope: 'true',
+      },
     });
 
-    const noKinds = mountAlerts({
-      health: makeHealth({ openDataIssues: { byKind: {}, total: 1 } }),
+    const endOnly = mountAlerts({
+      health: makeHealth({ openDataIssues: { byKind: { negative_balance: 1 }, total: 1 } }),
+      toTimestamp: 1767225599,
     });
-    expect(getLink(noKinds, 'pnl-data-issues-link').props('to')).toEqual({
+    expect(getLink(endOnly, 'pnl-data-issues-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
+      query: {
+        pnlReportScope: 'true',
+        pnlToTimestamp: '1767225599',
+      },
+    });
+
+    const allTime = mountAlerts({
+      health: makeHealth({ openDataIssues: { byKind: {}, total: 1 } }),
+    });
+    expect(getLink(allTime, 'pnl-data-issues-link').props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: {
+        pnlReportScope: 'true',
+      },
     });
   });
 
@@ -437,13 +480,20 @@ describe('pnl health alerts', () => {
     await wrapper.setProps({ filter: { fromTimestamp: 1735689600, toTimestamp: 1767225599 }, updating: false });
     expect(wrapper.get('[data-testid="pnl-incomplete-alert"]').attributes('aria-busy')).toBe('false');
     expect(wrapper.get('[data-testid="pnl-incomplete-alert"]').attributes('inert')).toBeUndefined();
+    const updatedScope = {
+      pnlFromTimestamp: '1735689600',
+      pnlReportScope: 'true',
+      pnlToTimestamp: '1767225599',
+    };
     expect(getLink(wrapper, 'pnl-data-issues-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
-      query: {
-        kind: [IssueKind.MISSING_PRICE, IssueKind.NEGATIVE_BALANCE],
-        toTimestamp: '1767225599',
-      },
+      query: updatedScope,
+    });
+    expect(getLink(wrapper, 'pnl-unpriced-link').props('to')).toEqual({
+      name: '/history/data-issues/[[tab]]',
+      params: { tab: 'issues' },
+      query: { ...updatedScope, kind: IssueKind.MISSING_PRICE },
     });
 
     const runningWhileUpdating = mountAlerts({

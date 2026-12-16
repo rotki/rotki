@@ -1,5 +1,6 @@
 import json
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from rotkehlchen.db.cache import mark_stale_from_ts
@@ -655,6 +656,7 @@ class DataIssuesManager:
     def list_issues(
             self,
             filters: DataIssueFilters | DataIssuesFilterQuery | None = None,
+            cursor: DBCursor | None = None,
     ) -> list[DataIssue]:
         query = f'SELECT * FROM ({DATA_ISSUE_SELECT_QUERY})'
         where_parts: list[str] = []
@@ -680,14 +682,20 @@ class DataIssuesManager:
                 query += ' WHERE ' + ' AND '.join(where_parts)
             query += ' ORDER BY ts_start DESC, id DESC'
 
-        with self.db.conn.read_ctx() as cursor:
-            cursor.execute(query, bindings)
-            return [_row_to_data_issue(row) for row in cursor]
+        cursor_ctx = nullcontext(cursor) if cursor is not None else self.db.conn.read_ctx()
+        with cursor_ctx as read_cursor:
+            read_cursor.execute(query, bindings)
+            return [_row_to_data_issue(row) for row in read_cursor]
 
-    def count_issues(self, filter_query: DataIssuesFilterQuery) -> int:
+    def count_issues(
+            self,
+            filter_query: DataIssuesFilterQuery,
+            cursor: DBCursor | None = None,
+    ) -> int:
         filterstr, bindings = filter_query.prepare(with_pagination=False, with_order=False)
-        with self.db.conn.read_ctx() as cursor:
-            return cursor.execute(
+        cursor_ctx = nullcontext(cursor) if cursor is not None else self.db.conn.read_ctx()
+        with cursor_ctx as read_cursor:
+            return read_cursor.execute(
                 f'SELECT COUNT(*) FROM data_issues {filterstr}',
                 bindings,
             ).fetchone()[0]

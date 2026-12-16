@@ -677,6 +677,24 @@ class TypesAndCounterpatiesFiltersSchema(Schema):
     )
 
 
+def _validate_ms_timestamp_bounds(
+        data: dict[str, Any],
+        inclusive_end_second: bool,
+        prefix: str = '',
+) -> None:
+    """Keep scaled SQLite bindings in signed 64-bit range, including the exclusive end."""
+    max_seconds = ((1 << 63) - 1) // 1000
+    for field, limit in (
+        (f'{prefix}from_timestamp', max_seconds),
+        (f'{prefix}to_timestamp', max_seconds - int(inclusive_end_second)),
+    ):
+        if (value := data.get(field)) is not None and value > limit:
+            raise ValidationError(
+                message=f'{field} must be less than or equal to {limit}',
+                field_name=field,
+            )
+
+
 class HistoryEventFilterSchema(
     TypesAndCounterpatiesFiltersSchema,
     TimestampRangeSchema,
@@ -689,7 +707,6 @@ class HistoryEventFilterSchema(
     # position/deletion schemas preserve `<= to_ts * 1000` by default and accept an explicit
     # `inclusive_end_second` opt-in for PnL drill-downs.
     INCLUSIVE_END_SECOND: ClassVar[bool] = False
-    _MAX_TIMESTAMP_MS_SECONDS: ClassVar[int] = ((1 << 63) - 1) // 1000
     exclude_ignored_assets = fields.Boolean(load_default=True)
     group_identifiers = DelimitedOrNormalList(EmptyAsNoneStringField(), load_default=None)
     location = LocationField(load_default=None)
@@ -734,24 +751,7 @@ class HistoryEventFilterSchema(
             data: dict[str, Any],
             **_kwargs: Any,
     ) -> None:
-        if (
-            (from_ts := data.get('from_timestamp')) is not None and
-            from_ts > self._MAX_TIMESTAMP_MS_SECONDS
-        ):
-            raise ValidationError(
-                message=f'from_timestamp must be less than or equal to {self._MAX_TIMESTAMP_MS_SECONDS}',  # noqa: E501
-                field_name='from_timestamp',
-            )
-        max_to_ts = (
-            self._MAX_TIMESTAMP_MS_SECONDS - 1
-            if self._uses_inclusive_end_second(data)
-            else self._MAX_TIMESTAMP_MS_SECONDS
-        )
-        if (to_ts := data.get('to_timestamp')) is not None and to_ts > max_to_ts:
-            raise ValidationError(
-                message=f'to_timestamp must be less than or equal to {max_to_ts}',
-                field_name='to_timestamp',
-            )
+        _validate_ms_timestamp_bounds(data, self._uses_inclusive_end_second(data))
 
     @validates_schema
     def validate_amount_range(
@@ -5046,6 +5046,9 @@ class UpdateCalendarReminderSchema(NewCalendarReminderSchema, IntegerIdentifierS
 class DataIssuesFilterSchema(DBPaginationSchema):
     from_timestamp = TimestampField(load_default=None)
     to_timestamp = TimestampField(load_default=None)
+    pnl_report_scope = fields.Boolean(load_default=False)
+    pnl_from_timestamp = TimestampField(load_default=None)
+    pnl_to_timestamp = TimestampField(load_default=None)
     state = DelimitedOrNormalList(
         StrEnumField(enum_class=IssueState),
         load_default=lambda: list(OPEN_ISSUE_STATES),
@@ -5063,6 +5066,8 @@ class DataIssuesFilterSchema(DBPaginationSchema):
             data: dict[str, Any],
             **_kwargs: Any,
     ) -> None:
+        _validate_ms_timestamp_bounds(data, inclusive_end_second=True)
+        _validate_ms_timestamp_bounds(data, inclusive_end_second=True, prefix='pnl_')
         if (
                 data['from_timestamp'] is not None and
                 data['to_timestamp'] is not None and
@@ -5072,6 +5077,25 @@ class DataIssuesFilterSchema(DBPaginationSchema):
                 message='from_timestamp must be less than or equal to to_timestamp',
                 field_name='to_timestamp',
             )
+        if (
+                not data['pnl_report_scope'] and (
+                    data['pnl_from_timestamp'] is not None or
+                    data['pnl_to_timestamp'] is not None
+                )
+        ):
+            raise ValidationError(
+                message='pnl_from_timestamp and pnl_to_timestamp require pnl_report_scope=true',
+                field_name='pnl_report_scope',
+            )
+        if (
+                data['pnl_from_timestamp'] is not None and
+                data['pnl_to_timestamp'] is not None and
+                data['pnl_from_timestamp'] > data['pnl_to_timestamp']
+        ):
+            raise ValidationError(
+                message='pnl_from_timestamp must be less than or equal to pnl_to_timestamp',
+                field_name='pnl_to_timestamp',
+            )
 
     @post_load
     def make_data_issues_filter_query(
@@ -5079,19 +5103,29 @@ class DataIssuesFilterSchema(DBPaginationSchema):
             data: dict[str, Any],
             **_kwargs: Any,
     ) -> dict[str, Any]:
-        return {'filter_query': DataIssuesFilterQuery.make(
-            limit=data['limit'],
-            offset=data['offset'],
-            from_ts=data['from_timestamp'],
-            to_ts=data['to_timestamp'],
-            states=data['state'],
-            kinds=data['kind'],
-            location=data['location'],
-            location_scope=data['location_scope'],
-            location_label=data['location_label'],
-            asset=data['asset'],
-            manual_only=data['manual_only'],
-        )}
+        pnl_report_filter = None
+        if data['pnl_report_scope']:
+            # Omit absent bounds so review links inherit the summary's period and event defaults.
+            pnl_report_filter = PnlReportSummarySchema().load({
+                key: value for key in ('from_timestamp', 'to_timestamp')
+                if (value := data[f'pnl_{key}']) is not None
+            })['filter_query']
+        return {
+            'filter_query': DataIssuesFilterQuery.make(
+                limit=data['limit'],
+                offset=data['offset'],
+                from_ts=data['from_timestamp'],
+                to_ts=data['to_timestamp'],
+                states=data['state'],
+                kinds=data['kind'],
+                location=data['location'],
+                location_scope=data['location_scope'],
+                location_label=data['location_label'],
+                asset=data['asset'],
+                manual_only=data['manual_only'],
+            ),
+            'pnl_report_filter': pnl_report_filter,
+        }
 
 
 class DataIssueManualResolveSchema(Schema):

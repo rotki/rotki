@@ -3417,6 +3417,12 @@
       "title": "Data issues",
       "view_all": "View all"
     },
+    "pnl_scope": {
+      "clear": "Show all issues",
+      "description_all_time": "Showing open issues affecting your all-time Realized PnL report, including earlier acquisitions tied to its lots.",
+      "description_range": "Showing open issues affecting the Realized PnL report for {range}, including earlier acquisitions tied to its lots.",
+      "title": "Scoped to Realized PnL report"
+    },
     "processing": {
       "action": "Process now",
       "failed": "History processing failed: {message}",

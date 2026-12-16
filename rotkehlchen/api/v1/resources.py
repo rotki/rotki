@@ -4090,8 +4090,15 @@ class DataIssuesResource(BaseMethodView):
 
     @require_loggedin_user()
     @use_kwargs(get_schema, location='json_and_query')
-    def get(self, filter_query: DataIssuesFilterQuery) -> Response:
-        return self.rest_api.get_data_issues(filter_query=filter_query)
+    def get(
+            self,
+            filter_query: DataIssuesFilterQuery,
+            pnl_report_filter: HistoryEventFilterQuery | None = None,
+    ) -> Response:
+        return self.rest_api.get_data_issues(
+            filter_query=filter_query,
+            pnl_report_filter=pnl_report_filter,
+        )
 
 
 class DataIssueResource(BaseMethodView):
@@ -4154,8 +4161,15 @@ class DataIssuesDiagnosisResource(BaseMethodView):
 
     @require_loggedin_user()
     @use_kwargs(get_schema, location='json_and_query')
-    def get(self, filter_query: DataIssuesFilterQuery) -> Response:
-        return self.rest_api.get_data_issues_diagnosis(filter_query=filter_query)
+    def get(
+            self,
+            filter_query: DataIssuesFilterQuery,
+            pnl_report_filter: HistoryEventFilterQuery | None = None,
+    ) -> Response:
+        return self.rest_api.get_data_issues_diagnosis(
+            filter_query=filter_query,
+            pnl_report_filter=pnl_report_filter,
+        )
 
 
 class DataIssueExplanationResource(BaseMethodView):
