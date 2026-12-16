@@ -1,3 +1,4 @@
+import logging
 from abc import ABC
 from typing import TYPE_CHECKING, Literal
 
@@ -10,6 +11,7 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import (
     BALANCER_VERSION_MAPPING,
     BalancerCounterparty,
 )
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.interfaces import (
     EvmDecoderInterface,
     ReloadablePoolsAndGaugesDecoderMixin,
@@ -21,16 +23,23 @@ from rotkehlchen.chain.evm.decoding.structures import (
     EvmDecodingOutput,
 )
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
+    from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.types import ChainID, ChecksumEvmAddress, EvmTransaction
     from rotkehlchen.user_messages import MessagesAggregator
+
+logger = logging.getLogger(__name__)
+log = RotkehlchenLogsAdapter(logger)
 
 
 class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMixin, ABC):
@@ -81,9 +90,20 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
 
         gauge_asset = self.base.get_or_create_evm_token(context.tx_log.address)
         amount = asset_normalized_value(
-            amount=int.from_bytes(context.tx_log.data[:32]),
+            amount=(raw_amount := int.from_bytes(context.tx_log.data[:32])),
             asset=gauge_asset,
         )
+        if (
+            context.tx_log.topics[0] == WITHDRAW_TOPIC_V2 and
+            (output := self._decode_relayed_gauge_withdrawal(
+                context=context,
+                gauge_asset=gauge_asset,
+                amount=amount,
+                raw_amount=raw_amount,
+            )) is not None
+        ):
+            return output
+
         paired_events_data, from_event_type, from_event_subtype, to_event_type, to_event_subtype, to_notes = None, None, None, None, None, ''  # noqa: E501
         for event in context.decoded_events:
             if (
@@ -132,6 +152,75 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
                 to_event_subtype=to_event_subtype,
             ),
         ])
+
+    def _decode_relayed_gauge_withdrawal(
+            self,
+            context: DecoderContext,
+            gauge_asset: EvmToken,
+            amount: FVal,
+            raw_amount: int,
+    ) -> EvmDecodingOutput | None:
+        """Decode a gauge withdrawal made through a contract, such as the Balancer relayer.
+
+        The user first sends the gauge token to the contract. It withdraws from the gauge and only
+        then sends the pool token to the user, so unlike in a direct withdrawal the pool token
+        transfer comes after the gauge's log.
+
+        Returns None if the user did not send the gauge token before the withdrawal.
+        """
+        if len(context.tx_log.topics) < 2:
+            return None
+
+        provider = bytes_to_address(context.tx_log.topics[1])
+        if self.base.is_tracked(provider):
+            return None
+
+        for event in context.decoded_events:
+            if (
+                event.event_type == HistoryEventType.SPEND and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.asset == gauge_asset and
+                event.amount == amount and
+                event.address == provider
+            ):
+                break
+        else:
+            return None
+
+        for tx_log in context.all_logs:
+            if (
+                len(tx_log.topics) == 3 and
+                tx_log.topics[0] == ERC20_OR_ERC721_TRANSFER and
+                tx_log.address in self.pools and
+                bytes_to_address(tx_log.topics[1]) == context.tx_log.address and
+                bytes_to_address(tx_log.topics[2]) == provider and
+                int.from_bytes(tx_log.data[:32]) == raw_amount
+            ):
+                pool_token = self.base.get_or_create_evm_token(tx_log.address)
+                break
+        else:
+            log.error(
+                'Failed to find the pool token of a %s gauge withdrawal in %s',
+                self.counterparty,
+                context.transaction,
+            )
+            return None
+
+        event.counterparty = self.counterparty
+        event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
+        event.notes = f'Return {amount} {gauge_asset.symbol} to withdraw from {self.counterparty} gauge'  # noqa: E501
+        return EvmDecodingOutput(action_items=[ActionItem(
+            action='transform',
+            from_event_type=HistoryEventType.RECEIVE,
+            from_event_subtype=HistoryEventSubType.NONE,
+            asset=pool_token,
+            amount=amount,
+            to_event_type=HistoryEventType.WITHDRAWAL,
+            to_event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            to_counterparty=self.counterparty,
+            to_notes=f'Withdraw {amount} {pool_token.symbol} from {self.counterparty} gauge',
+            paired_events_data=([event], True),
+        )])
 
     def _check_deposits_withdrawals(
             self,
