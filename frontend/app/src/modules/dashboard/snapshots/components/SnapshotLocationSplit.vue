@@ -232,6 +232,7 @@ watch([result, isValid], () => {
         <AmountInput
           v-else
           v-model="row.amount"
+          sensitive
           dense
           details="hidden"
           class="w-40"

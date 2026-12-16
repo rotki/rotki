@@ -101,6 +101,7 @@ watchImmediate(pendingPriceIntent, (intent) => {
     <div class="grid md:grid-cols-2 gap-4 mb-4">
       <AmountInput
         v-model="amount"
+        sensitive
         :data-testid="type ? 'sub-event-amount' : 'amount'"
         :data-key="type"
         :disabled="disabled"
@@ -157,6 +158,7 @@ watchImmediate(pendingPriceIntent, (intent) => {
       v-model:primary-value="modelAssetToFiatPrice"
       v-model:secondary-value="modelFiatValue"
       v-model:reversed="modelFiatValueFocused"
+      sensitive
       class="mb-4"
       :loading="fetching"
       :disabled="fetching || disabled"

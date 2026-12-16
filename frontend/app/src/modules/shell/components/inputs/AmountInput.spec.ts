@@ -3,6 +3,7 @@ import { type ComponentMountingOptions, mount, type VueWrapper } from '@vue/test
 import { type Pinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
+import { PrivacyMode } from '@/modules/session/types';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import AmountInput from '@/modules/shell/components/inputs/AmountInput.vue';
 
@@ -148,5 +149,52 @@ describe('amount-input', () => {
     expect(wrapper.find<HTMLInputElement>('input').element.value).toBe('5,555');
 
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['5555']);
+  });
+
+  describe('sensitive amounts', () => {
+    const BLUR = '[&_input:not(:focus)]:blur';
+
+    it.each([
+      { name: 'scramble is on', scrambleData: true, privacyMode: PrivacyMode.NORMAL },
+      { name: 'semi-private mode is on', scrambleData: false, privacyMode: PrivacyMode.SEMI_PRIVATE },
+      { name: 'private mode is on', scrambleData: false, privacyMode: PrivacyMode.PRIVATE },
+    ])('should blur a sensitive amount until it is focused when $name', ({ privacyMode, scrambleData }) => {
+      useSettingsRepo(pinia).updateFrontend({ privacyMode, scrambleData });
+
+      wrapper = createWrapper({ props: { modelValue: '500', sensitive: true } });
+
+      expect(wrapper.classes()).toContain(BLUR);
+      expect(wrapper.find<HTMLInputElement>('input').element.value).toBe('500');
+    });
+
+    it('should blur a sensitive raw input only while amounts are scrambled', async () => {
+      const store = useSettingsRepo(pinia);
+      store.updateFrontend({ privacyMode: PrivacyMode.NORMAL, scrambleData: true });
+
+      wrapper = createWrapper({ props: { modelValue: '500', rawInput: true, sensitive: true } });
+
+      expect(wrapper.find('input').classes()).toContain('not-focus:blur');
+
+      store.updateFrontend({ scrambleData: false });
+      await nextTick();
+
+      expect(wrapper.find('input').classes()).not.toContain('not-focus:blur');
+    });
+
+    it('should not blur a sensitive amount when nothing is hidden', () => {
+      useSettingsRepo(pinia).updateFrontend({ privacyMode: PrivacyMode.NORMAL, scrambleData: false });
+
+      wrapper = createWrapper({ props: { modelValue: '500', sensitive: true } });
+
+      expect(wrapper.classes()).not.toContain(BLUR);
+    });
+
+    it('should not blur an amount that is not sensitive', () => {
+      useSettingsRepo(pinia).updateFrontend({ privacyMode: PrivacyMode.PRIVATE, scrambleData: true });
+
+      wrapper = createWrapper({ props: { modelValue: '500' } });
+
+      expect(wrapper.classes()).not.toContain(BLUR);
+    });
   });
 });

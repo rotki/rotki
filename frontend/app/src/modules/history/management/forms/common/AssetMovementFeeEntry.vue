@@ -37,6 +37,7 @@ const { t } = useI18n({ useScope: 'global' });
     >
       <AmountInput
         v-model="fee"
+        sensitive
         clearable
         data-testid="fee-amount"
         :label="t('common.fee')"

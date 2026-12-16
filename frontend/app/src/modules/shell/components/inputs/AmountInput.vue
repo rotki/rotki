@@ -5,12 +5,15 @@ import { get, set } from '@vueuse/shared';
 import IMask, { type InputMask } from 'imask';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
 import { logger } from '@/modules/core/common/logging/logging';
+import { useScramble } from '@/modules/settings/use-scramble';
 import { useSetting } from '@/modules/settings/use-setting';
 
 interface AmountInputProps {
   integer?: boolean;
   details?: FormDetails;
   rawInput?: boolean;
+  /** Marks a personal amount, blurred until focused while scramble or a privacy mode is on. Leave unset for prices, counts and settings. */
+  sensitive?: boolean;
 }
 
 /** What the input forwards to its RuiTextField through `$attrs`: the field's props, its events and the input's attributes. */
@@ -33,9 +36,11 @@ const {
   details,
   integer = false,
   rawInput = false,
+  sensitive = false,
 } = defineProps<AmountInputProps & /* @vue-ignore */ TextFieldAttributes>();
 const decimalSeparator = useSetting('decimalSeparator');
 const thousandSeparator = useSetting('thousandSeparator');
+const { scrambleData } = useScramble();
 
 const textInput = useTemplateRef<InstanceType<typeof RuiTextField>>('textInput');
 const rawTextInput = useTemplateRef<InstanceType<typeof HTMLInputElement>>('rawTextInput');
@@ -44,6 +49,8 @@ const currentValue = ref<string>('');
 
 const EMPTY_VALUE = '';
 const SINGLE_ZERO = '0';
+
+const blurred = computed<boolean>(() => sensitive && get(scrambleData));
 
 const internalModelValue = computed({
   get() {
@@ -171,6 +178,7 @@ defineExpose({
     ref="rawTextInput"
     v-model="internalModelValue"
     v-bind="$attrs"
+    :class="{ 'not-focus:blur': blurred }"
     @focus="onFocus()"
   />
   <RuiTextField
@@ -179,6 +187,7 @@ defineExpose({
     v-model="internalModelValue"
     color="primary"
     v-bind="$attrs"
+    :class="{ '[&_input:not(:focus)]:blur': blurred }"
     :details="details"
     @focus="onFocus()"
   >
