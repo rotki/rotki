@@ -79,6 +79,8 @@ export interface PinnedPanelProps {
   };
   [PinnedNames.REPORT_ACTIONABLE_CARD]: {
     report: Report;
+    /** The step to show. A new object on every pin, so pinning again applies it even when the number is the same. */
+    openAt?: { step: number };
     isPinned?: boolean;
   };
 }

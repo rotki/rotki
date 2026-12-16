@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import type { EditableMissingPrice, MissingPrice } from '@/modules/reports/report-types';
-import { type DataTableColumn, type DataTableSortData, RuiDataTable, RuiIcon } from '@rotki/ui-library';
+import { type DataTableColumn, type DataTableSortData, RuiButton, RuiDataTable, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useRouter } from 'vue-router';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { useEditableMissingPrices } from '@/modules/assets/prices/use-editable-missing-prices';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import ScrollableDialogContent from '@/modules/core/table/ScrollableDialogContent.vue';
 import { TableId, useRememberTableSorting } from '@/modules/core/table/use-remember-table-sorting';
+import { HistoryEventFilterKeys } from '@/modules/history/events/history-event-filter-keys';
 import MissingPriceRefreshButton from '@/modules/reports/MissingPriceRefreshButton.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import AmountInput from '@/modules/shell/components/inputs/AmountInput.vue';
@@ -17,11 +19,16 @@ const { items, isPinned } = defineProps<{
   isPinned: boolean;
 }>();
 
+const emit = defineEmits<{
+  pin: [];
+}>();
+
 defineSlots<{
   actions: (props: { items: EditableMissingPrice[] }) => any;
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const router = useRouter();
 
 const sort = ref<DataTableSortData<EditableMissingPrice>>([]);
 
@@ -74,10 +81,37 @@ const headers = computed<DataTableColumn<EditableMissingPrice>[]>(() => {
       key: 'price',
       label: t('common.price'),
     },
+    {
+      align: 'end',
+      cellClass: 'px-2',
+      class: 'w-0',
+      key: 'actions',
+      label: '',
+    },
   ];
 });
 
 useRememberTableSorting<EditableMissingPrice>(TableId.REPORTS_MISSING_PRICES, sort, headers);
+
+/**
+ * Opens the history events of the second the price is missing at.
+ *
+ * @remarks
+ * Not narrowed to the asset: the missing price can be of an asset the event does not carry, such as
+ * the underlying of a token, and filtering by it would then hide the event.
+ */
+async function showInHistoryEvents({ time }: MissingPrice): Promise<void> {
+  emit('pin');
+
+  await router.push({
+    name: '/history/events/',
+    query: {
+      [HistoryEventFilterKeys.END]: time.toString(),
+      [HistoryEventFilterKeys.START]: time.toString(),
+      inclusiveEndSecond: 'true',
+    },
+  });
+}
 
 onMounted(async () => {
   await getHistoricalPrices();
@@ -159,6 +193,27 @@ onMounted(async () => {
             />
           </template>
         </AmountInput>
+      </template>
+      <template #item.actions="{ row }">
+        <RuiTooltip :open-delay="400">
+          <template #activator>
+            <RuiButton
+              variant="text"
+              color="primary"
+              icon
+              size="sm"
+              :aria-label="t('profit_loss_report.actionable.missing_acquisitions.show_in_history_event')"
+              data-testid="missing-price-show-event"
+              @click="showInHistoryEvents(row)"
+            >
+              <RuiIcon
+                name="lu-chevron-right"
+                size="18"
+              />
+            </RuiButton>
+          </template>
+          {{ t('profit_loss_report.actionable.missing_acquisitions.show_in_history_event') }}
+        </RuiTooltip>
       </template>
     </RuiDataTable>
     <template #footer>
