@@ -1,5 +1,6 @@
 import json
 import time
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
@@ -85,6 +86,7 @@ from rotkehlchen.tasks.historical_balances import (
     HYPERCORE_BUCKET_PROTOCOL,
     Bucket,
     BucketEffectRule,
+    _flush_metrics_batch,
     _get_rebasing_reconciliation_points,
     process_historical_balances,
     retry_rebasing_token_issue,
@@ -106,10 +108,14 @@ from rotkehlchen.utils.misc import ts_now
 pytestmark = pytest.mark.accounting_update
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
     from rotkehlchen.chain.ethereum.manager import EthereumManager
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.db.filtering import HistoryEventFilterQuery
+    from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import EVM_TOKEN_KINDS_TYPE
     from rotkehlchen.user_messages import MessagesAggregator
 
@@ -5150,3 +5156,127 @@ def test_non_missing_event_integrity_error_reraises_in_historical_balances(
         pytest.raises(sqlcipher.IntegrityError, match='UNIQUE constraint failed'),  # pylint: disable=no-member
     ):
         process_historical_balances(database, messages_aggregator)
+
+
+def _liquity_event(timestamp: int, amount: str, deposit: bool = False) -> EvmEvent:
+    return EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=TimestampMS(timestamp),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.DEPOSIT if deposit else HistoryEventType.WITHDRAWAL,
+        event_subtype=(
+            HistoryEventSubType.DEPOSIT_TO_PROTOCOL if deposit
+            else HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
+        ),
+        asset=A_ETH,
+        amount=FVal(amount),
+        location_label=TEST_ADDR1,
+        counterparty=CPT_LIQUITY,
+    )
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+@pytest.mark.parametrize('deleted', ['earlier', 'replaced', 'raw'])
+def test_profit_adjustment_rejects_stale_history(database: DBHandler, deleted: str) -> None:
+    """A stale protocol balance must never turn a valid withdrawal or reused ID into income."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        events_db.add_history_events(cursor, [
+            _make_balance_event(1000),
+            _liquity_event(2000, '5', deposit=True),
+            _liquity_event(3000, '5'),
+            _liquity_event(4000, '2'),
+        ])
+
+    def load_then_delete(
+            cursor: DBCursor,
+            filter_query: HistoryEventFilterQuery,
+    ) -> list[HistoryBaseEntry]:
+        events = events_db.get_history_events_internal(cursor=cursor, filter_query=filter_query)
+        earlier, later = events[-2:]
+        assert earlier.identifier is not None and later.identifier is not None
+        if deleted == 'raw':
+            with database.user_write() as write_cursor:
+                write_cursor.execute(
+                    'DELETE FROM history_events WHERE identifier=?', (earlier.identifier,),
+                )
+        else:
+            assert events_db.delete_history_events_by_identifier(
+                identifiers=[later.identifier if deleted == 'replaced' else earlier.identifier],
+                force_delete=True,
+            ) is None
+            if deleted == 'replaced':
+                with database.user_write() as write_cursor:
+                    assert events_db.add_history_event(
+                        write_cursor, _make_balance_event(5000, '8'),
+                    ) == later.identifier
+        return events
+
+    with patch('rotkehlchen.tasks.historical_balances.DBHistoryEvents') as db:
+        db.return_value.get_history_events_internal.side_effect = load_then_delete
+        assert process_historical_balances(database, database.msg_aggregator) is False
+
+    _assert_resume_from_stale_timestamp(database, database.msg_aggregator, expected_from_ts=0)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT type, subtype, amount, notes FROM history_events WHERE timestamp >= 4000',
+        ).fetchall() == (
+            [('receive', 'none', '8', None)] if deleted == 'replaced'
+            else [('withdrawal', 'withdraw from protocol', '2', None)]
+        )
+
+
+@pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
+def test_profit_adjustments_allow_own_writes(database: DBHandler) -> None:
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_events(cursor, [
+            _make_balance_event(1000),
+            _liquity_event(2000, '5', deposit=True),
+            _liquity_event(3000, '6'),
+            _liquity_event(4000, '2'),
+        ])
+    assert process_historical_balances(database, database.msg_aggregator) is True
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT amount FROM history_events WHERE subtype='reward' ORDER BY timestamp",
+        ).fetchall() == [('1',), ('2',)]
+
+
+@contextmanager
+def _reuse_id_after_rollback(database: DBHandler, identifier: int) -> Generator[DBCursor]:
+    """Simulate another writer immediately filling the gap once the writer lock is released."""
+    try:
+        with database.conn.write_ctx() as cursor:
+            yield cursor
+    finally:
+        with database.conn.write_ctx() as cursor:
+            assert DBHistoryEvents(database).add_history_event(
+                cursor, _make_balance_event(3000),
+            ) == identifier
+
+
+def test_metrics_deletion_checked_before_writer_release(database: DBHandler) -> None:
+    with database.user_write() as cursor:
+        events_db = DBHistoryEvents(database)
+        first = events_db.add_history_event(cursor, _make_balance_event(1000))
+        assert first is not None
+        assert (last := events_db.add_history_event(cursor, _make_balance_event(2000))) is not None
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (last,))
+
+    with patch.object(database, 'user_write', side_effect=[
+        _reuse_id_after_rollback(database, last), database.user_write(),
+    ]):
+        assert _flush_metrics_batch(
+            database=database,
+            metrics_batch=[
+                (first, LOCATION_ETHEREUM, None, None, 'balance', '10', 'ETH', 1000, 0, 1000),
+                (last, LOCATION_ETHEREUM, None, None, 'balance', '20', 'ETH', 2000, 0, 2000),
+            ],
+            from_ts=None,
+            first_batch_written=False,
+        ) is False
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM event_metrics').fetchone()[0] == 0
+    assert _get_stale_cache_values(database)[0] == 0

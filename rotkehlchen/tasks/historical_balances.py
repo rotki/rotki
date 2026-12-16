@@ -101,7 +101,7 @@ from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.db.dbhandler import DBHandler
@@ -793,6 +793,11 @@ def process_historical_balances(
     negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     bucket_balances: dict[Bucket, FVal] = {}
     with database.conn.read_ctx() as cursor:
+        # Snapshot before loading events so a writer between the two reads is detected.
+        modification_ts_at_start = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        )
         single_exchange_labels = get_single_exchange_labels(cursor=cursor, database=database)
         serialized_single_exchange_labels = json.dumps(sorted(single_exchange_labels.items()))
         if from_ts is not None:
@@ -824,17 +829,6 @@ def process_historical_balances(
         events = DBHistoryEvents(database).get_history_events_internal(
             cursor=cursor,
             filter_query=event_filter,
-        )
-        # Snapshot the modification timestamp after reading events. This allows us to
-        # detect concurrent modifications: if the modification timestamp changed between
-        # the read and processing completion, events were modified during processing.
-        modification_ts_at_start = cursor.execute(
-            'SELECT value FROM key_value_cache WHERE name = ?',
-            (DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,),
-        ).fetchone()
-        modification_ts_at_start = (
-            int(modification_ts_at_start[0])
-            if modification_ts_at_start else None
         )
 
     if from_ts is not None:
@@ -887,6 +881,7 @@ def process_historical_balances(
         return True
 
     auto_create_profit_events = settings.auto_create_profit_events is not False
+    expected_modification_ts = modification_ts_at_start
     metrics_batch: list[MetricRow] = []
     modified_buckets: ModifiedBuckets = {}
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
@@ -899,17 +894,23 @@ def process_historical_balances(
             swapped_asset_ids=swapped_asset_ids,
             single_exchange_labels=single_exchange_labels,
         )) != 0:
-            events_to_apply = _maybe_add_profit_event(
-                database=database,
-                event=event,
-                bucket_balances=bucket_balances,
-                rebasing_assets=rebasing_assets,
-                treat_eth2_as_eth=treat_eth2_as_eth,
-                bucket_directions=bucket_directions,
-                auto_create_profit_events=auto_create_profit_events,
-                negative_balance_dust_threshold=negative_balance_dust_threshold,
-            ) if auto_create_profit_events else None
-            if events_to_apply is None:
+            adjustment = None
+            if auto_create_profit_events:
+                try:
+                    adjustment = _maybe_add_profit_event(
+                        database=database,
+                        event=event,
+                        bucket_balances=bucket_balances,
+                        rebasing_assets=rebasing_assets,
+                        bucket_directions=bucket_directions,
+                        negative_balance_dust_threshold=negative_balance_dust_threshold,
+                        expected_modification_ts=expected_modification_ts,
+                        metrics_batch=metrics_batch,
+                    )
+                except StaleHistoryError:
+                    _mark_balances_for_retry(database, from_ts)
+                    return False
+            if adjustment is None:
                 _apply_to_buckets(
                     database=database,
                     event=event,
@@ -929,6 +930,7 @@ def process_historical_balances(
                     single_exchange_labels=single_exchange_labels,
                 )
             else:
+                events_to_apply, expected_modification_ts = adjustment
                 for event_to_apply in events_to_apply:
                     _apply_to_buckets(
                         database=database,
@@ -1158,7 +1160,7 @@ def _detect_unmatched_bridge_issues(database: DBHandler) -> None:
 
 def _finalize_processing(
         database: DBHandler,
-        modification_ts_at_start: int | None,
+        modification_ts_at_start: str | None,
         from_ts: TimestampMS | None,
         stopped_buckets: Mapping[BucketKey, BucketStop],
         serialized_single_exchange_labels: str,
@@ -1171,7 +1173,7 @@ def _finalize_processing(
     Also records the earliest ``from_ts`` of the passes the current balance detection has not
     seen yet, with 0 meaning a full pass, so the detection only compares the touched buckets.
 
-    Uses a snapshot of the modification timestamp taken after reading events. If the current
+    Uses a snapshot of the modification timestamp taken before reading events. If the current
     modification timestamp is strictly greater than the snapshot, events were modified during
     processing and the stale marker is kept for the next run.
     """
@@ -1205,7 +1207,7 @@ def _finalize_processing(
                 'SELECT value FROM key_value_cache WHERE name = ?',
                 (DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,),
             ).fetchone()) is None or
-            int(modification_ts[0]) > (modification_ts_at_start or 0)
+            int(modification_ts[0]) > int(modification_ts_at_start or 0)
         ):
             if modification_ts is not None:
                 log.debug(
@@ -1221,24 +1223,44 @@ def _finalize_processing(
         )
 
 
-def find_missing_event_ids(
-        database: DBHandler,
-        event_ids: Collection[int],
-) -> set[int]:
-    """Return the subset of `event_ids` that no longer exist in `history_events`."""
-    unique_ids = list(set(event_ids))
-    if len(unique_ids) == 0:
-        return set()
-    existing: set[int] = set()
-    with database.conn.read_ctx() as cursor:
-        for chunk, placeholders in get_query_chunks(data=unique_ids):
-            existing.update(
-                row[0] for row in cursor.execute(
-                    f'SELECT identifier FROM history_events WHERE identifier IN ({placeholders})',
-                    chunk,
-                )
-            )
-    return set(unique_ids) - existing
+class StaleHistoryError(Exception):
+    """History changed while deriving rows. Roll back the batch and retry the pass."""
+
+
+def _has_missing_events(cursor: DBCursor, rows: Sequence[tuple]) -> bool:
+    """Check the event IDs in the first column while the writer still owns the transaction."""
+    event_ids = {row[0] for row in rows if row[0] is not None}
+    for chunk, placeholders in get_query_chunks(data=list(event_ids)):
+        if cursor.execute(
+            f'SELECT COUNT(*) FROM history_events WHERE identifier IN ({placeholders})',
+            chunk,
+        ).fetchone()[0] != len(chunk):
+            return True
+
+    return False
+
+
+def write_event_rows(write_cursor: DBCursor, statement: str, rows: Sequence[tuple]) -> None:
+    """Write metrics or basis rows, distinguishing deleted events before IDs can be reused."""
+    try:
+        write_cursor.executemany(statement, rows)
+    except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
+        if (
+            getattr(e, 'sqlite_errorcode', None) == sqlcipher.SQLITE_CONSTRAINT_FOREIGNKEY and  # pylint: disable=no-member
+            _has_missing_events(write_cursor, rows)
+        ):
+            raise StaleHistoryError from e
+        raise
+
+
+def _mark_balances_for_retry(database: DBHandler, from_ts: TimestampMS | None) -> None:
+    log.info('History changed during balance processing, retrying from %s', from_ts or 0)
+    with database.user_write() as write_cursor:
+        mark_stale_from_ts(
+            write_cursor=write_cursor,
+            from_ts=from_ts or 0,
+            include_cost_basis=False,
+        )
 
 
 def _write_metrics_batch(
@@ -1258,7 +1280,8 @@ def _write_metrics_batch(
         else:
             write_cursor.execute('DELETE FROM event_metrics')
     if len(metrics_batch) != 0:
-        write_cursor.executemany(
+        write_event_rows(
+            write_cursor,
             'INSERT OR REPLACE INTO event_metrics '
             '(event_identifier, location, location_label, protocol, metric_key, metric_value, asset, timestamp, sequence_index, sort_key) '  # noqa: E501
             'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1285,30 +1308,8 @@ def _flush_metrics_batch(
                 from_ts=from_ts,
                 first_batch_written=first_batch_written,
             )
-    except sqlcipher.IntegrityError:  # pylint: disable=no-member
-        missing_ids = find_missing_event_ids(
-            database=database,
-            event_ids=[row[0] for row in metrics_batch if row[0] is not None],
-        )
-        if len(missing_ids) == 0:
-            raise
-        stale_from_ts = (
-            TimestampMS(0)
-            if from_ts is None
-            else TimestampMS(min(from_ts, *(row[7] for row in metrics_batch)))
-        )
-        log.info(
-            'Stopping historical balance processing after concurrent deletion of %s events; '
-            'marking stale from %s',
-            len(missing_ids),
-            stale_from_ts,
-        )
-        with database.user_write() as write_cursor:
-            mark_stale_from_ts(
-                write_cursor=write_cursor,
-                from_ts=stale_from_ts,
-                include_cost_basis=False,
-            )
+    except StaleHistoryError:
+        _mark_balances_for_retry(database, from_ts)
         return False
     return True
 
@@ -1602,34 +1603,16 @@ def _maybe_add_profit_event(
         event: HistoryBaseEntry,
         bucket_balances: dict[Bucket, FVal],
         rebasing_assets: frozenset[str],
-        treat_eth2_as_eth: bool,
         negative_balance_dust_threshold: FVal,
-        bucket_directions: BucketEffects | None = None,
-        auto_create_profit_events: bool | None = None,
-) -> tuple[OnchainEvent, ...] | None:
-    """Maybe add a receive/reward event for the profit earned while an asset was in a protocol.
-    If the profit event is already present, take no action and return None. Otherwise, update the
-    amount of the given withdrawal event, and create the profit event.
-    Returns a tuple containing the new profit event and the updated withdrawal event or None
-    if there is no profit event needed or if it is already present.
+        bucket_directions: BucketEffects,
+        expected_modification_ts: str | None,
+        metrics_batch: list[MetricRow],
+) -> tuple[tuple[OnchainEvent, ...], str | None] | None:
+    """Return adjusted events and the history marker after our own writes, if yield was earned.
+
+    Profit adjustments change source history permanently. Verify the input under the writer
+    lock before changing the withdrawal, even if its identifier still exists.
     """
-    if (
-        auto_create_profit_events is False or
-        (
-            auto_create_profit_events is None and
-            CachedSettings().get_entry('auto_create_profit_events') is False
-        )
-    ):
-        return None
-
-    if bucket_directions is None:
-        bucket_directions = Bucket.from_event(
-            event=event,
-            treat_eth2_as_eth=treat_eth2_as_eth,
-        )
-    if len(bucket_directions) == 0:
-        return None
-
     for bucket, direction in bucket_directions:
         if (current_balance := bucket_balances.get(bucket, ZERO)) < ZERO:
             continue
@@ -1651,8 +1634,25 @@ def _maybe_add_profit_event(
     else:
         return None  # no yield earned detected
 
-    with database.conn.read_ctx() as cursor:
-        if cursor.execute(
+    with database.user_write() as write_cursor:
+        if (
+            database.get_static_cache(
+                cursor=write_cursor,
+                name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+            ) != expected_modification_ts or
+            write_cursor.execute(
+                'SELECT 1 FROM history_events WHERE identifier=? AND group_identifier=? '
+                'AND type=? AND subtype=? AND asset=? AND timestamp=?',
+                (
+                    event.identifier, event.group_identifier, event.event_type.serialize(),
+                    event.event_subtype.serialize(), event.asset.identifier, event.timestamp,
+                ),
+            ).fetchone() is None or
+            _has_missing_events(write_cursor, metrics_batch)
+        ):
+            raise StaleHistoryError
+
+        if write_cursor.execute(
             'SELECT COUNT(*) FROM history_events he '
             'JOIN chain_events_info cei ON he.identifier = cei.identifier '
             'WHERE group_identifier=? AND type=? AND subtype=? '
@@ -1669,13 +1669,6 @@ def _maybe_add_profit_event(
         ).fetchone()[0] != 0:
             return None
 
-    db_events = DBHistoryEvents(database)
-    with database.user_write() as write_cursor:
-        if write_cursor.execute(
-            'SELECT 1 FROM history_events WHERE identifier=?',
-            (event.identifier,),
-        ).fetchone() is None:
-            return None
         # If the entire amount of the withdrawal is profit, convert the withdrawal itself
         # to an receive/reward event
         if (new_withdraw_amount := event.amount - profit_amount) == ZERO:
@@ -1696,7 +1689,7 @@ def _maybe_add_profit_event(
                 'VALUES(?, ?, ?)',
                 (event.identifier, HISTORY_MAPPING_KEY_STATE, HistoryMappingState.PROFIT_ADJUSTMENT.serialize_for_db()),  # noqa: E501
             )
-            return (event,)
+            return (event,), expected_modification_ts
 
         # First increment the sequence indexes to ensure an unused index for the
         # new event. Can't adjust in a single query or it may try to set an index
@@ -1722,7 +1715,7 @@ def _maybe_add_profit_event(
             (str(event.amount), event.notes, event.identifier),
         )
         # Add the profit event
-        identifier = db_events.add_history_event(
+        identifier = DBHistoryEvents(database).add_history_event(
             write_cursor=write_cursor,
             event=(profit_event := type(event)(
                 tx_ref=event.tx_ref,
@@ -1741,4 +1734,7 @@ def _maybe_add_profit_event(
             mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.PROFIT_ADJUSTMENT},
         )
         profit_event.identifier = identifier
-        return profit_event, event
+        return (profit_event, event), database.get_static_cache(
+            cursor=write_cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        )

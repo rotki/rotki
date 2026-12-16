@@ -10372,3 +10372,40 @@ def test_non_missing_event_integrity_error_still_fails(database: DBHandler) -> N
             cursor=cursor,
             name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
         ) is not None
+
+
+@pytest.mark.usefixtures('queried_prices')
+def test_cost_basis_other_constraint_with_deleted_event(database: DBHandler) -> None:
+    """A missing event elsewhere in the batch must not mask a different constraint failure."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        events_db.add_history_events(cursor, [
+            _event(at=1, amount='1', event_type=HistoryEventType.RECEIVE),
+            _event(at=2, amount='1', event_type=HistoryEventType.RECEIVE),
+        ])
+        cursor.execute(
+            'CREATE TRIGGER reject_basis BEFORE INSERT ON event_cost_basis '
+            "BEGIN SELECT RAISE(ABORT, 'unexpected basis row'); END",
+        )
+
+    def load_then_delete(
+            cursor: DBCursor,
+            filter_query: HistoryEventFilterQuery,
+    ) -> list[HistoryBaseEntry]:
+        events = events_db.get_history_events_internal(cursor=cursor, filter_query=filter_query)
+        with database.user_write() as write_cursor:
+            write_cursor.execute(
+                'DELETE FROM history_events WHERE identifier=?', (events[-1].identifier,),
+            )
+        return events
+
+    with patch('rotkehlchen.tasks.cost_basis.DBHistoryEvents') as db:
+        db.return_value.get_history_events_internal.side_effect = load_then_delete
+        with pytest.raises(sqlcipher.IntegrityError, match='unexpected basis row'):  # pylint: disable=no-member
+            process_cost_basis(database, database.msg_aggregator)
+
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+        ) is not None
