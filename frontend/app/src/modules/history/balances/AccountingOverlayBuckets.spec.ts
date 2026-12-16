@@ -10,12 +10,19 @@ vi.mock('@/modules/core/common/use-supported-chains', () => ({
   }),
 }));
 
+vi.mock('@/modules/history/events/mapping/use-history-event-counterparty-mappings', () => ({
+  useHistoryEventCounterpartyMappings: (): Record<string, unknown> => ({
+    getBaseCounterpartyData: (protocol: string): { label: string } | undefined =>
+      protocol === 'bucket_hypercore' ? { label: 'HyperCore' } : undefined,
+  }),
+}));
+
 const stubs = {
+  BucketAccount: { props: ['account', 'location'], template: '<i class="bucket-account" :data-account="account" :data-location="location" />' },
   AccountingOverlayBucketIcon: { template: '<i class="bucket-icon" />' },
   AssetAmountDisplay: { props: ['amount', 'asset', 'decimals'], template: '<span class="amount" :data-decimals="decimals">{{ amount?.toString() }}</span>' },
   AssetValueDisplay: { props: ['amount', 'asset', 'timestamp'], template: '<span class="value" />' },
   DateDisplay: { props: ['timestamp'], template: '<span class="date" />' },
-  EnsAvatar: { props: ['address'], template: '<i class="ens-avatar" :data-address="address" />' },
   LocationIcon: { props: ['item'], template: '<i class="location-icon" :data-location="item" />' },
   RuiDivider: { template: '<hr>' },
   RuiIcon: { props: ['name'], template: '<i class="icon" :data-name="name" />' },
@@ -65,14 +72,21 @@ describe('accountingOverlayBuckets.vue', () => {
     expect(mountBuckets([bucket(null, '5')], 150_000).findAll('.value')).toHaveLength(1);
   });
 
-  it('should show the account blockie and shortened address for a protocol-less bucket', () => {
+  it('should leave showing the account to the component that follows the privacy settings', () => {
     const account = '0x1234567890abcdef';
-    const wrapper = mountBuckets([bucket(null, '5')], undefined, account);
-    const avatar = wrapper.find('.ens-avatar');
-    expect(avatar.exists()).toBe(true);
-    expect(avatar.attributes('data-address')).toBe(account);
-    expect(wrapper.text()).toContain('0x123456');
-    expect(wrapper.find('[title]').attributes('title')).toBe(account);
+    const wrapper = mount(AccountingOverlayBuckets, {
+      global: { stubs },
+      props: { account, asset: 'ETH', buckets: [bucket(null, '5')], eventLocation: 'ethereum' },
+    });
+    expect(wrapper.get('.bucket-account').attributes()).toMatchObject({ 'data-account': account, 'data-location': 'ethereum' });
+    expect(wrapper.text()).not.toContain('0x1234');
+    expect(wrapper.find('[title]').exists()).toBe(false);
+  });
+
+  it('should name a bucket by the label of its protocol', () => {
+    const wrapper = mountBuckets([bucket('bucket_hypercore', '5')]);
+    expect(wrapper.text()).toContain('HyperCore');
+    expect(wrapper.text()).not.toContain('bucket_hypercore');
   });
 
   it('should render a location icon per bucket to disambiguate same-address rows', () => {
@@ -103,7 +117,7 @@ describe('accountingOverlayBuckets.vue', () => {
 
   it('should name a protocol-less bucket as the wallet on its chain, with no account when none is provided', () => {
     const wrapper = mountBuckets([bucket(null, '5')]);
-    expect(wrapper.find('.ens-avatar').exists()).toBe(false);
+    expect(wrapper.find('.bucket-account').exists()).toBe(false);
     expect(wrapper.text()).toContain('chain:ethereum');
     expect(wrapper.text()).toContain('accounting_overlay.wallet');
   });

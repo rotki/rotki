@@ -328,8 +328,8 @@ export function computeTaxableSplit(taxablePnl: BigNumber, taxfreePnl: BigNumber
   };
 }
 
-/** The narrowest bar (`min-w-4`) plus the `gap-1.5` after it: below this the chart scrolls. */
-export const MIN_BAR_SLOT_PX = 22;
+/** The narrowest bar (`min-w-3`) plus the `gap-1.5` after it: below this the chart scrolls. */
+export const MIN_BAR_SLOT_PX = 18;
 
 /** Room a short month label such as `Nov 24` needs before neighboring labels collide. */
 const MIN_LABEL_SLOT_PX = 48;

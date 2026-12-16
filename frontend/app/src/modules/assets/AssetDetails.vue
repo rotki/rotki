@@ -28,6 +28,8 @@ const emit = defineEmits<{
 }>();
 
 defineSlots<{
+  /** Replaces the asset's name on the second line. */
+  'subtitle'?: () => any;
   'title-suffix'?: () => any;
 }>();
 
@@ -58,6 +60,12 @@ const currentAsset = computed<AssetInfoWithId>(() => ({
       #title-suffix
     >
       <slot name="title-suffix" />
+    </template>
+    <template
+      v-if="$slots.subtitle"
+      #subtitle
+    >
+      <slot name="subtitle" />
     </template>
   </AssetDetailsBase>
 </template>

@@ -160,24 +160,6 @@ onMounted(async () => {
           <RuiButton
             variant="outlined"
             color="primary"
-            :loading="detecting"
-            data-testid="data-issues-detect"
-            @click="detect()"
-          >
-            <template #prepend>
-              <RuiIcon name="lu-scale" />
-            </template>
-            {{ t('data_issues.detect.action') }}
-          </RuiButton>
-        </template>
-        {{ t('data_issues.detect.tooltip') }}
-      </RuiTooltip>
-
-      <RuiTooltip :open-delay="400">
-        <template #activator>
-          <RuiButton
-            variant="outlined"
-            color="primary"
             :loading="showLoading"
             data-testid="data-issues-refresh"
             @click="reloadAll()"
@@ -189,6 +171,24 @@ onMounted(async () => {
           </RuiButton>
         </template>
         {{ t('data_issues.refresh_tooltip') }}
+      </RuiTooltip>
+
+      <RuiTooltip :open-delay="400">
+        <template #activator>
+          <RuiButton
+            variant="outlined"
+            color="primary"
+            :loading="detecting"
+            data-testid="data-issues-detect"
+            @click="detect()"
+          >
+            <template #prepend>
+              <RuiIcon name="lu-scale" />
+            </template>
+            {{ t('data_issues.detect.action') }}
+          </RuiButton>
+        </template>
+        {{ t('data_issues.detect.tooltip') }}
       </RuiTooltip>
     </template>
 
@@ -212,6 +212,7 @@ onMounted(async () => {
 
     <RuiAlert
       v-if="deepLinkError"
+      class="mb-4"
       type="warning"
       closeable
       data-testid="data-issues-deep-link-error"

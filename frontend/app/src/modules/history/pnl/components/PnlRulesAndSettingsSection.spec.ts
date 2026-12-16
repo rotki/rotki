@@ -3,7 +3,8 @@ import { makePnlAppliedRule, makePnlSettings } from '@test/fixtures/pnl-report';
 import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiIconStub } from '@test/stubs/RuiIcon';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
-import { describe, expect, it } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { defineComponent } from 'vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
 import { type PnlAppliedRule, PnlRuleScope } from '@/modules/history/pnl/types';
@@ -14,10 +15,10 @@ const AccountingSettingsDisplayStub = defineComponent({
   name: 'AccountingSettingsDisplay',
   props: {
     accountingSettings: { required: true, type: Object },
-    subtitle: { default: undefined, type: String },
+    collapsible: { default: false, type: Boolean },
     testIdPrefix: { default: undefined, type: String },
   },
-  template: '<div><slot name="header-action" /></div>',
+  template: '<div />',
 });
 
 const AccountingRuleEventCellStub = defineComponent({
@@ -108,7 +109,11 @@ function mountSection(props: Partial<InstanceType<typeof PnlRulesAndSettingsSect
 }
 
 describe('pnlRulesAndSettingsSection', () => {
-  it('should pass mapped accounting settings to AccountingSettingsDisplay and render the edit link', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
+  it('should pass mapped accounting settings to a collapsible AccountingSettingsDisplay', () => {
     const wrapper = mountSection();
 
     const settingsDisplay = wrapper.getComponent(AccountingSettingsDisplayStub);
@@ -123,17 +128,7 @@ describe('pnlRulesAndSettingsSection', () => {
       taxfreeAfterPeriod: 365 * 86400,
       treatEth2AsEth: false,
     });
-    expect(settingsDisplay.props('subtitle')).toBe('history.pnl.rules.settings_subtitle');
-
-    const link = wrapper.getComponent(RouterLinkStub);
-    expect(link.props('to')).toEqual({ name: '/settings/accounting/' });
-
-    const disabledWrapper = mountSection({ disabled: true });
-    expect(disabledWrapper.findComponent(RouterLinkStub).exists()).toBe(false);
-    const disabledLink = disabledWrapper.get('[data-testid="pnl-edit-rules-settings-link"]');
-    expect(disabledLink.attributes('role')).toBe('link');
-    expect(disabledLink.attributes('aria-disabled')).toBe('true');
-    expect(disabledLink.attributes('tabindex')).toBeUndefined();
+    expect(settingsDisplay.props('collapsible')).toBe(true);
   });
 
   it('should expand applied rules by default when 15 or fewer and render scope, match, treatment, and PnL', () => {
@@ -308,8 +303,10 @@ describe('pnlRulesAndSettingsSection', () => {
     expect(nonEmptyNoRules.find('[data-testid="pnl-applied-rules-table"]').exists()).toBe(false);
     const compactEmpty = nonEmptyNoRules.get('[data-testid="pnl-applied-rules-empty"]');
     expect(compactEmpty.get('h2').classes()).toContain('text-base');
-    expect(compactEmpty.get('[data-testid="pnl-rules-empty"]').text()).toBe('history.pnl.rules.empty');
+    expect(compactEmpty.get('[data-testid="pnl-rules-empty"]').text()).toBe('history.pnl.rules.empty_pending');
     expect(compactEmpty.get('[data-testid="pnl-rules-unruled-note"]').text()).toBe('history.pnl.rules.unruled_note::3');
-    expect(compactEmpty.get('[data-testid="pnl-rules-incomplete-note"]').text()).toBe('history.pnl.rules.attribution_incomplete_note');
+
+    const complete = mountSection({ appliedRules: [], hasRealizedEvents: true, rulesAttributionComplete: true });
+    expect(complete.get('[data-testid="pnl-rules-empty"]').text()).toBe('history.pnl.rules.empty');
   });
 });

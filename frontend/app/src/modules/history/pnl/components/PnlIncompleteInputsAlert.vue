@@ -1,0 +1,208 @@
+<script setup lang="ts">
+import type { RouteLocationRaw } from 'vue-router';
+import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
+import { RuiAlert, RuiIcon } from '@rotki/ui-library';
+import { get, set } from '@vueuse/shared';
+import { computed, ref, useId } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
+import { isKnownIssueKind, IssueKind } from '@/modules/history/data-issues/constants';
+import { DataIssuesFilterKeys, DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
+import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
+import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
+import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
+
+/**
+ * Lists what is missing from the report, one row per problem with its effect on the totals and
+ * the place to fix it.
+ *
+ * @remarks
+ * An unpriced event is also an open missing price issue, so those issues are left out of the
+ * remaining count whenever the unpriced row already shows them.
+ */
+const {
+  filter,
+  openDataIssues,
+  unpricedEventsCount = 0,
+  unruledEventsCount = 0,
+  updating = false,
+} = defineProps<{
+  filter?: PnlSummaryFilter;
+  openDataIssues: PnlHealth['openDataIssues'];
+  unpricedEventsCount?: number;
+  unruledEventsCount?: number;
+  updating?: boolean;
+}>();
+
+interface InputRow {
+  count: number;
+  id: 'cost-basis' | 'data-issues' | 'unpriced' | 'unruled';
+  linkLabel: string;
+  text: string;
+  to: RouteLocationRaw;
+}
+
+const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
+const { kindLabel } = useDataIssuesFormat();
+
+const detailsId = useId();
+const expanded = ref<boolean>(false);
+
+const pnlScopeQuery = computed<Record<string, string>>(() => {
+  const { fromTimestamp, toTimestamp } = filter ?? {};
+  return {
+    [DataIssuesPnlScopeKeys.SCOPE]: 'true',
+    ...(fromTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.START]: String(fromTimestamp) } : {}),
+    ...(toTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.END]: String(toTimestamp) } : {}),
+  };
+});
+
+const missingPriceCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0);
+const missingCostBasisCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_COST_BASIS] ?? 0);
+
+const otherIssuesCount = computed<number>(() => {
+  const shownAsUnpriced = unpricedEventsCount > 0 ? get(missingPriceCount) : 0;
+  return openDataIssues.total - get(missingCostBasisCount) - shownAsUnpriced;
+});
+
+const otherIssueEntries = computed<[string, number][]>(() =>
+  Object.entries(openDataIssues.byKind).filter(([kind, count]) =>
+    count > 0
+    && kind !== IssueKind.MISSING_COST_BASIS
+    && !(kind === IssueKind.MISSING_PRICE && unpricedEventsCount > 0)));
+
+const otherIssuesBreakdown = computed<string>(() =>
+  get(otherIssueEntries)
+    .map(([kind, count]) => `${kindLabel(kind)}: ${formatCount(count)}`)
+    .join(' · '));
+
+const otherIssuesRoute = computed<RouteLocationRaw>(() => {
+  const kinds = get(otherIssueEntries).map(([kind]) => kind);
+  // The backend rejects a kind it no longer knows, so such a list opens unfiltered.
+  const filterable = kinds.length > 0 && kinds.every(isKnownIssueKind);
+  return dataIssuesRoute({
+    ...(filterable ? { [DataIssuesFilterKeys.KIND]: kinds } : {}),
+    ...get(pnlScopeQuery),
+  });
+});
+
+const rows = computed<InputRow[]>(() => {
+  const items: InputRow[] = [];
+
+  if (unpricedEventsCount > 0) {
+    const hasIssues = get(missingPriceCount) > 0;
+    items.push({
+      count: unpricedEventsCount,
+      id: 'unpriced',
+      linkLabel: hasIssues ? t('history.pnl.health.add_prices') : t('history.pnl.health.inspect_unpriced'),
+      text: t('history.pnl.health.unpriced_events', unpricedEventsCount),
+      to: hasIssues
+        ? dataIssuesRoute({ [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE, ...get(pnlScopeQuery) })
+        : buildCostBasisEventsRoute(filter ?? {}),
+    });
+  }
+
+  if (get(missingCostBasisCount) > 0) {
+    items.push({
+      count: get(missingCostBasisCount),
+      id: 'cost-basis',
+      linkLabel: t('history.pnl.health.review_cost_basis'),
+      text: t('history.pnl.health.missing_cost_basis', get(missingCostBasisCount)),
+      to: dataIssuesRoute({ [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_COST_BASIS, ...get(pnlScopeQuery) }),
+    });
+  }
+
+  if (unruledEventsCount > 0) {
+    items.push({
+      count: unruledEventsCount,
+      id: 'unruled',
+      linkLabel: t('history.pnl.health.review_accounting_rules'),
+      text: t('history.pnl.health.unruled_events', unruledEventsCount),
+      to: { name: '/settings/accounting/' },
+    });
+  }
+
+  if (get(otherIssuesCount) > 0) {
+    items.push({
+      count: get(otherIssuesCount),
+      id: 'data-issues',
+      linkLabel: t('history.pnl.health.inspect_data_issues'),
+      text: items.length > 0
+        ? t('history.pnl.health.other_data_issues', get(otherIssuesCount))
+        : t('history.pnl.health.open_data_issues', get(otherIssuesCount)),
+      to: get(otherIssuesRoute),
+    });
+  }
+
+  return items;
+});
+
+function toggle(): void {
+  set(expanded, !get(expanded));
+}
+</script>
+
+<template>
+  <RuiAlert
+    v-if="rows.length > 0"
+    type="warning"
+    class="transition-opacity"
+    :class="{ 'opacity-60 pointer-events-none select-none': updating }"
+    :aria-busy="updating"
+    :inert="updating"
+    data-testid="pnl-incomplete-alert"
+  >
+    <div class="flex flex-col gap-2">
+      <span class="font-medium">{{ t('history.pnl.health.incomplete_title') }}</span>
+      <ul class="list-none p-0 m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-sm">
+        <li
+          v-for="row in rows"
+          :key="row.id"
+          class="col-span-2 grid grid-cols-subgrid items-baseline"
+          :data-testid="`pnl-${row.id}-row`"
+        >
+          <span class="font-medium text-right tabular-nums">{{ formatCount(row.count) }}</span>
+          <div class="flex flex-col items-start gap-x-4 sm:flex-row sm:items-baseline sm:justify-between">
+            <button
+              v-if="row.id === 'data-issues' && otherIssuesBreakdown"
+              type="button"
+              class="inline-flex items-center gap-1 min-h-6 text-left cursor-pointer rounded-sm focus-visible:focus-ring"
+              :aria-expanded="expanded"
+              :aria-controls="detailsId"
+              data-testid="pnl-data-issues-toggle"
+              @click="toggle()"
+            >
+              {{ row.text }}
+              <RuiIcon
+                name="lu-chevron-down"
+                size="16"
+                class="shrink-0 transition-transform"
+                :class="{ '-rotate-90': !expanded }"
+              />
+            </button>
+            <span v-else>{{ row.text }}</span>
+            <PnlActionLink
+              :to="row.to"
+              :disabled="updating"
+              size="sm"
+              class="shrink-0"
+              :data-testid="`pnl-${row.id}-link`"
+            >
+              {{ row.linkLabel }}
+            </PnlActionLink>
+          </div>
+          <p
+            v-if="row.id === 'data-issues' && expanded"
+            :id="detailsId"
+            class="col-start-2 text-xs"
+            data-testid="pnl-data-issues-breakdown"
+          >
+            {{ otherIssuesBreakdown }}
+          </p>
+        </li>
+      </ul>
+    </div>
+  </RuiAlert>
+</template>

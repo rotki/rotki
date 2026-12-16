@@ -251,9 +251,9 @@ describe('reconciliation status cell', () => {
     expect(wrapper.findComponent(RouterLinkStub).props('to')).toEqual({
       name: '/history/events/',
       query: {
-        addresses: '0x006a3aD7251db5D12992B62cce26252ac58492Dd',
         asset: 'eip155:1/erc20:0x6df1',
         location: 'ethereum',
+        locationLabels: '0x006a3aD7251db5D12992B62cce26252ac58492Dd',
       },
     });
 
@@ -261,7 +261,7 @@ describe('reconciliation status cell', () => {
     expect(wrapper.emitted('inspect-trace')?.[0]).toStrictEqual([value]);
   });
 
-  it('should scope exchange View events links via locationLabels instead of addresses', () => {
+  it('should scope exchange View events links by the account name', () => {
     const wrapper = mountCell(bucket({ asset: 'BTC', status: 'not_compared' }), {
       location: 'kraken',
       locationLabel: 'Kraken 1',

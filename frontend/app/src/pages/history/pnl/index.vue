@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { RuiAlert, RuiButton, RuiIcon, RuiProgress } from '@rotki/ui-library';
-import { get, set } from '@vueuse/shared';
+import { RuiAlert, RuiButton, RuiProgress } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { definePage } from 'vue-router/experimental';
@@ -12,13 +12,13 @@ import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vu
 import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue';
 import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
 import PnlPeriodBar from '@/modules/history/pnl/components/PnlPeriodBar.vue';
+import PnlReportActions from '@/modules/history/pnl/components/PnlReportActions.vue';
+import PnlReportSkeleton from '@/modules/history/pnl/components/PnlReportSkeleton.vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
+import PnlTransfersNote from '@/modules/history/pnl/components/PnlTransfersNote.vue';
 import { isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
-import { Quarter } from '@/modules/settings/types/frontend-settings';
-import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
-import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 definePage({
   meta: {
@@ -41,6 +41,7 @@ const {
   error,
   hasProcessedSinceLoad,
   isInvalidCustomRange,
+  isProcessing,
   isSnapshotUpdating,
   loadedFilter,
   loading,
@@ -49,15 +50,15 @@ const {
   modelQuarter,
   modelYear,
   processingFailure,
+  processingProgress,
   processingState,
   processNow,
   refresh,
   reprocessCostBasis,
+  selectYear,
   summary,
   utcRangeLabel,
 } = usePnlReport();
-
-const isProcessing = computed<boolean>(() => get(processingState) === ProcessingState.RUNNING);
 
 const hideReportContent = computed<boolean>(() => Boolean(get(error)) || get(isInvalidCustomRange));
 
@@ -76,6 +77,12 @@ const isStaleEmptyPeriod = computed<boolean>(() => {
   return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0 && !get(isProcessing) && !get(hasProcessedSinceLoad);
 });
 
+/** A running pass that has not reached this period yet, so nothing is known about it. */
+const isPendingEmptyPeriod = computed<boolean>(() => {
+  const current = get(summary);
+  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0 && get(isProcessing);
+});
+
 const showReportSections = computed<boolean>(() => {
   const current = get(summary);
   return !!current && current.totals.numEvents > 0;
@@ -85,18 +92,6 @@ const loadedPeriodKey = computed<string>(() => {
   const filter = get(loadedFilter);
   return `${filter?.fromTimestamp ?? ''}:${filter?.toTimestamp ?? ''}`;
 });
-
-const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props']['question']>(() => ({
-  confirmLabel: t('history.pnl.actions.recalculate'),
-  message: t('history.pnl.actions.recalculate_confirm_message'),
-  title: t('history.pnl.actions.recalculate_confirm_title'),
-  tone: 'warning',
-}));
-
-function selectYear(selectedYear: string): void {
-  set(modelQuarter, Quarter.ALL);
-  set(modelYear, selectedYear);
-}
 
 async function confirmRecalculate(): Promise<void> {
   if (get(isProcessing))
@@ -108,48 +103,14 @@ async function confirmRecalculate(): Promise<void> {
 <template>
   <TablePageLayout :title="[t('navigation_menu.history'), t('navigation_menu.history_sub.pnl')]">
     <template #buttons>
-      <RouterLink
-        #default="{ navigate }"
-        :to="{ name: '/settings/accounting/' }"
-        custom
-      >
-        <RuiButton
-          variant="outlined"
-          data-testid="pnl-accounting-settings-button"
-          @click="navigate()"
-        >
-          <template #prepend>
-            <RuiIcon
-              name="lu-settings"
-              size="16"
-            />
-          </template>
-          {{ t('history.pnl.actions.accounting_settings') }}
-        </RuiButton>
-      </RouterLink>
-
-      <ConfirmPopover
-        :question="recalculateQuestion"
-        @confirm="confirmRecalculate()"
-      >
-        <template #activator="{ attrs }">
-          <RuiButton
-            variant="outlined"
-            :loading="isProcessing"
-            :disabled="isProcessing"
-            data-testid="pnl-recalculate-button"
-            v-bind="attrs"
-          >
-            <template #prepend>
-              <RuiIcon
-                name="lu-refresh-cw"
-                size="16"
-              />
-            </template>
-            {{ t('history.pnl.actions.recalculate') }}
-          </RuiButton>
-        </template>
-      </ConfirmPopover>
+      <PnlReportActions
+        :summary="hideReportContent ? undefined : summary"
+        :filter="loadedFilter"
+        :period-label="utcRangeLabel ?? t('history.pnl.period.all_time_utc')"
+        :processing="isProcessing"
+        :updating="isSnapshotUpdating"
+        @recalculate="confirmRecalculate()"
+      />
     </template>
 
     <div class="flex flex-col gap-4">
@@ -192,17 +153,10 @@ async function confirmRecalculate(): Promise<void> {
         </div>
       </RuiAlert>
 
-      <div
+      <PnlReportSkeleton
         v-if="loading && !summary && !isInvalidCustomRange"
-        class="flex items-center justify-center py-12"
         data-testid="pnl-report-loading"
-      >
-        <RuiProgress
-          variant="indeterminate"
-          circular
-          color="primary"
-        />
-      </div>
+      />
 
       <div class="relative flex flex-col gap-4">
         <div
@@ -224,7 +178,7 @@ async function confirmRecalculate(): Promise<void> {
           :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
           :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"
           :processing-state="processingState"
-          :processing-failure="processingFailure"
+          :processing-details="{ failure: processingFailure, progress: processingProgress }"
           :filter="loadedFilter"
           :updating="isSnapshotUpdating"
           @process-now="processNow()"
@@ -239,8 +193,9 @@ async function confirmRecalculate(): Promise<void> {
           data-testid="pnl-report-content"
         >
           <PnlEmptyState
-            v-if="isEmptyPeriod || isStaleEmptyPeriod"
+            v-if="isEmptyPeriod || isStaleEmptyPeriod || isPendingEmptyPeriod"
             :stale="isStaleEmptyPeriod"
+            :processing="isPendingEmptyPeriod"
             :filter="loadedFilter"
             :unruled-events-count="summary.unruledEventsCount"
             :disabled="isSnapshotUpdating"
@@ -248,10 +203,19 @@ async function confirmRecalculate(): Promise<void> {
 
           <template v-else-if="showReportSections">
             <PnlKpiCards
+              :partial="isStaleInPeriod && isProcessing"
               :totals="summary.totals"
               :profit-currency="summary.profitCurrency"
               :taxfree-after-period="summary.settings.taxfreeAfterPeriod"
               :open-data-issues="summary.health.openDataIssues"
+            />
+
+            <PnlTransfersNote
+              :applied-rules="summary.appliedRules"
+              :disabled="isSnapshotUpdating"
+              :filter="loadedFilter"
+              :profit-currency="summary.profitCurrency"
+              :total-pnl="summary.totals.totalPnl"
             />
 
             <PnlInsightsRow
@@ -277,7 +241,6 @@ async function confirmRecalculate(): Promise<void> {
           <PnlRulesAndSettingsSection
             :settings="summary.settings"
             :applied-rules="summary.appliedRules"
-            :disabled="isSnapshotUpdating"
             :has-realized-events="showReportSections"
             :rules-attribution-complete="summary.rulesAttributionComplete"
             :unruled-events-count="summary.unruledEventsCount"

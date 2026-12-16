@@ -380,7 +380,7 @@ watch(
         />
         <span
           v-else-if="row.kind === 'bucket'"
-          class="text-rui-text-disabled"
+          class="text-rui-text-secondary"
         >
           {{ t('data_issues.reconciliation.no_value') }}
         </span>

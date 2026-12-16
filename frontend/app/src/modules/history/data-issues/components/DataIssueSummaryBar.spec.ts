@@ -1,5 +1,6 @@
 import { mount, type VueWrapper } from '@vue/test-utils';
-import { describe, expect, it } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { beforeEach, describe, expect, it } from 'vitest';
 import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
 import { IssueState } from '@/modules/history/data-issues/constants';
 import { emptyCounts, type StateCounts } from '@/modules/history/data-issues/use-data-issues-inbox-store';
@@ -26,6 +27,10 @@ function createWrapper(props: {
 }
 
 describe('dataIssueSummaryBar', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
   it('should render one card per non-terminal summary state plus the confirmed card', () => {
     const wrapper = createWrapper({ activeStates: [], confirmedCount: 3, counts: counts() });
 
@@ -41,6 +46,19 @@ describe('dataIssueSummaryBar', () => {
     const wrapper = createWrapper({ activeStates: [], counts: counts({ [IssueState.OPEN]: 4 }) });
 
     expect(wrapper.find(`[data-testid=data-issue-summary-card][data-key="${IssueState.OPEN}"]`).text()).toContain('4');
+  });
+
+  it('should group the digits of large counts', () => {
+    const wrapper = createWrapper({ activeStates: [], counts: counts({ [IssueState.OPEN]: 7182 }) });
+
+    expect(wrapper.find(`[data-testid=data-issue-summary-card][data-key="${IssueState.OPEN}"]`).text()).toContain('7,182');
+  });
+
+  it('should show a dash, not a zero, when the counts could not be loaded', () => {
+    const wrapper = createWrapper({ activeStates: [], counts: counts({ [IssueState.UNRESOLVED]: 2 }), failed: true });
+
+    expect(wrapper.find(`[data-testid=data-issue-summary-card][data-key="${IssueState.OPEN}"]`).text()).toContain('-');
+    expect(wrapper.find(`[data-testid=data-issue-summary-card][data-key="${IssueState.UNRESOLVED}"]`).text()).toContain('2');
   });
 
   it('should mark a card active only when it is the single selected state', () => {

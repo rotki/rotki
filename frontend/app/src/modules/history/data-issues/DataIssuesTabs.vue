@@ -6,6 +6,7 @@ import { storeToRefs } from 'pinia';
 import { computed, onMounted, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type RouteLocationRaw, useRouter } from 'vue-router';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { useThrottleFn } from '@/modules/core/common/async/scoped-timers';
 import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
@@ -15,6 +16,7 @@ import { useBucketReconciliation } from '@/modules/history/reconciliation/use-bu
 const PROGRESS_BADGE_REFRESH_THROTTLE_MS = 3_000;
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 const currentRoute = useRouter().currentRoute;
 
 const { actionableCount, refreshSummary: refreshIssuesSummary } = useDataIssuesSummary();
@@ -31,8 +33,8 @@ const reconciliationCount = computed<number>(() =>
 
 /** Red while a balance mismatches, amber when only stopped processing is waiting. */
 const reconciliationBadgeClass = computed<string>(() => (get(totals).mismatch > 0
-  ? 'bg-rui-error/10 text-rui-error'
-  : 'bg-rui-warning/10 text-rui-warning'));
+  ? 'bg-rui-error/10 text-rui-error-darker dark:text-rui-error'
+  : 'bg-rui-warning/10 text-rui-warning-darker dark:text-rui-warning'));
 
 function tabLink(tab: 'issues' | 'reconciliation'): RouteLocationRaw {
   return {
@@ -79,10 +81,10 @@ onMounted(() => {
         {{ t('data_issues.tabs.issues') }}
         <span
           v-if="actionableCount > 0"
-          class="rounded-full bg-rui-error/10 px-1.5 text-xs font-medium text-rui-error tabular-nums"
+          class="rounded-full bg-rui-error/10 px-1.5 text-xs font-medium text-rui-error-darker dark:text-rui-error tabular-nums"
           data-testid="data-issues-tab-issues-count"
         >
-          {{ actionableCount }}
+          {{ formatCount(actionableCount) }}
         </span>
       </span>
     </RuiTab>
@@ -98,7 +100,7 @@ onMounted(() => {
           :class="reconciliationBadgeClass"
           data-testid="data-issues-tab-reconciliation-count"
         >
-          {{ reconciliationCount }}
+          {{ formatCount(reconciliationCount) }}
         </span>
       </span>
     </RuiTab>

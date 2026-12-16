@@ -2,7 +2,6 @@ import type { RouteLocationRaw } from 'vue-router';
 
 export interface BucketEventsRouteOptions {
   asset: string;
-  isChainAccount: boolean;
   location?: string;
   locationLabel?: string | null;
 }
@@ -26,24 +25,19 @@ export function reconciliationRoute(asset?: string): RouteLocationRaw {
  * Route to the history events view scoped to one reconciliation bucket.
  *
  * @remarks
- * Blockchain accounts filter via `addresses`, while non-chain accounts (such as exchanges) filter
- * via `locationLabels`, matching the query keys parsed by `history-event-query.ts`.
+ * Every account filters via `locationLabels`, a chain address included. The `addresses` key matches
+ * the other side of an event instead, so it would leave out nearly all of the account's own events.
  */
 export function bucketEventsRoute({
   asset,
-  isChainAccount,
   location,
   locationLabel,
 }: BucketEventsRouteOptions): RouteLocationRaw {
   const query: Record<string, string> = { asset };
   if (location) {
     query.location = location;
-    if (locationLabel) {
-      if (isChainAccount)
-        query.addresses = locationLabel;
-      else
-        query.locationLabels = locationLabel;
-    }
+    if (locationLabel)
+      query.locationLabels = locationLabel;
   }
   return { name: '/history/events/', query };
 }

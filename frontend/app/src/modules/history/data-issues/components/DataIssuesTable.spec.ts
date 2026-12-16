@@ -55,7 +55,7 @@ const RuiMenu = defineComponent({
 const AssetDetails = defineComponent({
   name: 'AssetDetails',
   props: ['asset', 'display'],
-  template: `<div><slot name="title-suffix" /></div>`,
+  template: `<div><slot name="subtitle" /></div>`,
 });
 
 function createWrapper(
@@ -94,17 +94,7 @@ describe('data-issues table', () => {
     markedAssets.clear();
   });
 
-  it('should render the protocol column between account and state', () => {
-    const headers = createWrapper([]).findAll('thead th').map(th => th.text());
-    const account = headers.indexOf('common.account');
-    const protocol = headers.indexOf('data_issues.headers.protocol');
-    const state = headers.indexOf('data_issues.headers.state');
-
-    expect(protocol).toBeGreaterThan(account);
-    expect(state).toBeGreaterThan(protocol);
-  });
-
-  it('should render a counterparty for a row that has a protocol', () => {
+  it('should name the protocol under the account of a row that has one', () => {
     const wrapper = createWrapper([createIssue({ id: 1, protocol: 'uniswap-v3' })]);
     const counterparty = wrapper.findComponent(CounterpartyDisplay);
 
@@ -112,7 +102,7 @@ describe('data-issues table', () => {
     expect(counterparty.props('counterparty')).toBe('uniswap-v3');
   });
 
-  it('should render a dash instead of a counterparty when the protocol is null', () => {
+  it('should show no counterparty when the protocol is null', () => {
     const wrapper = createWrapper([createIssue({ id: 1, protocol: null })]);
 
     expect(wrapper.findComponent(CounterpartyDisplay).exists()).toBe(false);

@@ -189,7 +189,7 @@ describe('bucketTraceDrawer', () => {
       'data_issues.reconciliation.trace.row_status.stop',
     ]);
     const links = wrapper.findAllComponents(RouterLinkStub);
-    expect(links[0].props('to')).toStrictEqual({ name: '/history/events/', query: { addresses: ACCOUNT, asset: ASSET, location: 'ethereum' } });
+    expect(links[0].props('to')).toStrictEqual({ name: '/history/events/', query: { asset: ASSET, location: 'ethereum', locationLabels: ACCOUNT } });
     expect(links[1].props('to')).toStrictEqual({ name: '/history/events/', query: { asset: ASSET, groupIdentifiers: '0xtx1' } });
   });
 

@@ -33,15 +33,27 @@ const stubs = {
   RuiTooltip: { template: '<div class="tooltip"><slot name="activator" /><slot /></div>' },
 };
 
-function event(locationLabel: string | null, counterparty?: string | null): HistoryEventEntry {
+function event(locationLabel: string | null, counterparty?: string | null, location: string = 'ethereum'): HistoryEventEntry {
   return createMock<Extract<HistoryEventEntry, { entryType: typeof HistoryEventEntryType.EVM_EVENT }>>({
     amount: bigNumberify('2'),
     asset: 'ETH',
     counterparty,
     entryType: HistoryEventEntryType.EVM_EVENT,
     identifier: 123,
-    location: 'ethereum',
+    location,
     locationLabel,
+    timestamp: 150_000,
+  });
+}
+
+function hyperCoreEvent(): HistoryEventEntry {
+  return createMock<Extract<HistoryEventEntry, { entryType: typeof HistoryEventEntryType.HISTORY_EVENT }>>({
+    amount: bigNumberify('2'),
+    asset: 'HYPE',
+    entryType: HistoryEventEntryType.HISTORY_EVENT,
+    identifier: 123,
+    location: 'hyperliquid',
+    locationLabel: '0xA',
     timestamp: 150_000,
   });
 }
@@ -53,6 +65,7 @@ function mountCell(opts: {
   locationLabel?: string | null;
   counterparty?: string | null;
   direction?: 'in' | 'out' | 'neutral';
+  event?: HistoryEventEntry;
   overlay?: Partial<UseAccountingOverlayReturn>;
 }): VueWrapper {
   mockDirectionArrow = opts.direction ?? 'neutral';
@@ -74,7 +87,7 @@ function mountCell(opts: {
   const host = defineComponent({
     setup() {
       provideAccountingOverlay(context);
-      return (): VNode => h(AccountingOverlayCell, { event: event(opts.locationLabel === undefined ? '0xA' : opts.locationLabel, opts.counterparty) });
+      return (): VNode => h(AccountingOverlayCell, { event: opts.event ?? event(opts.locationLabel === undefined ? '0xA' : opts.locationLabel, opts.counterparty) });
     },
   });
 
@@ -154,5 +167,13 @@ describe('accountingOverlayCell.vue', () => {
   it('should treat a gas counterparty as the wallet bucket', () => {
     const wrapper = mountCell({ balance: '5', counterparty: 'gas', enabled: true, status: 'ready' });
     expect(wrapper.find('.buckets').attributes('data-protocol')).toBe('');
+  });
+
+  it('should highlight the HyperCore bucket for exchange events and the wallet for HyperEVM ones', () => {
+    const core = mountCell({ balance: '5', enabled: true, event: hyperCoreEvent() });
+    expect(core.find('.buckets').attributes('data-protocol')).toBe('bucket_hypercore');
+
+    const evm = mountCell({ balance: '5', enabled: true, event: event('0xA', undefined, 'hyperliquid') });
+    expect(evm.find('.buckets').attributes('data-protocol')).toBe('');
   });
 });

@@ -180,12 +180,13 @@ function openEventsDialog(eventIds: number[]): void {
     </template>
     <template #item.eventIds="{ row }">
       <div class="flex items-center gap-1 text-sm">
-        <span>{{ row.eventIds?.length || 0 }} {{ t('common.events') }}</span>
+        <span class="tabular-nums">{{ t('accounting_settings.rule.event_count', { count: row.eventIds?.length ?? 0 }, row.eventIds?.length ?? 0) }}</span>
         <RuiButton
           v-if="row.eventIds && row.eventIds.length > 0"
           variant="text"
           icon
           size="sm"
+          :aria-label="t('accounting_settings.rule.view_linked_events')"
           @click="openEventsDialog(row.eventIds)"
         >
           <RuiIcon

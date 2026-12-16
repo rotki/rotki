@@ -321,6 +321,29 @@ describe('assetDetailsBase', () => {
       mounts = 0;
     });
 
+    it('should put a late subtitle on the second line, in place of the asset name', async () => {
+      const SubtitleHost = defineComponent({
+        components: { AssetDetailsBase, Suffix },
+        setup: () => ({ asset: ASSET, show }),
+        template: `<AssetDetailsBase :asset="asset">
+          <template v-if="show" #subtitle><Suffix text="spam" /></template>
+        </AssetDetailsBase>`,
+      });
+      const wrapper = mount(SubtitleHost, {
+        global: {
+          plugins: [createCustomPinia()],
+          stubs: { AppImage, AssetDetailsMenuContent, AssetIcon, RuiMenu },
+        },
+      });
+      expect(wrapper.find('[data-testid=suffix]').exists()).toBe(false);
+
+      show.value = true;
+      await nextTick();
+      await nextTick();
+
+      expect(wrapper.get('[data-testid=list-subtitle]').text()).toBe('spam');
+    });
+
     it('should show a suffix that arrives after the first render, as a late spam estimate does', async () => {
       const wrapper = mountHost();
       expect(wrapper.find('[data-testid=suffix]').exists()).toBe(false);

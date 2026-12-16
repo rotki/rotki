@@ -21,7 +21,6 @@ function makeDisplaySettings(overrides: Partial<DisplayableAccountingSettings> =
 
 function mountDisplay(
   props: Partial<InstanceType<typeof AccountingSettingsDisplay>['$props']> = {},
-  slots: Record<string, string> = {},
 ): VueWrapper {
   return mount(AccountingSettingsDisplay, {
     global: {
@@ -33,7 +32,6 @@ function mountDisplay(
       accountingSettings: makeDisplaySettings(),
       ...props,
     },
-    slots,
   });
 }
 
@@ -70,26 +68,20 @@ describe('accountingSettingsDisplay', () => {
     expect(disabled.get('[data-testid="setting-taxfree_after_period"]').text()).toContain('account_settings_display.no');
   });
 
-  it('should support optional fields, zero taxfree period, and header-action slot', () => {
-    const wrapper = mountDisplay(
-      {
-        accountingSettings: makeDisplaySettings({
-          calculatePastCostBasis: undefined,
-          taxfreeAfterPeriod: 0,
-          treatEth2AsEth: true,
-        }),
-        testIdPrefix: 'pnl-setting',
-      },
-      {
-        'header-action': '<a data-testid="header-action-link">Edit</a>',
-      },
-    );
+  it('should support optional fields and a zero taxfree period', () => {
+    const wrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({
+        calculatePastCostBasis: undefined,
+        taxfreeAfterPeriod: 0,
+        treatEth2AsEth: true,
+      }),
+      testIdPrefix: 'pnl-setting',
+    });
 
     expect(wrapper.get('[data-testid="pnl-setting-profit_currency"]').text()).toContain('EUR');
     expect(wrapper.get('[data-testid="pnl-setting-taxfree_after_period"]').text()).toContain('account_settings_display.no');
     expect(wrapper.find('[data-testid="pnl-setting-calculate_past_cost_basis"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="pnl-setting-treat_eth2_as_eth"]').text()).toContain('account_settings_display.yes');
-    expect(wrapper.get('[data-testid="header-action-link"]').text()).toBe('Edit');
   });
 
   it('should render negativeBalanceDustThreshold for BigNumber, string, scientific notation, and disabled zero values', () => {
@@ -134,11 +126,24 @@ describe('accountingSettingsDisplay', () => {
     expect(nineItems.get('dl').classes()).toContain('@3xl:grid-cols-3');
   });
 
-  it('should render the default subtitle unless a custom subtitle prop is provided', () => {
-    const defaultWrapper = mountDisplay();
-    expect(defaultWrapper.get('p').text()).toBe('account_settings_display.subtitle');
+  it('should show every setting under its subtitle by default', () => {
+    const wrapper = mountDisplay({ testIdPrefix: 'setting' });
 
-    const customWrapper = mountDisplay({ subtitle: 'Custom live summary subtitle' });
-    expect(customWrapper.get('p').text()).toBe('Custom live summary subtitle');
+    expect(wrapper.get('p').text()).toBe('account_settings_display.subtitle');
+    expect(wrapper.find('[data-testid="accounting-settings-toggle"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="setting-include_gas_costs"]').exists()).toBe(true);
+  });
+
+  it('should start as a summary and open on click when collapsible', async () => {
+    const wrapper = mountDisplay({ collapsible: true, testIdPrefix: 'setting' });
+    const toggle = wrapper.get('[data-testid="accounting-settings-toggle"]');
+
+    expect(toggle.attributes('aria-expanded')).toBe('false');
+    expect(wrapper.get('[data-testid="accounting-settings-summary"]').text()).toContain('EUR');
+    expect(wrapper.find('[data-testid="setting-include_gas_costs"]').exists()).toBe(false);
+
+    await toggle.trigger('click');
+    expect(toggle.attributes('aria-expanded')).toBe('true');
+    expect(wrapper.find('[data-testid="setting-include_gas_costs"]').exists()).toBe(true);
   });
 });

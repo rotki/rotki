@@ -194,6 +194,8 @@ export function formatMonthKey(monthKey: string, locale?: string): string {
 
 export interface CostBasisEventsRouteOptions {
   asset?: string;
+  eventSubtype?: string;
+  eventTypes?: string[];
   fromTimestamp?: number;
   location?: string;
   toTimestamp?: number;
@@ -204,11 +206,13 @@ export interface CostBasisEventsRouteOptions {
  */
 export function buildCostBasisEventsRoute({
   asset,
+  eventSubtype,
+  eventTypes,
   fromTimestamp,
   location,
   toTimestamp,
 }: CostBasisEventsRouteOptions): RouteLocationRaw {
-  const query: Record<string, string> = {
+  const query: Record<string, string | string[]> = {
     overlay: OverlayMode.COST_BASIS,
   };
 
@@ -222,6 +226,10 @@ export function buildCostBasisEventsRoute({
     query[HistoryEventFilterKeys.ASSET] = asset;
   if (location !== undefined)
     query[HistoryEventFilterKeys.LOCATION] = location;
+  if (eventTypes !== undefined)
+    query[HistoryEventFilterKeys.EVENT_TYPE] = eventTypes;
+  if (eventSubtype !== undefined)
+    query[HistoryEventFilterKeys.EVENT_SUBTYPE] = eventSubtype;
 
   return {
     name: '/history/events/',

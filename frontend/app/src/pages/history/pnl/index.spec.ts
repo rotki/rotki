@@ -4,6 +4,7 @@ import { makePnlSummary, makePnlTotals } from '@test/fixtures/pnl-report';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
+import { createPinia, setActivePinia } from 'pinia';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } from 'vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
@@ -27,6 +28,7 @@ const {
   processNow,
   refresh,
   reprocessCostBasis,
+  selectYear,
   summaryRef,
   utcRangeLabelRef,
 } = await vi.hoisted(async () => {
@@ -49,6 +51,7 @@ const {
     processNow: vi.fn<() => Promise<void>>(),
     refresh: vi.fn<() => Promise<void>>(),
     reprocessCostBasis: vi.fn<() => Promise<void>>(),
+    selectYear: vi.fn<(year: string) => void>(),
     summaryRef: vueRef<PnlReportSummary | undefined>(),
     utcRangeLabelRef: vueRef<string | null>('Jan 1, 2025 – Dec 31, 2025 · UTC'),
   };
@@ -60,6 +63,7 @@ vi.mock('@/modules/history/pnl/use-pnl-report', () => ({
     error: readonly(errorRef),
     hasProcessedSinceLoad: computed<boolean>(() => get(hasProcessedSinceLoadRef)),
     isInvalidCustomRange: computed<boolean>(() => get(isInvalidCustomRangeRef)),
+    isProcessing: computed<boolean>(() => get(processingStateRef) === ProcessingState.RUNNING),
     isSnapshotUpdating: computed<boolean>(() =>
       get(loadingRef) && Boolean(get(summaryRef)) && !get(errorRef) && !get(isInvalidCustomRangeRef)),
     loadedFilter: computed<PnlSummaryFilter | undefined>(() => get(loadedFilterRef)),
@@ -69,10 +73,12 @@ vi.mock('@/modules/history/pnl/use-pnl-report', () => ({
     modelQuarter,
     modelYear,
     processingFailure: readonly(processingFailureRef),
+    processingProgress: computed(() => undefined),
     processingState: computed<ProcessingState>(() => get(processingStateRef)),
     processNow,
     refresh,
     reprocessCostBasis,
+    selectYear,
     summary: computed<PnlReportSummary | undefined>(() => get(summaryRef)),
     utcRangeLabel: computed<string | null>(() => get(utcRangeLabelRef)),
   }),
@@ -149,14 +155,26 @@ const PnlKpiCardsStub = defineComponent({
   inheritAttrs: false,
   props: {
     openDataIssues: { default: undefined, type: Object },
+    partial: { default: false, type: Boolean },
   },
   template: '<div data-testid="pnl-kpi-stub" />',
+});
+
+const PnlExportActionStub = defineComponent({
+  inheritAttrs: false,
+  props: {
+    filter: { default: undefined, type: Object },
+    periodLabel: { required: true, type: String },
+    processing: { default: false, type: Boolean },
+    summary: { default: undefined, type: Object },
+    updating: { default: false, type: Boolean },
+  },
+  template: '<div data-testid="pnl-export-stub" />',
 });
 
 const PnlRulesAndSettingsSectionStub = defineComponent({
   inheritAttrs: false,
   props: {
-    disabled: { default: false, type: Boolean },
     hasRealizedEvents: { default: true, type: Boolean },
     periodKey: { required: true, type: String },
     rulesAttributionComplete: { required: true, type: Boolean },
@@ -184,6 +202,7 @@ const RuiMenuStub = defineComponent({
 
 const PAGE_STUBS = {
   PnlBreakdownSection: PnlBreakdownSectionStub,
+  PnlExportAction: PnlExportActionStub,
   PnlHealthAlerts: PnlHealthAlertsStub,
   PnlInsightsRow: PnlInsightsRowStub,
   PnlKpiCards: PnlKpiCardsStub,
@@ -203,6 +222,7 @@ const PAGE_STUBS = {
 
 describe('history pnl report page', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     set(customRangeErrorRef, null);
     set(errorRef, undefined);
     set(hasProcessedSinceLoadRef, false);
@@ -217,6 +237,7 @@ describe('history pnl report page', () => {
     processNow.mockReset().mockResolvedValue(undefined);
     refresh.mockReset().mockResolvedValue(undefined);
     reprocessCostBasis.mockReset().mockResolvedValue(undefined);
+    selectYear.mockReset();
   });
 
   function mountPage(): VueWrapper {
@@ -259,10 +280,8 @@ describe('history pnl report page', () => {
     expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
     expect(wrapper.getComponent(RouterLinkStub).props('to')).toEqual({ name: '/settings/accounting/' });
 
-    set(modelQuarter, Quarter.Q2);
     await wrapper.get('[data-testid="pnl-insights-stub"]').trigger('click');
-    expect(get(modelQuarter)).toBe(Quarter.ALL);
-    expect(get(modelYear)).toBe('2024');
+    expect(selectYear).toHaveBeenCalledExactlyOnceWith('2024');
 
     await wrapper.get('[data-testid="pnl-health-stub"]').trigger('click');
     expect(processNow).toHaveBeenCalledTimes(1);
@@ -388,7 +407,6 @@ describe('history pnl report page', () => {
     expect(reloading.find('[data-testid="pnl-report-loading"]').exists()).toBe(false);
     expect(reloading.getComponent(PnlHealthAlertsStub).props('updating')).toBe(true);
     expect(reloading.getComponent(PnlBreakdownSectionStub).props('disabled')).toBe(true);
-    expect(reloading.getComponent(PnlRulesAndSettingsSectionStub).props('disabled')).toBe(true);
     const reloadingContent = reloading.get('[data-testid="pnl-report-content"]');
     expect(reloadingContent.attributes('aria-busy')).toBe('true');
     expect(reloadingContent.attributes('inert')).toBeDefined();
@@ -408,7 +426,6 @@ describe('history pnl report page', () => {
     expect(idlePage.get('[data-testid="pnl-report-content"]').attributes('inert')).toBeUndefined();
     expect(idlePage.getComponent(PnlHealthAlertsStub).props('updating')).toBe(false);
     expect(idlePage.getComponent(PnlBreakdownSectionStub).props('disabled')).toBe(false);
-    expect(idlePage.getComponent(PnlRulesAndSettingsSectionStub).props('disabled')).toBe(false);
 
     set(errorRef, 'Period query failed');
     const reloadError = mountPage();
@@ -443,6 +460,27 @@ describe('history pnl report page', () => {
     expect(wrapper.find('[data-testid="pnl-report-loading"]').exists()).toBe(true);
   });
 
+  it('should mark totals as partial only while a pass has not covered the period', async () => {
+    const health = { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: 0 };
+    set(summaryRef, makePnlSummary({ health }));
+    set(processingStateRef, ProcessingState.RUNNING);
+    const wrapper = mountPage();
+    expect(wrapper.getComponent(PnlKpiCardsStub).props('partial')).toBe(true);
+    expect(wrapper.getComponent(PnlExportActionStub).props()).toMatchObject({
+      filter: { fromTimestamp: 1735689600, toTimestamp: 1767225599 },
+      processing: true,
+      summary: get(summaryRef),
+    });
+
+    set(summaryRef, makePnlSummary({ health: { ...health, unprocessedFromTs: Date.UTC(2026, 5, 1) } }));
+    await nextTick();
+    expect(wrapper.getComponent(PnlKpiCardsStub).props('partial')).toBe(false);
+
+    set(errorRef, 'boom');
+    await nextTick();
+    expect(wrapper.getComponent(PnlExportActionStub).props('summary')).toBeUndefined();
+  });
+
   it('should show one progress state while running on a stale empty period and handle populated, genuinely empty, and failed outcomes', async () => {
     const staleEmpty2023 = makePnlSummary({
       health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: Date.UTC(2023, 0, 1) },
@@ -455,6 +493,7 @@ describe('history pnl report page', () => {
 
     const wrapper = mount(PnlReportPage, { global: { stubs: { ...PAGE_STUBS, PnlHealthAlerts: false } } });
     expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-empty-state"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pnl-process-now"]').exists()).toBe(false);

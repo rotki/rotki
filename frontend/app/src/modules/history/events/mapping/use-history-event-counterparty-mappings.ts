@@ -14,6 +14,17 @@ interface Counterparty {
   label: string;
 }
 
+/**
+ * Protocols the backend gives balance buckets that are not counterparties of any event.
+ *
+ * @remarks
+ * They only resolve a name and an image. They stay out of `counterparties`, so no form or filter
+ * offers them as something an event could have.
+ */
+const BUCKET_PROTOCOLS: readonly ActionDataEntry[] = [
+  { identifier: 'bucket_hypercore', image: 'hyperliquid.svg', label: 'HyperCore' },
+];
+
 export const useHistoryEventCounterpartyMappings = createSharedComposable(() => {
   const { getHistoryEventCounterpartiesData } = useHistoryEventsApi();
 
@@ -51,7 +62,7 @@ export const useHistoryEventCounterpartyMappings = createSharedComposable(() => 
       return undefined;
 
     if (counterparty && !isValidEthAddress(counterparty)) {
-      const data = get(dataEntries).find(({ identifier, matcher }: ActionDataEntry) => matcher
+      const data = [...get(dataEntries), ...BUCKET_PROTOCOLS].find(({ identifier, matcher }: ActionDataEntry) => matcher
         ? matcher(counterparty)
         : identifier.toLowerCase() === counterparty.toLowerCase());
 
@@ -110,7 +121,7 @@ export const useHistoryEventCounterpartyMappings = createSharedComposable(() => 
 
   const getCounterpartyData = (counterparty: MaybeRefOrGetter<string>): ComputedRef<ActionDataEntry> => computed(() => {
     const counterpartyVal = toValue(counterparty);
-    const data = get(dataEntries).find(item => item.identifier === counterpartyVal);
+    const data = [...get(dataEntries), ...BUCKET_PROTOCOLS].find(item => item.identifier === counterpartyVal);
 
     if (data)
       return data;

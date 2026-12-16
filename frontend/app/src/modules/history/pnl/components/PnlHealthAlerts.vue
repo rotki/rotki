@@ -1,16 +1,12 @@
 <script setup lang="ts">
-import type { RouteLocationRaw } from 'vue-router';
+import type { HistoricalBalanceProcessingProgress } from '@/modules/history/balances/use-historical-balance-processing-store';
 import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { RuiAlert, RuiButton } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { IssueKind } from '@/modules/history/data-issues/constants';
-import { DataIssuesFilterKeys, DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
-import { dataIssuesRoute as buildDataIssuesRoute } from '@/modules/history/data-issues/transforms';
-import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
-import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
-import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
+import PnlIncompleteInputsAlert from '@/modules/history/pnl/components/PnlIncompleteInputsAlert.vue';
 import { formatUtcDate, isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
@@ -19,7 +15,7 @@ const {
   hasRealizedEvents = true,
   health,
   numUnpricedEvents = 0,
-  processingFailure,
+  processingDetails,
   processingState,
   unruledEventsCount = 0,
   updating = false,
@@ -28,7 +24,8 @@ const {
   hasRealizedEvents?: boolean;
   health?: PnlHealth;
   numUnpricedEvents?: number;
-  processingFailure?: string;
+  /** Why the last pass failed and how far a running one got. */
+  processingDetails?: { failure?: string; progress?: HistoricalBalanceProcessingProgress };
   processingState: ProcessingState;
   unruledEventsCount?: number;
   updating?: boolean;
@@ -39,11 +36,10 @@ const emit = defineEmits<{
 }>();
 
 const { locale, t } = useI18n({ useScope: 'global' });
-const { kindLabel } = useDataIssuesFormat();
+const { formatCount } = useCountFormatter();
 
 const isStale = computed<boolean>(() => Boolean(health?.stale));
 const isProcessing = computed<boolean>(() => processingState === ProcessingState.RUNNING);
-const openDataIssuesTotal = computed<number>(() => health?.openDataIssues.total ?? 0);
 
 const unprocessedFromDate = computed<string | null>(() => {
   const ts = health?.unprocessedFromTs;
@@ -79,6 +75,18 @@ const staleDescription = computed<string>(() => {
   return t('history.pnl.health.stale_description');
 });
 
+const runningMessage = computed<string>(() => {
+  const message = get(isStale) && !get(staleAfterPeriod) && hasRealizedEvents
+    ? t('history.pnl.health.process_running_partial')
+    : t('history.pnl.health.process_running');
+  if (!processingDetails?.progress)
+    return message;
+  return `${message} ${t('history.pnl.health.process_running_progress', {
+    current: formatCount(processingDetails.progress.current),
+    total: formatCount(processingDetails.progress.total),
+  })}`;
+});
+
 interface ProcessingFeedback {
   alertTestId: string;
   alertType: 'error' | 'info' | 'warning';
@@ -87,18 +95,13 @@ interface ProcessingFeedback {
   title?: string;
 }
 
-const showUnruledEvents = computed<boolean>(() => hasRealizedEvents && unruledEventsCount > 0);
-
-const showIncompleteInputs = computed<boolean>(() =>
-  Boolean(health) && (numUnpricedEvents > 0 || get(openDataIssuesTotal) > 0 || get(showUnruledEvents)));
-
 const processingFeedback = computed<ProcessingFeedback | null>(() => {
   switch (processingState) {
     case ProcessingState.RUNNING:
       return {
         alertTestId: 'pnl-processing-running-alert',
         alertType: 'info',
-        message: t('history.pnl.health.process_running'),
+        message: get(runningMessage),
         statusTestId: 'pnl-process-running',
         title: t('history.pnl.health.process_running_title'),
       };
@@ -113,46 +116,22 @@ const processingFeedback = computed<ProcessingFeedback | null>(() => {
       return {
         alertTestId: 'pnl-processing-status-alert',
         alertType: 'error',
-        message: t('history.pnl.health.process_failed', { message: processingFailure }),
+        message: t('history.pnl.health.process_failed', { message: processingDetails?.failure }),
         statusTestId: 'pnl-process-failed',
+      };
+    case ProcessingState.RUN_FAILED:
+      return {
+        alertTestId: 'pnl-processing-status-alert',
+        alertType: 'error',
+        message: processingDetails?.failure
+          ? t('history.pnl.health.process_run_failed', { message: processingDetails.failure })
+          : t('history.pnl.health.process_run_failed_generic'),
+        statusTestId: 'pnl-process-run-failed',
       };
     default:
       return null;
   }
 });
-
-const openIssueEntries = computed<Array<[string, number]>>(() =>
-  Object.entries(health?.openDataIssues.byKind ?? {}).filter(([, count]) => count > 0));
-
-const issueBreakdownText = computed<string>(() =>
-  get(openIssueEntries)
-    .map(([kind, count]) => `${count} ${kindLabel(kind)}`)
-    .join(', '));
-
-const hasOpenMissingPriceIssues = computed<boolean>(() =>
-  (health?.openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0) > 0);
-
-const pnlScopeQuery = computed<Record<string, string>>(() => {
-  const { fromTimestamp, toTimestamp } = filter ?? {};
-  return {
-    [DataIssuesPnlScopeKeys.SCOPE]: 'true',
-    ...(fromTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.START]: String(fromTimestamp) } : {}),
-    ...(toTimestamp !== undefined ? { [DataIssuesPnlScopeKeys.END]: String(toTimestamp) } : {}),
-  };
-});
-
-const unpricedEventsRoute = computed<RouteLocationRaw>(() => {
-  if (get(hasOpenMissingPriceIssues)) {
-    return buildDataIssuesRoute({
-      [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE,
-      ...get(pnlScopeQuery),
-    });
-  }
-
-  return buildCostBasisEventsRoute(filter ?? {});
-});
-
-const dataIssuesRoute = computed<RouteLocationRaw>(() => buildDataIssuesRoute(get(pnlScopeQuery)));
 
 function onProcessNow(): void {
   if (updating)
@@ -216,69 +195,12 @@ function onProcessNow(): void {
     </div>
   </RuiAlert>
 
-  <RuiAlert
-    v-if="showIncompleteInputs"
-    type="warning"
-    class="transition-opacity"
-    :class="{ 'opacity-60 pointer-events-none select-none': updating }"
-    :aria-busy="updating"
-    :inert="updating"
-    data-testid="pnl-incomplete-alert"
-  >
-    <div class="flex flex-col gap-2">
-      <span class="font-medium">{{ t('history.pnl.health.incomplete_title') }}</span>
-      <div class="flex flex-col gap-1.5 text-sm">
-        <div
-          v-if="numUnpricedEvents > 0"
-          class="flex flex-wrap items-center justify-between gap-2"
-          data-testid="pnl-unpriced-row"
-        >
-          <span>
-            {{ t('history.pnl.health.unpriced_events', { count: numUnpricedEvents }, numUnpricedEvents) }}
-          </span>
-          <PnlActionLink
-            :to="unpricedEventsRoute"
-            :disabled="updating"
-            data-testid="pnl-unpriced-link"
-          >
-            {{ hasOpenMissingPriceIssues ? t('history.pnl.health.review_missing_prices') : t('history.pnl.health.inspect_unpriced') }}
-          </PnlActionLink>
-        </div>
-
-        <div
-          v-if="openDataIssuesTotal > 0"
-          class="flex flex-wrap items-center justify-between gap-2"
-          data-testid="pnl-data-issues-row"
-        >
-          <span>
-            {{ t('history.pnl.health.open_data_issues', { breakdown: issueBreakdownText, count: openDataIssuesTotal }, openDataIssuesTotal) }}
-          </span>
-          <PnlActionLink
-            :to="dataIssuesRoute"
-            :disabled="updating"
-            data-testid="pnl-data-issues-link"
-          >
-            {{ t('history.pnl.health.inspect_data_issues') }}
-          </PnlActionLink>
-        </div>
-
-        <div
-          v-if="showUnruledEvents"
-          class="flex flex-wrap items-center justify-between gap-2"
-          data-testid="pnl-unruled-row"
-        >
-          <span>
-            {{ t('history.pnl.health.unruled_events', { count: unruledEventsCount }, unruledEventsCount) }}
-          </span>
-          <PnlActionLink
-            :to="{ name: '/settings/accounting/' }"
-            :disabled="updating"
-            data-testid="pnl-unruled-rules-link"
-          >
-            {{ t('history.pnl.health.review_accounting_rules') }}
-          </PnlActionLink>
-        </div>
-      </div>
-    </div>
-  </RuiAlert>
+  <PnlIncompleteInputsAlert
+    v-if="health"
+    :filter="filter"
+    :open-data-issues="health.openDataIssues"
+    :unpriced-events-count="numUnpricedEvents"
+    :unruled-events-count="hasRealizedEvents ? unruledEventsCount : 0"
+    :updating="updating"
+  />
 </template>

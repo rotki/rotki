@@ -253,7 +253,7 @@ watch(openIssuesCount, (count) => {
           </RouterLink>
         </div>
 
-        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div class="flex flex-wrap items-center gap-1.5">
           <RouterLink
             #default="{ href, navigate }"
             :to="confirmedIssuesRoute"

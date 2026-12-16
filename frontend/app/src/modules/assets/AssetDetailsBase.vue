@@ -43,6 +43,8 @@ const emit = defineEmits<{
  * `$slots` resolves to the template's own (empty) slots, not this component's.
  */
 const slots = defineSlots<{
+  /** Takes the place of the asset's name on the second line, for a short status word. */
+  'subtitle'?: () => VNode[];
   /** Goes after the symbol, for a short status word that pairs with `display.ring`. */
   'title-suffix'?: () => VNode[];
 }>();
@@ -69,6 +71,13 @@ onBeforeUpdate(() => {
 function TitleSuffix(): VNode[] | undefined {
   return get(renders) >= 0 ? slots['title-suffix']?.() : undefined;
 }
+
+/** The subtitle slot, kept current the same way as {@link TitleSuffix}. */
+function SubtitleSlot(): VNode[] | undefined {
+  return get(renders) >= 0 ? slots.subtitle?.() : undefined;
+}
+
+const hasSubtitleSlot = computed<boolean>(() => get(renders) >= 0 && slots.subtitle !== undefined);
 
 const { t } = useI18n({ useScope: 'global' });
 
@@ -183,6 +192,12 @@ watch(menuOpened, (menuOpened) => {
         <template #title>
           <ReuseTitle />
         </template>
+        <template
+          v-if="hasSubtitleSlot"
+          #subtitle
+        >
+          <SubtitleSlot />
+        </template>
       </ListItem>
 
       <RuiButton
@@ -225,6 +240,12 @@ watch(menuOpened, (menuOpened) => {
     </template>
     <template #title>
       <ReuseTitle />
+    </template>
+    <template
+      v-if="hasSubtitleSlot"
+      #subtitle
+    >
+      <SubtitleSlot />
     </template>
   </ListItem>
   <RuiMenu

@@ -54,16 +54,15 @@ describe('pnl period bar', () => {
     });
   }
 
-  it('should render recent and older years, UTC range pill, and optional calculation badge', () => {
+  it('should render recent and older years and the period summary', () => {
     const wrapper = mountBar();
-    for (const y of ['2025', '2024', '2023', '2022', '2021'])
+    for (const y of ['2025', '2024', '2023', '2022'])
       expect(wrapper.find(`[data-testid="pnl-year-${y}"]`).exists()).toBe(true);
-    expect(wrapper.find('[data-testid="pnl-older-year-2009"]').exists()).toBe(true);
-    expect(wrapper.get('[data-testid="pnl-period-utc-range"]').text()).toContain('Jan 1, 2025 – Dec 31, 2025 · UTC');
-    expect(wrapper.get('[data-testid="pnl-calculation-badge"]').text()).toBe('FIFO · USD');
+    expect(wrapper.find('[data-testid="pnl-older-year-2021"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="pnl-period-summary"]').text()).toContain('Jan 1, 2025 – Dec 31, 2025 · UTC · FIFO · USD');
 
-    const withoutBadge = mountBar({ method: undefined, profitCurrency: undefined });
-    expect(withoutBadge.find('[data-testid="pnl-calculation-badge"]').exists()).toBe(false);
+    const withoutMethod = mountBar({ method: undefined, profitCurrency: undefined });
+    expect(withoutMethod.get('[data-testid="pnl-period-summary"]').text()).not.toContain('FIFO');
   });
 
   it('should disable future quarters for the current year and enable all quarters for past years', () => {
@@ -93,6 +92,12 @@ describe('pnl period bar', () => {
     expect(wrapper.emitted('update:year')?.[2]).toEqual([ALL_TIME_YEAR]);
   });
 
+  it('should keep the period when the Older button only opens its menu', async () => {
+    const wrapper = mountBar();
+    await wrapper.get('[data-testid="pnl-period-older"]').trigger('click');
+    expect(wrapper.emitted('update:year')).toBeUndefined();
+  });
+
   it('should show custom range picker only in Custom mode and hide quarters in All time / Custom', () => {
     const standard = mountBar({ year: '2025' });
     expect(standard.find('[data-testid="pnl-period-quarters"]').exists()).toBe(true);
@@ -101,7 +106,7 @@ describe('pnl period bar', () => {
     const allTime = mountBar({ utcRangeLabel: null, year: ALL_TIME_YEAR });
     expect(allTime.find('[data-testid="pnl-period-quarters"]').exists()).toBe(false);
     expect(allTime.find('[data-testid="pnl-custom-range-picker"]').exists()).toBe(false);
-    expect(allTime.get('[data-testid="pnl-period-utc-range"]').text()).toContain('history.pnl.period.all_time_utc');
+    expect(allTime.get('[data-testid="pnl-period-summary"]').text()).toContain('history.pnl.period.all_time_utc');
 
     const custom = mountBar({ year: CUSTOM_YEAR });
     expect(custom.find('[data-testid="pnl-period-quarters"]').exists()).toBe(false);
@@ -110,15 +115,15 @@ describe('pnl period bar', () => {
     expect(custom.getComponent(DateTimeRangePickerStub).props('allowEmpty')).toBe(true);
   });
 
-  it('should hide the UTC range chip and pass start validation errors when customRangeError is set', () => {
+  it('should leave the range out of the summary and pass start validation errors when customRangeError is set', () => {
     const inverted = mountBar({ customRangeError: CustomRangeError.INVERTED, year: CUSTOM_YEAR });
-    expect(inverted.find('[data-testid="pnl-period-utc-range"]').exists()).toBe(false);
+    expect(inverted.get('[data-testid="pnl-period-summary"]').text()).not.toContain('UTC');
     expect(inverted.getComponent(DateTimeRangePickerStub).props('startErrorMessages')).toEqual([
       'generate.validation.end_after_start',
     ]);
 
     const futureStart = mountBar({ customRangeError: CustomRangeError.START_IN_FUTURE, year: CUSTOM_YEAR });
-    expect(futureStart.find('[data-testid="pnl-period-utc-range"]').exists()).toBe(false);
+    expect(futureStart.get('[data-testid="pnl-period-summary"]').text()).not.toContain('UTC');
     expect(futureStart.getComponent(DateTimeRangePickerStub).props('startErrorMessages')).toEqual([
       'history.pnl.period.start_in_future',
     ]);
@@ -137,6 +142,9 @@ describe('pnl period bar', () => {
     expect(olderView.get('[data-testid="pnl-year-2025"]').attributes('aria-pressed')).toBe('false');
     expect(olderView.get('[data-testid="pnl-older-year-2019"]').attributes('aria-pressed')).toBe('true');
     expect(olderView.get('[data-testid="pnl-older-year-2018"]').attributes('aria-pressed')).toBe('false');
+
+    expect(olderView.get('[data-testid="pnl-period-older"]').text()).toContain('2019');
+    expect(olderView.get('[data-testid="pnl-period-older"]').attributes('data-active')).toBeDefined();
 
     const allTimeView = mountBar({ utcRangeLabel: null, year: ALL_TIME_YEAR });
     expect(allTimeView.get('[data-testid="pnl-period-all-time"]').attributes('aria-pressed')).toBe('true');

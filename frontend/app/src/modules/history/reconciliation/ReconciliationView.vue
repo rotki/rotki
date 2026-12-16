@@ -4,6 +4,7 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { addAccountLink } from '@/modules/accounts/add-account-link';
+import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import DataIssuesTabs from '@/modules/history/data-issues/DataIssuesTabs.vue';
 import BucketTraceDrawer from '@/modules/history/reconciliation/components/BucketTraceDrawer.vue';
 import ReconciliationHeader from '@/modules/history/reconciliation/components/ReconciliationHeader.vue';
@@ -16,6 +17,7 @@ import NoDataScreen from '@/modules/shell/components/NoDataScreen.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatCount } = useCountFormatter();
 
 const {
   accounts,
@@ -174,10 +176,10 @@ const neverCheckedDescription = computed<string>(() => {
               @update:model-value="selectView($event)"
             >
               <RuiTab value="attention">
-                {{ t('data_issues.reconciliation.view.attention', { count: attention }, attention) }}
+                {{ t('data_issues.reconciliation.view.attention', { count: formatCount(attention) }, attention) }}
               </RuiTab>
               <RuiTab value="all">
-                {{ t('data_issues.reconciliation.view.all', { count: totalBuckets(totals) }, totalBuckets(totals)) }}
+                {{ t('data_issues.reconciliation.view.all', { count: formatCount(totalBuckets(totals)) }, totalBuckets(totals)) }}
               </RuiTab>
             </RuiTabs>
 
@@ -187,7 +189,7 @@ const neverCheckedDescription = computed<string>(() => {
               clearable
               details="hidden"
               prepend-icon="lu-search"
-              class="w-full sm:w-64"
+              class="w-full sm:w-72"
               :placeholder="t('data_issues.reconciliation.filter.asset_placeholder')"
               data-testid="reconciliation-asset-filter"
             />
@@ -196,7 +198,8 @@ const neverCheckedDescription = computed<string>(() => {
               dense
               clearable
               details="hidden"
-              class="w-full sm:w-52"
+              prepend-icon="lu-search"
+              class="w-full sm:w-60"
               :placeholder="t('data_issues.reconciliation.filter.account_placeholder')"
               data-testid="reconciliation-account-filter"
             />

@@ -2,6 +2,7 @@ import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
+import { createPinia, setActivePinia } from 'pinia';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
 import { IssueKind } from '@/modules/history/data-issues/constants';
@@ -49,7 +50,7 @@ function mountAlerts(props: {
   hasRealizedEvents?: boolean;
   health?: PnlHealth;
   numUnpricedEvents?: number;
-  processingFailure?: string;
+  processingDetails?: { failure?: string; progress?: { current: number; total: number } };
   processingState?: ProcessingState;
   toTimestamp?: number;
   unruledEventsCount?: number;
@@ -88,6 +89,7 @@ function getLink(wrapper: VueWrapper, testId: string): VueWrapper<InstanceType<t
 
 describe('pnl health alerts', () => {
   beforeEach(() => {
+    setActivePinia(createPinia());
     set(mockLocale, '');
   });
 
@@ -239,20 +241,35 @@ describe('pnl health alerts', () => {
       expectedAlertType: 'error',
       expectedStatusTestId: 'pnl-process-failed',
       expectedText: 'history.pnl.health.process_failed::Database locked',
-      processingFailure: 'Database locked',
+      processingDetails: { failure: 'Database locked' },
       processingState: ProcessingState.FAILED,
+    },
+    {
+      expectedAlertTestId: 'pnl-processing-status-alert',
+      expectedAlertType: 'error',
+      expectedStatusTestId: 'pnl-process-run-failed',
+      expectedText: 'history.pnl.health.process_run_failed::Out of memory',
+      processingDetails: { failure: 'Out of memory' },
+      processingState: ProcessingState.RUN_FAILED,
+    },
+    {
+      expectedAlertTestId: 'pnl-processing-status-alert',
+      expectedAlertType: 'error',
+      expectedStatusTestId: 'pnl-process-run-failed',
+      expectedText: 'history.pnl.health.process_run_failed_generic',
+      processingState: ProcessingState.RUN_FAILED,
     },
   ])('should show $processingState feedback inside stale alert when stale and as standalone alert when fresh', ({
     expectedAlertTestId,
     expectedAlertType,
     expectedStatusTestId,
     expectedText,
-    processingFailure,
+    processingDetails,
     processingState,
   }) => {
     const staleWrapper = mountAlerts({
       health: makeHealth({ stale: true }),
-      processingFailure,
+      processingDetails,
       processingState,
     });
     expect(staleWrapper.get(`[data-testid="${expectedStatusTestId}"]`).text()).toContain(expectedText);
@@ -261,7 +278,7 @@ describe('pnl health alerts', () => {
 
     const freshWrapper = mountAlerts({
       health: makeHealth({ stale: false }),
-      processingFailure,
+      processingDetails,
       processingState,
     });
     expect(freshWrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
@@ -303,7 +320,7 @@ describe('pnl health alerts', () => {
       toTimestamp: 1767225599,
     });
     const boundedLink = getLink(missingPriceBounded, 'pnl-unpriced-link');
-    expect(boundedLink.text()).toContain('history.pnl.health.review_missing_prices');
+    expect(boundedLink.text()).toContain('history.pnl.health.add_prices');
     expect(boundedLink.props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
@@ -350,7 +367,7 @@ describe('pnl health alerts', () => {
     });
   });
 
-  it('should format open data issue kinds and route with report scope bounds in unix seconds', () => {
+  it('should format open data issue kinds and route with report scope bounds in unix seconds', async () => {
     const bounded = mountAlerts({
       fromTimestamp: 1735689600,
       health: makeHealth({
@@ -362,10 +379,12 @@ describe('pnl health alerts', () => {
       toTimestamp: 1767225599,
     });
 
-    const issuesText = bounded.get('[data-testid="pnl-data-issues-row"]').text();
-    expect(issuesText).toContain('1 Custom issue type');
-    expect(issuesText).toContain('1 data_issues.kind.negative_balance');
-    expect(issuesText).toContain('2 data_issues.kind.unmatched_bridge');
+    expect(bounded.find('[data-testid="pnl-data-issues-breakdown"]').exists()).toBe(false);
+    await bounded.get('[data-testid="pnl-data-issues-toggle"]').trigger('click');
+    const issuesText = bounded.get('[data-testid="pnl-data-issues-breakdown"]').text();
+    expect(issuesText).toContain('Custom issue type: 1');
+    expect(issuesText).toContain('data_issues.kind.negative_balance: 1');
+    expect(issuesText).toContain('data_issues.kind.unmatched_bridge: 2');
     expect(issuesText).not.toContain('rebasing_token');
     expect(getLink(bounded, 'pnl-data-issues-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
@@ -385,6 +404,7 @@ describe('pnl health alerts', () => {
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
       query: {
+        kind: [IssueKind.NEGATIVE_BALANCE],
         pnlFromTimestamp: '1735689600',
         pnlReportScope: 'true',
       },
@@ -398,6 +418,7 @@ describe('pnl health alerts', () => {
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
       query: {
+        kind: [IssueKind.NEGATIVE_BALANCE],
         pnlReportScope: 'true',
         pnlToTimestamp: '1767225599',
       },
@@ -415,11 +436,29 @@ describe('pnl health alerts', () => {
     });
   });
 
+  it('should count each problem once, with the missing cost basis on its own row', () => {
+    const openDataIssues = {
+      byKind: { [IssueKind.INCOMPLETE_SWAP]: 5, [IssueKind.MISSING_COST_BASIS]: 7, [IssueKind.MISSING_PRICE]: 12 },
+      total: 24,
+    };
+    const wrapper = mountAlerts({ health: makeHealth({ openDataIssues }), numUnpricedEvents: 10 });
+
+    expect(wrapper.get('[data-testid="pnl-unpriced-row"]').text()).toMatch(/^10/);
+    expect(wrapper.get('[data-testid="pnl-cost-basis-row"]').text()).toMatch(/^7/);
+    expect(getLink(wrapper, 'pnl-cost-basis-link').props('to')).toMatchObject({ query: { kind: IssueKind.MISSING_COST_BASIS } });
+    expect(wrapper.get('[data-testid="pnl-data-issues-row"]').text()).toMatch(/^5.*other_data_issues/);
+    expect(getLink(wrapper, 'pnl-data-issues-link').props('to')).toMatchObject({ query: { kind: [IssueKind.INCOMPLETE_SWAP] } });
+
+    const withoutUnpriced = mountAlerts({ health: makeHealth({ openDataIssues }) });
+    expect(withoutUnpriced.find('[data-testid="pnl-unpriced-row"]').exists()).toBe(false);
+    expect(withoutUnpriced.get('[data-testid="pnl-data-issues-row"]').text()).toMatch(/^17/);
+  });
+
   it('should surface unruled events inside incomplete inputs alert only on non-empty periods', () => {
     const nonEmpty = mountAlerts({ hasRealizedEvents: true, unruledEventsCount: 4 });
     expect(nonEmpty.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(true);
-    expect(nonEmpty.get('[data-testid="pnl-unruled-row"]').text()).toContain('history.pnl.health.unruled_events::4');
-    const rulesLink = getLink(nonEmpty, 'pnl-unruled-rules-link');
+    expect(nonEmpty.get('[data-testid="pnl-unruled-row"]').text()).toMatch(/4.*history\.pnl\.health\.unruled_events/);
+    const rulesLink = getLink(nonEmpty, 'pnl-unruled-link');
     expect(rulesLink.text()).toContain('history.pnl.health.review_accounting_rules');
     expect(rulesLink.props('to')).toEqual({ name: '/settings/accounting/' });
 
@@ -469,7 +508,7 @@ describe('pnl health alerts', () => {
     expect(incompleteAlert.classes()).toContain('pointer-events-none');
     expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0);
 
-    for (const testId of ['pnl-unpriced-link', 'pnl-data-issues-link', 'pnl-unruled-rules-link']) {
+    for (const testId of ['pnl-unpriced-link', 'pnl-data-issues-link', 'pnl-unruled-link']) {
       const disabledLink = wrapper.get(`[data-testid="${testId}"]`);
       expect(disabledLink.attributes('role')).toBe('link');
       expect(disabledLink.attributes('aria-disabled')).toBe('true');
@@ -488,7 +527,7 @@ describe('pnl health alerts', () => {
     expect(getLink(wrapper, 'pnl-data-issues-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
-      query: updatedScope,
+      query: { ...updatedScope, kind: [IssueKind.NEGATIVE_BALANCE] },
     });
     expect(getLink(wrapper, 'pnl-unpriced-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
@@ -504,5 +543,17 @@ describe('pnl health alerts', () => {
     const runningAlert = runningWhileUpdating.get('[data-testid="pnl-processing-running-alert"]');
     expect(runningAlert.attributes('inert')).toBeUndefined();
     expect(runningAlert.classes()).not.toContain('opacity-60');
+  });
+
+  it('should say the figures are partial and how far the pass got while the period is stale', () => {
+    const wrapper = mountAlerts({
+      hasRealizedEvents: true,
+      health: makeHealth({ stale: true, unprocessedFromTs: 0 }),
+      processingDetails: { progress: { current: 50, total: 200 } },
+      processingState: ProcessingState.RUNNING,
+    });
+    const text = wrapper.get('[data-testid="pnl-process-running"]').text();
+    expect(text).toContain('history.pnl.health.process_running_partial');
+    expect(text).toContain('history.pnl.health.process_running_progress::50, 200');
   });
 });

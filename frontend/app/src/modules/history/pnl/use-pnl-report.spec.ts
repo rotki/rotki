@@ -505,6 +505,57 @@ describe('usePnlReport', () => {
     expect(get(report.isSnapshotUpdating)).toBe(false);
   });
 
+  it('should open the whole year when a year is selected from the chart', async () => {
+    const report = setup('2025');
+    set(report.modelQuarter, Quarter.Q2);
+    report.selectYear('2024');
+    await flushPromises();
+
+    expect(get(report.modelQuarter)).toBe(Quarter.ALL);
+    expect(fetchPnlSummary).toHaveBeenLastCalledWith(getQuarterUtcBounds(2024, Quarter.ALL), expect.any(AbortSignal));
+  });
+
+  it('should show the last report of a period at once on return, marked as updating until the fresh one arrives', async () => {
+    const first = setup('2025');
+    await flushPromises();
+    expect(get(first.summary)).toBeDefined();
+    unmount?.();
+
+    fetchPnlSummary.mockReturnValueOnce(new Promise<PnlReportSummary>(() => {}));
+    const second = setup('2025');
+    await nextTick();
+
+    expect(get(second.summary)).toEqual(makePnlSummary());
+    expect(get(second.loading)).toBe(true);
+    expect(get(second.isSnapshotUpdating)).toBe(true);
+    expect(fetchPnlSummary).toHaveBeenCalledTimes(2);
+  });
+
+  it('should not bring back a report from before a processing pass', async () => {
+    setup('2025');
+    await flushPromises();
+    unmount?.();
+
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    fetchPnlSummary.mockReturnValueOnce(new Promise<PnlReportSummary>(() => {}));
+    const afterPass = setup('2025');
+    await nextTick();
+    expect(get(afterPass.summary)).toBeUndefined();
+  });
+
+  it('should not bring back a report in another currency', async () => {
+    setup('2025');
+    await flushPromises();
+    unmount?.();
+
+    const settingsRepo = useSettingsRepo();
+    settingsRepo.general = { ...settingsRepo.general, mainCurrency: new Currency('Euro', 'EUR', '€') };
+    fetchPnlSummary.mockReturnValueOnce(new Promise<PnlReportSummary>(() => {}));
+    const inEuro = setup('2025');
+    await nextTick();
+    expect(get(inEuro.summary)).toBeUndefined();
+  });
+
   it('should format utcRangeLabel using the active i18n locale', async () => {
     const report = setup('2025');
     await flushPromises();
