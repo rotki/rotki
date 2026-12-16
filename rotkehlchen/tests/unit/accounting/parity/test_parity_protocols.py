@@ -8,6 +8,7 @@ from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY
 from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_DSR, CPT_VAULT
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
+from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.decoding.paraswap.constants import CPT_PARASWAP
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
@@ -15,6 +16,7 @@ from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_GRT, A_USD, A_USDC, A_WBTC, A_WETH
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tests.unit.accounting.parity.harness import (
@@ -789,3 +791,237 @@ def test_defi_claim_reward_and_sell(
     )
     diff = run_parity_scenario(database, scenario)
     diff.assert_parity(expected_taxable=expected_taxable, expected_free=ZERO)
+
+
+@pytest.mark.parametrize(
+    ('with_surplus', 'expected_taxable'),
+    [
+        (True, FVal('-19000')),
+        (False, FVal('-20000')),
+    ],
+    ids=['with_surplus', 'without_surplus'],
+)
+@pytest.mark.parametrize(
+    'debt_extra_data',
+    [
+        {'is_liquidation': True},
+        None,
+    ],
+    ids=['is_liquidation_flag', 'legacy_row'],
+)
+def test_compound_v3_liquidation_pnl_parity(
+        database: DBHandler,
+        with_surplus: bool,
+        expected_taxable: FVal,
+        debt_extra_data: dict[str, bool] | None,
+) -> None:
+    """Compound v3 liquidation realizes the seized collateral loss and any cToken surplus while
+    ignoring protocol-settled debt (SPEND/PAYBACK_DEBT with extra_data={'is_liquidation': True}
+    or legacy Compound v3 liquidation rows) in both legacy and new pipelines with zero USDC lot
+    consumption and no missing-cost-basis or negative-balance issues."""
+    c_usdc_v3 = Asset('eip155:1/erc20:0xc3d688B66703497DAA19211EEdff47f25384cdc3')
+    liquidation_tx = make_evm_tx_hash()
+    liquidation_events: list[HistoryBaseEntry] = [
+        evm_event(
+            at=50,
+            tx_ref=liquidation_tx,
+            sequence_index=1,
+            amount='10',
+            asset=A_WETH,
+            event_type=HistoryEventType.LOSS,
+            event_subtype=HistoryEventSubType.LIQUIDATE,
+            counterparty=CPT_COMPOUND_V3,
+            notes='Lost 10 WETH in a Compound v3 forced liquidation',
+        ),
+        evm_event(
+            at=50,
+            tx_ref=liquidation_tx,
+            sequence_index=2,
+            amount='12000',
+            asset=A_USDC,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+            counterparty=CPT_COMPOUND_V3,
+            notes='Repay 12000 USDC in a Compound v3 liquidation',
+            extra_data=debt_extra_data,
+        ),
+    ]
+    if with_surplus:
+        liquidation_events.insert(
+            0,
+            evm_event(
+                at=50,
+                tx_ref=liquidation_tx,
+                sequence_index=0,
+                amount='1000',
+                asset=c_usdc_v3,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                counterparty=CPT_COMPOUND_V3,
+                notes='Receive 1000 cUSDCv3 from a Compound v3 liquidation',
+            ),
+        )
+
+    events: list[HistoryBaseEntry] = [
+        evm_event(
+            at=5,
+            amount='20000',
+            asset=A_USD,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+            notes='Deposit 20000 USD to fund collateral purchase',
+        ),
+        *swap_group(
+            at=10,
+            group_id='buy-weth-collateral',
+            location=LOCATION_ETHEREUM,
+            location_label=DEFAULT_EVM_ADDRESS,
+            spend=(A_USD, '20000'),
+            receive=(A_WETH, '10'),
+        ),
+        evm_event(
+            at=20,
+            amount='10',
+            asset=A_WETH,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+            counterparty=CPT_COMPOUND_V3,
+            notes='Deposit 10 WETH into Compound v3',
+        ),
+        evm_event(
+            at=30,
+            amount='12000',
+            asset=A_USDC,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.GENERATE_DEBT,
+            counterparty=CPT_COMPOUND_V3,
+            notes='Borrow 12000 USDC from Compound v3',
+        ),
+        *swap_group(
+            at=40,
+            group_id='spend-borrowed-usdc',
+            location=LOCATION_ETHEREUM,
+            location_label=DEFAULT_EVM_ADDRESS,
+            spend=(A_USDC, '12000'),
+            receive=(A_USD, '12000'),
+        ),
+        *liquidation_events,
+    ]
+    scenario = ParityScenario(
+        id=f'compound_v3_liquidation[surplus={with_surplus},extra={debt_extra_data is not None}]',
+        events=events,
+        prices={
+            (A_WETH, ts(10)): Price(FVal('2000')),
+            (A_WETH, ts(20)): Price(FVal('2000')),
+            (A_WETH, ts(50)): Price(FVal('1500')),
+            (A_USDC, ts(30)): Price(ONE),
+            (A_USDC, ts(40)): Price(ONE),
+            (A_USDC, ts(50)): Price(ONE),
+            (c_usdc_v3, ts(50)): Price(ONE),
+        },
+        use_default_rules=True,
+        run_balance_pass=True,
+    )
+    diff = run_parity_scenario(database, scenario)
+    diff.assert_parity(expected_taxable=expected_taxable, expected_free=ZERO)
+    assert DataIssuesManager(database).list_issues() == []
+
+
+def test_compound_v3_ordinary_repay_pnl_parity(database: DBHandler) -> None:
+    """An ordinary wallet-funded Compound v3 repayment consumes the wallet USDC lot with zero
+    realized PnL under the default non-taxable PAYBACK_DEBT rule."""
+    events: list[HistoryBaseEntry] = [
+        evm_event(
+            at=10,
+            amount='500',
+            asset=A_USDC,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.GENERATE_DEBT,
+            counterparty=CPT_COMPOUND_V3,
+            notes='Borrow 500 USDC from Compound v3',
+        ),
+        evm_event(
+            at=20,
+            amount='500',
+            asset=A_USDC,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+            counterparty=CPT_COMPOUND_V3,
+            notes='Repay 500 USDC on Compound v3',
+        ),
+    ]
+    scenario = ParityScenario(
+        id='compound_v3_ordinary_repay',
+        events=events,
+        default_prices={A_USDC: Price(ONE)},
+        use_default_rules=True,
+        run_balance_pass=True,
+    )
+    diff = run_parity_scenario(database, scenario)
+    diff.assert_parity(
+        expected_taxable=ZERO,
+        expected_free=ZERO,
+        check_remaining_lots=False,
+        remaining_lots_reason=(
+            'Legacy skips spend_asset when count_cost_basis_pnl=False on SPEND/PAYBACK_DEBT, '
+            'whereas new cost_basis always consumes wallet lots for outgoing spends'
+        ),
+    )
+    assert diff.remaining_lots[A_USDC.identifier].new_qty == ZERO
+    assert diff.remaining_lots[A_USDC.identifier].new_basis == ZERO
+    assert DataIssuesManager(database).list_issues() == []
+
+
+def test_liquidation_debt_settlement_ignored_under_taxable_repay_rule(database: DBHandler) -> None:
+    """Compound v3 protocol-settled liquidation debt (SPEND/PAYBACK_DEBT with
+    extra_data={'is_liquidation': True}) is ignored in both legacy and new pipelines even if
+    SPEND/PAYBACK_DEBT has a custom taxable/cost-basis rule."""
+    events: list[HistoryBaseEntry] = [
+        evm_event(
+            at=10,
+            amount='500',
+            asset=A_USDC,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.GENERATE_DEBT,
+            counterparty=CPT_COMPOUND_V3,
+            notes='Borrow 500 USDC from Compound v3',
+        ),
+        evm_event(
+            at=20,
+            amount='500',
+            asset=A_USDC,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            notes='Spend borrowed 500 USDC',
+        ),
+        evm_event(
+            at=30,
+            amount='500',
+            asset=A_USDC,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+            counterparty=CPT_COMPOUND_V3,
+            notes='Repay 500 USDC in a Compound v3 liquidation',
+            extra_data={'is_liquidation': True},
+        ),
+    ]
+    scenario = ParityScenario(
+        id='liquidation_debt_settlement_ignored_under_taxable_repay_rule',
+        events=events,
+        default_prices={A_USDC: Price(ONE)},
+        rules=[
+            RuleSpec(
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+                counterparty=CPT_COMPOUND_V3,
+                taxable=True,
+                count_cost_basis_pnl=True,
+                count_entire_amount_spend=False,
+            ),
+        ],
+        use_default_rules=True,
+        run_balance_pass=True,
+    )
+    diff = run_parity_scenario(database, scenario)
+    diff.assert_parity(expected_taxable=FVal('-500'), expected_free=ZERO)
+    assert DataIssuesManager(database).list_issues() == []

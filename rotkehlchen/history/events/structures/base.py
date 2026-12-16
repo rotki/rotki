@@ -8,6 +8,7 @@ from rotkehlchen.accounting.constants import DEFAULT, EVENT_CATEGORY_MAPPINGS, E
 from rotkehlchen.accounting.mixins.event import AccountingEventMixin, AccountingEventType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
+from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.constants.assets import A_ETH2
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.serialization import DeserializationError
@@ -125,6 +126,40 @@ def get_event_direction(
                     return EventDirection.OUT
 
     return direction
+
+
+def is_protocol_liquidation_debt_settlement(event: HistoryBaseEntry) -> bool:
+    """Return True for Compound v3 protocol-settled liquidation debt rows.
+
+    Compound v3 has no ERC-20 debt token; ``AbsorbDebt`` synthesizes a base-token
+    ``SPEND/PAYBACK_DEBT`` event tagged with ``extra_data={'is_liquidation': True}`` even though
+    the protocol settles the debt from seized collateral rather than transferring the base token
+    out of the borrower's wallet. Legacy Compound v3 liquidation rows decoded before
+    ``extra_data`` was populated are matched via their notes suffix.
+
+    Aave v1/v2/v3 also tag liquidation ``SPEND/PAYBACK_DEBT`` events with
+    ``extra_data={'is_liquidation': True}``, but those mutate real on-chain ERC-20 outflows of
+    wallet-held aTokens or debt tokens and must continue updating wallet balances and lots.
+    """
+    if (
+        event.event_type != HistoryEventType.SPEND or
+        event.event_subtype != HistoryEventSubType.PAYBACK_DEBT
+    ):
+        return False
+
+    is_legacy_compound_v3_note = (
+        event.notes is not None and
+        event.notes.endswith('in a Compound v3 liquidation')
+    )
+    if hasattr(event, 'counterparty'):
+        return (
+            event.counterparty == CPT_COMPOUND_V3 and (
+                (event.extra_data or {}).get('is_liquidation') is True or
+                is_legacy_compound_v3_note
+            )
+        )
+
+    return is_legacy_compound_v3_note
 
 
 HISTORY_EVENT_DB_TUPLE_WRITE = tuple[

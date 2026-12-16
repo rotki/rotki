@@ -390,10 +390,17 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
             compound_token: EvmToken,
             borrower: ChecksumEvmAddress,
     ) -> EvmDecodingOutput:
-        """Decode the debt repayment of a liquidated borrower. basePaidOut is the difference
+        """Decode the debt settlement of a liquidated borrower. basePaidOut is the difference
         between the base balance after and before the absorb. If the seized collateral is worth
         more than the debt, the surplus is minted as compound tokens to the borrower right after
-        the AbsorbDebt log, so the repaid debt is basePaidOut minus that surplus."""
+        the AbsorbDebt log, so the settled debt is basePaidOut minus that surplus.
+
+        Because the protocol settles the debt from seized collateral rather than transferring the
+        base token out of the borrower's wallet, this event is tagged with
+        ``extra_data={'is_liquidation': True}`` (following the liquidation flag convention used
+        by Aave v1/v2/v3) so Compound v3 balance tracking and accounting ignore it as a wallet
+        outflow.
+        """
         if (underlying_token := self._get_compound_underlying_token(compound_token)) is None:
             log.error(
                 'At compound v3 liquidation decoding of tx %s the underlying token of %s '
@@ -416,7 +423,7 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
                 break
 
         amount = asset_normalized_value(
-            amount=int.from_bytes(context.tx_log.data[:32]) - surplus_raw,
+            amount=max(int.from_bytes(context.tx_log.data[:32]) - surplus_raw, 0),
             asset=underlying_token,
         )
         context.decoded_events.append(self.base.make_event_next_index(
@@ -430,6 +437,7 @@ class Compoundv3CommonDecoder(EvmDecoderInterface):
             counterparty=CPT_COMPOUND_V3,
             notes=f'Repay {amount} {underlying_token.symbol} in a Compound v3 liquidation',
             address=compound_token.evm_address,
+            extra_data={'is_liquidation': True},
         ))
         if surplus_raw == 0:
             return DEFAULT_EVM_DECODING_OUTPUT

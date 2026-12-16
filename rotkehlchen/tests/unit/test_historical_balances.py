@@ -15,9 +15,10 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import CPT_EIGENLAY
 from rotkehlchen.chain.ethereum.modules.lido_csm.constants import CPT_LIDO_CSM
 from rotkehlchen.chain.ethereum.modules.liquity.constants import CPT_LIQUITY
 from rotkehlchen.chain.ethereum.modules.oneinch.constants import CPT_ONEINCH_V5
-from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V1, CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.aura_finance.constants import CPT_AURA_FINANCE
 from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V2
+from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.cowswap.constants import CPT_COWSWAP
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.hop.constants import CPT_HOP
@@ -57,7 +58,10 @@ from rotkehlchen.history.data_issues.bucket_state import (
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
-from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.base import (
+    HistoryEvent,
+    is_protocol_liquidation_debt_settlement,
+)
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import (
@@ -79,6 +83,7 @@ from rotkehlchen.tasks.events import match_asset_movements
 from rotkehlchen.tasks.historical_balances import (
     HYPERCORE_BUCKET_PROTOCOL,
     Bucket,
+    BucketEffectRule,
     _get_rebasing_reconciliation_points,
     process_historical_balances,
     retry_rebasing_token_issue,
@@ -4729,3 +4734,268 @@ def test_reprocess_resolves_negative_balance_issue_when_no_events_remain_at_from
         for issue in issues_manager.list_issues()
     }
     assert issues_after_full[earlier_spend_id].state == IssueState.RESOLVED
+
+
+@pytest.mark.parametrize(
+    ('debt_extra_data', 'notes'),
+    [
+        ({'is_liquidation': True}, 'Repay 66336.36794 USDC in a Compound v3 liquidation'),
+        ({'is_liquidation': True}, 'Custom edited liquidation note'),
+        (None, 'Repay 66336.36794 USDC in a Compound v3 liquidation'),
+    ],
+    ids=['compound_v3_is_liquidation', 'compound_v3_is_liquidation_custom_notes', 'legacy_compound_v3_row'],  # noqa: E501
+)
+def test_compound_v3_liquidation_debt_settlement_preserves_wallet_balance_continuity(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+        debt_extra_data: dict[str, bool] | None,
+        notes: str,
+) -> None:
+    """Compound v3 protocol-settled liquidation debt (SPEND/PAYBACK_DEBT with
+    extra_data={'is_liquidation': True} or legacy Compound v3 liquidation rows) must not debit
+    wallet USDC or halt subsequent USDC metrics, while ordinary wallet repayments continue to
+    debit the wallet."""
+    comet = string_to_evm_address('0xc3d688B66703497DAA19211EEdff47f25384cdc3')
+    liquidation_debt = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=2,
+        timestamp=TimestampMS(5_000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+        asset=A_USDC,
+        amount=FVal('66336.36794'),
+        location_label=TEST_ADDR1,
+        counterparty=CPT_COMPOUND_V3,
+        address=comet,
+        notes=notes,
+        extra_data=debt_extra_data,
+    )
+    assert Bucket.effects_with_rule(liquidation_debt) == (
+        BucketEffectRule.IGNORED_PROTOCOL_DEBT_SETTLEMENT,
+        [],
+    )
+    assert HistoricalBalancesManager._update_balances(
+        event=liquidation_debt,
+        current_balances={},
+        dust_threshold=ZERO,
+    ) is None
+
+    ordinary_repay = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=TimestampMS(8_000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+        asset=A_USDC,
+        amount=FVal('100'),
+        location_label=TEST_ADDR1,
+        counterparty=CPT_COMPOUND_V3,
+        address=comet,
+        notes='Repay 100 USDC on Compound v3',
+    )
+    assert Bucket.effects_with_rule(ordinary_repay) == (
+        BucketEffectRule.WALLET,
+        [(Bucket(
+            location=LOCATION_ETHEREUM,
+            location_label=TEST_ADDR1,
+            protocol=None,
+            asset=A_USDC.identifier,
+        ), EventDirection.OUT)],
+    )
+
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_WETH,
+                    amount=FVal('50'),
+                    location_label=TEST_ADDR1,
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                    asset=A_WETH,
+                    amount=FVal('50'),
+                    location_label=TEST_ADDR1,
+                    counterparty=CPT_COMPOUND_V3,
+                    address=comet,
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(3_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.GENERATE_DEBT,
+                    asset=A_USDC,
+                    amount=FVal('66336.36794'),
+                    location_label=TEST_ADDR1,
+                    counterparty=CPT_COMPOUND_V3,
+                    address=comet,
+                ),
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(4_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_USDC,
+                    amount=FVal('66336.36794'),
+                    location_label=TEST_ADDR1,
+                ),
+                EvmEvent(
+                    tx_ref=liquidation_debt.tx_ref,
+                    sequence_index=1,
+                    timestamp=TimestampMS(5_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.LOSS,
+                    event_subtype=HistoryEventSubType.LIQUIDATE,
+                    asset=A_WETH,
+                    amount=FVal('50'),
+                    location_label=TEST_ADDR1,
+                    counterparty=CPT_COMPOUND_V3,
+                    address=comet,
+                    notes='Lost 50 WETH in a Compound v3 forced liquidation',
+                ),
+                liquidation_debt,
+                EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(6_000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_USDC,
+                    amount=FVal('500'),
+                    location_label=TEST_ADDR1,
+                ),
+                ordinary_repay,
+            ],
+        )
+
+    assert process_historical_balances(database, messages_aggregator) is True
+    with database.conn.read_ctx() as cursor:
+        usdc_metrics = cursor.execute(
+            'SELECT timestamp, protocol, metric_value FROM event_metrics '
+            'WHERE asset = ? ORDER BY timestamp, sequence_index',
+            (A_USDC.identifier,),
+        ).fetchall()
+        weth_protocol_metrics = cursor.execute(
+            'SELECT timestamp, metric_value FROM event_metrics '
+            'WHERE asset = ? AND protocol = ? ORDER BY timestamp',
+            (A_WETH.identifier, CPT_COMPOUND_V3),
+        ).fetchall()
+
+    assert usdc_metrics == [
+        (3_000, None, '66336.36794'),
+        (4_000, None, '0'),
+        (6_000, None, '500'),
+        (8_000, None, '400'),
+    ]
+    assert weth_protocol_metrics == [(2_000, '50'), (5_000, '0')]
+    assert DataIssuesManager(database).list_issues() == []
+
+
+@pytest.mark.parametrize(
+    ('counterparty', 'asset_id', 'amount', 'notes'),
+    [
+        (
+            CPT_AAVE_V1,
+            'eip155:1/erc20:0xA64BD6C70Cb9051F6A9ba1F163Fdc07E0DfB5F84',
+            '38.160293005291481434',
+            'Payback 38.160293005291481434 aLINK for an aave-v1 position',
+        ),
+        (
+            CPT_AAVE_V2,
+            'eip155:1/erc20:0xF63B34710400CAd3e044cFfDcAb00a0f32E33eCf',
+            '0.910875161581518408',
+            'Payback 0.910875161581518408 variableDebtWETH for an AAVE v2 position',
+        ),
+        (
+            CPT_AAVE_V3,
+            'eip155:1/erc20:0x72E95b8931767C79bA4EeE721354d6E99a61D004',
+            '100',
+            'Payback 100 variableDebtEthUSDC for an AAVE v3 position',
+        ),
+    ],
+    ids=['aave_v1_alink', 'aave_v2_variable_debt_weth', 'aave_v3_variable_debt_usdc'],
+)
+def test_aave_liquidation_payback_debt_still_debits_wallet_bucket(
+        counterparty: str,
+        asset_id: str,
+        amount: str,
+        notes: str,
+) -> None:
+    """Aave v1/v2/v3 liquidation SPEND/PAYBACK_DEBT events mutate real on-chain ERC-20 outflows
+    of wallet-held aTokens or debt tokens, so extra_data={'is_liquidation': True} must keep
+    routing them to BucketEffectRule.WALLET and debiting wallet balances."""
+    asset = Asset(asset_id)
+    spend_amount = FVal(amount)
+    evm_liquidation = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=1,
+        timestamp=TimestampMS(5_000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+        asset=asset,
+        amount=spend_amount,
+        location_label=TEST_ADDR1,
+        counterparty=counterparty,
+        notes=notes,
+        extra_data={'is_liquidation': True},
+    )
+    assert is_protocol_liquidation_debt_settlement(evm_liquidation) is False
+    assert Bucket.effects_with_rule(evm_liquidation) == (
+        BucketEffectRule.WALLET,
+        [(Bucket(
+            location=LOCATION_ETHEREUM,
+            location_label=TEST_ADDR1,
+            protocol=None,
+            asset=asset.identifier,
+        ), EventDirection.OUT)],
+    )
+
+    balances = {asset: spend_amount}
+    assert HistoricalBalancesManager._update_balances(
+        event=evm_liquidation,
+        current_balances=balances,
+        dust_threshold=ZERO,
+    ) is None
+    assert balances == {}
+
+    plain_history_event = HistoryEvent(
+        group_identifier='g-aave-liq',
+        sequence_index=1,
+        timestamp=TimestampMS(5_000),
+        location=LOCATION_ETHEREUM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.PAYBACK_DEBT,
+        asset=asset,
+        amount=spend_amount,
+        location_label=TEST_ADDR1,
+        notes=notes,
+        extra_data={'is_liquidation': True},
+    )
+    assert is_protocol_liquidation_debt_settlement(plain_history_event) is False
+    plain_balances = {asset: spend_amount}
+    assert HistoricalBalancesManager._update_balances(
+        event=plain_history_event,
+        current_balances=plain_balances,
+        dust_threshold=ZERO,
+    ) is None
+    assert plain_balances == {}
