@@ -1,6 +1,5 @@
 import type { TablePaginationData } from '@rotki/ui-library';
 import type { Collection } from '@/modules/core/common/collection';
-import type { FieldDef } from '@/modules/core/table/pill/core/types';
 import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
 import type { DataIssue, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
 import { startPromise } from '@shared/utils';
@@ -17,7 +16,7 @@ import { useDataIssues } from '@/modules/history/data-issues/use-data-issues';
 import { useDataIssuesAutoReload, useDataIssuesReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import { type DetectionResult, useDataIssuesDetection } from '@/modules/history/data-issues/use-data-issues-detection';
 import { type DataIssuesProcessingSnapshot, useDataIssuesHealth } from '@/modules/history/data-issues/use-data-issues-health';
-import { type DataIssuesPnlScope, useDataIssuesPnlScope } from '@/modules/history/data-issues/use-data-issues-pnl-scope';
+import { type DataIssuesPnlScope, hasTerminalIssueFilter, useDataIssuesPnlScope } from '@/modules/history/data-issues/use-data-issues-pnl-scope';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 
 interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsReturn, 'detailBusy' | 'detailFailure'> {
@@ -40,7 +39,7 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   summaryFailed: Ref<boolean>;
   dismissInlinePanels: () => void;
   fetchIssue: (id: number) => Promise<{ issue?: DataIssue; error?: string }>;
-  fields: FieldDef[];
+  fields: ReturnType<typeof useDataIssueFields>;
   /** The table's pill filters, bound two-way to the filter bar. */
   modelFilters: WritableComputedRef<Filters>;
   /** The table's paging, bound two-way to the table. */
@@ -101,7 +100,7 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
   const {
     collection: state,
     error: fetchError,
-    filter: modelFilters,
+    filter,
     isLoading,
     markUserIntent,
     pagination: modelPagination,
@@ -124,6 +123,15 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
       pnlScopeParamSource,
     ],
     urlState: toValue(mainPage) ? { keep: ['issue'], mode: 'route' } : { mode: 'none' },
+  });
+
+  const modelFilters = computed<Filters>({
+    get: () => get(filter),
+    set(next) {
+      if (hasTerminalIssueFilter(next))
+        resetPnlScope();
+      updateFilter(next, 'user');
+    },
   });
 
   const activeStates = computed<string[]>(() => {
@@ -150,23 +158,18 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
   function selectState(issueState: IssueState): void {
     const next = { ...get(modelFilters) };
     delete next.manualOnly;
-    if (get(pnlScope) && !NON_TERMINAL_STATES.includes(issueState))
-      resetPnlScope();
-    updateFilter({ ...next, state: [issueState] }, 'user');
+    set(modelFilters, { ...next, state: [issueState] });
   }
 
   function selectConfirmed(): void {
     const next = { ...get(modelFilters) };
     delete next.state;
-    if (get(pnlScope))
-      resetPnlScope();
-    updateFilter({ ...next, manualOnly: true }, 'user');
+    set(modelFilters, { ...next, manualOnly: true });
   }
 
   function clearFilters(): void {
-    if (get(pnlScope))
-      resetPnlScope();
-    updateFilter({}, 'user');
+    resetPnlScope();
+    set(modelFilters, {});
   }
 
   const { loadedOnce, reloadAll } = useDataIssuesReload(refresh, refreshSummary, refreshHealth);

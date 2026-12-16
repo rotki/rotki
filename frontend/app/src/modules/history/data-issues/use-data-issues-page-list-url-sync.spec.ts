@@ -1,6 +1,6 @@
 import type { DataIssue, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
 import { flushPromises, mount } from '@vue/test-utils';
-import { get } from '@vueuse/shared';
+import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { ok } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -230,6 +230,57 @@ describe('useDataIssuesPageList real URL sync with PnL report scope', () => {
     const payload = lastFetchedPayload();
     expect(payload.state).toStrictEqual([IssueState.RESOLVED]);
     expect(payload.pnlReportScope).toBeUndefined();
+  });
+
+  it.each([
+    { state: [IssueState.RESOLVED] },
+    { state: [IssueState.OPEN, IssueState.DISMISSED] },
+    { manualOnly: true },
+  ])('should clear the open-only scope when the pill bar selects %o', async (filter) => {
+    const { list, router } = await mountPageListWithRealRouter(scopedUrl);
+    fetchDataSpy.mockClear();
+
+    set(list.modelFilters, filter);
+    await flushPromises();
+
+    expect(fetchDataSpy).toHaveBeenCalledOnce();
+    expect(lastFetchedPayload()).toMatchObject(filter);
+    expect(lastFetchedPayload().pnlReportScope).toBeUndefined();
+    expect(get(router.currentRoute).query.pnlReportScope).toBeUndefined();
+  });
+
+  it.each([
+    ['state=resolved', { state: [IssueState.RESOLVED] }],
+    ['manualOnly=true', { manualOnly: 'true' }],
+  ] as const)('should honor %s in a saved link with an incompatible open-only scope', async (query, expected) => {
+    const { list } = await mountPageListWithRealRouter(`${scopedUrl}&${query}`);
+
+    expect(get(list.pnlScope)).toBeUndefined();
+    expect(lastFetchedPayload().pnlReportScope).toBeUndefined();
+    expect(lastFetchedPayload()).toMatchObject(expected);
+  });
+
+  it('should restore the scoped page on Back without replacing Forward history', async () => {
+    const { list, router } = await mountPageListWithRealRouter(`${scopedUrl}&page=2&limit=10`);
+    const scopedPath = get(router.currentRoute).fullPath;
+    expect(lastFetchedPayload().offset).toBe(10);
+
+    list.clearPnlScope();
+    await flushPromises();
+    const clearedPath = get(router.currentRoute).fullPath;
+    expect(lastFetchedPayload().pnlReportScope).toBeUndefined();
+    expect(lastFetchedPayload().offset).toBe(0);
+
+    router.back();
+    await flushPromises();
+    expect(lastFetchedPayload()).toMatchObject({ offset: 10, pnlReportScope: true });
+    expect(get(router.currentRoute).fullPath).toBe(scopedPath);
+
+    router.forward();
+    await flushPromises();
+    expect(get(router.currentRoute).fullPath).toBe(clearedPath);
+    expect(lastFetchedPayload().pnlReportScope).toBeUndefined();
+    expect(lastFetchedPayload().offset).toBe(0);
   });
 
   it('should drop PnL scope and apply manualOnly=true atomically on selectConfirmed', async () => {

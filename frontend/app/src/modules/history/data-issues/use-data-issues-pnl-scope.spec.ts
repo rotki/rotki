@@ -58,6 +58,18 @@ describe('useDataIssuesPnlScope', () => {
     expect(get(scope.pnlScopeRangeLabel)).toBeNull();
   });
 
+  it('should ignore bounds outside the Date range while formatting the remaining valid bound', () => {
+    const { result: scope } = withSetup(() => useDataIssuesPnlScope(true));
+    scope.pnlScopeParamSource.fromQuery?.({
+      pnlFromTimestamp: '0',
+      pnlReportScope: 'true',
+      pnlToTimestamp: '8640000000001',
+    });
+
+    expect(get(scope.pnlScopeRangeLabel)).toBe(formatUtcRangeLabel(0, undefined, 'en'));
+    expect(toValue(scope.pnlScopeParamSource.values)).toStrictEqual({ pnlFromTimestamp: 0, pnlReportScope: true });
+  });
+
   it('should ignore malformed timestamp bounds and clear synchronously on resetPnlScope', () => {
     const { result: scope } = withSetup(() => useDataIssuesPnlScope(true));
     scope.pnlScopeParamSource.fromQuery?.({

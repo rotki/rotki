@@ -1,10 +1,12 @@
 import type { LocationQueryValue } from 'vue-router';
 import type { ParamSource } from '@/modules/core/table/param-sources';
-import type { LocationQuery } from '@/modules/core/table/route';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, shallowRef, toValue } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { firstQueryValue, type LocationQuery } from '@/modules/core/table/route';
+import { IssueState } from '@/modules/history/data-issues/constants';
+import { DataIssuesPnlScopeKeys, type Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
+import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { formatUtcRangeLabel } from '@/modules/history/pnl/pnl-period';
 
 export interface DataIssuesPnlScope {
@@ -23,21 +25,22 @@ interface UseDataIssuesPnlScopeReturn {
   readonly resetPnlScope: () => void;
 }
 
-function firstQueryValue(value: LocationQueryValue | LocationQueryValue[] | undefined): string | undefined {
-  const entry = Array.isArray(value) ? value[0] : value;
-  return typeof entry === 'string' ? entry : undefined;
-}
-
 function parseTimestampSeconds(value: LocationQueryValue | LocationQueryValue[] | undefined): number | undefined {
   const raw = firstQueryValue(value);
-  if (!raw)
+  if (!/^\d+$/.test(raw))
     return undefined;
   const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  return Number.isFinite(new Date(parsed * 1000).getTime()) ? parsed : undefined;
+}
+
+/** The report counts only open issues. An explicit terminal filter takes precedence. */
+export function hasTerminalIssueFilter({ manualOnly, state }: Filters | LocationQuery): boolean {
+  const states = Array.isArray(state) ? state : [state];
+  return isManualOnlyFilter(manualOnly) || states.includes(IssueState.RESOLVED) || states.includes(IssueState.DISMISSED);
 }
 
 function parseScopeFromQuery(query: LocationQuery): DataIssuesPnlScope | undefined {
-  if (firstQueryValue(query[DataIssuesPnlScopeKeys.SCOPE]) !== 'true')
+  if (firstQueryValue(query[DataIssuesPnlScopeKeys.SCOPE]) !== 'true' || hasTerminalIssueFilter(query))
     return undefined;
 
   const fromTimestamp = parseTimestampSeconds(query[DataIssuesPnlScopeKeys.START]);
