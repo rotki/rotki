@@ -1,8 +1,10 @@
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.solana.decoding.constants import (
     NATIVE_TRANSFER_DISCRIMINATOR,
@@ -18,22 +20,32 @@ from rotkehlchen.chain.solana.decoding.constants import (
 )
 from rotkehlchen.chain.solana.decoding.decoder import SolanaTransactionDecoder
 from rotkehlchen.chain.solana.decoding.tools import SolanaDecoderTools
+from rotkehlchen.chain.solana.modules.okx.constants import CPT_OKX
 from rotkehlchen.chain.solana.transactions import SolanaTransactions
 from rotkehlchen.chain.solana.types import SolanaInstruction, SolanaTransaction
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_WSOL
 from rotkehlchen.db.cache import DBCacheDynamic
+from rotkehlchen.db.constants import TX_DECODED
+from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery, HistoryEventFilterQuery
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.solanatx import DBSolanaTx
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.solana_event import SolanaEvent
+from rotkehlchen.history.events.structures.solana_swap import SolanaSwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.serialization.deserialize import (
     deserialize_solana_pubkey,
     deserialize_tx_signature,
 )
+from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.utils.constants import A_SOL
 from rotkehlchen.tests.utils.solana import get_decoded_events_of_solana_tx
 from rotkehlchen.types import SolanaAddress, Timestamp, TimestampMS
+from rotkehlchen.user_messages import MessagesAggregator
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.solana.node_inquirer import SolanaInquirer
@@ -505,11 +517,6 @@ def test_wsol_reconcile_edge_cases(
 
     # Verify chronological sequence_index ordering on tx #3 (RECEIVE_WRAPPED before SPEND) and
     # that all 6 decoded transactions process cleanly in historical balances with zero issues.
-    from rotkehlchen.db.history_events import DBHistoryEvents
-    from rotkehlchen.history.data_issues.manager import DataIssuesManager
-    from rotkehlchen.tasks.historical_balances import process_historical_balances
-    from rotkehlchen.user_messages import MessagesAggregator
-
     tx3_events = decoder._decode_transaction(txs[2])[0]
     assert [e.sequence_index for e in tx3_events] == [0, 1, 2]
     with solana_inquirer.database.user_write() as write_cursor:
@@ -551,14 +558,6 @@ def test_wsol_close_pre_balance_rpc_failure_leaves_tx_pending_and_retries(
     RPC call fails, decoding must propagate the error without marking the tx decoded so a
     subsequent retry succeeds with the real opening balance.
     """
-    from unittest.mock import patch
-
-    from rotkehlchen.db.constants import TX_DECODED
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
-    from rotkehlchen.db.history_events import DBHistoryEvents
-    from rotkehlchen.errors.cause import FailureCause
-    from rotkehlchen.errors.misc import RemoteError
-
     user = solana_accounts[0]
     wsol_ata = SolanaAddress('ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a')
     wsol_mint = SolanaAddress('So11111111111111111111111111111111111111112')
@@ -673,13 +672,6 @@ def test_wsol_pre_funded_init3_without_sync_native_partial_spend_and_close(
     TransferChecked, and closes it back to the owner wraps SOL before the WSOL spends and
     unwraps the leftover WSOL on close with exact net SOL and zero net WSOL.
     """
-    from rotkehlchen.balances.historical import HistoricalBalancesManager
-    from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
-    from rotkehlchen.db.history_events import DBHistoryEvents
-    from rotkehlchen.history.data_issues.manager import DataIssuesManager
-    from rotkehlchen.tasks.historical_balances import process_historical_balances
-    from rotkehlchen.user_messages import MessagesAggregator
-
     signature = deserialize_tx_signature('45zHSBEmuhkobhuNDLaWZyyutwjpneVUpA6y14K8F5eVdndxiQgwBXkJCa5BKVUSjfhqBj1w67poaeTyX74p4LCR')  # noqa: E501
     events = get_decoded_events_of_solana_tx(solana_inquirer=solana_inquirer, signature=signature)
     user = solana_accounts[0]
@@ -850,13 +842,6 @@ def test_wsol_create_account_with_seed_init_without_sync_native(
     amount via TransferChecked, and closes it back to the owner synthesizes the SOL -> WSOL
     wrap pair strictly before the WSOL spend with zero unwrap and exact on-chain SOL delta.
     """
-    from rotkehlchen.balances.historical import HistoricalBalancesManager
-    from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
-    from rotkehlchen.db.history_events import DBHistoryEvents
-    from rotkehlchen.history.data_issues.manager import DataIssuesManager
-    from rotkehlchen.tasks.historical_balances import process_historical_balances
-    from rotkehlchen.user_messages import MessagesAggregator
-
     signature = deserialize_tx_signature('2NtNqLPZxTenxg1ibwhN1xB8C5S1wyQ5wP934Wm4bhkhChDkF2pj4RrdAvQqieBRwgT5vHyjBcj1uatPqBpzfkW9')  # noqa: E501
     events = get_decoded_events_of_solana_tx(solana_inquirer=solana_inquirer, signature=signature)
     user = solana_accounts[0]
@@ -967,9 +952,6 @@ def test_wsol_pre_funded_init3_okx_swap_no_duplicate_wrap(
     InitializeAccount3 (without SyncNative) + CloseAccount is collapsed into native SOL by
     OkxDecoder, so _reconcile_wsol_wrapping must not emit duplicate wrap or unwrap legs.
     """
-    from rotkehlchen.chain.solana.modules.okx.constants import CPT_OKX
-    from rotkehlchen.history.events.structures.solana_swap import SolanaSwapEvent
-
     signature = deserialize_tx_signature('3JjSVqPqP5RLwnZaNsZzGkrcrRJGuBRuL58PTaEc6h2JRif7rmduimBVfuBbQVoZc1KuTexVpySXKCM25GXeZbGJ')  # noqa: E501
     events = get_decoded_events_of_solana_tx(solana_inquirer=solana_inquirer, signature=signature)
     user = solana_accounts[0]
