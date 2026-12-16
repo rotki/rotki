@@ -15,6 +15,8 @@
 # import sys
 # sys.path.insert(0, os.path.abspath('.'))
 
+from sphinxcontrib.httpdomain import HTTP_STATUS_CODES
+
 # -- Project information -----------------------------------------------------
 
 project = 'rotki'
@@ -25,6 +27,12 @@ author = 'The rotki team'
 version = '1.44.3'
 # The full version, including alpha/beta/rc tags
 release = '1.44.3'
+
+
+# -- API status codes --------------------------------------------------------
+
+# The httpdomain extension warns about status codes it does not know
+HTTP_STATUS_CODES[542] = 'Internal DB Error'
 
 
 # -- General configuration ---------------------------------------------------
