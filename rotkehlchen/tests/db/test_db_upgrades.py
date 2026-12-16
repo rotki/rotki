@@ -12,6 +12,12 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
+from rotkehlchen.chain.evm.decoding.constants import (
+    ERC20_OR_ERC721_TRANSFER,
+    ERC1155_POSITION_CONTRACTS,
+    ERC1155_TRANSFER_BATCH,
+    ERC1155_TRANSFER_SINGLE,
+)
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_COW, A_ETH
 from rotkehlchen.constants.misc import (
@@ -97,7 +103,7 @@ from rotkehlchen.types import (
 )
 from rotkehlchen.user_messages import MessagesAggregator
 from rotkehlchen.utils.hexbytes import HexBytes
-from rotkehlchen.utils.misc import ts_now
+from rotkehlchen.utils.misc import address_to_bytes32, ts_now
 
 if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -5719,4 +5725,120 @@ def test_upgrade_db_53_to_54_converts_hyperliquid_perp_trades(user_data_dir, mes
             (f'hyperliquid_core_history_{addr}',),
         ).fetchall()
         assert ranges == [('kraken_trades',)]
+    db.logout()
+
+
+def test_upgrade_db_53_to_54_redecodes_erc1155(
+        user_data_dir: Path,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """The transactions with an ERC1155 transfer from or to a tracked address are decoded again,
+    unless they have customized or matched events. If they had no events, which is when the decoder
+    ignores them, they are also no longer ignored."""
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db_v53 = _init_db_with_target_version(
+        target_version=53,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    position_contracts = [x for entry in ERC1155_POSITION_CONTRACTS.values() for x in entry]
+    single, batch = ERC1155_TRANSFER_SINGLE, ERC1155_TRANSFER_BATCH
+    user, other = make_evm_address(), make_evm_address()
+    no_event = -1
+    transactions = [  # topic, from, to, state of the event, whether it stays decoded
+        (single, other, user, None, False),
+        (batch, user, other, None, False),
+        (single, other, other, None, True),
+        (ERC20_OR_ERC721_TRANSFER, other, user, None, True),
+        (single, other, user, 1, True),  # customized
+        (batch, other, user, 3, True),  # matched
+        (single, other, user, 4, False),  # imported from csv
+        (single, other, user, no_event, False),
+        (single, other, other, no_event, True),
+        *((single, other, user, no_event, True) for _ in position_contracts),
+    ]
+    contracts = [other] * (len(transactions) - len(position_contracts)) + position_contracts
+    ignored_ids = []
+    tx_ids: list[int] = []
+    event_ids: list[int | None] = []
+    with db_v53.conn.write_ctx() as write_cursor:
+        write_cursor.execute('DELETE FROM blockchain_accounts')
+        write_cursor.execute(
+            "INSERT INTO blockchain_accounts(blockchain, account) VALUES ('OPTIMISM', ?)", (user,),
+        )
+        write_cursor.execute("INSERT OR IGNORE INTO assets(identifier) VALUES ('ETH')")
+        same_hash = make_evm_tx_hash()
+        for contract, (topic, from_address, to_address, state, _) in zip(contracts, transactions, strict=True):  # noqa: E501
+            tx_hash = same_hash if len(tx_ids) == 0 else make_evm_tx_hash()
+            write_cursor.execute(
+                'INSERT INTO evm_transactions(tx_hash, chain_id, timestamp, block_number, '
+                'from_address, to_address, value, gas, gas_price, gas_used, input_data, nonce) '
+                "VALUES(?, 10, 1, 1, ?, ?, '0', '1', '1', '1', ?, 0)",
+                (tx_hash, other, other, b''),
+            )
+            tx_ids.append(tx_id := write_cursor.lastrowid)
+            write_cursor.execute('INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, 0)', (tx_id,))  # noqa: E501
+            write_cursor.execute('INSERT INTO evmtx_receipts(tx_id, status, type) VALUES(?, 1, 0)', (tx_id,))  # noqa: E501
+            write_cursor.execute(
+                'INSERT INTO evmtx_receipt_logs(tx_id, log_index, data, address) VALUES(?, 0, ?, ?)',  # noqa: E501
+                (tx_id, b'', contract),
+            )
+            log_id = write_cursor.lastrowid
+            topics = [topic, address_to_bytes32(from_address), address_to_bytes32(to_address)]
+            if topic != ERC20_OR_ERC721_TRANSFER:
+                topics.insert(1, address_to_bytes32(user))  # an operator is not enough
+            write_cursor.executemany(
+                'INSERT INTO evmtx_receipt_log_topics(log, topic, topic_index) VALUES(?, ?, ?)',
+                [(log_id, value, index) for index, value in enumerate(topics)],
+            )
+            ignored_ids.append(f'10{tx_hash!s}')
+            write_cursor.execute('INSERT INTO ignored_actions(identifier) VALUES(?)', (ignored_ids[-1],))  # noqa: E501
+            if state == no_event:
+                event_ids.append(None)
+                continue
+
+            write_cursor.execute(
+                'INSERT INTO history_events(entry_type, group_identifier, sequence_index, '
+                "timestamp, location, asset, amount, type, subtype) VALUES (2, ?, 0, 1, 'g', "
+                "'ETH', '1', 'spend', 'fee')",
+                (f'10{tx_hash!s}',),
+            )
+            event_ids.append(event_id := write_cursor.lastrowid)
+            if state is not None:
+                write_cursor.execute(
+                    'INSERT INTO history_events_mappings(parent_identifier, name, value) '
+                    "VALUES(?, 'state', ?)",
+                    (event_id, state),
+                )
+
+        write_cursor.execute(  # an event of another chain with the same hash is not touched
+            'INSERT INTO history_events(entry_type, group_identifier, sequence_index, '
+            "timestamp, location, asset, amount, type, subtype) VALUES (2, ?, 0, 1, 'f', "
+            "'ETH', '1', 'spend', 'fee')",
+            (f'1{same_hash!s}',),
+        )
+        other_chain_event_id = write_cursor.lastrowid
+
+    db_v53.logout()
+    db = _init_db_with_target_version(
+        target_version=54,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    kept = [entry[4] for entry in transactions]
+    with db.conn.read_ctx() as cursor:
+        decoded_ids = {row[0] for row in cursor.execute('SELECT tx_id FROM evm_tx_mappings WHERE value=0')}  # noqa: E501
+        still_ignored = db.get_ignored_action_ids(cursor)
+        saved_event_ids = {row[0] for row in cursor.execute('SELECT identifier FROM history_events')}  # noqa: E501
+
+    assert [tx_id in decoded_ids for tx_id in tx_ids] == kept
+    assert [event_id in saved_event_ids for event_id in event_ids if event_id is not None] == [
+        is_kept for event_id, is_kept in zip(event_ids, kept, strict=True) if event_id is not None
+    ]
+    assert [identifier in still_ignored for identifier in ignored_ids] == [
+        event_id is not None or is_kept for event_id, is_kept in zip(event_ids, kept, strict=True)
+    ]
+    assert other_chain_event_id in saved_event_ids
     db.logout()
