@@ -1,0 +1,84 @@
+import type { HistoricalBalanceProcessingProgress } from '@/modules/history/balances/use-historical-balance-processing-store';
+import { RuiProgress } from '@rotki/ui-library';
+import { mount, type VueWrapper } from '@vue/test-utils';
+import { describe, expect, it } from 'vitest';
+import HistoricalBalancesWaitingState from '@/modules/statistics/historical-balances/components/HistoricalBalancesWaitingState.vue';
+import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
+import { createRuiPlugin } from '@/plugins/rui';
+
+interface WaitingStateProps {
+  failure?: string;
+  processing?: boolean;
+  processingState?: ProcessingState;
+  progress?: HistoricalBalanceProcessingProgress;
+}
+
+function createWrapper(props: WaitingStateProps = {}): VueWrapper<InstanceType<typeof HistoricalBalancesWaitingState>> {
+  return mount(HistoricalBalancesWaitingState, {
+    global: {
+      plugins: [createRuiPlugin({})],
+      stubs: {
+        NoDataScreen: {
+          template: '<div><slot name="title" /><slot /></div>',
+        },
+      },
+    },
+    props: {
+      failure: props.failure,
+      processing: props.processing ?? false,
+      processingState: props.processingState ?? ProcessingState.IDLE,
+      progress: props.progress,
+    },
+  });
+}
+
+describe('historical balances waiting state', () => {
+  it('should show the waiting message and emit process when the action is clicked', async () => {
+    const wrapper = createWrapper();
+
+    expect(wrapper.find('[data-testid=historical-balances-waiting]').text()).toContain('historical_balances.processing.waiting_title');
+    expect(wrapper.text()).toContain('historical_balances.processing.waiting_message');
+    expect(wrapper.text()).not.toContain('historical_balances.empty');
+    expect(wrapper.find('[data-testid=historical-balances-waiting-progress]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid=historical-balances-process]').trigger('click');
+
+    expect(wrapper.emitted('process')).toHaveLength(1);
+  });
+
+  it('should show indeterminate progress and hide the action while processing without counts', () => {
+    const wrapper = createWrapper({ processing: true, processingState: ProcessingState.RUNNING });
+
+    expect(wrapper.text()).toContain('historical_balances.processing.running_message');
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-waiting-progress]').exists()).toBe(true);
+    expect(wrapper.getComponent(RuiProgress).props('variant')).toBe('indeterminate');
+  });
+
+  it('should show determinate progress and counts while processing reports progress', () => {
+    const wrapper = createWrapper({
+      processing: true,
+      processingState: ProcessingState.RUNNING,
+      progress: { current: 25, total: 100 },
+    });
+
+    const progress = wrapper.getComponent(RuiProgress);
+    expect(progress.props('variant')).toBe('determinate');
+    expect(progress.props('value')).toBe(25);
+    expect(wrapper.get('[data-testid=historical-balances-waiting-progress]').text()).toContain('historical_balances.processing.progress');
+  });
+
+  it('should explain when processing could not start', () => {
+    const wrapper = createWrapper({ processingState: ProcessingState.NOT_STARTED });
+
+    expect(wrapper.get('[data-testid=historical-balances-process-not-started]').text()).toContain('historical_balances.processing.not_started');
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+  });
+
+  it('should display the failure reason when starting processing fails', () => {
+    const wrapper = createWrapper({ failure: 'backend down', processingState: ProcessingState.FAILED });
+
+    expect(wrapper.get('[data-testid=historical-balances-process-failed]').text()).toContain('historical_balances.processing.failed');
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(true);
+  });
+});

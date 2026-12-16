@@ -20,7 +20,12 @@ interface UseHistoricalBalancesAtReturn {
   error: DeepReadonly<Ref<string | undefined>>;
   /** Events exist that the backend has not replayed yet, so the balances may be behind. */
   processingRequired: DeepReadonly<Ref<boolean>>;
+  /** Completed calculation with no holdings on the requested day. */
   empty: ComputedRef<boolean>;
+  /** Unprocessed events exist and no stored balances are available for this day yet. */
+  waitingForProcessing: ComputedRef<boolean>;
+  /** Unprocessed events exist alongside stored balances, making the shown rows provisional. */
+  provisional: ComputedRef<boolean>;
   refresh: () => Promise<void>;
 }
 
@@ -51,7 +56,17 @@ export function useHistoricalBalancesAt(timestamp: MaybeRefOrGetter<number>): Us
   /** Read-only without `readonly()`, whose deep type would make every `BigNumber` in a group unusable. */
   const groups = computed<HistoricalAssetGroup[]>(() => get(loaded));
 
-  const empty = computed<boolean>(() => !get(loading) && !get(error) && get(groups).length === 0);
+  const empty = computed<boolean>(() =>
+    !get(loading) && !get(error) && get(loadedAt) !== undefined && !get(processingRequired) && get(groups).length === 0,
+  );
+
+  const waitingForProcessing = computed<boolean>(() =>
+    !get(error) && get(processingRequired) && get(groups).length === 0,
+  );
+
+  const provisional = computed<boolean>(() =>
+    !get(error) && get(processingRequired) && get(groups).length > 0,
+  );
 
   async function refresh(): Promise<void> {
     const request = ++latestRequest;
@@ -92,6 +107,8 @@ export function useHistoricalBalancesAt(timestamp: MaybeRefOrGetter<number>): Us
     loadedAt: readonly(loadedAt),
     loading: readonly(loading),
     processingRequired: readonly(processingRequired),
+    provisional,
     refresh,
+    waitingForProcessing,
   };
 }

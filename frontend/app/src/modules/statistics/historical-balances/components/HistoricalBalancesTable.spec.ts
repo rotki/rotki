@@ -26,7 +26,11 @@ const collectionLookup = {
   mainAssetOf: (): string => 'USDC-mainnet',
 };
 
-function createWrapper(assets: HistoricalAssetRow[], mode: HistoricalBalancesMode = HistoricalBalancesMode.FLAT): VueWrapper<InstanceType<typeof HistoricalBalancesTable>> {
+function createWrapper(
+  assets: HistoricalAssetRow[],
+  mode: HistoricalBalancesMode = HistoricalBalancesMode.FLAT,
+  options: { filtered?: boolean; processingRequired?: boolean } = {},
+): VueWrapper<InstanceType<typeof HistoricalBalancesTable>> {
   const rows = toViewRows(assets, mode, collectionLookup);
   return mount(HistoricalBalancesTable, {
     global: {
@@ -38,7 +42,11 @@ function createWrapper(assets: HistoricalAssetRow[], mode: HistoricalBalancesMod
         ValueDisplay: true,
       },
     },
-    props: { rows },
+    props: {
+      filtered: options.filtered,
+      processingRequired: options.processingRequired,
+      rows,
+    },
   });
 }
 
@@ -106,12 +114,43 @@ describe('historical balances table', () => {
     expect(wrapper.find('[data-testid=historical-balances-partial]').exists()).toBe(true);
   });
 
-  it('should say nothing matched when a filter emptied the table', () => {
-    const wrapper = mount(HistoricalBalancesTable, {
-      global: { plugins: [createPinia(), createRuiPlugin({})] },
-      props: { filtered: true, rows: [] },
-    });
+  it('should say there were no balances on a processed empty day', () => {
+    const wrapper = createWrapper([]);
 
-    expect(wrapper.text()).toContain('historical_balances.empty_filtered');
+    expect(wrapper.get('tbody').text()).toBe('historical_balances.empty');
+    expect(wrapper.find('[data-testid=historical-balances-table-provisional]').exists()).toBe(false);
+  });
+
+  it('should not claim there were no balances when events are still unprocessed', () => {
+    const wrapper = createWrapper([], HistoricalBalancesMode.FLAT, { processingRequired: true });
+
+    expect(wrapper.get('tbody').text()).toBe('historical_balances.empty_unprocessed');
+    expect(wrapper.find('[data-testid=historical-balances-table-provisional]').exists()).toBe(false);
+  });
+
+  it('should label existing rows as provisional while processing is required', () => {
+    const wrapper = createWrapper([row('ETH', '1', '2000')], HistoricalBalancesMode.FLAT, { processingRequired: true });
+
+    expect(wrapper.get('[data-testid=historical-balances-table-provisional]').text()).toContain('historical_balances.provisional.table_notice');
+    expect(assetOrder(wrapper)).toEqual(['ETH']);
+  });
+
+  it('should not show the provisional notice when processing is complete', () => {
+    const wrapper = createWrapper([row('ETH', '1', '2000')], HistoricalBalancesMode.FLAT, { processingRequired: false });
+
+    expect(wrapper.find('[data-testid=historical-balances-table-provisional]').exists()).toBe(false);
+  });
+
+  it('should say nothing matched when a filter emptied the table', () => {
+    const wrapper = createWrapper([], HistoricalBalancesMode.FLAT, { filtered: true });
+
+    expect(wrapper.get('tbody').text()).toBe('historical_balances.empty_filtered');
+  });
+
+  it('should still say nothing matched when a filter empties a table with unprocessed events', () => {
+    const wrapper = createWrapper([], HistoricalBalancesMode.FLAT, { filtered: true, processingRequired: true });
+
+    expect(wrapper.get('tbody').text()).toBe('historical_balances.empty_filtered');
+    expect(wrapper.find('[data-testid=historical-balances-table-provisional]').exists()).toBe(false);
   });
 });

@@ -4983,6 +4983,7 @@
     },
     "empty": "No balances on this day.",
     "empty_filtered": "No balances on this day match the filters.",
+    "empty_unprocessed": "Balances for this day are not available until history events are processed.",
     "error": "Could not load the balances: {message}",
     "export": {
       "action": "Export CSV",
@@ -5016,8 +5017,16 @@
       "done_empty": "Your history events are processed, and there were no balances on this day.",
       "empty_message": "If you expected balances on this day, your history events may not have been processed yet.",
       "failed": "Could not start processing: {message}",
-      "message": "Some history events have not been processed yet, so these balances may be out of date.",
-      "not_started": "Processing can't start while a profit and loss report is being generated. Try again once the report finishes."
+      "message": "These balances are provisional because some history events have not been processed yet.",
+      "not_started": "Processing can't start while a profit and loss report is being generated. Try again once the report finishes.",
+      "progress": "{current} of {total} events processed",
+      "running_message": "History events are being processed. Balances for this day will appear here once processing finishes.",
+      "waiting_message": "Your history events have not been processed yet, so balances for this day cannot be shown yet.",
+      "waiting_title": "Waiting for history processing"
+    },
+    "provisional": {
+      "badge": "Provisional",
+      "table_notice": "Provisional balances — amounts may change once history processing finishes."
     },
     "table": {
       "locations": "Locations"
