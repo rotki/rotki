@@ -16,6 +16,7 @@ import { type MessageKey, msg } from '@/message-key';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
 import { onePage } from '@/modules/core/table/pagination-filter-utils';
 import TableFrame from '@/modules/core/table/TableFrame.vue';
+import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
 import { type PnlAppliedRule, type PnlCostBasisSettings, PnlRuleScope } from '@/modules/history/pnl/types';
 import AccountingSettingsDisplay, { type DisplayableAccountingSettings } from '@/modules/reports/AccountingSettingsDisplay.vue';
 import AccountingRuleEventCell from '@/modules/settings/accounting/rule/AccountingRuleEventCell.vue';
@@ -24,6 +25,7 @@ import CounterpartyDisplay from '@/modules/shell/components/display/Counterparty
 
 const {
   appliedRules,
+  disabled = false,
   hasRealizedEvents = true,
   periodKey,
   profitCurrency,
@@ -33,6 +35,7 @@ const {
 } = defineProps<{
   settings: PnlCostBasisSettings;
   appliedRules: PnlAppliedRule[];
+  disabled?: boolean;
   hasRealizedEvents?: boolean;
   periodKey: string;
   rulesAttributionComplete: boolean;
@@ -163,17 +166,14 @@ watch(
       data-testid="pnl-calculation-settings"
     >
       <template #header-action>
-        <RouterLink
+        <PnlActionLink
           :to="{ name: '/settings/accounting/' }"
-          class="inline-flex items-center gap-1 text-sm font-medium text-rui-primary hover:underline whitespace-nowrap"
+          :disabled="disabled"
+          size="sm"
           data-testid="pnl-edit-rules-settings-link"
         >
           {{ t('history.pnl.rules.edit_rules_and_settings') }}
-          <RuiIcon
-            name="lu-arrow-up-right"
-            size="16"
-          />
-        </RouterLink>
+        </PnlActionLink>
       </template>
     </AccountingSettingsDisplay>
 

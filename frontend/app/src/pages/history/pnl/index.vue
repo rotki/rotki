@@ -6,8 +6,8 @@ import { useI18n } from 'vue-i18n';
 import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
 import { NoteLocation } from '@/modules/core/common/notes';
-import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import PnlBreakdownSection from '@/modules/history/pnl/components/PnlBreakdownSection.vue';
+import PnlEmptyState from '@/modules/history/pnl/components/PnlEmptyState.vue';
 import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vue';
 import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue';
 import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
@@ -39,7 +39,9 @@ const { t } = useI18n({ useScope: 'global' });
 const {
   customRangeError,
   error,
+  hasProcessedSinceLoad,
   isInvalidCustomRange,
+  isSnapshotUpdating,
   loadedFilter,
   loading,
   modelCustomEnd,
@@ -71,7 +73,7 @@ const isEmptyPeriod = computed<boolean>(() => {
 
 const isStaleEmptyPeriod = computed<boolean>(() => {
   const current = get(summary);
-  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0;
+  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0 && !get(isProcessing) && !get(hasProcessedSinceLoad);
 });
 
 const showReportSections = computed<boolean>(() => {
@@ -83,12 +85,6 @@ const loadedPeriodKey = computed<string>(() => {
   const filter = get(loadedFilter);
   return `${filter?.fromTimestamp ?? ''}:${filter?.toTimestamp ?? ''}`;
 });
-
-const emptyEventsRoute = computed<ReturnType<typeof buildCostBasisEventsRoute>>(() =>
-  buildCostBasisEventsRoute({
-    fromTimestamp: get(loadedFilter)?.fromTimestamp,
-    toTimestamp: get(loadedFilter)?.toTimestamp,
-  }));
 
 const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props']['question']>(() => ({
   confirmLabel: t('history.pnl.actions.recalculate'),
@@ -177,12 +173,12 @@ async function confirmRecalculate(): Promise<void> {
       </RuiAlert>
 
       <RuiAlert
-        v-if="error && !isInvalidCustomRange"
-        type="error"
-        data-testid="pnl-report-error"
+        v-else-if="error || (!loading && !summary)"
+        :type="error ? 'error' : 'info'"
+        :data-testid="error ? 'pnl-report-error' : 'pnl-report-interrupted'"
       >
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <span>{{ t('history.pnl.error', { message: error }) }}</span>
+          <span>{{ error ? t('history.pnl.error', { message: error }) : t('history.pnl.interrupted') }}</span>
           <RuiButton
             size="sm"
             variant="outlined"
@@ -210,8 +206,10 @@ async function confirmRecalculate(): Promise<void> {
 
       <div class="relative flex flex-col gap-4">
         <div
-          v-if="loading && summary && !isInvalidCustomRange"
+          v-if="loading && isSnapshotUpdating"
           class="pointer-events-none absolute inset-x-0 -top-2.5 z-10"
+          role="status"
+          :aria-label="t('history.pnl.updating')"
           data-testid="pnl-report-reloading"
         >
           <RuiProgress
@@ -221,77 +219,32 @@ async function confirmRecalculate(): Promise<void> {
         </div>
 
         <PnlHealthAlerts
-          :health="hideReportContent ? undefined : summary?.health"
+          :health="hideReportContent || hasProcessedSinceLoad ? undefined : summary?.health"
           :has-realized-events="!hideReportContent && showReportSections"
           :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
           :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"
           :processing-state="processingState"
           :processing-failure="processingFailure"
-          :from-timestamp="loadedFilter?.fromTimestamp"
-          :to-timestamp="loadedFilter?.toTimestamp"
+          :filter="loadedFilter"
+          :updating="isSnapshotUpdating"
           @process-now="processNow()"
         />
 
         <div
           v-if="summary && !hideReportContent"
           class="flex flex-col gap-4 transition-opacity"
-          :class="{ 'opacity-60 pointer-events-none': loading }"
-          :aria-busy="loading"
+          :class="{ 'opacity-60 pointer-events-none select-none': isSnapshotUpdating }"
+          :aria-busy="isSnapshotUpdating"
+          :inert="isSnapshotUpdating"
           data-testid="pnl-report-content"
         >
-          <div
-            v-if="isEmptyPeriod"
-            class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
-            data-testid="pnl-empty-state"
-          >
-            <RuiIcon
-              name="lu-file-spreadsheet"
-              size="32"
-              class="text-rui-text-secondary"
-            />
-            <h2 class="text-base font-semibold text-rui-text">
-              {{ t('history.pnl.empty.title') }}
-            </h2>
-            <p class="max-w-md text-sm text-rui-text-secondary">
-              {{ t('history.pnl.empty.description') }}
-            </p>
-            <p
-              v-if="summary.unruledEventsCount > 0"
-              class="max-w-md text-sm text-rui-warning"
-              data-testid="pnl-empty-unruled-note"
-            >
-              {{ t('history.pnl.empty.unruled_note', { count: summary.unruledEventsCount }, summary.unruledEventsCount) }}
-            </p>
-            <RouterLink
-              :to="emptyEventsRoute"
-              class="mt-1 inline-flex items-center gap-1 text-sm font-medium text-rui-primary hover:underline"
-              data-testid="pnl-empty-inspect-events"
-            >
-              {{ t('history.pnl.empty.inspect_events') }}
-              <RuiIcon
-                name="lu-arrow-up-right"
-                size="16"
-              />
-            </RouterLink>
-          </div>
-
-          <div
-            v-else-if="isStaleEmptyPeriod"
-            class="flex flex-col items-center justify-center gap-2 rounded-rui-card border border-rui-divider bg-rui-surface px-6 py-12 text-center"
-            data-testid="pnl-stale-empty-state"
-          >
-            <RuiIcon
-              name="lu-refresh-cw"
-              size="32"
-              class="text-rui-text-secondary"
-            />
-            <h2 class="text-base font-semibold text-rui-text">
-              {{ t('history.pnl.empty.stale_title') }}
-            </h2>
-            <p class="max-w-md text-sm text-rui-text-secondary">
-              {{ t('history.pnl.empty.stale_description') }}
-            </p>
-          </div>
+          <PnlEmptyState
+            v-if="isEmptyPeriod || isStaleEmptyPeriod"
+            :stale="isStaleEmptyPeriod"
+            :filter="loadedFilter"
+            :unruled-events-count="summary.unruledEventsCount"
+            :disabled="isSnapshotUpdating"
+          />
 
           <template v-else-if="showReportSections">
             <PnlKpiCards
@@ -313,6 +266,7 @@ async function confirmRecalculate(): Promise<void> {
 
             <PnlBreakdownSection
               :breakdowns="summary.breakdowns"
+              :disabled="isSnapshotUpdating"
               :totals="summary.totals"
               :profit-currency="summary.profitCurrency"
               :from-timestamp="loadedFilter?.fromTimestamp"
@@ -323,6 +277,7 @@ async function confirmRecalculate(): Promise<void> {
           <PnlRulesAndSettingsSection
             :settings="summary.settings"
             :applied-rules="summary.appliedRules"
+            :disabled="isSnapshotUpdating"
             :has-realized-events="showReportSections"
             :rules-attribution-complete="summary.rulesAttributionComplete"
             :unruled-events-count="summary.unruledEventsCount"

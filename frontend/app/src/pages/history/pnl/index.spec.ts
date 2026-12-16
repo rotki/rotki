@@ -5,7 +5,7 @@ import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
-import { computed, defineComponent, h, readonly, type VNodeChild } from 'vue';
+import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } from 'vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
@@ -14,6 +14,7 @@ import PnlReportPage from '@/pages/history/pnl/index.vue';
 const {
   customRangeErrorRef,
   errorRef,
+  hasProcessedSinceLoadRef,
   isInvalidCustomRangeRef,
   loadedFilterRef,
   loadingRef,
@@ -35,6 +36,7 @@ const {
   return {
     customRangeErrorRef: vueRef<CustomRangeError | null>(null),
     errorRef: vueRef<string | undefined>(),
+    hasProcessedSinceLoadRef: vueRef<boolean>(false),
     isInvalidCustomRangeRef: vueRef<boolean>(false),
     loadedFilterRef: vueRef<PnlSummaryFilter | undefined>({ fromTimestamp: 1735689600, toTimestamp: 1767225599 }),
     loadingRef: vueRef<boolean>(false),
@@ -56,7 +58,10 @@ vi.mock('@/modules/history/pnl/use-pnl-report', () => ({
   usePnlReport: (): ReturnType<typeof usePnlReport> => ({
     customRangeError: computed<CustomRangeError | null>(() => get(customRangeErrorRef)),
     error: readonly(errorRef),
+    hasProcessedSinceLoad: computed<boolean>(() => get(hasProcessedSinceLoadRef)),
     isInvalidCustomRange: computed<boolean>(() => get(isInvalidCustomRangeRef)),
+    isSnapshotUpdating: computed<boolean>(() =>
+      get(loadingRef) && Boolean(get(summaryRef)) && !get(errorRef) && !get(isInvalidCustomRangeRef)),
     loadedFilter: computed<PnlSummaryFilter | undefined>(() => get(loadedFilterRef)),
     loading: readonly(loadingRef),
     modelCustomEnd,
@@ -101,13 +106,15 @@ const PnlPeriodBarStub = defineComponent({
     customRangeError: { default: null, type: String },
     method: { default: undefined, type: String },
     profitCurrency: { default: undefined, type: String },
+    year: { default: undefined, type: String },
   },
-  template: '<div data-testid="pnl-period-stub" />',
+  template: '<div data-testid="pnl-period-stub" :data-year="year" />',
 });
 
 const PnlBreakdownSectionStub = defineComponent({
   inheritAttrs: false,
   props: {
+    disabled: { default: false, type: Boolean },
     fromTimestamp: { default: undefined, type: Number },
     totals: { required: true, type: Object },
     toTimestamp: { default: undefined, type: Number },
@@ -119,11 +126,11 @@ const PnlHealthAlertsStub = defineComponent({
   emits: ['process-now'],
   inheritAttrs: false,
   props: {
-    fromTimestamp: { default: undefined, type: Number },
+    filter: { default: undefined, type: Object },
     hasRealizedEvents: { default: true, type: Boolean },
     health: { default: undefined, type: Object },
-    toTimestamp: { default: undefined, type: Number },
     unruledEventsCount: { default: 0, type: Number },
+    updating: { default: false, type: Boolean },
   },
   template: '<button data-testid="pnl-health-stub" @click="$emit(\'process-now\')" />',
 });
@@ -149,6 +156,7 @@ const PnlKpiCardsStub = defineComponent({
 const PnlRulesAndSettingsSectionStub = defineComponent({
   inheritAttrs: false,
   props: {
+    disabled: { default: false, type: Boolean },
     hasRealizedEvents: { default: true, type: Boolean },
     periodKey: { required: true, type: String },
     rulesAttributionComplete: { required: true, type: Boolean },
@@ -197,6 +205,7 @@ describe('history pnl report page', () => {
   beforeEach(() => {
     set(customRangeErrorRef, null);
     set(errorRef, undefined);
+    set(hasProcessedSinceLoadRef, false);
     set(isInvalidCustomRangeRef, false);
     set(loadedFilterRef, { fromTimestamp: 1735689600, toTimestamp: 1767225599 });
     set(loadingRef, false);
@@ -237,9 +246,8 @@ describe('history pnl report page', () => {
       toTimestamp: 1767225599,
     });
     expect(wrapper.getComponent(PnlHealthAlertsStub).props()).toMatchObject({
-      fromTimestamp: 1735689600,
+      filter: { fromTimestamp: 1735689600, toTimestamp: 1767225599 },
       hasRealizedEvents: true,
-      toTimestamp: 1767225599,
       unruledEventsCount: 3,
     });
     expect(wrapper.get('[data-testid="pnl-rules-stub"]').attributes('data-attribution-complete')).toBe('false');
@@ -359,6 +367,7 @@ describe('history pnl report page', () => {
       customRangeError: CustomRangeError.INVERTED,
       method: undefined,
       profitCurrency: undefined,
+      year: '2025',
     });
   });
 
@@ -374,11 +383,32 @@ describe('history pnl report page', () => {
     const reloading = mountPage();
     const reloadingBar = reloading.get('[data-testid="pnl-report-reloading"]');
     expect(reloadingBar.classes()).toContain('absolute');
+    expect(reloadingBar.attributes('role')).toBe('status');
+    expect(reloadingBar.attributes('aria-label')).toBe('history.pnl.updating');
     expect(reloading.find('[data-testid="pnl-report-loading"]').exists()).toBe(false);
-    expect(reloading.get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('true');
+    expect(reloading.getComponent(PnlHealthAlertsStub).props('updating')).toBe(true);
+    expect(reloading.getComponent(PnlBreakdownSectionStub).props('disabled')).toBe(true);
+    expect(reloading.getComponent(PnlRulesAndSettingsSectionStub).props('disabled')).toBe(true);
+    const reloadingContent = reloading.get('[data-testid="pnl-report-content"]');
+    expect(reloadingContent.attributes('aria-busy')).toBe('true');
+    expect(reloadingContent.attributes('inert')).toBeDefined();
 
+    set(summaryRef, makePnlSummary({ totals: makePnlTotals({ numEvents: 0 }) }));
+    const reloadingEmpty = mountPage();
+    const disabledInspectLink = reloadingEmpty.get('[data-testid="pnl-empty-inspect-events"]');
+    expect(disabledInspectLink.attributes('role')).toBe('link');
+    expect(disabledInspectLink.attributes('aria-disabled')).toBe('true');
+    expect(disabledInspectLink.attributes('href')).toBeUndefined();
+    expect(disabledInspectLink.attributes('tabindex')).toBeUndefined();
+
+    set(summaryRef, makePnlSummary());
     set(loadingRef, false);
-    expect(mountPage().get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('false');
+    const idlePage = mountPage();
+    expect(idlePage.get('[data-testid="pnl-report-content"]').attributes('aria-busy')).toBe('false');
+    expect(idlePage.get('[data-testid="pnl-report-content"]').attributes('inert')).toBeUndefined();
+    expect(idlePage.getComponent(PnlHealthAlertsStub).props('updating')).toBe(false);
+    expect(idlePage.getComponent(PnlBreakdownSectionStub).props('disabled')).toBe(false);
+    expect(idlePage.getComponent(PnlRulesAndSettingsSectionStub).props('disabled')).toBe(false);
 
     set(errorRef, 'Period query failed');
     const reloadError = mountPage();
@@ -398,5 +428,103 @@ describe('history pnl report page', () => {
     const initialError = mountPage();
     expect(initialError.get('[data-testid="pnl-report-error"]').text()).toContain('Backend offline');
     expect(initialError.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
+  });
+
+  it('should offer an inline retry when an interrupted load leaves no report', async () => {
+    set(summaryRef, undefined);
+    const wrapper = mountPage();
+    expect(wrapper.get('[data-testid="pnl-report-interrupted"]').text()).toContain('history.pnl.interrupted');
+    await wrapper.get('[data-testid="pnl-report-retry"]').trigger('click');
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    set(loadingRef, true);
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-report-interrupted"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-report-loading"]').exists()).toBe(true);
+  });
+
+  it('should show one progress state while running on a stale empty period and handle populated, genuinely empty, and failed outcomes', async () => {
+    const staleEmpty2023 = makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: Date.UTC(2023, 0, 1) },
+      totals: makePnlTotals({ numEvents: 0 }),
+    });
+    set(modelYear, '2023');
+    set(loadedFilterRef, { fromTimestamp: 1672531200, toTimestamp: 1704067199 });
+    set(summaryRef, staleEmpty2023);
+    set(processingStateRef, ProcessingState.RUNNING);
+
+    const wrapper = mount(PnlReportPage, { global: { stubs: { ...PAGE_STUBS, PnlHealthAlerts: false } } });
+    expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-process-now"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="pnl-recalculate-button"]').attributes('disabled')).toBeDefined();
+
+    set(processingStateRef, ProcessingState.DONE);
+    set(hasProcessedSinceLoadRef, true);
+    set(loadingRef, true);
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-report-reloading"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+
+    set(loadingRef, false);
+    set(hasProcessedSinceLoadRef, false);
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numEvents: 4 }),
+    }));
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-kpi-stub"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-breakdown-stub"]').exists()).toBe(true);
+
+    // running -> genuinely empty
+    set(processingStateRef, ProcessingState.RUNNING);
+    set(summaryRef, staleEmpty2023);
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+
+    set(processingStateRef, ProcessingState.DONE);
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: {}, total: 0 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numEvents: 0 }),
+    }));
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(true);
+
+    // running -> failed (Process now becomes actionable again)
+    set(processingStateRef, ProcessingState.RUNNING);
+    set(summaryRef, staleEmpty2023);
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-process-now"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+
+    set(processingFailureRef, 'Database locked');
+    set(processingStateRef, ProcessingState.FAILED);
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-period-stub"]').attributes('data-year')).toBe('2023');
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="pnl-process-failed"]').text()).toContain('Database locked');
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(true);
+    const retryProcessButton = wrapper.get('[data-testid="pnl-process-now"]');
+    expect(retryProcessButton.attributes('disabled')).toBeUndefined();
+    await retryProcessButton.trigger('click');
+    expect(processNow).toHaveBeenCalledTimes(1);
   });
 });

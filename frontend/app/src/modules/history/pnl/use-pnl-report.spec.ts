@@ -320,6 +320,44 @@ describe('usePnlReport', () => {
     expect(get(report.loading)).toBe(false);
   });
 
+  it('should discard a different period on external cancellation and retry the selected period', async () => {
+    const report = setup('2023');
+    await flushPromises();
+    expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2023, Quarter.ALL));
+
+    fetchPnlSummary.mockRejectedValueOnce(new RequestCancelledError());
+    set(report.modelYear, '2025');
+    await flushPromises();
+
+    expect(get(report.summary)).toBeUndefined();
+    expect(get(report.loadedFilter)).toBeUndefined();
+    expect(get(report.loading)).toBe(false);
+    expect(get(report.isSnapshotUpdating)).toBe(false);
+    expect(get(report.error)).toBeUndefined();
+
+    await report.refresh();
+    expect(fetchPnlSummary).toHaveBeenLastCalledWith(getQuarterUtcBounds(2025, Quarter.ALL), expect.any(AbortSignal));
+    expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2025, Quarter.ALL));
+  });
+
+  it('should retain a current report on cancellation unless processing has invalidated it', async () => {
+    const report = setup();
+    await flushPromises();
+    const summary = get(report.summary);
+    expect(summary).toBeDefined();
+
+    fetchPnlSummary.mockRejectedValueOnce(new RequestCancelledError());
+    await report.refresh();
+    expect(get(report.summary)).toBe(summary);
+    expect(get(report.isSnapshotUpdating)).toBe(false);
+
+    fetchPnlSummary.mockRejectedValueOnce(new RequestCancelledError());
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    await flushPromises();
+    expect(get(report.summary)).toBeUndefined();
+    expect(get(report.loading)).toBe(false);
+  });
+
   it('should auto-reload on processing, data-issue updates, and currency changes, and delegate reprocessing', async () => {
     const staleSummary = makePnlSummary({
       health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: 1700000000000 },
@@ -343,8 +381,10 @@ describe('usePnlReport', () => {
     expect(triggerCostBasisReprocessing).toHaveBeenCalledTimes(1);
 
     useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    expect(get(report.hasProcessedSinceLoad)).toBe(true);
     await nextTick();
     await flushPromises();
+    expect(get(report.hasProcessedSinceLoad)).toBe(false);
     expect(fetchPnlSummary).toHaveBeenCalledTimes(2);
     expect(refreshSummary).toHaveBeenCalledTimes(1);
     expect(get(report.summary)?.health.stale).toBe(false);
@@ -384,16 +424,16 @@ describe('usePnlReport', () => {
     expect(get(report.processingState)).toBe(ProcessingState.DONE);
   });
 
-  it('should abort an earlier in-flight request and keep loadedFilter aligned with the displayed summary', async () => {
+  it('should abort an earlier in-flight request, mark the snapshot updating, and keep loadedFilter aligned with the displayed summary', async () => {
     let firstSignal: AbortSignal | undefined;
-    let resolveFirst: (value: PnlReportSummary) => void = () => {};
+    let rejectFirst: (reason: Error) => void = () => {};
     let resolveSecond: (value: PnlReportSummary) => void = () => {};
     fetchPnlSummary
       .mockResolvedValueOnce(makePnlSummary({ profitCurrency: 'USD' }))
       .mockImplementationOnce(async (_filter, signal) => {
         firstSignal = signal;
-        return new Promise((resolve) => {
-          resolveFirst = resolve;
+        return new Promise((_resolve, reject) => {
+          rejectFirst = reject;
         });
       })
       .mockImplementationOnce(async () => new Promise((resolve) => {
@@ -403,21 +443,66 @@ describe('usePnlReport', () => {
     const report = setup('2025');
     await flushPromises();
     expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2025, Quarter.ALL));
+    expect(get(report.isSnapshotUpdating)).toBe(false);
 
     set(report.modelYear, '2024');
     await nextTick();
     expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2025, Quarter.ALL));
+    expect(get(report.isSnapshotUpdating)).toBe(true);
 
     set(report.modelYear, '2023');
     await nextTick();
 
     expect(firstSignal?.aborted).toBe(true);
-    resolveFirst(makePnlSummary({ profitCurrency: 'GBP' }));
+    rejectFirst(new Error('Stale 2024 failure'));
+    await flushPromises();
+    expect(get(report.error)).toBeUndefined();
+    expect(get(report.loading)).toBe(true);
+    expect(get(report.isSnapshotUpdating)).toBe(true);
+    expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2025, Quarter.ALL));
+
     resolveSecond(makePnlSummary({ profitCurrency: 'EUR' }));
     await flushPromises();
 
     expect(get(report.summary)?.profitCurrency).toBe('EUR');
     expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2023, Quarter.ALL));
+    expect(get(report.isSnapshotUpdating)).toBe(false);
+  });
+
+  it('should clear the previous snapshot on fetch failure so retry does not resurrect stale period data', async () => {
+    let resolveRetry: (value: PnlReportSummary) => void = () => {};
+    fetchPnlSummary
+      .mockResolvedValueOnce(makePnlSummary({ profitCurrency: 'USD' }))
+      .mockRejectedValueOnce(new Error('Period query failed'))
+      .mockImplementationOnce(async () => new Promise((resolve) => {
+        resolveRetry = resolve;
+      }));
+
+    const report = setup('2023');
+    await flushPromises();
+    expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2023, Quarter.ALL));
+    expect(get(report.summary)?.profitCurrency).toBe('USD');
+
+    set(report.modelYear, '2025');
+    await flushPromises();
+    expect(get(report.error)).toBe('Period query failed');
+    expect(get(report.summary)).toBeUndefined();
+    expect(get(report.loadedFilter)).toBeUndefined();
+    expect(get(report.isSnapshotUpdating)).toBe(false);
+
+    const retryPromise = report.refresh();
+    await nextTick();
+    expect(get(report.loading)).toBe(true);
+    expect(get(report.error)).toBeUndefined();
+    expect(get(report.summary)).toBeUndefined();
+    expect(get(report.isSnapshotUpdating)).toBe(false);
+
+    resolveRetry(makePnlSummary({ profitCurrency: 'EUR' }));
+    await retryPromise;
+    expect(get(report.loading)).toBe(false);
+    expect(get(report.summary)?.profitCurrency).toBe('EUR');
+    expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2025, Quarter.ALL));
+    expect(get(report.isSnapshotUpdating)).toBe(false);
   });
 
   it('should format utcRangeLabel using the active i18n locale', async () => {

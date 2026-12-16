@@ -5106,6 +5106,7 @@
         "top_gainer": "Top gainer",
         "yearly_chart_title": "Yearly realized PnL"
       },
+      "interrupted": "Loading the PnL report was interrupted.",
       "kpi": {
         "all_priced": "100% priced",
         "cost_basis_short": "Cost basis",
@@ -5170,7 +5171,8 @@
           "taxable": "Taxable"
         },
         "unruled_note": "(1 event in period had no matching rule and realized 0) | ({count} events in period had no matching rule and realized 0)"
-      }
+      },
+      "updating": "Updating PnL report"
     }
   },
   "history_event_action": {

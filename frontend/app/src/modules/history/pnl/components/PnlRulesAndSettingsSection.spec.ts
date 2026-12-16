@@ -127,6 +127,13 @@ describe('pnlRulesAndSettingsSection', () => {
 
     const link = wrapper.getComponent(RouterLinkStub);
     expect(link.props('to')).toEqual({ name: '/settings/accounting/' });
+
+    const disabledWrapper = mountSection({ disabled: true });
+    expect(disabledWrapper.findComponent(RouterLinkStub).exists()).toBe(false);
+    const disabledLink = disabledWrapper.get('[data-testid="pnl-edit-rules-settings-link"]');
+    expect(disabledLink.attributes('role')).toBe('link');
+    expect(disabledLink.attributes('aria-disabled')).toBe('true');
+    expect(disabledLink.attributes('tabindex')).toBeUndefined();
   });
 
   it('should expand applied rules by default when 15 or fewer and render scope, match, treatment, and PnL', () => {
