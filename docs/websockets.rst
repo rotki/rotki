@@ -231,6 +231,28 @@ Having API keys for some services (such as etherscan) is crucial for rotki to wo
 - ``location``: For services like etherscan that require different API keys for different locations this is the location for which the API key is needed. If a service does not require a location then this key will be missing.
 
 
+Gnosis Pay and Monerium sign in
+===============================
+
+Sent when the user has to sign in to Gnosis Pay (``gnosispay_sessionkey_expired``) or Monerium (``monerium_sessionkey_expired``) for their data to be queried.
+
+::
+
+    {
+        "type": "gnosispay_sessionkey_expired",
+        "data": {
+            "error": "Please sign in with GnosisPay again to refresh your data",
+            "reason": "expired",
+            "reminder": false
+        }
+    }
+
+
+- ``error``: The message to show to the user
+- ``reason``: ``expired`` if the session stopped working, ``not_connected`` if the user never signed in
+- ``reminder``: Whether this repeats something the user may already know
+
+
 No available indexers
 =======================
 
@@ -705,7 +727,7 @@ Solana tokens that require manual migration by the user.
 ::
 
     {
-        "type": "progress_updates",
+        "type": "solana_tokens_migration",
         "data": {
             "identifiers": ['HODL', 'TRUMP']
         }
@@ -825,7 +847,8 @@ Sent during historical balance processing to track progress. This runs as a peri
         "data": {
             "subtype": "historical_balance_processing",
             "total": 5000,
-            "processed": 2500
+            "processed": 2500,
+            "phase": "balances"
         }
     }
 
@@ -833,6 +856,7 @@ Sent during historical balance processing to track progress. This runs as a peri
 - ``subtype``: Set to "historical_balance_processing" to identify balance processing progress
 - ``total``: Total number of events to process
 - ``processed``: Number of events processed so far
+- ``phase``: The pass being counted, ``balances`` or ``cost_basis``. Each pass counts from zero over its own events.
 
 
 Data Issue Remediation
@@ -867,6 +891,24 @@ the issues inbox; it does not imply that an issue was resolved.
 
 - ``subtype``: Set to ``data_issue_remediation`` to indicate that automatic data-issue remediation is running.
 - ``phase``: ``running`` once when the job starts, and ``completed`` once when it ends. ``completed`` is also sent when the run fails or is cancelled.
+
+
+Data Issues Removed
+=================================
+
+Sent when assets were detected as spam and ignored, and that removed their data issues, so the frontend can reload the data issues list.
+
+::
+
+    {
+        "type": "data_issues_removed",
+        "data": {
+            "assets": ["eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"]
+        }
+    }
+
+
+- ``assets``: Identifiers of the assets that were ignored.
 
 
 Negative Balance Detected
