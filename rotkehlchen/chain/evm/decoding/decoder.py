@@ -288,6 +288,8 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         self.monerium = monerium
         self.dbevents = DBHistoryEvents(database)
         self.addresses_exceptions = addresses_exceptions or {}
+        # Result of _is_spam_erc1155_transfer per contract, for the transaction being decoded
+        self._erc1155_spam_verdicts: dict[ChecksumEvmAddress, bool | None] = {}
         TransactionDecoder.__init__(
             self=self,
             database=database,
@@ -795,6 +797,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             tx_id = transaction.db_id
 
         self.base.reset_sequence_counter(tx_receipt)
+        self._erc1155_spam_verdicts.clear()
         # check if any eth transfer happened in the transaction, including in internal transactions
         events = self._maybe_decode_simple_transactions(transaction, tx_receipt, tx_id=tx_id)
         action_items: list[ActionItem] = []
@@ -1521,13 +1524,19 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             address: ChecksumEvmAddress,
             transaction: EvmTransaction,
             all_logs: list[EvmTxReceiptLog],
-    ) -> bool:
+    ) -> bool | None:
         """Check if an ERC1155 token seen for the first time in the transaction is spam.
 
-        That is when no tracked account sent the transaction, and either all known tokens of the
-        contract are spam or the contract sent tokens to many recipients at once. A contract that
-        the user has used in an own transaction is never spam due to the recipients. Logs can't
-        tell that by themselves, since a contract can log a transfer from any address.
+        Returns False if a tracked account sent the transaction or if the user marked a token of
+        the contract as not being spam. Its name does not matter then, since real collections can
+        also have a domain in it.
+
+        Returns True if all known tokens of the contract are spam, or if the contract sent tokens
+        to many recipients at once. A contract that the user has used in an own transaction is
+        never spam due to the recipients. Logs can't tell that by themselves, since a contract
+        can log a transfer from any address.
+
+        Returns None in all other cases, where only the name can tell.
         """
         if self.base.is_tracked(transaction.from_address):
             return False
@@ -1545,14 +1554,14 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             len(tx_log.topics) == 4 and
             tx_log.topics[0] in (ERC1155_TRANSFER_SINGLE, ERC1155_TRANSFER_BATCH)
         }) <= MULTISEND_SPAM_THRESHOLD:
-            return False
+            return None
 
         with self.database.conn.read_ctx() as cursor:
-            return not self.dbtx.user_sent_transaction_with_logs_of(
+            return None if self.dbtx.user_sent_transaction_with_logs_of(
                 cursor=cursor,
                 address=address,
                 chain_id=self.evm_inquirer.chain_id,
-            )
+            ) else True
 
     def _maybe_decode_erc1155_transfer(
             self,
@@ -1593,7 +1602,6 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             return DEFAULT_EVM_DECODING_OUTPUT
 
         events: list[EvmEvent] = []
-        is_spam: bool | None = None
         for token_id, amount_raw in zip(token_ids, amounts, strict=True):
             if amount_raw == 0:
                 continue  # Zero transfers are useless, so ignoring them
@@ -1604,12 +1612,13 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 token_kind=TokenKind.ERC1155,
                 collectible_id=str(token_id),
             )) is None:
-                if is_spam is None:  # same for all tokens of the log
-                    is_spam = self._is_spam_erc1155_transfer(
+                if tx_log.address not in self._erc1155_spam_verdicts:
+                    self._erc1155_spam_verdicts[tx_log.address] = self._is_spam_erc1155_transfer(
                         address=tx_log.address,
                         transaction=transaction,
                         all_logs=all_logs,
                     )
+                is_spam = self._erc1155_spam_verdicts[tx_log.address]
                 found_token = get_or_create_evm_token(
                     userdb=self.database,
                     evm_address=tx_log.address,
@@ -1620,6 +1629,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                     protocol=SPAM_PROTOCOL if is_spam else None,
                     evm_inquirer=self.evm_inquirer,
                     encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
+                    skip_spam_check=is_spam is False,
                 )
 
             check_token_impersonates_dangerous_tokens(

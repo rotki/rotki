@@ -110,7 +110,7 @@ from rotkehlchen.types import (
     Timestamp,
     TokenKind,
 )
-from rotkehlchen.utils.data_structures import LRUCacheWithRemove
+from rotkehlchen.utils.data_structures import LRUCacheWithRemove, LRUSetCache
 from rotkehlchen.utils.misc import from_wei, get_chunks, ts_now
 from rotkehlchen.utils.mixins.lockable import LockableQueryMixIn, protect_with_lock
 
@@ -359,6 +359,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         # keeps which of the properties were not returned by the contract.
         self.contract_info_erc20_cache: LRUCacheWithRemove[ChecksumEvmAddress, tuple[dict[str, Any], frozenset[str]]] = LRUCacheWithRemove(maxsize=1024)  # noqa: E501
         self.contract_info_erc721_cache: LRUCacheWithRemove[ChecksumEvmAddress, dict[str, Any]] = LRUCacheWithRemove(maxsize=512)  # noqa: E501
+        # Contracts whose name or symbol can't be decoded, to not query them for each token
+        self.non_conformant_erc721_cache: LRUSetCache[ChecksumEvmAddress] = LRUSetCache(maxsize=512)  # noqa: E501
         # When the token contract query of an address last failed to reach the nodes. Used to
         # not query it again until TOKEN_QUERY_FAILURE_COOLDOWN passes.
         self.token_query_failures: LRUCacheWithRemove[ChecksumEvmAddress, Timestamp] = LRUCacheWithRemove(maxsize=1024)  # noqa: E501
@@ -2007,6 +2009,8 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         """
         if (cache := self.contract_info_erc721_cache.get(address)) is not None:
             return cache
+        if address in self.non_conformant_erc721_cache:
+            raise NotERC721Conformant(f'{address} token does not conform to the ERC721 spec')
 
         output = self._query_token_contract(abi=self.contracts.erc721_abi, properties=ERC721_PROPERTIES, address=address)  # noqa: E501
 
@@ -2018,6 +2022,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 token_kind=TokenKind.ERC721,
             )
         except (OverflowError, DeserializationError) as e:
+            self.non_conformant_erc721_cache.add(address)
             raise NotERC721Conformant(f'{address} token does not conform to the ERC721 spec') from e  # noqa: E501
 
         info: dict[str, Any] = {}

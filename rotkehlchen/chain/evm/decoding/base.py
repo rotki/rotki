@@ -63,6 +63,7 @@ class BaseEvmDecoderTools(BaseDecoderTools[EvmTxReceipt, ChecksumEvmAddress, EVM
         self.evm_inquirer = evm_inquirer
         self.is_non_conformant_erc721 = is_non_conformant_erc721_fn
         self.exceptions_mappings = exceptions_mappings or {}
+        self.logs_moved_by_batch = False  # if get_additional_sequence_index was used in the tx
 
     def reset_sequence_counter(self, tx_receipt: EvmTxReceipt) -> None:
         """Reset the sequence index counter before decoding a transaction.
@@ -71,6 +72,7 @@ class BaseEvmDecoderTools(BaseDecoderTools[EvmTxReceipt, ChecksumEvmAddress, EVM
         the sequence index of any events that have associated tx logs.
         """
         super().reset_sequence_counter(tx_receipt)
+        self.logs_moved_by_batch = False
         self.sequence_offset = tx_receipt.logs[-1].log_index + 1 if len(tx_receipt.logs) else 0
 
     def get_sequence_index(self, tx_log: EvmTxReceiptLog) -> int:
@@ -78,19 +80,29 @@ class BaseEvmDecoderTools(BaseDecoderTools[EvmTxReceipt, ChecksumEvmAddress, EVM
         Used for token transfers, approvals, and misc events created by the protocol decoders.
         Returns the current counter added to the log index, placing these events after those
         created using `get_next_sequence_index_pre_decoding`.
+
+        The additional events of a batch move the later logs, so these can reach an index that
+        `get_next_sequence_index` already gave. Such an index is skipped, which moves this log
+        and all later ones past it. Not done in transactions without a batch, to not change the
+        indexes of their events, since customized events are remembered by them.
         """
         if __debug__:
             self.get_sequence_index_called = True
             self._assert_sequence_counter_thread()
 
+        if self.logs_moved_by_batch:
+            while self.sequence_counter + tx_log.log_index in self.issued_next_indexes:
+                self.sequence_counter += 1
+
         return self.sequence_counter + tx_log.log_index
 
     def get_additional_sequence_index(self, tx_log: EvmTxReceiptLog) -> int:
         """Get the sequence index for one more event of a log that already has an event.
-        Places it right after the previous event of the log, and moves the events of all later
+        Places it after the previous event of the log, and moves the events of all later
         logs by one to make space for it. So it must be used before processing the next log.
         """
         self.sequence_counter += 1
+        self.logs_moved_by_batch = True
         return self.get_sequence_index(tx_log)
 
     def maybe_get_proxy_owner(self, address: ChecksumEvmAddress) -> ChecksumEvmAddress | None:  # pylint: disable=unused-argument

@@ -1,5 +1,5 @@
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from eth_abi import encode as encode_abi
@@ -21,7 +21,7 @@ from rotkehlchen.errors.misc import TokenQueryFailed
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
-from rotkehlchen.tasks.assets import MULTISEND_SPAM_THRESHOLD
+from rotkehlchen.tasks.assets import MULTISEND_SPAM_THRESHOLD, autodetect_spam_assets_in_db
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.tests.utils.messages import consume_errors
 from rotkehlchen.types import (
@@ -36,7 +36,6 @@ from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from unittest.mock import MagicMock
 
     from rotkehlchen.chain.evm.decoding.decoder import EVMTransactionDecoder
     from rotkehlchen.chain.gnosis.manager import GnosisManager
@@ -436,3 +435,154 @@ def test_more_tokens_of_a_known_contract(
         logs=_make_airdrop(contract, user, MULTISEND_SPAM_THRESHOLD + 1, token_id=3),
     ), reload=False)
     assert _is_hidden(database, contract, token_id=3) is False
+
+
+@pytest.mark.usefixtures('contract_info')
+def test_indexes_with_an_event_without_log(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        decoder: EVMTransactionDecoder,
+) -> None:
+    """The tokens of a batch, and the transfers of later logs, skip the index that a decoder took
+    before them for an event that has no log"""
+    contract, other, user = make_evm_address(), make_evm_address(), gnosis_accounts[0]
+    _, receipt = _add_transaction(database=database, logs=[
+        _make_log(make_evm_address(), other, other, [(1, 1)]),
+        batch := _make_log(contract, other, user, [(1, 5), (2, 3), (3, 4)], index=1, batch=True),
+        last := _make_log(contract, other, user, [(4, 1)], index=2),
+    ])
+    base = decoder.base
+    base.reset_sequence_counter(receipt)
+    indexes = [
+        base.get_next_sequence_index_pre_decoding(),  # gas
+        base.get_next_sequence_index(),  # an event without a log, while decoding the first log
+        base.get_sequence_index(batch),
+        base.get_additional_sequence_index(batch),
+        base.get_additional_sequence_index(batch),
+        base.get_sequence_index(last),
+        base.get_next_sequence_index(),
+    ]
+    assert indexes[:2] == [0, 4]
+    assert len(set(indexes)) == len(indexes)
+    assert indexes[2:] == sorted(indexes[2:])
+
+    # A transaction without a batch keeps the indexes it always had, also after one with a batch
+    base.reset_sequence_counter(receipt)
+    assert [
+        base.get_next_sequence_index_pre_decoding(),
+        base.get_next_sequence_index(),
+        base.get_sequence_index(last),
+    ] == [0, 4, 4]
+
+
+@pytest.mark.usefixtures('contract_info')
+def test_contract_is_checked_once_per_transaction(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        decoder: EVMTransactionDecoder,
+) -> None:
+    """Checking if the contract is spam goes through all logs, so it is done for the first new
+    token only. The result is not kept for the next transaction."""
+    contract, user = make_evm_address(), gnosis_accounts[0]
+    _add_transaction(
+        database=database,
+        logs=[_make_log(contract, user, make_evm_address(), [(8, 1)])],
+        from_address=user,
+    )
+    with patch.object(
+        decoder.dbtx,
+        'user_sent_transaction_with_logs_of',
+        wraps=decoder.dbtx.user_sent_transaction_with_logs_of,
+    ) as query:
+        for count, first_id in enumerate((100, 200), start=1):
+            logs = _make_airdrop(contract, user, MULTISEND_SPAM_THRESHOLD + 1, token_id=first_id)
+            logs.extend(
+                _make_log(contract, ZERO_ADDRESS, user, [(first_id + x, 1)], index=len(logs) + x)
+                for x in range(1, 4)
+            )
+            events = decoder.decode_transaction_without_persistence(
+                *_add_transaction(database=database, logs=logs), reload=False,
+            )
+            assert len(events) == 4
+            assert query.call_count == count
+
+
+def test_used_contract_query_has_an_index(database: DBHandler, decoder: EVMTransactionDecoder) -> None:  # noqa: E501
+    """Without it all transactions of the chain and their logs are read for every airdrop"""
+    with database.conn.read_ctx() as cursor:
+        decoder.dbtx.user_sent_transaction_with_logs_of(
+            cursor=(spy := MagicMock()),
+            address=make_evm_address(),
+            chain_id=ChainID.GNOSIS,
+        )
+        query, bindings = spy.execute.call_args.args
+        plan = [row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {query}', bindings)]
+
+    assert any('idx_evmtx_receipt_logs_address (address=?' in step for step in plan), plan
+
+
+def test_contract_with_undecodable_name_is_queried_once(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        decoder: EVMTransactionDecoder,
+) -> None:
+    """The failure to decode the name is remembered, so the next tokens don't query it again"""
+    with patch.object(
+        decoder.evm_inquirer,
+        '_query_token_contract',
+        return_value=[(True, b'\x01'), (True, b'\x01')],
+    ) as query:
+        events = decoder.decode_transaction_without_persistence(*_add_transaction(
+            database=database,
+            logs=[
+                _make_log(
+                    contract=(contract := make_evm_address()),
+                    from_address=ZERO_ADDRESS,
+                    to_address=gnosis_accounts[0],
+                    tokens=[(token_id, 1) for token_id in range(10)],
+                    batch=True,
+                ),
+                _make_log(contract, ZERO_ADDRESS, gnosis_accounts[0], [(10, 1)], index=1),
+            ],
+        ), reload=False)
+
+    assert len(events) == 11
+    assert {x.asset.resolve_to_evm_token().name for x in events} == {'ERC1155 token'}
+    assert query.call_count == 1
+
+
+@pytest.mark.parametrize('reason', ['marked', 'sent', None])
+def test_name_with_a_domain(
+        database: DBHandler,
+        globaldb: GlobalDBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        decoder: EVMTransactionDecoder,
+        contract_info: MagicMock,
+        reason: str | None,
+) -> None:
+    """Real collections can also have a name that looks like spam. Their tokens are not hidden if
+    the user marked another one as not being spam or sent the transaction. Also not later by the
+    periodic detection."""
+    contract_info.return_value = {'name': 'Guild.xyz Pins', 'symbol': 'PIN'}
+    contract, user = make_evm_address(), gnosis_accounts[0]
+    decoder.decode_transaction_without_persistence(*_add_transaction(
+        database=database,
+        logs=_make_airdrop(contract, user, 5),
+    ), reload=False)
+    assert _is_hidden(database, contract) is True
+    if reason == 'marked':
+        with globaldb.conn.write_ctx() as write_cursor:
+            globaldb_set_general_cache_values(
+                write_cursor=write_cursor,
+                key_parts=(CacheType.SPAM_ASSET_FALSE_POSITIVE,),
+                values=(evm_address_to_identifier(contract, ChainID.GNOSIS, TokenKind.ERC1155, '1'),),  # noqa: E501
+            )
+
+    decoder.decode_transaction_without_persistence(*_add_transaction(
+        database=database,
+        logs=_make_airdrop(contract, user, 5, token_id=2),
+        from_address=user if reason == 'sent' else None,
+    ), reload=False)
+    assert _is_hidden(database, contract, token_id=2) is (reason is None)
+    autodetect_spam_assets_in_db(database)
+    assert _is_hidden(database, contract, token_id=2) is (reason is None)

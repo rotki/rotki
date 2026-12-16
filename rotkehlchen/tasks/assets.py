@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry, WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.spam_assets import is_spam_contract
 from rotkehlchen.assets.utils import (
     TokenEncounterInfo,
     check_if_spam_token,
@@ -57,6 +58,7 @@ from rotkehlchen.db.constants import (
     CHAIN_EVENT_FIELDS,
     HISTORY_BASE_ENTRY_FIELDS,
 )
+from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EVENTS_WITH_COUNTERPARTY_JOIN
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
@@ -104,9 +106,9 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 SYMBOL_AND_NAME_ASSETS_QUERY = (
-    'SELECT C.symbol, A.name, A.identifier, B.chain FROM evm_tokens as B LEFT JOIN '
-    'common_asset_details AS C ON C.identifier = B.identifier JOIN assets as A on '
-    'A.identifier=B.identifier WHERE B.PROTOCOL IS NOT ? ORDER BY C.symbol'
+    'SELECT C.symbol, A.name, A.identifier, B.chain, B.token_kind, B.address '
+    'FROM evm_tokens as B LEFT JOIN common_asset_details AS C ON C.identifier = B.identifier '
+    'JOIN assets as A on A.identifier=B.identifier WHERE B.PROTOCOL IS NOT ? ORDER BY C.symbol'
 )
 # tokens of each chain the token details retry goes through per run
 TOKEN_DETAILS_RETRY_BATCH_SIZE: Final = 50
@@ -153,6 +155,25 @@ def _add_spam_asset(
     )
 
 
+def _user_trusts_erc1155_contract(
+        user_db: DBHandler,
+        address: ChecksumEvmAddress,
+        chain_id: ChainID,
+) -> bool:
+    """Check if the user marked a token of the contract as not being spam, or has used the
+    contract in an own transaction. The decoder does not hide its tokens by name then, so they
+    should not be hidden later either."""
+    if is_spam_contract(address=address, chain_id=chain_id, token_kind=TokenKind.ERC1155) is False:
+        return True
+
+    with user_db.conn.read_ctx() as cursor:
+        return DBEvmTx(user_db).user_sent_transaction_with_logs_of(
+            cursor=cursor,
+            address=address,
+            chain_id=chain_id,  # type: ignore[arg-type]  # ERC1155 tokens are only in these chains
+        )
+
+
 def autodetect_spam_assets_in_db(user_db: DBHandler) -> None:
     """
     Autodetect spam tokens already in the globaldb and ignore them.
@@ -167,7 +188,7 @@ def autodetect_spam_assets_in_db(user_db: DBHandler) -> None:
     # the spam patterns
     with globaldb.conn.read_ctx() as cursor:
         cursor.execute(SYMBOL_AND_NAME_ASSETS_QUERY, (SPAM_PROTOCOL,))
-        for symbol, name, identifier, chain_id in cursor:
+        for symbol, name, identifier, chain_id, token_kind, address in cursor:
             if identifier in KNOWN_FALSE_POSITIVES:
                 continue
 
@@ -184,6 +205,16 @@ def autodetect_spam_assets_in_db(user_db: DBHandler) -> None:
                     continue
 
             deserialized_chain_id = ChainID.deserialize_from_db(chain_id)
+            if (
+                token_kind == TokenKind.ERC1155.serialize_for_db() and
+                _user_trusts_erc1155_contract(
+                    user_db=user_db,
+                    address=address,
+                    chain_id=deserialized_chain_id,
+                )
+            ):
+                continue
+
             detected_spam_assets.append(identifier)
             chains_to_refresh.add(deserialized_chain_id)
             log.debug(f'Detected spam token {identifier} at chain {deserialized_chain_id}')

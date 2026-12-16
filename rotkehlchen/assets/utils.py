@@ -421,6 +421,7 @@ def get_or_create_evm_token(
         fallback_name: str | None = None,
         fallback_symbol: str | None = None,
         collectible_id: str | None = None,
+        skip_spam_check: bool = False,
 ) -> EvmToken:
     """Given a token address return the EvmToken.
     Wrapper around _get_or_create_token that handles getting the EVM token identifier.
@@ -452,6 +453,7 @@ def get_or_create_evm_token(
         fallback_name=fallback_name,
         fallback_symbol=fallback_symbol,
         collectible_id=collectible_id,
+        skip_spam_check=skip_spam_check,
     )
 
 
@@ -544,6 +546,7 @@ def _get_or_create_token(
         fallback_name: str | None = None,
         fallback_symbol: str | None = None,
         collectible_id: str | None = None,
+        skip_spam_check: bool = False,
 ) -> EvmToken:
     ...
 
@@ -596,6 +599,7 @@ def _get_or_create_token(
         fallback_name: str | None = None,
         fallback_symbol: str | None = None,
         collectible_id: str | None = None,
+        skip_spam_check: bool = False,
 ) -> EvmToken | SolanaToken:
     """Given a token address return the EvmToken or SolanaToken.
 
@@ -609,6 +613,8 @@ def _get_or_create_token(
 
     If fallback values are provided and the token isn't ERC20/ERC721/SPL conformant we use those
     as values for the decimal, name and symbol attributes.
+
+    If skip_spam_check is True then a new token is not marked as spam due to its name or symbol.
 
     Note: if the token already exists but the other arguments don't match the
     existing token will still be silently returned
@@ -719,7 +725,11 @@ def _get_or_create_token(
 
         is_spam_token = (
             protocol == SPAM_PROTOCOL or
-            (protocol is None and check_if_spam_token(symbol=symbol, name=name))
+            (
+                protocol is None and
+                not skip_spam_check and
+                check_if_spam_token(symbol=symbol, name=name)
+            )
         )
 
         token_kwargs = {

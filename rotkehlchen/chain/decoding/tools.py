@@ -44,6 +44,7 @@ class BaseDecoderTools[T, A, R, E](ABC):
         self._tracked_addresses_for_chain: frozenset[A] = frozenset(tracked_accounts.get(self.blockchain))  # type: ignore[arg-type]  # noqa: E501
         self.sequence_counter = 0
         self.sequence_offset = 0
+        self.issued_next_indexes: set[int] = set()  # what get_next_sequence_index returned
         if __debug__:
             # The sequence counters are per-decoder mutable state whose only
             # thread-safety is that transaction decoding on one decoder is
@@ -65,6 +66,7 @@ class BaseDecoderTools[T, A, R, E](ABC):
         Chain-specific implementations handle how to calculate sequence_offset from tx_data.
         """
         self.sequence_counter = 0
+        self.issued_next_indexes.clear()
         if __debug__:
             self.get_sequence_index_called = False
             self._sequence_counter_thread = threading.get_ident()
@@ -92,9 +94,10 @@ class BaseDecoderTools[T, A, R, E](ABC):
             self.get_sequence_index_called = True
             self._assert_sequence_counter_thread()
 
-        value = self.sequence_counter
+        value = self.sequence_counter + self.sequence_offset
         self.sequence_counter += 1
-        return value + self.sequence_offset
+        self.issued_next_indexes.add(value)
+        return value
 
     def refresh_tracked_accounts(self, cursor: DBCursor) -> None:
         """Refresh tracked accounts from the database"""
