@@ -9,6 +9,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { useCurrencies } from '@/modules/assets/amount-display/currencies';
 import { useAssetInfoApi } from '@/modules/assets/api/use-asset-info-api';
 import HistoryEventAssetPriceForm from '@/modules/history/management/forms/HistoryEventAssetPriceForm.vue';
+import AmountInput from '@/modules/shell/components/inputs/AmountInput.vue';
+import TwoFieldsAmountInput from '@/modules/shell/components/inputs/TwoFieldsAmountInput.vue';
 
 const { mockGetHistoricPrice } = vi.hoisted(() => ({ mockGetHistoricPrice: vi.fn() }));
 
@@ -129,5 +131,14 @@ describe('forms/HistoryEventAssetPriceForm', () => {
     await flushPromises();
 
     expect(lastIntent()).toBeUndefined();
+  });
+
+  it('should mark the amount and the fiat value as sensitive', async () => {
+    wrapper = createWrapper();
+    await flushPromises();
+
+    const amount = wrapper.findAllComponents(AmountInput).find(item => item.attributes('data-testid') === 'amount');
+    expect(amount?.props('sensitive')).toBe(true);
+    expect(wrapper.findComponent(TwoFieldsAmountInput).props('sensitive')).toBe(true);
   });
 });

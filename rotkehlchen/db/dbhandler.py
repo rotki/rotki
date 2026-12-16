@@ -2227,6 +2227,21 @@ class DBHandler:
             self.conn.savepoint_task_ident is None
         )
 
+    def total_changes_caches_bypassed(self, cursor: DBCursor) -> bool:
+        """Whether caches validated against conn.total_changes must be neither served nor
+        filled for reads through cursor.
+
+        That is the case while a write transaction or savepoint is open on the shared
+        connection (its rows are uncommitted, so other readers don't see them and the
+        writer sees rows that may be rolled back), and when cursor reads a pooled reader's
+        snapshot (read_snapshot_ctx), which can predate the current total_changes.
+        """
+        return (
+            self.conn.write_task_ident is not None or
+            self.conn.savepoint_task_ident is not None or
+            cursor.in_pooled_snapshot
+        )
+
     def get_ignored_asset_ids(self, cursor: DBCursor, only_nfts: bool = False) -> set[str]:
         """Gets the ignored asset ids without converting each one of them to an asset object
 
@@ -3697,13 +3712,10 @@ class DBHandler:
         # invalidate, never validate, the cached entry
         may_cache = entries_table == 'history_events' and len(kwargs) == 0
         total_changes = self.conn.total_changes if may_cache else 0
-        write_in_progress = (
-            self.conn.write_task_ident is not None or
-            self.conn.savepoint_task_ident is not None
-        )
+        cache_bypassed = self.total_changes_caches_bypassed(cursor)
         if (
             may_cache and
-            write_in_progress is False and
+            cache_bypassed is False and
             (cache_entry := self._history_events_count_cache.get(group_by)) is not None and
             cache_entry[1] == total_changes
         ):
@@ -3722,13 +3734,12 @@ class DBHandler:
         count = cursor.fetchone()[0]
         if (
             may_cache and
-            write_in_progress is False and
+            cache_bypassed is False and
             # Re-read total_changes before checking the writer state. This ordering ensures
             # that a writer starting after the read either changes the counter or is still
             # visible below, so its pre-commit state can never be cached as current.
             self.conn.total_changes == total_changes and
-            self.conn.write_task_ident is None and
-            self.conn.savepoint_task_ident is None
+            self.total_changes_caches_bypassed(cursor) is False
         ):
             self._history_events_count_cache[group_by] = (count, total_changes)
         return count

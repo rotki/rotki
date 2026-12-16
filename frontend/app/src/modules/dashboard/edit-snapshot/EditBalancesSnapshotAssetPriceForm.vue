@@ -99,6 +99,7 @@ defineExpose({
       />
       <AmountInput
         v-model="form.state.amount"
+        sensitive
         data-testid="amount"
         :label="t('common.amount')"
         :error-messages="form.errors('amount')"
@@ -110,6 +111,7 @@ defineExpose({
       v-model:primary-value="modelAssetToUsdPrice"
       v-model:secondary-value="form.state.usdValue"
       v-model:reversed="modelFiatValueFocused"
+      sensitive
       :loading="fetching"
       :disabled="fetching"
       :label="{
@@ -131,6 +133,7 @@ defineExpose({
       v-model:primary-value="modelAssetToFiatPrice"
       v-model:secondary-value="modelFiatValue"
       v-model:reversed="modelFiatValueFocused"
+      sensitive
       :loading="fetching"
       :disabled="fetching"
       :label="{

@@ -6,7 +6,7 @@ import tempfile
 from collections import Counter, defaultdict
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from flask import Response, send_file
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -81,7 +81,7 @@ from rotkehlchen.types import (
     HistoryEventQueryType,
     Timestamp,
 )
-from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now
+from rotkehlchen.utils.misc import get_chunks, ts_ms_to_sec, ts_now
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -104,6 +104,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+# Events serialized per asset prefetch in the CSV export. It must stay well below
+# AssetResolver.assets_cache's maxsize (4096) so that the assets of one window are still
+# cached when its events are serialized, however many distinct assets the export holds.
+EXPORT_ASSET_PREFETCH_WINDOW: Final = 1000
 
 
 def _prefetch_event_assets(events: Sequence[HistoryBaseEntry]) -> None:
@@ -612,8 +616,6 @@ class HistoryService:
                 FailureCause.CONFLICT,
             )
 
-        _prefetch_event_assets(processed_events_result)
-
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
             settings = self.rotkehlchen.get_settings(cursor)
             currency = settings.main_currency.resolve_to_asset_with_oracles()
@@ -646,14 +648,16 @@ class HistoryService:
         ).items():
             cached_db_prices[asset].update(timestamped_prices)
 
-        for event in processed_events_result:
-            serialized_event = event.serialize_for_csv(
-                fiat_value=event.amount * cached_db_prices[event.asset][ts_ms_to_sec(event.timestamp)],  # noqa: E501
-                settings=settings,
-                location_path=location_paths.get(event.location, event.location),
-            )
-            serialized_history_events.append(serialized_event)
-            headers.update(dict.fromkeys(serialized_event))
+        for events_window in get_chunks(processed_events_result, n=EXPORT_ASSET_PREFETCH_WINDOW):
+            _prefetch_event_assets(events_window)
+            for event in events_window:
+                serialized_event = event.serialize_for_csv(
+                    fiat_value=event.amount * cached_db_prices[event.asset][ts_ms_to_sec(event.timestamp)],  # noqa: E501
+                    settings=settings,
+                    location_path=location_paths.get(event.location, event.location),
+                )
+                serialized_history_events.append(serialized_event)
+                headers.update(dict.fromkeys(serialized_event))
 
         try:
             filename = generate_events_export_filename(

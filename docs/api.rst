@@ -159,6 +159,98 @@ Getting or modifying Colibri configuration
    :statuscode 400: Provided ``loglevel`` is not supported.
    :statuscode 500: Internal Colibri error.
 
+Checking that Colibri is up
+---------------------------
+
+.. http:get:: /health
+
+   Doing a ``GET`` on this Colibri endpoint tells whether the service is up.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /health HTTP/1.1
+      Host: localhost:4343
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: text/plain; charset=utf-8
+
+      healthy
+
+   :statuscode 200: Colibri is up.
+
+Unlocking and closing the user database
+---------------------------------------
+
+.. http:post:: /user
+
+   Doing a ``POST`` on this Colibri endpoint opens the database of a user, which has to exist already.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /user HTTP/1.1
+      Host: localhost:4343
+      Content-Type: application/json;charset=UTF-8
+
+      {"username": "john", "password": "supersecurepassword"}
+
+   :reqjson string username: The name of the user.
+   :reqjson string password: The password of the user.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": true,
+          "message": ""
+      }
+
+   :resjson bool result: Boolean denoting success or failure.
+
+   :statuscode 200: The database is unlocked.
+   :statuscode 400: The database is already unlocked, does not exist or the password is wrong.
+
+.. http:post:: /user/logout
+
+   Doing a ``POST`` on this Colibri endpoint closes the database of the user. It answers once the file is released.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /user/logout HTTP/1.1
+      Host: localhost:4343
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": true,
+          "message": ""
+      }
+
+   :resjson bool result: Boolean denoting success or failure.
+
+   :statuscode 200: The database is closed.
+   :statuscode 400: The database is not unlocked.
+   :statuscode 500: The database could not be closed.
+
+
 Query oracle prices
 -------------------
 
@@ -220,6 +312,206 @@ Query oracle prices
    :statuscode 200: Query was successful.
    :statuscode 400: Invalid ``source_type`` value.
    :statuscode 500: Internal Colibri error.
+
+Checking if assets have oracle prices
+-------------------------------------
+
+.. http:post:: /prices/oracle/existence
+
+   Doing a ``POST`` on this Colibri endpoint returns whether the global database has a price from an oracle for each of the given assets.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /prices/oracle/existence HTTP/1.1
+      Host: localhost:4343
+      Content-Type: application/json;charset=UTF-8
+
+      {"identifiers": ["EUR", "ETH"]}
+
+   :reqjson list[string] identifiers: The identifiers of the assets to check.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {"EUR": true, "ETH": false},
+          "message": ""
+      }
+
+   :resjson object result: Maps each identifier to whether it has a price.
+
+   :statuscode 200: Prices successfully checked.
+   :statuscode 500: Internal Colibri error.
+
+Getting asset mappings
+----------------------
+
+.. http:post:: /assets/mappings
+
+   Doing a ``POST`` on this Colibri endpoint returns the details of the given assets and NFTs, and of the collections they belong to. Unknown identifiers are left out.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /assets/mappings HTTP/1.1
+      Host: localhost:4343
+      Content-Type: application/json;charset=UTF-8
+
+      {"identifiers": ["eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"]}
+
+   :reqjson list[string] identifiers: The identifiers of the assets to look up.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {
+              "assets": {
+                  "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F": {
+                      "name": "Multi Collateral Dai",
+                      "symbol": "DAI",
+                      "asset_type": "evm token",
+                      "collection_id": "23",
+                      "evm_chain": "ethereum",
+                      "coingecko": "dai",
+                      "cryptocompare": "DAI"
+                  }
+              },
+              "asset_collections": {
+                  "23": {
+                      "name": "Multi Collateral Dai",
+                      "symbol": "DAI",
+                      "main_asset": "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"
+                  }
+              }
+          },
+          "message": ""
+      }
+
+   :resjson object assets: Maps each identifier to the details of the asset. Attributes without a value are left out.
+   :resjson object asset_collections: Maps the identifier of each collection to its name, symbol and main asset.
+
+   :statuscode 200: Assets successfully queried.
+   :statuscode 400: The database could not be queried.
+
+Getting the assets of a collection
+----------------------------------
+
+.. http:get:: /assets/collections
+
+   Doing a ``GET`` on this Colibri endpoint returns the assets of a collection.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /assets/collections?collection_id=1 HTTP/1.1
+      Host: localhost:4343
+
+   :query int collection_id: The identifier of the collection.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": [
+              "eip155:1/erc20:0x111111111117dC0aa78b770fA6A738034120C302",
+              "eip155:137/erc20:0x9c2C5fd7b07E95EE044DDeba0E97a665F142394f"
+          ],
+          "message": ""
+      }
+
+   :resjson list[string] result: The identifiers of the assets.
+
+   :statuscode 200: Assets successfully queried.
+   :statuscode 500: Internal Colibri error.
+
+Getting the ignored assets
+--------------------------
+
+.. http:get:: /assets/ignored
+
+   Doing a ``GET`` on this Colibri endpoint returns the assets that the user ignores.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /assets/ignored HTTP/1.1
+      Host: localhost:4343
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": ["eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"],
+          "message": ""
+      }
+
+   :resjson list[string] result: The identifiers of the ignored assets.
+
+   :statuscode 200: Ignored assets successfully queried.
+   :statuscode 400: The database could not be queried, for example because it is not unlocked.
+
+Getting asset icons
+-------------------
+
+.. http:get:: /assets/icon
+
+   Doing a ``GET`` on this Colibri endpoint returns the icon of an asset, or the one of its collection if it has none. It only reads local icons: use ``HEAD`` to have a missing one downloaded.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /assets/icon?asset_id=ETH HTTP/1.1
+      Host: localhost:4343
+
+   :query string asset_id: The identifier of the asset.
+   :query string match_header: Optional. The MD5 hash of the icon that the client already has.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: image/png
+
+   :statuscode 200: The data of the icon.
+   :statuscode 304: The icon still has the hash given in ``match_header``.
+   :statuscode 404: There is no icon for the asset.
+
+.. http:head:: /assets/icon
+
+   Doing a ``HEAD`` on this Colibri endpoint checks if the icon of an asset exists and starts downloading it if it does not.
+
+   :query string asset_id: The identifier of the asset.
+   :query bool force_refresh: Optional. Whether to download the icon again even if it exists.
+
+   :statuscode 200: The icon exists.
+   :statuscode 202: The icon is being downloaded.
+   :statuscode 404: No icon was found for the asset the last time it was queried.
+   :statuscode 500: Internal Colibri error.
+
 
 Querying all supported assets
 -----------------------------
@@ -353,6 +645,67 @@ Search for assets (Levenshtein)
    :statuscode 400: Neither ``value`` nor ``address`` was provided, or invalid parameters.
    :statuscode 500: Internal Colibri error.
 
+Estimate whether tokens are spam
+--------------------------------
+
+.. http:post:: /assets/spam/predict
+
+   Doing a ``POST`` on this Colibri endpoint returns an advisory spam estimate for each of the given ERC20 tokens. It only uses local data: the token's metadata and, if a transaction is given, its saved receipt. Nothing is marked as spam.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /assets/spam/predict HTTP/1.1
+      Host: localhost:4343
+      Content-Type: application/json;charset=UTF-8
+
+      {
+        "tokens": [
+          {
+            "identifier": "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F",
+            "tx_reference": "0x8d822b87407698dd869e830699782291155d0276c5a7e5179cb173608554e41f"
+          }
+        ]
+      }
+
+   :reqjson list[object] tokens: The tokens to estimate, between 1 and 100.
+   :reqjson string identifier: The identifier of the token.
+   :reqjson string tx_reference: The hash of a transaction the token appeared in, used as context for the estimate. Optional.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {
+              "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F": {
+                  "spam_probability": 0.02,
+                  "flagged": false,
+                  "threshold": 0.5,
+                  "observed_signals": [
+                      {"field": "context", "code": "max_token_transfers", "value": 1.0}
+                  ],
+                  "model_reasons": [
+                      {"feature": "max_token_transfers", "value": 1.0, "probability_delta": -0.01}
+                  ]
+              }
+          },
+          "message": ""
+      }
+
+   :resjson object result: The estimate of each token, keyed by identifier. ``null`` for a token without an estimate: it is not a known ERC20 token, its local data can't be read, or it has neither a usable name nor symbol.
+   :resjson float spam_probability: The estimated probability that the token is spam.
+   :resjson bool flagged: Whether the model considers the token spam.
+   :resjson float threshold: The decision threshold of the model.
+   :resjson list[object] observed_signals: What was observed about the token. ``field`` is ``"name"``, ``"symbol"`` or ``"context"`` and ``code`` says what was seen, e.g. ``"url"``, ``"mixed_scripts"`` or ``"lookalike_symbol"``. ``value`` is only present for ``"max_token_transfers"`` and ``"mean_token_transfers"``.
+   :resjson list[object] model_reasons: How much each ``feature``, with its ``value``, moved the probability (``probability_delta``).
+   :statuscode 200: Estimates returned.
+   :statuscode 400: The number of tokens is out of bounds, a field is empty, no user is logged in, or the local data could not be queried.
+
 Handling user creation, sign-in, log-out and querying
 =======================================================
 
@@ -434,7 +787,7 @@ Handling user creation, sign-in, log-out and querying
                ],
               "settings": {
                   "have_premium": true,
-                  "version": "6",
+                  "version": 54,
                   "last_write_ts": 1571552172,
                   "premium_should_sync": true,
                   "include_crypto2crypto": true,
@@ -452,7 +805,7 @@ Handling user creation, sign-in, log-out and querying
                   "current_price_oracles": ["cryptocompare", "coingecko"],
                   "historical_price_oracles": ["cryptocompare", "coingecko"],
                   "ssf_graph_multiplier": 2,
-                  "non_sync_exchanges": [{"location": "binance", "name": "binance1"}]
+                  "non_syncing_exchanges": ["c3a1b2d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"]
               }
           },
           "message": ""
@@ -505,7 +858,7 @@ Handling user creation, sign-in, log-out and querying
                ],
               "settings": {
                   "have_premium": true,
-                  "version": "6",
+                  "version": 54,
                   "last_write_ts": 1571552172,
                   "premium_should_sync": true,
                   "include_crypto2crypto": true,
@@ -523,7 +876,7 @@ Handling user creation, sign-in, log-out and querying
                   "current_price_oracles": ["cryptocompare", "coingecko"],
                   "historical_price_oracles": ["cryptocompare", "coingecko"],
                   "ssf_graph_multiplier": 2,
-                  "non_sync_exchanges": [{"location": "binance", "name": "binance1"}]
+                  "non_syncing_exchanges": ["c3a1b2d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"]
               }
           },
           "message": ""
@@ -937,6 +1290,12 @@ Querying premium capabilities
    - `asset_movement_matching`: Object with:
      - `enabled` (Boolean): Enables automatic matching of exchange asset movements with onchain events when triggering the matching task. Also gates the automatic matching of the two legs of cross-chain bridge transfers.
      - `minimum_tier` (String): The minimum tier required to unlock this capability.
+   - `gnosispay`: Object with:
+     - `enabled` (Boolean): Enables querying Gnosis Pay for merchant details.
+     - `minimum_tier` (String): The minimum tier required to unlock this capability.
+   - `monerium`: Object with:
+     - `enabled` (Boolean): Enables querying Monerium for bank transfer details.
+     - `minimum_tier` (String): The minimum tier required to unlock this capability.
    - `mcp`: Object with:
      - `enabled` (Boolean): Enables the MCP server's tools. The `info` tool is always available; every other tool refuses to answer without this capability.
      - `minimum_tier` (String): The minimum tier required to unlock this capability.
@@ -988,6 +1347,14 @@ Querying premium capabilities
               "enabled": true,
               "minimum_tier": "Basic"
             },
+            "gnosispay": {
+              "enabled": true,
+              "minimum_tier": "Basic"
+            },
+            "monerium": {
+              "enabled": true,
+              "minimum_tier": "Basic"
+            },
             "mcp": {
               "enabled": true,
               "minimum_tier": "Basic"
@@ -1000,6 +1367,108 @@ Querying premium capabilities
    :statuscode 200: capabilities successfully queried
    :statuscode 401: User is not logged in
    :statuscode 409: The external premium service could not be reached or returned unexpected response.
+
+Session authentication
+======================
+
+.. http:post:: /api/(version)/users/(username)/authenticate
+
+   Doing a POST on this endpoint proves the password of a user and sets the ``rotki_session`` cookie, before the user is unlocked. Only deployments with session authentication, such as Docker, use it. Elsewhere it does nothing and succeeds. Proving the password from a new browser ends the previous session of the user.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /api/1/users/john/authenticate HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"password": "supersecurepassword"}
+
+   :reqjson string password: The password of the user.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {},
+          "message": ""
+      }
+
+   :statuscode 200: The password is correct, or session authentication is off.
+   :statuscode 400: Provided JSON is in some way malformed.
+   :statuscode 401: Wrong username or password.
+   :statuscode 409: Another user is already logged in.
+   :statuscode 500: Internal rotki error.
+
+.. http:get:: /api/(version)/session/validate
+
+   Doing a GET on this endpoint tells whether the request carries the cookie of the active session.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/session/validate HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": true,
+          "message": ""
+      }
+
+   :resjson bool result: Always true.
+
+   :statuscode 200: The session is valid.
+   :statuscode 401: There is no valid session cookie, or session authentication is off.
+   :statuscode 500: Internal rotki error.
+
+.. http:post:: /api/(version)/mcp/token
+
+   Doing a POST on this endpoint returns a bearer token with which an MCP client can read the data of the active session. It needs the session cookie, so it only works with session authentication.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /api/1/mcp/token HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {
+              "access_token": "TOKEN",
+              "expires_at": 1600000000,
+              "token_type": "Bearer"
+          },
+          "message": ""
+      }
+
+   :resjson string access_token: The token.
+   :resjson int expires_at: The timestamp at which the token expires.
+   :resjson string token_type: Always ``"Bearer"``.
+
+   :statuscode 200: The token was created.
+   :statuscode 401: There is no valid session cookie, or session authentication is off.
+   :statuscode 500: Internal rotki error.
+
 
 Modify user password
 ========================
@@ -1201,7 +1670,7 @@ Getting or modifying settings
       {
           "result": {
               "have_premium": false,
-              "version": "6",
+              "version": 54,
               "last_write_ts": 1571552172,
               "premium_should_sync": true,
               "include_crypto2crypto": true,
@@ -1224,7 +1693,28 @@ Getting or modifying settings
               },
               "default_evm_indexer_order": ["etherscan", "blockscout", "routescan"],
               "ssf_graph_multiplier": 2,
-              "non_sync_exchanges": [{"location": "binance", "name": "binance1"}],
+              "non_syncing_exchanges": ["c3a1b2d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"],
+              "dot_rpc_endpoint": "",
+              "beacon_rpc_endpoint": "https://ethereum-beacon-api.publicnode.com",
+              "infer_zero_timed_balances": false,
+              "query_retry_limit": 5,
+              "connect_timeout": 30,
+              "read_timeout": 30,
+              "btc_mempool_api": "",
+              "btc_derivation_gap_limit": 20,
+              "calculate_past_cost_basis": true,
+              "include_fees_in_cost_basis": true,
+              "use_asset_collections_in_cost_basis": true,
+              "treat_eth2_as_eth": true,
+              "eth_staking_taxable_after_withdrawal_enabled": true,
+              "display_date_in_localtime": true,
+              "pnl_csv_with_formulas": true,
+              "pnl_csv_have_summary": false,
+              "evmchains_to_skip_detection": ["avax"],
+              "disabled_chain_queries": {},
+              "mcp_privacy_mode": "balanced",
+              "ipfs_gateway": "",
+              "last_data_migration": 30,
               "cost_basis_method": "fifo",
               "oracle_penalty_threshold_count": 5,
               "oracle_penalty_duration": 1800,
@@ -1243,7 +1733,8 @@ Getting or modifying settings
               "suppress_missing_key_msg_services": ["etherscan"],
               "auto_create_profit_events": false,
               "internal_txs_to_repull": 20,
-              "internal_tx_conflict_repull_frequency": 3600
+              "internal_tx_conflict_repull_frequency": 3600,
+              "negative_balance_dust_threshold": "0.000000000000000001"
           },
           "message": ""
       }
@@ -1272,6 +1763,22 @@ Getting or modifying settings
    :resjson list default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
    :resjson string cost_basis_method: Defines which method to use during the cost basis calculation. Currently supported: fifo, lifo.
+   :resjson bool have_premium: Whether the user has an active premium subscription. Read only.
+   :resjson int last_data_migration: The last data migration that ran on the database. Read only.
+   :resjson string btc_mempool_api: URL of a mempool.space compatible API to query for bitcoin. Empty uses the default ones.
+   :resjson int btc_derivation_gap_limit: The number of consecutive unused addresses after which deriving addresses from an xpub stops. Default is 20.
+   :resjson bool calculate_past_cost_basis: Whether events before the report period are processed too, so that assets bought earlier and sold inside it have a cost basis.
+   :resjson bool include_fees_in_cost_basis: Whether fees paid on a trade are added to the cost basis of the asset instead of counting as a separate expense.
+   :resjson bool use_asset_collections_in_cost_basis: Whether the assets of a collection, such as a token and its bridged versions, share one cost basis.
+   :resjson bool treat_eth2_as_eth: Whether staked ETH is treated as the same asset as ETH.
+   :resjson bool eth_staking_taxable_after_withdrawal_enabled: Whether ETH staking rewards are taxable only once withdrawals are enabled.
+   :resjson bool display_date_in_localtime: Whether dates are displayed in local time instead of UTC.
+   :resjson bool pnl_csv_with_formulas: Whether the exported PnL CSV contains formulas.
+   :resjson bool pnl_csv_have_summary: Whether the exported PnL CSV contains a summary.
+   :resjson list evmchains_to_skip_detection: EVM chains for which accounts are not detected automatically.
+   :resjson object disabled_chain_queries: Maps blockchains that should not be queried to a list of addresses. An empty list disables the whole chain.
+   :resjson string mcp_privacy_mode: How much detail the MCP server exposes. One of ``"balanced"``, ``"strict"`` or ``"raw"``. Default is ``"balanced"``.
+   :resjson string ipfs_gateway: URL of a custom IPFS gateway. Empty uses the default ones.
    :resjson string address_name_priority: Defines the priority to search for address names. From first to last location in this array, the first name found will be displayed.
    :resjson bool infer_zero_timed_balances: A boolean denoting whether to infer zero timed balances for assets that have no balance at a specific time. This is useful for showing zero balance periods in graphs.
    :resjson int query_retry_limit: The number of times to retry a query to external services before giving up. Default is 5.
@@ -1290,6 +1797,7 @@ Getting or modifying settings
    :resjson int asset_movement_time_range: The time range before/after the asset movement (depending on if its a deposit/withdrawal) in which to check for possible matching events. Default is 54000 (15 hours). Note: there is also a 1 hour tolerance on the other side of the asset movement, since some exchanges do not provide accurate timestamps.
    :resjson list suppress_missing_key_msg_services: A list of services for which the missing api key WS message should be suppressed. Empty list by default.
    :resjson bool auto_create_profit_events: A boolean denoting whether profit history events are automatically created when protocol withdrawal events exceed deposits during historical balances processing. Default is ``false``.
+   :resjson string negative_balance_dust_threshold: The largest shortfall, in units of the asset, that historical balance processing treats as dust instead of a negative balance. A decimal between 0 and 1 with at most 78 decimal places. Default is ``"0.000000000000000001"``.
    :resjson int internal_txs_to_repull: The number of internal transaction conflicts to repull per periodic task run. Must be at least 1. Default is 20.
    :resjson int internal_tx_conflict_repull_frequency: The frequency in seconds at which internal transaction conflicts are re-pulled. Must be at least 30. Default is 3600 (every hour).
 
@@ -1335,6 +1843,20 @@ Getting or modifying settings
    :resjson list[optional] default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :reqjson list non_syncing_exchanges: A list of exchange connection identifiers. These connections will be ignored when querying the history. Example: ``["0b6f5c1e-3f2a-4a4e-8d1c-5e7a9b2c4d6f"]``.
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
+   :reqjson string[optional] btc_mempool_api: URL of a mempool.space compatible API to query for bitcoin. Empty uses the default ones.
+   :reqjson int[optional] btc_derivation_gap_limit: The number of consecutive unused addresses after which deriving addresses from an xpub stops. Default is 20.
+   :reqjson bool[optional] calculate_past_cost_basis: Whether events before the report period are processed too, so that assets bought earlier and sold inside it have a cost basis.
+   :reqjson bool[optional] include_fees_in_cost_basis: Whether fees paid on a trade are added to the cost basis of the asset instead of counting as a separate expense.
+   :reqjson bool[optional] use_asset_collections_in_cost_basis: Whether the assets of a collection, such as a token and its bridged versions, share one cost basis.
+   :reqjson bool[optional] treat_eth2_as_eth: Whether staked ETH is treated as the same asset as ETH.
+   :reqjson bool[optional] eth_staking_taxable_after_withdrawal_enabled: Whether ETH staking rewards are taxable only once withdrawals are enabled.
+   :reqjson bool[optional] display_date_in_localtime: Whether dates are displayed in local time instead of UTC.
+   :reqjson bool[optional] pnl_csv_with_formulas: Whether the exported PnL CSV contains formulas.
+   :reqjson bool[optional] pnl_csv_have_summary: Whether the exported PnL CSV contains a summary.
+   :reqjson list[optional] evmchains_to_skip_detection: EVM chains for which accounts are not detected automatically.
+   :reqjson object[optional] disabled_chain_queries: Maps blockchains that should not be queried to a list of addresses. An empty list disables the whole chain.
+   :reqjson string[optional] mcp_privacy_mode: How much detail the MCP server exposes. One of ``"balanced"``, ``"strict"`` or ``"raw"``. Default is ``"balanced"``.
+   :reqjson string[optional] ipfs_gateway: URL of a custom IPFS gateway. Empty uses the default ones.
    :resjson bool infer_zero_timed_balances: A boolean denoting whether to infer zero timed balances for assets that have no balance at a specific time. This is useful for showing zero balance periods in graphs.
    :resjson int query_retry_limit: The number of times to retry a query to external services before giving up. Default is 5.
    :resjson int connect_timeout: The number of seconds to wait before giving up on establishing a connection to an external service. Default is 30.
@@ -1354,6 +1876,7 @@ Getting or modifying settings
    :resjson bool[optional] auto_create_profit_events: A boolean denoting whether profit history events are automatically created when protocol withdrawal events exceed deposits during historical balances processing.
    :reqjson int[optional] internal_txs_to_repull: The number of internal transaction conflicts to repull per periodic task run. Must be at least 1. Default is 20.
    :reqjson int[optional] internal_tx_conflict_repull_frequency: The frequency in seconds at which internal transaction conflicts are re-pulled. Must be at least 30. Default is 3600 (every hour).
+   :reqjson string[optional] negative_balance_dust_threshold: The largest shortfall, in units of the asset, that historical balance processing treats as dust instead of a negative balance. A decimal between 0 and 1 with at most 78 decimal places. Default is ``"0.000000000000000001"``.
 
    **Example Response**:
 
@@ -1365,7 +1888,7 @@ Getting or modifying settings
       {
           "result": {
               "have_premium": false,
-              "version": "6",
+              "version": 54,
               "last_write_ts": 1571552172,
               "premium_should_sync": true,
               "include_crypto2crypto": true,
@@ -1383,7 +1906,7 @@ Getting or modifying settings
               "current_price_oracles": ["cryptocompare"],
               "historical_price_oracles": ["coingecko", "cryptocompare"],
               "ssf_graph_multiplier": 2,
-              "non_sync_exchanges": [{"location": "binance", "name": "binance1"}],
+              "non_syncing_exchanges": ["c3a1b2d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"],
               "auto_delete_calendar_entries": true,
               "auto_create_calendar_reminders": true,
               "ask_user_upon_size_discrepancy": true,
@@ -1396,7 +1919,8 @@ Getting or modifying settings
               "suppress_missing_key_msg_services": ["etherscan"],
               "auto_create_profit_events": false,
               "internal_txs_to_repull": 20,
-              "internal_tx_conflict_repull_frequency": 3600
+              "internal_tx_conflict_repull_frequency": 3600,
+              "negative_balance_dust_threshold": "0.000000000000000001"
           },
           "message": ""
       }
@@ -1639,7 +2163,13 @@ Adding information for web3 nodes
                  "owned": false,
                  "weight": "40.00",
                  "active": true,
-                 "blockchain": "eth"
+                 "blockchain": "eth",
+                 "runtime_status": "ready",
+                 "ready": true,
+                 "cooldown_until": null,
+                 "last_error": null,
+                 "last_error_kind": null,
+                 "last_success_timestamp": 1572345881
              },
              {
                  "identifier": 2,
@@ -1680,6 +2210,12 @@ Adding information for web3 nodes
    :resjson string weight: Weight of the node in the range of 0 to 100 with 2 decimals.
    :resjson string owned: True if the user owns the node or false if is a public node.
    :resjson string active: True if the node should be used or false if it shouldn't.
+   :resjson string runtime_status: Either ``"ready"``, or ``"cooling_down"`` when the node is skipped for a while after failing.
+   :resjson bool ready: True if the node can be queried now.
+   :resjson int cooldown_until: The unix timestamp until which the node is skipped, or null.
+   :resjson string last_error: The last error of the node, or null.
+   :resjson string last_error_kind: The kind of the last error, or null.
+   :resjson int last_success_timestamp: The unix timestamp of the last successful query, or null.
    :resjson bool is_archive: [Optional] Only present for RPC nodes that are currently connected. Not applicable to indexers (e.g., etherscan). True if the node is an archive node, false otherwise.
 
    :statuscode 200: Querying was successful
@@ -1798,14 +2334,15 @@ Adding information for web3 nodes
          Content-Type: application/json
 
          {
-         "result": {
-            errors: [{
-                  "name": "Cloudflare",
-                  "error": "Example error"
-               }]
-            },
-         },
-         "message": ""
+             "result": {
+                 "errors": [
+                     {
+                         "name": "Cloudflare",
+                         "error": "Example error"
+                     }
+                 ]
+             },
+             "message": ""
          }
 
       :resjson list errors: A list with information about the web3 nodes that couldn't be connected. Empty if all the nodes were connected.
@@ -1880,15 +2417,16 @@ Async tasks belong to the client that spawned them. A client identifies itself w
           "result": {
               "status": "completed",
               "outcome": {
-                  "per_account": {"BTC": { "standalone": {
+                  "result": {"per_account": {"btc": { "standalone": {
                       "1Ec9S8KSw4UXXhqkoG3ZD31yjtModULKGg": {
                               "amount": "10",
                               "value": "70500.15"
                           }}
                   }},
-                  "totals": {"BTC": {"amount": "10", "usd_value": "70500.15"}},
-                  "status_code": 200
-              }
+                  "totals": {"assets": {"BTC": {"address": {"amount": "10", "value": "70500.15"}}}, "liabilities": {}}},
+                  "message": ""
+              },
+              "status_code": 200
           },
           "message": ""
       }
@@ -1951,8 +2489,8 @@ Cancel ongoing async tasks
 
       .. http:example:: curl wget httpie python-requests
 
-	 DELETE /api/1/tasks/42 HTTP/1.1
-	 Host: localhost:5042
+          DELETE /api/1/tasks/42 HTTP/1.1
+          Host: localhost:5042
 
       **Example Response**:
 
@@ -1960,12 +2498,12 @@ Cancel ongoing async tasks
 
       .. sourcecode:: http
 
-	 HTTP/1.1 200 OK
-	 Content-Type: application/json
+          HTTP/1.1 200 OK
+          Content-Type: application/json
 
-	 {
-	     "result": true, "message": ""
-	 }
+          {
+              "result": true, "message": ""
+          }
 
       :resjson bool result: True if the task was canceled and false otherwise.
 
@@ -1991,7 +2529,7 @@ Trigger an async task
 
         .. http:example:: curl wget httpie python-requests
 
-          POST /api/(version)/tasks/trigger HTTP/1.1
+          POST /api/1/tasks/trigger HTTP/1.1
           Host: localhost:5042
           Content-Type: application/json;charset=UTF-8
 
@@ -2036,7 +2574,7 @@ Enable or disable the periodic task scheduler
 
         .. http:example:: curl wget httpie python-requests
 
-          PUT /api/(version)/tasks/scheduler HTTP/1.1
+          PUT /api/1/tasks/scheduler HTTP/1.1
           Host: localhost:5042
           Content-Type: application/json;charset=UTF-8
 
@@ -2106,10 +2644,9 @@ Query the latest price of assets
               "assets": {
                   "BTC": ["34758.11", 1],
                   "ETH": ["1302.62", 2],
-                  "EUR": ["1.209", 8],
-                  "GBP": ["1.362", 8],
+                  "EUR": ["1.209", 7],
                   "eip155:1/erc20:0x514910771AF9Ca656af840dff83E8264EcF986CA": ["20.29", 1],
-                  "USD": ["1", 8]
+                  "USD": ["1", 7]
               },
               "target_asset": "USD",
               "oracles": {
@@ -2119,7 +2656,12 @@ Query the latest price of assets
                 "uniswapv3": 4,
                 "manualcurrent": 5,
                 "blockchain": 6,
-                "fiat": 7
+                "fiat": 7,
+                "defillama": 8,
+                "kraken": 9,
+                "alchemy": 10,
+                "moralis": 11,
+                "birdeye": 12
               }
           },
           "message": ""
@@ -2153,7 +2695,7 @@ Get current price and custom price for NFT assets
 
       {"lps_handling": "all_nfts"}
 
-    :reqjson string[optional] lps_handling: A flag to specify how to handle LP NFTs. Possible values are `'all_nfts'` (default), `'only_lps'` and `'exclude_lps'`. You can use 'only_lps' if you want to only include LPs NFTs in the result or you can use 'exclude_lps' if you want NFTs not marked as LP positions.
+   :reqjson string[optional] lps_handling: A flag to specify how to handle LP NFTs. Possible values are `'all_nfts'` (default), `'only_lps'` and `'exclude_lps'`. You can use 'only_lps' if you want to only include LPs NFTs in the result or you can use 'exclude_lps' if you want NFTs not marked as LP positions.
 
 
    **Example Response**:
@@ -2177,7 +2719,7 @@ Get current price and custom price for NFT assets
                   "price_asset": "USD",
                   "price_in_asset": "155.13",
                   "price": "155.13"
-              }]
+              }],
           "message": ""
       }
 
@@ -2278,7 +2820,7 @@ Add manual current price for an asset
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -2316,7 +2858,7 @@ Delete an asset that has manual price set
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -2621,7 +3163,6 @@ Query the historical price of assets
    :statuscode 500: Internal rotki error
 
 
-
 Get the supported banks
 =======================
 
@@ -2804,6 +3345,7 @@ Sync bank transactions
 Query bank balances
 ===================
 
+.. http:get:: /api/(version)/banks/balances
 .. http:get:: /api/(version)/banks/balances/(connector)
 
    Doing a GET on this endpoint returns aggregate balances and the individual connections with their account balances. The optional connector path limits the result to that connector's connections. Omitting it (``/banks/balances``) queries every bank connection.
@@ -2991,7 +3533,7 @@ Setup or remove an exchange
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -3035,7 +3577,7 @@ Edit an exchange entry
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -3106,7 +3648,7 @@ Querying the balances of exchanges
    :statuscode 409: Exchange is not registered or none of its connections could be queried. Check error message for details.
    :statuscode 500: Internal rotki error
 
-.. http:get:: /api/(version)/exchanges/balances/
+.. http:get:: /api/(version)/exchanges/balances
 
    Doing a GET on the exchanges balances endpoint will return the balances of each exchange connection, along with the total of each location. If a value threshold is provided, only the totals are filtered; the balances of each connection are still returned in full.
 
@@ -3177,6 +3719,7 @@ Querying the balances of exchanges
 Purging locally saved data for exchanges
 =========================================
 
+.. http:delete:: /api/(version)/exchanges/data
 .. http:delete:: /api/(version)/exchanges/data/(location)
 
    Doing a DELETE on the appropriate exchanges trades endpoint will delete the cached trades, deposits and withdrawals for that exchange. If no exchange is given then all exchanges will be affected. Next time exchange history is queried, everything will be queried again, and may take some time.
@@ -3186,11 +3729,13 @@ Purging locally saved data for exchanges
 
    .. http:example:: curl wget httpie python-requests
 
-      DELETE /api/1/exchanges/delete/binance HTTP/1.1
+      DELETE /api/1/exchanges/data/binance HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {}
+      {"data_type": "trades"}
+
+   :reqjson string data_type: Optional. What to purge, one of ``"all"``, ``"trades"``, ``"asset_movements"`` or ``"other"``. Defaults to ``"all"``.
 
 
    **Example Response**:
@@ -3259,6 +3804,9 @@ Get latest raw blockchain transaction timestamps
           "scroll": {"latest_timestamp": 0, "addresses": {}},
           "binance_sc": {"latest_timestamp": 0, "addresses": {}},
           "monad": {"latest_timestamp": 0, "addresses": {}},
+          "sonic": {"latest_timestamp": 0, "addresses": {}},
+          "ink": {"latest_timestamp": 0, "addresses": {}},
+          "robinhood": {"latest_timestamp": 0, "addresses": {}},
           "zksync_lite": {"latest_timestamp": 0, "addresses": {}},
           "btc": {"latest_timestamp": 0, "addresses": {}},
           "bch": {"latest_timestamp": 0, "addresses": {}},
@@ -3357,7 +3905,7 @@ Get latest raw blockchain transaction timestamps
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -3522,7 +4070,7 @@ Decode transactions that haven't been decoded yet
 
       {
           "async_query": false,
-	      "ignore_cache": false,
+              "ignore_cache": false,
           "chain": "eth"
       }
 
@@ -3741,6 +4289,7 @@ Decode transactions that haven't been decoded yet
 Purging locally saved data for ethereum modules
 ====================================================
 
+.. http:delete:: /api/(version)/blockchains/eth/modules/data
 .. http:delete:: /api/(version)/blockchains/eth/modules/(name)/data
 
    Doing a DELETE on the data of a specific ETH module will purge all locally saved data for the module. Can also purge all module data by doing a ``DELETE`` on ``/api/(version)/blockchains/eth/modules/data`` in which case all module data will be purged.
@@ -3785,11 +4334,11 @@ Getting all supported chains
 
     .. http:example:: curl wget httpie python-requests
 
-    GET /api/(version)/blockchains/supported HTTP/1.1
-    Host: localhost:5042
-    Content-Type: application/json;charset=UTF-8
+      GET /api/1/blockchains/supported HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
 
-    {}
+      {}
 
     **Example Response**
 
@@ -3903,7 +4452,7 @@ Getting all supported chains
                     "name": "zksync",
                     "type": "evmlike",
                     "native_token": "ETH",
-                    "image": "zksync_lite.svg",
+                    "image": "zksync_lite.svg"
                 }
             ],
             "message": ""
@@ -4010,7 +4559,7 @@ Get oracle price cache data
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"async_query": true}
+      {"async_query": false}
 
    :reqjson string name: The name of the oracle for which to create the cache. Valid values are ``"cryptocompare"`` and ``"coingecko"``.
 
@@ -4026,13 +4575,13 @@ Get oracle price cache data
           "result": [{
               "from_asset": "ETH",
               "to_asset": "EUR",
-              "from_timestamp": "1417447629",
-              "to_timestamp": "1611848905",
+              "from_timestamp": 1417447629,
+              "to_timestamp": 1611848905
           }, {
               "from_asset": "BTC",
               "to_asset": "USD",
-              "from_timestamp": "1437457629",
-              "to_timestamp": "1601348905",
+              "from_timestamp": 1437457629,
+              "to_timestamp": 1601348905
           }],
           "message": ""
       }
@@ -4052,7 +4601,7 @@ Get oracle price cache data
 Get supported oracles
 =======================
 
-.. http:get:: /api/(version)/oracles/
+.. http:get:: /api/(version)/oracles
 
    Doing a GET on this endpoint will return information on all supported oracles.
 
@@ -4061,7 +4610,7 @@ Get supported oracles
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/oracles/ HTTP/1.1
+      GET /api/1/oracles HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -4090,8 +4639,8 @@ Get supported oracles
               }, {
                   "id": "coingecko",
                   "name": "Coingecko"
-              }],
-
+              }]
+          },
           "message": ""
       }
 
@@ -4111,7 +4660,7 @@ Query supported ethereum modules
 
    .. http:example:: curl wget httpie python-requests
 
-      DELETE /api/1/blockchains/eth/modules HTTP/1.1
+      GET /api/1/blockchains/eth/modules HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -4128,13 +4677,13 @@ Query supported ethereum modules
       { "result": [{
               "id": "uniswap",
               "name": "Uniswap"
-          }], [{
+          }, {
               "id": "yearn_vaults",
               "name": "Yearn Vaults"
-          }], [{
+          }, {
               "id": "makerdao_dsr",
               "name": "MakerDAO DSR"
-          }]
+          }],
           "message": "" }
 
    :resjson object result: A list of all supported module each with its id and human readable name
@@ -4147,7 +4696,7 @@ Query supported ethereum modules
 Querying blockchain transactions
 =================================
 
-.. http:post:: /api/(version)/blockchains/transactions/
+.. http:post:: /api/(version)/blockchains/transactions
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
@@ -4211,7 +4760,7 @@ Querying tags
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/tags/ HTTP/1.1
+      GET /api/1/tags HTTP/1.1
       Host: localhost:5042
 
    .. _tags_response:
@@ -4263,7 +4812,7 @@ Adding new tags
 
    .. http:example:: curl wget httpie python-requests
 
-      PUT /api/1/tags/ HTTP/1.1
+      PUT /api/1/tags HTTP/1.1
       Host: localhost:5042
       Accept: application/json, text/javascript
       Content-Type: application/json;charset=UTF-8
@@ -4331,7 +4880,7 @@ Editing a tag
 
    .. http:example:: curl wget httpie python-requests
 
-      PATCH /api/1/tags/ HTTP/1.1
+      PATCH /api/1/tags HTTP/1.1
       Host: localhost:5042
       Accept: application/json, text/javascript
       Content-Type: application/json;charset=UTF-8
@@ -4399,7 +4948,7 @@ Deleting a tag
 
    .. http:example:: curl wget httpie python-requests
 
-      DELETE /api/1/tags/ HTTP/1.1
+      DELETE /api/1/tags HTTP/1.1
       Host: localhost:5042
       Accept: application/json, text/javascript
       Content-Type: application/json;charset=UTF-8
@@ -4446,7 +4995,8 @@ Deleting a tag
 Querying onchain balances
 ==========================
 
-.. http:get:: /api/(version)/balances/blockchains/(blockchain)/
+.. http:get:: /api/(version)/balances/blockchains
+.. http:get:: /api/(version)/balances/blockchains/(blockchain)
 
    Query on-chain balances for tracked accounts. Specify a blockchain to query only that chain. Available blockchains: ``BTC``, ``BCH``, ``DOGE``, ``ETH``, ``ETH2``, ``KSM``, ``DOT``, ``AVAX``, ``SOL``.
 
@@ -4456,13 +5006,13 @@ Querying onchain balances
       This endpoint can be queried asynchronously using ``"async_query": true``.
 
    .. note::
-      This endpoint is cache-only. To force a refresh use ``POST /api/(version)/balances/blockchains/(blockchain)/``.
+      This endpoint is cache-only. To force a refresh use ``POST /api/(version)/balances/blockchains/(blockchain)``.
 
    **Example Request**:
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/balances/blockchains/?value_threshold=1000 HTTP/1.1
+      GET /api/1/balances/blockchains?value_threshold=1000 HTTP/1.1
       Host: localhost:5042
 
    :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
@@ -4486,77 +5036,85 @@ Querying onchain balances
                   "btc": {
                       "standalone": {
                           "3Kb9QPcTUJKspzjQFBppfXRcWew6hyDAPb": {
-                              "amount": "0.5", "usd_value": "3770.075"
+                              "amount": "0.5", "value": "3770.075"
                           }, "33hjmoU9XjEz8aLxf44FNGB8TdrLkAVBBo": {
-                              "amount": "0.5", "usd_value": "3770.075"
+                              "amount": "0.5", "value": "3770.075"
                       }},
                       "xpubs": [{
                               "xpub": "xpub68V4ZQQ62mea7ZUKn2urQu47Bdn2Wr7SxrBxBDDwE3kjytj361YBGSKDT4WoBrE5htrSB8eAMe59NPnKrcAbiv2veN5GQUmfdjRddD1Hxrk",
                               "derivation_path": "m/0/0",
                               "addresses": {
                                   "1LZypJUwJJRdfdndwvDmtAjrVYaHko136r": {
-                                      "amount": "0.5", "usd_value": "3770.075"
+                                      "amount": "0.5", "value": "3770.075"
                                   },
                                   "1AMrsvqsJzDq25QnaJzX5BzEvdqQ8T6MkT": {
-                                      "amount": "0.5", "usd_value": "3770.075"
+                                      "amount": "0.5", "value": "3770.075"
                                   }
                           }}, {
                               "xpub": "zpub6quTRdxqWmerHdiWVKZdLMp9FY641F1F171gfT2RS4D1FyHnutwFSMiab58Nbsdu4fXBaFwpy5xyGnKZ8d6xn2j4r4yNmQ3Yp3yDDxQUo3q",
                               "derivation_path": "m",
                               "addresses": {
                                   "bc1qc3qcxs025ka9l6qn0q5cyvmnpwrqw2z49qwrx5": {
-                                      "amount": "0.5", "usd_value": "3770.075"
+                                      "amount": "0.5", "value": "3770.075"
                                   },
                                   "bc1qr4r8vryfzexvhjrx5fh5uj0s2ead8awpqspqra": {
-                                      "amount": "0.5", "usd_value": "3770.075"
+                                      "amount": "0.5", "value": "3770.075"
                                   }
                           }}]
                    },
                    "eth": { "0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B": {
                        "assets": {
                            "ETH": {
-                               "address": {"amount": "10", "usd_value": "1650.53"}
+                               "address": {"amount": "10", "value": "1650.53"}
                            },
                            "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F": {
-                               "address": {"amount": "15", "usd_value": "15.21"}
+                               "address": {"amount": "15", "value": "15.21"}
                            },
                            "eip155:1/erc20:0xdAC17F958D2ee523a2206206994597C13D831ec7": {
-                               "makerdao vault": {"amount": "3", "usd_value": "54"}
+                               "makerdao vault": {"amount": "3", "value": "54"}
                            }
                        },
                        "liabilities": {
                            "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F": {
-                               "makerdao vault": {"amount": "20", "usd_value": "20.35"}
+                               "makerdao vault": {"amount": "20", "value": "20.35"}
                            }
                        }
                   }},
-                   "eth2": { "0x9675faa8d15665e30d31dc10a332828fa15e2c7490f7d1894d9092901b139801ce476810f8e1e0c7658a9abdb9c4412e": {
-                       "assets": {
-                           "ETH2": {"amount": "33.12", "usd_value": "45243.21"},
+                   "eth2": {
+                       "0x9675faa8d15665e30d31dc10a332828fa15e2c7490f7d1894d9092901b139801ce476810f8e1e0c7658a9abdb9c4412e": {
+                           "assets": {
+                               "ETH2": {"address": {"amount": "33.12", "value": "45243.21"}}
+                           },
+                           "liabilities": {}
                        },
                        "0x97bc980f17f42a994827899e0720cee288b538646292ce7c866a5a5c9d1002cd1fb7a80195445be2670b64cf4d1c215e": {
-                       "assets": {
-                           "ETH2": {"amount": "32.45", "usd_value": "40241.55"},
-                       },
-                  }},
+                           "assets": {
+                               "ETH2": {"address": {"amount": "32.45", "value": "40241.55"}}
+                           },
+                           "liabilities": {}
+                       }
+                   }
               },
               "totals": {
                   "assets": {
-                      "BTC": {"amount": "1", "usd_value": "7540.15"},
-                      "ETH": {"amount": "10", "usd_value": "1650.53"},
-                      "ETH2": {"amount": "65.57", "usd_value": "85484.76"},
-                      "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F": {"amount": "15", "usd_value": "15.21"}
+                      "BTC": {"address": {"amount": "1", "value": "7540.15"}},
+                      "ETH": {"address": {"amount": "10", "value": "1650.53"}},
+                      "ETH2": {"address": {"amount": "65.57", "value": "85484.76"}},
+                      "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F": {"address": {"amount": "15", "value": "15.21"}},
+                      "eip155:1/erc20:0xdAC17F958D2ee523a2206206994597C13D831ec7": {"makerdao vault": {"amount": "3", "value": "54"}}
                   },
                   "liabilities": {
-                      "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F": {"amount": "20", "usd_value": "20.35"}
+                      "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F": {"makerdao vault": {"amount": "20", "value": "20.35"}}
                   }
-              }
+              },
+              "last_refresh_ts": {"btc": 1572345881, "eth": 1572345881, "eth2": 1572345881}
           },
           "message": ""
       }
 
-   :resjson object per_account: The blockchain balances per account per asset. Each element of this object has a blockchain asset as its key. Then each asset has an address for that blockchain as its key and each address an object with the following keys: ``"amount"`` for the amount stored in the asset in the address and ``"usd_value"`` for the equivalent USD value as of the request. For EVM accounts, balances are organized by category: ``"address"`` represents tokens held directly in the address and available for use, while protocol-specific labels (like ``"makerdao vault"``, ``"aave"``, ``"morpho"``) show tokens locked in DeFi protocols. ETH accounts may have an optional liabilities key with the same structure. BTC accounts are separated in standalone accounts and in accounts that have been derived from an xpub. The xpub ones are listed in a list under the ``"xpubs"`` key. Each entry has the xpub, the derivation path and the list of addresses and their balances.
+   :resjson object per_account: The blockchain balances per account per asset. Each element of this object has a blockchain asset as its key. Then each asset has an address for that blockchain as its key and each address an object with the following keys: ``"amount"`` for the amount stored in the asset in the address and ``"value"`` for the equivalent USD value as of the request. For EVM accounts, balances are organized by category: ``"address"`` represents tokens held directly in the address and available for use, while protocol-specific labels (like ``"makerdao vault"``, ``"aave"``, ``"morpho"``) show tokens locked in DeFi protocols. ETH accounts may have an optional liabilities key with the same structure. BTC accounts are separated in standalone accounts and in accounts that have been derived from an xpub. The xpub ones are listed in a list under the ``"xpubs"`` key. Each entry has the xpub, the derivation path and the list of addresses and their balances.
    :resjson object total: The blockchain balances in total per asset. Has 2 keys. One for assets and one for liabilities. The liabilities key may be missing if no liabilities exist.
+   :resjson object last_refresh_ts: Maps each blockchain to the unix timestamp at which its balances were last refreshed.
    :resjson object failed_chains: Only present when all blockchains were queried and some of them could not be. Maps each failed blockchain to its error. The balances shown for a failed blockchain are those of its last successful query. The response ``message`` also describes the failures.
 
    :statuscode 200: Balances successfully queried.
@@ -4565,6 +5123,41 @@ Querying onchain balances
    :statuscode 409: Invalid blockchain, or problems querying the given blockchain
    :statuscode 500: Internal rotki error
    :statuscode 502: An external service used in the query such as etherscan or blockchain.info could not be reached or returned unexpected response.
+
+Refreshing onchain balances
+===========================
+
+.. http:post:: /api/(version)/balances/blockchains
+.. http:post:: /api/(version)/balances/blockchains/(blockchain)
+
+   Doing a POST on this endpoint queries the balances again instead of reading them from the cache. Specify a blockchain to refresh only that chain.
+
+   .. note::
+      This endpoint can also be queried asynchronously by using ``"async_query": true``.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /api/1/balances/blockchains/eth HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"addresses": ["0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B"], "value_threshold": "1000"}
+
+   :reqjson bool async_query: Optional. Whether this is an asynchronous query. Defaults to false.
+   :reqjson list[string] addresses: Optional. Only refresh these addresses. They have to be valid for the given blockchain.
+   :reqjson string value_threshold: Optional. Only return balances with a value, in the user's main currency, above this threshold.
+
+   The response has the same format as `Querying onchain balances <blockchain_balances_result_>`_.
+
+   :statuscode 200: Balances successfully refreshed.
+   :statuscode 400: Provided JSON is in some way malformed.
+   :statuscode 401: User is not logged in.
+   :statuscode 409: Invalid blockchain, or problems querying the given blockchain.
+   :statuscode 500: Internal rotki error.
+   :statuscode 502: An external service used in the query could not be reached or returned an unexpected response.
+
 
 Querying all balances
 ==========================
@@ -4594,7 +5187,7 @@ Querying all balances
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"async_query": true}
+      {"async_query": false}
 
    :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
    :reqjson bool ignore_cache: Boolean denoting whether to ignore the cache for this query or not.
@@ -4812,7 +5405,7 @@ Get asset identifiers mappings
 Querying owned assets
 ======================
 
-.. http:get:: /api/(version)/assets/
+.. http:get:: /api/(version)/assets
 
    Doing a GET on the assets endpoint will return a list of all assets ever owned.
 
@@ -4821,7 +5414,7 @@ Querying owned assets
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/assets/ HTTP/1.1
+      GET /api/1/assets HTTP/1.1
       Host: localhost:5042
 
    **Example Response**:
@@ -4857,7 +5450,7 @@ Detecting owned tokens
 
   .. http:example:: curl wget httpie python-requests
 
-    GET /api/1/blockchains/eth/tokens/detect HTTP/1.1
+    POST /api/1/blockchains/eth/tokens/detect HTTP/1.1
     Host: localhost:5042
 
     {"addresses": ["0xC88eA7a5df3A7BA59C72393C5b2dc2CE260ff04D", "0xE07Af3FBEAf8584dc885f5bAA7c72419BDDf002D"]}
@@ -4881,8 +5474,8 @@ Detecting owned tokens
                 "tokens": [
                     "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F", "eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
                 ],
-                "last_update_timestamp": 1658764910,
-            },
+                "last_update_timestamp": 1658764910
+            }
         },
         "message": ""
     }
@@ -5186,6 +5779,7 @@ Checking for pending asset updates
               "local": 1,
               "remote": 4,
               "new_changes": 121
+          },
           "message": ""
       }
 
@@ -5238,7 +5832,7 @@ Performing an asset update
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -5377,39 +5971,6 @@ Replacing an asset
    :statuscode 409: Some conflict at replacing.
    :statuscode 500: Internal rotki error
 
-Querying asset icons
-======================
-
-.. http:get:: /api/(version)/assets/icon
-
-   Doing a GET on the asset icon endpoint will return the icon of the given asset. If we have no icon for an asset a 404 is returned
-
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/assets/icon?asset=eip155:1/erc20:3A0x0bc529c00C6401aEF6D220BE8C6Ea1667F6Ad93e HTTP/1.1
-      Host: localhost:5042
-
-   :reqquery string asset: Identifier of the asset to be queried.
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: image/png
-
-   :result: The data of the image
-   :statuscode 200: Icon successfully queried
-   :statuscode 202: Icon is not in the system and has been requested from coingecko but has not yet been queried.
-   :statuscode 304: Icon data has not changed. Should be cached on the client. This is returned if the given If-Match or If-None-Match header match the etag of the previous response.
-   :statuscode 400: Provided JSON is in some way malformed. Either unknown asset or invalid size.
-   :statuscode 404: We have no icon for that asset
-   :statuscode 500: Internal rotki error
-
-
 Uploading custom asset icons
 ===============================
 
@@ -5493,7 +6054,7 @@ Get connector asset mappings
 
     .. http:example:: curl wget httpie python-requests
 
-        POST /api/1/assets/connectormappings/ HTTP/1.1
+        POST /api/1/assets/connectormappings HTTP/1.1
         Host: localhost:5042
         Content-Type: application/json;charset=UTF-8
 
@@ -5721,7 +6282,7 @@ Get asset mappings for a counterparty
 
     .. http:example:: curl wget httpie python-requests
 
-        POST /api/1/assets/counterpartymappings/ HTTP/1.1
+        POST /api/1/assets/counterpartymappings HTTP/1.1
         Host: localhost:5042
         Content-Type: application/json;charset=UTF-8
 
@@ -5899,7 +6460,7 @@ Delete asset mappings for a counterparty
 Statistics for netvalue over time
 ====================================
 
-.. http:get:: /api/(version)/statistics/netvalue/
+.. http:get:: /api/(version)/statistics/netvalue
 
    Doing a GET on the statistics netvalue over time endpoint will return all the saved historical data points with user's history. For non-premium users this returns up to 2 weeks of data in the past.
 
@@ -5908,7 +6469,7 @@ Statistics for netvalue over time
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/statistics/netvalue/ HTTP/1.1
+      GET /api/1/statistics/netvalue HTTP/1.1
       Host: localhost:5042
 
    **Example Response**:
@@ -5994,7 +6555,7 @@ Statistics for asset or collection balance over time
 Statistics for value distribution
 ==================================
 
-.. http:get:: /api/(version)/statistics/value_distribution/
+.. http:get:: /api/(version)/statistics/value_distribution
 
    Doing a GET on the statistics value distribution endpoint with the ``"distribution_by": "location"`` argument will return the distribution of netvalue across all locations.
 
@@ -6009,7 +6570,7 @@ Statistics for value distribution
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/statistics/value_distribution/ HTTP/1.1
+      GET /api/1/statistics/value_distribution HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -6049,7 +6610,7 @@ Statistics for value distribution
    :statuscode 403: Logged in user does not have premium.
    :statuscode 500: Internal rotki error.
 
-.. http:get:: /api/(version)/statistics/value_distribution/
+.. http:get:: /api/(version)/statistics/value_distribution
 
    .. note::
       This endpoint is only available for premium users
@@ -6061,7 +6622,7 @@ Statistics for value distribution
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/statistics/value_distribution/ HTTP/1.1
+      GET /api/1/statistics/value_distribution HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -6081,7 +6642,7 @@ Statistics for value distribution
           "result": [{
               "time": 1571992200,
               "asset": "BTC",
-              "amount": "1.2"
+              "amount": "1.2",
               "usd_value": "8901.1"
               }, {
               "time": 1571992200,
@@ -6104,10 +6665,66 @@ Statistics for value distribution
    :statuscode 403: Logged in user does not have premium.
    :statuscode 500: Internal rotki error.
 
+Interactions between tracked accounts
+=====================================
+
+.. http:get:: /api/(version)/statistics/address_interactions
+
+   Doing a GET on this endpoint returns the transactions that link two tracked accounts: transfers between them, matched bridge transfers from one to the other, and deposits of both to the same exchange deposit address.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/statistics/address_interactions HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": [
+              {
+                  "chain": "eth",
+                  "source": "0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12",
+                  "target": "0x9531C059098e3d194fF87FebB587aB07B30B1306",
+                  "tx_hash": "0x8d822b87407698dd869e830699782291155d0276c5a7e5179cb173608554e41f",
+                  "target_chain": "optimism",
+                  "target_tx_hash": "0x1b0e1a1b5b3e4b7a2a2f0fd1c8a7e0a3a3de7a3c3f4a5d0e9f1b2c3d4e5f6a7b"
+              },
+              {
+                  "chain": "eth",
+                  "source": "0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12",
+                  "target": "0x9531C059098e3d194fF87FebB587aB07B30B1306",
+                  "tx_hash": "0x5c8f7a1d2e3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5",
+                  "deposit_address": "0xD3a5bCd5f4aE1c2B3d4E5f60718293a4B5c6D7e8",
+                  "deposit_exchange": "kraken"
+              }
+          ],
+          "message": ""
+      }
+
+   :resjson list[object] result: One entry per pair of accounts and transaction.
+   :resjson string chain: The chain of the transaction.
+   :resjson string source: The first account. Only bridge transfers have a direction, from ``source`` to ``target``.
+   :resjson string target: The second account.
+   :resjson string tx_hash: The reference of the transaction.
+   :resjson string target_chain: The chain the bridged funds arrived at. Only present for bridge transfers.
+   :resjson string target_tx_hash: The reference of the transaction in which they arrived. Only present for bridge transfers.
+   :resjson string deposit_address: The exchange deposit address both accounts sent to. Only present for shared deposit addresses.
+   :resjson string deposit_exchange: The exchange the deposit address belongs to. Left out if it isn't known or the evidence is conflicting.
+   :statuscode 200: Interactions returned.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+
 Statistics rendering code
 ================================
 
-.. http:get:: /api/(version)/statistics/renderer/
+.. http:get:: /api/(version)/statistics/renderer
 
    Doing a GET on the statistics renderer will return the code to render the statistics if the currently logged in user is a premium user.
 
@@ -6119,7 +6736,7 @@ Statistics rendering code
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/statistics/renderer/ HTTP/1.1
+      GET /api/1/statistics/renderer HTTP/1.1
       Host: localhost:5042
 
    **Example Response**:
@@ -6130,7 +6747,7 @@ Statistics rendering code
       Content-Type: application/json
 
       {
-          "result": "code goes here"
+          "result": "code goes here",
           "message": ""
       }
 
@@ -6168,7 +6785,7 @@ Dealing with History Events
    :reqjson int limit: This signifies the limit of records to return as per the `sql spec <https://www.sqlite.org/lang_select.html#limitoffset>`__.
    :reqjson int offset: This signifies the offset from which to start the return of records per the `sql spec <https://www.sqlite.org/lang_select.html#limitoffset>`__.
    :reqjson object otherargs: Check the documentation of the remaining arguments `here <filter-request-args-label_>`_.
-   :reqjson list[string] state_markers: Optional. A list of state markers to filter events by. Events matching any of the specified markers will be returned. Valid values are ``customized``, ``profit adjustment``, ``matched``, ``imported from csv``. If not provided, no marker filtering is applied.
+   :reqjson list[string] state_markers: Optional. A list of state markers to filter events by. Events matching any of the specified markers will be returned. Valid values are ``customized``, ``profit adjustment``, ``matched``, ``imported from csv``, ``synthetic``. If not provided, no marker filtering is applied.
 
    **Example Response**:
 
@@ -6179,10 +6796,10 @@ Dealing with History Events
 
       {
           "result": {
-              "events": [{
+              "entries": [{
                   "entry": {
                       "identifier": 1,
-		              "entry_type": "evm event",
+                      "entry_type": "evm event",
                       "asset": "ETH",
                       "amount": "0.00863351371344",
                       "counterparty": "gas",
@@ -6191,18 +6808,16 @@ Dealing with History Events
                       "event_type": "spend",
                       "location": "ethereum",
                       "location_label": "0x6e15887E2CEC81434C16D587709f64603b39b545",
-                      "notes": "Burn 0.00863351371344 ETH for gas",
+                      "auto_notes": "Burn 0.00863351371344 ETH for gas",
                       "sequence_index": 0,
                       "timestamp": 1642802807,
-                      "event_accounting_rule_status": "not processed",
                       "tx_ref": "0x8d822b87407698dd869e830699782291155d0276c5a7e5179cb173608554e41f",
                       "address": null,
                       "product": null
                   },
+                  "event_accounting_rule_status": "not processed",
                   "states": ["customized"],
-		          "hidden": true,
-                  "ignored_in_accounting": false,
-                  "has_details": false,
+                  "hidden": true,
                   "grouped_events_num": 1
               }, {
                   "entry": {
@@ -6216,64 +6831,58 @@ Dealing with History Events
                       "event_type": "spend",
                       "location": "ethereum",
                       "location_label": "0xce15887E2CEC81434C16D587709f64603b39b545",
-                      "notes": "Burn 0.00863351371344 ETH for gas",
+                      "auto_notes": "Burn 0.00863351371344 ETH for gas",
                       "sequence_index": 0,
                       "timestamp": 1642802807,
-                      "event_accounting_rule_status": "not processed",
                       "tx_ref": "0x1c822b87407698dd869e830699782291155d0276c5a7e5179cb173608554e41f",
                       "address": null,
                       "product": null
                   },
-                  "ignored_in_accounting": false,
-                  "has_details": false,
+                  "event_accounting_rule_status": "not processed",
                   "grouped_events_num": 3
               }, {
                   "entry": {
                       "identifier": 3,
-		              "entry_type": "eth_withdrawal_event",
+                      "entry_type": "eth withdrawal event",
                       "asset": "ETH",
                       "amount": "0.00163351371344",
                       "group_identifier": "EW_1454_20453",
-                      "event_subtype": "remove_asset",
+                      "event_subtype": "remove asset",
                       "event_type": "staking",
                       "location": "ethereum",
                       "location_label": "0xce15887E2CEC81434C16D587709f64603b39b545",
-                      "notes": "Withdraw 0.00163351371344 ETH from validator 1454",
+                      "auto_notes": "Withdraw 0.00163351371344 ETH from validator 1454",
                       "sequence_index": 0,
                       "timestamp": 1652802807,
-                      "event_accounting_rule_status": "not processed",
                       "validator_index": 1454,
                       "is_exit": false
                   },
-		          "hidden": true,
-                  "ignored_in_accounting": false,
-                  "has_details": false,
+                  "event_accounting_rule_status": "not processed",
+                  "hidden": true,
                   "grouped_events_num": 1
               }, {
-	              "entry": {
+                  "entry": {
                       "identifier": 4,
-		              "entry_type": "eth_block_event",
+                      "entry_type": "eth block event",
                       "asset": "ETH",
                       "amount": "0.00163351371344",
                       "group_identifier": "evm_1_block_15534342",
-                      "event_subtype": "block_production",
+                      "event_subtype": "block production",
                       "event_type": "staking",
                       "location": "ethereum",
                       "location_label": "0xce15887E2CEC81434C16D587709f64603b39b545",
-                      "notes": "Validator 1454 produced block 15534342 with 0.00163351371344 going to 0xce15887E2CEC81434C16D587709f64603b39b545 as the block reward",
+                      "auto_notes": "Validator 1454 produced block 15534342 with 0.00163351371344 going to 0xce15887E2CEC81434C16D587709f64603b39b545 as the block reward",
                       "sequence_index": 0,
                       "timestamp": 1652802807,
-                      "event_accounting_rule_status": "not processed",
                       "validator_index": 1454,
-		              "block_number": 15534342
+                      "block_number": 15534342
                   },
-                  "ignored_in_accounting": false,
-                  "has_details": false,
+                  "event_accounting_rule_status": "not processed",
                   "grouped_events_num": 2
               },  {
                   "entry": {
                       "identifier": 5,
-		              "entry_type": "eth deposit event",
+                      "entry_type": "eth deposit event",
                       "asset": "ETH",
                       "amount": "32",
                       "counterparty": "eth2",
@@ -6282,17 +6891,15 @@ Dealing with History Events
                       "event_type": "staking",
                       "location": "ethereum",
                       "location_label": "0xA215887E2CEC81434C16D587709f64603b39b545",
-                      "notes": "Deposit 32 ETH to validator 4242",
+                      "auto_notes": "Deposit 32 ETH to validator 4242",
                       "sequence_index": 15,
                       "timestamp": 1642802807,
-                      "event_accounting_rule_status": "not processed",
                       "tx_ref": "0x2c822b87407698dd869e830699782291155d0276c5a7e5179cb173608554e41f",
                       "address": "0x00000000219ab540356cBB839Cbe05303d7705Fa",
                       "product": "staking",
                       "validator_index": 4242
                   },
-                  "ignored_in_accounting": false,
-                  "has_details": false,
+                  "event_accounting_rule_status": "not processed",
                   "grouped_events_num": 3
               }, {
                   "entry": {
@@ -6449,45 +7056,47 @@ Dealing with History Events
                       "address": null
                   },
                   "event_accounting_rule_status": "not processed"
-              }],
-             "entries_found": 95,
-             "entries_limit": 500,
-             "entries_total": 1000
+              }]],
+              "entries_found": 95,
+              "entries_found_total": 95,
+              "entries_limit": 500,
+              "entries_total": 1000
           },
           "message": ""
       }
 
-   :resjson list events: A list of history events, with some events grouped into sub-lists (for instance the spend/receive/fee events making up a swap). Each event is an object comprised of the event entry object and various metadata fields and flags. See below for the complete structure.
-   :resjson string events[].entry.identifier: Common key. This is the identifier of a single event.
-   :resjson string events[].entry.entry_type: Common key. This identifies the category of the event and determines the schema. Possible values are: ``"history event"``, ``"evm event"``, ``"eth withdrawal event"``, ``"eth block event"``, ``"eth deposit event"``.
-   :resjson string events[].entry.group_identifier: Common key. An identifier grouping multiple events under a common group. This is how we group transaction events under a transaction, staking related events under block production etc.
-   :resjson string[optional] events[].entry.actual_group_identifier: The actual group identifier of the event as stored in the DB. Used when events from different underlying groups are all joined into a single group for display in the frontend.
-   :resjson int events[].entry.sequence_index: Common key. This is an index that tries to provide the order of history entries for a single group_identifier.
-   :resjson int events[].entry.timestamp: Common key. The timestamp of the entry
-   :resjson string events[].entry.event_accounting_rule_status: Common key. It explains the status of accounting rules for the event. Possible values are: ``has rule``: Meaning the event has a rule. ``processed``: meaning the event will be processed because it is affected by another event. ``not processed`` meaning it doesn't have any rule and won't be processed by accounting.
-   :resjson string events[].entry.location: Common key. The location of the entry. Such as "ethereum", "optimism", etc.
-   :resjson string events[].entry.asset: Common key. The asset involved in the event.
-   :resjson object events[].entry.amount: Common key. The amount of the asset involved in the event.
-   :resjson string events[].entry.event_type: Common key. The type of the event. Valid values are retrieved from the backend.
-   :resjson string events[].entry.event_subtype: Common key. The subtype of the event. Valid values are retrieved from the backend.
-   :resjson string events[].entry.location_label: Common key. The location_label of the event. This means different things depending on event category. For evm events it's the initiating address. For withdrawal events the recipient address. For block production events the fee recipient.
-   :resjson string events[].entry.user_notes: Common key. Custom notes for the event set by the user. Can be missing.
-   :resjson string events[].entry.auto_notes: Common key. Autogenerated string description of the event. Can be missing.
-   :resjson string events[].entry.tx_ref: Evm event, Solana event & eth deposit key. The transaction hash of the event.
-   :resjson string events[].entry.counterparty: Evm event & eth deposit key. The counterparty of the event. This is most of the times a protocol such as uniswap, but can also be an exchange name such as kraken. Possible values are requested by the backend.
-   :resjson string events[].entry.product: Evm event & eth deposit key. This is the product type with which the event interacts. Such as pool, staking contract etc. Possible values are requested by the backend.
-   :resjson string events[].entry.address: Evm event & eth deposit key. This is the address of the contract the event interacts with if there is one.
-   :resjson int events[].entry.validator_index: Eth staking (withdrawal + block production + eth deposit) key. The index of the validator related to the event.
-   :resjson bool events[].entry.is_exit: Eth withdrawal event key. A boolean denoting if the withdrawal is a full exit or not.
-   :resjson int events[].entry.block_number: Eth block event key. An integer representing the number of the block for which the event is made.
-   :resjson object events[].entry.extra_data: Optional. Additional data specific to the event type.
-   :resjson list events[].states: Optional. List of state tags for the event. Valid states are ``customized``, ``profit adjustment``, ``matched``, ``imported from csv``.
-   :resjson bool events[].hidden: Optional. If true, this event should be hidden in the UI due to consolidation of events.
-   :resjson bool events[].ignored_in_accounting: Set to true when the user has marked this event as ignored.
-   :resjson bool events[].has_ignored_assets: Optional. Set to true when the event group contains ignored assets, indicating that some events may have been excluded by ignored assets filtering.
-   :resjson bool events[].has_details: If true, it is possible to call /history/events/details endpoint to retrieve extra information about the event.
-   :resjson int events[].grouped_events_num: Optional. Present when ``aggregate_by_group_ids`` is true. The number of events under this group identifier. The consumer has to query this endpoint again with ``aggregate_by_group_ids`` set to false and with the ``group_identifiers`` filter set to the identifier of the events having more than 1 event.
+   :resjson list entries: A list of history events, with some events grouped into sub-lists (for instance the spend/receive/fee events making up a swap). Each event is an object comprised of the event entry object and various metadata fields and flags. See below for the complete structure.
+   :resjson string entries[].entry.identifier: Common key. This is the identifier of a single event.
+   :resjson string entries[].entry.entry_type: Common key. This identifies the category of the event and determines the schema. Possible values are: ``"history event"``, ``"evm event"``, ``"eth withdrawal event"``, ``"eth block event"``, ``"eth deposit event"``.
+   :resjson string entries[].entry.group_identifier: Common key. An identifier grouping multiple events under a common group. This is how we group transaction events under a transaction, staking related events under block production etc.
+   :resjson string[optional] entries[].entry.actual_group_identifier: The actual group identifier of the event as stored in the DB. Used when events from different underlying groups are all joined into a single group for display in the frontend.
+   :resjson int entries[].entry.sequence_index: Common key. This is an index that tries to provide the order of history entries for a single group_identifier.
+   :resjson int entries[].entry.timestamp: Common key. The timestamp of the entry
+   :resjson string entries[].event_accounting_rule_status: It explains the status of accounting rules for the event. Possible values are: ``has rule``: Meaning the event has a rule. ``processed``: meaning the event will be processed because it is affected by another event. ``not processed`` meaning it doesn't have any rule and won't be processed by accounting.
+   :resjson string entries[].entry.location: Common key. The location of the entry. Such as "ethereum", "optimism", etc.
+   :resjson string entries[].entry.asset: Common key. The asset involved in the event.
+   :resjson object entries[].entry.amount: Common key. The amount of the asset involved in the event.
+   :resjson string entries[].entry.event_type: Common key. The type of the event. Valid values are retrieved from the backend.
+   :resjson string entries[].entry.event_subtype: Common key. The subtype of the event. Valid values are retrieved from the backend.
+   :resjson string entries[].entry.location_label: Common key. The location_label of the event. This means different things depending on event category. For evm events it's the initiating address. For withdrawal events the recipient address. For block production events the fee recipient.
+   :resjson string entries[].entry.user_notes: Common key. Custom notes for the event set by the user. Can be missing.
+   :resjson string entries[].entry.auto_notes: Common key. Autogenerated string description of the event. Can be missing.
+   :resjson string entries[].entry.tx_ref: Evm event, Solana event & eth deposit key. The transaction hash of the event.
+   :resjson string entries[].entry.counterparty: Evm event & eth deposit key. The counterparty of the event. This is most of the times a protocol such as uniswap, but can also be an exchange name such as kraken. Possible values are requested by the backend.
+   :resjson string entries[].entry.product: Evm event & eth deposit key. This is the product type with which the event interacts. Such as pool, staking contract etc. Possible values are requested by the backend.
+   :resjson string entries[].entry.address: Evm event & eth deposit key. This is the address of the contract the event interacts with if there is one.
+   :resjson int entries[].entry.validator_index: Eth staking (withdrawal + block production + eth deposit) key. The index of the validator related to the event.
+   :resjson bool entries[].entry.is_exit: Eth withdrawal event key. A boolean denoting if the withdrawal is a full exit or not.
+   :resjson int entries[].entry.block_number: Eth block event key. An integer representing the number of the block for which the event is made.
+   :resjson object entries[].entry.extra_data: Optional. Additional data specific to the event type.
+   :resjson list entries[].states: Optional. List of state tags for the event. Valid states are ``customized``, ``profit adjustment``, ``matched``, ``imported from csv``, ``synthetic``.
+   :resjson bool entries[].hidden: Optional. If true, this event should be hidden in the UI due to consolidation of events.
+   :resjson bool entries[].ignored_in_accounting: Optional. Set to true when the user has marked this event as ignored.
+   :resjson bool entries[].has_ignored_assets: Optional. Set to true when the event group contains ignored assets, indicating that some events may have been excluded by ignored assets filtering.
+   :resjson bool entries[].has_details: Optional. If true, it is possible to call /history/events/details endpoint to retrieve extra information about the event.
+   :resjson int entries[].grouped_events_num: Optional. Present when ``aggregate_by_group_ids`` is true. The number of events under this group identifier. The consumer has to query this endpoint again with ``aggregate_by_group_ids`` set to false and with the ``group_identifiers`` filter set to the identifier of the events having more than 1 event.
    :resjson int entries_found: The number of entries found for the current filter. Ignores pagination.
+   :resjson int entries_found_total: Only present without premium. The number of entries found for the current filter, without the limit of the free version.
    :resjson int entries_limit: The limit of entries if free version. -1 for premium.
    :resjson int entries_total: The number of total entries ignoring all filters.
    :statuscode 200: Events successfully queried
@@ -6685,7 +7294,7 @@ Dealing with History Events
 
             {
                "entry_type": "solana event",
-               "tx_ref": "5j7s8K3nP9mL6wR2vT4xQ1zN8bY7cD5fE9gH2jK4mL6nP8rS3tV5wX7yZ9aB1cD3eF5gH7jK9mL1nP3rS5tV7wX9yZ",
+               "tx_ref": "58F9fNP78FiBCbVc2Gdy6on2d6pZiJcTbqib4MsTfNcgAXqS7UGp3a3eeEy7fRWnLiXaJjncUHdqtpCnEFuVsVEM",
                "timestamp": 1569924575,
                "amount": "1.5",
                "sequence_index": 1,
@@ -6949,10 +7558,10 @@ Dealing with History Events
       {
           "entry_type": "evm event",
           "identifier": 243,
-          "group_identifier": "0x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
+          "tx_ref": "0x64f1982504ab714037467fdd45d3ecf5a6356361403fc97dd325101d8c038c4e",
           "sequence_index": 162,
           "timestamp": 1569924574,
-          "location": "blockchain",
+          "location": "ethereum",
           "event_type": "informational",
           "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
           "amount": "1.542",
@@ -7027,6 +7636,76 @@ Dealing with History Events
    :statuscode 409: No user is logged in, one of the identifiers does not exist or does not match the provided filters, or one of the identifiers was for the last event in the corresponding transaction hash and force_delete was false.
    :statuscode 500: Internal rotki error
 
+Events imported from CSV
+============================================
+
+.. http:get:: /api/(version)/history/events/imported
+
+   Doing a GET on this endpoint returns how many history events were imported from CSV files, per location.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/history/events/imported?location=kraken HTTP/1.1
+      Host: localhost:5042
+
+   :query string location: Optional. Only count the events of this location.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": [{"location": "kraken", "events_count": 120, "customized_events_count": 3}],
+          "message": ""
+      }
+
+   :resjson string location: The location of the events.
+   :resjson int events_count: The number of events imported from CSV.
+   :resjson int customized_events_count: How many of them the user has customized.
+   :statuscode 200: Counts returned.
+   :statuscode 400: Provided query is in some way malformed.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+
+.. http:delete:: /api/(version)/history/events/imported
+
+   Doing a DELETE on this endpoint deletes the events that were imported from CSV files, customized ones included. Events queried from exchange APIs are kept.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      DELETE /api/1/history/events/imported HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"location": "kraken"}
+
+   :reqjson string location: Optional. Only delete the events of this location. Events of every location are deleted if omitted.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": true,
+          "message": ""
+      }
+
+   :resjson bool result: ``true`` on success.
+   :statuscode 200: Events deleted.
+   :statuscode 400: Provided JSON is in some way malformed.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+
 Exporting History Events
 ============================================
 
@@ -7068,7 +7747,7 @@ Exporting History Events
 
       {
           "result": true,
-          "message" "",
+          "message": ""
       }
 
    :statuscode 200: Events successfully exported
@@ -7105,6 +7784,7 @@ Exporting History Events
    :reqjson bool aggregate_by_group_ids: A boolean determining if results should be grouped by common group identifiers. If true, the result will return only the first event of each group but also the number of events the group has. Default is false.
    :reqjson int from_timestamp: The timestamp from which to start querying. Default is 0.
    :reqjson int to_timestamp: The timestamp until which to query. Default is now.
+   :reqjson bool inclusive_end_second: Optional. If true, events at any millisecond of the second given in ``to_timestamp`` match too. Defaults to false. Only for querying, exporting, deleting and finding the position of events.
    :reqjson list[int] identifiers: List of unique integer identifiers of the history events to retrieve.
    :reqjson list[string] group_identifiers: An optional list of group identifiers to filter for.
    :reqjson list[string] event_types: An optional list of event types by which to filter the decoded events.
@@ -7197,7 +7877,7 @@ Querying online events
 
 
    :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
-   :reqjson string query_type: The name of the type of events to query for. Valid values are: ``"eth_withdrawals"``, ``"block_productions"``
+   :reqjson string query_type: The name of the type of events to query for. Valid values are: ``"eth_withdrawals"``, ``"block_productions"``, ``"monerium"``, ``"gnosis_pay"``
 
    **Example Response**:
 
@@ -7391,7 +8071,7 @@ Match exchange asset movements with onchain events
       {
           "result": [
               "ef2fcd9d69e358f184e5aae29f74b39e7613a13eaaae00717bde70a165cfd69f",
-              "b4e1c0d8439c1abc501c2198f7ed86f3047d23caf7b49df6dbaa3d9b1753a934",
+              "b4e1c0d8439c1abc501c2198f7ed86f3047d23caf7b49df6dbaa3d9b1753a934"
           ],
           "message": ""
       }
@@ -8081,14 +8761,14 @@ Export PnL report debug data
                     "coingecko",
                     "cryptocompare",
                     "uniswapv2",
-                    "uniswapv3",
+                    "uniswapv3"
                 ],
                 "historical_price_oracles": ["cryptocompare", "coingecko", "uniswapv3", "defillama", "alchemy"],
                 "pnl_csv_with_formulas": true,
                 "pnl_csv_have_summary": false,
                 "ssf_graph_multiplier": 0,
                 "last_data_migration": 3,
-                "non_syncing_exchanges": []
+                "non_syncing_exchanges": [],
                 "evmchains_to_skip_detection": []
             },
             "ignored_events_ids": ["0xfoo", "0xboo"],
@@ -8172,7 +8852,7 @@ Export Accounting rules
 
    .. http:example:: curl wget httpie python-requests
 
-      POST /api/1/accounting/rules/transfer HTTP/1.1
+      POST /api/1/accounting/rules/export HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -8188,7 +8868,7 @@ Export Accounting rules
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -8216,7 +8896,7 @@ Import Accounting rules
 
    .. http:example:: curl wget httpie python-requests
 
-      PUT /api/1/accounting/rules/transfer HTTP/1.1
+      PUT /api/1/accounting/rules/import HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -8281,30 +8961,32 @@ Get missing acquisitions and prices
             "report_id": 42,
             "missing_acquisitions": [
               {
-                "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359v",
+                "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
                 "time": 1428994442,
                 "found_amount": "0",
-                "missing_amount": "0.1"
+                "missing_amount": "0.1",
+                "originating_event_id": 424242
               },
               {
-	        "originating_event_id": 424242,
                 "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
                 "time": 1439048640,
                 "found_amount": "0",
-                "missing_amount": "14.36963"
+                "missing_amount": "14.36963",
+                "originating_event_id": 424243
               },
               {
                 "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
                 "time": 1439994442,
                 "found_amount": "0",
-                "missing_amount": "0.0035000000"
+                "missing_amount": "0.0035000000",
+                "originating_event_id": 424244
               },
               {
-	        "originating_event_id": 424242,
                 "asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
                 "time": 1439994442,
                 "found_amount": "0",
-                "missing_amount": "1.7500"
+                "missing_amount": "1.7500",
+                "originating_event_id": 424245
               }
             ],
           "missing_prices": [
@@ -8312,15 +8994,16 @@ Get missing acquisitions and prices
               "from_asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
               "to_asset": "AVAX",
               "time": 1439994442,
-              "rate_limited": false,
+              "rate_limited": false
             },
             {
               "from_asset": "eip155:1/erc20:0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359",
               "to_asset": "USD",
               "time": 1439995442,
-              "rate_limited": true,
+              "rate_limited": true
             }
-          ]
+          ],
+          "events_skipped_no_rule": 5
         },
         "message": ""
       }
@@ -8331,12 +9014,14 @@ Get missing acquisitions and prices
    :resjsonarr str from_asset: The asset whose price is missing.
    :resjsonarr str to_asset: The asset in which we want the price of from_asset.
    :resjsonarr int time: The timestamp for which the price is missing.
-   :resjosnarr bool rate_limited: True if we couldn't get the price and any of the oracles got rate limited.
+   :resjsonarr bool rate_limited: True if we couldn't get the price and any of the oracles got rate limited.
    :resjson list missing_acquisitions: A list that contains entries of missing acquisitions found during PnL reporting.
    :resjsonarr str asset: The asset that is involved in the event.
    :resjsonarr int time: The timestamp this event took place in.
    :resjsonarr str found_amount: The matching amount found from an acquisition event for a spend.
    :resjsonarr str missing_amount: The corresponding acquisition amount we can't find for a particular spend.
+   :resjsonarr int originating_event_id: The identifier of the history event of the spend.
+   :resjson int events_skipped_no_rule: The number of events that were skipped because no accounting rule applies to them.
 
    :statuscode 200: Data were queried successfully.
    :statuscode 409: No user is currently logged in.
@@ -8369,7 +9054,7 @@ Querying history progress status
           "result": {
               "processing_state": "Querying kraken exchange history",
               "total_progress": "50%"
-          }
+          },
           "message": ""
       }
 
@@ -8386,6 +9071,7 @@ Querying history progress status
 Query saved PnL Reports
 =================================
 
+.. http:get:: /api/(version)/reports
 .. http:get:: /api/(version)/reports/(report_id)
 
 
@@ -8694,7 +9380,7 @@ Purge PnL report and all its data
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -8731,14 +9417,17 @@ Querying periodic data
               "connected_nodes": {
                   "eth": ["nodeX", "nodeY"],
                   "optimism": ["nodeW", "nodeZ"],
-                  "polygon_pos": ["nodeA", "nodeB"],
+                  "polygon_pos": ["nodeA", "nodeB"]
               },
               "failed_to_connect": {
                   "eth": ["nodeZ"]
               },
+              "cooling_down_nodes": {
+                  "eth": ["nodeX"]
+              },
               "running_tasks": [{"id": 1, "kind": "evm_transactions", "name": "Query ethereum transactions for 0x...", "started_at": 1572345800, "subject": {"chain": "eth", "address": "0x..."}}],
               "last_data_upload_ts": 0
-          }
+          },
           "message": ""
       }
 
@@ -8746,6 +9435,7 @@ Querying periodic data
    :resjson int last_data_upload_ts: The last time (unix timestamp) at which a new DB was pushed to the remote as backup.
    :resjson object connected_nodes: A dictionary containing the chain and a list of connected nodes.
    :resjson object failed_to_connect [Optional]: A dictionary containing the chain and the nodes that rotki couldn't connect with. If nothing failed for a chain we don't include it in the mapping.
+   :resjson object cooling_down_nodes [Optional]: A dictionary containing the chain and the nodes that are skipped for a while after failing.
    :resjson list running_tasks: The tasks currently running in the background task manager, each with its ``id``, ``kind``, ``name``, ``subject`` and the unix timestamp ``started_at`` at which it was spawned. Tasks started by an API request and upkeep tasks of kind ``other`` are not included. The fields and the same tasks are described in the ``background_task_status`` websocket message.
    :resjson object cost_basis_stalled [Optional]: Present when cost basis processing is paused waiting for an automatic retry after a transient price-oracle failure. Contains ``reason`` (``"rate_limited"`` or ``"network"``), ``since`` (the unix timestamp when the current stall began), and ``retry_at`` (the unix timestamp when the next automatic retry is scheduled).
    :statuscode 200: Data were queried successfully.
@@ -8792,7 +9482,7 @@ Getting blockchain account data
               "label": "my Kusama account",
               "tags": null
            }],
-           "message": "",
+           "message": ""
       }
 
    :resjson list result: A list with the account data details
@@ -8812,6 +9502,8 @@ Getting blockchain account data
       GET /api/1/blockchains/BTC/accounts HTTP/1.1
       Host: localhost:5042
 
+   .. _btc_accounts_result:
+
    **Example Response**:
 
    .. sourcecode:: http
@@ -8824,11 +9516,11 @@ Getting blockchain account data
               "standalone": [{
                   "address": "bc1qc3qcxs025ka9l6qn0q5cyvmnpwrqw2z49qwrx5",
                   "label": null,
-                  "tags": ["private"],
+                  "tags": ["private"]
                   }, {
                   "address": "bc1qr4r8vryfzexvhjrx5fh5uj0s2ead8awpqspqra",
                   "label": "some label",
-                  "tags": null,
+                  "tags": null
               }],
               "xpubs": [{
                   "xpub": "xpub68V4ZQQ62mea7ZUKn2urQu47Bdn2Wr7SxrBxBDDwE3kjytj361YBGSKDT4WoBrE5htrSB8eAMe59NPnKrcAbiv2veN5GQUmfdjRddD1Hxrk",
@@ -8849,10 +9541,10 @@ Getting blockchain account data
                   "derivation_path": null,
                   "label": "some label",
                   "tags": null,
-                  "addresses": null,
+                  "addresses": null
               }]
           },
-           "message": "",
+           "message": ""
       }
 
    :resjson list result: An object with the account data details. Has two attributes. ``"standalone"`` for standalone addresses. That follows the same response format as above. And ``"xpub"`` for bitcoin xpubs. Below we will see the format of the xpub response.
@@ -8865,390 +9557,6 @@ Getting blockchain account data
    :statuscode 200: Account data successfully queried.
    :statuscode 409: User is not logged in.
    :statuscode 500: Internal rotki error
-
-
-Getting current ethereum MakerDAO DSR balance
-=================================================
-
-.. http:get:: /api/(version)/blockchains/eth/modules/makerdao/dsrbalance
-
-   Doing a GET on the makerdao dsrbalance resource will return the current balance held in DSR by any of the user's accounts that ever had DAI deposited in the DSR and also the current DSR percentage.
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   .. note::
-      This endpoint also accepts parameters as query arguments.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/blockchains/eth/modules/makerdao/dsrbalance HTTP/1.1
-      Host: localhost:5042
-
-   :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": {
-              "current_dsr": "8.022774065220581075333120100",
-              "balances": {
-                  "0xA0B6B7fEa3a3ce3b9e6512c0c5A157a385e81056": {
-                      "amount": "125.24423",
-                      "value": "126.5231"
-                  },
-                  "0x1D7D7Eb7035B42F39f200AA3af8a65BC3475A237": {
-                      "amount": "456.323",
-                      "value": "460.212"
-                  }
-                }
-          },
-          "message": ""
-      }
-
-   :resjson object result: A mapping of accounts to the number of DAI they have locked in DSR and the corresponding USD value. If an account is not in the mapping rotki does not see anything locked in DSR for it.
-
-   :statuscode 200: DSR successfully queried.
-   :statuscode 409: User is not logged in. Or makerdao module is not activated.
-   :statuscode 500: Internal rotki error.
-   :statuscode 502: An external service used in the query such as etherscan could not be reached or returned unexpected response.
-
-Getting ethereum MakerDAO DSR historical report
-=================================================
-
-.. http:get:: /api/(version)/blockchains/eth/modules/makerdao/dsrhistory
-
-   .. note::
-      This endpoint is only available for premium users
-
-   Doing a GET on the makerdao dsrhistory resource will return the history of deposits and withdrawals of each account to the DSR along with the amount of DAI gained at each step and other information
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   .. note::
-      This endpoint also accepts parameters as query arguments.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/blockchains/eth/modules/makerdao/dsrhistory HTTP/1.1
-      Host: localhost:5042
-
-   :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": {
-              "0xA0B6B7fEa3a3ce3b9e6512c0c5A157a385e81056": {
-                  "movements": [{
-                      "movement_type": "deposit",
-                      "gain_so_far": {
-                          "amount": "0",
-                          "value": "0"
-                      },
-                      "value": {
-                          "amount": "350",
-                          "value": "351.21"
-                      },
-                      "block_number": 9128160,
-                      "timestamp": 1582706553,
-                      "tx_hash": "0x988aea85b54c5b2834b144e9f7628b524bf9faf3b87821aa520b7bcfb57ab289"
-                  }, {
-                      "movement_type": "deposit",
-                      "gain_so_far": {
-                          "amount": "0.875232",
-                          "value": "0.885292"
-                      },
-                      "value": {
-                          "amount": "50",
-                          "value": "50.87"
-                      },
-                      "block_number": 9129165,
-                      "timestamp": 1582806553,
-                      "tx_hash": "0x2a1bee69b9bafe031026dbcc8f199881b568fd767482b5436dd1cd94f2642443"
-                  }, {
-                      "movement_type": "withdrawal",
-                      "gain_so_far": {
-                          "amount": "1.12875932",
-                          "value": "1.34813"
-                      },
-                      "value": {
-                          "amount": "350",
-                          "value": "353.12"
-                      },
-                      "block_number": 9149160,
-                      "timestamp": 1592706553,
-                      "tx_hash": "0x618fc9542890a2f58ab20a3c12d173b3638af11fda813e61788e242b4fc9a756"
-                  }, {
-                  }],
-                  "gain_so_far": {
-                      "amount": "1.14875932",
-                      "value": "1.2323"
-                  }
-              },
-              "0x1D7D7Eb7035B42F39f200AA3af8a65BC3475A237": {
-                  "movements": [{
-                      "movement_type": "deposit",
-                      "gain_so_far": {
-                          "amount": "0",
-                          "value": "0"
-                      },
-                      "value": {
-                          "amount": "550",
-                          "value": "553.43"
-                      },
-                      "block_number": 9128174,
-                      "timestamp": 1583706553,
-                      "tx_hash": "0x2a1bee69b9bafe031026dbcc8f199881b568fd767482b5436dd1cd94f2642443"
-                  }],
-                  "gain_so_far": {
-                      "amount": "0.953423",
-                      "value": "0.998421"
-                  }
-              }
-          },
-          "message": ""
-      }
-
-   :resjson object result: A mapping of accounts to the DSR history report of each account. If an account is not in the mapping rotki does not see anything locked in DSR for it.
-   :resjson object movements: A list of deposits/withdrawals to/from the DSR for each account.
-   :resjson string gain_so_far: The total gain so far in DAI from the DSR for this account. The amount is the DAI amount and the USD value is the added usd value of all the usd values of each movement again plus the usd value of the remaining taking into account current usd price
-   :resjsonarr string movement_type: The type of movement involving the DSR. Can be either "deposit" or "withdrawal".
-   :resjsonarr string gain_so_far: The amount of DAI gained for this account in the DSR up until the moment of the given deposit/withdrawal along with the usd value equivalent of the DAI gained for this account in the DSR up until the moment of the given deposit/withdrawal. The rate is the DAI/USD rate at the movement's timestamp.
-   :resjsonarr string value: The amount of DAI deposited or withdrawn from the DSR along with the USD equivalent value of the amount of DAI deposited or withdrawn from the DSR. The rate is the DAI/USD rate at the movement's timestamp.
-   :resjsonarr int block_number: The block number at which the deposit or withdrawal occurred.
-   :resjsonarr int tx_hash: The transaction hash of the DSR movement
-
-   :statuscode 200: DSR history successfully queried.
-   :statuscode 401: No user is currently logged in.
-   :statuscode 403: Logged in user does not have premium.
-   :statuscode 409: Makerdao module is not activated.
-   :statuscode 500: Internal rotki error
-   :statuscode 502: An external service used in the query such as etherscan could not be reached or returned unexpected response.
-
-Getting MakerDAO vaults basic data
-===================================
-
-.. http:get:: /api/(version)/blockchains/eth/modules/makerdao/vaults
-
-   Doing a GET on the makerdao vault resource will return the basic information for each vault the user has
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   .. note::
-      This endpoint also accepts parameters as query arguments.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/blockchains/eth/modules/makerdao/vaults HTTP/1.1
-      Host: localhost:5042
-
-   :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": [{
-              "identifier": 1,
-              "collateral_type": "ETH-A",
-              "owner": "0xA76a9560ffFD9fC603F7d6A30c37D79665207876",
-              "collateral_asset": "ETH",
-              "collateral": {
-                  "amount": "5.232",
-                  "value": "950.13"
-              },
-              "debt": {
-                  "amount": "650",
-                  "value": "653.42"
-              },
-              "collateralization_ratio": "234.21%",
-              "liquidation_ratio": "150%",
-              "liquidation_price": "125.1",
-              "stability_fee": "0.00%",
-          }, {
-              "identifier": 55,
-              "collateral_type": "USDC-A",
-              "owner": "0xB26a9561ffFD9fC603F7d6A30c37D79665207876",
-              "collateral_asset": "eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-              "collateral": {
-                  "amount": "150",
-                  "value": "150"
-              },
-              "debt": {
-                  "amount": "50",
-                  "value": "53.2"
-              },
-              "collateralization_ratio": "250.551%",
-              "liquidation_ratio": "150%",
-              "liquidation_price": "0.45",
-              "stability_fee": "0.75%",
-          }]
-          "message": ""
-      }
-
-   :resjson object result: A list of all vaults auto detected for the user's accounts
-   :resjsonarr string identifier: A unique integer identifier for the vault.
-   :resjsonarr string collateral_type: The collateral_type of the vault. e.g. ETH-A. Various collateral types can be seen here: https://catflip.co/
-   :resjsonarr string owner: The address of the owner of the vault.
-   :resjsonarr string collateral_asset: The identifier of the asset deposited in the vault as collateral.
-   :resjsonarr string collateral: The amount of collateral currently deposited in the vault along with the current value in USD of all the collateral in the vault according to the MakerDAO price feed.
-   :resjsonarr string debt: The amount of DAI owed to the vault. So generated DAI plus the stability fee interest. Along with its current usd value.
-   :resjsonarr string collateralization_ratio: A string denoting the percentage of collateralization of the vault.
-   :resjsonarr string liquidation_ratio: This is the current minimum collateralization ratio. Less than this and the vault is going to get liquidated.
-   :resjsonarr string liquidation_price: The USD price that the asset deposited in the vault as collateral at which the vault is going to get liquidated.
-   :resjsonarr string stability_fee: The current annual interest rate you have to pay for borrowing collateral from this vault type.
-   :statuscode 200: Vaults successfully queried
-   :statuscode 409: User is not logged in. Or makerdao module is not activated.
-   :statuscode 500: Internal rotki error.
-   :statuscode 502: An external service used in the query such as etherscan could not be reached or returned unexpected response.
-
-Getting MakerDAO vault details
-===================================
-
-.. http:get:: /api/(version)/blockchains/eth/modules/makerdao/vaultdetails
-
-   .. note::
-      This endpoint is only available for premium users
-
-   Doing a GET on the makerdao vault details resource will return additional details for each vault and also the list of vault events such as deposits, withdrawals, liquidations, debt generation and repayment.
-
-   To get the total amount of USD lost from the vault (including liquidations) the user should simply add ``total_liquidated_usd`` and ``total_interest_owed``.
-
-   .. note::
-      This endpoint can also be queried asynchronously by using ``"async_query": true``
-
-   .. note::
-      This endpoint also accepts parameters as query arguments.
-
-   **Example Request**:
-
-   .. http:example:: curl wget httpie python-requests
-
-      GET /api/1/blockchains/eth/modules/makerdao/vaultdetails HTTP/1.1
-      Host: localhost:5042
-
-   :reqjson bool async_query: Boolean denoting whether this is an asynchronous query or not
-
-   **Example Response**:
-
-   .. sourcecode:: http
-
-      HTTP/1.1 200 OK
-      Content-Type: application/json
-
-      {
-          "result": [{
-              "identifier": 1,
-              "collateral_asset": "ETH",
-              "creation_ts": 1589067898,
-              "total_interest_owed": "0.02341",
-              "total_liquidated": {
-                  "amount": "0",
-                  "value": "0"
-              },
-              "events": [{
-                  "event_type": "deposit",
-                  "value": {
-                      "amount": "5.551",
-                      "value": "120.32"
-                  },
-                  "timestamp": 1589067899,
-                  "tx_hash": "0x678f31d49dd70d76c0ce441343c0060dc600f4c8dbb4cee2b08c6b451b6097cd"
-              }, {
-                  "event_type": "generate",
-                  "value": {
-                      "amount": "325",
-                      "value": "12003.32"
-                  },
-                  "timestamp": 1589067900,
-                  "tx_hash": "0x678f31d49dd70d76c0ce441343c0060dc600f4c8dbb4cee2b08c6b451b6097cd"
-              }]
-          }, {
-              "identifier": 56,
-              "collateral_asset": "eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-              "creation_ts": 1589067897,
-              "total_interest_owed": "-751.32",
-              "total_liquidated": {
-                  "amount": "1050.21",
-                  "value": "2501.234"
-              },
-              "events": [{
-                  "event_type": "deposit",
-                  "value": {
-                      "amount": "1050.21",
-                      "value": "10500.21"
-                  },
-                  "timestamp": 1589067899,
-                  "tx_hash": "0x678f31d49dd70d76c0ce441343c0060dc600f4c8dbb4cee2b08c6b451b6097cd"
-              }, {
-                  "event_type": "generate",
-                  "value": {
-                      "amount": "721.32",
-                      "value": "7213.2"
-                  },
-                  "timestamp": 1589067900,
-                  "tx_hash": "0x678f31d49dd70d76c0ce441343c0060dc600f4c8dbb4cee2b08c6b451b6097cd"
-              }, {
-                  "event_type": "liquidation",
-                  "value": {
-                      "amount": "500",
-                      "value": "5000"
-                  },
-                  "timestamp": 1589068000,
-                  "tx_hash": "0x678f31d49dd70d76c0ce441343c0060dc600f4c8dbb4cee2b08c6b451b6097cd"
-              }, {
-                  "event_type": "liquidation",
-                  "value": {
-                      "amount": "550.21",
-                      "value": "5502.1"
-                  },
-                  "timestamp": 1589068001,
-                  "tx_hash": "0x678f31d49dd70d76c0ce441343c0060dc600f4c8dbb4cee2b08c6b451b6097cd"
-              }]
-          }]
-          "message": ""
-      }
-
-   :resjson object result: A list of all vault details detected.
-   :resjsonarr string collateral_asset: The identifier of the asset deposited in the vault as collateral.
-   :resjsonarr int creation_ts: The timestamp of the vault's creation.
-   :resjsonarr string total_interest_owed: Total amount of DAI lost to the vault as interest rate. This can be negative, if the vault has been liquidated. In that case the negative number is the DAI that is out in the wild and does not need to be returned after liquidation. Even if the vault has been paid out this still shows how much interest was paid to the vault. So it's past and future interest owed.
-   :resjsonarr string total_liquidated: The total amount/usd_value of the collateral asset that has been lost to liquidation. Will be ``0`` if no liquidations happened.
-   :resjson object events: A list of all events that occurred for this vault
-   :resjsonarr string event_type: The type of the event. Valid types are: ``["deposit", "withdraw", "generate", "payback", "liquidation"]``
-   :resjsonarr string value: The amount/usd_value associated with the event. So collateral deposited/withdrawn, debt generated/paid back, amount of collateral lost in liquidation.
-   :resjsonarr int timestamp: The unix timestamp of the event
-   :resjsonarr string tx_hash: The transaction hash associated with the event.
-
-   :statuscode 200: Vault details successfully queried
-   :statuscode 401: User is not logged in.
-   :statuscode 403: Logged in user does not have premium.
-   :statuscode 409: Makerdao module is not activated.
-   :statuscode 500: Internal rotki error.
-   :statuscode 502: An external service used in the query such as etherscan could not be reached or returned unexpected response.
 
 
 Getting Liquity balances
@@ -9288,12 +9596,12 @@ Getting Liquity balances
             "balances": {
                "0x063c26fF1592688B73d8e2A18BA4C23654e2792E": {
                   "collateral": {
-                     "asset": "ETH"
+                     "asset": "ETH",
                      "amount": "5.3100000000000005",
                      "value": "16161.675300000001521815"
                   },
                   "debt": {
-                     "asset": "eip155:1/erc20:0x5f98805A4E8be255a32880FDeC7F6728C6568bA0"
+                     "asset": "eip155:1/erc20:0x5f98805A4E8be255a32880FDeC7F6728C6568bA0",
                      "amount": "6029.001719188487",
                      "value": "6089.29173638037187"
                   },
@@ -9302,7 +9610,7 @@ Getting Liquity balances
                   "active": true,
                   "trove_id": 148
                }
-	    },
+            },
             "total_collateral_ratio": "279754357977226400"
           },
           "message": ""
@@ -9462,17 +9770,17 @@ Getting Liquity staked amount
                   "staked": {
                     "asset": "ETH",
                     "amount": "43.180853032438783295",
-                    "value": "43.180853032438783295",
+                    "value": "43.180853032438783295"
                   },
                   "lusd_rewards": {
                     "asset": "eip155:1/erc20:0x6DEA81C8171D0bA574754EF6F8b412F2Ed88c54D",
                     "amount": "94477.70111867384658505",
-                    "value": "94477.70111867384658505",
+                    "value": "94477.70111867384658505"
                   },
                   "eth_rewards": {
                     "asset": "eip155:1/erc20:0x5f98805A4E8be255a32880FDeC7F6728C6568bA0",
                     "amount": "10211401.723115634393264567",
-                    "value": "10211401.723115634393264567",
+                    "value": "10211401.723115634393264567"
                   }
                 },
                 "proxies": {
@@ -9480,20 +9788,21 @@ Getting Liquity staked amount
                       "staked": {
                         "asset": "ETH",
                         "amount": "43.180853032438783295",
-                        "value": "43.180853032438783295",
+                        "value": "43.180853032438783295"
                       },
                       "lusd_rewards": {
                         "asset": "eip155:1/erc20:0x6DEA81C8171D0bA574754EF6F8b412F2Ed88c54D",
                         "amount": "94477.70111867384658505",
-                        "value": "94477.70111867384658505",
+                        "value": "94477.70111867384658505"
                       },
                       "eth_rewards": {
                         "asset": "eip155:1/erc20:0x5f98805A4E8be255a32880FDeC7F6728C6568bA0",
                         "amount": "10211401.723115634393264567",
-                        "value": "10211401.723115634393264567",
+                        "value": "10211401.723115634393264567"
                       }
                 }
             }
+              }
           },
           "message": ""
       }
@@ -9544,17 +9853,17 @@ Getting Liquity stability pool information
                   "gains": {
                     "asset": "ETH",
                     "amount": "43.180853032438783295",
-                    "value": "43.180853032438783295",
+                    "value": "43.180853032438783295"
                   },
                   "rewards": {
                     "asset": "eip155:1/erc20:0x6DEA81C8171D0bA574754EF6F8b412F2Ed88c54D",
                     "amount": "94477.70111867384658505",
-                    "value": "94477.70111867384658505",
+                    "value": "94477.70111867384658505"
                   },
                   "deposited": {
                     "asset": "eip155:1/erc20:0x5f98805A4E8be255a32880FDeC7F6728C6568bA0",
                     "amount": "10211401.723115634393264567",
-                    "value": "10211401.723115634393264567",
+                    "value": "10211401.723115634393264567"
                   }
                 },
                 "proxies": {
@@ -9562,20 +9871,21 @@ Getting Liquity stability pool information
                       "gains": {
                         "asset": "ETH",
                         "amount": "43.180853032438783295",
-                        "value": "43.180853032438783295",
+                        "value": "43.180853032438783295"
                       },
                       "rewards": {
                         "asset": "eip155:1/erc20:0x6DEA81C8171D0bA574754EF6F8b412F2Ed88c54D",
                         "amount": "94477.70111867384658505",
-                        "value": "94477.70111867384658505",
+                        "value": "94477.70111867384658505"
                       },
                       "deposited": {
                         "asset": "eip155:1/erc20:0x5f98805A4E8be255a32880FDeC7F6728C6568bA0",
                         "amount": "10211401.723115634393264567",
-                        "value": "10211401.723115634393264567",
+                        "value": "10211401.723115634393264567"
                       }
                 }
             }
+              }
           },
           "message": ""
       }
@@ -9787,13 +10097,8 @@ Getting Uniswap balances
               "address": "0x318BE2AA088FFb991e3F6E61AFb276744e36F4Ae",
               "assets": [
                 {
-                  "asset": {
-                    "ethereum_address": "0x364A7381A5b378CeD7AB33d1CDf6ff1bf162Bfd6",
-                    "name": "DeFi-X Token",
-                    "symbol": "TGX"
-                  },
+                  "asset": "eip155:1/erc20:0x364A7381A5b378CeD7AB33d1CDf6ff1bf162Bfd6",
                   "total_amount": "9588317.030426553444567747",
-                  "usd_price": "0.3015901111469715543448531276626107",
                   "user_balance": {
                     "amount": "4424094.631122964837017895643",
                     "value": "1334263.191525095084350185834"
@@ -9802,7 +10107,6 @@ Getting Uniswap balances
                 {
                   "asset": "eip155:1/erc20:0xdAC17F958D2ee523a2206206994597C13D831ec7",
                   "total_amount": "2897321.681999",
-                  "usd_price": "1.001",
                   "user_balance": {
                     "amount": "1336837.868136041506994516873",
                     "value": "1338174.706004177548501511390"
@@ -9815,14 +10119,14 @@ Getting Uniswap balances
                 "value": "2672437.897529272632851697224"
               }
             }
-          ],
+          ]
         },
-        "message": "",
+        "message": ""
       }
 
    :resjson object result: A mapping between accounts and their Uniswap balances (represented by a list where each item is a LP).
    :resjson string address: The LP contract address.
-   :resjson list[object] assets: A list with the LP underlying tokens data. Per item, when ``"asset"`` is an object, it means the token is unknown to rotki. ``"total_amount"`` is the total amount of this token the pool has. ``"total_amount"`` is only available to premium users. For free users ``null`` is returned. ``"usd_price"`` is the token USD price. ``"user_balance"`` contains the user token balance and its estimated USD value.
+   :resjson list[object] assets: A list with the LP underlying tokens data. ``"asset"`` is the identifier of the token. ``"total_amount"`` is the total amount of this token the pool has. ``"total_amount"`` is only available to premium users. For free users ``null`` is returned. ``"user_balance"`` contains the user token balance and its estimated USD value.
    :resjson optional[string] total_supply: The total amount of liquidity tokens the LP has. Only available for premium users via the graph query. For free users ``null`` is returned.
    :resjson object user_balance: The liquidity token user balance and its USD value.
 
@@ -9832,6 +10136,44 @@ Getting Uniswap balances
    :statuscode 500: Internal rotki error.
    :statuscode 502: An external service used in the query such as etherscan or the graph node could not be reached or returned unexpected response.
 
+
+Getting Sushiswap and Balancer balances
+=======================================
+
+.. http:get:: /api/(version)/blockchains/eth/modules/(module)/balances
+
+   Doing a GET on this endpoint returns the balances that the tracked accounts have in the liquidity pools of the given module. The only supported modules are ``"sushiswap"`` and ``"balancer"``.
+
+   .. note::
+      This endpoint can also be queried asynchronously by using ``"async_query": true``.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/blockchains/eth/modules/sushiswap/balances HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {},
+          "message": ""
+      }
+
+   :resjson object result: A mapping of accounts to their pools, in the format of `Getting Uniswap balances`_. Empty if there are none.
+
+   :statuscode 200: Balances successfully queried.
+   :statuscode 400: The module is not supported.
+   :statuscode 401: User is not logged in.
+   :statuscode 409: The module is not activated.
+   :statuscode 500: Internal rotki error.
+   :statuscode 502: An external service used in the query could not be reached or returned an unexpected response.
 
 
 Getting eth2 staking performance
@@ -9960,8 +10302,8 @@ Adding an Eth2 validator
       Content-Type: application/json
 
       {
-        "result": true
-        "message": "",
+        "result": true,
+        "message": ""
       }
 
    :statuscode 200: Eth2 validator successfully added.
@@ -10038,8 +10380,8 @@ Editing an Eth2 validator
       Content-Type: application/json
 
       {
-        "result": true
-        "message": "",
+        "result": true,
+        "message": ""
       }
 
    :statuscode 200: Eth2 validator successfully edited.
@@ -10090,23 +10432,23 @@ Getting tracked Eth2 validators
             {
               "index":1,
               "public_key":"0xa1d1ad0714035353258038e964ae9675dc0252ee22cea896825c01458e1807bfad2f9969338798548d9858a571f7425c",
-	      "withdrawal_address": "0x23a3283f9f538a54d49139cd35c2fe0443cad3db",
-	      "status": "pending",
+              "withdrawal_address": "0x23a3283f9f538a54d49139cd35c2fe0443cad3db",
+              "status": "pending"
             }, {
               "index":1532,
               "public_key":"0xa509dec619e5b3484bf4bc1c33baa4c2cdd5ac791876f4add6117f7eded966198ab77862ec2913bb226bdf855cc6d6ed",
               "ownership_percentage": "50",
-	      "activation_timestamp": 1701971000,
-	      "status": "active"
+              "activation_timestamp": 1701971000,
+              "status": "active"
             }, {
               "index":5421,
               "public_key":"0xa64722f93f37c7da8da67ee36fd2a763103897efc274e3accb4cd172382f7a170f064b81552ae77cdbe440208a1b897e",
               "ownership_percentage": "25.75",
-	      "withdrawal_address": "0xfa13283f9e538a84d49139cd35c2fe0443caa34f",
-	      "activation_timestamp": 1701972000,
-	      "withdrawable_timestamp": 1702572000,
-	      "exited_timestamp": 1702584000,
-	      "status": "exited"
+              "withdrawal_address": "0xfa13283f9e538a84d49139cd35c2fe0443caa34f",
+              "activation_timestamp": 1701972000,
+              "withdrawable_timestamp": 1702572000,
+              "exited_timestamp": 1702584000,
+              "status": "exited"
             }
           ],
           "entries_found":3,
@@ -10183,9 +10525,9 @@ Querying ethereum airdrops
                      "icon_url": "https://raw.githubusercontent.com/rotki/data/main/airdrops/icons/uniswap.svg",
                      "has_decoder": true
                   }
-            },
-            "message": ""
-         }
+            }
+         },
+         "message": ""
       }
 
 
@@ -10200,7 +10542,7 @@ Querying ethereum airdrops
 Get addresses to query per protocol
 =======================================
 
-.. http:get:: /api/(version)/queried_addresses/
+.. http:get:: /api/(version)/queried_addresses
 
    Doing a GET on this endpoint will return a mapping of which addresses are set for querying for each protocol. If a protocol is not returned or has no addresses then
    all addresses are queried
@@ -10221,8 +10563,8 @@ Get addresses to query per protocol
 
       {
           "result": {
-              "aave": ["0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B", "0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"],
-              "makerdao_dsr": ["0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"],
+              "liquity": ["0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B", "0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"],
+              "makerdao_dsr": ["0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"]
           },
           "message": ""
       }
@@ -10236,7 +10578,7 @@ Get addresses to query per protocol
 Add address to query per protocol
 ==================================
 
-.. http:put:: /api/(version)/queried_addresses/
+.. http:put:: /api/(version)/queried_addresses
 
    Doing a PUT on this endpoint will add a new address for querying by a protocol/module. Returns all the queried addresses per module after the addition.
 
@@ -10250,7 +10592,7 @@ Add address to query per protocol
       Content-Type: application/json;charset=UTF-8
 
       {
-          "module": "aave",
+          "module": "liquity",
           "address": "0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"
       }
 
@@ -10263,8 +10605,8 @@ Add address to query per protocol
 
       {
           "result": {
-              "aave": ["0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B", "0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"],
-              "makerdao_dsr": ["0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"],
+              "liquity": ["0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B", "0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"],
+              "makerdao_dsr": ["0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"]
           },
           "message": ""
       }
@@ -10279,7 +10621,7 @@ Add address to query per protocol
 Remove an address to query per protocol
 =========================================
 
-.. http:delete:: /api/(version)/queried_addresses/
+.. http:delete:: /api/(version)/queried_addresses
 
    Doing a DELETE on this endpoint will remove an address for querying by a protocol/module. Returns all the queried addresses per module after the deletion.
 
@@ -10293,7 +10635,7 @@ Remove an address to query per protocol
       Content-Type: application/json;charset=UTF-8
 
       {
-          "module": "aave",
+          "module": "liquity",
           "address": "0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"
       }
 
@@ -10306,8 +10648,8 @@ Remove an address to query per protocol
 
       {
           "result": {
-              "aave": ["0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B"],
-              "makerdao_dsr": ["0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"],
+              "liquity": ["0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B"],
+              "makerdao_dsr": ["0x19b0AD50E768D2376C6BA7de32F426ecE4e03e0b"]
           },
           "message": ""
       }
@@ -10353,7 +10695,7 @@ Adding EVM accounts to all EVM chains
               }]
       }
 
-      For request details check `here <blockchain_account_addition_section_>`__
+   For request details check `here <blockchain_account_addition_section_>`__
 
    **Example Response**:
 
@@ -10606,55 +10948,24 @@ Editing BTC/BCH xpubs
 
       {
           "result": {
-              "per_account": {
-                  "BTC": {
-                      "standalone": {
-                          "3Kb9QPcTUJKspzjQFBppfXRcWew6hyDAPb": {
-                              "amount": "0.5", "usd_value": "3770.075"
-                          }, "33hjmoU9XjEz8aLxf44FNGB8TdrLkAVBBo": {
-                              "amount": "0.5", "usd_value": "3770.075"
-                      }},
-                      "xpubs": [{
-                              "xpub": "xpub68V4ZQQ62mea7ZUKn2urQu47Bdn2Wr7SxrBxBDDwE3kjytj361YBGSKDT4WoBrE5htrSB8eAMe59NPnKrcAbiv2veN5GQUmfdjRddD1Hxrk",
-                              "derivation_path": "m/0/0",
-                              "addresses": {
-                                  "1LZypJUwJJRdfdndwvDmtAjrVYaHko136r": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  },
-                                  "1AMrsvqsJzDq25QnaJzX5BzEvdqQ8T6MkT": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  }
-                          }}, {
-                              "xpub": "zpub6quTRdxqWmerHdiWVKZdLMp9FY641F1F171gfT2RS4D1FyHnutwFSMiab58Nbsdu4fXBaFwpy5xyGnKZ8d6xn2j4r4yNmQ3Yp3yDDxQUo3q",
-                              "derivation_path": "m",
-                              "addresses": {
-                                  "bc1qc3qcxs025ka9l6qn0q5cyvmnpwrqw2z49qwrx5": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  },
-                                  "bc1qr4r8vryfzexvhjrx5fh5uj0s2ead8awpqspqra": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  }
-                          }}]
-                   },
-                   "ETH": { "0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B": {
-                       "assets": {
-                           "ETH": {"amount": "10", "usd_value": "1755.53"},
-                           "GNO": {"amount": "1", "usd_value": "50"},
-                           "RDN": {"amount": "1", "usd_value": "1.5"}
-                       },
-                       "total_usd_value": "1807.03",
-                  }}
-              },
-              "totals": {
-                  "BTC": {"amount": "1", "usd_value": "7540.15"},
-                  "ETH": {"amount": "10", "usd_value": "1650.53"},
-                  "RDN": {"amount": "1", "usd_value": "1.5"},
-                  "GNO": {"amount": "1", "usd_value": "50"}
+              "standalone": [{
+                  "address": "bc1qc3qcxs025ka9l6qn0q5cyvmnpwrqw2z49qwrx5",
+                  "label": null,
+                  "tags": ["private"]
+              }],
+              "xpubs": [{
+                  "xpub": "xpub68V4ZQQ62mea7ZUKn2urQu47Bdn2Wr7SxrBxBDDwE3kjytj361YBGSKDT4WoBrE5htrSB8eAMe59NPnKrcAbiv2veN5GQUmfdjRddD1Hxrk",
+                  "blockchain": "btc",
+                  "derivation_path": "m/0/0",
+                  "label": "my electrum xpub",
+                  "tags": ["public", "old"],
+                  "addresses": null
+              }]
           },
           "message": ""
       }
 
-   :resjson object result: An object containing the ``"per_account"`` and ``"totals"`` keys as also defined `here <blockchain_balances_result_>`_.
+   :resjson object result: The accounts of the blockchain after the edit, as described `here <btc_accounts_result_>`_.
    :statuscode 200: Xpub successfully edited
    :statuscode 400: Provided JSON or data is in some way malformed. The accounts to add contained invalid addresses or were an empty list.
    :statuscode 401: User is not logged in.
@@ -10700,49 +11011,11 @@ Deleting BTC/BCH xpubs
       Content-Type: application/json
 
       {
-          "result": {
-              "per_account": {
-                  "BTC": {
-                      "standalone": {
-                          "3Kb9QPcTUJKspzjQFBppfXRcWew6hyDAPb": {
-                              "amount": "0.5", "usd_value": "3770.075"
-                          }, "33hjmoU9XjEz8aLxf44FNGB8TdrLkAVBBo": {
-                              "amount": "0.5", "usd_value": "3770.075"
-                      }},
-                      "xpubs": [{
-                              "xpub": "zpub6quTRdxqWmerHdiWVKZdLMp9FY641F1F171gfT2RS4D1FyHnutwFSMiab58Nbsdu4fXBaFwpy5xyGnKZ8d6xn2j4r4yNmQ3Yp3yDDxQUo3q",
-                              "derivation_path": "m",
-                              "addresses": {
-                                  "bc1qc3qcxs025ka9l6qn0q5cyvmnpwrqw2z49qwrx5": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  },
-                                  "bc1qr4r8vryfzexvhjrx5fh5uj0s2ead8awpqspqra": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  }
-                          }}]
-                   },
-                   "ETH": { "0x78b0AD50E768D2376C6BA7de33F426ecE4e03e0B": {
-                       "assets": {
-                           "ETH": {"amount": "10", "usd_value": "1755.53"},
-                           "GNO": {"amount": "1", "usd_value": "50"},
-                           "RDN": {"amount": "1", "usd_value": "1.5"}
-                       },
-                       "liabilities": {}
-                  }}
-              },
-              "totals": {
-                  "assets": {
-                      "BTC": {"amount": "1", "usd_value": "7540.15"},
-                      "ETH": {"amount": "10", "usd_value": "1650.53"},
-                      "RDN": {"amount": "1", "usd_value": "1.5"},
-                      "GNO": {"amount": "1", "usd_value": "50"}
-                  },
-                  "liabilities": {}
-          },
+          "result": true,
           "message": ""
       }
 
-   :resjson object result: An object containing the ``"per_account"`` and ``"totals"`` keys as also defined `here <blockchain_balances_result_>`_.
+   :resjson bool result: Boolean denoting success or failure.
    :statuscode 200: Xpub successfully removed
    :statuscode 400: Provided JSON or data is in some way malformed. The accounts to add contained invalid addresses or were an empty list.
    :statuscode 401: User is not logged in.
@@ -10789,19 +11062,18 @@ Querying BTC/BCH xpub balances
       {
           "result": {
               "per_account": {
-                  "BTC": {
-                      "1LZypJUwJJRdfdndwvDmtAjrVYaHko136r": {
-                          "amount": "0.5", "usd_value": "3770.075"
-                      },
-                      "1AMrsvqsJzDq25QnaJzX5BzEvdqQ8T6MkN": {
-                          "amount": "0.0005", "usd_value": "3.77"
-                      }
+                  "btc": {
+                      "xpubs": [{
+                          "xpub": "xpub68V4ZQQ62mea7ZUKn2urQu47Bdn2Wr7SxrBxBDDwE3kjytj361YBGSKDT4WoBrE5htrSB8eAMe59NPnKrcAbiv2veN5GQUmfdjRddD1Hxrk",
+                          "derivation_path": "m/0/0",
+                          "addresses": {
+                              "1LZypJUwJJRdfdndwvDmtAjrVYaHko136r": {"amount": "0.5", "value": "3770.075"}
+                          }
+                      }]
                   }
               },
               "totals": {
-                  "assets": {
-                      "BTC": {"amount": "0.5005", "usd_value": "3773.845"}
-                  },
+                  "assets": {"BTC": {"address": {"amount": "0.5", "value": "3770.075"}}},
                   "liabilities": {}
               }
           },
@@ -10877,7 +11149,7 @@ Editing blockchain account data
               "label": "my hardware wallet",
               "tags": null
            }],
-           "message": "",
+           "message": ""
       }
 
    :resjson list result: A list containing the blockchain account data as also defined `here <blockchain_accounts_result_>`_. Result is different depending on the blockchain type.
@@ -10944,8 +11216,8 @@ Account operations by chain type
       Content-Type: application/json
 
       {
-          "result" : True,
-          "message": "",
+          "result": true,
+          "message": ""
       }
 
    :resjson list result: Okay result if all the accounts were edited correctly.
@@ -10994,8 +11266,8 @@ Account operations by chain type
       Content-Type: application/json
 
       {
-          "result" : True,
-          "message": "",
+          "result": true,
+          "message": ""
       }
 
    :resjson list result: Okey result if all the accounts were deleted correctly.
@@ -11045,37 +11317,21 @@ Removing blockchain accounts
       {
           "result": {
               "per_account": {
-                  "BTC": {
+                  "btc": {
                       "standalone": {
-                          "3Kb9QPcTUJKspzjQFBppfXRcWew6hyDAPb": {
-                              "amount": "0.5", "usd_value": "3770.075"
-                          }, "33hjmoU9XjEz8aLxf44FNGB8TdrLkAVBBo": {
-                              "amount": "0.5", "usd_value": "3770.075"
-                      }},
+                          "3Kb9QPcTUJKspzjQFBppfXRcWew6hyDAPb": {"amount": "0.5", "value": "3770.075"}
+                      },
                       "xpubs": [{
-                              "xpub": "xpub68V4ZQQ62mea7ZUKn2urQu47Bdn2Wr7SxrBxBDDwE3kjytj361YBGSKDT4WoBrE5htrSB8eAMe59NPnKrcAbiv2veN5GQUmfdjRddD1Hxrk",
-                              "derivation_path": "m/0/0",
-                              "addresses": {
-                                  "1LZypJUwJJRdfdndwvDmtAjrVYaHko136r": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  },
-                                  "1AMrsvqsJzDq25QnaJzX5BzEvdqQ8T6MkT": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  }
-                          }}, {
-                              "xpub": "zpub6quTRdxqWmerHdiWVKZdLMp9FY641F1F171gfT2RS4D1FyHnutwFSMiab58Nbsdu4fXBaFwpy5xyGnKZ8d6xn2j4r4yNmQ3Yp3yDDxQUo3q",
-                              "derivation_path": "m",
-                              "addresses": {
-                                  "bc1qc3qcxs025ka9l6qn0q5cyvmnpwrqw2z49qwrx5": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  },
-                                  "bc1qr4r8vryfzexvhjrx5fh5uj0s2ead8awpqspqra": {
-                                      "amount": "0.5", "usd_value": "3770.075"
-                                  }
-                          }}]
-              }},
+                          "xpub": "xpub68V4ZQQ62mea7ZUKn2urQu47Bdn2Wr7SxrBxBDDwE3kjytj361YBGSKDT4WoBrE5htrSB8eAMe59NPnKrcAbiv2veN5GQUmfdjRddD1Hxrk",
+                          "derivation_path": "m/0/0",
+                          "addresses": {
+                              "1LZypJUwJJRdfdndwvDmtAjrVYaHko136r": {"amount": "0.5", "value": "3770.075"}
+                          }
+                      }]
+                  }
+              },
               "totals": {
-                  "assets": {"BTC": {"amount": "1", "usd_value": "7540.15"}},
+                  "assets": {"BTC": {"address": {"amount": "1", "value": "7540.15"}}},
                   "liabilities": {}
               }
           },
@@ -11092,7 +11348,7 @@ Removing blockchain accounts
 
 Getting manually tracked balances
 ====================================
-.. http:get:: /api/(version)/balances/manual/
+.. http:get:: /api/(version)/balances/manual
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
@@ -11136,12 +11392,13 @@ Getting manually tracked balances
               }, {
                   "identifier": 3,
                   "asset": "ZEC",
-                  "label" "My favorite wallet",
-                  "amount": "76.2"
+                  "label": "My favorite wallet",
+                  "amount": "76.2",
                   "value": "6067.77",
                   "tags": ["private", "inheritance"],
                   "location": "blockchain"
               }]
+          },
           "message": ""
       }
 
@@ -11153,7 +11410,7 @@ Getting manually tracked balances
 Adding manually tracked balances
 ====================================
 
-.. http:put:: /api/(version)/balances/manual/
+.. http:put:: /api/(version)/balances/manual
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
@@ -11167,7 +11424,7 @@ Adding manually tracked balances
 
    .. http:example:: curl wget httpie python-requests
 
-      PUT /api/1/balances/manual/ HTTP/1.1
+      PUT /api/1/balances/manual HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -11223,15 +11480,16 @@ Adding manually tracked balances
                   "location": "blockchain",
                   "balance_type": "asset"
               }, {
-                  "identifier": 3
+                  "identifier": 3,
                   "asset": "ZEC",
-                  "label" "My favorite wallet",
-                  "amount": "76.2"
+                  "label": "My favorite wallet",
+                  "amount": "76.2",
                   "value": "6067.77",
-                  "tags": ["private", "inheritance"]
+                  "tags": ["private", "inheritance"],
                   "location": "blockchain",
                   "balance_type": "asset"
               }]
+          },
           "message": ""
       }
 
@@ -11257,7 +11515,7 @@ Editing manually tracked balances
 
    .. http:example:: curl wget httpie python-requests
 
-      PATCH /api/1/balances/manual/ HTTP/1.1
+      PATCH /api/1/balances/manual HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -11271,10 +11529,9 @@ Editing manually tracked balances
                   "balance_type": "asset"
                   },{
                   "identifier": 3,
-                  "asset": "ETH"    ,
+                  "asset": "ETH",
                   "label": "My favorite wallet",
                   "amount": "10",
-                  "tags": [],
                   "location": "kraken",
                   "balance_type": "liability"
               }]
@@ -11292,7 +11549,7 @@ Editing manually tracked balances
       {
           "result": {
           "balances": [{
-                  "identifier" 1,
+                  "identifier": 1,
                   "asset": "XMR",
                   "label": "My monero wallet",
                   "amount": "4.5",
@@ -11311,12 +11568,13 @@ Editing manually tracked balances
               }, {
                   "identifier": 3,
                   "asset": "ZEC",
-                  "label" "My favorite wallet",
-                  "amount": "10"
-                  "value": "1330.85"
+                  "label": "My favorite wallet",
+                  "amount": "10",
+                  "value": "1330.85",
                   "location": "kraken",
                   "balance_type": "asset"
               }]
+          },
           "message": ""
       }
 
@@ -11331,7 +11589,7 @@ Editing manually tracked balances
 Deleting manually tracked balances
 ======================================
 
-.. http:delete:: /api/(version)/balances/manual/
+.. http:delete:: /api/(version)/balances/manual
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
@@ -11370,6 +11628,7 @@ Deleting manually tracked balances
                   "location": "blockchain",
                   "balance_type": "asset"
               }]
+          },
           "message": ""
       }
 
@@ -11444,7 +11703,7 @@ Getting watchers
 Adding new watcher
 ====================
 
-.. http:put:: /api/(version)/watchers/
+.. http:put:: /api/(version)/watchers
 
    .. note::
       This endpoint is only available for premium users
@@ -11456,7 +11715,7 @@ Adding new watcher
 
    .. http:example:: curl wget httpie python-requests
 
-      PUT /api/1/watchers/ HTTP/1.1
+      PUT /api/1/watchers HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -11515,7 +11774,7 @@ Editing watchers
 
    .. http:example:: curl wget httpie python-requests
 
-      PATCH /api/1/watchers/ HTTP/1.1
+      PATCH /api/1/watchers HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -11564,7 +11823,7 @@ Editing watchers
 Deleting watchers
 ==================
 
-.. http:delete:: /api/(version)/watchers/
+.. http:delete:: /api/(version)/watchers
 
    .. note::
       This endpoint is only available for premium users
@@ -11612,7 +11871,7 @@ Deleting watchers
 Dealing with ignored assets
 ===========================
 
-.. http:get:: /api/(version)/assets/ignored/
+.. http:get:: /api/(version)/assets/ignored
 
    Doing a GET on the ignored assets endpoint will return a list of all assets that the user has set to have ignored.
 
@@ -11632,7 +11891,7 @@ Dealing with ignored assets
       Content-Type: application/json
 
       {
-          "result": ["eip155:1/erc20:0xAf30D2a7E90d7DC361c8C4585e9BB7D2F6f15bc7", "eip155:1/erc20:0xBB9bc244D798123fDe783fCc1C72d3Bb8C189413"]
+          "result": ["eip155:1/erc20:0xAf30D2a7E90d7DC361c8C4585e9BB7D2F6f15bc7", "eip155:1/erc20:0xBB9bc244D798123fDe783fCc1C72d3Bb8C189413"],
           "message": ""
       }
 
@@ -11642,7 +11901,7 @@ Dealing with ignored assets
    :statuscode 401: User is not logged in.
    :statuscode 500: Internal rotki error
 
-.. http:put:: /api/(version)/assets/ignored/
+.. http:put:: /api/(version)/assets/ignored
 
    Doing a PUT on the ignored assets endpoint will add new assets to the ignored assets list. Returns the new list with the added assets in the response.
 
@@ -11678,7 +11937,7 @@ Dealing with ignored assets
    :statuscode 401: User is not logged in.
    :statuscode 500: Internal rotki error
 
-.. http:delete:: /api/(version)/assets/ignored/
+.. http:delete:: /api/(version)/assets/ignored
 
    Doing a DELETE on the ignored assets endpoint will remove the given assets from the ignored assets list. Returns the new list without the removed assets in the response.
 
@@ -11830,7 +12089,7 @@ False positive in spam assets
 
   .. http:example:: curl wget httpie python-requests
 
-      PATH /api/1/assets/ignored/whitelist HTTP/1.1
+      POST /api/1/assets/ignored/whitelist HTTP/1.1
       Host: localhost:5042
 
       {"token": "eip155:1/erc20:0x6B3595068778DD592e39A122f4f5a5cF09C90fE2"}
@@ -11921,7 +12180,7 @@ False positive in spam assets
 Toggle spam status of tokens
 ==================================
 
-.. http:post:: /api/(version)/assets/spam/
+.. http:post:: /api/(version)/assets/spam
 
    Doing a POST on this endpoint will mark the provided tokens as spam. It will move each token to the list of ignored assets and remove it from the list of whitelisted tokens. Any protocol value that the token might have will be overwritten. Supports both EVM and Solana tokens.
 
@@ -11929,7 +12188,7 @@ Toggle spam status of tokens
 
   .. http:example:: curl wget httpie python-requests
 
-      PATH /api/1/assets/spam HTTP/1.1
+      POST /api/1/assets/spam HTTP/1.1
       Host: localhost:5042
 
       {"tokens": ["eip155:1/erc20:0x6B3595068778DD592e39A122f4f5a5cF09C90fE2"]}
@@ -11954,7 +12213,7 @@ Toggle spam status of tokens
   :statuscode 401: No user is currently logged in.
   :statuscode 500: Internal rotki error.
 
-.. http:delete:: /api/(version)/assets/spam/
+.. http:delete:: /api/(version)/assets/spam
 
    Doing a DELETE on this endpoint will remove the spam protocol from the token setting it to null. It will also remove the token from the list of ignored assets. Supports both EVM and Solana tokens.
 
@@ -12027,7 +12286,7 @@ Dealing with ignored actions
    :statuscode 409: One of the action ids provided is already on the list.
    :statuscode 500: Internal rotki error
 
-.. http:delete:: /api/(version)/actions/ignored/
+.. http:delete:: /api/(version)/actions/ignored
 
    Doing a DELETE on the ignored actions endpoint removes action ids from the list of actions of history event to be ignored during accounting.
 
@@ -12164,6 +12423,7 @@ Data imports
 =============
 
 .. http:put:: /api/(version)/import
+.. http:post:: /api/(version)/import
 
    Doing a PUT on the data import endpoint will facilitate importing data from external sources. The arguments are the source of data import and the filepath to the data for importing.
 
@@ -12171,7 +12431,7 @@ Data imports
       This endpoint can also be queried asynchronously by using ``"async_query": true``.
 
    .. note::
-      If you want to provide a stream of data instead of a path, you can call POST on this endpoint and provide the stream in `filepath` variable.
+      If you want to provide a stream of data instead of a path, you can call POST on this endpoint and provide the stream in the ``file`` form field.
 
 
    **Example Request**:
@@ -12182,10 +12442,10 @@ Data imports
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"source": "cointracking", "filepath": "/path/to/data/file", "timestamp_format": "%d/%m/%Y %H:%M:%S", "timezone": "Europe/Madrid"}
+      {"source": "cointracking", "file": "/path/to/data/file", "timestamp_format": "%d/%m/%Y %H:%M:%S", "timezone": "Europe/Madrid"}
 
    :reqjson str source: The source of the data to import. Valid values are ``"cointracking"``, ``"cryptocom"``, ``"blockfi_transactions"``, ``"blockfi_trades"``, ``"nexo"``,  ``"shapeshift_trades"``, ``"uphold_transactions"``, ``"bitmex_wallet_history"``, ``"bisq_trades"``, ``"binance"``, ``"rotki_events"``, ``"rotki_trades"``, ``"bitcoin_tax"``, ``"bitstamp"``, ``"bittrex"``, ``"kucoin"``, ``"blockpit"``.
-   :reqjson str filepath: The filepath to the data for importing
+   :reqjson str file: The filepath to the data for importing
    :reqjson str timestamp_format: Optional. Custom format to use for dates in the CSV file. Should follow rules at `Datetime docs <https://docs.python.org/3/library/datetime.html#strftime-and-strptime-format-codes>`__.
    :reqjson str timezone: Optional. IANA timezone name to use for dates in the CSV file that do not include timezone information. Defaults to ``"UTC"``. Example: ``"Europe/Madrid"``.
    :reqjson object location_mappings: Optional. Only for ``"rotki_events"`` and ``"rotki_trades"``, whose rows name their location. Maps values of the ``Location`` column to location identifiers, for values that do not resolve by themselves. Keys are trimmed; use ``{"": "external"}`` to map empty or whitespace-only locations to External. Destinations must still be active, assignable locations. A multipart POST sends it as a JSON string. See `Check the locations of an import`_ for how values resolve.
@@ -12212,6 +12472,7 @@ Check the locations of an import
 ================================
 
 .. http:put:: /api/(version)/import/preflight
+.. http:post:: /api/(version)/import/preflight
 
    Doing a PUT on this endpoint with the same ``source`` and ``file`` as an import reports what every distinct value of the file's ``Location`` column resolves to, before importing it. Only ``"rotki_events"`` and ``"rotki_trades"`` files have such a column; for other sources the list is empty. A POST takes the file as a multipart upload instead.
 
@@ -12269,7 +12530,7 @@ ERC20 token info
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/blockchains/eth/erc20details HTTP/1.1
+      GET /api/1/blockchains/evm/erc20details HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -12365,6 +12626,39 @@ User selected Binance markets
           "result": ["BTCUSD", "ETHUSD"],
           "message": ""
       }
+
+
+Start of the Binance history
+============================
+
+.. http:get:: /api/(version)/exchanges/binance/history-start
+
+   Doing a GET on this endpoint returns the timestamp from which a new Binance connection should query its history: the end of the latest Binance CSV import, or the current time if there was none.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/exchanges/binance/history-start HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": 1600000000,
+          "message": ""
+      }
+
+   :resjson int result: The suggested start timestamp.
+
+   :statuscode 200: Timestamp successfully returned.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
 
 
 Querying  NFTs
@@ -12503,7 +12797,7 @@ Show NFT Balances
                     "manually_input": true,
                     "price_asset": "ETH",
                     "price_in_asset": "1",
-                    "price": "2501.15"
+                    "price": "2501.15",
                     "image_url": "https://storage.opensea.io/files/305952feb5321a50d5d4f6ab6c16da1f.mov",
                     "is_lp": false
                   }, {
@@ -12513,10 +12807,10 @@ Show NFT Balances
                     "manually_input": false,
                     "price_asset": "USD",
                     "price_in_asset": "150.55",
-                    "price": "150.55"
+                    "price": "150.55",
                     "image_url": "https://lh3.googleusercontent.com/xJpOAw7P96jdPgs91w7ZQMTq91tvcCva4J2RYHh7LjFufod_UP9FE0bVjhp1cYpbx2p1qFFj2NDFf3oS0eEcNI3L5w",
                     "is_lp": true
-                  },
+                  }
                 ],
                 "entries_found": 2,
                 "entries_total": 10,
@@ -12550,7 +12844,7 @@ Querying database information
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/history/database/info HTTP/1.1
+      GET /api/1/database/info HTTP/1.1
       Host: localhost:5042
 
    **Example Response**:
@@ -12574,7 +12868,8 @@ Querying database information
                   }, {
                       "size": 623441, "time": 1623384287, "version": 24
                   }]
-          }
+              }
+          },
           "message": ""
       }
 
@@ -12600,7 +12895,7 @@ Creating a database backup
 
    .. http:example:: curl wget httpie python-requests
 
-      PUT /api/1/history/database/backups HTTP/1.1
+      PUT /api/1/database/backups HTTP/1.1
       Host: localhost:5042
 
    **Example Response**:
@@ -12634,7 +12929,7 @@ Deleting a database backup
 
    .. http:example:: curl wget httpie python-requests
 
-      DELETE /api/1/history/database/backups HTTP/1.1
+      DELETE /api/1/database/backups HTTP/1.1
       Host: localhost:5042
 
       {"file": "/path/to/created/1633042045_rotkehlchen_db_v28.backup"}
@@ -12671,7 +12966,7 @@ Downloading a database backup
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/history/database/backups HTTP/1.1
+      GET /api/1/database/backups HTTP/1.1
       Host: localhost:5042
 
       {"file": "/path/to/created/1633042045_rotkehlchen_db_v28.backup"}
@@ -13137,7 +13432,7 @@ Get location labels
 Staking events
 ==============
 
-.. http:get:: /api/(version)/staking/kraken
+.. http:post:: /api/(version)/staking/kraken
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
@@ -13145,7 +13440,7 @@ Staking events
    .. note::
       This endpoint also accepts parameters as query arguments.
 
-   Doing a GET on this endpoint will return all staking events for the desired location. At the moment
+   Doing a POST on this endpoint will return all staking events for the desired location. At the moment
    the only valid location is kraken. If the retrieval of new information fails the information at the
    database will be returned
 
@@ -13153,7 +13448,7 @@ Staking events
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/staking/kraken HTTP/1.1
+      POST /api/1/staking/kraken HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -13182,30 +13477,27 @@ Staking events
                     "asset": "ETH2",
                     "timestamp": 1636740198,
                     "location": "kraken",
-                    "amount": "0.0600000000",
-                    "value": "278.7345000000000"
+                    "amount": "0.0600000000"
                 },
                 {
                   "event_type": "get reward",
                   "asset": "ETH2",
                   "timestamp": 1636864588,
                   "location": "kraken",
-                  "amount": "0.0000103220",
-                  "value": "0.0478582110500"
+                  "amount": "0.0000103220"
                 },
                 {
                     "event_type": "stake asset",
                     "asset": "ETH",
                     "timestamp": 1636738550,
                     "location": "kraken",
-                    "amount": "0.0600000000",
-                    "value": "278.7345000000000"
+                    "amount": "0.0600000000"
                 }
               ],
               "entries_found": 3,
               "entries_total": 3,
               "entries_limit": -1,
-              "total_usd_value": "0.02",
+              "total_value": "0.02",
               "assets": ["ETH2", "ETH"],
               "received": [
                   {
@@ -13246,7 +13538,7 @@ Export assets added by the user
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
 
-   Calling this endpoint with PUT and action `download` will create a zip file with the assets that are not included by default with vanilla rotki. If a destination folder is provided, the file is saved there and the result is ``true``. If no destination folder is provided, the result contains a ``file_path`` that can be used to download the file via the ``/assets/user/download`` endpoint.
+   Calling this endpoint with PUT will create a zip file with the assets that are not included by default with vanilla rotki. If a destination folder is provided, the file is saved there and the result is ``true``. If no destination folder is provided, the result contains a ``file_path`` that can be used to download the file via the ``/assets/user/download`` endpoint.
 
    **Example Request**:
 
@@ -13256,7 +13548,7 @@ Export assets added by the user
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-      {"action": "download", "destination": "/home/user/Downloads", "async_query": true}
+      {"destination": "/home/user/Downloads", "async_query": true}
 
 
    **Example Response (with destination)**:
@@ -13285,8 +13577,7 @@ Export assets added by the user
           "message": ""
       }
 
-   :resjsonarr string action: Action performed on the endpoint
-   :resjsonarr string destination: Optional folder where the generated files will be saved
+   :reqjson string destination: Optional folder where the generated files will be saved
 
    :statuscode 200: Response file is correctly generated
    :statuscode 401: No user is logged in.
@@ -13404,19 +13695,19 @@ Handling snapshot manipulation
                         "category": "asset",
                         "asset_identifier": "AVAX",
                         "amount": "1000.00",
-                        "value": "12929.00",
+                        "usd_value": "12929.00"
                     }
                 ],
               "location_data_snapshot": [
                     {
                         "timestamp": 149095883,
                         "location": "external",
-                        "value": "12929.00"
+                        "usd_value": "12929.00"
                     },
                     {
                         "timestamp": 149095883,
                         "location": "total",
-                        "value": "12929.00"
+                        "usd_value": "12929.00"
                     }
               ]
           },
@@ -13453,7 +13744,7 @@ Handling snapshot manipulation
       Content-Type: application/json
 
       {
-          "result": true
+          "result": true,
           "message": ""
       }
 
@@ -13533,7 +13824,7 @@ Handling snapshot manipulation
 
    .. http:example:: curl wget httpie python-requests
 
-      PATCH /api/1/snapshots/ HTTP/1.1
+      PATCH /api/1/snapshots/149095883 HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -13544,19 +13835,19 @@ Handling snapshot manipulation
                     "category": "asset",
                     "asset_identifier": "AVAX",
                     "amount": "1000.00",
-                    "value": "12929.00"
+                    "usd_value": "12929.00"
                 }
             ],
             "location_data_snapshot": [
                 {
                     "timestamp": 149095883,
                     "location": "external",
-                    "value": "12929.00"
+                    "usd_value": "12929.00"
                 },
                 {
                     "timestamp": 149095883,
                     "location": "total",
-                    "value": "12929.00"
+                    "usd_value": "12929.00"
                 }
             ]
         }
@@ -13640,9 +13931,9 @@ Get ENS names
           "ethereum_addresses": ["0x1", "0x2"]
       }
 
-    .. http:example:: curl wget httpie python-requests
+   .. http:example:: curl wget httpie python-requests
 
-          POST /api/1/naminens/reverse HTTP/1.1
+          POST /api/1/names/ens/reverse HTTP/1.1
           Host: localhost:5042
           Content-Type: application/json;charset=UTF-8
 
@@ -13666,7 +13957,7 @@ Get ENS names
               "0x1": "name1",
               "0x2": "name2"
           },
-          "message": "",
+          "message": ""
       }
 
    :resjson object result: A dictionary of ethereum address to ENS name.
@@ -13691,9 +13982,9 @@ Get address from ENS name
 
    **Example Request**:
 
-    .. http:example:: curl wget httpie python-requests
+   .. http:example:: curl wget httpie python-requests
 
-          POST /api/1/naminens/reverse HTTP/1.1
+          POST /api/1/names/ens/resolve HTTP/1.1
           Host: localhost:5042
           Content-Type: application/json;charset=UTF-8
 
@@ -13714,7 +14005,7 @@ Get address from ENS name
 
       {
           "result": "0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12",
-          "message": "",
+          "message": ""
       }
 
    :resjson str result: An evm address if resolution succeeds or null if not.
@@ -13730,7 +14021,7 @@ Get address from ENS name
 Get mappings from addressbook
 ==============================
 
-.. http:post:: /api/(version)/names/addressbook
+.. http:post:: /api/(version)/names/addressbook/(book_type)
 
     Doing a POST on the addressbook endpoint with either /global or /private postfix with a list of addresses will return found address mappings with the specified filter arguments. If no filter argument is specified, all known mappings are returned.
 
@@ -13768,7 +14059,7 @@ Get mappings from addressbook
     .. sourcecode:: http
 
         HTTP/1.1 200 OK
-        Content-Type: application/zip
+        Content-Type: application/json
 
         {
             "result": {
@@ -13797,7 +14088,7 @@ Get mappings from addressbook
 Insert mappings into addressbook
 ================================
 
-.. http:put:: /api/(version)/names/addressbook
+.. http:put:: /api/(version)/names/addressbook/(book_type)
 
     Doing a PUT on the addressbook endpoint with either /global or /private postfix with a list of entries, each entry containing address and a name will add these entries to the addressbook.
 
@@ -13823,7 +14114,7 @@ Insert mappings into addressbook
     .. sourcecode:: http
 
         HTTP/1.1 200 OK
-        Content-Type: application/zip
+        Content-Type: application/json
 
         {
             "result": true,
@@ -13842,7 +14133,7 @@ Insert mappings into addressbook
 Update mappings in the addressbook
 ==================================
 
-.. http:patch:: /api/(version)/names/addressbook
+.. http:patch:: /api/(version)/names/addressbook/(book_type)
 
     Doing a PATCH on the addressbook endpoint with either /global or /private postfix with a list of entries, each entry containing address and a name will update these entries' names in the addressbook, or add them if they do not already exist. Setting a blank name will delete the entry.
 
@@ -13872,7 +14163,7 @@ Update mappings in the addressbook
     .. sourcecode:: http
 
         HTTP/1.1 200 OK
-        Content-Type: application/zip
+        Content-Type: application/json
 
         {
             "result": true,
@@ -13891,7 +14182,7 @@ Update mappings in the addressbook
 Delete mappings in the addressbook
 ==================================
 
-.. http:delete:: /api/(version)/names/addressbook
+.. http:delete:: /api/(version)/names/addressbook/(book_type)
 
     Doing a DELETE on the addressbook endpoint with either /global or /private postfix with a list of addresses will delete mappings in the addressbook of the specified addresses
 
@@ -13919,7 +14210,7 @@ Delete mappings in the addressbook
     .. sourcecode:: http
 
         HTTP/1.1 200 OK
-        Content-Type: application/zip
+        Content-Type: application/json
 
         {
             "result": true,
@@ -13966,12 +14257,12 @@ Search for all known names of an address
     .. sourcecode:: http
 
         HTTP/1.1 200 OK
-        Content-Type: application/zip
+        Content-Type: application/json
 
         {
             "result": {
                 "0x9531c059098e3d194ff87febb587ab07b30b1306": "My blockchain account 1",
-                "0x8A4973ABBCEd48596D6D79ac6B53Ceda65e342CD": "Neighbour Frank",
+                "0x8A4973ABBCEd48596D6D79ac6B53Ceda65e342CD": "Neighbour Frank"
             },
             "message": ""
         }
@@ -14079,7 +14370,7 @@ Handling user notes
    .. sourcecode:: http
 
       HTTP/1.1 200 OK
-      Content-Type: application/zip
+      Content-Type: application/json
 
       {"result": true, "message": ""}
 
@@ -14123,7 +14414,7 @@ Handling user notes
    .. sourcecode:: http
 
       HTTP/1.1 200 OK
-      Content-Type: application/zip
+      Content-Type: application/json
 
       {"result": true, "message": ""}
 
@@ -14160,8 +14451,8 @@ Handling user notes
 
    .. sourcecode:: http
 
-      HTTP/1.1 201 OK
-      Content-Type: application/zip
+      HTTP/1.1 200 OK
+      Content-Type: application/json
 
       {"result": 1, "message": ""}
 
@@ -14221,7 +14512,7 @@ Custom Assets
                         "custom_asset_types": "vehicles"
                 }],
                 "entries_found": 2,
-                "entries_total": 2,
+                "entries_total": 2
             },
           "message": ""
       }
@@ -14260,7 +14551,7 @@ Custom Assets
    .. sourcecode:: http
 
       HTTP/1.1 200 OK
-      Content-Type: application/zip
+      Content-Type: application/json
 
       {"result": true, "message": ""}
 
@@ -14300,7 +14591,7 @@ Custom Assets
    .. sourcecode:: http
 
       HTTP/1.1 200 OK
-      Content-Type: application/zip
+      Content-Type: application/json
 
       {"result": true, "message": ""}
 
@@ -14336,8 +14627,8 @@ Custom Assets
 
    .. sourcecode:: http
 
-      HTTP/1.1 201 OK
-      Content-Type: application/zip
+      HTTP/1.1 200 OK
+      Content-Type: application/json
 
       {"result": "c0c991f0-6511-4b0d-83fc-40fde8495874", "message": ""}
 
@@ -14366,8 +14657,8 @@ Custom Assets
 
    .. sourcecode:: http
 
-      HTTP/1.1 201 OK
-      Content-Type: application/zip
+      HTTP/1.1 200 OK
+      Content-Type: application/json
 
       {"result": ["medals", "real estate", "stocks"], "message": ""}
 
@@ -14429,21 +14720,22 @@ Events Details
 Event Group Position
 =======================
 
-.. http:get:: /api/(version)/history/events/position
+.. http:post:: /api/(version)/history/events/position
 
-   Doing a GET on this endpoint will return the 0-based position of a history event group in the filtered and sorted list of groups. This is useful for navigating to a specific event in paginated views.
+   Doing a POST on this endpoint will return the 0-based position of a history event group in the filtered and sorted list of groups. This is useful for navigating to a specific event in paginated views.
 
    **Example Request**:
 
    .. http:example:: curl wget httpie python-requests
 
-      GET /api/1/history/events/position HTTP/1.1
+      POST /api/1/history/events/position HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
       {"group_identifier": "10x1234567890abcdef"}
 
    :reqjson string group_identifier: The group identifier of the event group to find the position of.
+   :reqjson object otherargs: Optional. The filters of the list, documented `here <filter-request-args-label_>`_.
 
    **Example Response**:
 
@@ -14453,11 +14745,11 @@ Event Group Position
       Content-Type: application/json
 
       {
-          "result": 42,
+          "result": {"position": 42},
           "message": ""
       }
 
-   :resjson int result: The 0-based position of the group in the filtered and sorted list of groups. Returns null if the group is not found.
+   :resjson int position: The 0-based position of the group in the filtered and sorted list of groups, or -1 if the group is not found.
 
    :statuscode 200: The position was returned successfully.
    :statuscode 400: Provided JSON is in some way malformed.
@@ -14534,6 +14826,198 @@ Realized PnL of history events
    :statuscode 400: Provided JSON is in some way malformed.
    :statuscode 401: No user is currently logged in.
    :statuscode 404: The accounting update is not enabled.
+   :statuscode 500: Internal rotki error.
+
+
+PnL report summary of history events
+======================================
+
+.. http:post:: /api/(version)/history/events/pnl/summary
+
+   Doing a POST on this endpoint will return everything the PnL report page shows for the history events that match the given filter: the totals, their breakdown by category, asset, location and month, the settings and accounting rules that were applied, and whether the data behind them is complete. As with the realized PnL endpoint, the amounts are read from the materialized cost basis and are in the profit currency.
+
+   .. note::
+      This endpoint is only available when the experimental accounting update is enabled.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /api/1/history/events/pnl/summary HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"from_timestamp": 1672531200, "to_timestamp": 1704067199}
+
+   The request takes the same filters as the history events endpoint, documented `here <filter-request-args-label_>`_, other than the ordering and pagination ones. The second given in ``to_timestamp`` is included in full.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {
+              "profit_currency": "USD",
+              "method": "fifo",
+              "totals": {
+                  "taxable_pnl": "400",
+                  "taxfree_pnl": "0",
+                  "total_pnl": "400",
+                  "proceeds": "900",
+                  "basis_removed": "500",
+                  "disposals_taxable_pnl": "400",
+                  "income_taxable_pnl": "0",
+                  "fees_taxable_pnl": "0",
+                  "num_events": 1,
+                  "num_unpriced_events": 0,
+                  "lots_consumed_count": 1,
+                  "taxfree_lots_count": 0
+              },
+              "insights": {
+                  "top_gainer": {"asset": "ETH", "total_pnl": "400"},
+                  "largest_loss": null,
+                  "net_fee_pnl": "0"
+              },
+              "breakdowns": {
+                  "by_category": [
+                      {"key": "disposal", "realized_pnl": "400", "taxfree_pnl": "0", "total_pnl": "400", "proceeds": "900", "basis_removed": "500", "num_events": 1, "num_unpriced_events": 0}
+                  ],
+                  "by_asset": [
+                      {"key": "ETH", "realized_pnl": "400", "taxfree_pnl": "0", "total_pnl": "400", "proceeds": "900", "basis_removed": "500", "num_events": 1, "num_unpriced_events": 0}
+                  ],
+                  "by_location": [
+                      {"key": "ethereum", "realized_pnl": "400", "taxfree_pnl": "0", "total_pnl": "400", "proceeds": "900", "basis_removed": "500", "num_events": 1, "num_unpriced_events": 0}
+                  ],
+                  "by_month": [
+                      {"key": "2023-05", "realized_pnl": "400", "taxfree_pnl": "0", "total_pnl": "400", "proceeds": "900", "basis_removed": "500", "num_events": 1, "num_unpriced_events": 0}
+                  ]
+              },
+              "settings": {
+                  "include_gas_costs": true,
+                  "include_crypto2crypto": true,
+                  "include_fees_in_cost_basis": true,
+                  "eth_staking_taxable_after_withdrawal_enabled": true,
+                  "cost_basis_method": "fifo",
+                  "taxfree_after_period": 31536000,
+                  "main_currency": "USD",
+                  "treat_eth2_as_eth": true,
+                  "negative_balance_dust_threshold": "0.000000000000000001"
+              },
+              "applied_rules": [{
+                  "identifier": 5,
+                  "scope": "default",
+                  "event_type": "spend",
+                  "event_subtype": "none",
+                  "counterparty": null,
+                  "event_ids": null,
+                  "taxable": true,
+                  "count_cost_basis_pnl": true,
+                  "count_entire_amount_spend": false,
+                  "accounting_treatment": null,
+                  "matched_events": 1,
+                  "pnl_impact": "400"
+              }],
+              "rules_attribution_complete": true,
+              "unruled_events_count": 0,
+              "health": {
+                  "stale": false,
+                  "unprocessed_from_ts": null,
+                  "open_data_issues": {"total": 0, "by_kind": {}}
+              },
+              "export_counts": {
+                  "pnl_events": 1,
+                  "lot_disposals": 1,
+                  "summary": 5,
+                  "rules_and_settings": 20,
+                  "acquisitions_and_transfers": 0
+              }
+          },
+          "message": ""
+      }
+
+   :resjson string profit_currency: The identifier of the asset that the amounts are in.
+   :resjson string method: The cost basis method that is currently set.
+   :resjson object totals: The totals of all matching events. ``taxable_pnl`` is the sum of ``disposals_taxable_pnl``, ``income_taxable_pnl`` (which includes staking rewards) and ``fees_taxable_pnl``. ``num_unpriced_events`` counts the events whose PnL is unknown because they have no price. ``lots_consumed_count`` is how many lots the disposals consumed and ``taxfree_lots_count`` how many of those were held for longer than the tax free period.
+   :resjson object insights: ``top_gainer`` and ``largest_loss`` are the assets with the highest profit and the biggest loss, or null if no asset made a profit or a loss. ``net_fee_pnl`` is the total PnL of the fee category.
+   :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
+   :resjson object settings: The current value of each setting that the cost basis depends on. ``taxfree_after_period`` is in seconds, or null if disabled.
+   :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
+   :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules`` and ``unruled_events_count`` only cover the events before it.
+   :resjson int unruled_events_count: The number of matching events that affect lots and have no accounting rule.
+   :resjson object health: ``stale`` is true if any of the cost basis is waiting to be processed, even if that is outside the requested period. ``unprocessed_from_ts`` is the timestamp in milliseconds from which it has to be processed, or null if it is up to date. ``open_data_issues`` counts the open data issues that affect the report, in total and by kind.
+   :resjson object export_counts: The number of rows, without the header, that each file of the export endpoint would have for the same filter.
+
+   :statuscode 200: The summary was returned successfully.
+   :statuscode 400: Provided JSON is in some way malformed.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 404: The accounting update is not enabled.
+   :statuscode 500: Internal rotki error.
+
+
+Export the PnL report of history events
+=========================================
+
+.. http:post:: /api/(version)/history/events/pnl/export
+
+   Doing a POST on this endpoint will export the PnL report of the history events that match the given filter as CSV files. Without a ``directory_path`` the response is the file to download: the CSV itself if a single file is requested, otherwise a ZIP archive named ``rotki_pnl_<period>_<currency>_<method>.zip``. With a ``directory_path`` the CSV files are written to a new directory inside it with the same name, and a number is appended to the name if it is already taken.
+
+   .. note::
+      This endpoint is only available when the experimental accounting update is enabled.
+
+   .. note::
+      The export is refused while any of the cost basis is waiting to be processed, even if that is outside the requested period.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /api/1/history/events/pnl/export HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"from_timestamp": 1672531200, "to_timestamp": 1704067199, "files": ["pnl_events", "summary"], "directory_path": "/home/user/reports"}
+
+   The request takes the same filters as the history events endpoint, documented `here <filter-request-args-label_>`_, other than the ordering and pagination ones. The second given in ``to_timestamp`` is included in full.
+
+   :reqjson list[string][optional] files: The files to export, at least one. If missing all of them are exported. The possible values are:
+
+      - ``"pnl_events"``: One row per taxable event with its proceeds, cost basis and PnL.
+      - ``"lot_disposals"``: One row per lot that a disposal consumed, linking it to its acquisition.
+      - ``"summary"``: The totals and breakdowns of the summary endpoint.
+      - ``"rules_and_settings"``: The period, settings, data health and accounting rules behind the report.
+      - ``"acquisitions_and_transfers"``: One row per acquisition, transfer or other event that is not taxable.
+
+   :reqjson string[optional] directory_path: An existing directory to write the files to. If missing the response is the file to download.
+
+   **Example Response**:
+
+   The response when a ``directory_path`` is given.
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {
+              "files": [
+                  "/home/user/reports/rotki_pnl_2023_usd_fifo/pnl_events.csv",
+                  "/home/user/reports/rotki_pnl_2023_usd_fifo/summary.csv"
+              ]
+          },
+          "message": ""
+      }
+
+   :resjson list[string] files: The paths of the files that were written.
+
+   :statuscode 200: The report was exported successfully.
+   :statuscode 400: Provided JSON is in some way malformed. The directory does not exist. The CSV delimiter in the settings is not valid.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 404: The accounting update is not enabled.
+   :statuscode 409: The cost basis is waiting to be processed. The files could not be written.
    :statuscode 500: Internal rotki error.
 
 
@@ -14682,20 +15166,20 @@ Get Binance Savings Interests History
               "location": "binance",
               "asset": "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F",
               "amount": "0.00987654",
-              "usd_value": "0.05432097"
+              "event_type": "interest"
             },
             {
               "timestamp": 1577233578,
               "location": "binance",
               "asset": "eip155:1/erc20:0x4Fabb145d64652a948d72533023f6E7A623C7C53",
               "amount": "0.00006408",
-              "usd_value": "0.00070488"
+              "event_type": "interest"
             }
           ],
           "entries_found": 2,
           "entries_limit": 100,
           "entries_total": 2,
-          "total_usd_value": "0.05502585",
+          "total_value": "0.05502585",
           "assets": [
             "eip155:1/erc20:0x4Fabb145d64652a948d72533023f6E7A623C7C53",
             "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"
@@ -14704,12 +15188,12 @@ Get Binance Savings Interests History
             {
               "asset": "eip155:1/erc20:0x4Fabb145d64652a948d72533023f6E7A623C7C53",
               "amount": "0.00006408",
-              "usd_value": "0.00070488"
+              "value": "0.00070488"
             },
             {
               "asset": "eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F",
               "amount": "0.00987654",
-              "usd_value": "0.05432097"
+              "value": "0.05432097"
             }
           ]
         },
@@ -14745,11 +15229,11 @@ Get all EVM Chains
 
     .. http:example:: curl wget httpie python-requests
 
-    GET /api/(version)/blockchains/evm/all HTTP/1.1
-    Host: localhost:5042
-    Content-Type: application/json;charset=UTF-8
+      GET /api/1/blockchains/evm/all HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
 
-    {}
+      {}
 
     **Example Response**
 
@@ -14865,7 +15349,7 @@ Event Mappings
 
   .. http:example:: curl wget httpie python-requests
 
-    GET /history/events/type_mappings HTTP/1.1
+    GET /api/1/history/events/type_mappings HTTP/1.1
     Host: localhost:5042
 
 
@@ -14883,15 +15367,15 @@ Event Mappings
               "fee": {"default": "gas"},
               "return wrapped": {"default": "send"},
               "donate": {"default": "donate"},
-              "none":"{"default": send"},
+              "none": {"default": "send"}
             },
-	    "deposit":{
-	      "deposit asset": {
-	          "default": "deposit",
-		  "exchange": "exchange deposit"
-	      },
-	      "bridge": {"default": "bridge deposit"}
-	    }
+            "deposit":{
+              "deposit asset": {
+                  "default": "deposit",
+                  "exchange": "exchange deposit"
+              },
+              "bridge": {"default": "bridge deposit"}
+            }
           },
           "entry_type_mappings":{
             "eth withdrawal event":{
@@ -14903,76 +15387,57 @@ Event Mappings
               }
             }
           },
-          "per_protocol_mappings":{
-            "ethereum":{
-              "aave":{
-                "spend":{
-                  "payback debt":"repay",
-                  "liquidate":"liquidate"
-                }
-              }
-            },
-            "optimism":{
-              "aave":{
-                "spend":{
-                  "payback debt":"repay",
-                  "liquidate":"liquidate"
-                }
-              }
-            },
-            "polygon pos":{
-              "aave":{
-                "spend":{
-                  "payback debt":"repay",
-                  "liquidate":"liquidate"
-                }
-              }
-            },
-          },
           "event_category_details":{
             "send":{
-	      "direction": "out",
-	      "counterparty_mappings": {
+              "direction": "out",
+              "group": "transfer",
+              "counterparty_mappings": {
                 "default": {
-		  "label":"send",
-                  "icon":"mdi-arrow-up",
+                  "label":"send",
+                  "icon":"lu-arrow-up",
+                  "color":"error"
             }}},
             "receive":{
-	      "direction": "in",
-	      "counterparty_mappings": {
+              "direction": "in",
+              "group": "transfer",
+              "counterparty_mappings": {
                 "default": {
-		  "label":"receive",
-                  "icon":"mdi-arrow-down",
-                  "color":"green"
+                  "label":"receive",
+                  "icon":"lu-arrow-down",
+                  "color":"success"
             }}},
             "fee":{
-	      "direction": "out",
-	      "counterparty_mappings": {
+              "direction": "out",
+              "group": "expense",
+              "counterparty_mappings": {
                 "default": {
-		  "label":"fee",
-                  "icon":"mdi-account-cash",
+                  "label":"fee",
+                  "icon":"lu-banknote",
+                  "color":"error"
             }, "gas": {
-		  "label":"gas fee",
-                  "icon":"mdi-fire",
-	    }}},
-            "gas":{
-              "label":"gas_fee",
-              "icon":"mdi-fire",
-            },
-            "receive":{
-              "label":"receive",
-              "icon":"mdi-arrow-down",
-              "color":"green"
-            }
+                  "label":"gas fee",
+                  "icon":"lu-flame",
+                  "color":"error"
+            }}}
+          },
+          "accounting_events_icons": {
+            "trade": "lu-send-to-back",
+            "fee": "lu-banknote"
+          },
+          "event_category_groups": {
+            "trade": {"icon": "lu-arrow-left-right", "order": 10},
+            "transfer": {"icon": "lu-arrow-right", "order": 20}
           }
-        }
+        },
+        "message": ""
       }
 
   :resjson object global_mappings: keys of this object are the history event types names and values are mappings of subtypes' names to the ``EventCategory`` mapping. Each mapping is either a simple {"default": "send"}, or a different one depending on specific string values. Such as "exchange". At the moment the only such possible values are "default" and "exchange".
-  :resjson object type_mappings: the keys of this mapping are entry types and it contains the combinations of event type and subtype that would overwrite the information in ``global_mappings`` only for that entry type.
-  :resjson object per_protocol_mappings: same as global_mappings but contains specific mappings per chain and protocol.
+  :resjson object entry_type_mappings: the keys of this mapping are entry types and it contains the combinations of event type and subtype that would overwrite the information in ``global_mappings`` only for that entry type.
   :resjson object event_category_details: This is a mapping of ``EventCategory`` to its direction and mapping of counterparty to details. For all the ``EventCategoryDetails`` mapping there is a ``"default"`` key mapping to the default details. For some exceptions there is also other keys which are counterparties. Such as for spend/fee and counterparty gas.
-  :resjon object accounting_events_icons: Mapping of accounting event type to its corresponding icon name.
+  :resjson object accounting_events_icons: Mapping of accounting event type to its corresponding icon name.
+  :resjson object event_category_groups: Mapping of the groups of event categories to their icon and the order in which to show them.
+  :resjson string group: The group to which the event category belongs.
   :resjson string label: Label to show in the frontend for the event type.
   :resjson string icon: Icon to be used by the frontend for this event type.
   :resjson string color[optional]: Optional color to apply to the icon
@@ -14991,7 +15456,7 @@ Getting all available counterparties
 
   .. http:example:: curl wget httpie python-requests
 
-    GET /history/events/counterparties HTTP/1.1
+    GET /api/1/history/events/counterparties HTTP/1.1
     Host: localhost:5042
 
 
@@ -15025,7 +15490,8 @@ Getting all available counterparties
               "image":"hedgey_dark.svg",
               "darkmode_image":"hedgey_light.svg"
             }
-        ]
+        ],
+        "message": ""
       }
 
   :resjson string identifier: value used by the backend to represent the counterparty.
@@ -15049,7 +15515,7 @@ Get all valid locations
 
   .. http:example:: curl wget httpie python-requests
 
-    GET /locations/all HTTP/1.1
+    GET /api/1/locations/all HTTP/1.1
     Host: localhost:5042
 
 
@@ -15063,16 +15529,16 @@ Get all valid locations
       {
         "result":{
           "locations": {
-            "ethereum": {"image": "ethereum.svg"},
-            "optimism": {"image": "optimism.svg"},
-            "ftx": {"image": "ftx.svg", "is_exchange": true},
-            "kraken": {"image": "kraken.svg", "is_exchange": true},
-            "kucoin": {"image": "kucoin.svg", "is_exchange": true},
-            "qonto": {"image": "qonto.svg"},
-            "cryptocom": {"image": "crypto_com.svg", "is_exchange": true},
-            "external": {"icon": "mdi-book"}
+            "ethereum": {"label": "Ethereum Mainnet", "image": "ethereum.svg"},
+            "optimism": {"label": "Optimism", "image": "optimism.svg"},
+            "ftx": {"label": "FTX", "image": "ftx.svg", "is_exchange": true},
+            "kraken": {"label": "Kraken", "image": "kraken.svg", "is_exchange": true},
+            "kucoin": {"label": "Kucoin", "image": "kucoin.svg", "is_exchange": true},
+            "cryptocom": {"label": "Crypto.com", "image": "crypto_com.svg", "is_exchange": true},
+            "external": {"label": "External", "icon": "lu-book-text"}
           }
-        }
+        },
+        "message": ""
       }
 
   :resjson list[string] locations: A mapping of locations to their details. Can contain `image` or `icon` depending on whether a known image should be used or an icon from the icon set. Additionally, it can contain a `display_name` if a special name needs to be used. An exchange location has `is_exchange` set to true. What setting up a connection needs is served by the connector endpoints: `/exchanges/supported` for exchanges and `/banks/supported` for banks.
@@ -15092,7 +15558,7 @@ Refresh protocol data
 
   .. http:example:: curl wget httpie python-requests
 
-    GET /protocols/data/refresh HTTP/1.1
+    GET /api/1/protocols/data/refresh HTTP/1.1
     Host: localhost:5042
 
 
@@ -15125,7 +15591,7 @@ Refresh protocol data
 
   .. http:example:: curl wget httpie python-requests
 
-    POST /protocols/data/refresh HTTP/1.1
+    POST /api/1/protocols/data/refresh HTTP/1.1
     Host: localhost:5042
 
     Content-Type: application/json;charset=UTF-8
@@ -15164,7 +15630,7 @@ Getting Metadata For Airdrops
 
    .. http:example:: curl wget httpie python-requests
 
-    GET /airdrops/metadata HTTP/1.1
+    GET /api/1/airdrops/metadata HTTP/1.1
     Host: localhost:5042
 
    **Example Response**
@@ -15188,7 +15654,7 @@ Getting Metadata For Airdrops
                "icon": "1inch.svg"
             }
          ],
-         "message": "",
+         "message": ""
       }
 
    :resjson string identifier: The identifier of the airdrop.
@@ -15210,7 +15676,7 @@ Getting Metadata For Defi Protocols
 
    .. http:example:: curl wget httpie python-requests
 
-    GET /defi/metadata HTTP/1.1
+    GET /api/1/defi/metadata HTTP/1.1
     Host: localhost:5042
 
    **Example Response**
@@ -15268,11 +15734,11 @@ Dealing with skipped external events
 
       {
         "result": {
-	    "locations": {
-	        "kraken": 5,
-	        "binance": 3
+            "locations": {
+                "kraken": 5,
+                "binance": 3
             },
-	    "total": 8
+            "total": 8
         },
         "message": ""
       }
@@ -15392,7 +15858,7 @@ Managing custom accounting rules
       {
       "result":{
          "entries":[{
-            "taxable":false,
+            "taxable":{"value": false},
             "count_cost_basis_pnl": {"value": true},
             "count_entire_amount_spend":{"value": false},
             "accounting_treatment":null,
@@ -15490,7 +15956,7 @@ Managing custom accounting rules
 
       {
          "identifier": 1,
-         "taxable": true,
+         "taxable": {"value": true},
          "count_entire_amount_spend": {"value": false},
          "count_cost_basis_pnl":{"value": true},
          "event_type": "staking",
@@ -15529,7 +15995,7 @@ Managing custom accounting rules
 
   .. http:example:: curl wget httpie python-requests
 
-    PATCH /api/1/accounting/rules HTTP/1.1
+    DELETE /api/1/accounting/rules HTTP/1.1
     Host: localhost:5042
     Content-Type: application/json;charset=UTF-8
 
@@ -15581,7 +16047,8 @@ Accounting rules linkable properties
       {
         "result": {
             "count_entire_amount_spend":["include_gas_costs", "include_crypto2crypto"],
-            "count_cost_basis_pnl":["include_gas_costs", "include_crypto2crypto"]
+            "count_cost_basis_pnl":["include_gas_costs", "include_crypto2crypto"],
+            "taxable":["include_gas_costs", "include_crypto2crypto"]
          },
         "message": ""
       }
@@ -15591,6 +16058,48 @@ Accounting rules linkable properties
 
   :statuscode 200: All okay
   :statuscode 500: Internal rotki error
+
+
+Reset the accounting rules
+==========================
+
+.. http:put:: /api/(version)/accounting/rules/reset
+
+   Doing a PUT on this endpoint replaces all accounting rules with the current defaults of rotki. It removes every customized rule, every rule for specific events and all unresolved conflicts. If the defaults can not be downloaded the existing rules are kept.
+
+   .. note::
+      This endpoint can also be queried asynchronously by using ``"async_query": true``.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      PUT /api/1/accounting/rules/reset HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"async_query": false}
+
+   :reqjson bool async_query: Optional. Whether this is an asynchronous query. Defaults to false.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": true,
+          "message": ""
+      }
+
+   :resjson bool result: Boolean denoting success or failure.
+
+   :statuscode 200: The rules were reset.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+   :statuscode 502: The default rules could not be downloaded.
 
 
 Solving conflicts in accounting rules
@@ -15678,7 +16187,7 @@ Solving conflicts in accounting rules
 
   .. http:example:: curl wget httpie python-requests
 
-      PATH /api/1/accounting/rules/conflicts HTTP/1.1
+      PATCH /api/1/accounting/rules/conflicts HTTP/1.1
       Host: localhost:5042
 
       {"conflicts": [{"local_id": "1", "solve_using": "remote"}]}
@@ -15719,14 +16228,14 @@ Managing calendar entries
 
   .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/calendar HTTP/1.1
+      POST /api/1/calendar HTTP/1.1
       Host: localhost:5042
 
       {
          "from_timestamp": 1977652400,
          "to_timestamp": 1977652511,
-         "accounts": [{"address": "0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12"}, {"address": "0xc37b40ABdB939635068d3c5f13E7faF686F03B65", "blockchain": "gnosis"}]
-         "counterparty": 'ens'
+         "accounts": [{"address": "0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12"}, {"address": "0xc37b40ABdB939635068d3c5f13E7faF686F03B65", "blockchain": "gnosis"}],
+         "counterparty": "ens"
       }
 
   :reqjsonarr optional[list[object]] accounts: List of addresses + their chain linked to the calendar events. The blockchain part can be omitted and it will return information for the address in all the chains.
@@ -15751,23 +16260,26 @@ Managing calendar entries
               "identifier":1,
               "name":"ENS renewal",
               "description":"Renew yabir.eth extended",
-              "counterparty":"ENS",
+              "counterparty":"ens",
               "timestamp":1977652411,
+              "auto_delete":false,
               "address":"0xc37b40ABdB939635068d3c5f13E7faF686F03B65"
             },
             {
               "identifier":2,
               "name":"CRV unlock",
               "description":"Unlock date for CRV",
-              "counterparty":"CURVE",
+              "counterparty":"curve",
               "timestamp":1851422011,
+              "auto_delete":false,
               "address":"0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12"
             }
           ],
           "entries_found":2,
           "entries_total":2,
           "entries_limit":-1
-        }
+        },
+        "message": ""
       }
 
   :resjson array entries: List of all the calendar events with their identifier.
@@ -15788,7 +16300,7 @@ Managing calendar entries
 
   .. http:example:: curl wget httpie python-requests
 
-      PUT /api/(version)/calendar HTTP/1.1
+      PUT /api/1/calendar HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -15796,9 +16308,11 @@ Managing calendar entries
         "timestamp":1869737344,
         "name":"ENS renewal",
         "description":"Renew yabir.eth",
-        "counterparty":"ENS",
+        "counterparty":"ens",
         "address":"0xc37b40ABdB939635068d3c5f13E7faF686F03B65",
-        "color": "ffffff"
+        "blockchain":"eth",
+        "color": "ffffff",
+        "auto_delete": true
       }
 
   .. _calendar_fields:
@@ -15808,6 +16322,7 @@ Managing calendar entries
   :resjson optional[string] description: Longer description given to the event.
   :resjson string counterparty: A protocol counterparty given to the calendar event. Missing if it doesn't have a value.
   :resjson string address: Address linked to the calendar event. Missing if it doesn't have a value.
+  :resjson bool auto_delete: Whether the entry is deleted automatically once it is over.
   :resjson string color: The color to render the event in the frontend with. Missing if it doesn't have a value.
 
   **Example Response**:
@@ -15837,7 +16352,7 @@ Managing calendar entries
 
   .. http:example:: curl wget httpie python-requests
 
-    PATCH /api/(version)/calendar HTTP/1.1
+    PATCH /api/1/calendar HTTP/1.1
     Host: localhost:5042
     Content-Type: application/json;charset=UTF-8
 
@@ -15846,8 +16361,10 @@ Managing calendar entries
         "timestamp":1869737344,
         "name":"ENS renewal",
         "description":"Renew yabir.eth",
-        "counterparty":"ENS",
-        "address":"0xc37b40ABdB939635068d3c5f13E7faF686F03B65"
+        "counterparty":"ens",
+        "address":"0xc37b40ABdB939635068d3c5f13E7faF686F03B65",
+        "blockchain":"eth",
+        "auto_delete": true
       }
 
   :ref:`calendar_fields`
@@ -15881,7 +16398,7 @@ Managing calendar entries
 
   .. http:example:: curl wget httpie python-requests
 
-    PATCH /api/(version)/calendar HTTP/1.1
+    DELETE /api/1/calendar HTTP/1.1
     Host: localhost:5042
     Content-Type: application/json;charset=UTF-8
 
@@ -15922,7 +16439,7 @@ Managing calendar reminders
 
   .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/calendar/reminders HTTP/1.1
+      POST /api/1/calendar/reminders HTTP/1.1
       Host: localhost:5042
 
       {"identifier": 1}
@@ -15949,9 +16466,10 @@ Managing calendar reminders
               "event_id": 1,
               "secs_before": 2132341253,
               "acknowledged": false
-            },
+            }
           ]
-        }
+        },
+        "message": ""
       }
 
   :resjson array entries: List of all the calendar reminders linked to the provided calendar event.
@@ -15969,7 +16487,7 @@ Managing calendar reminders
 
   .. http:example:: curl wget httpie python-requests
 
-      PUT /api/(version)/calendar/reminders HTTP/1.1
+      PUT /api/1/calendar/reminders HTTP/1.1
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
@@ -16012,7 +16530,7 @@ Managing calendar reminders
 
   .. http:example:: curl wget httpie python-requests
 
-    PATCH /api/(version)/calendar HTTP/1.1
+    PATCH /api/1/calendar/reminders HTTP/1.1
     Host: localhost:5042
     Content-Type: application/json;charset=UTF-8
 
@@ -16054,7 +16572,7 @@ Managing calendar reminders
 
   .. http:example:: curl wget httpie python-requests
 
-    PATCH /api/(version)/calendar/reminders HTTP/1.1
+    DELETE /api/1/calendar/reminders HTTP/1.1
     Host: localhost:5042
     Content-Type: application/json;charset=UTF-8
 
@@ -16083,6 +16601,152 @@ Managing calendar reminders
   :statuscode 500: Internal rotki error.
 
 
+Google Calendar
+================
+
+.. http:get:: /api/(version)/calendar/google
+
+   Doing a GET on this endpoint returns whether a Google account is connected.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/calendar/google HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {"authenticated": true, "user_email": "user@example.com"},
+          "message": ""
+      }
+
+   :resjson bool authenticated: Whether a Google account is connected.
+   :resjson string user_email: The email of the connected account, or null if there is none.
+
+   :statuscode 200: Status successfully queried.
+   :statuscode 400: The status could not be read.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+
+.. http:put:: /api/(version)/calendar/google
+
+   Doing a PUT on this endpoint connects a Google account with the tokens of a finished OAuth flow. A failure to validate the tokens is reported with ``success`` set to false.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      PUT /api/1/calendar/google HTTP/1.1
+      Host: localhost:5042
+      Content-Type: application/json;charset=UTF-8
+
+      {"access_token": "ACCESS_TOKEN", "refresh_token": "REFRESH_TOKEN"}
+
+   :reqjson string access_token: The access token of the OAuth flow.
+   :reqjson string refresh_token: The refresh token of the OAuth flow.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {"success": true, "message": "Successfully authenticated with Google Calendar", "user_email": "user@example.com"},
+          "message": ""
+      }
+
+   :resjson bool success: Whether the account was connected.
+   :resjson string message: Describes the outcome.
+   :resjson string user_email: The email of the connected account. Only present on success.
+
+   :statuscode 200: The request was processed. Check ``success`` for the outcome.
+   :statuscode 400: Provided JSON is in some way malformed, or the account could not be connected.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+
+.. http:post:: /api/(version)/calendar/google
+
+   Doing a POST on this endpoint copies the calendar entries of rotki to the connected Google Calendar.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      POST /api/1/calendar/google HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {
+              "success": true,
+              "calendar_id": "",
+              "events_processed": 0,
+              "events_created": 0,
+              "events_updated": 0,
+              "message": "No calendar events found to sync"
+          },
+          "message": ""
+      }
+
+   :resjson string calendar_id: The identifier of the Google calendar. Empty if there was nothing to sync.
+   :resjson int events_processed: The number of calendar entries that were processed.
+   :resjson int events_created: The number of events created in Google Calendar.
+   :resjson int events_updated: The number of events updated in Google Calendar.
+
+   :statuscode 200: The entries were synced.
+   :statuscode 400: No account is connected or the sync failed.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+
+.. http:delete:: /api/(version)/calendar/google
+
+   Doing a DELETE on this endpoint disconnects the Google account.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      DELETE /api/1/calendar/google HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {"success": true},
+          "message": ""
+      }
+
+   :resjson bool success: True if the account was disconnected.
+
+   :statuscode 200: The account was disconnected.
+   :statuscode 400: The account could not be disconnected.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+
+
+Statistics of history events
+============================
+
 .. http:post:: /api/(version)/statistics/events
 
   Doing a POST on this endpoint will query basic events statistics from the user DB.
@@ -16091,7 +16755,7 @@ Managing calendar reminders
 
   .. http:example:: curl wget httpie python-requests
 
-    POST /api/(version)/statistics/events HTTP/1.1
+    POST /api/1/statistics/events HTTP/1.1
     Host: localhost:5042
     Content-Type: application/json;charset=UTF-8
 
@@ -16115,8 +16779,8 @@ Managing calendar reminders
         "result": {
           "eth_on_gas": "0.21760082633497774",
           "eth_on_gas_per_address": {
-            "0x01471dB828Cfb96Dcf215c57a7a6493702031EC1": "0.21760082633497774",
-          }
+            "0x01471dB828Cfb96Dcf215c57a7a6493702031EC1": "0.21760082633497774"
+          },
           "gnosis_max_payments_by_currency": {
               "AED": "36.0",
               "EUR": "120.17",
@@ -16260,6 +16924,9 @@ Data Issues
     :query manual_only: Optional boolean (default ``false``). When ``true``, returns only ``resolved`` issues that were manually resolved (``payload.resolution.manual`` is ``true``), overriding any ``state`` filter.
     :query from_timestamp: Optional lower bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_end``, which is stored and returned in milliseconds).
     :query to_timestamp: Optional upper bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_start``, which is stored and returned in milliseconds).
+    :query pnl_report_scope: Optional boolean (default ``false``). When ``true``, returns only the open issues that affect the PnL report of the period given by ``pnl_from_timestamp`` and ``pnl_to_timestamp``. Combined with the other filters.
+    :query pnl_from_timestamp: Optional start of the PnL report period as a Unix timestamp in seconds. Requires ``pnl_report_scope``.
+    :query pnl_to_timestamp: Optional end of the PnL report period as a Unix timestamp in seconds, included in full. Requires ``pnl_report_scope``.
     :query limit: Optional pagination limit.
     :query offset: Optional pagination offset.
     :resjson list entries: Matching data issues, with parsed ``payload``, expanded ``auto_remediation_attempts``, and computed ``suggested_actions``.
@@ -16754,7 +17421,8 @@ All of them require the accounting update feature and return 404 when it is disa
             "balance_before": "0.6", "balance_after": "-0.000000000000000001", "rebase_yield": null,
             "stored_balance": null, "status": "stop", "customized": false
           }],
-          "pagination": {"offset": 0, "limit": 200, "total": 2, "truncated": false}
+          "pagination": {"offset": 0, "limit": 200, "total": 2, "truncated": false},
+          "asset_signals": {}
         },
         "message": ""
       }
@@ -16762,6 +17430,10 @@ All of them require the accounting update feature and return 404 when it is disa
     ``status`` is ``applied``, ``stop``, ``negative_awaiting_rebase_reconciliation`` or
     ``skipped_after_stop``. ``stored_balance`` is the balance the last processing pass stored
     for the event; one that differs from ``balance_after`` reveals out of date metrics.
+
+    ``asset_signals`` maps the assets whose metadata looks suspicious to their warning signs:
+    ``spam_flagged``, ``mixed_scripts``, ``invisible_characters``, ``link_in_metadata`` or
+    ``unknown_asset``.
 
     :statuscode 200: Trace returned.
     :statuscode 400: Invalid arguments.
@@ -16795,6 +17467,25 @@ All of them require the accounting update feature and return 404 when it is disa
     :statuscode 200: The bridge match explanation.
     :statuscode 401: No user is currently logged in.
     :statuscode 404: The event does not exist or is not a bridge leg.
+
+  .. http:post:: /api/(version)/data_issues/diagnostics/exchange_transfer_match
+
+    Explains the matching of an exchange deposit or withdrawal: every candidate counterpart in the
+    searched range with its ``rejection`` (``auto_ignored_movement``,
+    ``krak_transfer_location_mismatch``, ``same_location``, ``protocol_counterparty``,
+    ``conflicting_exchange_event``, ``approval_event``, ``internal_transfer``,
+    ``wrong_direction``, ``already_linked``, ``amount_mismatch`` or ``outside_time_window``, and
+    ``null`` for an eligible one), the ``link_state`` and a ``conclusion`` of ``already_linked``,
+    ``ignored``, ``auto_ignored``, ``unique_eligible_candidate``, ``ambiguous`` or
+    ``zero_eligible_candidates``. Candidates up to three match windows away are listed as outside
+    the window. Gas fees are only counted, under ``gas_fee`` in ``rejection_counts``. At most 50
+    candidates are listed, and ``candidates_truncated`` says whether there were more.
+
+    :reqjson int event_identifier: The identifier of the deposit or withdrawal event.
+    :statuscode 200: The exchange transfer match explanation.
+    :statuscode 400: Validation error.
+    :statuscode 401: No user is currently logged in.
+    :statuscode 404: The event does not exist or is not an exchange transfer, or the accounting update is disabled.
 
 Remediation Plans
 =================
@@ -16934,7 +17625,7 @@ Historical Balance Queries
 
       .. http:example:: curl wget httpie python-requests
 
-        POST /api/(version)/balances/historical HTTP/1.1
+        POST /api/1/balances/historical HTTP/1.1
         Host: localhost:5042
         Content-Type: application/json;charset=UTF-8
 
@@ -16944,66 +17635,66 @@ Historical Balance Queries
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "timestamp": 1672531200,
-        "group_by_account": true
-      }
+        {
+          "timestamp": 1672531200,
+          "group_by_account": true
+        }
 
     **Example Request (Single Asset):**
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "timestamp": 1672531200,
-        "asset": "BTC"
-      }
+        {
+          "timestamp": 1672531200,
+          "asset": "BTC"
+        }
 
     **Example Request (Filtered by Location):**
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "timestamp": 1672531200,
-        "location": "ethereum"
-      }
+        {
+          "timestamp": 1672531200,
+          "location": "ethereum"
+        }
 
     **Example Request (Filtered by Location Label):**
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "timestamp": 1672531200,
-        "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678"
-      }
+        {
+          "timestamp": 1672531200,
+          "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678"
+        }
 
     **Example Request (Filtered by Protocol):**
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "timestamp": 1672531200,
-        "protocol": "aave"
-      }
+        {
+          "timestamp": 1672531200,
+          "protocol": "aave"
+        }
 
       :reqjsonarr integer timestamp: The timestamp to query the balance for
       :reqjsonarr string asset: (Optional) The asset identifier to query balance for. If not provided, returns balances for all assets.
@@ -17036,75 +17727,75 @@ Historical Balance Queries
 
       .. sourcecode:: http
 
-      HTTP/1.1 200 OK
-      Content-Type: application/json
+        HTTP/1.1 200 OK
+        Content-Type: application/json
 
-      {
-        "message": "",
-        "result": {
-          "processing_required": false,
-          "entries": {
-            "BTC": "2.0"
-          }
-        },
-        "status_code": 200
-      }
+        {
+          "message": "",
+          "result": {
+            "processing_required": false,
+            "entries": {
+              "BTC": "2.0"
+            }
+          },
+          "status_code": 200
+        }
 
     **Example Response (Grouped by Account - data available):**
 
       .. sourcecode:: http
 
-      HTTP/1.1 200 OK
-      Content-Type: application/json
+        HTTP/1.1 200 OK
+        Content-Type: application/json
 
-      {
-        "message": "",
-        "result": {
-          "processing_required": false,
-          "entries": [
-            {
-              "location": "ethereum",
-              "location_label": "0x52908400098527886E0F7030069857D2E4169EE7",
-              "protocol": null,
-              "asset": "ETH",
-              "amount": "1.2",
-              "is_liability": false
-            },
-            {
-              "location": "ethereum",
-              "location_label": "0x8617E340B3D01FA5F11F306F4090FD50E238070D",
-              "protocol": null,
-              "asset": "ETH",
-              "amount": "0.8",
-              "is_liability": false
-            },
-            {
-              "location": "ethereum",
-              "location_label": "0x52908400098527886E0F7030069857D2E4169EE7",
-              "protocol": "aave_v3",
-              "asset": "eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-              "amount": "250.12",
-              "is_liability": false
-            }
-          ]
-        },
-        "status_code": 200
-      }
+        {
+          "message": "",
+          "result": {
+            "processing_required": false,
+            "entries": [
+              {
+                "location": "ethereum",
+                "location_label": "0x52908400098527886E0F7030069857D2E4169EE7",
+                "protocol": null,
+                "asset": "ETH",
+                "amount": "1.2",
+                "is_liability": false
+              },
+              {
+                "location": "ethereum",
+                "location_label": "0x8617E340B3D01FA5F11F306F4090FD50E238070D",
+                "protocol": null,
+                "asset": "ETH",
+                "amount": "0.8",
+                "is_liability": false
+              },
+              {
+                "location": "ethereum",
+                "location_label": "0x52908400098527886E0F7030069857D2E4169EE7",
+                "protocol": "aave_v3",
+                "asset": "eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+                "amount": "250.12",
+                "is_liability": false
+              }
+            ]
+          },
+          "status_code": 200
+        }
 
     **Example Response (processing required):**
 
       .. sourcecode:: http
 
-      HTTP/1.1 200 OK
-      Content-Type: application/json
+        HTTP/1.1 200 OK
+        Content-Type: application/json
 
-      {
-        "message": "",
-        "result": {
-          "processing_required": true
-        },
-        "status_code": 200
-      }
+        {
+          "message": "",
+          "result": {
+            "processing_required": true
+          },
+          "status_code": 200
+        }
 
       :resjson bool processing_required: Whether historical events exist but need processing. If true, call the processing endpoint and retry.
       :resjson object entries: (Only present when data is available and ``group_by_account`` is false) A mapping of asset identifiers to their amount as string.
@@ -17131,14 +17822,14 @@ Historical Balance Queries
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical/current HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical/current HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "asset": "ETH",
-        "location": "ethereum"
-      }
+        {
+          "asset": "ETH",
+          "location": "ethereum"
+        }
 
       :reqjsonarr string asset: (Optional) The asset identifier to query balance for.
       :reqjsonarr string location: (Optional) Filter balances by location.
@@ -17150,26 +17841,26 @@ Historical Balance Queries
 
       .. sourcecode:: http
 
-      HTTP/1.1 200 OK
-      Content-Type: application/json
+        HTTP/1.1 200 OK
+        Content-Type: application/json
 
-      {
-        "message": "",
-        "result": {
-          "processing_required": false,
-          "entries": [
-            {
-              "location": "ethereum",
-              "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678",
-              "protocol": null,
-              "asset": "ETH",
-              "amount": "1.25",
-              "is_liability": false
-            }
-          ]
-        },
-        "status_code": 200
-      }
+        {
+          "message": "",
+          "result": {
+            "processing_required": false,
+            "entries": [
+              {
+                "location": "ethereum",
+                "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678",
+                "protocol": null,
+                "asset": "ETH",
+                "amount": "1.25",
+                "is_liability": false
+              }
+            ]
+          },
+          "status_code": 200
+        }
 
       :resjson bool processing_required: Whether historical events exist but need processing.
       :resjson list entries: (Only present when data is available) Records with ``location``, ``location_label``, ``protocol``, ``asset``, ``amount`` and ``is_liability`` (``true`` for liability tokens such as Aave v3/Spark debt tokens; ``false`` for other assets and for unknown asset identifiers).
@@ -17192,14 +17883,14 @@ Historical Balance Queries
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical/assets HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical/assets HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678",
-        "location": "ethereum"
-      }
+        {
+          "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678",
+          "location": "ethereum"
+        }
 
       :reqjson string location_label: The account/address label to query.
       :reqjson string location: (Optional) Only list assets held in this location.
@@ -17209,17 +17900,17 @@ Historical Balance Queries
 
       .. sourcecode:: http
 
-      HTTP/1.1 200 OK
-      Content-Type: application/json
+        HTTP/1.1 200 OK
+        Content-Type: application/json
 
-      {
-        "message": "",
-        "result": {
-          "processing_required": false,
-          "entries": ["ETH", "eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"]
-        },
-        "status_code": 200
-      }
+        {
+          "message": "",
+          "result": {
+            "processing_required": false,
+            "entries": ["ETH", "eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"]
+          },
+          "status_code": 200
+        }
 
       :resjson bool processing_required: Whether there are events matching the filters that have not been processed yet.
       :resjson list entries: Asset identifiers sorted by identifier. Empty when the account has no processed balances.
@@ -17264,13 +17955,13 @@ Historical Balance Queries
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical/events HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical/events HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "event_identifiers": [123, 124]
-      }
+        {
+          "event_identifiers": [123, 124]
+        }
 
       :reqjson list event_identifiers: Required list of 1 to 500 positive integer history event identifiers.
       :reqjson bool async_query: (Optional, default false) Run as an asynchronous task.
@@ -17279,30 +17970,30 @@ Historical Balance Queries
 
       .. sourcecode:: http
 
-      HTTP/1.1 200 OK
-      Content-Type: application/json
+        HTTP/1.1 200 OK
+        Content-Type: application/json
 
-      {
-        "message": "",
-        "result": {
-          "entries": {
-            "123": {
-              "processing_required": false,
-              "buckets": [
-                {"location": "ethereum", "protocol": null, "balance": "5"}
-              ],
-              "stop": null
-            },
-            "124": {
-              "processing_required": false,
-              "buckets": [
-                {"location": "ethereum", "protocol": null, "balance": "5"}
-              ],
-              "stop": {"event_identifier": 124, "group_identifier": "10x4bc6...", "issue_id": 7}
+        {
+          "message": "",
+          "result": {
+            "entries": {
+              "123": {
+                "processing_required": false,
+                "buckets": [
+                  {"location": "ethereum", "protocol": null, "balance": "5"}
+                ],
+                "stop": null
+              },
+              "124": {
+                "processing_required": false,
+                "buckets": [
+                  {"location": "ethereum", "protocol": null, "balance": "5"}
+                ],
+                "stop": {"event_identifier": 124, "group_identifier": "10x4bc6...", "issue_id": 7}
+              }
             }
           }
         }
-      }
 
       :resjson object entries: Results keyed by the string form of each requested event identifier. Each result contains ``processing_required``, ``buckets`` and nullable ``stop``. Each bucket contains ``location``, nullable ``protocol``, and an exact decimal ``balance`` string. A stop contains ``event_identifier``, ``group_identifier`` (null when the stopping event was deleted) and ``issue_id`` (the negative balance data issue of the stop, null when there is none).
       :statuscode 200: Bucket snapshots returned, including empty results
@@ -17311,6 +18002,96 @@ Historical Balance Queries
       :statuscode 404: Unknown event identifier or accounting-update feature flag disabled
       :statuscode 409: User is not logged in
       :statuscode 500: Internal Rotki error
+
+  .. http:get:: /api/(version)/balances/historical/reconciliation
+
+    Reports which balances derived from history events agree with the balances rotki observed, and
+    why the rest don't or were not compared. A bucket is one asset of an account, or of a protocol
+    the account uses. Without a full account scope only the per-account counts are returned. Giving
+    both ``location`` and ``location_label`` also returns the buckets of that account. This
+    endpoint requires the accounting-update feature flag. It only reads saved data.
+
+    **Example Request**:
+
+    .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/balances/historical/reconciliation?location=ethereum&location_label=0x9531C059098e3d194fF87FebB587aB07B30B1306&status=mismatch HTTP/1.1
+      Host: localhost:5042
+
+    :query string location: Optional. Only report this location.
+    :query string location_label: Optional. Only report this account. An empty value selects the buckets without an account.
+    :query string asset: Optional. Only report assets whose identifier, symbol or name contains this text, case-insensitively.
+    :query status: Optional comma separated or repeated list of statuses (``blocked``, ``not_compared``, ``pending``, ``reconciled``, ``mismatch``). Only filters ``buckets``, never the counts.
+    :query int limit: Optional. Maximum number of buckets to return, between 1 and 500. Defaults to 50.
+    :query int offset: Optional. Number of buckets to skip. Defaults to 0.
+
+    **Example Response**:
+
+    .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+        "result": {
+          "stale": false,
+          "processing": false,
+          "totals": {"blocked": 0, "not_compared": 2, "pending": 0, "reconciled": 5, "mismatch": 1},
+          "buckets_total": 8,
+          "accounts": [{
+            "location": "ethereum",
+            "location_label": "0x9531C059098e3d194fF87FebB587aB07B30B1306",
+            "is_exchange": false,
+            "counts": {"blocked": 0, "not_compared": 2, "pending": 0, "reconciled": 5, "mismatch": 1},
+            "last_compared_at": 1710000200,
+            "last_event_ts": 1710000000000,
+            "history_synced_to": 1710000100,
+            "buckets": [{
+              "protocol": null,
+              "asset": "ETH",
+              "status": "mismatch",
+              "reasons": [],
+              "derived_balance": "1.5",
+              "observed_balance": "1.4",
+              "observed_at": 1710000150,
+              "last_event_ts": 1710000000000,
+              "issue_id": 12,
+              "issue_kind": "current_balance_mismatch",
+              "check": {
+                "derived_balance": "1.5",
+                "observed_balance": "1.4",
+                "observed_at": 1710000150,
+                "compared_at": 1710000200,
+                "delta": "-0.1"
+              },
+              "stop": null
+            }],
+            "pagination": {"limit": 50, "offset": 0, "total": 1}
+          }]
+        },
+        "message": ""
+      }
+
+    :resjson bool stale: Whether history events changed since the balances were last derived.
+    :resjson bool processing: Whether balances are being processed right now.
+    :resjson object totals: The number of buckets per status.
+    :resjson int buckets_total: The number of buckets in all statuses.
+    :resjson list[object] accounts: One entry per location and account.
+    :resjson bool is_exchange: Whether the location is an exchange. Exchange balances are not compared.
+    :resjson int last_compared_at: When a bucket of the account was last compared, in seconds, or ``null``.
+    :resjson int last_event_ts: The timestamp of the last event behind the derived balance, in milliseconds, or ``null``.
+    :resjson int history_synced_to: Up to when the account's transactions have been queried, in seconds, or ``null``.
+    :resjson list[object] buckets: The buckets of the account. Only present when both ``location`` and ``location_label`` are given.
+    :resjson list[string] reasons: Why the bucket was not compared or its comparison is not current, e.g. ``protocol_bucket``, ``observation_missing`` or ``history_not_synced``.
+    :resjson object check: The last saved comparison, or ``null``. ``delta`` is the observed minus the derived balance.
+    :resjson object stop: The event at which processing of the bucket stopped, or ``null``. Holds ``event_identifier``, ``event_timestamp`` (milliseconds), ``derived_balance_before_event``, ``negative_amount`` and ``group_identifier``.
+    :resjson int issue_id: The data issue raised for the bucket, or ``null``.
+    :resjson object pagination: The ``limit``, the ``offset`` and the ``total`` buckets matching the filters. Only present along with ``buckets``.
+    :statuscode 200: Report returned.
+    :statuscode 400: Validation error.
+    :statuscode 401: No user is currently logged in.
+    :statuscode 404: The accounting update is disabled.
+    :statuscode 500: Internal rotki error.
 
   .. http:post:: /api/(version)/balances/historical/asset/series
 
@@ -17329,16 +18110,16 @@ Historical Balance Queries
 
       .. http:example:: curl wget httpie python-requests
 
-      POST /api/(version)/balances/historical/asset/series HTTP/1.1
-      Host: localhost:5042
-      Content-Type: application/json;charset=UTF-8
+        POST /api/1/balances/historical/asset/series HTTP/1.1
+        Host: localhost:5042
+        Content-Type: application/json;charset=UTF-8
 
-      {
-        "asset": "ETH",
-        "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678",
-        "from_timestamp": 1714521600,
-        "to_timestamp": 1714608000
-      }
+        {
+          "asset": "ETH",
+          "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678",
+          "from_timestamp": 1714521600,
+          "to_timestamp": 1714608000
+        }
 
       :reqjsonarr string asset: The asset identifier to query balance series for.
       :reqjsonarr string location_label: The account/address label to query.
@@ -17352,26 +18133,26 @@ Historical Balance Queries
 
       .. sourcecode:: http
 
-      HTTP/1.1 200 OK
-      Content-Type: application/json
+        HTTP/1.1 200 OK
+        Content-Type: application/json
 
-      {
-        "message": "",
-        "result": {
-          "processing_required": false,
-          "entries": [
-            {
-              "location": "ethereum",
-              "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678",
-              "protocol": null,
-              "asset": "ETH",
-              "times": [1714521600, 1714608000],
-              "values": ["1.0", "1.25"]
-            }
-          ]
-        },
-        "status_code": 200
-      }
+        {
+          "message": "",
+          "result": {
+            "processing_required": false,
+            "entries": [
+              {
+                "location": "ethereum",
+                "location_label": "0x1234567890AbcdEF1234567890aBcdef12345678",
+                "protocol": null,
+                "asset": "ETH",
+                "times": [1714521600, 1714608000],
+                "values": ["1.0", "1.25"]
+              }
+            ]
+          },
+          "status_code": 200
+        }
 
       :resjson bool processing_required: Whether historical events exist but need processing.
       :resjson list entries: (Only present when data is available) Series records with ``location``, ``location_label``, ``protocol``, ``asset``, ``times`` and ``values``.
@@ -17395,7 +18176,7 @@ Historical Balance Queries
 
       .. http:example:: curl wget httpie python-requests
 
-        POST /api/(version)/balances/historical/asset HTTP/1.1
+        POST /api/1/balances/historical/asset HTTP/1.1
         Host: localhost:5042
         Content-Type: application/json;charset=UTF-8
 
@@ -17426,14 +18207,14 @@ Historical Balance Queries
           "status_code": 200
         }
 
-        :resjson list[integer] times: Timestamps of balance changes.
-        :resjson list last_group_identifier: (Optional) A list containing [identifier, group_identifier] of the event that caused the negative balance amount.
-        :resjson list[string] values: Net asset balance amount at each corresponding timestamp.
-        :statuscode 200: Historical balances returned
-        :statuscode 400: Malformed query
-        :statuscode 401: User is not logged in
-        :statuscode 403: User does not have premium access
-        :statuscode 500: Internal Rotki error
+      :resjson list[integer] times: Timestamps of balance changes.
+      :resjson list last_group_identifier: (Optional) A list containing [identifier, group_identifier] of the event that caused the negative balance amount.
+      :resjson list[string] values: Net asset balance amount at each corresponding timestamp.
+      :statuscode 200: Historical balances returned
+      :statuscode 400: Malformed query
+      :statuscode 401: User is not logged in
+      :statuscode 403: User does not have premium access
+      :statuscode 500: Internal Rotki error
 
   .. http:post:: /api/(version)/balances/historical/netvalue
 
@@ -17450,7 +18231,7 @@ Historical Balance Queries
 
         .. http:example:: curl wget httpie python-requests
 
-          POST /api/(version)/balances/historical/netvalue HTTP/1.1
+          POST /api/1/balances/historical/netvalue HTTP/1.1
           Host: localhost:5042
           Content-Type: application/json;charset=UTF-8
 
@@ -17505,7 +18286,7 @@ Historical Balance Queries
 
       .. http:example:: curl wget httpie python-requests
 
-        POST /api/(version)/balances/historical/asset/prices HTTP/1.1
+        POST /api/1/balances/historical/asset/prices HTTP/1.1
         Host: localhost:5042
         Content-Type: application/json;charset=UTF-8
 
@@ -17543,8 +18324,7 @@ Historical Balance Queries
             "no_prices_timestamps": [1672790400],
             "rate_limited_prices_timestamps": [1672876800],
             "failed_prices_timestamps": [1672963200]
-          },
-          "status_code": 200
+          }
         }
 
       :resjson object prices: Mapping of timestamps to price values in user's profit currency
@@ -17798,12 +18578,50 @@ Refetch transactions for a specific time period
    :statuscode 500: Internal rotki error
 
 
+Get EVM transactions status
+===========================
+
+.. http:get:: /api/(version)/blockchains/evm/transactions/status
+
+   Doing a GET on this endpoint returns how recently the transactions of all EVM chains were queried and how many of them are waiting to be decoded.
+
+   .. note::
+      This endpoint can also be queried asynchronously by using ``"async_query": true``.
+
+   **Example Request**:
+
+   .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/blockchains/evm/transactions/status HTTP/1.1
+      Host: localhost:5042
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: application/json
+
+      {
+          "result": {"last_queried_ts": 1600000000, "undecoded_tx_count": 3, "has_evm_accounts": true},
+          "message": ""
+      }
+
+   :resjson integer last_queried_ts: The last timestamp until which EVM transactions were queried, or 0 if they never were.
+   :resjson integer undecoded_tx_count: The number of transactions waiting to be decoded.
+   :resjson boolean has_evm_accounts: Whether any EVM account is tracked.
+
+   :statuscode 200: Status successfully queried.
+   :statuscode 401: No user is currently logged in.
+   :statuscode 500: Internal rotki error.
+
+
 Get history status summary
-======================
+==========================
 
-.. http:post:: /api/(version)/history/status/summary
+.. http:get:: /api/(version)/history/status/summary
 
-   Doing a GET on the transactions status endpoint will query status information about how recently all EVM chains
+   Doing a GET on this endpoint will query status information about how recently all EVM chains
    and exchanges have been queried for transactions/events and how many transactions are waiting to be decoded.
 
    .. note::
@@ -18054,7 +18872,7 @@ Ethereum staking events
 
    .. http:example:: curl wget httpie python-requests
 
-       DELETE /api/(version)/blockchains/eth2/stake/events HTTP/1.1
+       DELETE /api/1/blockchains/eth2/stake/events HTTP/1.1
        Host: localhost:5042
        Content-Type: application/json;charset=UTF-8
 
@@ -18089,7 +18907,7 @@ Ethereum staking events
 
    .. http:example:: curl wget httpie python-requests
 
-       PUT /api/(version)/blockchains/eth2/stake/events HTTP/1.1
+       PUT /api/1/blockchains/eth2/stake/events HTTP/1.1
        Host: localhost:5042
        Content-Type: application/json;charset=UTF-8
 
@@ -18186,8 +19004,8 @@ Refetch ETH staking events
           "result": {
               "total": 3,
               "per_validator": {
-                  12345: 2,
-                  67890: 1
+                  "12345": 2,
+                  "67890": 1
               },
               "per_address": {
                   "0x4c66C2055f6A7A01e102Bde8d8d71d1D36667e21": 2,
@@ -18281,7 +19099,7 @@ Monerium OAuth
               "user_email": "alice@example.com",
               "default_profile_id": "profile-123",
               "profiles": [],
-              "expires_at": 1700000000,
+              "expires_at": 1700000000
           },
           "message": ""
       }

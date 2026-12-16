@@ -97,6 +97,15 @@ class DBCursor:
         # iteration with fetch calls keeps the underlying cursor's semantics.
         self._prefetched_rows: deque[Any] = deque()
 
+    @property
+    def in_pooled_snapshot(self) -> bool:
+        """Whether this cursor reads a pooled reader's snapshot transaction (read_snapshot_ctx).
+
+        Writers keep committing while such a snapshot is open, so it can be older than the
+        shared connection's current total_changes.
+        """
+        return self.connection._read_only and self.connection._conn.in_transaction
+
     def __iter__(self) -> DBCursor:
         if __debug__:
             logger.trace('Getting iterator for cursor %s', id(self))

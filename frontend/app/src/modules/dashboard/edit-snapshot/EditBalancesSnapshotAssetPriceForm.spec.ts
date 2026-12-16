@@ -9,6 +9,7 @@ import { useCurrencies } from '@/modules/assets/amount-display/currencies';
 import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
 import { usePriceTaskManager } from '@/modules/assets/prices/use-price-task-manager';
 import EditBalancesSnapshotAssetPriceForm from '@/modules/dashboard/edit-snapshot/EditBalancesSnapshotAssetPriceForm.vue';
+import AmountInput from '@/modules/shell/components/inputs/AmountInput.vue';
 import TwoFieldsAmountInput from '@/modules/shell/components/inputs/TwoFieldsAmountInput.vue';
 
 const ETH_USD = 2000;
@@ -157,5 +158,15 @@ describe('edit-snapshot/EditBalancesSnapshotAssetPriceForm.vue', () => {
 
     // usdValue = amount * asset USD price = 1.5 * 2000
     expect(lastUsdValue()).toBe('3000');
+  });
+
+  it.each(['USD', 'EUR'])('should mark the amount and the fiat value as sensitive in %s', async (currency) => {
+    setCurrency(currency);
+    wrapper = createWrapper();
+    await flushPromises();
+
+    const amount = wrapper.findAllComponents(AmountInput).find(item => item.attributes('data-testid') === 'amount');
+    expect(amount?.props('sensitive')).toBe(true);
+    expect(wrapper.findComponent(TwoFieldsAmountInput).props('sensitive')).toBe(true);
   });
 });

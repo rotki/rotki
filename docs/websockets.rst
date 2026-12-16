@@ -24,7 +24,7 @@ All messages sent by the backend via websockets are stringified json and they ha
 
     {
         "type": "user_message",
-        "data": "{"some": 1, "data": 2}"
+        "data": {"some": 1, "data": 2}
     }
 
 
@@ -59,8 +59,18 @@ The errors and warnings sent by rotki via the ``MessagesAggregator`` can be foun
 - ``value``: A string with the contents of the message.
 - ``key``: Why the message happened. One of ``"bad_data"``, ``"network"``, ``"auth"``, ``"unknown_asset"``, ``"local_db"``, ``"price"``, ``"unsupported"`` or ``"internal"``. Always present.
 - ``subject``: The location the message is about, e.g. ``"kucoin"``. ``null`` for a message about no single location, such as a broken row in the local database.
-- ``fields``: The data specific to ``key``, e.g. ``record`` and ``error`` for ``"bad_data"`` or ``entry`` for ``"local_db"``. Always present.
-- ``group``: The message's identity: ``verbosity``, ``key`` and ``subject``, followed by the fields that ``key`` declares identify one problem (``record`` for ``"bad_data"`` and ``"network"``, ``service`` and ``account`` for ``"auth"``, ``identifier`` for ``"unknown_asset"``, ``entry`` for ``"local_db"``, ``feature`` for ``"unsupported"``, ``operation`` for ``"internal"``, nothing more for ``"price"``). Messages with the same ``group`` are repeats of one problem, whatever their ``value``. Always present.
+- ``fields``: The data specific to ``key``, e.g. ``record`` and ``error`` for ``"bad_data"`` or ``entry`` for ``"local_db"``. Always present. See below for the fields of every ``key``.
+- ``group``: The message's identity: ``verbosity``, ``key`` and ``subject``, followed by the fields that ``key`` declares identify one problem (``record`` for ``"bad_data"`` and ``"network"``, ``service`` and ``account`` for ``"auth"``, ``identifier`` for ``"unknown_asset"``, ``entry`` for ``"local_db"``, ``feature`` for ``"unsupported"``, ``operation`` for ``"internal"``, ``asset`` for ``"price"``). Messages with the same ``group`` are repeats of one problem, whatever their ``value``. Always present.
+
+The ``fields`` of each ``key`` are:
+
+- ``"bad_data"`` and ``"network"``: ``record`` and ``error``. ``record`` is what was being read: ``"balance"``, ``"trade"``, ``"asset_movement"``, ``"history_event"``, ``"market"``, ``"wallet"``, ``"transaction"``, ``"position"``, ``"validator"``, ``"node"``, ``"protocol_cache"``, ``"asset_update"``, ``"data_update"``, ``"premium_limits"`` or ``"premium_backup"``.
+- ``"auth"``: ``service`` and ``account``. ``account`` is ``null`` when the service has only one.
+- ``"unknown_asset"``: ``identifier``.
+- ``"local_db"``: ``entry``, one of ``"db_upgrade"``, ``"blockchain_account"``, ``"market"``, ``"token_list"``, ``"manually_tracked_balance"``, ``"balance_snapshot"``, ``"exchange_credentials"``, ``"margin_position"``, ``"transaction"``, ``"asset"``, ``"tag"``, ``"history_event"``, ``"accounting_event"``, ``"setting"``, ``"addressbook_entry"`` or ``"asset_update"``.
+- ``"price"``: ``asset`` and ``timestamp``. ``asset`` is ``null`` when the query of several assets failed as a whole, and ``timestamp`` is ``null`` for a current price.
+- ``"unsupported"``: ``feature``, one of ``"asset"``, ``"multi_trade"``, ``"vault_collateral_type"``, ``"exchange_strategy"``, ``"asset_update_schema"`` or ``"ledger_entry_type"``.
+- ``"internal"``: ``operation``, one of ``"data_migration"``, ``"decoder_initialization"``, ``"transaction_decoding"``, ``"module_activation"`` or ``"balance_query"``.
 
 
 Balance snapshot errors
@@ -73,7 +83,7 @@ The messages sent by rotki when there is a snapshot balance error. There can be 
 
     {
         "type": "balance_snapshot_error",
-        "data": "{"location": "poloniex", "error": "Could not connect to poloniex"}"
+        "data": {"location": "poloniex", "error": "Could not connect to poloniex"}
     }
 
 
@@ -229,6 +239,29 @@ Having API keys for some services (such as etherscan) is crucial for rotki to wo
 
 - ``service``: Service for which an API key is needed.
 - ``location``: For services like etherscan that require different API keys for different locations this is the location for which the API key is needed. If a service does not require a location then this key will be missing.
+- ``reason`` (Optional): ``key_not_usable`` if a key is configured but the service rejected it. Missing if there is no key.
+
+
+Gnosis Pay and Monerium sign in
+===============================
+
+Sent when the user has to sign in to Gnosis Pay (``gnosispay_sessionkey_expired``) or Monerium (``monerium_sessionkey_expired``) for their data to be queried.
+
+::
+
+    {
+        "type": "gnosispay_sessionkey_expired",
+        "data": {
+            "error": "Please sign in with GnosisPay again to refresh your data",
+            "reason": "expired",
+            "reminder": false
+        }
+    }
+
+
+- ``error``: The message to show to the user
+- ``reason``: ``expired`` if the session stopped working, ``not_connected`` if the user never signed in
+- ``reminder``: Whether this repeats something the user may already know
 
 
 No available indexers
@@ -248,13 +281,13 @@ Sent once per chain and session when no transaction indexer can serve a chain, s
 
 
 - ``chain``: The chain for which no indexer is available.
-- ``reason`` (Optional): Present when the cause is known. ``etherscan_paid_key_required`` means etherscan refused the chain for the configured key, which happens on the chains its free tier does not cover, and the other indexers could not serve it either. A paid etherscan API key resolves it.
+- ``reason`` (Optional): Present when the cause is known. ``etherscan_paid_key_required`` means etherscan refused the chain for the configured key, which happens on the chains its free tier does not cover, and the other indexers could not serve it either. A paid etherscan API key resolves it. ``blockscout_or_paid_etherscan_key_required`` means the same, but a blockscout API key resolves it too. ``blockscout_incomplete_response`` means that blockscout returned incomplete data for the query.
 
 
 Query transactions
 =========================
 
-While querying transactions the backend sends ws messages giving status updates. There are different schemas depending on the type of transactions being queried. This is specified by the `subtype` key which can have a value of either `evm` or `bitcoin`.
+While querying transactions the backend sends ws messages giving status updates. There are different schemas depending on the type of transactions being queried. This is specified by the `subtype` key which can have a value of `evm`, `bitcoin` or `solana`.
 
 For EVM transactions:
 
@@ -297,6 +330,28 @@ For Bitcoin transactions:
 - ``chain``: The chain for which transactions are being queried. Will be `btc` for Bitcoin transactions.
 - ``subtype``: Labels which type of transaction status message this is. Will be `bitcoin` for Bitcoin transactions.
 - ``status``: Either `querying_transactions_started`, `querying_transactions_finished`, `decoding_transactions_started`, or `decoding_transactions_finished`.
+
+For Solana transactions:
+
+::
+
+    {
+        "type": "transaction_status",
+        "data": {
+            "address": "updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM",
+            "chain": "solana",
+            "subtype": "solana",
+            "period": [1600000000, 1700000000],
+            "status": "querying_transactions_started"
+        }
+    }
+
+
+- ``address``: The Solana address being queried for transactions.
+- ``chain``: Always `solana`.
+- ``subtype``: Labels which type of transaction status message this is. Will be `solana` for Solana transactions.
+- ``period``: The time range that is being queried.
+- ``status``: Either `querying_transactions_started` or `querying_transactions_finished`.
 
 
 Query new history events
@@ -402,7 +457,7 @@ When the backend uploads a premium user DB messages of this type are sent to not
         "data": {
             "type": "uploading",
             "current_chunk": 1,
-            "total_chunks": 4,
+            "total_chunks": 4
         }
     }
 
@@ -422,8 +477,8 @@ Whenever the backend attempts to upload a premium user DB there can be various r
     {
         "type": "database_upload_result",
         "data": {
-            "uploaded": False,
-            "actionable": True,
+            "uploaded": false,
+            "actionable": true,
             "message": "Remote database bigger than the local one"
         }
     }
@@ -460,7 +515,7 @@ When the endpoint to start the task for decoding undecoded transactions is queri
 
     {
         "type": "progress_updates",
-        "data": {chain":"ethereum", "total":2, "processed":0, "subtype":"undecoded_transactions"}
+        "data": {"chain":"ethereum", "total":2, "processed":0, "subtype":"undecoded_transactions"}
     }
 
 
@@ -485,12 +540,14 @@ When a reminder for a calendar event is processed we emit a message with the fol
             "name":"CRV unlock",
             "description":"Unlock date for CRV",
             "timestamp":1713621899,
+            "auto_delete":false,
+            "reminder": {"identifier": 1, "event_id": 2, "secs_before": 900, "acknowledged": false}
         },
         "type":"calendar_reminder"
     }
 
 
-- ``data``: Contains the information of the calendar event, that is: identifier, name, description, timestamp, address, blockchain, counterparty and color.
+- ``data``: Contains the information of the calendar event, that is: identifier, name, description, timestamp, address, blockchain, counterparty, color and auto_delete, plus the ``reminder`` that was triggered.
 
 
 Protocol cache updates
@@ -506,7 +563,7 @@ Whenever a protocol cache is being updated for protocols like Curve, Convex, Gea
             "protocol":"curve",
             "chain":"ethereum",
             "processed": 324,
-            "total":3042,
+            "total":3042
         },
         "type":"progress_updates"
     }
@@ -532,7 +589,7 @@ If an unknown asset is encountered on an exchange we emit a message with the fol
             "location": "bybit",
             "name": "Bybit 1",
             "identifier": "ENA",
-            "details": "balance query",
+            "details": "balance query"
         }
     }
 
@@ -665,7 +722,8 @@ Kraken and Liquity query prices for historical events and they report the status
         "data": {
             "total": 220,
             "processed": 190,
-            "subtype": "stats_price_query"
+            "subtype": "stats_price_query",
+            "counterparty": "liquity"
         }
     }
 
@@ -673,6 +731,7 @@ Kraken and Liquity query prices for historical events and they report the status
 - ``total``: Total number of history events that need their price queried.
 - ``processed``: Number of events processed.
 - ``subtype``: Set to "stats_price_query" to identify prices queries for statistics.
+- ``counterparty``: What the events being priced belong to, `kraken` or `liquity`.
 
 
 Multiple timestamp price queries
@@ -705,9 +764,9 @@ Solana tokens that require manual migration by the user.
 ::
 
     {
-        "type": "progress_updates",
+        "type": "solana_tokens_migration",
         "data": {
-            "identifiers": ['HODL', 'TRUMP']
+            "identifiers": ["HODL", "TRUMP"]
         }
     }
 
@@ -825,7 +884,8 @@ Sent during historical balance processing to track progress. This runs as a peri
         "data": {
             "subtype": "historical_balance_processing",
             "total": 5000,
-            "processed": 2500
+            "processed": 2500,
+            "phase": "balances"
         }
     }
 
@@ -833,6 +893,7 @@ Sent during historical balance processing to track progress. This runs as a peri
 - ``subtype``: Set to "historical_balance_processing" to identify balance processing progress
 - ``total``: Total number of events to process
 - ``processed``: Number of events processed so far
+- ``phase``: The pass being counted, ``balances`` or ``cost_basis``. Each pass counts from zero over its own events.
 
 
 Data Issue Remediation
@@ -867,6 +928,24 @@ the issues inbox; it does not imply that an issue was resolved.
 
 - ``subtype``: Set to ``data_issue_remediation`` to indicate that automatic data-issue remediation is running.
 - ``phase``: ``running`` once when the job starts, and ``completed`` once when it ends. ``completed`` is also sent when the run fails or is cancelled.
+
+
+Data Issues Removed
+=================================
+
+Sent when assets were detected as spam and ignored, and that removed their data issues, so the frontend can reload the data issues list.
+
+::
+
+    {
+        "type": "data_issues_removed",
+        "data": {
+            "assets": ["eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F"]
+        }
+    }
+
+
+- ``assets``: Identifiers of the assets that were ignored.
 
 
 Negative Balance Detected

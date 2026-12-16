@@ -53,6 +53,7 @@ defineExpose({
     />
     <AmountInput
       v-model="form.state.usdValue"
+      sensitive
       data-testid="edit-location-value"
       :label="
         t('common.value_in_symbol', {

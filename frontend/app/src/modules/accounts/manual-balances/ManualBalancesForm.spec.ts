@@ -49,7 +49,10 @@ function fieldStub(name: string): Record<string, unknown> {
 }
 
 const STUBS = {
-  AmountInput: fieldStub('AmountInput'),
+  AmountInput: {
+    ...fieldStub('AmountInput'),
+    props: { errorMessages: Array, modelValue: String, sensitive: Boolean },
+  },
   AssetSelect: fieldStub('AssetSelect'),
   BalanceTypeInput: fieldStub('BalanceTypeInput'),
   CustomAssetFormDialog: true,
@@ -237,5 +240,11 @@ describe('modules/accounts/manual-balances/ManualBalancesForm', () => {
 
     expect(harness.model().label).toBe('my wallet');
     expect(harness.model().amount.toString()).toBe('25');
+  });
+
+  it('should mark the amount as sensitive', () => {
+    harness = createHarness(filled());
+
+    expect(field('manual-balances-form-amount').props('sensitive')).toBe(true);
   });
 });
