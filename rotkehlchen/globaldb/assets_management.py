@@ -3,7 +3,7 @@ import logging
 import tempfile
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry
@@ -14,6 +14,7 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.globaldb.utils import ASSETS_FILE_IMPORT_ACCEPTED_GLOBALDB_VERSIONS
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.schemas import ExportedAssetsSchema
+from rotkehlchen.types import EVM_NFT_KINDS
 from rotkehlchen.user_messages import LocalDbProblem
 
 if TYPE_CHECKING:
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+SERIALIZED_EVM_NFT_KINDS: Final = {kind.serialize() for kind in EVM_NFT_KINDS}
 
 
 def _normalize_asset_data_for_export(asset_data: dict[str, Any]) -> dict[str, Any]:
@@ -37,6 +40,18 @@ def _normalize_asset_data_for_export(asset_data: dict[str, Any]) -> dict[str, An
         asset_data['name'] = asset_data['identifier']
 
     return asset_data
+
+
+def _is_nft_without_id(asset_data: dict[str, Any]) -> bool:
+    """Check if a serialized asset is a collectible without an id.
+
+    These are the placeholders created for an underlying token that is not known. They can't be
+    imported, since tokens of these kinds need an id, and importing the parent creates them again.
+    """
+    return (
+        asset_data.get('token_kind') in SERIALIZED_EVM_NFT_KINDS and
+        asset_data.get('collectible_id') is None
+    )
 
 
 def import_assets_from_file(
@@ -137,6 +152,7 @@ def export_assets_from_file(
     if len(missing_assets) != 0:
         log.debug('Fallback-resolved %s assets in %.3fs', len(missing_assets), perf_counter() - fallback_start)  # noqa: E501
 
+    serialized = [entry for entry in serialized if not _is_nft_without_id(entry)]
     json_start = perf_counter()
     data = {
         'version': version,

@@ -1495,3 +1495,69 @@ def test_erc1155_balance_and_transfer_are_rejected(rotkehlchen_api_server: APISe
                 block_number=1,
             )
     query_mock.assert_not_called()
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('start_with_logged_in_user', [True])
+@pytest.mark.parametrize('saved_kind', [None, 'erc20', 'erc1155'])
+def test_export_import_erc721_underlying_token(
+        rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
+        saved_kind: str | None,
+) -> None:
+    """Test that a token with an ERC721 underlying token survives an export and import, both when
+    the address of the underlying token is unknown and when it is saved as another kind.
+    """
+    url = api_url_for(rotkehlchen_api_server, 'allassetsresource')
+    underlying_address, identifiers = make_evm_address(), []
+    if saved_kind is not None:
+        identifiers.append(assert_proper_sync_response_with_result(requests.put(url, json={
+            'asset_type': 'evm token',
+            'address': underlying_address,
+            'evm_chain': 'ethereum',
+            'token_kind': saved_kind,
+            'name': 'Saved',
+            'symbol': 'SVD',
+            'decimals': 0,
+        } | ({'collectible_id': '7'} if saved_kind == 'erc1155' else {})))['identifier'])
+
+    identifiers.append(parent_id := assert_proper_sync_response_with_result(requests.put(url, json={  # noqa: E501
+        'asset_type': 'evm token',
+        'address': make_evm_address(),
+        'evm_chain': 'ethereum',
+        'token_kind': 'erc20',
+        'name': 'Parent',
+        'symbol': 'PAR',
+        'decimals': 18,
+        'underlying_tokens': [{
+            'address': underlying_address,
+            'token_kind': 'erc721',
+            'weight': '100',
+        }],
+    }))['identifier'])
+    placeholder_id = f'eip155:1/erc721:{underlying_address}'
+    expected_underlying = EvmToken(parent_id).underlying_tokens
+    assert [token.token_kind for token in expected_underlying] == [TokenKind.ERC721]
+
+    zip_path = Path(assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'userassetsresource'),
+        json={'destination': str(tmp_path)},
+    ))['file_path'])
+    with ZipFile(zip_path) as assets_zip:
+        exported = {x['identifier'] for x in json.loads(assets_zip.read('assets.json'))['assets']}
+    assert exported.issuperset(identifiers)
+    assert placeholder_id not in exported
+
+    for identifier in (parent_id, placeholder_id, *identifiers[:-1]):
+        assert_proper_sync_response_with_result(requests.delete(
+            url,
+            json={'identifier': identifier},
+        ))
+    with open(zip_path, 'rb') as infile:
+        assert_simple_ok_response(requests.post(
+            api_url_for(rotkehlchen_api_server, 'userassetsresource'),
+            files={'file': infile},
+        ))
+    assert EvmToken(parent_id).underlying_tokens == expected_underlying
+    for identifier in identifiers:
+        assert Asset(identifier).exists()
