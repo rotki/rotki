@@ -444,6 +444,7 @@ describe('pnl health alerts', () => {
     const wrapper = mountAlerts({ health: makeHealth({ openDataIssues }), numUnpricedEvents: 10 });
 
     expect(wrapper.get('[data-testid="pnl-unpriced-row"]').text()).toMatch(/^10/);
+    expect(wrapper.get('[data-testid="pnl-unpriced-acquisitions-row"]').text()).toMatch(/^2/);
     expect(wrapper.get('[data-testid="pnl-cost-basis-row"]').text()).toMatch(/^7/);
     expect(getLink(wrapper, 'pnl-cost-basis-link').props('to')).toMatchObject({ query: { kind: IssueKind.MISSING_COST_BASIS } });
     expect(wrapper.get('[data-testid="pnl-data-issues-row"]').text()).toMatch(/^5.*other_data_issues/);

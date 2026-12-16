@@ -2,7 +2,7 @@
 import type { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { RuiButton, RuiCheckbox, RuiChip, RuiIcon } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
-import { computed, ref, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type MessageKey, msg } from '@/message-key';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
@@ -148,6 +148,9 @@ async function handleExport(): Promise<void> {
     set(isExporting, false);
   }
 }
+
+// Once unmounted, the panel can no longer report that its export ended.
+onBeforeUnmount(() => set(isExporting, false));
 </script>
 
 <template>

@@ -44,6 +44,7 @@ const disabled = computed<boolean>(() => !summary || !filter || get(blockedReaso
     role="dialog"
     :menu-label="t('history.pnl.export.title')"
     :persistent="exporting"
+    :persist-on-activator-click="exporting"
     :close-on-content-click="false"
     :class-names="{ menu: 'w-120 max-w-[calc(100vw-2rem)]' }"
     :options="{ placement: 'bottom-end' }"

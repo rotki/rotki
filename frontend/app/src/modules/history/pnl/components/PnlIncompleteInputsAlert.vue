@@ -18,8 +18,8 @@ import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
  * the place to fix it.
  *
  * @remarks
- * An unpriced event is also an open missing price issue, so those issues are left out of the
- * remaining count whenever the unpriced row already shows them.
+ * An unpriced event is also an open missing price issue. Beyond those, the issues cover
+ * acquisitions without a price, which enter at no cost, so they get a row of their own.
  */
 const {
   filter,
@@ -37,7 +37,7 @@ const {
 
 interface InputRow {
   count: number;
-  id: 'cost-basis' | 'data-issues' | 'unpriced' | 'unruled';
+  id: 'cost-basis' | 'data-issues' | 'unpriced' | 'unpriced-acquisitions' | 'unruled';
   linkLabel: string;
   text: string;
   to: RouteLocationRaw;
@@ -61,6 +61,10 @@ const pnlScopeQuery = computed<Record<string, string>>(() => {
 
 const missingPriceCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0);
 const missingCostBasisCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_COST_BASIS] ?? 0);
+
+/** Missing price issues beyond the unpriced events themselves. */
+const unpricedAcquisitionsCount = computed<number>(() =>
+  (unpricedEventsCount > 0 ? Math.max(0, get(missingPriceCount) - unpricedEventsCount) : 0));
 
 const otherIssuesCount = computed<number>(() => {
   const shownAsUnpriced = unpricedEventsCount > 0 ? get(missingPriceCount) : 0;
@@ -88,6 +92,9 @@ const otherIssuesRoute = computed<RouteLocationRaw>(() => {
   });
 });
 
+const missingPriceRoute = computed<RouteLocationRaw>(() =>
+  dataIssuesRoute({ [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE, ...get(pnlScopeQuery) }));
+
 const rows = computed<InputRow[]>(() => {
   const items: InputRow[] = [];
 
@@ -98,9 +105,17 @@ const rows = computed<InputRow[]>(() => {
       id: 'unpriced',
       linkLabel: hasIssues ? t('history.pnl.health.add_prices') : t('history.pnl.health.inspect_unpriced'),
       text: t('history.pnl.health.unpriced_events', unpricedEventsCount),
-      to: hasIssues
-        ? dataIssuesRoute({ [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE, ...get(pnlScopeQuery) })
-        : buildCostBasisEventsRoute(filter ?? {}),
+      to: hasIssues ? get(missingPriceRoute) : buildCostBasisEventsRoute(filter ?? {}),
+    });
+  }
+
+  if (get(unpricedAcquisitionsCount) > 0) {
+    items.push({
+      count: get(unpricedAcquisitionsCount),
+      id: 'unpriced-acquisitions',
+      linkLabel: t('history.pnl.health.add_prices'),
+      text: t('history.pnl.health.unpriced_acquisitions', get(unpricedAcquisitionsCount)),
+      to: get(missingPriceRoute),
     });
   }
 
