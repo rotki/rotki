@@ -1,7 +1,9 @@
+import type { useAddressNameResolution } from '@/modules/accounts/address-book/use-address-name-resolution';
 import type { DetectionResult, UseDataIssuesDetectionReturn } from '@/modules/history/data-issues/use-data-issues-detection';
 import type { UseBucketReconciliationApiReturn } from '@/modules/history/reconciliation/api/use-bucket-reconciliation-api';
 import type { ReconciliationAccount, ReconciliationResponse, StatusCounts } from '@/modules/history/reconciliation/schemas';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
+import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { FetchError } from 'ofetch';
 import { createPinia, setActivePinia } from 'pinia';
@@ -19,6 +21,13 @@ const { detectMock, fetchAccount, fetchSummary } = vi.hoisted(() => ({
   detectMock: vi.fn<() => Promise<DetectionResult>>(async () => ({ cancelled: false, conflict: false, success: true })),
   fetchAccount: vi.fn<() => Promise<ReconciliationAccount | undefined>>(),
   fetchSummary: vi.fn<(asset?: string) => Promise<ReconciliationResponse>>(),
+}));
+
+vi.mock('@/modules/accounts/address-book/use-address-name-resolution', () => ({
+  useAddressNameResolution: (): ReturnType<typeof useAddressNameResolution> =>
+    createMock<ReturnType<typeof useAddressNameResolution>>({
+      getAddressName: () => undefined,
+    }),
 }));
 
 vi.mock('@/modules/history/reconciliation/api/use-bucket-reconciliation-api', () => ({

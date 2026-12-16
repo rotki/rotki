@@ -3450,6 +3450,7 @@
         "mark_spam": "Mark as spam",
         "open_issue": "Open issue",
         "sync_hint": "Sync this account's history, then check again.",
+        "toggle_account": "Toggle balances for {network}, {account}",
         "view_event": "View event",
         "view_events": "View events"
       },

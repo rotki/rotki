@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import type { ReconciliationAccount } from '@/modules/history/reconciliation/schemas';
+import { type Blockchain, consistOfNumbers, isValidAddress } from '@rotki/common';
 import { RuiButton, RuiIcon } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useAddressNameResolution } from '@/modules/accounts/address-book/use-address-name-resolution';
+import { isBlockchain } from '@/modules/core/common/chains';
+import { truncateAddress } from '@/modules/core/common/display/truncate';
+import { useLocations } from '@/modules/core/common/use-locations';
+import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import ReconciliationAccountIdentity from '@/modules/history/reconciliation/components/ReconciliationAccountIdentity.vue';
 import { ACCOUNT_SUMMARY_LABEL } from '@/modules/history/reconciliation/messages';
 import {
@@ -12,6 +18,7 @@ import {
   type ReconciliationView,
   visibleBucketCount,
 } from '@/modules/history/reconciliation/use-reconciliation-rows';
+import { useScramble } from '@/modules/settings/use-scramble';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
 const { account, view, isOpen, loading = false, error, colspan } = defineProps<{
@@ -31,8 +38,49 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' });
 
+const { getAddressName } = useAddressNameResolution();
+const { useLocationData } = useLocations();
+const { scrambleAddress, scrambleData, scrambleIdentifier } = useScramble();
+const { matchChain } = useSupportedChains();
+const locationData = useLocationData(() => account.location);
+
+const chain = computed<Blockchain | undefined>(() => (
+  isBlockchain(account.location) ? account.location : matchChain(account.location)
+));
+const locationName = computed<string>(() => get(locationData)?.name ?? account.location);
 const canExpand = computed<boolean>(() => isOpen || visibleBucketCount(account, view) > 0);
 const summary = computed<AccountSummary>(() => accountSummaryFor(account, view));
+
+/** Privacy-respecting account label matching `ReconciliationAccountIdentity` and `HashLink`. */
+const accountLabel = computed<string>(() => {
+  const label = account.locationLabel;
+  if (!label) {
+    return account.isExchange
+      ? t('data_issues.reconciliation.no_exchange_label')
+      : t('data_issues.reconciliation.no_account_label');
+  }
+
+  const resolvedChain = get(chain);
+  const isAddressLike = !account.isExchange && (resolvedChain !== undefined || isValidAddress(label));
+  if (!isAddressLike)
+    return label;
+
+  if (!get(scrambleData) && resolvedChain) {
+    const alias = getAddressName(label, resolvedChain);
+    if (alias)
+      return alias;
+  }
+
+  const displayAddress = consistOfNumbers(label)
+    ? scrambleIdentifier(label)
+    : scrambleAddress(label);
+  return truncateAddress(displayAddress, 4);
+});
+
+const toggleLabel = computed<string>(() => t('data_issues.reconciliation.action.toggle_account', {
+  account: get(accountLabel),
+  network: get(locationName),
+}));
 
 /** Red for a mismatch, amber for stopped processing only, matching the headline and the bar. */
 const attentionDotClass = computed<string | undefined>(() => {
@@ -85,6 +133,7 @@ function onToggle(): void {
         class="shrink-0"
         :disabled="!canExpand"
         :aria-expanded="isOpen"
+        :aria-label="toggleLabel"
         data-testid="reconciliation-account-toggle"
         @click="onToggle()"
       >
