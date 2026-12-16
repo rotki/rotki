@@ -29,6 +29,8 @@ export interface HistoryEventNavigationRequest {
   highlightedPotentialMatch?: number;
   /** Event ID for negative balance highlight (error/red) */
   highlightedNegativeBalanceEvent?: number;
+  /** Kind of data issue that event is highlighted for, absent for a negative balance */
+  highlightedIssueKind?: string;
   /** Tx hash for internal tx conflict highlight (warning/yellow, group-based) */
   highlightedInternalTxConflict?: string;
   /** Asset identifier to keep as a filter on the events page. The target's page is

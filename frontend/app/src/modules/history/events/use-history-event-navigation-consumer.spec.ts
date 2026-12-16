@@ -598,6 +598,15 @@ describe('use-history-event-navigation-consumer', () => {
       expect(mockRouterReplace).toHaveBeenCalledWith(expect.objectContaining({ query: expect.objectContaining({ highlightedAccountingEvent: '100', highlightedNegativeBalanceEvent: '500' }) }));
     });
 
+    it('should keep the kind of issue the event is highlighted for', async () => {
+      setupMockRoute('/history/events/', { highlightedIssueKind: 'missing_price', highlightedNegativeBalanceEvent: '500', targetGroupIdentifier: 'group-1' });
+      mockGetHistoryEventGroupPosition.mockResolvedValue(0);
+      const { useHistoryEventNavigationConsumer } = await importFresh();
+      scope.run(() => useHistoryEventNavigationConsumer(createPagination()));
+      await flushPromises();
+      expect(mockRouterReplace).toHaveBeenCalledWith(expect.objectContaining({ query: expect.objectContaining({ highlightedIssueKind: 'missing_price', highlightedNegativeBalanceEvent: '500' }) }));
+    });
+
     it('should replace the deep-link entry so one Back leaves the page', async () => {
       setupMockRoute('/history/events/', {
         asset: 'ETH',

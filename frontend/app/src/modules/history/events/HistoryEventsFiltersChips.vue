@@ -27,6 +27,7 @@ const {
   fixQuestion,
   fixShownDuplicates,
   hasDuplicateChanges,
+  highlightedIssueLabel,
   isAutoFixable,
   refreshDuplicateView,
   removeAccountingEventParam,
@@ -68,6 +69,7 @@ const anyChip = computed<boolean>(() =>
 
     <RuiTooltip
       v-if="showNegativeBalance"
+      :disabled="!!highlightedIssueLabel"
       :options="{ placement: 'bottom' }"
       :open-delay="400"
       :class-names="{ tooltip: 'max-w-80' }"
@@ -81,7 +83,9 @@ const anyChip = computed<boolean>(() =>
           data-testid="negative-balance-chip"
           @click:close="removeNegativeBalanceParam()"
         >
-          {{ t('transactions.events.show_negative_balance') }}
+          {{ highlightedIssueLabel
+            ? t('transactions.events.show_data_issue', { kind: highlightedIssueLabel })
+            : t('transactions.events.show_negative_balance') }}
         </RuiChip>
       </template>
       {{ t('historical_balances.negative_balances.view_event_tooltip') }}

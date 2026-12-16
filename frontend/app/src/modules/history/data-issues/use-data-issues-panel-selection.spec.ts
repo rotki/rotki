@@ -107,9 +107,9 @@ describe('useDataIssuesPanelSelection', () => {
     expect(push).toHaveBeenCalledWith({ path: '/history/events' });
   });
 
-  it('should strip both highlight params and keep the rest of the query', async () => {
+  it('should strip the highlight params and keep the rest of the query', async () => {
     set(route, {
-      query: { highlightedNegativeBalanceEvent: '42', page: '2', targetGroupIdentifier: '0xabc' },
+      query: { highlightedIssueKind: 'missing_price', highlightedNegativeBalanceEvent: '42', page: '2', targetGroupIdentifier: '0xabc' },
     });
     const { clearSelection } = useDataIssuesPanelSelection();
 

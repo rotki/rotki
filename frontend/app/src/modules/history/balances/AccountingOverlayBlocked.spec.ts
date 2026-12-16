@@ -136,7 +136,7 @@ describe('accountingOverlayBlocked.vue', () => {
       });
       expect(wrapper.findComponent({ name: 'RouterLink' }).props('to')).toEqual({
         name: '/history/events/',
-        query: { asset: 'ETH', highlightedNegativeBalanceEvent: '7', overlay: 'balance', targetGroupIdentifier: 'group' },
+        query: { asset: 'ETH', highlightedIssueKind: 'invalid_event_amount', highlightedNegativeBalanceEvent: '7', overlay: 'balance', targetGroupIdentifier: 'group' },
       });
       expect(wrapper.get('[data-testid=explanation]').text()).toBe('accounting_overlay.blocked.invalid_event_amount.view_event');
     });

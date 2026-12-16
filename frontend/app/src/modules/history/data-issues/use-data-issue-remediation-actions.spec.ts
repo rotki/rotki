@@ -353,7 +353,7 @@ describe('useDataIssueRemediationActions', () => {
 
     expect(onNavigate).toHaveBeenCalledExactlyOnceWith({
       name: '/history/events/',
-      query: { asset: 'ETH', highlightedNegativeBalanceEvent: '91', targetGroupIdentifier: 'swap-1' },
+      query: { asset: 'ETH', highlightedIssueKind: 'incomplete_swap', highlightedNegativeBalanceEvent: '91', targetGroupIdentifier: 'swap-1' },
     });
     expect(spies.push).not.toHaveBeenCalled();
 
@@ -362,7 +362,7 @@ describe('useDataIssueRemediationActions', () => {
 
     expect(spies.push).toHaveBeenCalledExactlyOnceWith({
       name: '/history/events/',
-      query: { asset: 'ETH', highlightedNegativeBalanceEvent: '91', targetGroupIdentifier: 'swap-1' },
+      query: { asset: 'ETH', highlightedIssueKind: 'incomplete_swap', highlightedNegativeBalanceEvent: '91', targetGroupIdentifier: 'swap-1' },
     });
   });
 });

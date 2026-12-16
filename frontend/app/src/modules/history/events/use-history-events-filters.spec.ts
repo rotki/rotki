@@ -334,6 +334,19 @@ describe('useHistoryEventsFilters', () => {
       expect(mockClearAllHighlightTargets).not.toHaveBeenCalled();
     });
 
+    it('should keep the kind of issue beside the event it highlights', async () => {
+      const router = useRouter();
+      await router.push({ query: { highlightedIssueKind: 'missing_price', highlightedNegativeBalanceEvent: '20' } });
+
+      const { options, toggles } = createDefaultOptions();
+      useHistoryEventsFilters(options, toggles);
+
+      expect(get(capturedQueryParamsOnly!)).toMatchObject({
+        highlightedIssueKind: 'missing_price',
+        highlightedNegativeBalanceEvent: '20',
+      });
+    });
+
     it('should not include highlight keys in queryParamsOnly when no highlights are active', () => {
       const { options, toggles } = createDefaultOptions();
       useHistoryEventsFilters(options, toggles);

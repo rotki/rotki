@@ -279,6 +279,16 @@ export function relatedEventRoute(
 }
 
 /**
+ * The query that names the kind of issue an event is highlighted for.
+ *
+ * @remarks
+ * A negative balance adds nothing: it is what the events view says about a highlight without a kind.
+ */
+export function highlightedIssueKindQuery(kind: string | null | undefined): Record<string, string> {
+  return kind && kind !== IssueKind.NEGATIVE_BALANCE ? { highlightedIssueKind: kind } : {};
+}
+
+/**
  * The events view query that pages to and highlights an issue's event, filtered to its asset.
  *
  * @remarks
@@ -296,6 +306,7 @@ function highlightQuery(issue: DataIssue, eventIdentifier: number): Record<strin
   }
   else if (isKnownIssueKind(issue.kind) && HIGHLIGHTED_EVENT_KINDS.has(issue.kind)) {
     query.highlightedNegativeBalanceEvent = eventIdentifier.toString();
+    Object.assign(query, highlightedIssueKindQuery(issue.kind));
     if (groupIdentifier)
       query.targetGroupIdentifier = groupIdentifier;
   }

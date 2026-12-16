@@ -50,7 +50,7 @@ export function useDataIssuesPanelSelection(): UseDataIssuesPanelSelectionReturn
    */
   async function clearSelection(): Promise<void> {
     clearHighlightTarget(HighlightTargetTypes.NEGATIVE_BALANCE);
-    const { highlightedNegativeBalanceEvent, targetGroupIdentifier, ...remainingQuery } = get(route).query;
+    const { highlightedIssueKind, highlightedNegativeBalanceEvent, targetGroupIdentifier, ...remainingQuery } = get(route).query;
     if (highlightedNegativeBalanceEvent || targetGroupIdentifier)
       await router.replace({ query: remainingQuery });
   }

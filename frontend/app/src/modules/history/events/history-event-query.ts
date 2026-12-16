@@ -178,6 +178,7 @@ export function buildHistoryEventSources({
           highlightedAssetMovement,
           highlightedInternalTxConflict,
           highlightedGroupIdentifier,
+          highlightedIssueKind,
           highlightedNegativeBalanceEvent,
           highlightedPotentialMatch,
         } = get(route).query;
@@ -193,6 +194,7 @@ export function buildHistoryEventSources({
                 highlightedAccountingEvent,
                 highlightedInternalTxConflict,
                 highlightedGroupIdentifier,
+                highlightedIssueKind,
                 highlightedNegativeBalanceEvent,
                 highlightedPotentialMatch,
               }

@@ -8,6 +8,7 @@ import { useI18n } from 'vue-i18n';
 import { msg } from '@/message-key';
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import { IssueKind } from '@/modules/history/data-issues/constants';
+import { highlightedIssueKindQuery } from '@/modules/history/data-issues/transforms';
 
 const { stop, asset, eventIdentifier } = defineProps<{
   stop: HistoricalBalanceStop;
@@ -61,6 +62,7 @@ const route = computed<RouteLocationRaw | undefined>(() => {
     query: {
       asset,
       highlightedNegativeBalanceEvent: String(stop.eventIdentifier),
+      ...highlightedIssueKindQuery(stop.issueKind),
       overlay: OverlayMode.BALANCE,
       targetGroupIdentifier: stop.groupIdentifier,
     },
