@@ -63,6 +63,7 @@ class AutoNotesTemplate:
 GAS_TEMPLATE: Final = AutoNotesTemplate('Burn {amount} {symbol} for gas')
 FAILED_GAS_TEMPLATE: Final = AutoNotesTemplate('Burn {amount} {symbol} for gas of a failed transaction')  # noqa: E501
 SOLANA_FEE_TEMPLATE: Final = AutoNotesTemplate('Spend {amount} {symbol} as transaction fee')
+SOLANA_FAILED_FEE_TEMPLATE: Final = AutoNotesTemplate('Spend {amount} {symbol} as transaction fee of a failed transaction')  # noqa: E501
 APPROVE_TEMPLATE: Final = AutoNotesTemplate('Set {symbol} spending approval of {owner} by {spender} to {amount}')  # noqa: E501
 REVOKE_APPROVAL_TEMPLATE: Final = AutoNotesTemplate('Revoke {symbol} spending approval of {owner} by {spender}')  # noqa: E501
 DEPLOY_TEMPLATE: Final = AutoNotesTemplate('Deploy a new contract at {address}')
@@ -270,6 +271,9 @@ def _solana_sql() -> str:
         HistoryEventType.TRANSFER.serialize(): _transfer_type_sql(HistoryEventType.TRANSFER, _solana_transfer_sql(HistoryEventType.TRANSFER)),  # noqa: E501
         HistoryEventType.DEPOSIT.serialize(): _transfer_type_sql(HistoryEventType.DEPOSIT, _solana_transfer_sql(HistoryEventType.DEPOSIT)),  # noqa: E501
         HistoryEventType.WITHDRAWAL.serialize(): _transfer_type_sql(HistoryEventType.WITHDRAWAL, _solana_transfer_sql(HistoryEventType.WITHDRAWAL)),  # noqa: E501
+        HistoryEventType.FAIL.serialize(): _case('subtype', {
+            HistoryEventSubType.FEE.serialize(): _if("counterparty='gas'", SOLANA_FAILED_FEE_TEMPLATE.to_sql(**_COMMON_FIELDS)),  # noqa: E501
+        }),
     }))
 
 
@@ -510,12 +514,11 @@ def resolve_auto_notes(
         return None
 
     if entry_type_value == 9:  # SOLANA_EVENT
-        if (
-            event_type == HistoryEventType.SPEND and
-            event_subtype == HistoryEventSubType.FEE and
-            counterparty == 'gas'
-        ):
-            return SOLANA_FEE_TEMPLATE.format(amount=amount, symbol=symbol)
+        if event_subtype == HistoryEventSubType.FEE and counterparty == 'gas':
+            if event_type == HistoryEventType.SPEND:
+                return SOLANA_FEE_TEMPLATE.format(amount=amount, symbol=symbol)
+            if event_type == HistoryEventType.FAIL:
+                return SOLANA_FAILED_FEE_TEMPLATE.format(amount=amount, symbol=symbol)
         if (
             event_type in TRANSFER_VERBS and
             is_plain_transfer(event_type, event_subtype, counterparty)

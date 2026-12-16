@@ -124,6 +124,7 @@ def _events_with_auto_notes() -> list[tuple[HistoryBaseEntry, str]]:
         (_evm(event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE, asset=A_USDC, amount=FVal('10'), address=OTHER), f'Receive 10 USDC from {OTHER} to {USER}'),  # noqa: E501
         (_evm(event_type=HistoryEventType.DEPOSIT, event_subtype=HistoryEventSubType.DEPOSIT_ASSET, asset=A_USDC, amount=FVal('10'), address=OTHER, counterparty='binance'), f'Deposit 10 USDC from {USER} to binance'),  # noqa: E501
         (_solana(event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.FEE, asset=A_SOL, amount=FVal('0.000005'), counterparty=CPT_GAS), 'Spend 0.000005 SOL as transaction fee'),  # noqa: E501
+        (_solana(event_type=HistoryEventType.FAIL, event_subtype=HistoryEventSubType.FEE, asset=A_SOL, amount=FVal('0.000005'), counterparty=CPT_GAS), 'Spend 0.000005 SOL as transaction fee of a failed transaction'),  # noqa: E501
         (_solana(event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.NONE, asset=A_SOL, amount=FVal('3'), address=SOL_OTHER), f'Send 3 SOL to {SOL_OTHER}'),  # noqa: E501
         (_solana(event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE, asset=A_SOL, amount=FVal('3')), 'Receive 3 SOL'),  # noqa: E501
         (EthWithdrawalEvent(validator_index=42, timestamp=TIMESTAMP, amount=FVal('0.01'), withdrawal_address=USER, is_exit=False), 'Withdraw 0.01 ETH from validator 42'),  # noqa: E501
@@ -223,7 +224,10 @@ def test_unknown_asset_keeps_notes() -> None:
     ('to validator 42', {'Deposit 32 ETH to validator 42'}),
     ('Binance US', {'Deposit 1 ETH to Binance US', 'Withdraw 2 ETH from Binance US', 'Pay 0.1 ETH as Binance US exchange transfer fee'}),  # noqa: E501
     ('after a swap in', {'Receive 3000 USD after a swap in Binance', 'Receive 500 USD after a swap in Kraken'}),  # noqa: E501
-    ('transaction fee', {'Spend 0.000005 SOL as transaction fee'}),
+    ('transaction fee', {
+        'Spend 0.000005 SOL as transaction fee',
+        'Spend 0.000005 SOL as transaction fee of a failed transaction',
+    }),
 ])
 def test_notes_filter_searches_auto_notes(
         database: DBHandler,

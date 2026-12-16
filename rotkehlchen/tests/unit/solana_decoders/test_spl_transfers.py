@@ -1,8 +1,10 @@
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.solana.decoding.constants import (
     NATIVE_TRANSFER_DISCRIMINATOR,
@@ -18,22 +20,32 @@ from rotkehlchen.chain.solana.decoding.constants import (
 )
 from rotkehlchen.chain.solana.decoding.decoder import SolanaTransactionDecoder
 from rotkehlchen.chain.solana.decoding.tools import SolanaDecoderTools
+from rotkehlchen.chain.solana.modules.okx.constants import CPT_OKX
 from rotkehlchen.chain.solana.transactions import SolanaTransactions
 from rotkehlchen.chain.solana.types import SolanaInstruction, SolanaTransaction
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_WSOL
 from rotkehlchen.db.cache import DBCacheDynamic
+from rotkehlchen.db.constants import TX_DECODED
+from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery, HistoryEventFilterQuery
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.solanatx import DBSolanaTx
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.solana_event import SolanaEvent
+from rotkehlchen.history.events.structures.solana_swap import SolanaSwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.serialization.deserialize import (
     deserialize_solana_pubkey,
     deserialize_tx_signature,
 )
+from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.utils.constants import A_SOL
 from rotkehlchen.tests.utils.solana import get_decoded_events_of_solana_tx
 from rotkehlchen.types import SolanaAddress, Timestamp, TimestampMS
+from rotkehlchen.user_messages import MessagesAggregator
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.solana.node_inquirer import SolanaInquirer
@@ -505,11 +517,6 @@ def test_wsol_reconcile_edge_cases(
 
     # Verify chronological sequence_index ordering on tx #3 (RECEIVE_WRAPPED before SPEND) and
     # that all 6 decoded transactions process cleanly in historical balances with zero issues.
-    from rotkehlchen.db.history_events import DBHistoryEvents
-    from rotkehlchen.history.data_issues.manager import DataIssuesManager
-    from rotkehlchen.tasks.historical_balances import process_historical_balances
-    from rotkehlchen.user_messages import MessagesAggregator
-
     tx3_events = decoder._decode_transaction(txs[2])[0]
     assert [e.sequence_index for e in tx3_events] == [0, 1, 2]
     with solana_inquirer.database.user_write() as write_cursor:
@@ -551,14 +558,6 @@ def test_wsol_close_pre_balance_rpc_failure_leaves_tx_pending_and_retries(
     RPC call fails, decoding must propagate the error without marking the tx decoded so a
     subsequent retry succeeds with the real opening balance.
     """
-    from unittest.mock import patch
-
-    from rotkehlchen.db.constants import TX_DECODED
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
-    from rotkehlchen.db.history_events import DBHistoryEvents
-    from rotkehlchen.errors.cause import FailureCause
-    from rotkehlchen.errors.misc import RemoteError
-
     user = solana_accounts[0]
     wsol_ata = SolanaAddress('ESMaZb2wUiMw85eeXR2SaeLWsYvbdohZzsNkyZiHyW9a')
     wsol_mint = SolanaAddress('So11111111111111111111111111111111111111112')
@@ -660,3 +659,362 @@ def test_wsol_close_pre_balance_rpc_failure_leaves_tx_pending_and_retries(
             name=DBCacheDynamic.SOLANA_TX_PRE_WSOL_BALANCES,
             signature=str(sig),
         ) == {wsol_ata: 10_000_000_000}
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('solana_accounts', [['33xTmS8ZSEkNH4oXZZapDwJUGd4YU8bHkELaRGLyekvk']])
+def test_wsol_pre_funded_init3_without_sync_native_partial_spend_and_close(
+        solana_inquirer: SolanaInquirer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """An undecoded PumpSwap swap that pre-funds a temporary WSOL account with SystemProgram
+    Transfer, initializes it via InitializeAccount3 (without SyncNative), spends WSOL via
+    TransferChecked, and closes it back to the owner wraps SOL before the WSOL spends and
+    unwraps the leftover WSOL on close with exact net SOL and zero net WSOL.
+    """
+    signature = deserialize_tx_signature('45zHSBEmuhkobhuNDLaWZyyutwjpneVUpA6y14K8F5eVdndxiQgwBXkJCa5BKVUSjfhqBj1w67poaeTyX74p4LCR')  # noqa: E501
+    events = get_decoded_events_of_solana_tx(solana_inquirer=solana_inquirer, signature=signature)
+    user = solana_accounts[0]
+    wsol_ata = SolanaAddress('BbngQuLEbdWgAFR1Z8omeZi82RPPP7zXZSzaS9j4Tjhc')
+    timestamp = TimestampMS(1797416735000)
+    achi_asset = Asset('solana/token:7vyEg5W8vQhk9fnu6TzXvTfmSncfdiWKjVWFxB4Fpump')
+    assert events == [
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=0,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_SOL,
+            amount=FVal('0.00038'),
+            location_label=user,
+            counterparty=CPT_GAS,
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=1,
+            timestamp=timestamp,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            asset=A_SOL,
+            amount=(wrap_amount := FVal('2.023715194')),
+            location_label=user,
+            address=wsol_ata,
+            notes=f'Wrap {wrap_amount} SOL into WSOL',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=2,
+            timestamp=timestamp,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            asset=A_WSOL,
+            amount=wrap_amount,
+            location_label=user,
+            address=wsol_ata,
+            notes=f'Receive {wrap_amount} WSOL from wrapping SOL',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=3,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_SOL,
+            amount=(ata_rent := FVal('0.000754475')),
+            location_label=user,
+            address=(token_ata := SolanaAddress('3jZfv3CqCDnFbApBCLEFQRhFKLLkpsSYZBNQ27PRRy3S')),
+            notes=f'Send {ata_rent} SOL to {token_ata}',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=4,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_SOL,
+            amount=(tip_amount := FVal('0.0002')),
+            location_label=user,
+            address=(tip_addr := SolanaAddress('2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD')),
+            notes=f'Send {tip_amount} SOL to {tip_addr}',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=5,
+            timestamp=timestamp,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=achi_asset,
+            amount=(achi_amount := FVal('216095.604553')),
+            location_label=user,
+            address=(pool_authority := SolanaAddress('FXKT46S6or8Y9UgFoEBCHNfRZZH5rqGzFcWmgcMEwthw')),  # noqa: E501
+            notes=f'Receive {achi_amount} Achi from {pool_authority}',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=6,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_WSOL,
+            amount=(swap_wsol := FVal('2.000125233')),
+            location_label=user,
+            address=pool_authority,
+            notes=f'Send {swap_wsol} WSOL to {pool_authority}',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=7,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_WSOL,
+            amount=(fee_wsol := FVal('0.000495203')),
+            location_label=user,
+            address=(fee_recipient := SolanaAddress('A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW')),  # noqa: E501
+            notes=f'Send {fee_wsol} WSOL to {fee_recipient}',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=8,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            asset=A_WSOL,
+            amount=(unwrap_amount := FVal('0.023094758')),
+            location_label=user,
+            address=wsol_ata,
+            notes=f'Unwrap {unwrap_amount} WSOL into SOL',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=9,
+            timestamp=timestamp,
+            event_type=HistoryEventType.WITHDRAWAL,
+            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            asset=A_SOL,
+            amount=unwrap_amount,
+            location_label=user,
+            address=wsol_ata,
+            notes=f'Receive {unwrap_amount} SOL from unwrapping WSOL',
+        ),
+    ]
+
+    with solana_inquirer.database.user_write() as write_cursor:
+        DBHistoryEvents(solana_inquirer.database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                SolanaEvent(
+                    tx_ref=deserialize_tx_signature(bytes([1] * 64)),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1797416000000),
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_SOL,
+                    amount=FVal('5'),
+                    location_label=user,
+                ),
+            ],
+        )
+    process_historical_balances(solana_inquirer.database, MessagesAggregator())
+    assert DataIssuesManager(solana_inquirer.database).list_issues() == []
+    processing_required, balances_by_asset = HistoricalBalancesManager(
+        solana_inquirer.database,
+    ).get_balances(
+        filter_query=HistoricalBalancesFilterQuery.make(timestamp=Timestamp(1797416800)),
+    )
+    assert processing_required is False
+    assert isinstance(balances_by_asset, dict)
+    # 5 - 2.001954911 (exact on-chain SOL balance delta)
+    assert balances_by_asset[A_SOL] == FVal('2.998045089')
+    assert balances_by_asset.get(A_WSOL, FVal('0')) == FVal('0')
+    assert balances_by_asset[achi_asset] == achi_amount
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('solana_accounts', [['B14hA9c1AT89q9467mQw95mCWMjWBx7a849CSb9WEh6J']])
+def test_wsol_create_account_with_seed_init_without_sync_native(
+        solana_inquirer: SolanaInquirer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """An undecoded Raydium CPMM swap that funds a temporary WSOL account via
+    CreateAccountWithSeed + InitializeAccount (without SyncNative), spends the full WSOL
+    amount via TransferChecked, and closes it back to the owner synthesizes the SOL -> WSOL
+    wrap pair strictly before the WSOL spend with zero unwrap and exact on-chain SOL delta.
+    """
+    signature = deserialize_tx_signature('2NtNqLPZxTenxg1ibwhN1xB8C5S1wyQ5wP934Wm4bhkhChDkF2pj4RrdAvQqieBRwgT5vHyjBcj1uatPqBpzfkW9')  # noqa: E501
+    events = get_decoded_events_of_solana_tx(solana_inquirer=solana_inquirer, signature=signature)
+    user = solana_accounts[0]
+    wsol_ata = SolanaAddress('3fe6jZ7rXiNcu5qicSg4kcrQLrtgQ23DDjZTBpHDKTar')
+    timestamp = TimestampMS(1797416734000)
+    fcod_asset = Asset('solana/token:9NiHcbT8EohKJid1RdU3232tATmM1CvYemTeCP5iwro')
+    pool_authority = SolanaAddress('GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL')
+    assert events == [
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=0,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_SOL,
+            amount=FVal('0.00000875'),
+            location_label=user,
+            counterparty=CPT_GAS,
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=1,
+            timestamp=timestamp,
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            asset=A_SOL,
+            amount=(wrap_amount := FVal('0.005')),
+            location_label=user,
+            address=wsol_ata,
+            notes=f'Wrap {wrap_amount} SOL into WSOL',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=2,
+            timestamp=timestamp,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            asset=A_WSOL,
+            amount=wrap_amount,
+            location_label=user,
+            address=wsol_ata,
+            notes=f'Receive {wrap_amount} WSOL from wrapping SOL',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=3,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_WSOL,
+            amount=wrap_amount,
+            location_label=user,
+            address=pool_authority,
+            notes=f'Send {wrap_amount} WSOL to {pool_authority}',
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=4,
+            timestamp=timestamp,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=fcod_asset,
+            amount=(fcod_amount := FVal('2894.859278')),
+            location_label=user,
+            address=pool_authority,
+            notes=f'Receive {fcod_amount} FCOD from {pool_authority}',
+        ),
+    ]
+
+    with solana_inquirer.database.user_write() as write_cursor:
+        DBHistoryEvents(solana_inquirer.database).add_history_events(
+            write_cursor=write_cursor,
+            history=[
+                SolanaEvent(
+                    tx_ref=deserialize_tx_signature(bytes([2] * 64)),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1797416000000),
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_SOL,
+                    amount=FVal('1'),
+                    location_label=user,
+                ),
+            ],
+        )
+    process_historical_balances(solana_inquirer.database, MessagesAggregator())
+    assert DataIssuesManager(solana_inquirer.database).list_issues() == []
+    processing_required, balances_by_asset = HistoricalBalancesManager(
+        solana_inquirer.database,
+    ).get_balances(
+        filter_query=HistoricalBalancesFilterQuery.make(timestamp=Timestamp(1797416800)),
+    )
+    assert processing_required is False
+    assert isinstance(balances_by_asset, dict)
+    # 1 - 0.00500875 (exact on-chain SOL balance delta)
+    assert balances_by_asset[A_SOL] == FVal('0.99499125')
+    assert balances_by_asset.get(A_WSOL, FVal('0')) == FVal('0')
+    assert balances_by_asset[fcod_asset] == fcod_amount
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('solana_accounts', [['399WCXP1i2V2VM5DvCz1U5jN8jE4U8cuor9W7h8ri3Wu']])
+def test_wsol_pre_funded_init3_okx_swap_no_duplicate_wrap(
+        solana_inquirer: SolanaInquirer,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """A real OKX swap that pre-funds a temporary WSOL account with Transfer + inner
+    InitializeAccount3 (without SyncNative) + CloseAccount is collapsed into native SOL by
+    OkxDecoder, so _reconcile_wsol_wrapping must not emit duplicate wrap or unwrap legs.
+    """
+    signature = deserialize_tx_signature('3JjSVqPqP5RLwnZaNsZzGkrcrRJGuBRuL58PTaEc6h2JRif7rmduimBVfuBbQVoZc1KuTexVpySXKCM25GXeZbGJ')  # noqa: E501
+    events = get_decoded_events_of_solana_tx(solana_inquirer=solana_inquirer, signature=signature)
+    user = solana_accounts[0]
+    timestamp = TimestampMS(1794413273000)
+    okx_authority = SolanaAddress('ARu4n5mFdZogZAravu7CcizaojWnS6oqka37gdLT5SZn')
+    assert events == [
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=0,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_SOL,
+            amount=FVal('0.000264218'),
+            location_label=user,
+            counterparty=CPT_GAS,
+        ),
+        SolanaEvent(
+            tx_ref=signature,
+            sequence_index=3,
+            timestamp=timestamp,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=A_SOL,
+            amount=(tip_amount := FVal('0.000015')),
+            location_label=user,
+            address=(tip_addr := SolanaAddress('6HRgJMRmjaj2svP9GpRbUU5TPzLAHnBW3sHgYVbirWYE')),
+            notes=f'Send {tip_amount} SOL to {tip_addr}',
+        ),
+        SolanaSwapEvent(
+            tx_ref=signature,
+            sequence_index=4,
+            timestamp=timestamp,
+            event_subtype=HistoryEventSubType.SPEND,
+            asset=A_SOL,
+            amount=(spend_amount := FVal('1.983')),
+            location_label=user,
+            notes=f'Swap {spend_amount} SOL in OKX',
+            counterparty=CPT_OKX,
+            address=okx_authority,
+        ),
+        SolanaSwapEvent(
+            tx_ref=signature,
+            sequence_index=5,
+            timestamp=timestamp,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            asset=Asset('solana/token:HGHJCdysTaaYDJKwwQ3UmcodCw9xjpfFDvcShVVBpump'),
+            amount=(receive_amount := FVal('9955198.065225')),
+            location_label=user,
+            notes=f'Receive {receive_amount} sexcoin as the result of a swap in OKX',
+            counterparty=CPT_OKX,
+            address=okx_authority,
+        ),
+        SolanaSwapEvent(
+            tx_ref=signature,
+            sequence_index=6,
+            timestamp=timestamp,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_SOL,
+            amount=(fee_amount := FVal('0.017')),
+            location_label=user,
+            notes=f'Spend {fee_amount} SOL as OKX swap fee',
+            counterparty=CPT_OKX,
+            address=okx_authority,
+        ),
+    ]

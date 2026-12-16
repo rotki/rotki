@@ -116,8 +116,14 @@ HANDLERS: dict[type, Callable[[Any], Any]] = {
         'usd_value': str(entry.usd_value),
     },
 }
-HANDLERS.update(dict.fromkeys((list, tuple), lambda x: [_process_entry(z) for z in x]))
-HANDLERS.update(dict.fromkeys((
+
+
+def _register_handlers(types: tuple[type, ...], handler: Callable[[Any], Any]) -> None:
+    HANDLERS.update(dict.fromkeys(types, handler))
+
+
+_register_handlers((list, tuple), lambda x: [_process_entry(z) for z in x])
+_register_handlers((
     FVal,
     KrakenAccountType,
     VaultEventType,
@@ -131,8 +137,8 @@ HANDLERS.update(dict.fromkeys((
     AccountingEventType,
     Version,
     WSMessageType,
-), str))
-HANDLERS.update(dict.fromkeys((
+), str)
+_register_handlers((
     AddressbookEntry,
     AddressbookEntryWithSource,
     AssetBalance,
@@ -151,9 +157,9 @@ HANDLERS.update(dict.fromkeys((
     CalendarEntry,
     ReminderEntry,
     CounterpartyDetails,
-), lambda x: x.serialize()))
-HANDLERS.update(dict.fromkeys((dict, defaultdict, AttributeDict), _process_dict))
-HANDLERS.update(dict.fromkeys((
+), lambda x: x.serialize())
+_register_handlers((dict, defaultdict, AttributeDict), _process_dict)
+_register_handlers((
     MakerdaoVault,
     Balance,
     CompoundBalance,
@@ -164,15 +170,15 @@ HANDLERS.update(dict.fromkeys((
     DillBalance,
     NFTResult,
     WeightedNode,
-), lambda x: _process_dict(x.serialize())))
-HANDLERS.update(dict.fromkeys((
+), lambda x: _process_dict(x.serialize()))
+_register_handlers((
     VersionCheckResult,
     DSRCurrentBalances,
     VaultEvent,
     DefiBalance,
     DefiProtocolBalances,
     BlockchainAccountData,
-), lambda x: _process_dict(x._asdict())))
+), lambda x: _process_dict(x._asdict()))
 # already JSON-ready: return as-is and skip the (expensive) recursive re-walk
 HANDLERS[PreSerializedList] = lambda x: x
 HANDLERS[PreSerializedDict] = lambda x: x
