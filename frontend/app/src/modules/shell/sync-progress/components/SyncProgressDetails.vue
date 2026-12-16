@@ -21,8 +21,10 @@ const {
   completedChains,
   completedLocations,
   decoding,
+  hasCancelledChains,
   hasCancelledDecoding,
   hasCancelledProtocolCache,
+  hasFailedChains,
   hasWarnings,
   locations,
   protocolCache,
@@ -46,6 +48,10 @@ const decodingComplete = computed<boolean>(() => get(decodingCompleted) === get(
 const protocolCacheCompleted = computed<number>(() => get(protocolCache).filter(p => p.processed >= p.total || p.cancelled).length);
 const protocolCacheTotal = computed<number>(() => get(protocolCache).length);
 const protocolCacheComplete = computed<boolean>(() => get(protocolCacheCompleted) === get(protocolCacheTotal) && get(protocolCacheTotal) > 0);
+
+const chainsCompleteColor = computed<string>(() =>
+  get(hasCancelledChains) || get(hasFailedChains) ? 'text-rui-warning' : 'text-rui-success',
+);
 
 const decodingCompleteColor = computed<string>(() =>
   get(hasCancelledDecoding) ? 'text-rui-warning' : 'text-rui-success',
@@ -77,14 +83,14 @@ const protocolCacheCountColor = computed<string>(() =>
         </span>
         <span
           class="text-xs tabular-nums"
-          :class="chainsComplete ? 'text-rui-success' : 'text-rui-text-disabled'"
+          :class="chainsComplete ? chainsCompleteColor : 'text-rui-text-disabled'"
         >
           {{ completedChains }}/{{ totalChains }}
         </span>
         <RuiIcon
           v-if="chainsComplete"
           name="lu-check"
-          class="text-rui-success"
+          :class="chainsCompleteColor"
           size="12"
         />
       </div>

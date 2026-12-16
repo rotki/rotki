@@ -18,6 +18,7 @@ const {
   mockHasCancelled,
   mockHasCancelledDecoding,
   mockHasCancelledProtocolCache,
+  mockHasFailedChains,
   mockHasWarnings,
   mockOverallProgress,
   mockPhase,
@@ -33,6 +34,7 @@ const {
     mockHasCancelled: ref<boolean>(false),
     mockHasCancelledDecoding: ref<boolean>(false),
     mockHasCancelledProtocolCache: ref<boolean>(false),
+    mockHasFailedChains: ref<boolean>(false),
     mockHasWarnings: ref<boolean>(false),
     mockOverallProgress: ref<number>(0),
     mockPhase: ref<SyncPhase>('idle'),
@@ -50,6 +52,7 @@ vi.mock('../use-sync-progress', () => ({
     hasCancelled: mockHasCancelled,
     hasCancelledDecoding: mockHasCancelledDecoding,
     hasCancelledProtocolCache: mockHasCancelledProtocolCache,
+    hasFailedChains: mockHasFailedChains,
     hasWarnings: mockHasWarnings,
     overallProgress: mockOverallProgress,
     phase: mockPhase,
@@ -100,6 +103,7 @@ describe('modules/sync-progress/components/SyncProgressHeader', () => {
     set(mockHasCancelled, false);
     set(mockHasCancelledDecoding, false);
     set(mockHasCancelledProtocolCache, false);
+    set(mockHasFailedChains, false);
     set(mockHasWarnings, false);
   }
 
@@ -228,6 +232,17 @@ describe('modules/sync-progress/components/SyncProgressHeader', () => {
 
       expect(wrapper.text()).toContain('1/3');
       expect(wrapper.text()).toContain('sync_progress.chains_label');
+    });
+
+    it('should not show the chain counts as successful when a chain failed', () => {
+      set(mockPhase, SyncPhase.COMPLETE);
+      set(mockTotalChains, 6);
+      set(mockCompletedChains, 6);
+      set(mockHasFailedChains, true);
+      wrapper = createWrapper();
+
+      const warnings = wrapper.findAll('.text-rui-warning');
+      expect(warnings.some(item => item.text().includes('6/6'))).toBe(true);
     });
 
     it('should not show chain counts when there are no chains', () => {
