@@ -45,7 +45,7 @@ from rotkehlchen.tasks.calendar import (
 )
 from rotkehlchen.tests.unit.test_ethereum_airdrops import prepare_airdrop_mock_response
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
-from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.ethereum import add_evm_nft, get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
     ChainID,
@@ -163,6 +163,11 @@ def test_ens_expiry_calendar_reminders(
 ) -> None:
     """Test that ENS reminders are created at the expiry time of ENS registrations and renewals."""
     ens_tx_hashes, latest_expiry_of_ens, counterparty = ens_data
+    add_evm_nft(  # karapetsas.eth is also an ERC1155 token since it is wrapped
+        database=database,
+        identifier=f'eip155:1/erc1155:0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401/{0x90c415bc9855c09ff21fab6f42d3d2d67a45f5dc8dfd1d6c7e991ee9243db6e3}',
+        name='NameWrapper',
+    )
     calendar_db = DBCalendar(database)
     all_calendar_entries = calendar_db.query_calendar_entry(CalendarFilterQuery.make())
     assert all_calendar_entries['entries_total'] == 0

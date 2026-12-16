@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`4911` Transfers of ERC1155 tokens are now decoded in transaction history, with one event per token. Transactions that rotki already has are decoded again after the upgrade. A token that a contract sends to more than 50 wallets in a transaction you did not send is marked as spam and ignored, unless you have used that contract before. You can undo this from the ignored assets. Polymarket positions are not decoded yet.
 * :feature:`11789` With scramble or a privacy mode on, the amounts and values in the edit forms of manual balances, history events and snapshots are now blurred until you focus the field. Prices stay visible.
 * :bug:`-` Withdrawals from Balancer and Beets gauges made through the Balancer relayer, as its website does, are now decoded as withdrawals. Before, the returned pool tokens were seen as a plain receive and could count as income. Redecode the affected transactions to correct them.
 * :feature:`-` You can now add ERC1155 tokens in the asset manager, by their contract address and collectible ID. Their balances are not queried yet.

@@ -4,6 +4,7 @@ import time
 from typing import TYPE_CHECKING, Any, overload
 from unittest.mock import patch
 
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.arbitrum_one.decoding.decoder import ArbitrumOneTransactionDecoder
 from rotkehlchen.chain.arbitrum_one.transactions import ArbitrumOneTransactions
 from rotkehlchen.chain.base.decoding.decoder import BaseTransactionDecoder
@@ -49,6 +50,7 @@ from rotkehlchen.types import (
     EVMTxHash,
     SupportedBlockchain,
     Timestamp,
+    TokenKind,
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.hexbytes import hexstring_to_bytes
@@ -56,6 +58,7 @@ from rotkehlchen.utils.hexbytes import hexstring_to_bytes
 if TYPE_CHECKING:
     from eth_typing import ChecksumAddress
 
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.chain.arbitrum_one.node_inquirer import ArbitrumOneInquirer
     from rotkehlchen.chain.base.node_inquirer import BaseInquirer
     from rotkehlchen.chain.binance_sc.node_inquirer import BinanceSCInquirer
@@ -519,3 +522,19 @@ def get_decoded_events_of_transaction(
 
     assert process_swaps_mock.call_count >= expected_call_count, 'Encountered unprocessed swaps. Check that all decoders set the process_swaps flag properly.'  # noqa: E501
     return result, decoder
+
+
+def add_evm_nft(database: DBHandler, identifier: str, name: str) -> Asset:
+    """Add the ERC721 or ERC1155 token, so that decoding it does not query its contract"""
+    chain, contract, collectible_id = identifier.split('/')
+    token_kind, address = contract.split(':')
+    return get_or_create_evm_token(
+        userdb=database,
+        evm_address=string_to_evm_address(address),
+        chain_id=ChainID(int(chain.removeprefix('eip155:'))),
+        token_kind=TokenKind.ERC721 if token_kind == 'erc721' else TokenKind.ERC1155,
+        collectible_id=collectible_id,
+        name=name,
+        symbol='',
+        decimals=0,
+    )

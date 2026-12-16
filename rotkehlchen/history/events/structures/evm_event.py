@@ -18,6 +18,7 @@ from rotkehlchen.history.events.structures.auto_notes import (
     TOKEN_TRANSFER_IN_TEMPLATE,
     TOKEN_TRANSFER_OUT_TEMPLATE,
     TRANSFER_VERBS,
+    is_evm_nft_identifier,
     is_plain_transfer,
 )
 from rotkehlchen.history.events.structures.base import (
@@ -148,7 +149,7 @@ class EvmEvent(OnchainEvent[EVMTxHash, ChecksumEvmAddress]):  # hash in supercla
                     preposition='to' if self.event_type in OUTGOING_TRANSFER_TYPES else 'from',
                     **fields,
                 )
-            if '/erc721:' not in self.asset.identifier:
+            if not is_evm_nft_identifier(self.asset.identifier):
                 template = TOKEN_TRANSFER_OUT_TEMPLATE if self.event_type in OUTGOING_TRANSFER_TYPES else TOKEN_TRANSFER_IN_TEMPLATE  # noqa: E501
                 return template.format(location_label=self.location_label, **fields)
 

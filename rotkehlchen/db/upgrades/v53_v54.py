@@ -672,6 +672,75 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
             'AND M.value IN (1, 3)))',  # customized, matched
         )
 
+    @progress_step(description='Mark transactions with ERC1155 transfers to be decoded again.')
+    def _reset_erc1155_transactions(write_cursor: DBCursor) -> None:
+        """ERC1155 transfers are decoded since this version. The logs of the transactions are
+        already saved, so the ones with a transfer from or to a tracked address only need to be
+        decoded again. Their events are deleted since their sequence indexes may change.
+        Contracts of market positions are left out, since their transfers are not decoded.
+
+        The decoder ignores the transactions that have no events. The ones that are reset may
+        have events now, so they are no longer ignored.
+
+        Transactions with customized or matched events stay marked as decoded, same as
+        when redecoding a chain.
+        """
+        if len(addresses := {
+            bytes(12) + bytes.fromhex(row[0][2:]) for row in write_cursor.execute(
+                "SELECT DISTINCT account FROM blockchain_accounts WHERE account LIKE '0x%' "
+                'AND length(account)=42',
+            )
+        }) == 0:
+            return
+
+        transactions = {row[:3] for row in write_cursor.execute(
+            'SELECT E.identifier, E.chain_id, E.tx_hash, P.topic FROM evmtx_receipt_log_topics T '
+            'INNER JOIN evmtx_receipt_log_topics P ON P.log=T.log AND P.topic_index IN (2, 3) '
+            'INNER JOIN evmtx_receipt_logs L ON L.identifier=T.log '
+            'INNER JOIN evm_transactions E ON E.identifier=L.tx_id '
+            'WHERE T.topic_index=0 AND T.topic IN (?, ?) AND L.address NOT IN (?, ?, ?, ?)',
+            (  # keccak of TransferSingle and TransferBatch, and then the position contracts
+                b'\xc3\xd5\x81h\xc5\xaes\x97s\x1d\x06=[\xbf=exTBsC\xf4\xc0\x83$\x0fz\xac\xaa-\x0fb',
+                b'J9\xdc\x06\xd4\xc0\xdb\xc6Kp\xaf\x90\xfdi\x8a#:Q\x8a\xa5\xd0~Y]\x98;\x8c\x05&\xc8\xf7\xfb',
+                '0xC59b0e4De5F1248C1140964E0fF287B192407E0C',  # ethereum
+                '0xCeAfDD6bc0bEF976fdCd1112955828E00543c0Ce',  # gnosis
+                '0x4D97DCd97eC945f40cF65F87097ACe5EA0476045',  # polygon
+                '0x006F54F7f9A22e0000CC2AB60031000000ae9fEF',  # polygon
+            ),
+        ) if row[3] in addresses}
+        tx_groups = []
+        for tx_id, chain_id, tx_hash in transactions:
+            group_identifier = f'{chain_id}0x{tx_hash.hex()}'
+            if write_cursor.execute(
+                'SELECT EXISTS(SELECT 1 FROM history_events H '
+                'INNER JOIN history_events_mappings M ON M.parent_identifier=H.identifier '
+                "WHERE H.group_identifier=? AND M.name='state' AND M.value IN (1, 3))",  # customized, matched  # noqa: E501
+                (group_identifier,),
+            ).fetchone()[0] == 0:
+                tx_groups.append((tx_id, group_identifier))
+
+        write_cursor.executemany(  # if there are events then it was the user who ignored them
+            'DELETE FROM ignored_actions WHERE identifier=? AND NOT EXISTS('
+            'SELECT 1 FROM history_events WHERE group_identifier=ignored_actions.identifier)',
+            [(group_identifier,) for _, group_identifier in tx_groups],
+        )
+        write_cursor.executemany(
+            'DELETE FROM history_events WHERE group_identifier=?',
+            [(group_identifier,) for _, group_identifier in tx_groups],
+        )
+        write_cursor.executemany(
+            'DELETE FROM evm_tx_mappings WHERE tx_id=? AND value=0',  # 0 is TX_DECODED
+            [(tx_id,) for tx_id, _ in tx_groups],
+        )
+
+    @progress_step(description='Add an index for the contracts of transaction logs.')
+    def _add_receipt_logs_address_index(write_cursor: DBCursor) -> None:
+        """Used to check if the user has used a contract, when it sends them an ERC1155 token"""
+        write_cursor.execute(
+            'CREATE INDEX IF NOT EXISTS idx_evmtx_receipt_logs_address '
+            'ON evmtx_receipt_logs(address, tx_id)',
+        )
+
     @progress_step(description='Store the address type of bitcoin xpubs.')
     def _add_xpub_type(write_cursor: DBCursor) -> None:
         """Taproot xpubs share the xpub prefix with legacy ones, so the type chosen when

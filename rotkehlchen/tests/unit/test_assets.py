@@ -886,6 +886,37 @@ def test_spam_detection_respects_whitelist(globaldb: GlobalDBHandler, database: 
     ) is False
 
 
+def test_spam_detection_of_erc1155_in_chain_without_transactions(
+        globaldb: GlobalDBHandler,
+        database: DBHandler,
+) -> None:
+    """Users can add ERC1155 tokens of chains that rotki has no transactions for. Their contracts
+    can't have been used, and must not stop the detection."""
+    contracts = [make_evm_address(), make_evm_address()]
+    tokens = [EvmToken.initialize(
+        address=contract,
+        name='Guild.xyz Pins',
+        symbol='PIN',
+        chain_id=ChainID.FANTOM,
+        token_kind=TokenKind.ERC1155,
+        collectible_id=token_id,
+    ) for contract, token_id in ((contracts[0], '1'), (contracts[1], '1'), (contracts[1], '2'))]
+    for token in tokens:
+        globaldb.add_asset(token)
+
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.SPAM_ASSET_FALSE_POSITIVE,),
+            values=(tokens[1].identifier,),
+        )
+
+    autodetect_spam_assets_in_db(database)
+    assert [Asset(x.identifier).resolve_to_evm_token().protocol for x in tokens] == [
+        SPAM_PROTOCOL, None, None,  # a token of the second contract is marked as not being spam
+    ]
+
+
 def test_autodetect_spam_assets_deletes_data_issues_and_notifies(
         globaldb: GlobalDBHandler,
         database: DBHandler,

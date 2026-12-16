@@ -849,6 +849,21 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             ],
         )
 
+    def user_sent_transaction_with_logs_of(
+            self,
+            cursor: DBCursor,
+            address: ChecksumEvmAddress,
+            chain_id: SUPPORTED_CHAIN_IDS,
+    ) -> bool:
+        """Check if any tracked account sent a transaction in which the contract emitted a log"""
+        return cursor.execute(
+            'SELECT EXISTS(SELECT 1 FROM evm_transactions AS T '
+            'INNER JOIN blockchain_accounts AS A ON A.account=T.from_address AND A.blockchain=? '
+            'INNER JOIN evmtx_receipt_logs AS L '
+            'ON L.tx_id=T.identifier WHERE T.chain_id=? AND L.address=?)',
+            (chain_id.to_blockchain().value, chain_id.serialize_for_db(), address),
+        ).fetchone()[0] == 1
+
     def count_evm_transactions(self, chain_id: SUPPORTED_CHAIN_IDS) -> int:
         """Counts the number of unique evm transactions in the requested chain"""
         query, bindings = EvmTransactionsFilterQuery.make(

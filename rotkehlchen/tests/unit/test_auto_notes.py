@@ -36,6 +36,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
     LOCATION_KRAKEN,
 )
+from rotkehlchen.tests.utils.ethereum import add_evm_nft
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash, make_solana_signature
 from rotkehlchen.types import ChecksumEvmAddress, SolanaAddress, TimestampMS
 
@@ -205,6 +206,26 @@ def test_notes_equal_to_auto_notes_are_not_stored(database: DBHandler) -> None:
     assert events[2].notes_or_auto() == 'My expensive transaction'
     assert events[0].notes_or_auto() == f'Send 0.5 ETH to {OTHER}'
     assert _sql_notes(database) == {1: f'Send 0.5 to {OTHER}', 2: extended.notes, 3: 'My expensive transaction'}  # noqa: E501
+
+
+@pytest.mark.parametrize('kind', ['erc721', 'erc1155'])
+def test_nft_transfers_have_no_auto_notes(database: DBHandler, kind: str) -> None:
+    """The notes of NFT transfers have the token id, so they are stored instead of generated"""
+    event = _evm(
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=add_evm_nft(
+            database=database,
+            identifier=f'eip155:1/{kind}:0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D/1',
+            name='An NFT',
+        ),
+        amount=FVal(1),
+        address=OTHER,
+    )
+    assert event.auto_notes() is None
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_event(write_cursor, event)
+    assert _sql_notes(database) == {1: None}
 
 
 def test_unknown_asset_keeps_notes() -> None:
