@@ -5007,7 +5007,7 @@ class RestAPI:
         except RemoteError as e:
             return FailResult(
                 f'Failed to query historical balance for {asset.identifier} at block {block_number}. '  # noqa: E501
-                f'The token may not have been deployed at this block or may not be ERC20 compatible. {e!s}',  # noqa: E501
+                f'The token may not have been deployed at this block or may not support balance queries. {e!s}',  # noqa: E501
                 HTTPStatus.CONFLICT,
                 e.cause,
             )

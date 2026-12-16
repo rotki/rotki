@@ -7,13 +7,14 @@ from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.assets.asset import Asset, Nft
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.balances import BlockchainBalancesUpdate
-from rotkehlchen.chain.evm.tokens import ERC721OwnershipResult
+from rotkehlchen.chain.evm.tokens import ERC721OwnershipResult, ERC1155BalancesResult
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH, A_USD, A_USDC
 from rotkehlchen.db.filtering import NFTFilterQuery
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.fval import FVal
+from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.tests.utils.constants import DEFAULT_TESTS_MAIN_CURRENCY
 from rotkehlchen.types import ChainID, ChecksumEvmAddress, Price, SupportedBlockchain, TokenKind
 
@@ -444,17 +445,26 @@ def test_disabled_nft_module_keeps_nft_in_balances(
     assert Asset(nft_id) not in assets
 
 
-@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize(('held_by_owner', 'held_by_other'), [
+    (True, True),
+    (True, False),
+    (False, True),
+])
 def test_nft_balance_updates_only_its_own_token(
         rotkehlchen_api_server: APIServer,
         ethereum_accounts: list[ChecksumEvmAddress],
+        held_by_owner: bool,
+        held_by_other: bool,
 ) -> None:
     """Regression test for https://github.com/rotki/rotki/issues/13295
 
     When the balance query adds the NFT module's NFTs, an NFT that is also in the chain
     balances as an ERC721 token should update the value of its own token and not of another
-    token of the same collection. An ERC1155 NFT has no ERC721 token and is added as is.
+    token of the same collection. An ERC1155 NFT is added as is. It replaces the units of its
+    token that its owner has in the chain balances, if they were queried before the module knew
+    of it, and leaves the ones of other accounts.
     """
     rotki = rotkehlchen_api_server.rest_api.rotkehlchen
     penguins = string_to_evm_address('0x524cAB2ec69124574082676e6F654a18df49A048')
@@ -483,6 +493,17 @@ def test_nft_balance_updates_only_its_own_token(
     # the balance query buckets chain balances per chain, from the per-account balances
     (account := rotki.chains_aggregator.balances.eth[ethereum_accounts[0]]).assets[other_token][DEFAULT_BALANCE_LABEL] = Balance(amount=ONE, value=FVal(5))  # noqa: E501
     account.assets[nft_token][DEFAULT_BALANCE_LABEL] = Balance(amount=ONE, value=ZERO)
+    erc1155_token = get_or_create_evm_token(
+        userdb=rotki.data.db,
+        evm_address=OPENSEA_STOREFRONT,
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC1155,
+        collectible_id='1',
+    )
+    if held_by_owner:
+        account.assets[erc1155_token][DEFAULT_BALANCE_LABEL] = Balance(amount=FVal(2), value=FVal(8))  # noqa: E501
+    if held_by_other:
+        rotki.chains_aggregator.balances.eth[ethereum_accounts[1]].assets[erc1155_token][DEFAULT_BALANCE_LABEL] = Balance(amount=FVal(5), value=FVal(20))  # noqa: E501
     with patch.object(
         rotki.chains_aggregator,
         'query_balances',
@@ -502,13 +523,126 @@ def test_nft_balance_updates_only_its_own_token(
     assert assets[other_token]['value'] == FVal(5)
     assert Asset(nft_id) not in assets
     assert assets[Asset(erc1155_nft_id)]['value'] == nft_prices[erc1155_nft_id]
+    if held_by_other:
+        assert assets[erc1155_token]['amount'] == FVal(5)
+        assert assets[erc1155_token]['value'] == FVal(20)
+    else:
+        assert erc1155_token not in assets
 
 
-def test_nft_to_erc721_identifier() -> None:
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize(('module_active', 'nft_price', 'is_queried'), [
+    (True, '3', False),
+    (True, '0', True),
+    (False, '3', True),
+])
+def test_erc1155_is_not_counted_twice(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        module_active: bool,
+        nft_price: str,
+        is_queried: bool,
+) -> None:
+    """While the NFT module is active, the balance of an ERC1155 token that it reports with a
+    price for the address is not queried. Other token ids of the contract are."""
+    db, address = blockchain.database, ethereum_accounts[0]
+    reported, not_reported = tokens = [get_or_create_evm_token(
+        userdb=db,
+        evm_address=OPENSEA_STOREFRONT,
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC1155,
+        collectible_id=collectible_id,
+        name='OpenSea',
+        symbol='OPENSTORE',
+        decimals=0,
+    ) for collectible_id in ('1', '2')]
+    with db.user_write() as write_cursor:
+        db.save_tokens_for_address(
+            write_cursor=write_cursor,
+            address=address,
+            blockchain=SupportedBlockchain.ETHEREUM,
+            tokens=tokens,
+        )
+        _add_nft_module_entry(
+            write_cursor=write_cursor,
+            nft_id=f'_nft_{OPENSEA_STOREFRONT}_1_{address}',
+            owner_address=address,
+            usd_price=nft_price,
+        )
+        if not module_active:
+            db.set_settings(write_cursor, ModifiableDBSettings(active_modules=[]))
+
+    with patch(
+        'rotkehlchen.chain.evm.tokens.query_erc1155_balances',
+        return_value=ERC1155BalancesResult(balances={}, unknown=set()),
+    ) as query_mock:
+        blockchain.ethereum.tokens.query_tokens_for_addresses(addresses=[address])
+
+    assert set(query_mock.call_args.kwargs['candidates']) == {
+        (address, token) for token in ([reported, not_reported] if is_queried else [not_reported])
+    }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('prices', [('3', '10'), ('10', '3'), ('0', '3')])
+def test_erc1155_manual_price_of_several_owners(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        prices: tuple[str, str],
+) -> None:
+    """The NFT module can have a manual price of an ERC1155 token for each owner. The lowest one is
+    used once the module is disabled, whatever the order and the queried accounts are."""
+    db = blockchain.database
+    token = get_or_create_evm_token(
+        userdb=db,
+        evm_address=OPENSEA_STOREFRONT,
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC1155,
+        collectible_id='1',
+    )
+    with db.user_write() as write_cursor:
+        for address, price in zip(ethereum_accounts, prices, strict=True):
+            db.save_tokens_for_address(
+                write_cursor=write_cursor,
+                address=address,
+                blockchain=SupportedBlockchain.ETHEREUM,
+                tokens=[token],
+            )
+            _add_nft_module_entry(
+                write_cursor=write_cursor,
+                nft_id=f'_nft_{OPENSEA_STOREFRONT}_1_{address}',
+                owner_address=address,
+                usd_price=price,
+            )
+        write_cursor.execute('UPDATE nfts SET manual_price=1')
+        db.set_settings(write_cursor, ModifiableDBSettings(active_modules=[]))
+
+    for addresses in (ethereum_accounts, ethereum_accounts[:1], ethereum_accounts[1:]):
+        with (
+            patch(
+                'rotkehlchen.chain.evm.tokens.query_erc1155_balances',
+                return_value=ERC1155BalancesResult(
+                    balances={(address, token): ONE for address in addresses},
+                    unknown=set(),
+                ),
+            ),
+            patch.object(Inquirer, 'find_holding_prices', return_value={}),
+            patch.object(Inquirer, 'find_main_currency_prices', return_value={A_USD: ONE}),
+        ):
+            _, token_prices = blockchain.ethereum.tokens.query_tokens_for_addresses(addresses)
+
+        assert token_prices[token] == FVal(3)
+
+
+def test_nft_to_token_identifier() -> None:
     """An ERC721 NFT maps to its ERC721 token. An ERC1155 NFT, whose identifier also has
-    the owner address, has no ERC721 token."""
+    the owner address, maps to its ERC1155 token, which is the same for all owners."""
     penguins = string_to_evm_address('0x524cAB2ec69124574082676e6F654a18df49A048')
-    assert Nft(f'_nft_{penguins}_7535').to_erc721_identifier() == (
+    assert Nft(f'_nft_{penguins}_7535').to_token_identifier() == (
         f'eip155:1/erc721:{penguins}/7535'
     )
-    assert Nft(f'_nft_{OPENSEA_STOREFRONT}_1_{TEST_ACC1}').to_erc721_identifier() is None
+    assert Nft(f'_nft_{OPENSEA_STOREFRONT}_1_{TEST_ACC1}').to_token_identifier() == (
+        f'eip155:1/erc1155:{OPENSEA_STOREFRONT}/1'
+    )
+    assert Nft(f'_nft_{penguins}').to_token_identifier() is None

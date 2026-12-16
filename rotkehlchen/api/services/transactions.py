@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.result import ApiResult, FailResult, OkResult
-from rotkehlchen.assets.utils import token_normalized_value
 from rotkehlchen.chain.evm.constants import GENESIS_HASH
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import NodeName, string_to_evm_address
@@ -1150,15 +1149,7 @@ class TransactionsService:
             if asset == node_inquirer.native_token:
                 balance = node_inquirer.get_multi_balance([address])[address]
             elif (token := asset.resolve_to_evm_token()).chain_id == evm_chain:
-                balance = token_normalized_value(
-                    token_amount=node_inquirer.call_contract(
-                        contract_address=token.evm_address,
-                        abi=node_inquirer.contracts.erc20_abi,
-                        method_name='balanceOf',
-                        arguments=[address],
-                    ),
-                    token=token,
-                )
+                balance = node_inquirer.query_token_balance(address=address, token=token)
             else:
                 return FailResult(
                     'Token exists on different chain than requested',

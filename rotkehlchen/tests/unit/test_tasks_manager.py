@@ -1733,7 +1733,7 @@ def test_maybe_detect_new_tokens_filters_events(
             (detected_token, last_save_ts + 60),  # after the last save -> detected
             (ignored_token, last_save_ts + 60),  # ignored asset -> skipped
             (old_token, last_save_ts - 3600),  # before the last save -> skipped
-            (erc1155_token, last_save_ts + 60),  # its balance isn't queried -> skipped
+            (erc1155_token, last_save_ts + 60),  # needs a check in the chain -> skipped
         )])
 
     maybe_detect_new_tokens(database)
@@ -1773,13 +1773,6 @@ def test_detect_tokens_from_decoded_events(
         symbol=name,
         decimals=18,
     ) for name in ('PROTO', 'SENT', 'SPAM'))
-    erc1155_token = get_or_create_evm_token(
-        userdb=database,
-        evm_address=make_evm_address(),
-        chain_id=ChainID.ARBITRUM_ONE,
-        token_kind=TokenKind.ERC1155,
-        collectible_id='7',
-    )
     with database.user_write() as write_cursor:  # snapshot newer than all the events
         database.add_multiple_location_data(write_cursor=write_cursor, location_data=[
             LocationData(time=ts_now(), location=LOCATION_TOTAL, usd_value='1'),
@@ -1821,7 +1814,6 @@ def test_detect_tokens_from_decoded_events(
         (protocol_token, 'uniswap-v4', make_evm_tx_hash()),  # duplicated events are deduplicated
         (user_sent_token, None, user_sent_tx),  # no counterparty but sent by the user -> cached
         (spam_token, None, make_evm_tx_hash()),  # no counterparty, sent by others -> skipped
-        (erc1155_token, 'uniswap-v4', make_evm_tx_hash()),  # its balance isn't queried -> skipped
     ))]
     detect_tokens_from_decoded_events(
         database=database,
@@ -1855,6 +1847,56 @@ def test_detect_tokens_from_decoded_events(
     assert multicall_mock.call_count == 1
     assert len(multicall_mock.call_args.kwargs['calls']) == 1
     assert_cached_tokens()
+
+
+@pytest.mark.parametrize('number_of_arbitrum_one_accounts', [1])
+def test_detect_erc1155_from_decoded_events(
+        database: DBHandler,
+        arbitrum_one_inquirer: ArbitrumOneInquirer,
+        arbitrum_one_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """An erc1155 token of a decoded event is cached only if the account still has some of it.
+    A failed check does not cache it, and it can be checked again later."""
+    held, sold, reverting = tokens = [get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ARBITRUM_ONE,
+        token_kind=TokenKind.ERC1155,
+        collectible_id=collectible_id,
+    ) for collectible_id in ('1', '2', '3')]
+    events = [EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=TimestampMS(1700000000000),
+        location=LOCATION_ARBITRUM_ONE,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=token,
+        amount=ONE,
+        location_label=(address := arbitrum_one_accounts[0]),
+    ) for token in tokens]
+    answers = {
+        held.evm_address: (True, (4).to_bytes(32)),
+        sold.evm_address: (True, bytes(32)),
+        reverting.evm_address: (False, b''),
+    }
+    for side_effect, expected in (
+        (RemoteError('down', cause=FailureCause.NETWORK), []),
+        (lambda calls, **_kwargs: [answers[contract] for contract, _ in calls], [held]),
+    ):
+        with patch.object(arbitrum_one_inquirer, 'multicall_2', side_effect=side_effect):
+            detect_tokens_from_decoded_events(
+                database=database,
+                evm_inquirer=arbitrum_one_inquirer,
+                events=events,
+            )
+        with database.conn.read_ctx() as cursor:
+            assert (database.get_tokens_for_address(
+                cursor=cursor,
+                address=address,
+                blockchain=SupportedBlockchain.ARBITRUM_ONE,
+                token_exceptions=set(),
+            )[0] or []) == expected
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

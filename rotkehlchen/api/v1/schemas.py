@@ -5456,20 +5456,6 @@ class HistoricalPricesPerAssetSchema(AsyncQueryArgumentSchema, TimestampRangeSch
         return data
 
 
-def _validate_not_erc1155(asset: Asset, field_name: str) -> None:
-    """Reject ERC1155 tokens, since reading their balance and sending them also needs the token
-    id, which is not supported yet.
-
-    May raise:
-    - ValidationError if the asset is an ERC1155 token
-    """
-    if asset.is_evm_token() and asset.resolve_to_evm_token().token_kind == TokenKind.ERC1155:
-        raise ValidationError(
-            message=f'ERC1155 tokens are not supported here: {asset.identifier}',
-            field_name=field_name,
-        )
-
-
 class OnchainHistoricalBalanceSchema(AsyncQueryArgumentSchema):
     timestamp = TimestampField(required=True)
     evm_chain = EvmChainNameField(required=True, limit_to=list(EVM_CHAIN_IDS_WITH_TRANSACTIONS))
@@ -5504,7 +5490,6 @@ class OnchainHistoricalBalanceSchema(AsyncQueryArgumentSchema):
                 message=f'{asset.identifier} is not on the {chain_id.to_name()}',
                 field_name='asset',
             )
-        _validate_not_erc1155(asset=token, field_name='asset')
 
         if token.started is not None and data['timestamp'] < token.started:
             raise ValidationError(
@@ -5548,7 +5533,6 @@ class OnchainHistoricalBalanceDivergenceSchema(AsyncQueryArgumentSchema):
                 message=f'{asset.identifier} is not on the {chain_id.to_name()}',
                 field_name='asset',
             )
-        _validate_not_erc1155(asset=token, field_name='asset')
 
 
 class RefreshProtocolDataSchema(AsyncQueryArgumentSchema):
@@ -5679,7 +5663,11 @@ class TokenTransfer(AssetTransferSchema):
             data: dict[str, Any],
             **_kwargs: Any,
     ) -> None:
-        _validate_not_erc1155(asset=data['token'], field_name='token')
+        if (token := data['token'].resolve_to_evm_token()).token_kind == TokenKind.ERC1155:
+            raise ValidationError(  # the transfer method of ERC1155 also needs the token id
+                message=f'Sending ERC1155 tokens is not supported: {token.identifier}',
+                field_name='token',
+            )
 
 
 class NativeAssetTransfer(AssetTransferSchema):
@@ -5688,14 +5676,6 @@ class NativeAssetTransfer(AssetTransferSchema):
 
 class AccountTokenBalanceSchema(ERC20InfoSchema):
     asset = AssetField(required=True, expected_type=CryptoAsset, form_with_incomplete_data=True)
-
-    @validates_schema
-    def validate_schema(
-            self,
-            data: dict[str, Any],
-            **_kwargs: Any,
-    ) -> None:
-        _validate_not_erc1155(asset=data['asset'], field_name='asset')
 
 
 class Eth2StakingEventsResetSchema(Schema):

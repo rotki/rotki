@@ -155,6 +155,7 @@ from rotkehlchen.types import (
     SubstrateAddress,
     SupportedBlockchain,
     Timestamp,
+    TokenKind,
 )
 from rotkehlchen.usage_analytics import maybe_submit_usage_analytics
 from rotkehlchen.user_messages import (
@@ -1385,6 +1386,8 @@ class Rotkehlchen:
         liabilities: dict[Asset, Balance]
         excluded_ids = Inquirer.valuation_excluded_ids
         liabilities_value_per_location: defaultdict[str, FVal] = defaultdict(FVal)
+        # (chain, account, token) -> balance, for the ERC1155 tokens in the chain balances
+        erc1155_balances: dict[tuple[SupportedBlockchain, str, Asset], Balance] = {}
         try:
             # copies below since if cache is used we end up modifying the balance sheet object
             blockchain_result = result_of(blockchain_task)
@@ -1409,6 +1412,14 @@ class Rotkehlchen:
                         liabilities_value_per_location[chain_location] += sum(
                             (balance.value for balance in asset_balances.values()), start=ZERO,
                         )
+
+            for chain, chain_accounts in blockchain_result.per_account.chains_with_tokens():
+                for account, sheet in chain_accounts.items():
+                    erc1155_balances.update({
+                        (chain, account, asset): sum(asset_balances.values(), start=Balance())
+                        for asset, asset_balances in sheet.assets.items()
+                        if '/erc1155:' in asset.identifier
+                    })
 
             liabilities = {}
             for asset, asset_balances in blockchain_result.totals.liabilities.items():
@@ -1464,15 +1475,29 @@ class Rotkehlchen:
                             {},
                         )
                         if (  # we need the eip155 identifier instead of the _nft_ one.
-                            (nft_token_id := nft.to_erc721_identifier()) is not None and
+                            (nft_token_id := nft.to_token_identifier()) is not None and
                             (nft_as_token := Asset(nft_token_id)) in blockchain_balances
                         ):
-                            blockchain_balances[nft_as_token].value = balance_entry['price']
-                        else:
-                            blockchain_balances[nft] = Balance(
-                                amount=ONE,
-                                value=balance_entry['price'],
-                            )
+                            if nft_as_token.resolve_to_evm_token().token_kind == TokenKind.ERC721:
+                                blockchain_balances[nft_as_token].value = balance_entry['price']
+                                continue
+
+                            # An ERC1155 token can also be held by other accounts. The units of
+                            # the owner of this NFT are only there if they were queried before
+                            # the module had a price for it. The entry of the module replaces them.
+                            if (owner_balance := erc1155_balances.get((
+                                nft.chain_id.to_blockchain(),
+                                nft.identifier.rsplit('_', maxsplit=1)[-1],
+                                nft_as_token,
+                            ))) is not None:
+                                blockchain_balances[nft_as_token] -= owner_balance
+                                if blockchain_balances[nft_as_token].amount == ZERO:
+                                    del blockchain_balances[nft_as_token]
+
+                        blockchain_balances[nft] = Balance(
+                            amount=ONE,
+                            value=balance_entry['price'],
+                        )
 
         balances = account_for_manually_tracked_asset_balances(db=self.data.db, balances=balances)
         if excluded_ids:

@@ -37,6 +37,7 @@ from rotkehlchen.chain.evm.constants import (
     ERC20_PROPERTIES,
     ERC20_PROPERTIES_NUM,
     ERC721_PROPERTIES,
+    ERC1155_ABI,
     ETHERSCAN_MAX_ARGUMENTS_TO_CONTRACT,
     FAKE_GENESIS_TX_RECEIPT,
     GENESIS_HASH,
@@ -66,6 +67,7 @@ from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ONE
+from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.constants.timing import TOKEN_QUERY_FAILURE_COOLDOWN
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
@@ -572,6 +574,44 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             )
             return None
 
+    def query_token_balance(
+            self,
+            address: ChecksumEvmAddress,
+            token: EvmToken,
+            call_order: Sequence[WeightedNode] | None = None,
+            block_identifier: BlockIdentifier = 'latest',
+    ) -> FVal:
+        """Query the normalized balance of a token. The balanceOf of ERC1155 also needs the
+        token id.
+
+        May raise:
+        - RemoteError if the nodes could not be reached or an ERC1155 token has no id
+        - ContractReverted, which is also a RemoteError, if the contract call reverted
+        """
+        arguments: list[Any]
+        if token.token_kind == TokenKind.ERC1155:
+            if (collectible_id := tokenid_to_collectible_id(token.identifier)) is None:
+                raise RemoteError(
+                    f'ERC1155 token {token.identifier} has no token id',
+                    cause=FailureCause.INVALID_INPUT,
+                )
+
+            abi, arguments = ERC1155_ABI, [address, int(collectible_id)]
+        else:
+            abi, arguments = self.contracts.erc20_abi, [address]
+
+        return token_normalized_value_decimals(
+            token_amount=self.call_contract(
+                contract_address=token.evm_address,
+                abi=abi,
+                method_name='balanceOf',
+                arguments=arguments,
+                call_order=call_order,
+                block_identifier=block_identifier,
+            ),
+            token_decimals=token.decimals,
+        )
+
     def query_historical_token_balance(
             self,
             address: ChecksumEvmAddress,
@@ -579,20 +619,13 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             block_number: int,
             queried_timestamp: Timestamp | None = None,
     ) -> FVal:
-        """Query historical ERC20 token balance at a specific block from the archive nodes.
+        """Query historical token balance at a specific block from the archive nodes.
 
         May raise:
-        - RemoteError if there is no archive node or the token is an ERC1155, whose balanceOf also
-        needs the token id, with REMOTE_REJECTED if the contract call
+        - RemoteError if there is no archive node, with REMOTE_REJECTED if the contract call
         reverted (such as a token not deployed yet at that block), or with the cause the
         nodes failed for
         """
-        if token.token_kind == TokenKind.ERC1155:
-            raise RemoteError(
-                f'Historical balances of ERC1155 tokens are not supported: {token.identifier}',
-                cause=FailureCause.UNSUPPORTED,
-            )
-
         with self.database.conn.read_ctx() as cursor:
             if (cached_balance := self.database.get_historical_balance_cache(
                 cursor=cursor,
@@ -610,21 +643,15 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             )
 
         try:
-            raw_balance = self.call_contract(
-                contract_address=token.evm_address,
-                abi=self.contracts.erc20_abi,
-                method_name='balanceOf',
-                arguments=[address],
-                block_identifier=block_number,
+            balance = self.query_token_balance(
+                address=address,
+                token=token,
                 call_order=archive_call_order,
+                block_identifier=block_number,
             )
         except BlockchainQueryError as e:
             raise RemoteError(str(e), cause=FailureCause.REMOTE_REJECTED) from e
 
-        balance = token_normalized_value_decimals(
-            token_amount=raw_balance,
-            token_decimals=token.decimals,
-        )
         if queried_timestamp is not None:
             self._cache_historical_balance(address, token, balance, queried_timestamp, block_number)  # noqa: E501
         return balance
