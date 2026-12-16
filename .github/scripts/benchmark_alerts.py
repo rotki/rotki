@@ -13,6 +13,7 @@ from typing import Any, Final
 MAX_ALERTS = 20
 SCRIPT_PREFIX = 'window.BENCHMARK_DATA = '
 MIN_RUNNER_CHANGE_ALERTS: Final = 3
+MAX_SAME_MACHINE_LOOKBACK: Final = 30
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,21 @@ def _load_current(path: Path) -> list[dict[str, Any]]:
     return data
 
 
-def _load_previous_suite(path: Path, bench_name: str) -> dict[str, Any] | None:
+def _suite_machine(benches: list[dict[str, Any]]) -> tuple[str, int] | None:
+    """Return the runner machine if every benchmark carrying machine metadata agrees on it."""
+    machines = {
+        machine
+        for bench in benches
+        if isinstance(bench, dict) and (machine := _machine(bench)) is not None
+    }
+    return next(iter(machines)) if len(machines) == 1 else None
+
+
+def _load_previous_suite(
+        path: Path,
+        bench_name: str,
+        current_machine: tuple[str, int] | None = None,
+) -> dict[str, Any] | None:
     if not path.exists():
         return None
 
@@ -45,6 +60,11 @@ def _load_previous_suite(path: Path, bench_name: str) -> dict[str, Any] | None:
     suites = entries.get(bench_name, [])
     if not suites:
         return None
+
+    if current_machine is not None:
+        for suite in reversed(suites[-MAX_SAME_MACHINE_LOOKBACK:]):
+            if _suite_machine(suite.get('benches', [])) == current_machine:
+                return suite
 
     return suites[-1]
 
@@ -181,7 +201,11 @@ def main() -> None:
     args = parser.parse_args()
 
     current = _load_current(args.current)
-    previous_suite = _load_previous_suite(args.data_js, args.bench_name)
+    previous_suite = _load_previous_suite(
+        path=args.data_js,
+        bench_name=args.bench_name,
+        current_machine=_suite_machine(current),
+    )
     if previous_suite is None:
         args.output.write_text('', encoding='utf8')
         _write_output('has_alerts', 'false')
