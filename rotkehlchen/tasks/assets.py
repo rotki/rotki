@@ -166,11 +166,14 @@ def _user_trusts_erc1155_contract(
     if is_spam_contract(address=address, chain_id=chain_id, token_kind=TokenKind.ERC1155) is False:
         return True
 
+    if chain_id not in CHAINID_TO_SUPPORTED_BLOCKCHAIN:
+        return False  # users can add tokens of any chain, but these have no transactions
+
     with user_db.conn.read_ctx() as cursor:
         return DBEvmTx(user_db).user_sent_transaction_with_logs_of(
             cursor=cursor,
             address=address,
-            chain_id=chain_id,  # type: ignore[arg-type]  # ERC1155 tokens are only in these chains
+            chain_id=chain_id,  # type: ignore[arg-type]  # checked above
         )
 
 
