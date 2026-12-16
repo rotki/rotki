@@ -5,9 +5,14 @@ import pytest
 from rotkehlchen.assets.asset import Asset, UnderlyingToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
-from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.constants import WITHDRAW_TOPIC_V2, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V1, CPT_BALANCER_V2
 from rotkehlchen.chain.evm.decoding.balancer.v2.constants import VAULT_ADDRESS
+from rotkehlchen.chain.evm.decoding.balancer.v2.decoder import Balancerv2CommonDecoder
+from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.decoding.structures import ActionItem, DecoderContext
+from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_BAL, A_DAI, A_ETH, A_USDC, A_WETH, A_XDAI
 from rotkehlchen.constants.misc import ZERO
@@ -27,10 +32,13 @@ from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.types import (
     CacheType,
     ChainID,
+    EvmTransaction,
+    Timestamp,
     TimestampMS,
     TokenKind,
     deserialize_evm_tx_hash,
 )
+from rotkehlchen.user_messages import MessagesAggregator
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.arbitrum_one.node_inquirer import ArbitrumOneInquirer
@@ -1163,6 +1171,221 @@ def test_balancer_gauge_withdrawal_via_relayer(
             address=relayer_address,
         ),
     ]
+
+
+@pytest.mark.parametrize('arbitrum_one_accounts', [[
+    '0x1111111111111111111111111111111111111111',
+    '0x2222222222222222222222222222222222222222',
+]])
+def test_balancer_relayed_gauge_withdrawal_provider_checks(
+        arbitrum_one_inquirer: ArbitrumOneInquirer,
+        arbitrum_one_accounts: list[ChecksumEvmAddress],
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Relayed gauge decoding must match Withdraw's provider and never shadow direct exits."""
+    user_a, user_b = arbitrum_one_accounts
+    other_address = string_to_evm_address('0x3333333333333333333333333333333333333333')
+    other_withdrawer = string_to_evm_address('0x4444444444444444444444444444444444444444')
+    relayer_address = string_to_evm_address('0x9B892E515D2Ab8869F17488d64B3b918731cc70d')
+    pool_address = string_to_evm_address('0xFB5e6d0c1DfeD2BA000fBC040Ab8DF3615AC329c')
+    gauge_address = string_to_evm_address('0x5b6776cD9c51768Fc915caD7a7e8F5c4a6331131')
+    pool_token = get_or_create_evm_token(
+        userdb=arbitrum_one_inquirer.database,
+        evm_address=pool_address,
+        chain_id=ChainID.ARBITRUM_ONE,
+        token_kind=TokenKind.ERC20,
+        symbol='B-stETH-Stable',
+        name='B-stETH-Stable',
+        decimals=18,
+    )
+    gauge_token = get_or_create_evm_token(
+        userdb=arbitrum_one_inquirer.database,
+        evm_address=gauge_address,
+        chain_id=ChainID.ARBITRUM_ONE,
+        token_kind=TokenKind.ERC20,
+        symbol='B-stETH-Stable-gauge',
+        name='B-stETH-Stable-gauge',
+        decimals=18,
+    )
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.BALANCER_V2_POOLS, str(arbitrum_one_inquirer.chain_id.value)),
+            values=[pool_address],
+        )
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.BALANCER_V2_GAUGES, str(arbitrum_one_inquirer.chain_id.value)),
+            values=[gauge_address],
+        )
+
+    base_tools = BaseEvmDecoderTools(
+        database=arbitrum_one_inquirer.database,
+        evm_inquirer=arbitrum_one_inquirer,
+        is_non_conformant_erc721_fn=lambda _: False,
+        address_is_exchange_fn=lambda _: None,
+    )
+    decoder = Balancerv2CommonDecoder(
+        evm_inquirer=arbitrum_one_inquirer,
+        base_tools=base_tools,
+        msg_aggregator=MessagesAggregator(),
+    )
+    decoder.reload_data()
+
+    def _pad(address: ChecksumEvmAddress) -> bytes:
+        return b'\x00' * 12 + bytes.fromhex(address[2:])
+
+    raw_amount = 10 * 10**18
+    amount = FVal(10)
+    tx_hash = deserialize_evm_tx_hash('0x' + 'aa' * 32)
+    tx = EvmTransaction(
+        tx_hash=tx_hash,
+        chain_id=ChainID.ARBITRUM_ONE,
+        timestamp=Timestamp(1736283874),
+        block_number=1,
+        from_address=user_a,
+        to_address=relayer_address,
+        value=0,
+        gas=0,
+        gas_price=0,
+        gas_used=0,
+        input_data=b'',
+        nonce=0,
+    )
+    timestamp = TimestampMS(1736283874000)
+
+    # Case 1: Tracked user_a sends gauge token to tracked user_b, then user_b withdraws directly.
+    # The earlier transfer must not shadow the direct withdrawal.
+    transfer_a_to_b = EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=1,
+        timestamp=timestamp,
+        location=LOCATION_ARBITRUM_ONE,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=gauge_token,
+        amount=amount,
+        location_label=user_a,
+        address=user_b,
+    )
+    direct_pool_receive = EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=2,
+        timestamp=timestamp,
+        location=LOCATION_ARBITRUM_ONE,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=pool_token,
+        amount=amount,
+        location_label=user_b,
+        address=gauge_address,
+    )
+    direct_pool_log = EvmTxReceiptLog(
+        log_index=2,
+        address=pool_address,
+        data=raw_amount.to_bytes(32, 'big'),
+        topics=[ERC20_OR_ERC721_TRANSFER, _pad(gauge_address), _pad(user_b)],
+    )
+    direct_withdraw_log = EvmTxReceiptLog(
+        log_index=3,
+        address=gauge_address,
+        data=raw_amount.to_bytes(32, 'big'),
+        topics=[WITHDRAW_TOPIC_V2, _pad(user_b)],
+    )
+    direct_output = decoder._decode_gauge_events(DecoderContext(
+        tx_log=direct_withdraw_log,
+        transaction=tx,
+        action_items=[],
+        all_logs=[direct_pool_log, direct_withdraw_log],
+        decoded_events=[transfer_a_to_b, direct_pool_receive],
+    ))
+    assert transfer_a_to_b.event_type == HistoryEventType.SPEND
+    assert transfer_a_to_b.event_subtype == HistoryEventSubType.NONE
+    assert transfer_a_to_b.counterparty is None
+    assert direct_pool_receive.event_type == HistoryEventType.WITHDRAWAL
+    assert direct_pool_receive.event_subtype == HistoryEventSubType.REDEEM_WRAPPED
+    assert direct_pool_receive.counterparty == CPT_BALANCER_V2
+    assert direct_output.action_items == [ActionItem(
+        action='transform',
+        from_event_type=HistoryEventType.SPEND,
+        from_event_subtype=HistoryEventSubType.NONE,
+        asset=gauge_token,
+        amount=amount,
+        to_counterparty=CPT_BALANCER_V2,
+        to_notes=f'Return {amount} {gauge_token.symbol} to withdraw from {CPT_BALANCER_V2} gauge',
+        paired_events_data=([direct_pool_receive], False),
+        to_event_type=HistoryEventType.SPEND,
+        to_event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+    )]
+
+    # Case 2: Batched tx where user_a transfers gauge token to other_address and an unrelated
+    # untracked provider withdraws the same amount from the same gauge.
+    unrelated_transfer = EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=1,
+        timestamp=timestamp,
+        location=LOCATION_ARBITRUM_ONE,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=gauge_token,
+        amount=amount,
+        location_label=user_a,
+        address=other_address,
+    )
+    unrelated_pool_log = EvmTxReceiptLog(
+        log_index=2,
+        address=pool_address,
+        data=raw_amount.to_bytes(32, 'big'),
+        topics=[ERC20_OR_ERC721_TRANSFER, _pad(gauge_address), _pad(other_withdrawer)],
+    )
+    unrelated_withdraw_log = EvmTxReceiptLog(
+        log_index=3,
+        address=gauge_address,
+        data=raw_amount.to_bytes(32, 'big'),
+        topics=[WITHDRAW_TOPIC_V2, _pad(other_withdrawer)],
+    )
+    unrelated_output = decoder._decode_gauge_events(DecoderContext(
+        tx_log=unrelated_withdraw_log,
+        transaction=tx,
+        action_items=[],
+        all_logs=[unrelated_pool_log, unrelated_withdraw_log],
+        decoded_events=[unrelated_transfer],
+    ))
+    assert unrelated_transfer.event_type == HistoryEventType.SPEND
+    assert unrelated_transfer.event_subtype == HistoryEventSubType.NONE
+    assert unrelated_transfer.counterparty is None
+    assert unrelated_output.action_items == []
+
+    # Case 3: Pool-token transfer from the gauge goes to a different recipient than provider.
+    relayer_transfer = EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=1,
+        timestamp=timestamp,
+        location=LOCATION_ARBITRUM_ONE,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=gauge_token,
+        amount=amount,
+        location_label=user_a,
+        address=relayer_address,
+    )
+    relayer_withdraw_log = EvmTxReceiptLog(
+        log_index=3,
+        address=gauge_address,
+        data=raw_amount.to_bytes(32, 'big'),
+        topics=[WITHDRAW_TOPIC_V2, _pad(relayer_address)],
+    )
+    mismatched_pool_output = decoder._decode_gauge_events(DecoderContext(
+        tx_log=relayer_withdraw_log,
+        transaction=tx,
+        action_items=[],
+        all_logs=[unrelated_pool_log, relayer_withdraw_log],
+        decoded_events=[relayer_transfer],
+    ))
+    assert relayer_transfer.event_type == HistoryEventType.SPEND
+    assert relayer_transfer.event_subtype == HistoryEventSubType.NONE
+    assert relayer_transfer.counterparty is None
+    assert mismatched_pool_output.action_items == []
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

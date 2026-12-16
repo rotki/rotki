@@ -168,12 +168,20 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
 
         Returns None if the user did not send the gauge token before the withdrawal.
         """
+        if len(context.tx_log.topics) < 2:
+            return None
+
+        provider = bytes_to_address(context.tx_log.topics[1])
+        if self.base.is_tracked(provider):
+            return None
+
         for event in context.decoded_events:
             if (
                 event.event_type == HistoryEventType.SPEND and
                 event.event_subtype == HistoryEventSubType.NONE and
                 event.asset == gauge_asset and
-                event.amount == amount
+                event.amount == amount and
+                event.address == provider
             ):
                 break
         else:
@@ -185,6 +193,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
                 tx_log.topics[0] == ERC20_OR_ERC721_TRANSFER and
                 tx_log.address in self.pools and
                 bytes_to_address(tx_log.topics[1]) == context.tx_log.address and
+                bytes_to_address(tx_log.topics[2]) == provider and
                 int.from_bytes(tx_log.data[:32]) == raw_amount
             ):
                 pool_token = self.base.get_or_create_evm_token(tx_log.address)
