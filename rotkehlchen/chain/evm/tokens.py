@@ -762,7 +762,10 @@ class EvmTokens(ABC):  # noqa: B024
 
                 token_list = []
                 for token in saved_list:
-                    if token.identifier in nft_token_ids:
+                    if (
+                        token.identifier in nft_token_ids or
+                        token.token_kind == TokenKind.ERC1155  # its balanceOf needs the token id
+                    ):
                         continue
 
                     if tokenid_to_collectible_id(token.identifier) is not None:

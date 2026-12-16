@@ -1927,13 +1927,16 @@ def test_upgrade_v18_v19(
 ) -> None:
     """Test the global DB upgrade from v18 to v19 that adds Birdeye to the
     historical price sources table and the asset lookup indexes, and keys exchange asset
-    mappings and binance pairs by connector identifier."""
+    mappings and binance pairs by connector identifier. It also adds the ERC1155 token kind."""
     assert globaldb.get_setting_value('version', 0) == 18
     with globaldb.conn.write_ctx() as write_cursor:
         assert write_cursor.execute(
             "SELECT COUNT(*) FROM price_history_source_types WHERE type='L'",
         ).fetchone()[0] == 0
         assert not table_exists(write_cursor, 'historical_price_misses')
+        assert write_cursor.execute(
+            "SELECT COUNT(*) FROM token_kinds WHERE token_kind='F'",
+        ).fetchone()[0] == 0
         assert write_cursor.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?",
             ('idx_evm_tokens_address_chain',),
@@ -1961,6 +1964,9 @@ def test_upgrade_v18_v19(
         assert cursor.execute(
             "SELECT seq FROM price_history_source_types WHERE type='L'",
         ).fetchone() == (12,)
+        assert cursor.execute(
+            "SELECT seq FROM token_kinds WHERE token_kind='F'",
+        ).fetchone() == (6,)
         for index_name, index_definition in (
                 ('idx_evm_tokens_address_chain', 'onevm_tokens(address,chain)'),
                 ('idx_evm_tokens_chain_protocol', 'onevm_tokens(chain,protocol)'),

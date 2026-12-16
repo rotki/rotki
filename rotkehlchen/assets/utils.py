@@ -91,6 +91,10 @@ SPAM_ASSET_REGEX = r"""
 SPAM_ASSET_PATTERN = regex.compile(SPAM_ASSET_REGEX, regex.IGNORECASE | regex.VERBOSE)
 
 
+# Name of the ERC1155 tokens whose contract does not have one
+ERC1155_DEFAULT_NAME: Final = 'ERC1155 token'
+
+
 def _query_or_get_given_token_info(
         chain_inquirer: EvmNodeInquirer | SolanaInquirer,
         address: ChecksumEvmAddress | SolanaAddress,
@@ -121,14 +125,21 @@ def _query_or_get_given_token_info(
                 symbol = info['symbol'] if symbol is None else symbol
                 name = info['name'] if name is None else name
 
-        else:  # TokenKind.ERC721
+        else:  # both nft kinds have the same name and symbol methods
             try:
                 info = chain_inquirer.get_erc721_contract_info(address)  # type: ignore
             except TokenQueryFailed:
                 raise
             except NotERC721Conformant:
-                pass
-            else:
+                info = {}
+
+            if token_kind == TokenKind.ERC1155:
+                # name and symbol are not part of the ERC1155 standard, so a contract without
+                # them is still conformant
+                decimals = 0
+                symbol = info.get('symbol') or '' if symbol is None else symbol
+                name = info.get('name') or ERC1155_DEFAULT_NAME if name is None else name
+            elif len(info) != 0:
                 decimals = 0
                 symbol = info['symbol'] or '' if symbol is None else symbol
                 name = info['name'] or '' if name is None else name
@@ -703,7 +714,8 @@ def _get_or_create_token(
         # make sure that basic information is always filled
         name = identifier if name is None else name
         # only evm tokens are missing decimals here.
-        decimals = DEFAULT_TOKEN_DECIMALS if decimals is None else decimals
+        if decimals is None:
+            decimals = 0 if token_kind == TokenKind.ERC1155 else DEFAULT_TOKEN_DECIMALS
 
         is_spam_token = (
             protocol == SPAM_PROTOCOL or

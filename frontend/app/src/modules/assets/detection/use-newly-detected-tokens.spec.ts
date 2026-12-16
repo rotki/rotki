@@ -70,12 +70,15 @@ describe('useNewlyDetectedTokens', () => {
       expect(mockAddToken).toHaveBeenCalledWith(token);
     });
 
-    it('should not add NFT token when notifyNewNfts is disabled', async () => {
+    it.each([
+      'eip155:1/erc721:0x1234',
+      'eip155:1/erc1155:0x1234/7',
+    ])('should not add NFT token %s when notifyNewNfts is disabled', async (tokenIdentifier) => {
       mockNotifyNewNfts.value = false;
       const { addNewDetectedToken } = useNewlyDetectedTokens();
 
       const token: NewDetectedTokenInput = {
-        tokenIdentifier: 'eip155:1/erc721:0x1234',
+        tokenIdentifier,
         tokenKind: NewDetectedTokenKind.EVM,
       };
 

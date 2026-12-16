@@ -111,3 +111,29 @@ def test_migration3_updates_address_book(globaldb: GlobalDBHandler) -> None:
             (evm_addr, 'TYPE_EVMLIKE', 'Bitfinex'),
             (polkadot_addr, 'TYPE_SUBSTRATE', 'SUBSTRATE'),
         ]
+
+
+@pytest.mark.parametrize('has_erc1155_kind', [True, False])
+def test_migration4_adds_erc1155_token_kind(
+        globaldb: GlobalDBHandler,
+        has_erc1155_kind: bool,
+) -> None:
+    """Test that migration 4 adds the ERC1155 token kind to a v19 global DB that was upgraded
+    before the upgrade added it, and changes nothing if it is already there.
+    """
+    with globaldb.conn.read_ctx() as cursor:
+        expected_kinds = cursor.execute('SELECT token_kind, seq FROM token_kinds ORDER BY seq').fetchall()  # noqa: E501
+    assert ('F', 6) in expected_kinds
+
+    with globaldb.conn.write_ctx() as write_cursor:
+        write_cursor.execute(
+            'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
+            ('last_data_migration', '3'),
+        )
+        if not has_erc1155_kind:
+            write_cursor.execute("DELETE FROM token_kinds WHERE token_kind='F'")
+
+    maybe_apply_globaldb_migrations(globaldb.conn)
+    assert globaldb.get_setting_value('last_data_migration', -1) == 4
+    with globaldb.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT token_kind, seq FROM token_kinds ORDER BY seq').fetchall() == expected_kinds  # noqa: E501

@@ -6,7 +6,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { z, type ZodType } from 'zod';
 import UnderlyingTokenWeightHint from '@/modules/assets/admin/UnderlyingTokenWeightHint.vue';
-import { evmTokenKindsData } from '@/modules/core/common/chains';
+import { underlyingTokenKindsData } from '@/modules/core/common/chains';
 import { useForm } from '@/modules/core/form/use-form';
 import RowActions from '@/modules/shell/components/RowActions.vue';
 
@@ -123,7 +123,7 @@ function editToken(token: UnderlyingToken): void {
         <RuiMenuSelect
           v-model="form.state.tokenKind"
           :label="t('asset_form.labels.token_kind')"
-          :options="evmTokenKindsData"
+          :options="underlyingTokenKindsData"
           key-attr="identifier"
           text-attr="label"
         />

@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 from uuid import uuid4
 
 import webargs
@@ -32,12 +32,16 @@ from rotkehlchen.assets.asset import (
 from rotkehlchen.assets.types import AssetType
 from rotkehlchen.constants import ONE
 from rotkehlchen.errors.misc import RemoteError, RequestFieldRemoteError
-from rotkehlchen.types import TokenKind
+from rotkehlchen.types import EVM_NFT_KINDS, EVM_TOKEN_KINDS, TokenKind
 
 if TYPE_CHECKING:
     from rotkehlchen.externalapis.coingecko import Coingecko
     from rotkehlchen.externalapis.cryptocompare import Cryptocompare
     from rotkehlchen.interfaces import HistoricalPriceOracleWithCoinListInterface
+
+
+MAX_COLLECTIBLE_ID: Final = 2 ** 256 - 1  # token ids are uint256 in both ERC721 and ERC1155
+MAX_COLLECTIBLE_ID_DIGITS: Final = len(str(MAX_COLLECTIBLE_ID))
 
 
 def _validate_single_oracle_id(
@@ -229,13 +233,39 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
     token_kind = SerializableEnumField(
         enum_class=TokenKind,
         required=True,
-        allow_only=[TokenKind.ERC20, TokenKind.ERC721],
+        allow_only=EVM_TOKEN_KINDS,
     )
     collectible_id = EmptyAsNoneStringField(load_default=None)
     underlying_tokens = DelimitedOrNormalList(
         fields.Nested(UnderlyingTokenInfoSchema),
         load_default=None,
     )
+
+    def __init__(
+            self,
+            is_new_token: bool,
+            coingecko: Coingecko | None = None,
+            cryptocompare: Cryptocompare | None = None,
+    ) -> None:
+        """If is_new_token is False, so for an edit or an import, the ERC721 ids that rotki
+        accepted in the past are still valid, such as 007. The id is kept as is, since it is part
+        of the identifier of the existing token.
+        """
+        super().__init__(coingecko=coingecko, cryptocompare=cryptocompare)
+        self.is_new_token = is_new_token
+
+    def _is_valid_collectible_id(self, collectible_id: str, token_kind: TokenKind) -> bool:
+        if not collectible_id.isdigit():
+            return False
+        if not self.is_new_token and token_kind == TokenKind.ERC721:
+            return True
+
+        return (  # only the canonical form, since any other makes an id that matches no token
+            len(collectible_id) <= MAX_COLLECTIBLE_ID_DIGITS and
+            collectible_id.isascii() and
+            str(id_number := int(collectible_id)) == collectible_id and
+            id_number <= MAX_COLLECTIBLE_ID
+        )
 
     @validates_schema
     def validate_schema(
@@ -257,20 +287,20 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
                     f'is {weight_sum * 100} and does not add up to 100%',
                 )
 
-        if data['token_kind'] == TokenKind.ERC721:
+        if data['token_kind'] in EVM_NFT_KINDS:
             if (collectible_id := data['collectible_id']) is None:
                 raise ValidationError(
-                    message='collectible_id is required for ERC721 tokens',
+                    message='collectible_id is required for ERC721 and ERC1155 tokens',
                     field_name='collectible_id',
                 )
-            if not collectible_id.isdigit():
+            if not self._is_valid_collectible_id(collectible_id, data['token_kind']):
                 raise ValidationError(
                     message='collectible_id must be a valid positive integer',
                     field_name='collectible_id',
                 )
         elif data['collectible_id'] is not None:
             raise ValidationError(
-                message='collectible_id can only be specified for ERC721 tokens',
+                message='collectible_id can only be specified for ERC721 and ERC1155 tokens',
                 field_name='collectible_id',
             )
 
@@ -291,7 +321,7 @@ class EvmTokenSchema(TokenWithDecimalAndProtocolSchema):
             swapped_for=data['swapped_for'],
             coingecko=data['coingecko'],
             cryptocompare=data['cryptocompare'],
-            decimals=data['decimals'],
+            decimals=0 if data['token_kind'] in EVM_NFT_KINDS else data['decimals'],
             protocol=data['protocol'],
             underlying_tokens=tuple(UnderlyingToken(
                 address=entry['address'],
@@ -409,7 +439,8 @@ class AssetSchema(Schema):
         """
         Initializes an asset schema depending on the given asset type.
 
-        If identifier_required is True then the identifier field is required.
+        If identifier_required is True then the identifier field is required. This is the case
+        for edits and imports, where the asset may have been created by an older version.
         Provided asset_type must not be in disallowed_asset_types list.
         If coingecko is not None then the coingecko identifier has to be valid.
         If cryptocompare has an API key then the cryptocompare identifier has to be valid.
@@ -445,6 +476,7 @@ class AssetSchema(Schema):
             ).load(data)
         elif asset_type == AssetType.EVM_TOKEN:
             asset = EvmTokenSchema(
+                is_new_token=not self.identifier_required,
                 coingecko=self.coingecko_obj,
                 cryptocompare=self.cryptocompare_obj,
             ).load(data)

@@ -12,7 +12,7 @@ function inputStub(name: string): Record<string, unknown> {
   return {
     emits: ['update:modelValue', 'blur'],
     name,
-    props: ['modelValue', 'errorMessages', 'disabled'],
+    props: ['modelValue', 'errorMessages', 'disabled', 'options'],
     template: '<div><slot name="append" /></div>',
   };
 }
@@ -87,6 +87,16 @@ describe('underlyingTokenManager', () => {
   function lastModel(): UnderlyingToken[] | undefined {
     return wrapper.emitted<[UnderlyingToken[]]>('update:modelValue')?.at(-1)?.[0];
   }
+
+  it('should not offer ERC1155, which needs a token id', async () => {
+    wrapper = createWrapper();
+    await vi.advanceTimersToNextTimerAsync();
+
+    expect(wrapper.findComponent<StubInstance>({ name: 'RuiMenuSelect' }).props('options')).toEqual([
+      { identifier: EvmTokenKind.ERC20, label: 'ERC20' },
+      { identifier: EvmTokenKind.ERC721, label: 'ERC721' },
+    ]);
+  });
 
   it('should show no message before the staging row is touched', async () => {
     wrapper = createWrapper();

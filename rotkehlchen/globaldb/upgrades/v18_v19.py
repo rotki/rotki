@@ -33,6 +33,13 @@ def migrate_to_v19(
             ('L', 12),
         )
 
+    @progress_step('Adding the ERC1155 token kind')
+    def _add_erc1155_token_kind(write_cursor: DBCursor) -> None:
+        write_cursor.execute(
+            'INSERT OR IGNORE INTO token_kinds(token_kind, seq) VALUES (?, ?)',
+            ('F', 6),
+        )
+
     @progress_step('Adding historical_price_misses table')
     def _add_historical_price_misses_table(write_cursor: DBCursor) -> None:
         write_cursor.execute(DB_CREATE_HISTORICAL_PRICE_MISSES)

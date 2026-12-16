@@ -64,6 +64,9 @@ const {
   stateUpdated,
 });
 
+/** A collectible is counted in whole units, so there are no decimals to ask for. */
+const hasDecimals = computed<boolean>(() => get(isTokenRequiresAddress) && !get(isNft));
+
 /** Uploads the chosen icon for the saved asset; `ok` straight away when the icon form is not there. */
 async function saveIcon(identifier: string): Promise<Result<void, unknown>> {
   const iconForm = get(assetIconFormRef);
@@ -92,11 +95,11 @@ defineExpose({
       v-if="editMode"
       class="flex items-center text-caption text-rui-text-secondary gap-2"
     >
-      <span class="font-medium"> {{ t('asset_form.identifier') }}: </span>
-      <div class="flex items-center">
-        {{ identifier }}
+      <span class="font-medium shrink-0"> {{ t('asset_form.identifier') }}: </span>
+      <div class="flex items-center min-w-0">
+        <span class="break-all">{{ identifier }}</span>
         <CopyButton
-          class="ml-2"
+          class="ml-2 shrink-0"
           size="sm"
           :value="identifier"
           :tooltip="t('asset_form.identifier_copy')"
@@ -258,7 +261,7 @@ defineExpose({
 
         <RuiTextField
           v-model="form.state.symbol"
-          :class="isTokenRequiresAddress ? 'md:col-span-1' : 'md:col-span-2'"
+          :class="hasDecimals ? 'md:col-span-1' : 'md:col-span-2'"
           data-testid="symbol-input"
           color="primary"
           :error-messages="form.errors('symbol')"
@@ -267,7 +270,7 @@ defineExpose({
           @update:model-value="form.touch('symbol')"
         />
         <div
-          v-if="isTokenRequiresAddress"
+          v-if="hasDecimals"
           data-testid="decimal-input"
         >
           <RuiTextField

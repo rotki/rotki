@@ -11,6 +11,7 @@ from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.alchemy import Alchemy
 from rotkehlchen.fval import FVal
 from rotkehlchen.types import (
+    EVM_TOKEN_KINDS_TYPE,
     ApiKey,
     ChainID,
     ExternalService,
@@ -129,14 +130,18 @@ def test_alchemy_invalid_api_key(price_historian: PriceHistorian, database: DBHa
         )
 
 
-def test_alchemy_skips_collectibles(database: DBHandler) -> None:
-    """Alchemy prices by contract address, so an ERC721 token id can't be priced and
+@pytest.mark.parametrize('token_kind', [TokenKind.ERC721, TokenKind.ERC1155])
+def test_alchemy_skips_collectibles(
+        database: DBHandler,
+        token_kind: EVM_TOKEN_KINDS_TYPE,
+) -> None:
+    """Alchemy prices by contract address, so a token id can't be priced and
     must not cost a request."""
     nft = get_or_create_evm_token(
         userdb=database,
         evm_address=string_to_evm_address('0xAA277CB7914b7e5514946Da92cb9De332Ce610EF'),
         chain_id=ChainID.ARBITRUM_ONE,
-        token_kind=TokenKind.ERC721,
+        token_kind=token_kind,
         collectible_id='28315',
     )
     with pytest.raises(UnsupportedAsset):

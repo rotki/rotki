@@ -124,11 +124,13 @@ def test_get_ethereum_token_identifier(globaldb):
             cursor=cursor,
             address='0xnotexistingaddress',
             chain_id=ChainID.ETHEREUM,
+            token_kind=TokenKind.ERC20,
         ) is None
         token_0_id = globaldb.get_evm_token_identifier(
             cursor=cursor,
             address=user_tokens[0].evm_address,
             chain_id=ChainID.ETHEREUM,
+            token_kind=TokenKind.ERC20,
         )
     assert token_0_id == user_tokens[0].identifier
 

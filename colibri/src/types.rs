@@ -174,6 +174,7 @@ pub enum TokenKind {
     Unknown = 3,
     SplToken = 4,
     SplNft = 5,
+    Erc1155 = 6,
 }
 
 impl TokenKind {
@@ -195,13 +196,17 @@ impl TokenKind {
             3 => Ok(TokenKind::Unknown),
             4 => Ok(TokenKind::SplToken),
             5 => Ok(TokenKind::SplNft),
+            6 => Ok(TokenKind::Erc1155),
             _ => Err(format!("Failed to deserialize TokenKind DB value {value}")),
         }
     }
 
     pub fn deserialize_evm_from_db(value: &str) -> Result<Self, String> {
         let kind = Self::deserialize_from_db(value)?;
-        if !matches!(kind, TokenKind::Erc20 | TokenKind::Erc721) {
+        if !matches!(
+            kind,
+            TokenKind::Erc20 | TokenKind::Erc721 | TokenKind::Erc1155
+        ) {
             return Err(format!("Expected EVM token kind, got {kind:?}"));
         }
         Ok(kind)
@@ -222,6 +227,7 @@ impl TokenKind {
             TokenKind::Unknown => "unknown",
             TokenKind::SplToken => "spl token",
             TokenKind::SplNft => "spl nft",
+            TokenKind::Erc1155 => "erc1155",
         }
     }
 }

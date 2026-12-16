@@ -26,7 +26,7 @@ from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_TOKENS
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import InputError, RemoteError, RequestTooLargeError
+from rotkehlchen.errors.misc import InputError, RemoteError, RequestTooLargeError, TokenQueryFailed
 from rotkehlchen.feature_flags import ROTKI_ACCOUNTING_UPDATE
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -1285,6 +1285,84 @@ def test_erc721_balances_raise_on_unknown_ownership(
         EthereumTokens(database, ethereum_inquirer).query_tokens_for_addresses(
             addresses=ethereum_accounts,
         )
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [1])
+def test_erc1155_tokens_are_left_out_of_balance_queries(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        database: DBHandler,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """The balanceOf of an erc1155 token also takes a token id and it has no ownerOf, so it
+    must neither be queried as an erc20 nor as an erc721 token."""
+    token = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC1155,
+        collectible_id='7',
+    )
+    assert all(
+        x.identifier != token.identifier
+        for tokens in globaldb.get_token_detection_data(chain_id=ChainID.ETHEREUM, exceptions=set())  # noqa: E501
+        for x in tokens
+    )
+    with database.user_write() as write_cursor:
+        database.save_tokens_for_address(
+            write_cursor=write_cursor,
+            address=(user_address := ethereum_accounts[0]),
+            blockchain=SupportedBlockchain.ETHEREUM,
+            tokens=[token],
+        )
+
+    with patch.object(ethereum_inquirer, 'multicall_2') as multicall_mock:
+        balances, _ = EthereumTokens(database, ethereum_inquirer).query_tokens_for_addresses(
+            addresses=[user_address],
+        )
+
+    assert multicall_mock.call_count == 0
+    assert len(balances) == 0
+
+
+@pytest.mark.parametrize('output', [
+    [(False, b''), (False, b'')],  # the contract has neither method
+    [(True, b'\x01'), (True, b'\x01')],  # and one that returns something else
+])
+def test_create_erc1155_token_without_name(
+        ethereum_inquirer: EthereumInquirer,
+        database: DBHandler,
+        output: list[tuple[bool, bytes]],
+) -> None:
+    """Name and symbol are not part of the ERC1155 standard, so a contract without them
+    still has to make a token. Failing to reach the nodes must not."""
+    with patch.object(
+        ethereum_inquirer,
+        'multicall_2',
+        side_effect=[RemoteError('down', cause=FailureCause.NETWORK), output],
+    ):
+        with pytest.raises(TokenQueryFailed):
+            get_or_create_evm_token(
+                userdb=database,
+                evm_address=(address := make_evm_address()),
+                chain_id=ChainID.ETHEREUM,
+                token_kind=TokenKind.ERC1155,
+                collectible_id='7',
+                evm_inquirer=ethereum_inquirer,
+            )
+
+        ethereum_inquirer.forget_token_query_failures(address)
+        token = get_or_create_evm_token(
+            userdb=database,
+            evm_address=address,
+            chain_id=ChainID.ETHEREUM,
+            token_kind=TokenKind.ERC1155,
+            collectible_id='7',
+            evm_inquirer=ethereum_inquirer,
+        )
+
+    assert token.identifier == f'eip155:1/erc1155:{address}/7'
+    assert (token.name, token.symbol, token.decimals) == ('ERC1155 token', '', 0)
 
 
 def test_superfluid_constant_flow_nfts_are_in_token_exceptions(

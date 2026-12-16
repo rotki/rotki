@@ -1356,7 +1356,7 @@ def test_get_netvalue_without_nfts_uses_exact_prefix(
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
-def test_get_netvalue_without_nfts_excludes_erc721_and_solana(
+def test_get_netvalue_without_nfts_excludes_token_nfts(
         data_dir,
         username,
         sql_vm_instructions_cb,
@@ -1364,6 +1364,7 @@ def test_get_netvalue_without_nfts_excludes_erc721_and_solana(
     """Test that get_netvalue_data with include_nfts=False excludes all NFT forms:
     - _nft_* (legacy NFT directive)
     - eip155:*/erc721:* (canonical EVM ERC721)
+    - eip155:*/erc1155:* (canonical EVM ERC1155)
     - solana/nft:* (Solana SPL NFT)
     while keeping fungible tokens (including ERC20 tokens) and non-EVM identifiers
     that might contain `/erc721:`.
@@ -1376,6 +1377,7 @@ def test_get_netvalue_without_nfts_excludes_erc721_and_solana(
     erc721_nft = 'eip155:1/erc721:0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D/1'
     polygon_erc721_nft = 'eip155:137/erc721:0x701a038Af4bD0fc9b69A829DdcB64049e307c62D/42'
     solana_nft = 'solana/nft:HFQ4rcivJ4PnY5EWDFJigoDACNEEUfFP2eexTKCJ4VzF'
+    erc1155_nft = 'eip155:1/erc1155:0x495f947276749Ce646f68AC8c248420045cb7b5e/7'
     erc20_token = 'eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
     unrelated_non_evm_asset = 'other_chain/erc721:not_an_evm_nft'
 
@@ -1385,6 +1387,7 @@ def test_get_netvalue_without_nfts_excludes_erc721_and_solana(
             legacy_nft,
             erc721_nft,
             polygon_erc721_nft,
+            erc1155_nft,
             solana_nft,
             erc20_token,
             unrelated_non_evm_asset,
@@ -1421,6 +1424,13 @@ def test_get_netvalue_without_nfts_excludes_erc721_and_solana(
             DBAssetBalance(
                 category=BalanceType.ASSET,
                 time=timestamp,
+                asset=Asset(erc1155_nft),
+                amount=FVal('3'),
+                usd_value=FVal('300'),
+            ),
+            DBAssetBalance(
+                category=BalanceType.ASSET,
+                time=timestamp,
                 asset=Asset(solana_nft),
                 amount=FVal('1'),
                 usd_value=FVal('1000'),
@@ -1443,16 +1453,16 @@ def test_get_netvalue_without_nfts_excludes_erc721_and_solana(
         data.db.add_multiple_location_data(write_cursor, [LocationData(
             time=timestamp,
             location=LOCATION_TOTAL,  # pylint: disable=no-member
-            usd_value='5700',
+            usd_value='6000',
         )])
 
     # With include_nfts=True, all assets are included in net value
-    assert data.db.get_netvalue_data(timestamp, include_nfts=True) == ([timestamp], ['5700'])
+    assert data.db.get_netvalue_data(timestamp, include_nfts=True) == ([timestamp], ['6000'])
     # With include_nfts=False:
     # - legacy NFT (1000), Ethereum ERC721 (1500), Polygon ERC721 (500),
-    #   and Solana NFT (1000) are excluded
+    #   ERC1155 (300) and Solana NFT (1000) are excluded
     # - A_BTC (1000), erc20_token (500), and unrelated_non_evm_asset (200) are kept
-    # Net value = 5700 - (1000 + 1500 + 500 + 1000) = 1700 (1000 + 500 + 200)
+    # Net value = 6000 - (1000 + 1500 + 500 + 300 + 1000) = 1700 (1000 + 500 + 200)
     assert data.db.get_netvalue_data(timestamp, include_nfts=False) == ([timestamp], ['1700'])
     data.logout()
 

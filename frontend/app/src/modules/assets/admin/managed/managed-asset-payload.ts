@@ -1,6 +1,7 @@
 import type { ManagedAssetPayload } from '@/modules/assets/api/use-asset-management-api';
-import { EvmTokenKind, onlyIfTruthy, type SupportedAsset, type UnderlyingToken } from '@rotki/common';
+import { onlyIfTruthy, type SupportedAsset, type UnderlyingToken } from '@rotki/common';
 import { omit } from 'es-toolkit';
+import { isEvmCollectibleKind } from '@/modules/assets/admin/managed/asset-kind';
 import { EVM_TOKEN, HYPERLIQUID_TOKEN, SOLANA_TOKEN } from '@/modules/assets/types';
 
 /**
@@ -72,9 +73,8 @@ export function buildManagedAssetPayload(
   if (payload.assetType !== EVM_TOKEN)
     return { ...prepareNonEvmAssetPayload(payload), isRebasing: false };
 
-  const isCollectible = payload.tokenKind === EvmTokenKind.ERC721;
-  if (isCollectible)
-    return { ...payload, isRebasing: false };
+  if (isEvmCollectibleKind(payload.tokenKind))
+    return { ...payload, decimals: 0, isRebasing: false };
 
   return omit(payload, ['collectibleId']);
 }

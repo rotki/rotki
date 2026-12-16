@@ -1145,10 +1145,12 @@ class TokenKind(DBCharEnumMixIn):
     SPL_TOKEN = auto()  # fungible tokens on solana - https://spl.solana.com/token
     SPL_NFT = auto()  # nfts on solana - https://developers.metaplex.com/token-metadata
 
+    ERC1155 = auto()  # at the end since the position decides the letter saved in the DB
+
     @classmethod
     def deserialize_evm_from_db(cls, value: Any) -> EVM_TOKEN_KINDS_TYPE:
         """Deserialize specifically for EVM token kinds"""
-        if (result := cls.deserialize_from_db(value)) not in (TokenKind.ERC20, TokenKind.ERC721):
+        if (result := cls.deserialize_from_db(value)) not in EVM_TOKEN_KINDS:
             raise DeserializationError(f'Expected EVM token kind, got {result}')
 
         return result
@@ -1162,8 +1164,9 @@ class TokenKind(DBCharEnumMixIn):
         return result
 
 
-EVM_TOKEN_KINDS_TYPE = Literal[TokenKind.ERC20, TokenKind.ERC721]
+EVM_TOKEN_KINDS_TYPE = Literal[TokenKind.ERC20, TokenKind.ERC721, TokenKind.ERC1155]
 EVM_TOKEN_KINDS: tuple[EVM_TOKEN_KINDS_TYPE, ...] = typing.get_args(EVM_TOKEN_KINDS_TYPE)
+EVM_NFT_KINDS: Final = (TokenKind.ERC721, TokenKind.ERC1155)  # have a collectible id
 SOLANA_TOKEN_KINDS_TYPE = Literal[TokenKind.SPL_TOKEN, TokenKind.SPL_NFT]
 SOLANA_TOKEN_KINDS: tuple[SOLANA_TOKEN_KINDS_TYPE, ...] = typing.get_args(SOLANA_TOKEN_KINDS_TYPE)
 

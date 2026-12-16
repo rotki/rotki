@@ -56,7 +56,7 @@ export function isEvmIdentifierWithNftId(identifier?: string): boolean {
     return false;
 
   const protocol = parts[1]?.split('/')[1];
-  return protocol === 'erc721';
+  return protocol === 'erc721' || protocol === 'erc1155';
 }
 
 export function getNftAssetIdDetail(identifier?: string): { contractAddress: string; nftId: string } | undefined {

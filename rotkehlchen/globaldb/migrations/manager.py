@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.globaldb.migrations.migration2 import globaldb_data_migration_2
 from rotkehlchen.globaldb.migrations.migration3 import globaldb_data_migration_3
+from rotkehlchen.globaldb.migrations.migration4 import globaldb_data_migration_4
 from rotkehlchen.globaldb.utils import globaldb_get_setting_value
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 
@@ -29,6 +30,7 @@ MIGRATIONS_LIST = [
     MigrationRecord(version=1, function=globaldb_data_migration_1),
     MigrationRecord(version=2, function=globaldb_data_migration_2),
     MigrationRecord(version=3, function=globaldb_data_migration_3),
+    MigrationRecord(version=4, function=globaldb_data_migration_4),
 ]
 LAST_GLOBALDB_DATA_MIGRATION = len(MIGRATIONS_LIST)
 

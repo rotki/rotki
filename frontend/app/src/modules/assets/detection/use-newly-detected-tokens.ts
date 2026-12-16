@@ -5,6 +5,7 @@ import { createSharedComposable } from '@vueuse/core';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { type MaybeRef, type Ref, watch } from 'vue';
+import { isEvmNft } from '@/modules/assets/nft-utils';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { fromRequest, type RequestError } from '@/modules/core/api/request-result';
 import { useSetting } from '@/modules/settings/use-setting';
@@ -42,7 +43,7 @@ export const useNewlyDetectedTokens = createSharedComposable((): UseNewlyDetecte
   }
 
   async function addNewDetectedToken(data: NewDetectedTokenInput): Promise<boolean> {
-    if (!get(notifyNewNfts) && data.tokenIdentifier.includes('erc721'))
+    if (!get(notifyNewNfts) && isEvmNft(data.tokenIdentifier))
       return false;
 
     if (data.isIgnored) {
