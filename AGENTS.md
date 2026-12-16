@@ -376,6 +376,9 @@ deriver), `use-settings-highlight.ts` (scroll/highlight), `controls/SettingsItem
   `ExchangeInterface` contract for authentication, balances, trades, and asset movements. Test with
   mocked data or the VCR workflow below as appropriate.
 
+Document API and websocket changes in `docs/api.rst` or `docs/websockets.rst`, and in
+`docs/dev_changelog.rst`.
+
 ### Backend HTTP/RPC tests and VCR
 
 - Any test whose external HTTP or RPC traffic can be captured by the project's VCR infrastructure
