@@ -6,7 +6,11 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken
-from rotkehlchen.constants.resolver import evm_address_to_identifier, identifier_to_evm_address
+from rotkehlchen.constants.resolver import (
+    evm_address_to_identifier,
+    identifier_to_evm_address,
+    tokenid_belongs_to_collection,
+)
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.globaldb.cache import (
@@ -25,6 +29,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.assets.asset import CryptoAsset
     from rotkehlchen.db.dbhandler import DBCursor, DBHandler
+    from rotkehlchen.types import EVM_TOKEN_KINDS_TYPE, ChecksumEvmAddress
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -80,6 +85,35 @@ def make_spam_nft_transfer_filter(chain_id: ChainID) -> Callable[[dict[str, Any]
         )
 
     return is_spam_transfer
+
+
+def is_spam_contract(
+        address: ChecksumEvmAddress,
+        chain_id: ChainID,
+        token_kind: EVM_TOKEN_KINDS_TYPE,
+) -> bool | None:
+    """Check if the tokens rotki knows of the given NFT contract tell that it is spam.
+
+    Returns False if the user marked any of them as not being spam, True if all of them are
+    marked as spam, and None if neither is the case.
+    """
+    collection = evm_address_to_identifier(address=address, chain_id=chain_id, token_type=token_kind)  # noqa: E501
+    with GlobalDBHandler().conn.read_ctx() as cursor:
+        if any(
+            tokenid_belongs_to_collection(identifier, f'{collection}/')
+            for identifier in globaldb_get_general_cache_values(
+                cursor=cursor,
+                key_parts=(CacheType.SPAM_ASSET_FALSE_POSITIVE,),
+            )
+        ):
+            return False
+
+        all_spam = cursor.execute(
+            'SELECT MIN(protocol IS ?) FROM evm_tokens WHERE address=? AND chain=? AND token_kind=?',  # noqa: E501
+            (SPAM_PROTOCOL, address, chain_id.serialize_for_db(), token_kind.serialize_for_db()),
+        ).fetchone()[0]
+
+    return True if all_spam == 1 else None
 
 
 def _save_or_update_spam_assets(

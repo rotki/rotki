@@ -136,7 +136,7 @@ def _query_or_get_given_token_info(
             if token_kind == TokenKind.ERC1155:
                 # name and symbol are not part of the ERC1155 standard, so a contract without
                 # them is still conformant
-                decimals = 0
+                decimals = 0 if decimals is None else decimals
                 symbol = info.get('symbol') or '' if symbol is None else symbol
                 name = info.get('name') or ERC1155_DEFAULT_NAME if name is None else name
             elif len(info) != 0:

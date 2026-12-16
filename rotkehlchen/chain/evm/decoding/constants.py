@@ -4,6 +4,7 @@ from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.optimism.constants import CPT_OPTIMISM
 from rotkehlchen.history.events.structures.types import HistoryEventType
+from rotkehlchen.types import ChainID
 
 if TYPE_CHECKING:
     from eth_typing import ABI
@@ -23,6 +24,28 @@ OUTGOING_EVENT_TYPES: Final = {
 
 # keccak of Transfer(address,address,uint256)
 ERC20_OR_ERC721_TRANSFER: Final = b'\xdd\xf2R\xad\x1b\xe2\xc8\x9bi\xc2\xb0h\xfc7\x8d\xaa\x95+\xa7\xf1c\xc4\xa1\x16(\xf5ZM\xf5#\xb3\xef'  # noqa: E501
+# keccak of TransferSingle(address,address,address,uint256,uint256)
+ERC1155_TRANSFER_SINGLE: Final = b'\xc3\xd5\x81h\xc5\xaes\x97s\x1d\x06=[\xbf=exTBsC\xf4\xc0\x83$\x0fz\xac\xaa-\x0fb'  # noqa: E501
+# keccak of TransferBatch(address,address,address,uint256[],uint256[])
+ERC1155_TRANSFER_BATCH: Final = b'J9\xdc\x06\xd4\xc0\xdb\xc6Kp\xaf\x90\xfdi\x8a#:Q\x8a\xa5\xd0~Y]\x98;\x8c\x05&\xc8\xf7\xfb'  # noqa: E501
+# Contracts whose ERC1155 tokens are positions in a market. Their amounts are in the decimals of
+# the collateral and each outcome is a new token, so they need their own decoder.
+ERC1155_POSITION_CONTRACTS: Final = {
+    ChainID.ETHEREUM: frozenset((
+        string_to_evm_address('0xC59b0e4De5F1248C1140964E0fF287B192407E0C'),  # conditional tokens
+    )),
+    ChainID.GNOSIS: frozenset((
+        string_to_evm_address('0xCeAfDD6bc0bEF976fdCd1112955828E00543c0Ce'),  # conditional tokens
+    )),
+    ChainID.POLYGON_POS: frozenset((
+        string_to_evm_address('0x4D97DCd97eC945f40cF65F87097ACe5EA0476045'),  # conditional tokens, used by Polymarket  # noqa: E501
+        string_to_evm_address('0x006F54F7f9A22e0000CC2AB60031000000ae9fEF'),  # Polymarket
+    )),
+}
+# ERC1155 contracts have no standard way to tell their decimals. All others have whole amounts.
+ERC1155_DECIMALS: Final = {
+    (ChainID.GNOSIS, string_to_evm_address('0xc12C1E50ABB450d6205Ea2C3Fa861b3B834d13e8')): 18,  # Circles  # noqa: E501
+}
 # keccak of approve(address,uint256)
 ERC20_OR_ERC721_APPROVE: Final = b'\x8c[\xe1\xe5\xeb\xec}[\xd1OqB}\x1e\x84\xf3\xdd\x03\x14\xc0\xf7\xb2)\x1e[ \n\xc8\xc7\xc3\xb9%'  # noqa: E501
 # keccak of DelegateChanged(address,address,address)

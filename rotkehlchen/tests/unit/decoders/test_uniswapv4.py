@@ -30,7 +30,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_POLYGON_POS,
 )
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
-from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.ethereum import add_evm_nft, get_decoded_events_of_transaction
 from rotkehlchen.types import (
     ChecksumEvmAddress,
     TimestampMS,
@@ -731,6 +731,11 @@ def test_swap_via_erc4337_bundled_tx_on_base(
     """Test that a Uniswap V4 swap executed via an ERC-4337 bundled transaction
     is correctly decoded as a swap. The bundler submits multiple UserOperations
     in one tx, so events from other users' operations must not leak into ours."""
+    zora_reward = add_evm_nft(  # burned in the same operation. Not part of the swap
+        database=base_inquirer.database,
+        identifier='eip155:8453/erc1155:0x7777777b3eA6C126942BB14dD5C3C11D365C385D/1',
+        name='Zora reward',
+    )
     events, _ = get_decoded_events_of_transaction(
         evm_inquirer=base_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash('0x13020b28e7f28558b9cf07a1be11bc898d3de99d8414a8b9a4e7b60a4e4cb7a3')),  # noqa: E501
@@ -747,9 +752,21 @@ def test_swap_via_erc4337_bundled_tx_on_base(
         location_label=(user_address := base_accounts[0]),
         notes=f'Receive {receive_eth} ETH from 0x7777777b3eA6C126942BB14dD5C3C11D365C385D',
         address=string_to_evm_address('0x7777777b3eA6C126942BB14dD5C3C11D365C385D'),
+    ), EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=375,
+        timestamp=timestamp,
+        location=LOCATION_BASE,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=zora_reward,
+        amount=FVal(111),
+        location_label=user_address,
+        notes=f'Send 111 Zora reward with id 1 from {user_address} to {ZERO_ADDRESS}',
+        address=ZERO_ADDRESS,
     ), EvmSwapEvent(
         tx_ref=tx_hash,
-        sequence_index=2,
+        sequence_index=376,
         timestamp=timestamp,
         location=LOCATION_BASE,
         event_subtype=HistoryEventSubType.SPEND,
@@ -761,7 +778,7 @@ def test_swap_via_erc4337_bundled_tx_on_base(
         address=(universal_router := string_to_evm_address('0x6fF5693b99212Da76ad316178A184AB56D299b43')),  # noqa: E501
     ), EvmSwapEvent(
         tx_ref=tx_hash,
-        sequence_index=3,
+        sequence_index=377,
         timestamp=timestamp,
         location=LOCATION_BASE,
         event_subtype=HistoryEventSubType.RECEIVE,

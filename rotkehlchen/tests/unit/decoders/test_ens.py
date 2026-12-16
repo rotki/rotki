@@ -25,6 +25,7 @@ from rotkehlchen.chain.ethereum.modules.ens.decoder import (
     EnsDecoder,
     _save_hash_mappings_get_fullname,
 )
+from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
 from rotkehlchen.chain.evm.decoding.ens.content_hash import decode_content_hash
 from rotkehlchen.chain.evm.decoding.structures import DecoderContext
@@ -40,7 +41,7 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
-from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.ethereum import add_evm_nft, get_decoded_events_of_transaction
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
     CacheType,
@@ -304,6 +305,11 @@ def test_set_attribute_v2(ethereum_inquirer, ethereum_accounts, add_subgraph_api
 def test_register_v2(ethereum_inquirer, ethereum_accounts, add_subgraph_api_key):  # pylint: disable=unused-argument
     """Test that registering an ens name using eth registar deployed in March 2023 works"""
     user_address = ethereum_accounts[0]
+    ens_token = add_evm_nft(  # the name is also an ERC1155 token since it is wrapped
+        database=ethereum_inquirer.database,
+        identifier=f'eip155:1/erc1155:0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401/{int(token_id := '0x90c415bc9855c09ff21fab6f42d3d2d67a45f5dc8dfd1d6c7e991ee9243db6e3', 16)}',  # noqa: E501
+        name='NameWrapper',
+    )
     events, decoder = get_decoded_events_of_transaction(
         evm_inquirer=ethereum_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash('0x5150f6e1c76b74fa914e06df9e56577cdeec0faea11f9949ff529daeb16b1c76')),  # noqa: E501
@@ -351,6 +357,18 @@ def test_register_v2(ethereum_inquirer, ethereum_accounts, add_subgraph_api_key)
             address=ENS_REGISTRY_WITH_FALLBACK,
         ), EvmEvent(
             tx_ref=tx_hash,
+            sequence_index=287,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=ens_token,
+            amount=ONE,
+            location_label=user_address,
+            notes=f'Receive 1 NameWrapper with id {int(token_id, 16)} from {ZERO_ADDRESS} to {user_address}',  # noqa: E501
+            address=ZERO_ADDRESS,
+        ), EvmEvent(
+            tx_ref=tx_hash,
             sequence_index=289,
             timestamp=timestamp,
             location=LOCATION_ETHEREUM,
@@ -387,6 +405,11 @@ def test_register_v2_with_refund(
         add_subgraph_api_key: None,
 ) -> None:
     """Test that a registration with a refund on the new eth registar is decoded correctly."""
+    ens_token = add_evm_nft(  # the name is also an ERC1155 token since it is wrapped
+        database=ethereum_inquirer.database,
+        identifier=f'eip155:1/erc1155:0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401/{int(token_id := '0xcab0f008096b10c5b1ee8668d481a092962658e81469dcfb5bc65cd167900a84', 16)}',  # noqa: E501
+        name='NameWrapper',
+    )
     tx_hash = deserialize_evm_tx_hash('0x0aa66c2ca8d917c7b18a0ba022abcacdca6e50d10a941e6f57c58e329f448ee6')  # noqa: E501
     events, decoder = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)  # noqa: E501
     user_address, timestamp, expires_timestamp = ethereum_accounts[0], TimestampMS(1723826543000), Timestamp(1786898543)  # noqa: E501
@@ -429,6 +452,18 @@ def test_register_v2_with_refund(
             notes='Transfer eth node ownership of subnode javxq.eth to 0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401',  # noqa: E501
             counterparty=CPT_ENS,
             address=ENS_REGISTRY_WITH_FALLBACK,
+        ), EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=291,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=ens_token,
+            amount=ONE,
+            location_label=user_address,
+            notes=f'Receive 1 NameWrapper with id {int(token_id, 16)} from {ZERO_ADDRESS} to {user_address}',  # noqa: E501
+            address=ZERO_ADDRESS,
         ), EvmEvent(
             tx_ref=tx_hash,
             sequence_index=293,
@@ -503,6 +538,11 @@ def test_register_v2_with_refund(
 def test_register_v2_spend_before_refund(ethereum_inquirer, ethereum_accounts):
     """Test for the flow, where a smart account pays the ENS controller through EntryPoint,
     then receives a refund from the controller in a later internal tx"""
+    ens_token = add_evm_nft(  # the name is also an ERC1155 token since it is wrapped
+        database=ethereum_inquirer.database,
+        identifier=f'eip155:1/erc1155:0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401/{int(token_id := '0x080c3a9748f1df968ec8399d8f9cd1dbce8d4e94de3a35d1d06ea5b4fdf38eea', 16)}',  # noqa: E501
+        name='NameWrapper',
+    )
     events, decoder = get_decoded_events_of_transaction(
         evm_inquirer=ethereum_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash('0xe1a1c33b86b46b37f7581c19500dd55cf6f8d9488d0ecb1cc12ce622ca1d745b')),  # noqa: E501
@@ -534,6 +574,18 @@ def test_register_v2_spend_before_refund(ethereum_inquirer, ethereum_accounts):
             location_label=user_address,
             notes='Spend 0.00010353540632584 ETH as ERC-4337 fee via 0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789',  # noqa: E501
             address=string_to_evm_address('0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789'),
+        ), EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=285,
+            timestamp=TimestampMS(1767674711000),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=ens_token,
+            amount=ONE,
+            location_label=user_address,
+            notes=f'Receive 1 NameWrapper with id {int(token_id, 16)} from {ZERO_ADDRESS} to {user_address}',  # noqa: E501
+            address=ZERO_ADDRESS,
         ), EvmEvent(
             tx_ref=tx_hash,
             sequence_index=291,
@@ -1268,10 +1320,16 @@ def test_ens_v2_create_account(ethereum_inquirer, ethereum_accounts):
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('ethereum_accounts', [['0xc37b40ABdB939635068d3c5f13E7faF686F03B65']])
 def test_ens_v2_migrate_name(ethereum_inquirer, ethereum_accounts):
-    """Test that migrating an unwrapped ENS v1 name to v2 is decoded as a single migrate event
-    and that the v1 registry owner/resolver logs of the migration are not decoded on their own.
+    """Test that migrating an unwrapped ENS v1 name to v2 is decoded as a migrate event,
+    that the v2 token is received, and that the v1 registry owner/resolver logs of the
+    migration are not decoded on their own.
     """
     user_address = ethereum_accounts[0]
+    ens_token = add_evm_nft(  # the name is also an ERC1155 token since it is in ENS v2
+        database=ethereum_inquirer.database,
+        identifier=f'eip155:1/erc1155:0xf60aba43E1f7F3DAB1186Ff03B561401C9Df85E2/{int(token_id := '0x3ad5e1887ef8024efa6d5070ccfda4868783a5343e1089e47fda9b4f00000000', 16)}',  # noqa: E501
+        name='ENS v2 name',
+    )
     events, _ = get_decoded_events_of_transaction(
         evm_inquirer=ethereum_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash('0x566272cb6ff182335281e4f06e356dbb07be6792ec4a2eebe58f23e747281a39')),  # noqa: E501
@@ -1302,6 +1360,18 @@ def test_ens_v2_migrate_name(ethereum_inquirer, ethereum_accounts):
             counterparty=CPT_ENS,
             address=ENS_V2_UNLOCKED_MIGRATION_CONTROLLER,
             extra_data={'name': 'yabir.eth', 'expires': 1833929774},
+        ), EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=732,
+            timestamp=timestamp,
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=ens_token,
+            amount=ONE,
+            location_label=user_address,
+            notes=f'Receive 1 ENS v2 name with id {int(token_id, 16)} from {ZERO_ADDRESS} to {user_address}',  # noqa: E501
+            address=ZERO_ADDRESS,
         ),
     ]
 

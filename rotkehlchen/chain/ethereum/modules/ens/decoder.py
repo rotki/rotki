@@ -455,8 +455,8 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
         """Decode the migration of a name from ENS v1 to ENS v2. The v2 registry logs a
         LabelRegistered with the migration controller as sender when that happens.
 
-        The v2 token is an ERC-1155 that is not decoded, so the migration is represented by
-        the v1 ERC-721 that leaves the user.
+        The migration is represented by the v1 ERC-721 that leaves the user. The ERC-1155 token
+        of the v2 name is decoded as any other token that is received.
         """
         if (
             context.tx_log.topics[0] != LABEL_REGISTERED or

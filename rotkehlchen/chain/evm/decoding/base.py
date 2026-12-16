@@ -85,6 +85,14 @@ class BaseEvmDecoderTools(BaseDecoderTools[EvmTxReceipt, ChecksumEvmAddress, EVM
 
         return self.sequence_counter + tx_log.log_index
 
+    def get_additional_sequence_index(self, tx_log: EvmTxReceiptLog) -> int:
+        """Get the sequence index for one more event of a log that already has an event.
+        Places it right after the previous event of the log, and moves the events of all later
+        logs by one to make space for it. So it must be used before processing the next log.
+        """
+        self.sequence_counter += 1
+        return self.get_sequence_index(tx_log)
+
     def maybe_get_proxy_owner(self, address: ChecksumEvmAddress) -> ChecksumEvmAddress | None:  # pylint: disable=unused-argument
         """
         Checks whether given address is a proxy owned by any of the tracked accounts.
@@ -156,6 +164,45 @@ class BaseEvmDecoderTools(BaseDecoderTools[EvmTxReceipt, ChecksumEvmAddress, EVM
         if notes is None:
             event.notes = event.auto_notes()  # set so that protocol decoders can extend them
         return event
+
+    def decode_erc1155_transfer(
+            self,
+            token: EvmToken,
+            amount_raw: int,
+            from_address: ChecksumEvmAddress,
+            to_address: ChecksumEvmAddress,
+            sequence_index: int,
+            transaction: EvmTransaction,
+    ) -> EvmEvent | None:
+        """Create the event for the transfer of an ERC1155 token. The sequence index is given since
+        a single log can have transfers of many tokens. Returns None if no side is tracked."""
+        if (direction_result := self.decode_direction(
+            from_address=from_address,
+            to_address=to_address,
+        )) is None:
+            return None
+
+        event_type, event_subtype, location_label, address, counterparty, verb = direction_result
+        amount = token_normalized_value(token_amount=amount_raw, token=token)
+        notes = f'{verb} {amount} {token.name} with id {tokenid_to_collectible_id(token.identifier)} '  # noqa: E501
+        if event_type in {HistoryEventType.SPEND, HistoryEventType.TRANSFER}:
+            notes += f'from {location_label} to {counterparty or address}'
+        else:
+            notes += f'from {counterparty or address} to {location_label}'
+
+        return self.make_event(
+            tx_ref=transaction.tx_hash,
+            sequence_index=sequence_index,
+            timestamp=transaction.timestamp,
+            event_type=event_type,
+            event_subtype=event_subtype,
+            asset=token,
+            amount=amount,
+            location_label=location_label,
+            notes=notes,
+            address=address,
+            counterparty=counterparty,
+        )
 
     def make_event(
             self,

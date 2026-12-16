@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`4911` Transfers of ERC1155 tokens are now decoded in transaction history, with one event per token. Transactions that rotki already has are decoded again after the upgrade. A token that a contract sends to more than 50 wallets in a transaction you did not send is marked as spam and ignored, unless you have used that contract before. You can undo this from the ignored assets. Polymarket positions are not decoded yet.
 * :feature:`-` You can now add ERC1155 tokens in the asset manager, by their contract address and collectible ID. Their balances are not queried yet.
 * :feature:`13864` The Missing prices dialog can now exclude an asset from current valuation, such as a leftover balance of a retired protocol. rotki stops looking up its current price and leaves it out of the current balances and totals, while its history, past prices and profit and loss reports stay unchanged. A note under the dashboard assets says how many assets are excluded, and lets you include them again. Each row also offers to ignore the asset, explaining that ignoring changes accounting.
 * :feature:`-` Swaps settled through CoW Swap on Solana are now decoded in transaction history.

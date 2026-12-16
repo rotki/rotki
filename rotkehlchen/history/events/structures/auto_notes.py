@@ -33,6 +33,12 @@ def sql_string_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def is_evm_nft_identifier(identifier: str) -> bool:
+    """Whether the asset is an NFT. The notes of their transfers are stored, since they have the
+    token id."""
+    return '/erc721:' in identifier or '/erc1155:' in identifier
+
+
 class AutoNotesTemplate:
     """A note template with python `str.format` placeholders that can also be rendered as an
     SQL concatenation of arbitrary column expressions, one per placeholder."""
@@ -204,7 +210,7 @@ def _kraken_staking_sql() -> str:
 
 def _evm_transfer_sql(event_type: HistoryEventType) -> str:
     """Plain transfer text of the given type. Native assets name only the other side, tokens
-    both and ERC721 transfers have no generated text. Valid in a chain_events_info lookup."""
+    both and NFT transfers have no generated text. Valid in a chain_events_info lookup."""
     outgoing = event_type in OUTGOING_TRANSFER_TYPES
     fields = _COMMON_FIELDS | {
         'verb': sql_string_literal(TRANSFER_VERBS[event_type]),
@@ -214,7 +220,7 @@ def _evm_transfer_sql(event_type: HistoryEventType) -> str:
     token_template = TOKEN_TRANSFER_OUT_TEMPLATE if outgoing else TOKEN_TRANSFER_IN_TEMPLATE
     return _plain_transfer_sql(event_type, (
         f'CASE WHEN {_NATIVE_ASSET_SQL} THEN {NATIVE_TRANSFER_TEMPLATE.to_sql(preposition=sql_string_literal("to" if outgoing else "from"), **fields)} '  # noqa: E501
-        f"WHEN asset NOT LIKE '%/erc721:%' THEN {token_template.to_sql(**fields)} END"
+        f"WHEN asset NOT LIKE '%/erc721:%' AND asset NOT LIKE '%/erc1155:%' THEN {token_template.to_sql(**fields)} END"  # noqa: E501
     ))
 
 
@@ -355,7 +361,7 @@ def _format_evm_transfer_note(
             preposition='to' if outgoing else 'from',
             counterparty_or_address=other,
         )
-    if '/erc721:' not in asset_id and location_label is not None:
+    if not is_evm_nft_identifier(asset_id) and location_label is not None:
         template = TOKEN_TRANSFER_OUT_TEMPLATE if outgoing else TOKEN_TRANSFER_IN_TEMPLATE
         return template.format(
             verb=TRANSFER_VERBS[event_type],
