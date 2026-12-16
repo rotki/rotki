@@ -1147,6 +1147,7 @@ def test_api_query_retry_on_status_code_429(function_scope_binance):
     get_response = get_mocked_response()
     with (
         patch.object(binance, 'offset_ms', new=1000),
+        patch('rotkehlchen.exchanges.binance.cancellable_sleep') as sleep,
         patch.object(binance.session, 'request', side_effect=mock_response) as binance_mock_get,
     ):
         with pytest.raises(RemoteError) as e:
@@ -1161,6 +1162,7 @@ def test_api_query_retry_on_status_code_429(function_scope_binance):
             )
 
         assert 'myTrades failed with HTTP status code: 418' in str(e.value)
+        assert sleep.call_args_list == [call(5), call(10)]
         assert binance_mock_get.call_args_list == expected_calls
 
 

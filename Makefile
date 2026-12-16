@@ -2,11 +2,18 @@ COMMON_LINT_PATHS = rotkehlchen/ rotkehlchen_mock/ package.py docs/conf.py
 TOOLS_LINT_PATH = tools/
 ALL_LINT_PATHS = $(COMMON_LINT_PATHS) $(TOOLS_LINT_PATH)
 
-lint:
+.PHONY: lint lint-fast lint-mypy lint-analysis
+lint: lint-fast lint-mypy lint-analysis
+
+lint-fast:
 	ruff check $(ALL_LINT_PATHS)
 	double-indent --dry-run $(ALL_LINT_PATHS)
 	./tools/find-duplicate-constants/run.sh
+
+lint-mypy:
 	mypy $(COMMON_LINT_PATHS) --install-types --non-interactive
+
+lint-analysis:
 	@set -e; \
 	(PYRIGHT_PYTHON_IGNORE_WARNINGS=1 pyright $(COMMON_LINT_PATHS)) & pyright_pid=$$!; \
 	(pylint --rcfile .pylint.rc $(ALL_LINT_PATHS)) & pylint_pid=$$!; \

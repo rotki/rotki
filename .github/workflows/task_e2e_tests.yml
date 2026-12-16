@@ -21,7 +21,10 @@ jobs:
     name: 'Build Frontend'
     if: ${{ !inputs.build_only }}
     runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
     permissions:
+      actions: read  # download latest nightly e2e-durations artifact
       contents: read
     steps:
       - name: Checkout
@@ -32,6 +35,44 @@ jobs:
 
       - name: Setup frontend
         uses: $/.github/actions/setup-frontend
+
+      # Nightly runs on develop publish an e2e-durations artifact with a 7-day expiry.
+      # Look it up by name so non-e2e nightly failures do not block fresh weights, and
+      # fall back to the committed .github/scripts/e2e-durations.json if absent or unavailable.
+      - name: Find latest shard timings artifact
+        id: timings-artifact
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=e2e-durations&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "develop" and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .workflow_run.id // empty')
+          if [[ -n "$run_id" ]]; then
+            echo "Found e2e-durations artifact from run $run_id"
+            echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          else
+            echo "No unexpired e2e-durations artifact found on develop; will use committed defaults"
+          fi
+
+      - name: Download latest shard timings artifact
+        if: steps.timings-artifact.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: e2e-durations
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.timings-artifact.outputs.run_id }}
+          path: ${{ runner.temp }}/e2e-durations
+
+      - name: Balance spec files by recorded duration
+        id: plan
+        working-directory: ./frontend
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/discovery.json
+        run: |
+          pnpm run test:e2e --list --project=chromium --reporter=json
+          node ../.github/scripts/e2e-shards.mjs --weights "$RUNNER_TEMP/e2e-durations/e2e-durations.json" "$PLAYWRIGHT_JSON_OUTPUT_FILE" 8 > "$RUNNER_TEMP/shards.json"
+          echo "shards=$(cat "$RUNNER_TEMP/shards.json")" >> "$GITHUB_OUTPUT"
 
       - name: Build frontend
         working-directory: ./frontend/app
@@ -55,6 +96,7 @@ jobs:
     name: 'Build Rust services'
     runs-on: ubuntu-latest
     permissions:
+      actions: read  # download latest nightly e2e-durations artifact
       contents: read
     steps:
       - name: Checkout
@@ -97,6 +139,7 @@ jobs:
     name: 'Build Backend'
     runs-on: ubuntu-latest
     permissions:
+      actions: read  # download latest nightly e2e-durations artifact
       contents: read
     steps:
       - name: Checkout
@@ -154,9 +197,9 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        shard: [ 1, 2, 3, 4 ]
+      matrix: ${{ fromJSON(needs.build-frontend.outputs.shards) }}
     permissions:
+      actions: read  # download latest nightly e2e-durations artifact
       contents: read
       id-token: write  # authenticate the Codecov upload with OIDC
     steps:
@@ -229,9 +272,11 @@ jobs:
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
           E2E_COVERAGE: true
           VITE_COVERAGE: true
-          SHARD: ${{ matrix.shard }}
-        run: pnpm run test:e2e --project=chromium "--shard=${SHARD}/4"
-        working-directory: ./frontend/app
+          SPEC_FILES: ${{ matrix.files }}
+        run: |
+          printf '%s\n' "$SPEC_FILES" > "$RUNNER_TEMP/specs.txt"
+          pnpm run test:e2e --project=chromium --test-list "$RUNNER_TEMP/specs.txt"
+        working-directory: ./frontend
 
       - name: Generate coverage report
         if: success()
@@ -250,8 +295,8 @@ jobs:
           flags: frontend_integration
           fail_ci_if_error: false
 
-      # Playwright splits shards by test count, not duration, so the per-test timings are what
-      # rebalancing the shards is decided from.
+      # Nightly runs merge these reports into the e2e-durations artifact (falling back to
+      # .github/scripts/e2e-durations.json when none is available).
       - name: Upload test timings
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: success() || failure()

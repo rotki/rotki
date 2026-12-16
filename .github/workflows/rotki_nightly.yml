@@ -49,8 +49,44 @@ jobs:
     if: ${{ always() && (github.repository == 'rotki/rotki' || github.event_name != 'schedule') }}
     needs: [ 'macos' ]
     permissions:
+      actions: read  # download latest nightly e2e-durations artifact
       contents: read
       id-token: write  # the Codecov upload authenticates with OIDC
+
+  e2e-timings:
+    name: 'Publish e2e shard timings'
+    # Publish refreshed weights from successful develop runs with a 7-day expiry so PRs
+    # download a current baseline without picking up experimental timings from `tests`.
+    if: ${{ !cancelled() && needs.e2e.result == 'success' && ((github.event_name == 'schedule' && github.repository == 'rotki/rotki') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')) }}
+    needs: [ 'e2e' ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download test timings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: test-timings-shard-*
+          path: e2e-timings
+
+      - name: Merge shard timings
+        run: |
+          shopt -s nullglob
+          reports=(e2e-timings/test-timings-shard-*/results.json)
+          node .github/scripts/e2e-shards.mjs --refresh "${reports[@]}" > "$RUNNER_TEMP/e2e-durations.json"
+
+      - name: Upload shard timings artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: e2e-durations
+          path: ${{ runner.temp }}/e2e-durations.json
+          retention-days: 7
 
   backend-coverage:
     name: 'Backend coverage upload'

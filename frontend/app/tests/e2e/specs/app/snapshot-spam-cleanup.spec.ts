@@ -1,5 +1,6 @@
 import type { SnapshotEditorPage } from '../../pages/snapshot-editor-page';
 import { expect } from '@playwright/test';
+import { backendUrl } from '../../../../playwright.config';
 import { cleanupContext, createLoggedInContext, type SharedTestContext, test } from '../../fixtures/test-fixtures';
 import { apiGetNetValue, apiGetSnapshot, apiMarkSpam } from '../../helpers/snapshot-api';
 import { type BalanceRow, type LocationRow, writeFixturesToTmp } from '../../helpers/snapshot-csv';
@@ -81,17 +82,43 @@ const SPLIT_LOCATIONS: LocationRow[] = [
 test.describe.serial('removing a mispriced asset from a snapshot', () => {
   let ctx: SharedTestContext;
 
+  async function seedSnapshot(timestamp: number, balances: BalanceRow[], locations: LocationRow[]): Promise<void> {
+    const fixtures = writeFixturesToTmp(timestamp, balances, locations);
+    try {
+      const response = await ctx.sharedPage.request.put(`${backendUrl}/api/1/snapshots`, {
+        data: {
+          balances_snapshot_file: fixtures.balancesPath,
+          location_data_snapshot_file: fixtures.locationsPath,
+        },
+      });
+      if (!response.ok())
+        throw new Error(`Failed to import snapshot at ${timestamp}: ${await response.text()}`);
+    }
+    finally {
+      fixtures.cleanup();
+    }
+  }
+
   test.beforeAll(async ({ browser, request }) => {
     ctx = await createLoggedInContext(browser, request, { disableModules: true });
     await apiMarkSpam(ctx.sharedPage.request, [SPAM_TOKEN, SECOND_SPAM_TOKEN]);
-  });
+    await seedSnapshot(NOT_SPAM_TIMESTAMP, balancesWith(REAL_TOKEN), LOWERED_LOCATIONS);
+    await seedSnapshot(INFLATED_TIMESTAMP, balancesWith(SPAM_TOKEN), INFLATED_LOCATIONS);
+    await seedSnapshot(SPLIT_TIMESTAMP, balancesWith(SPAM_TOKEN), SPLIT_LOCATIONS);
+    await seedSnapshot(TYPO_TIMESTAMP, balancesWith(SPAM_TOKEN, TYPO_SPAM_VALUE), TYPO_LOCATIONS);
+    await seedSnapshot(RECONCILE_TIMESTAMP, balancesWith(SPAM_TOKEN), LOWERED_LOCATIONS);
+    await seedSnapshot(TWO_SPAM_TIMESTAMP, [
+      ...balancesWith(SPAM_TOKEN),
+      { amount: '1000000', assetIdentifier: SECOND_SPAM_TOKEN, category: 'asset', usdValue: '2000000000000000000000000000000000' },
+    ], LOWERED_LOCATIONS);
+    await seedSnapshot(OVERDRAWN_TIMESTAMP, REAL_BALANCES, [
+      { location: 'blockchain', usdValue: '60000' },
+      { location: 'banks', usdValue: '60000' },
+      { location: 'total', usdValue: '120000' },
+    ]);
 
-  test.afterAll(async () => {
-    await cleanupContext(ctx);
-  });
-
-  async function importSnapshot(timestamp: number, balances: BalanceRow[], locations: LocationRow[]): Promise<void> {
-    const fixtures = writeFixturesToTmp(timestamp, balances, locations);
+    // The UI import logs out. One login then loads all eight snapshots and the ignored assets.
+    const fixtures = writeFixturesToTmp(LOWERED_TIMESTAMP, balancesWith(SPAM_TOKEN), LOWERED_LOCATIONS);
     try {
       const dashboard = new DashboardPage(ctx.sharedPage);
       await dashboard.visit();
@@ -100,14 +127,17 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
       await importDialog.uploadBalanceCsv(fixtures.balancesPath);
       await importDialog.uploadLocationCsv(fixtures.locationsPath);
       await importDialog.import();
-      // A successful import logs out after ~3s.
       await ctx.sharedPage.locator('[data-testid=username-input]').waitFor({ state: 'visible', timeout: 10_000 });
       await ctx.app.login(ctx.username);
     }
     finally {
       fixtures.cleanup();
     }
-  }
+  });
+
+  test.afterAll(async () => {
+    await cleanupContext(ctx);
+  });
 
   async function openEditor(timestamp: number): Promise<SnapshotEditorPage> {
     const list = new SnapshotListPage(ctx.sharedPage);
@@ -130,9 +160,7 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
     expect(netValue.get(timestamp)).toBe(REAL_TOTAL);
   }
 
-  test('removes the spam balance behind a mismatch in one step', async () => {
-    await importSnapshot(LOWERED_TIMESTAMP, balancesWith(SPAM_TOKEN), LOWERED_LOCATIONS);
-    // The graph subtracts the ignored spam value from a total that no longer holds it.
+  test('removes the spam balance that makes the graph negative in one step', async () => {
     expect((await apiGetNetValue(ctx.sharedPage.request)).get(LOWERED_TIMESTAMP)).toBeLessThan(0);
 
     const editor = await openEditor(LOWERED_TIMESTAMP);
@@ -150,8 +178,6 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
   });
 
   test('removes an asset that is not spam when it is the whole mismatch', async () => {
-    await importSnapshot(NOT_SPAM_TIMESTAMP, balancesWith(REAL_TOKEN), LOWERED_LOCATIONS);
-
     const editor = await openEditor(NOT_SPAM_TIMESTAMP);
     await expect(editor.balanceDeleteButton('ETH')).toBeDisabled();
     await expect(editor.gapAssets).toHaveText(TOKEN_SYMBOL);
@@ -164,8 +190,6 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
   });
 
   test('removes a spam balance the locations still hold', async () => {
-    await importSnapshot(INFLATED_TIMESTAMP, balancesWith(SPAM_TOKEN), INFLATED_LOCATIONS);
-
     const editor = await openEditor(INFLATED_TIMESTAMP);
     await expect(editor.mismatchBanner).toBeHidden();
 
@@ -179,8 +203,6 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
   });
 
   test('removes a spam balance spread over two locations without typing the shares', async () => {
-    await importSnapshot(SPLIT_TIMESTAMP, balancesWith(SPAM_TOKEN), SPLIT_LOCATIONS);
-
     const editor = await openEditor(SPLIT_TIMESTAMP);
     await editor.showExcludedRows();
     // Kraken holds only spam, so it fills whole and blockchain gives up just the rest, keeping its real value.
@@ -192,8 +214,6 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
   });
 
   test('removes a spam balance when the typed totals are a little off and reconciles the rest', async () => {
-    await importSnapshot(TYPO_TIMESTAMP, balancesWith(SPAM_TOKEN, TYPO_SPAM_VALUE), TYPO_LOCATIONS);
-
     const editor = await openEditor(TYPO_TIMESTAMP);
     await expect(editor.gapAssets).toHaveText(TOKEN_SYMBOL);
     await editor.removeGapRowsButton.click();
@@ -208,12 +228,6 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
   });
 
   test('removes several spam balances left out of the totals together', async () => {
-    const balances: BalanceRow[] = [
-      ...balancesWith(SPAM_TOKEN),
-      { amount: '1000000', assetIdentifier: SECOND_SPAM_TOKEN, category: 'asset', usdValue: '2000000000000000000000000000000000' },
-    ];
-    await importSnapshot(TWO_SPAM_TIMESTAMP, balances, LOWERED_LOCATIONS);
-
     const editor = await openEditor(TWO_SPAM_TIMESTAMP);
     await expect(editor.gapAssets).toContainText(TOKEN_SYMBOL);
     await expect(editor.gapAssets).toContainText(SECOND_SPAM_SYMBOL);
@@ -227,13 +241,6 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
   });
 
   test('points to the locations when none can absorb what the balances fall short by', async () => {
-    const locations: LocationRow[] = [
-      { location: 'blockchain', usdValue: '60000' },
-      { location: 'banks', usdValue: '60000' },
-      { location: 'total', usdValue: '120000' },
-    ];
-    await importSnapshot(OVERDRAWN_TIMESTAMP, REAL_BALANCES, locations);
-
     const editor = await openEditor(OVERDRAWN_TIMESTAMP);
     await expect(editor.mismatchBanner).toBeVisible();
     await expect(editor.noReconcileTarget).toBeVisible();
@@ -241,8 +248,6 @@ test.describe.serial('removing a mispriced asset from a snapshot', () => {
   });
 
   test('can still reconcile the difference first and then delete the spam balance', async () => {
-    await importSnapshot(RECONCILE_TIMESTAMP, balancesWith(SPAM_TOKEN), LOWERED_LOCATIONS);
-
     const editor = await openEditor(RECONCILE_TIMESTAMP);
     await expect(editor.removeGapRowsButton).toBeVisible();
 

@@ -54,12 +54,17 @@ jobs:
                 run_tag: run frontend
                 implies: [e2e]
               - name: e2e
-                paths: [.github/workflows/task_e2e_tests.yml]
+                paths:
+                  - .github/workflows/task_e2e_tests.yml
+                  - .github/scripts/e2e-shards.mjs
+                  - .github/scripts/e2e-durations.json
                 run_tag: run e2e
               - name: backend
                 paths:
                   - rotkehlchen
                   - pyproject.toml
+                  - Makefile
+                  - .github/scripts/resolve-cassettes.sh
                   - .github/workflows/task_backend_tests.yml
                 run_tag: run backend
                 skip_tag: skip py tests
@@ -497,8 +502,9 @@ jobs:
           cargo test -p starling-core --locked --test windows_lifecycle --no-run
           cargo test -p starling-core --locked --test process_tree_python_bundle --no-run
 
-  lint-backend:
-    name: 'Backend lint'
+  # mypy's worker pool competes with Pyright and Pylint on a single runner.
+  mypy:
+    name: 'Backend mypy'
     needs: [ 'check-changes', 'check-typos' ]
     if: ${{ github.event_name != 'push' && needs.check-changes.outputs.backend_tasks }}
     runs-on: ubuntu-latest
@@ -509,7 +515,39 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0  # full history so the diff-scoped logging lint can reach the PR base
+
+      - name: Setup python and uv
+        uses: $/.github/actions/setup-python-uv
+
+      - name: Install dependencies
+        run: uv sync --locked --group lint
+
+      - name: Cache incremental mypy analysis for subsequent pushes to this PR
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .mypy_cache
+          key: ${{ runner.os }}-mypy-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/.env.ci') }}
+
+      - name: Mypy
+        run: uv run make lint-mypy
+
+  lint-backend:
+    name: 'Backend lint'
+    needs: [ 'check-changes', 'check-typos' ]
+    if: ${{ github.event_name != 'push' && needs.check-changes.outputs.backend_tasks }}
+    runs-on: ubuntu-latest
+    outputs:
+      cassette_repository: ${{ steps.cassettes.outputs.repository }}
+      cassette_sha: ${{ steps.cassettes.outputs.sha }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          # The diff-scoped logging lint needs the PR base, the merge commit's first parent.
+          fetch-depth: 2
 
       - name: Setup python and uv
         uses: $/.github/actions/setup-python-uv
@@ -542,16 +580,28 @@ jobs:
 
       - name: Lint
         env:
-          LINT_DIFF_BASE: ${{ github.event.pull_request.base.sha }}  # diff-scoped logging lint base
-        run: uv run make lint
+          LINT_DIFF_BASE: HEAD^1  # diff-scoped logging lint base (merge commit's first parent)
+        run: uv run make lint-fast lint-analysis
+
+      - name: Ensure VCR branch is fully rebased
+        id: cassettes
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          SOURCE_BRANCH: ${{ github.head_ref }}
+          TARGET_BRANCH: ${{ github.base_ref }}
+        run: bash .github/scripts/resolve-cassettes.sh
 
   test-backend:
     if: ${{ github.event_name != 'push' && needs.check-changes.outputs.backend_tasks }}
-    needs: [ 'lint-backend', 'check-changes' ]
+    needs: [ 'lint-backend', 'mypy', 'check-changes' ]
     uses: $/.github/workflows/task_backend_tests.yml
     with:
       os: ubuntu-22.04
-      test_environment: ${{needs.check-changes.outputs.test_environment}}
+      test_environment: ${{ needs.check-changes.outputs.test_environment }}
+      cassette_repository: ${{ needs.lint-backend.outputs.cassette_repository }}
+      cassette_sha: ${{ needs.lint-backend.outputs.cassette_sha }}
     permissions:
       contents: read
 
@@ -574,6 +624,7 @@ jobs:
     secrets:
       ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
     permissions:
+      actions: read  # download latest nightly e2e-durations artifact
       contents: read
       id-token: write  # the Codecov upload authenticates with OIDC
 
@@ -584,13 +635,14 @@ jobs:
     with:
       build_only: true
     permissions:
+      actions: read  # unused with build_only, but GitHub validates every nested job's permissions
       contents: read
       id-token: write  # unused with build_only, but GitHub validates every nested job's permissions
 
   done:
     name: 'Success check'
     if: ${{ always() }}
-    needs: [ 'check-changes', 'lint-frontend', 'check-backend-mapping-keys', 'unittest-frontend', 'docs', 'lint-colibri', 'lint-starling', 'test-starling-windows', 'lint-backend', 'test-backend', 'test-e2e' ]
+    needs: [ 'check-changes', 'lint-frontend', 'check-backend-mapping-keys', 'unittest-frontend', 'docs', 'lint-colibri', 'lint-starling', 'test-starling-windows', 'lint-backend', 'mypy', 'test-backend', 'test-e2e' ]
     runs-on: ubuntu-latest
     permissions:
       id-token: write  # authenticate the Codecov notification with OIDC
