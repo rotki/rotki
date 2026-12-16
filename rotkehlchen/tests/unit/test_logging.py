@@ -1,11 +1,57 @@
 import logging
+from http import HTTPStatus
+from unittest.mock import MagicMock
 
 import pytest
 
+from rotkehlchen.api.server import APIServer
 from rotkehlchen.chain.evm.types import NodeName
-from rotkehlchen.logging import RotkehlchenLogsAdapter, redact_sensitive
-from rotkehlchen.types import SupportedBlockchain
+from rotkehlchen.logging import REDACTED_JSON_KEY_RE, RotkehlchenLogsAdapter, redact_sensitive
+from rotkehlchen.types import ExchangePurgeType, SupportedBlockchain
 from rotkehlchen.utils.redaction import redact_url
+
+
+@pytest.mark.parametrize('level', [logging.DEBUG, logging.INFO])
+def test_api_json_validation_independent_of_logging(
+        caplog: pytest.LogCaptureFixture,
+        level: int,
+) -> None:
+    """Invalid JSON must not turn a scoped deletion into a request to delete everything."""
+    caplog.set_level(level, logger='rotkehlchen.api.server')
+    rest_api = MagicMock(session_key=None)
+    rest_api.session_usage.return_value.__enter__.return_value = True
+    rest_api.clear_icons_cache.return_value = rest_api.purge_exchange_data.return_value = {
+        'result': True, 'message': '',
+    }
+    client = APIServer(rest_api=rest_api, ws_notifier=MagicMock()).flask_app.test_client()
+
+    response = client.post(
+        '/api/1/cache/icons/clear', data='{"entries":["ETH"', content_type='application/json',
+    )
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json == {'result': None, 'message': 'Invalid JSON body'}
+    rest_api.clear_icons_cache.assert_not_called()
+
+    response = client.post(
+        '/api/1/cache/icons/clear', data='{"entries":["ETH"', content_type='text/plain',
+    )
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json == {'result': None, 'message': 'Invalid JSON body'}
+    rest_api.clear_icons_cache.assert_not_called()
+
+    assert client.post('/api/1/cache/icons/clear').status_code == HTTPStatus.OK
+    rest_api.clear_icons_cache.assert_called_once_with(None)
+
+    response = client.delete('/api/1/exchanges/data', content_type='application/json')
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json == {'result': None, 'message': 'Invalid JSON body'}
+    rest_api.purge_exchange_data.assert_not_called()
+
+    # A bodyless request without a JSON content type is a valid explicit purge.
+    assert client.delete('/api/1/exchanges/data').status_code == HTTPStatus.OK
+    rest_api.purge_exchange_data.assert_called_once_with(
+        location=None, data_type=ExchangePurgeType.ALL,
+    )
 
 
 def test_sensitive_key_redaction(caplog: pytest.LogCaptureFixture) -> None:
@@ -79,11 +125,23 @@ def test_redact_sensitive() -> None:
     }
     assert data['api_key'] == 'key'  # the input is not modified
 
-    # values that are not sensitive are preserved
+    # values that are not sensitive are preserved without unnecessary copying
     clean = {'entries': [{'asset': 'ETH', 'amount': '1'}], 'total': None}
-    assert redact_sensitive(clean) == clean
+    assert redact_sensitive(clean) is clean
     assert redact_sensitive(None) is None
     assert redact_sensitive(b'raw body') == b'raw body'
+
+    # URL keys are redacted at any depth without modifying the input
+    url_data = {'nodes': [{'endpoint': 'https://mainnet.infura.io/v3/SECRET', 'name': 'n1'}]}
+    assert redact_sensitive(url_data) == {
+        'nodes': [{'endpoint': 'https://mainnet.infura.io/[REDACTED]', 'name': 'n1'}],
+    }
+    assert url_data['nodes'][0]['endpoint'] == 'https://mainnet.infura.io/v3/SECRET'
+
+    # raw JSON pre-check matches sensitive and URL keys while skipping clean payloads
+    assert REDACTED_JSON_KEY_RE.search(b'{"result": {"entries": [{"asset": "ETH"}]}}') is None
+    assert REDACTED_JSON_KEY_RE.search(b'{"result": {"cryptocompare": {"api_key": "k"}}}') is not None  # noqa: E501
+    assert REDACTED_JSON_KEY_RE.search(b'{"result": [{"endpoint" : "https://x/k"}]}') is not None
 
 
 @pytest.mark.parametrize(('url', 'expected'), [

@@ -12,7 +12,7 @@ from flask import Blueprint, Flask, Response, abort, g, jsonify, request
 from flask.views import MethodView
 from flask_cors import CORS
 from webargs.flaskparser import parser
-from werkzeug.exceptions import NotFound
+from werkzeug.exceptions import BadRequest, NotFound
 
 from rotkehlchen.api.asgi import create_asgi_app
 from rotkehlchen.api.request_guards import host_is_loopback, origin_is_allowed
@@ -206,7 +206,7 @@ from rotkehlchen.api.v1.wallet_resources import (
     PrepareTokenTransferResource,
 )
 from rotkehlchen.concurrency import Task
-from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.logging import REDACTED_JSON_KEY_RE, RotkehlchenLogsAdapter
 from rotkehlchen.utils.version_check import get_current_version
 
 if TYPE_CHECKING:
@@ -726,12 +726,22 @@ class APIServer:
                 if cookie_is_active:
                     g.rotki_session_exp = claims.exp
 
-        log.debug(
-            f'start rotki api {request.method} {request.path}',
-            view_args=request.view_args,
-            query_string=request.query_string,
-            json_data=request.json if request.is_json else None,
-        )
+        # Some endpoints interpret an absent body as a request to delete all entries.
+        # Reject malformed JSON before dispatch, regardless of the logging level.
+        try:
+            json_data = request.get_json() if request.is_json else None
+        except BadRequest:
+            return api_response(wrap_in_fail_result('Invalid JSON body'), HTTPStatus.BAD_REQUEST)
+
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                'start rotki api',
+                method=request.method,
+                path=request.path,
+                view_args=request.view_args,
+                query_string=request.query_string,
+                json_data=json_data,
+            )
         return None
 
     def _is_allowed_browser_get(self) -> bool:
@@ -797,11 +807,19 @@ class APIServer:
 
         # Always pop the internal header so it never leaks to the client.
         log_result = response.headers.pop('rotki-log-result', 'True') == 'True'
-        # Only touch response.json (a full json.loads of the entire response body)
-        # when the debug log that consumes it is actually enabled. In packaged
-        # builds the backend runs at CRITICAL, so otherwise we'd parse and discard
-        # the whole response body on every single request.
+        # Only inspect the response body when debug logging is actually enabled.
+        # In packaged builds the backend runs at CRITICAL, and even in DEBUG mode
+        # avoid parsing/copying/repr()-formatting JSON payloads that cannot contain
+        # any redacted key.
         if log.isEnabledFor(logging.DEBUG):
+            if not log_result:
+                logged_result: Any = 'redacted'
+            elif not response.is_json or response.direct_passthrough:
+                logged_result = None
+            elif REDACTED_JSON_KEY_RE.search(raw_body := response.get_data()) is None:
+                logged_result = raw_body.decode('utf-8', errors='replace')
+            else:
+                logged_result = response.json
             log.debug(
                 'end rotki api',
                 method=request.method,
@@ -809,7 +827,7 @@ class APIServer:
                 view_args=request.view_args,
                 query_string=request.query_string,
                 status_code=response.status_code,
-                result=response.json if log_result else 'redacted',
+                result=logged_result,
             )
         return response
 
