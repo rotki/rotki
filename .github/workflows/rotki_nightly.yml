@@ -57,7 +57,7 @@ jobs:
     name: 'Publish e2e shard timings'
     # Publish refreshed weights from successful develop runs with a 7-day expiry so PRs
     # download a current baseline without picking up experimental timings from `tests`.
-    if: ${{ (github.event_name == 'schedule' && github.repository == 'rotki/rotki') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop') }}
+    if: ${{ !cancelled() && needs.e2e.result == 'success' && ((github.event_name == 'schedule' && github.repository == 'rotki/rotki') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')) }}
     needs: [ 'e2e' ]
     runs-on: ubuntu-latest
     permissions:
