@@ -162,6 +162,7 @@ defineExpose({
 
     <AmountInput
       v-model="state.amount"
+      sensitive
       :label="t('common.amount')"
       :error-messages="fieldErrors('amount')"
       data-testid="manual-balances-form-amount"

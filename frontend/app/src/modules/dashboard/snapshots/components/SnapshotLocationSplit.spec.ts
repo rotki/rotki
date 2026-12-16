@@ -22,7 +22,7 @@ function mountSplit(total = 100, maxPerLocation?: Record<string, BigNumber>): Vu
       plugins: [createPinia()],
       provide: libraryDefaults,
       stubs: {
-        AmountInput: { emits: ['update:modelValue'], props: ['modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)">' },
+        AmountInput: { name: 'AmountInput', emits: ['update:modelValue'], props: { modelValue: String, sensitive: Boolean }, template: '<input :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)">' },
         LocationSelector: { emits: ['update:modelValue'], props: ['modelValue'], template: '<input class="loc" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)">' },
         SnapshotFiatDisplay: true,
       },
@@ -169,5 +169,12 @@ describe('modules/dashboard/snapshots/components/SnapshotLocationSplit', () => {
     await amounts[1].setValue('40');
 
     expect(isValid(wrapper)).toBe(true);
+  });
+
+  it('should mark the value of every row as sensitive', () => {
+    const wrapper = mountSplit();
+    const amounts = wrapper.findAllComponents({ name: 'AmountInput' });
+
+    expect(amounts.map(amount => amount.props('sensitive'))).toEqual([true, true]);
   });
 });

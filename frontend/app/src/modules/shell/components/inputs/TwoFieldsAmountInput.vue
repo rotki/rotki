@@ -4,6 +4,7 @@ import { get, set } from '@vueuse/shared';
 import { computed, nextTick, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { arrayify } from '@/modules/core/common/data/array';
+import { useScramble } from '@/modules/settings/use-scramble';
 import AmountInput from '@/modules/shell/components/inputs/AmountInput.vue';
 
 defineOptions({
@@ -19,6 +20,7 @@ const {
   errorMessages = {},
   label = {},
   loading = false,
+  sensitive = false,
 } = defineProps<{
   label?: { primary?: string; secondary?: string };
   errorMessages?: {
@@ -27,9 +29,13 @@ const {
   };
   loading?: boolean;
   disabled?: boolean;
+  /** Marks the value as a personal amount, blurred until focused while scramble or a privacy mode is on. The price never is. */
+  sensitive?: boolean;
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+
+const { scrambleData } = useScramble();
 
 const input = useTemplateRef<InstanceType<typeof AmountInput>>('input');
 
@@ -46,6 +52,10 @@ const entered = computed<string>({
 const derived = computed<string>(() => (get(reversed) ? get(primaryValue) : get(secondaryValue)));
 
 const derivedLabel = computed<string | undefined>(() => (get(reversed) ? label.primary : label.secondary));
+
+const derivedHint = computed<string | undefined>(() => (get(derived) ? `${get(derivedLabel)}: ${get(derived)}` : undefined));
+
+const blurHint = computed<boolean>(() => sensitive && !get(reversed) && get(scrambleData) && !!get(derived));
 
 const enteredLabel = computed<string | undefined>(() => (get(reversed) ? label.secondary : label.primary));
 
@@ -86,14 +96,27 @@ function choose(figure: EnteredFigure | EnteredFigure[] | undefined): void {
       <AmountInput
         ref="input"
         v-model="entered"
-        class="min-w-0 flex-1"
+        class="group/amount min-w-0 flex-1"
         :label="enteredLabel"
         label-placement="hidden"
         :disabled="disabled"
         :error-messages="aggregatedErrorMessages"
-        :hint="derived ? `${derivedLabel}: ${derived}` : undefined"
+        :hint="derivedHint"
+        :sensitive="sensitive && reversed"
         :data-testid="reversed ? 'secondary' : 'primary'"
       >
+        <template
+          v-if="blurHint"
+          #hint
+        >
+          {{ derivedLabel }}:
+          <span
+            class="inline-block blur group-focus-within/amount:blur-none"
+            data-testid="blurred-hint"
+          >
+            {{ derived }}
+          </span>
+        </template>
         <template
           v-if="loading"
           #append

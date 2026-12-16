@@ -154,4 +154,11 @@ describe('edit-snapshot/EditLocationDataSnapshotForm.vue', () => {
     expect(last.usdValue).toBe('6000');
     expect(last.location).toBe('blockchain');
   });
+
+  it('should mark the value as sensitive', async () => {
+    wrapper = createWrapper();
+    await vi.advanceTimersToNextTimerAsync();
+
+    expect(wrapper.findComponent(AmountInput).props('sensitive')).toBe(true);
+  });
 });
