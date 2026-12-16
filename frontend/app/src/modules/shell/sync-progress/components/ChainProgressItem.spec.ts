@@ -144,6 +144,13 @@ describe('modules/sync-progress/components/ChainProgressItem', () => {
       expect(wrapper.classes()).toContain('border-l-rui-warning');
     });
 
+    it('should show error border when complete with failed addresses', () => {
+      wrapper = createWrapper({ ...createChainProgress(2, 3, 0), failed: 1, pending: 0 });
+
+      expect(wrapper.classes()).toContain('border-l-rui-error');
+      expect(wrapper.classes()).not.toContain('border-l-rui-success');
+    });
+
     it('should show success icon and border when all addresses are complete without cancellations', () => {
       const chain = createChainProgress(3, 3, 0);
       wrapper = createWrapper(chain);

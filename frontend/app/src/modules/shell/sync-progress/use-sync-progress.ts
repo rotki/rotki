@@ -34,6 +34,7 @@ interface UseSyncProgressReturn {
   hasCancelledLocations: ComputedRef<boolean>;
   hasCancelledDecoding: ComputedRef<boolean>;
   hasCancelledProtocolCache: ComputedRef<boolean>;
+  hasFailedChains: ComputedRef<boolean>;
   totalChains: ComputedRef<number>;
   completedChains: ComputedRef<number>;
   totalLocations: ComputedRef<number>;
@@ -287,6 +288,7 @@ export function useSyncProgress(): UseSyncProgressReturn {
   const canDismiss = computed<boolean>(() => get(phase) === SyncPhase.COMPLETE);
 
   const hasCancelledChains = computed<boolean>(() => get(chains).some(c => c.cancelled > 0));
+  const hasFailedChains = computed<boolean>(() => get(chains).some(c => c.failed > 0));
   const hasCancelledLocations = computed<boolean>(() => get(locations).some(l => l.status === LocationStatus.CANCELLED));
   const hasCancelledDecoding = computed<boolean>(() => get(decoding).some(d => d.cancelled));
   const hasCancelledProtocolCache = computed<boolean>(() => get(protocolCache).some(p => p.cancelled));
@@ -325,6 +327,7 @@ export function useSyncProgress(): UseSyncProgressReturn {
     hasCancelledDecoding,
     hasCancelledLocations,
     hasCancelledProtocolCache,
+    hasFailedChains,
     hasWarnings,
     isActive,
     locations,

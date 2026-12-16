@@ -23,6 +23,7 @@ const {
   hasCancelledDecoding,
   hasCancelledLocations,
   hasCancelledProtocolCache,
+  hasFailedChains,
   hasWarnings,
   totalChains,
   completedChains,
@@ -66,7 +67,7 @@ const decodingCompleted = computed<number>(() => get(decoding).filter(d => d.pro
 
 const chainsStats = computed(() => ({
   completed: get(completedChains),
-  hasCancelled: get(hasCancelledChains),
+  hasCancelled: get(hasCancelledChains) || get(hasFailedChains),
   hasData: get(totalChains) > 0,
   isComplete: get(completedChains) === get(totalChains) && get(totalChains) > 0,
   total: get(totalChains),

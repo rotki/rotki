@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`13509` The history sync panel no longer shows the chains count and the rows of failed chains in green when some chains failed to be queried.
 * :bug:`-` Marking a token as spam no longer fails for tokens of chains that rotki does not track accounts in, such as Linea.
 * :bug:`-` When the rotki server rejects a premium API key, rotki now shows the reason the server gave instead of "Failed to contact rotki server", which read like a network problem.
 * :bug:`-` Debug logs no longer contain premium API keys, exchange and external service API keys, Monerium tokens, API keys in the URLs of RPC nodes or the password given when changing it. These are now redacted in logged requests and responses, as the login password already was.

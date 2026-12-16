@@ -18,6 +18,7 @@ const {
   mockDecoding,
   mockHasCancelledDecoding,
   mockHasCancelledProtocolCache,
+  mockHasFailedChains,
   mockLocations,
   mockProtocolCache,
   mockTotalChains,
@@ -31,6 +32,7 @@ const {
     mockDecoding: ref<DecodingProgress[]>([]),
     mockHasCancelledDecoding: ref<boolean>(false),
     mockHasCancelledProtocolCache: ref<boolean>(false),
+    mockHasFailedChains: ref<boolean>(false),
     mockLocations: ref<LocationProgress[]>([]),
     mockProtocolCache: ref<ProtocolCacheProgress[]>([]),
     mockTotalChains: ref<number>(0),
@@ -46,6 +48,7 @@ vi.mock('../use-sync-progress', () => ({
     decoding: mockDecoding,
     hasCancelledDecoding: mockHasCancelledDecoding,
     hasCancelledProtocolCache: mockHasCancelledProtocolCache,
+    hasFailedChains: mockHasFailedChains,
     locations: mockLocations,
     protocolCache: mockProtocolCache,
     totalChains: mockTotalChains,
@@ -127,6 +130,7 @@ describe('modules/sync-progress/components/SyncProgressDetails', () => {
     set(mockTotalChains, 0);
     set(mockCompletedLocations, 0);
     set(mockTotalLocations, 0);
+    set(mockHasFailedChains, false);
     set(mockHasCancelledDecoding, false);
     set(mockHasCancelledProtocolCache, false);
   }
@@ -226,6 +230,17 @@ describe('modules/sync-progress/components/SyncProgressDetails', () => {
 
       const icons = wrapper.findAll('[data-testid="icon"]');
       expect(icons.some(icon => icon.text() === 'lu-check')).toBe(true);
+    });
+
+    it('should not show the chains as successful when one failed', () => {
+      set(mockChains, [createChainProgress('eth', 2, 2)]);
+      set(mockTotalChains, 1);
+      set(mockCompletedChains, 1);
+      set(mockHasFailedChains, true);
+      wrapper = createWrapper();
+
+      expect(wrapper.find('.text-rui-success').exists()).toBe(false);
+      expect(wrapper.findAll('.text-rui-warning')).toHaveLength(2);
     });
 
     it('should show check icon when all locations are complete', () => {

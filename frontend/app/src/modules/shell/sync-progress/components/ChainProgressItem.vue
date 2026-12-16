@@ -57,6 +57,8 @@ const remainingCount = computed<number>(() =>
 const hasMore = computed<boolean>(() => get(remainingCount) > 0 && !get(showAll));
 
 const statusBorderColor = computed<string>(() => {
+  if (get(isComplete) && get(hasFailed))
+    return 'border-l-rui-error';
   if (get(isComplete))
     return get(hasCancelled) ? 'border-l-rui-warning' : 'border-l-rui-success';
   if (get(hasActivity))
