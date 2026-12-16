@@ -3,14 +3,19 @@ from typing import TYPE_CHECKING, Final
 import pytest
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_USD
 from rotkehlchen.constants.prices import ZERO_PRICE
+from rotkehlchen.errors.asset import UnsupportedAsset
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
+from rotkehlchen.externalapis.birdeye import Birdeye
+from rotkehlchen.externalapis.moralis import Moralis
 from rotkehlchen.fval import FVal
-from rotkehlchen.types import Timestamp
+from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.types import EVM_TOKEN_KINDS_TYPE, ChainID, Timestamp, TokenKind
 
 if TYPE_CHECKING:
-    from rotkehlchen.externalapis.birdeye import Birdeye
+    from rotkehlchen.db.dbhandler import DBHandler
 
 A_SOLANA_USDC: Final = Asset('solana/token:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
 A_BONK: Final = Asset('solana/token:DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263')
@@ -64,3 +69,25 @@ def test_birdeye_unsupported_asset(birdeye: Birdeye) -> None:
             to_asset=usd,
             timestamp=USDC_TIMESTAMP,
         )
+
+
+@pytest.mark.parametrize('token_kind', [TokenKind.ERC20, TokenKind.ERC721, TokenKind.ERC1155])
+def test_prices_by_contract_skip_nfts(
+        database: DBHandler,
+        token_kind: EVM_TOKEN_KINDS_TYPE,
+) -> None:
+    """Birdeye and Moralis only know the contract. Multiplying the amount of an NFT with the price
+    of its contract would show a made up value."""
+    token = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=token_kind,
+        collectible_id=None if token_kind == TokenKind.ERC20 else '1',
+    )
+    for get_chain in (Birdeye._get_chain_and_address, Moralis._get_moralis_chain):
+        if token_kind == TokenKind.ERC20:
+            get_chain(token)
+        else:
+            with pytest.raises(UnsupportedAsset):
+                get_chain(token)
