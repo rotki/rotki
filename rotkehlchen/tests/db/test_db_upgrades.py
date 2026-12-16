@@ -5829,6 +5829,7 @@ def test_upgrade_db_53_to_54_redecodes_erc1155(
     )
     kept = [entry[4] for entry in transactions]
     with db.conn.read_ctx() as cursor:
+        assert index_exists(cursor=cursor, name='idx_evmtx_receipt_logs_address')
         decoded_ids = {row[0] for row in cursor.execute('SELECT tx_id FROM evm_tx_mappings WHERE value=0')}  # noqa: E501
         still_ignored = db.get_ignored_action_ids(cursor)
         saved_event_ids = {row[0] for row in cursor.execute('SELECT identifier FROM history_events')}  # noqa: E501

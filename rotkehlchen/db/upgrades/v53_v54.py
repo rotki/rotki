@@ -685,16 +685,19 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
         Transactions with customized or matched events stay marked as decoded, same as
         when redecoding a chain.
         """
-        addresses = {
+        if len(addresses := {
             bytes(12) + bytes.fromhex(row[0][2:]) for row in write_cursor.execute(
                 "SELECT DISTINCT account FROM blockchain_accounts WHERE account LIKE '0x%' "
                 'AND length(account)=42',
             )
-        }
-        tx_ids = {tx_id for tx_id, topic in write_cursor.execute(
-            'SELECT L.tx_id, P.topic FROM evmtx_receipt_log_topics T '
+        }) == 0:
+            return
+
+        transactions = {row[:3] for row in write_cursor.execute(
+            'SELECT E.identifier, E.chain_id, E.tx_hash, P.topic FROM evmtx_receipt_log_topics T '
             'INNER JOIN evmtx_receipt_log_topics P ON P.log=T.log AND P.topic_index IN (2, 3) '
             'INNER JOIN evmtx_receipt_logs L ON L.identifier=T.log '
+            'INNER JOIN evm_transactions E ON E.identifier=L.tx_id '
             'WHERE T.topic_index=0 AND T.topic IN (?, ?) AND L.address NOT IN (?, ?, ?, ?)',
             (  # keccak of TransferSingle and TransferBatch, and then the position contracts
                 b'\xc3\xd5\x81h\xc5\xaes\x97s\x1d\x06=[\xbf=exTBsC\xf4\xc0\x83$\x0fz\xac\xaa-\x0fb',
@@ -704,18 +707,14 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
                 '0x4D97DCd97eC945f40cF65F87097ACe5EA0476045',  # polygon
                 '0x006F54F7f9A22e0000CC2AB60031000000ae9fEF',  # polygon
             ),
-        ) if topic in addresses}
+        ) if row[3] in addresses}
         tx_groups = []
-        for tx_id in tx_ids:
-            chain_id, tx_hash = write_cursor.execute(
-                'SELECT chain_id, tx_hash FROM evm_transactions WHERE identifier=?',
-                (tx_id,),
-            ).fetchone()
+        for tx_id, chain_id, tx_hash in transactions:
             group_identifier = f'{chain_id}0x{tx_hash.hex()}'
             if write_cursor.execute(
-                'SELECT COUNT(*) FROM history_events H INNER JOIN history_events_mappings M '
-                'ON M.parent_identifier=H.identifier WHERE H.group_identifier=? AND '
-                "M.name='state' AND M.value IN (1, 3)",  # customized, matched
+                'SELECT EXISTS(SELECT 1 FROM history_events H '
+                'INNER JOIN history_events_mappings M ON M.parent_identifier=H.identifier '
+                "WHERE H.group_identifier=? AND M.name='state' AND M.value IN (1, 3))",  # customized, matched  # noqa: E501
                 (group_identifier,),
             ).fetchone()[0] == 0:
                 tx_groups.append((tx_id, group_identifier))
@@ -732,6 +731,14 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
         write_cursor.executemany(
             'DELETE FROM evm_tx_mappings WHERE tx_id=? AND value=0',  # 0 is TX_DECODED
             [(tx_id,) for tx_id, _ in tx_groups],
+        )
+
+    @progress_step(description='Add an index for the contracts of transaction logs.')
+    def _add_receipt_logs_address_index(write_cursor: DBCursor) -> None:
+        """Used to check if the user has used a contract, when it sends them an ERC1155 token"""
+        write_cursor.execute(
+            'CREATE INDEX IF NOT EXISTS idx_evmtx_receipt_logs_address '
+            'ON evmtx_receipt_logs(address, tx_id)',
         )
 
     @progress_step(description='Store the address type of bitcoin xpubs.')
