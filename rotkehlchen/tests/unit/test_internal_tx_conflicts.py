@@ -1218,3 +1218,89 @@ def test_fix_redecode_preserves_customized_events(database) -> None:
             'SELECT notes FROM history_events WHERE identifier=?',
             (888_001,),
         ).fetchone()[0] == 'user edited receive'
+
+
+def test_clean_internal_tx_conflict_marks_balances_and_cost_basis_stale(database) -> None:
+    """Deleting events in clean_internal_tx_conflict marks balances and cost basis stale."""
+    tx_hash = make_evm_tx_hash()
+    sender = make_evm_address()
+    event_ts = 1_700_000_000_000
+
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'INSERT INTO evm_transactions('
+            'tx_hash, chain_id, timestamp, block_number, from_address, to_address, '
+            'value, gas, gas_price, gas_used, input_data, nonce'
+            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                tx_hash, ChainID.ETHEREUM.serialize_for_db(), 1_700_000_000, 100,
+                sender, make_evm_address(), '0', '21000', '1', '21000', b'', 0,
+            ),
+        )
+        write_cursor.execute(
+            'INSERT INTO history_events(identifier, entry_type, group_identifier, sequence_index, '
+            'timestamp, location, location_label, asset, amount, notes, type, subtype, '
+            'extra_data, ignored) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                999_001,
+                HistoryBaseEntryType.EVM_EVENT.serialize_for_db(),
+                f'10{tx_hash!s}',
+                0,
+                event_ts,
+                LOCATION_ETHEREUM,
+                sender,
+                A_ETH.identifier,
+                '1',
+                None,
+                HistoryEventType.RECEIVE.serialize(),
+                HistoryEventSubType.NONE.serialize(),
+                None,
+                0,
+            ),
+        )
+        write_cursor.execute(
+            'INSERT INTO chain_events_info(identifier, tx_ref, counterparty, address) '
+            'VALUES (?, ?, ?, ?)',
+            (999_001, tx_hash, None, None),
+        )
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?, ?, ?)',
+            (
+                DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+                DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS.value,
+                DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION.value,
+            ),
+        )
+        clean_internal_tx_conflict(
+            write_cursor=write_cursor,
+            tx_hash=tx_hash,
+            chain_id=ChainID.ETHEREUM,
+        )
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM history_events WHERE identifier = ?',
+            (999_001,),
+        ).fetchone()[0] == 0
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_FROM_TS,
+        ) == str(event_ts)
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+        ) == str(event_ts)
+        assert int(database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_BALANCES_MODIFICATION_TS,
+        ) or '0') > 0
+        assert int(database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS,
+        ) or '0') > 0
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
+        ) is not None
