@@ -1,6 +1,8 @@
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { DataIssueError } from '@/modules/history/data-issues/types';
 import type { IssueFailureSlot } from '@/modules/history/data-issues/use-data-issue-detail-actions';
 import type { UseDataIssueRemediationActionsOptions } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
+import type { DataIssuesProcessingSnapshot } from '@/modules/history/data-issues/use-data-issues-health';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/core';
@@ -11,6 +13,7 @@ import { RequestFailed, type RequestFailure } from '@/modules/core/api/request-r
 import DataIssueDetailContent from '@/modules/history/data-issues/components/DataIssueDetailContent.vue';
 import DataIssuePanelCard from '@/modules/history/data-issues/components/DataIssuePanelCard.vue';
 import DataIssuesPanelContent from '@/modules/history/data-issues/components/DataIssuesPanelContent.vue';
+import DataIssuesProcessingState from '@/modules/history/data-issues/components/DataIssuesProcessingState.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import { useDataIssuesPanelPolling } from '@/modules/history/data-issues/use-data-issues-panel-polling';
 import PinnedDetailSheet from '@/modules/shell/pinned/PinnedDetailSheet.vue';
@@ -18,20 +21,48 @@ import PinnedDetailSheet from '@/modules/shell/pinned/PinnedDetailSheet.vue';
 interface MockState {
   error?: RequestFailure;
   hasActiveSelection: boolean;
+  healthError?: DataIssueError;
+  healthFailed: boolean;
+  isHealthCurrent: boolean;
   issues: DataIssue[];
+  isWaitingForProcessing: boolean;
+  loadedOnce: boolean;
   loading: boolean;
+  processingStatus: DataIssuesProcessingSnapshot;
+}
+
+function defaultProcessingStatus(): DataIssuesProcessingSnapshot {
+  return {
+    active: false,
+    failed: false,
+    hasCompletedFirstPass: true,
+    notStarted: false,
+    pendingDecodingCount: 0,
+  };
 }
 
 const state = vi.hoisted((): MockState => ({
   hasActiveSelection: false,
+  healthFailed: false,
+  isHealthCurrent: true,
   issues: [],
+  isWaitingForProcessing: false,
+  loadedOnce: true,
   loading: false,
+  processingStatus: {
+    active: false,
+    failed: false,
+    hasCompletedFirstPass: true,
+    notStarted: false,
+    pendingDecodingCount: 0,
+  },
 }));
 
 const clearSelection = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const refreshList = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const reloadAll = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const loadMore = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const processNow = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 
 /** Filled in when the component mounts, so a test can flip the list's remediating signal. */
 const list = vi.hoisted((): { hasRemediatingRows?: Ref<boolean> } => ({}));
@@ -52,10 +83,17 @@ vi.mock('@/modules/history/data-issues/use-data-issues-panel-list', () => ({
   useDataIssuesPanelList: (): Record<string, unknown> => ({
     error: computed(() => state.error),
     hasRemediatingRows: (list.hasRemediatingRows = ref<boolean>(false)),
+    healthError: computed(() => state.healthError),
+    healthFailed: computed(() => state.healthFailed),
     isEmpty: computed(() => state.issues.length === 0),
+    isHealthCurrent: computed(() => state.isHealthCurrent),
+    isWaitingForProcessing: computed(() => state.isWaitingForProcessing),
+    loadedOnce: computed(() => state.loadedOnce),
     loading: computed(() => state.loading),
     loadingMore: computed(() => false),
     loadMore,
+    processingStatus: computed(() => state.processingStatus),
+    processNow,
     refreshList,
     reloadAll,
     rows: computed(() => state.issues.map(issue => ({
@@ -201,6 +239,7 @@ async function createWrapper(): Promise<VueWrapper<InstanceType<typeof DataIssue
         DataIssueDetailContent: true,
         DataIssuePanelCard: true,
         DataIssueRemediationModals: true,
+        DataIssuesProcessingState: true,
         PillFilterBar: true,
         PinnedDetailSheet: {
           props: ['label', 'modelValue', 'suspended'],
@@ -224,8 +263,14 @@ describe('dataIssuesPanelContent', () => {
     setActivePinia(createPinia());
     state.error = undefined;
     state.hasActiveSelection = false;
+    state.healthError = undefined;
+    state.healthFailed = false;
+    state.isHealthCurrent = true;
     state.issues = [];
+    state.isWaitingForProcessing = false;
+    state.loadedOnce = true;
     state.loading = false;
+    state.processingStatus = defaultProcessingStatus();
     if (scroll.arrivedState)
       scroll.arrivedState.bottom = false;
   });
@@ -312,6 +357,67 @@ describe('dataIssuesPanelContent', () => {
     const wrapper = await createWrapper();
 
     expect(wrapper.text()).not.toContain('data_issues.empty.all_clear_title');
+  });
+
+  it('should show waiting for history processing instead of all clear before, during, or after a failed pass', async () => {
+    state.isHealthCurrent = false;
+    state.isWaitingForProcessing = true;
+    state.processingStatus = { ...defaultProcessingStatus(), hasCompletedFirstPass: false };
+    const wrapper = await createWrapper();
+
+    expect(wrapper.text()).not.toContain('data_issues.empty.all_clear_title');
+    const processing = wrapper.findComponent(DataIssuesProcessingState);
+    expect(processing.exists()).toBe(true);
+    expect(processing.props('variant')).toBe('panel');
+
+    processing.vm.$emit('process');
+    expect(processNow).toHaveBeenCalledOnce();
+  });
+
+  it.each([0, 1])('should show a health retry over stale progress with %i rows', async (count) => {
+    state.issues = Array.from({ length: count }, () => createIssue(1));
+    state.isWaitingForProcessing = true;
+    state.isHealthCurrent = false;
+    state.healthFailed = true;
+    state.healthError = { cause: new Error('health failed'), message: 'health failed', type: 'network' };
+    const wrapper = await createWrapper();
+    reloadAll.mockClear();
+
+    expect(wrapper.text()).not.toContain('data_issues.empty.all_clear_title');
+    const errorBlock = wrapper.get('[data-testid=data-issues-panel-health-error]');
+    expect(errorBlock.text()).toContain('health failed');
+    expect(wrapper.findComponent(DataIssuesProcessingState).exists()).toBe(false);
+    expect(wrapper.findAllComponents(DataIssuePanelCard)).toHaveLength(count);
+
+    await errorBlock.get('button').trigger('click');
+    expect(reloadAll).toHaveBeenCalledOnce();
+  });
+
+  it('should show a neutral empty inbox when reconciliation is incomplete', async () => {
+    state.isHealthCurrent = false;
+    const wrapper = await createWrapper();
+    expect(wrapper.text()).toContain('data_issues.empty.none');
+    expect(wrapper.text()).not.toContain('data_issues.empty.all_clear_title');
+  });
+
+  it('should not show all clear before the initial load settles', async () => {
+    state.loadedOnce = false;
+    const wrapper = await createWrapper();
+
+    expect(wrapper.text()).not.toContain('data_issues.empty.all_clear_title');
+  });
+
+  it('should keep existing issues visible with a processing banner during later refreshes', async () => {
+    state.issues = [createIssue(1)];
+    state.isHealthCurrent = false;
+    state.isWaitingForProcessing = true;
+    state.processingStatus = { ...defaultProcessingStatus(), active: true, hasCompletedFirstPass: true };
+    const wrapper = await createWrapper();
+
+    expect(wrapper.find('[data-testid=data-issues-panel-list]').exists()).toBe(true);
+    const banner = wrapper.findComponent(DataIssuesProcessingState);
+    expect(banner.exists()).toBe(true);
+    expect(banner.props('variant')).toBe('banner');
   });
 
   it('should hand each rendered card its issue, the virtualised count reflecting the window rather than the data', async () => {

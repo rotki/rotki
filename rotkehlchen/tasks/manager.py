@@ -676,6 +676,7 @@ class TaskManager:
             task_name=HISTORICAL_BALANCE_PROCESSING_TASK_NAME,
             exception_is_error=True,
             kind=BackgroundTaskKind.HISTORICAL_BALANCES,
+            subject={'operation': 'processing'},
             method=process_balances_and_cost_basis,
             database=self.database,
             msg_aggregator=self.msg_aggregator,
@@ -830,6 +831,7 @@ class TaskManager:
             task_name=f'{HISTORICAL_BALANCE_PROCESSING_TASK_NAME} for data issue {issue_id}',
             exception_is_error=True,
             kind=BackgroundTaskKind.HISTORICAL_BALANCES,
+            subject={'operation': 'processing'},
             method=retry_rebasing_token_issue,
             database=self.database,
             msg_aggregator=self.msg_aggregator,
@@ -947,11 +949,17 @@ class TaskManager:
     def trigger_data_issue_remediation(self) -> bool:
         return self._maybe_run_data_issue_remediation(force=True) is not None
 
+    def is_historical_balance_processing_active(self) -> bool:
+        """Whether history is being fetched or its derived balances are being rebuilt."""
+        return (
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME)
+        )
+
     def is_current_balance_detection_blocked(self) -> bool:
         """Whether active history, balance, remediation, or detection work blocks detection."""
         return (
-            self.history_processing_coordinator.is_history_fetching() or
-            self.task_supervisor.has_task(HISTORICAL_BALANCE_PROCESSING_TASK_NAME) or
+            self.is_historical_balance_processing_active() or
             self.task_supervisor.has_task(DATA_ISSUE_REMEDIATION_TASK_NAME) or
             self.task_supervisor.has_task(CURRENT_BALANCE_DETECTION_TASK_NAME)
         )

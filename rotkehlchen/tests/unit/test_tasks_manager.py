@@ -2841,6 +2841,7 @@ def test_stale_cost_basis_alone_is_processed_without_the_balances(
         set_cache(DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS, ts_now())
         # the cost basis was never processed
         assert task_manager._maybe_process_historical_balances() == [spawn_task.return_value]
+        assert spawn_task.call_args.kwargs['subject'] == {'operation': 'processing'}
         assert spawn_task.call_args.kwargs['skip_balances'] is True
 
         spawn_task.reset_mock()

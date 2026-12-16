@@ -1,11 +1,13 @@
 import type { ChangeSource } from '@/modules/core/table/use-change-intent';
 import type { UrlState } from '@/modules/core/table/use-url-state-sync';
 import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
+import type { DataIssuesProcessingSnapshot } from '@/modules/history/data-issues/use-data-issues-health';
 import { withSetup } from '@test/utils/with-setup';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ComputedRef, ref, type Ref } from 'vue';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { DEFAULT_LIST_STATES, IssueState } from '@/modules/history/data-issues/constants';
 import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssuesPageList } from '@/modules/history/data-issues/use-data-issues-page-list';
@@ -18,6 +20,22 @@ interface CapturedTableOptions {
 
 const captured: CapturedTableOptions = {};
 const setFilterSpy = vi.fn<(next: Filters, source?: ChangeSource) => void>();
+const refetchSpy = vi.fn().mockResolvedValue(undefined);
+const refreshSummarySpy = vi.fn().mockResolvedValue(undefined);
+const refreshHealthSpy = vi.fn().mockResolvedValue(undefined);
+const processNowSpy = vi.fn().mockResolvedValue(undefined);
+const baselineTotalRef = ref<number>(0);
+const summaryFailedRef = ref<boolean>(false);
+const isHealthCurrentRef = ref<boolean>(true);
+const isWaitingForProcessingRef = ref<boolean>(false);
+const healthFailedRef = ref<boolean>(false);
+const processingStatusRef = ref<DataIssuesProcessingSnapshot>({
+  active: false,
+  failed: false,
+  hasCompletedFirstPass: true,
+  notStarted: false,
+  pendingDecodingCount: 0,
+});
 
 vi.mock('vue-router', () => ({
   useRouter: (): Record<string, unknown> => ({ push: vi.fn() }),
@@ -35,7 +53,7 @@ vi.mock('@/modules/core/table/use-server-table', () => ({
       filter,
       isLoading: ref(false),
       pagination: ref({}),
-      refetch: vi.fn(),
+      refetch: refetchSpy,
       setFilter: (next: Filters, source?: ChangeSource): void => {
         setFilterSpy(next, source);
         set(filter, next);
@@ -61,16 +79,29 @@ vi.mock('@/modules/history/data-issues/use-data-issue-fields', () => ({
 
 vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
   useDataIssuesSummary: (): Record<string, unknown> => ({
-    baselineTotal: ref(0),
+    baselineTotal: baselineTotalRef,
     confirmedCount: ref(0),
     counts: ref({}),
     dismissInlinePanels: vi.fn(),
-    refreshSummary: vi.fn(),
-    summaryFailed: ref(false),
+    refreshSummary: refreshSummarySpy,
+    summaryFailed: summaryFailedRef,
   }),
 }));
 
-vi.mock('@/modules/history/data-issues/use-data-issues-auto-reload', () => ({
+vi.mock('@/modules/history/data-issues/use-data-issues-health', () => ({
+  useDataIssuesHealth: (): Record<string, unknown> => ({
+    healthError: ref(undefined),
+    healthFailed: healthFailedRef,
+    isHealthCurrent: isHealthCurrentRef,
+    isWaitingForProcessing: isWaitingForProcessingRef,
+    processingStatus: processingStatusRef,
+    processNow: processNowSpy,
+    refreshHealth: refreshHealthSpy,
+  }),
+}));
+
+vi.mock(import('@/modules/history/data-issues/use-data-issues-auto-reload'), async importOriginal => ({
+  ...await importOriginal(),
   useDataIssuesAutoReload: vi.fn(),
 }));
 
@@ -115,6 +146,15 @@ describe('useDataIssuesPageList', () => {
     captured.params = undefined;
     captured.urlState = undefined;
     setFilterSpy.mockReset();
+    refetchSpy.mockClear();
+    refreshSummarySpy.mockClear();
+    refreshHealthSpy.mockClear();
+    processNowSpy.mockClear();
+    set(baselineTotalRef, 0);
+    set(summaryFailedRef, false);
+    set(isHealthCurrentRef, true);
+    set(isWaitingForProcessingRef, false);
+    set(healthFailedRef, false);
   });
 
   it('should treat boolean true and URL string "true" as confirmedActive and drop default open states', () => {
@@ -165,5 +205,55 @@ describe('useDataIssuesPageList', () => {
 
     list.clearFilters();
     expect(setFilterSpy).toHaveBeenLastCalledWith({}, 'user');
+  });
+
+  it('should wait for all post-processing reads even if an earlier refresh finishes first', async () => {
+    const { result: list } = withSetup(() => useDataIssuesPageList(true));
+    await list.reloadAll();
+    expect(get(list.isAllClear)).toBe(true);
+
+    const earlier = list.reloadAll();
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    await earlier;
+    expect(get(list.isAllClear)).toBe(false);
+    const latest = list.reloadAll();
+    expect(get(list.isSummaryReady)).toBe(false);
+    await latest;
+    expect(get(list.isAllClear)).toBe(true);
+  });
+
+  it('should require a completed current health check before affirming all clear and keep existing issues visible during refreshes', async () => {
+    set(isHealthCurrentRef, false);
+    set(isWaitingForProcessingRef, true);
+    const { result: list } = withSetup(() => useDataIssuesPageList(true));
+
+    // Before initial reload settles, neither all-clear nor summary-ready nor waiting screen affirms health.
+    expect(get(list.isAllClear)).toBe(false);
+    expect(get(list.isSummaryReady)).toBe(false);
+    expect(get(list.showWaitingForProcessing)).toBe(false);
+
+    await list.reloadAll();
+    expect(refetchSpy).toHaveBeenCalledOnce();
+    expect(refreshSummarySpy).toHaveBeenCalledOnce();
+    expect(refreshHealthSpy).toHaveBeenCalledOnce();
+
+    // Unprocessed / during pass with zero issues: show waiting screen, never all clear.
+    expect(get(list.isAllClear)).toBe(false);
+    expect(get(list.isSummaryReady)).toBe(false);
+    expect(get(list.showWaitingForProcessing)).toBe(true);
+
+    // Later refresh with existing issues: keep issues visible (no full-page waiting screen), still not all clear.
+    set(baselineTotalRef, 3);
+    expect(get(list.showWaitingForProcessing)).toBe(false);
+    expect(get(list.isAllClear)).toBe(false);
+    expect(get(list.isSummaryReady)).toBe(false);
+
+    // Completed, current pass with zero issues: now affirm health.
+    set(baselineTotalRef, 0);
+    set(isWaitingForProcessingRef, false);
+    set(isHealthCurrentRef, true);
+    expect(get(list.showWaitingForProcessing)).toBe(false);
+    expect(get(list.isSummaryReady)).toBe(true);
+    expect(get(list.isAllClear)).toBe(true);
   });
 });

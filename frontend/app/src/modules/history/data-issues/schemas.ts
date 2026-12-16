@@ -244,3 +244,44 @@ export const IssueResolution = z.object({
 });
 
 export type IssueResolution = z.infer<typeof IssueResolution>;
+
+/** Known `status` values returned by `GET /data_issues/diagnostics/health`. */
+export const AccountingHealthStatus = {
+  BLOCKED: 'blocked',
+  DISABLED: 'disabled',
+  HEALTHY: 'healthy',
+  MISMATCH: 'mismatch',
+  OBSERVED_ONLY_MISMATCH: 'observed_only_mismatch',
+  PROCESSING_PENDING: 'processing_pending',
+  UNPROCESSED: 'unprocessed',
+  UNVERIFIED: 'unverified',
+} as const;
+
+export type AccountingHealthStatus = typeof AccountingHealthStatus[keyof typeof AccountingHealthStatus];
+
+/** Freshness of the derived historical balances in `GET /data_issues/diagnostics/health`. */
+const AccountingHealthProcessing = z.object({
+  active: z.boolean().optional(),
+  costBasisStalledReason: z.string().nullish(),
+  hasUnprocessedEvents: z.boolean(),
+  lastProcessingTsS: z.number().nullable(),
+  staleFromTsMs: z.number().nullable(),
+});
+
+/** Pending EVM transaction decoding counts in `GET /data_issues/diagnostics/health`. */
+const AccountingHealthPendingDecoding = z.object({
+  total: z.number(),
+});
+
+/**
+ * Subset of `GET /data_issues/diagnostics/health` needed to know whether history processing has
+ * completed and is current before affirming that zero issues means healthy data.
+ */
+export const AccountingHealth = z.object({
+  featureEnabled: z.boolean(),
+  pendingDecoding: AccountingHealthPendingDecoding.optional(),
+  processing: AccountingHealthProcessing.optional(),
+  status: z.string().min(1),
+});
+
+export type AccountingHealth = z.infer<typeof AccountingHealth>;

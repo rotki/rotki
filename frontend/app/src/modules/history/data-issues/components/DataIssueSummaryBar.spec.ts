@@ -15,6 +15,7 @@ function createWrapper(props: {
   confirmedActive?: boolean;
   confirmedCount?: number;
   failed?: boolean;
+  ready?: boolean;
 }): VueWrapper<InstanceType<typeof DataIssueSummaryBar>> {
   return mount(DataIssueSummaryBar, {
     global: {
@@ -63,11 +64,17 @@ describe('dataIssueSummaryBar', () => {
     expect(wrapper.emitted('select')?.[0]).toStrictEqual([IssueState.UNRESOLVED]);
   });
 
-  it('should show the all-clear hint only when every summary count is zero', async () => {
-    const wrapper = createWrapper({ activeStates: [], counts: counts() });
+  it('should show the all-clear hint only when ready and every summary count is zero', async () => {
+    const wrapper = createWrapper({ activeStates: [], counts: counts(), ready: true });
     expect(wrapper.text()).toContain('data_issues.summary.all_clear');
 
     await wrapper.setProps({ counts: counts({ [IssueState.OPEN]: 1 }) });
+    expect(wrapper.text()).not.toContain('data_issues.summary.all_clear');
+  });
+
+  it('should not claim all clear before history processing is ready', () => {
+    const wrapper = createWrapper({ activeStates: [], counts: counts() });
+
     expect(wrapper.text()).not.toContain('data_issues.summary.all_clear');
   });
 
@@ -83,7 +90,7 @@ describe('dataIssueSummaryBar', () => {
   });
 
   it('should not claim all clear when the counts could not be refreshed', () => {
-    const wrapper = createWrapper({ activeStates: [], counts: counts(), failed: true });
+    const wrapper = createWrapper({ activeStates: [], counts: counts(), failed: true, ready: true });
 
     expect(wrapper.text()).not.toContain('data_issues.summary.all_clear');
   });

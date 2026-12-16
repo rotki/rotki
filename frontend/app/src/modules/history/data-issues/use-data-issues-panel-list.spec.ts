@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 import { RequestCancelled, type RequestError, RequestFailed } from '@/modules/core/api/request-result';
 import { beginSession, endSession } from '@/modules/core/session/session-lifecycle';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import { PANEL_PAGE_SIZE } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssuesPanelList } from '@/modules/history/data-issues/use-data-issues-panel-list';
@@ -20,6 +21,8 @@ const { matchingAllowed } = await vi.hoisted(async () => {
   return { matchingAllowed: refFn<boolean>(false) };
 });
 const refreshSummary = vi.fn();
+const refreshHealth = vi.fn();
+const processNow = vi.fn();
 const predictSpam = vi.fn<(tokens: SpamPredictionToken[]) => Promise<SpamPredictionResponse>>();
 
 vi.mock(import('@/modules/assets/api/use-asset-spam-prediction-api'), async importOriginal => ({
@@ -42,6 +45,24 @@ vi.mock('@/modules/premium/use-feature-access', () => ({
 
 vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
   useDataIssuesSummary: (): Record<string, unknown> => ({ refreshSummary }),
+}));
+
+vi.mock('@/modules/history/data-issues/use-data-issues-health', () => ({
+  useDataIssuesHealth: (): Record<string, unknown> => ({
+    healthError: ref(undefined),
+    healthFailed: ref(false),
+    isHealthCurrent: ref(true),
+    isWaitingForProcessing: ref(false),
+    processingStatus: ref({
+      active: false,
+      failed: false,
+      hasCompletedFirstPass: true,
+      notStarted: false,
+      pendingDecodingCount: 0,
+    }),
+    processNow,
+    refreshHealth,
+  }),
 }));
 
 function createIssue(overrides: Partial<DataIssue> = {}): DataIssue {
@@ -87,6 +108,8 @@ describe('useDataIssuesPanelList', () => {
     vi.clearAllMocks();
     predictSpam.mockResolvedValue({});
     refreshSummary.mockResolvedValue(undefined);
+    refreshHealth.mockResolvedValue(undefined);
+    processNow.mockResolvedValue(undefined);
     set(matchingAllowed, false);
   });
 
@@ -292,14 +315,22 @@ describe('useDataIssuesPanelList', () => {
     expect(row.description.messageKey).toBeTruthy();
   });
 
-  it('should refresh the list and the badge summary together', async () => {
+  it('should refresh the list, badge summary, and accounting health together', async () => {
     fetchData.mockResolvedValueOnce(page(1, 1));
-    const { reloadAll } = useDataIssuesPanelList(ref<Filters>({}));
+    const { loadedOnce, reloadAll } = useDataIssuesPanelList(ref<Filters>({}));
 
+    expect(get(loadedOnce)).toBe(false);
     await reloadAll();
 
     expect(fetchData).toHaveBeenCalledOnce();
     expect(refreshSummary).toHaveBeenCalledOnce();
+    expect(refreshHealth).toHaveBeenCalledOnce();
+    expect(get(loadedOnce)).toBe(true);
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    expect(get(loadedOnce)).toBe(false);
+    fetchData.mockResolvedValueOnce(page(0, 0));
+    await reloadAll();
+    expect(get(loadedOnce)).toBe(true);
   });
 
   it('should attach spam assessments to ERC-20 rows and omit them for non-ERC-20 rows', async () => {

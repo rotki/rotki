@@ -39,7 +39,7 @@ export function useHistoricalBalancesProgress(): UseHistoricalBalancesProgressRe
     const steps = { current: processed, total };
     reportProgress(historicalBalancesActivity.id(), steps);
     reportProgressByPrefix(steps, backgroundTaskActivity.kind, BackgroundTaskKind.HISTORICAL_BALANCES);
-    notifyHistoricalBalanceProcessingProgressed(phase);
+    notifyHistoricalBalanceProcessingProgressed(phase, steps);
   }
 
   return { reportHistoricalBalancesProgress };

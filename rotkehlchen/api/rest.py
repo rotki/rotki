@@ -4372,7 +4372,14 @@ class RestAPI:
 
     @accounting_update_required('Data issues are disabled', response=True)
     def get_accounting_health(self) -> Response:
-        return api_response(OkResult(get_accounting_health(self.rotkehlchen.data.db)))
+        return api_response(OkResult(get_accounting_health(
+            database=self.rotkehlchen.data.db,
+            processing_active=(
+                task_manager.is_historical_balance_processing_active()
+                if (task_manager := self.rotkehlchen.task_manager) is not None else
+                self.rotkehlchen.history_processing_coordinator.is_history_fetching()
+            ),
+        )))
 
     @accounting_update_required('Data issues are disabled', response=True)
     def get_data_issues_diagnosis(self, filter_query: DataIssuesFilterQuery) -> Response:
@@ -4598,14 +4605,6 @@ class RestAPI:
             limit: int,
             offset: int,
     ) -> Response:
-        task_manager = self.rotkehlchen.task_manager
-        processing_active = (
-            self.rotkehlchen.history_processing_coordinator.is_history_fetching() or
-            (
-                task_manager is not None and
-                task_manager.is_current_balance_detection_blocked()
-            )
-        )
         report = get_reconciliation_report(
             database=self.rotkehlchen.data.db,
             location=location,
@@ -4614,7 +4613,11 @@ class RestAPI:
             statuses=statuses,
             limit=limit,
             offset=offset,
-            processing_active=processing_active,
+            processing_active=(
+                task_manager.is_current_balance_detection_blocked()
+                if (task_manager := self.rotkehlchen.task_manager) is not None else
+                self.rotkehlchen.history_processing_coordinator.is_history_fetching()
+            ),
         )
         return api_response(OkResult(self._serialize_reconciliation_report(report)))
 
