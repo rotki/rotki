@@ -2,7 +2,7 @@
 import { RuiChip, RuiTooltip } from '@rotki/ui-library';
 import { useI18n } from 'vue-i18n';
 
-/** Marks a figure that covers only the events processed so far. */
+/** Marks a figure that a running pass may still change. */
 const { t } = useI18n({ useScope: 'global' });
 </script>
 

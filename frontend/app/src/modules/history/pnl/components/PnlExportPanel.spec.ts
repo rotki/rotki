@@ -253,4 +253,15 @@ describe('pnlExportPanel', () => {
     await wrapper.get('[data-testid="pnl-export-cancel"]').trigger('click');
     expect(wrapper.emitted('close')).toHaveLength(1);
   });
+
+  it('should release the export state when it is removed while an export runs', async () => {
+    downloadPnlReport.mockReturnValue(new Promise(() => {}));
+    const onUpdate = vi.fn<(exporting: boolean) => void>();
+    const wrapper = mountPanel({ 'onUpdate:exporting': onUpdate });
+    await wrapper.get('[data-testid="pnl-export-submit"]').trigger('click');
+    expect(onUpdate).toHaveBeenLastCalledWith(true);
+
+    wrapper.unmount();
+    expect(onUpdate).toHaveBeenLastCalledWith(false);
+  });
 });
