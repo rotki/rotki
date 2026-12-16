@@ -954,6 +954,10 @@ def test_combine_block_with_tx_events_short_circuit_and_query_plan(database: DBH
     assert not any('LEFT-JOIN' in line for line in scoped_relay_plan), scoped_relay_plan
     assert not any('MATERIALIZE block_productions' in line for line in scoped_fallback_plan), scoped_fallback_plan  # noqa: E501
     assert not any('LEFT-JOIN' in line for line in scoped_fallback_plan), scoped_fallback_plan
+    # Every table is reached through an index: a full SCAN of history_events or
+    # evm_transactions would make a one-block re-decode cost as much as the whole history.
+    for plan in (relay_plan, fallback_plan, scoped_relay_plan, scoped_fallback_plan):
+        assert not any(line.startswith('SCAN ') for line in plan), plan
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

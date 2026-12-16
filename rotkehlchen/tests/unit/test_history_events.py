@@ -1,7 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
@@ -53,6 +56,7 @@ from rotkehlchen.utils.data_structures import LRUCacheWithRemove
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
 
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
@@ -1447,3 +1451,232 @@ def test_event_serialize_swap_sequence_and_eq() -> None:
     assert ev1 == ev2
     assert ev1 != ev_diff_id
     assert ev1 != evm_event
+
+
+def _add_movement_and_matched_event(database: DBHandler) -> tuple[int, int, str]:
+    """Add an asset movement and an EVM event it can be matched with, without a link.
+
+    Returns the movement's id, the EVM event's id and the EVM event's group identifier.
+    """
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        move_id = events_db.add_history_event(write_cursor=write_cursor, event=AssetMovement(
+            group_identifier='move_grp',
+            timestamp=TimestampMS(1710000001000),
+            location=LOCATION_KRAKEN,
+            event_subtype=HistoryEventSubType.RECEIVE,
+            asset=A_ETH,
+            amount=ONE,
+        ))
+        tx_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=(evm_event := EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1710000000000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            )),
+        )
+
+    assert move_id is not None and tx_id is not None
+    return move_id, tx_id, evm_event.group_identifier
+
+
+def test_grouped_queries_rerun_when_first_link_committed_after_probe(
+        database: DBHandler,
+) -> None:
+    """If the first ASSET_MOVEMENT_MATCH link is committed right after the links probe
+    returned False, the grouped page and group position must still apply the matched
+    movement exclusion instead of showing both sides of the new pair."""
+    events_db = DBHistoryEvents(database)
+    move_id, tx_id, evm_group = _add_movement_and_matched_event(database)
+    real_has_event_links = events_db._has_event_links
+    link_pending = True
+
+    def _probe_then_commit_link_once(cursor: DBCursor, link_type: HistoryEventLinkType) -> bool:
+        nonlocal link_pending
+        result = real_has_event_links(cursor=cursor, link_type=link_type)
+        if link_pending:
+            link_pending = False
+            with database.user_write() as write_cursor:
+                write_cursor.execute(
+                    'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                    'VALUES (?, ?, ?)',
+                    (move_id, tx_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+                )
+        return result
+
+    with (
+        patch.object(events_db, '_has_event_links', side_effect=_probe_then_commit_link_once),
+        database.conn.read_ctx() as cursor,
+    ):
+        assert len(events_db._get_history_events_with_ignored_groups(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(),
+            entries_limit=None,
+            aggregate_by_group_ids=True,
+        ).events) == 1  # only the movement group; its matched group is hidden behind it
+
+    with database.user_write() as write_cursor:
+        write_cursor.execute('DELETE FROM history_event_links')
+
+    link_pending = True
+    with patch.object(events_db, '_has_event_links', side_effect=_probe_then_commit_link_once):
+        assert events_db.get_history_event_group_position(
+            group_identifier=evm_group,
+            filter_query=HistoryEventFilterQuery.make(),
+        ) is None  # the matched side is hidden behind its movement
+
+
+@pytest.mark.parametrize('limited', [False, True], ids=['filtered', 'limited'])
+def test_grouped_counts_rerun_when_first_link_committed_after_probe(
+        database: DBHandler,
+        limited: bool,
+) -> None:
+    """Both filtered and limited grouped counts recheck the first matched movement link."""
+    events_db = DBHistoryEvents(database)
+    move_id, tx_id, _ = _add_movement_and_matched_event(database)
+    real_has_event_links = events_db._has_event_links
+    link_pending = True
+
+    def probe_then_commit_link_once(cursor: DBCursor, link_type: HistoryEventLinkType) -> bool:
+        nonlocal link_pending
+        result = real_has_event_links(cursor=cursor, link_type=link_type)
+        if link_pending:
+            link_pending = False
+            with database.user_write() as write_cursor:
+                write_cursor.execute(
+                    'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                    'VALUES (?, ?, ?)',
+                    (move_id, tx_id, HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db()),
+                )
+        return result
+
+    with (
+        patch.object(events_db, '_has_event_links', side_effect=probe_then_commit_link_once),
+        database.conn.read_ctx() as cursor,
+    ):
+        assert events_db.get_history_events_count(
+            cursor=cursor,
+            query_filter=HistoryEventFilterQuery.make(assets=None if limited else (A_ETH,)),
+            aggregate_by_group_ids=True,
+            entries_limit=10 if limited else None,
+            need_count_without_limit=not limited,
+        ) == (0 if limited else 1, 1)
+
+
+@pytest.mark.parametrize('warm_caches', [False, True], ids=['cold', 'warm'])
+def test_total_changes_caches_bypassed_in_pooled_snapshot(
+        database: DBHandler,
+        warm_caches: bool,
+) -> None:
+    """Reads through a pooled snapshot that started before a commit must neither fill nor
+    be served the caches validated against total_changes, since the commit already moved
+    total_changes past the snapshot."""
+    events_db = DBHistoryEvents(database)
+
+    def add_event(timestamp: int) -> int:
+        with database.user_write() as write_cursor:
+            identifier = events_db.add_history_event(write_cursor=write_cursor, event=HistoryEvent(
+                group_identifier=f'grp_{timestamp}',
+                sequence_index=0,
+                timestamp=TimestampMS(timestamp),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ))
+        assert identifier is not None
+        return identifier
+
+    def assert_current_values() -> None:
+        with database.conn.read_ctx() as cursor:
+            assert cursor.in_pooled_snapshot is False
+            assert database.get_entries_count(cursor=cursor, entries_table='history_events') == 2
+            assert events_db.get_history_events_count(
+                cursor=cursor,
+                query_filter=HistoryEventFilterQuery.make(),
+            ) == (2, 2)
+            assert events_db._get_history_events_timestamp_bounds(cursor=cursor) == (1_000, 2_000)
+            assert events_db._has_event_links(
+                cursor=cursor,
+                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+            ) is True
+            assert events_db.get_matched_joined_group_reduction(cursor=cursor) == 1
+
+    first_id = add_event(1_000)
+    with database.conn.read_snapshot_ctx() as snapshot:
+        assert snapshot.in_pooled_snapshot is True
+        assert snapshot.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 1
+        second_id = add_event(2_000)  # committed after the snapshot started
+        with database.user_write() as write_cursor:
+            write_cursor.execute(
+                'INSERT INTO history_event_links(left_event_id, right_event_id, link_type) '
+                'VALUES (?, ?, ?)',
+                (
+                    first_id, second_id,
+                    HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
+                ),
+            )
+        if warm_caches:
+            # A same-thread read_ctx would reuse the snapshot's borrowed reader.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(assert_current_values).result(timeout=10)
+
+        assert database.get_entries_count(cursor=snapshot, entries_table='history_events') == 1
+        assert events_db.get_history_events_count(
+            cursor=snapshot,
+            query_filter=HistoryEventFilterQuery.make(),
+        ) == (1, 1)
+        assert events_db._get_history_events_timestamp_bounds(cursor=snapshot) == (1_000, 1_000)
+        assert events_db._has_event_links(
+            cursor=snapshot,
+            link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+        ) is False
+        assert events_db.get_matched_joined_group_reduction(cursor=snapshot) == 0
+
+    assert_current_values()
+
+
+def test_export_prefetches_assets_per_window(
+        rotkehlchen_instance: Rotkehlchen,
+        tmp_path: Path,
+) -> None:
+    """The CSV export prefetches assets per window of events, so an export with more
+    distinct assets than assets_cache holds still serializes every event from the cache."""
+    db = rotkehlchen_instance.data.db
+    with db.user_write() as write_cursor:
+        DBHistoryEvents(db).add_history_events(write_cursor=write_cursor, history=[
+            make_ethereum_event(index=idx, asset=asset, timestamp=TimestampMS(1710000000000 + idx))
+            for idx, asset in enumerate((A_DAI, A_USDT, A_BAT, A_BTC))
+        ])
+
+    AssetResolver.clean_memory_cache()
+    event_asset_ids = {A_DAI.identifier, A_USDT.identifier, A_BAT.identifier, A_BTC.identifier}
+    with (
+        patch('rotkehlchen.api.services.history.EXPORT_ASSET_PREFETCH_WINDOW', 2),
+        patch.object(AssetResolver.assets_cache, 'maxsize', 2),
+        patch('rotkehlchen.api.services.history.PriceHistorian.query_multiple_prices', return_value={}),  # noqa: E501
+        patch.object(
+            GlobalDBHandler,
+            'resolve_asset',
+            wraps=GlobalDBHandler.resolve_asset,
+        ) as spy_single,
+    ):
+        result = HistoryService(rotkehlchen_instance).export_history_events(
+            filter_query=HistoryEventFilterQuery.make(),
+            directory_path=tmp_path,
+            match_exact_events=True,
+        )
+
+    assert result.result is True
+    assert len(list(tmp_path.glob('*.csv'))) == 1
+    assert [
+        identifier for call in spy_single.call_args_list
+        if (identifier := call.kwargs.get('identifier')) in event_asset_ids
+    ] == []

@@ -1,5 +1,6 @@
 import os
 import shutil
+import threading
 import warnings as test_warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -768,6 +769,34 @@ def test_resolver_cache_clean_during_resolution_not_resurrected(globaldb: Global
         assert A_DAI.resolve().identifier == A_DAI.identifier
         assert AssetResolver.assets_cache.get(A_DAI.identifier) is None
     assert AssetResolver.assets_cache.get(A_DAI.identifier) is None
+
+
+def test_resolver_clean_between_check_and_add_not_resurrected(globaldb: GlobalDBHandler):
+    """A clean from another thread landing after a write-back checked _may_cache but
+    before it added the result must still leave the stale result out of the cache"""
+    AssetResolver.clean_memory_cache()
+    original_may_cache = AssetResolver._may_cache
+    cleaner: threading.Thread | None = None
+
+    def may_cache_then_concurrent_clean(clean_generation: int) -> bool:
+        nonlocal cleaner
+        result = original_may_cache(clean_generation)
+        if cleaner is None:
+            cleaner = threading.Thread(
+                target=AssetResolver.clean_memory_cache,
+                args=(A_DAI.identifier,),
+            )
+            cleaner.start()
+            # long enough for the clean to finish unless the write-back holds the cache lock
+            cleaner.join(timeout=0.5)
+        return result
+
+    with patch.object(AssetResolver, '_may_cache', side_effect=may_cache_then_concurrent_clean):
+        assert AssetResolver.resolve_asset(A_DAI.identifier).identifier == A_DAI.identifier
+
+    assert cleaner is not None
+    cleaner.join()
+    assert AssetResolver.assets_cache.get(A_DAI.identifier) is None, 'stale result should not have been cached'  # noqa: E501
 
 
 def test_symbol_or_name(database):

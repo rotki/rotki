@@ -3,6 +3,7 @@ import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -2906,13 +2907,53 @@ class DBHistoryEvents:
             include_entries_with_limit_count: bool = False,
             include_ignored_group_identifiers: bool = True,
     ) -> HistoryEventsResult:
-        has_matched_movement_links = (
-            self._has_event_links(
-                cursor=cursor,
-                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-            )
-            if aggregate_by_group_ids else False
+        """Query a page of history events, aggregated by group if aggregate_by_group_ids.
+
+        Aggregated queries omit the matched movement exclusion while no
+        ASSET_MOVEMENT_MATCH link exists. The links probe and the page query are separate
+        statements, so if the first link is committed between them the page would show
+        both sides of the new pair. Probing again after the page catches that case and
+        reruns the query with the exclusion. The second probe is served from the
+        _has_event_links cache unless the DB changed in the meantime.
+        """
+        query_page = partial(
+            self._query_history_events_page,
+            cursor=cursor,
+            filter_query=filter_query,
+            entries_limit=entries_limit,
+            aggregate_by_group_ids=aggregate_by_group_ids,
+            match_exact_events=match_exact_events,
+            include_entries_with_limit_count=include_entries_with_limit_count,
+            include_ignored_group_identifiers=include_ignored_group_identifiers,
         )
+        if aggregate_by_group_ids is False:
+            return query_page(has_matched_movement_links=False)
+
+        has_links = partial(
+            self._has_event_links,
+            cursor=cursor,
+            link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+        )
+        if has_links():
+            return query_page(has_matched_movement_links=True)
+
+        result = query_page(has_matched_movement_links=False)
+        if has_links():
+            return query_page(has_matched_movement_links=True)
+
+        return result
+
+    def _query_history_events_page(
+            self,
+            cursor: DBCursor,
+            filter_query: HistoryBaseEntryFilterQuery,
+            entries_limit: int | None,
+            aggregate_by_group_ids: bool,
+            match_exact_events: bool,
+            include_entries_with_limit_count: bool,
+            include_ignored_group_identifiers: bool,
+            has_matched_movement_links: bool,
+    ) -> HistoryEventsResult:
         base_query, filters_bindings = self._create_history_events_query(
             filter_query=filter_query,
             aggregate_by_group_ids=aggregate_by_group_ids,
@@ -3395,41 +3436,69 @@ class DBHistoryEvents:
 
         Returns the position (0-based offset of the group among all distinct groups),
         or None if the group does not exist in the filtered results.
+
+        Like _get_history_events_with_ignored_groups, probes the links again afterwards
+        and recomputes with the matched movement exclusion if the first link was
+        committed while the position was being computed.
         """
         with self.db.conn.read_ctx() as cursor:
-            # Build the full grouped query using the same logic as the main events query
-            # This correctly handles all filter types (EVM, Solana, etc.) with proper JOINs
-            query, query_bindings = self._create_history_events_query(
-                filter_query=filter_query,
-                entries_limit=None,
-                aggregate_by_group_ids=True,
-                include_order=False,
-                has_matched_movement_links=self._has_event_links(
-                    cursor=cursor,
-                    link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-                ),
+            has_links = partial(
+                self._has_event_links,
+                cursor=cursor,
+                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
             )
+            group_position = partial(
+                self._get_group_position,
+                cursor=cursor,
+                group_identifier=group_identifier,
+                filter_query=filter_query,
+            )
+            if has_links():
+                return group_position(has_matched_movement_links=True)
 
-            # Get the target group's max timestamp from the filtered groups
-            target_ts_result = cursor.execute(
-                f'SELECT MAX(timestamp) FROM ({query}) WHERE group_identifier = ?',
-                query_bindings + [group_identifier],
-            ).fetchone()
-            if target_ts_result is None or target_ts_result[0] is None:
-                return None
+            position = group_position(has_matched_movement_links=False)
+            if has_links():
+                return group_position(has_matched_movement_links=True)
 
-            target_group_ts = target_ts_result[0]
+            return position
 
-            # Count how many distinct groups in the filtered set sort before the target group
-            # in timestamp DESC order (with group_identifier as tiebreaker for equal timestamps)
-            return cursor.execute(
-                'SELECT COUNT(*) FROM ('
-                f'  SELECT group_identifier, MAX(timestamp) as group_ts FROM ({query})'
-                '  GROUP BY group_identifier'
-                '  HAVING group_ts > ? OR (group_ts = ? AND group_identifier < ?)'
-                ')',
-                query_bindings + [target_group_ts, target_group_ts, group_identifier],
-            ).fetchone()[0]
+    def _get_group_position(
+            self,
+            cursor: DBCursor,
+            group_identifier: str,
+            filter_query: HistoryBaseEntryFilterQuery,
+            has_matched_movement_links: bool,
+    ) -> int | None:
+        # Build the full grouped query using the same logic as the main events query
+        # This correctly handles all filter types (EVM, Solana, etc.) with proper JOINs
+        query, query_bindings = self._create_history_events_query(
+            filter_query=filter_query,
+            entries_limit=None,
+            aggregate_by_group_ids=True,
+            include_order=False,
+            has_matched_movement_links=has_matched_movement_links,
+        )
+
+        # Get the target group's max timestamp from the filtered groups
+        target_ts_result = cursor.execute(
+            f'SELECT MAX(timestamp) FROM ({query}) WHERE group_identifier = ?',
+            query_bindings + [group_identifier],
+        ).fetchone()
+        if target_ts_result is None or target_ts_result[0] is None:
+            return None
+
+        target_group_ts = target_ts_result[0]
+
+        # Count how many distinct groups in the filtered set sort before the target group
+        # in timestamp DESC order (with group_identifier as tiebreaker for equal timestamps)
+        return cursor.execute(
+            'SELECT COUNT(*) FROM ('
+            f'  SELECT group_identifier, MAX(timestamp) as group_ts FROM ({query})'
+            '  GROUP BY group_identifier'
+            '  HAVING group_ts > ? OR (group_ts = ? AND group_identifier < ?)'
+            ')',
+            query_bindings + [target_group_ts, target_group_ts, group_identifier],
+        ).fetchone()[0]
 
     @staticmethod
     def _classify_unfiltered_flags(
@@ -3510,12 +3579,9 @@ class DBHistoryEvents:
         memoized on the write connection's total_changes counter.
         """
         total_changes = self.db.conn.total_changes
-        write_in_progress = (
-            self.db.conn.write_task_ident is not None or
-            self.db.conn.savepoint_task_ident is not None
-        )
+        cache_bypassed = self.db.total_changes_caches_bypassed(cursor)
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             (cache_entry := self.db._history_events_ts_bounds_cache) is not None and
             cache_entry[2] == total_changes
         ):
@@ -3529,10 +3595,9 @@ class DBHistoryEvents:
             '(SELECT MAX(timestamp) FROM history_events)',
         ).fetchone()
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             self.db.conn.total_changes == total_changes and
-            self.db.conn.write_task_ident is None and
-            self.db.conn.savepoint_task_ident is None
+            self.db.total_changes_caches_bypassed(cursor) is False
         ):
             self.db._history_events_ts_bounds_cache = (min_ts, max_ts, total_changes)
         return min_ts, max_ts
@@ -3558,15 +3623,14 @@ class DBHistoryEvents:
         exclude_ignored, exclude_untracked_wd, exclude_ignored_actions, from_min, to_max = flags
         conn = self.db.conn
         total_changes = conn.total_changes
-        if conn.write_task_ident is not None or conn.savepoint_task_ident is not None:
+        if self.db.total_changes_caches_bypassed(cursor):
             return None
 
         if from_min is not None or to_max is not None:
             min_ts, max_ts = self._get_history_events_timestamp_bounds(cursor=cursor)
             if (
                 conn.total_changes != total_changes or
-                conn.write_task_ident is not None or
-                conn.savepoint_task_ident is not None
+                self.db.total_changes_caches_bypassed(cursor)
             ):
                 return None
             if min_ts is None or max_ts is None:
@@ -3701,11 +3765,51 @@ class DBHistoryEvents:
 
         if (
             conn.total_changes != total_changes or
-            conn.write_task_ident is not None or
-            conn.savepoint_task_ident is not None
+            self.db.total_changes_caches_bypassed(cursor)
         ):
             return None
         self.db._unfiltered_history_events_count_cache[cache_key] = (count, total_changes)
+        return count
+
+    def _query_history_events_count(
+            self,
+            cursor: DBCursor,
+            query_filter: HistoryBaseEntryFilterQuery,
+            aggregate_by_group_ids: bool,
+            entries_limit: int | None,
+            prepared_conditions: tuple[list[str], list[str], list[Any]],
+    ) -> int:
+        """Count events using the exact query, rechecking links after grouped counts.
+
+        The links probe and count are separate statements. If the first matched
+        movement link commits between them, rerun with the exclusion so both sides
+        of the pair are not counted as separate groups.
+        """
+        def count_events(has_matched_movement_links: bool) -> int:
+            query, bindings = self._create_history_events_count_query(
+                filter_query=query_filter,
+                aggregate_by_group_ids=aggregate_by_group_ids,
+                entries_limit=entries_limit,
+                prepared_conditions=prepared_conditions,
+                has_matched_movement_links=has_matched_movement_links,
+            )
+            return cursor.execute(f'SELECT COUNT(*) FROM ({query})', bindings).fetchone()[0]
+
+        if aggregate_by_group_ids is False:
+            return count_events(has_matched_movement_links=False)
+
+        has_links = partial(
+            self._has_event_links,
+            cursor=cursor,
+            link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
+        )
+        if has_links():
+            return count_events(has_matched_movement_links=True)
+
+        count = count_events(has_matched_movement_links=False)
+        if has_links():
+            return count_events(has_matched_movement_links=True)
+
         return count
 
     def get_history_events_count(
@@ -3735,26 +3839,13 @@ class DBHistoryEvents:
             if unfiltered_count is not None:
                 count_without_limit = unfiltered_count
             else:
-                has_matched_movement_links = (
-                    self._has_event_links(
-                        cursor=cursor,
-                        link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-                    )
-                    if aggregate_by_group_ids else False
+                count_without_limit = self._query_history_events_count(
+                    cursor=cursor,
+                    query_filter=query_filter,
+                    aggregate_by_group_ids=aggregate_by_group_ids,
+                    entries_limit=None,
+                    prepared_conditions=prepared_conditions,
                 )
-                query_without_limit, query_without_limit_bindings = (
-                    self._create_history_events_count_query(
-                        filter_query=query_filter,
-                        aggregate_by_group_ids=aggregate_by_group_ids,
-                        entries_limit=None,
-                        prepared_conditions=prepared_conditions,
-                        has_matched_movement_links=has_matched_movement_links,
-                    )
-                )
-                count_without_limit = cursor.execute(
-                    f'SELECT COUNT(*) FROM ({query_without_limit})',
-                    query_without_limit_bindings,
-                ).fetchone()[0]
 
             if entries_limit is None:
                 return count_without_limit, count_without_limit
@@ -3771,24 +3862,13 @@ class DBHistoryEvents:
                     return count_without_limit, unfiltered_count
 
         # Otherwise, get the limited count
-        has_matched_movement_links = (
-            self._has_event_links(
-                cursor=cursor,
-                link_type=HistoryEventLinkType.ASSET_MOVEMENT_MATCH,
-            )
-            if aggregate_by_group_ids else False
-        )
-        query_with_limit, query_with_limit_bindings = self._create_history_events_count_query(
-            filter_query=query_filter,
+        count_with_limit = self._query_history_events_count(
+            cursor=cursor,
+            query_filter=query_filter,
             aggregate_by_group_ids=aggregate_by_group_ids,
             entries_limit=entries_limit,
             prepared_conditions=prepared_conditions,
-            has_matched_movement_links=has_matched_movement_links,
         )
-        count_with_limit = cursor.execute(
-            f'SELECT COUNT(*) FROM ({query_with_limit})',
-            query_with_limit_bindings,
-        ).fetchone()[0]
 
         # If we're grouping by event IDs and got 0 results but should have some,
         # fall back to using the minimum of limit and total
@@ -4092,12 +4172,9 @@ class DBHistoryEvents:
         invalidation protocol as DBHandler.get_entries_count.
         """
         total_changes = self.db.conn.total_changes
-        write_in_progress = (
-            self.db.conn.write_task_ident is not None or
-            self.db.conn.savepoint_task_ident is not None
-        )
+        cache_bypassed = self.db.total_changes_caches_bypassed(cursor)
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             (cache_entry := self.db._history_event_links_exist_cache.get(link_type)) is not None and  # noqa: E501
             cache_entry[1] == total_changes
         ):
@@ -4108,10 +4185,9 @@ class DBHistoryEvents:
             (link_type.serialize_for_db(),),
         ).fetchone() is not None
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             self.db.conn.total_changes == total_changes and
-            self.db.conn.write_task_ident is None and
-            self.db.conn.savepoint_task_ident is None
+            self.db.total_changes_caches_bypassed(cursor) is False
         ):
             self.db._history_event_links_exist_cache[link_type] = (has_links, total_changes)
         return has_links
@@ -4124,12 +4200,9 @@ class DBHistoryEvents:
         total_changes counter (same invalidation protocol as DBHandler.get_entries_count).
         """
         total_changes = self.db.conn.total_changes
-        write_in_progress = (
-            self.db.conn.write_task_ident is not None or
-            self.db.conn.savepoint_task_ident is not None
-        )
+        cache_bypassed = self.db.total_changes_caches_bypassed(cursor)
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             (cache_entry := self.db._matched_group_reduction_cache) is not None and
             cache_entry[1] == total_changes
         ):
@@ -4165,10 +4238,9 @@ class DBHistoryEvents:
                 merged_groups += 1
 
         if (
-            write_in_progress is False and
+            cache_bypassed is False and
             self.db.conn.total_changes == total_changes and
-            self.db.conn.write_task_ident is None and
-            self.db.conn.savepoint_task_ident is None
+            self.db.total_changes_caches_bypassed(cursor) is False
         ):
             self.db._matched_group_reduction_cache = (merged_groups, total_changes)
 
