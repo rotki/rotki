@@ -127,6 +127,24 @@ describe('reconciliation status cell', () => {
     });
   });
 
+  it('should say in the event link which issue stopped the bucket when it is not a negative balance', () => {
+    const wrapper = mountCell(bucket({
+      issueKind: 'invalid_event_amount',
+      status: 'blocked',
+      stop: {
+        derivedBalanceBeforeEvent: bigNumberify('0.5'),
+        eventIdentifier: 1234,
+        eventTimestamp: 1_700_000_000_000,
+        groupIdentifier: '0xgroup',
+        negativeAmount: bigNumberify('-1'),
+      },
+    }));
+
+    expect(wrapper.findComponent({ name: 'RouterLink' }).props('to')).toMatchObject({
+      query: { highlightedIssueKind: 'invalid_event_amount', highlightedNegativeBalanceEvent: '1234' },
+    });
+  });
+
   it('should not offer a view-event link for a stop whose event was deleted, as there is no group to page to', () => {
     const wrapper = mountCell(bucket({
       issueId: 7,

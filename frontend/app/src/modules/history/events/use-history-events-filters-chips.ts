@@ -5,6 +5,8 @@ import { tap } from 'plainfp/result';
 import { computed, type ComputedRef, type Ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
+import { isKnownIssueKind, IssueKind } from '@/modules/history/data-issues/constants';
+import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { DuplicateHandlingStatus } from '@/modules/history/events/action-types';
 import { useCustomizedEventDuplicates } from '@/modules/history/events/use-customized-event-duplicates';
 import { useHistoryEventsActionFailure } from '@/modules/history/events/use-history-events-action-failure';
@@ -23,6 +25,8 @@ export interface UseHistoryEventsFiltersChipsReturn {
   showMissingAcquisition: ComputedRef<boolean>;
   /** Whether the negative-balance chip has a filter to show. */
   showNegativeBalance: ComputedRef<boolean>;
+  /** The data issue the event is highlighted for, absent when it is a negative balance. */
+  highlightedIssueLabel: ComputedRef<string | undefined>;
   /** Whether the accounting-divergence chip has a filter to show. */
   showAccountingEvent: ComputedRef<boolean>;
   /** Whether the duplicate chip has groups to show. */
@@ -77,11 +81,19 @@ export function useHistoryEventsFiltersChips(
     fixLoading,
     manualReviewGroupIds,
   } = useCustomizedEventDuplicates();
+  const { kindLabel } = useDataIssuesFormat();
   const { run: runAction } = useHistoryEventsActionFailure();
 
   const showMissingAcquisition = computed<boolean>(() => !!get(route).query.missingAcquisitionIdentifier);
 
   const showNegativeBalance = computed<boolean>(() => !!get(route).query.highlightedNegativeBalanceEvent);
+
+  const highlightedIssueLabel = computed<string | undefined>(() => {
+    const kind = get(route).query.highlightedIssueKind;
+    if (typeof kind !== 'string' || !isKnownIssueKind(kind) || kind === IssueKind.NEGATIVE_BALANCE)
+      return undefined;
+    return kindLabel(kind);
+  });
 
   const showAccountingEvent = computed<boolean>(() => !!get(route).query.highlightedAccountingEvent);
 
@@ -155,7 +167,7 @@ export function useHistoryEventsFiltersChips(
   }
 
   function removeNegativeBalanceParam(): void {
-    pushWithout('highlightedNegativeBalanceEvent', 'targetGroupIdentifier');
+    pushWithout('highlightedNegativeBalanceEvent', 'highlightedIssueKind', 'targetGroupIdentifier');
   }
 
   function removeAccountingEventParam(): void {
@@ -204,6 +216,7 @@ export function useHistoryEventsFiltersChips(
     fixQuestion,
     fixShownDuplicates,
     hasDuplicateChanges,
+    highlightedIssueLabel,
     isAutoFixable,
     refreshDuplicateView,
     removeAccountingEventParam,

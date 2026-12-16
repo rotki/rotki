@@ -53,6 +53,7 @@ export function useHistoryEventsGroupsTable(options: UseHistoryEventsGroupsTable
         highlightedAssetMovement: 'never',
         highlightedInternalTxConflict: 'never',
         highlightedGroupIdentifier: 'never',
+        highlightedIssueKind: 'never',
         highlightedNegativeBalanceEvent: 'never',
         highlightedPotentialMatch: 'never',
         inclusiveEndSecond: 'never',

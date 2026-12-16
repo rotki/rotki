@@ -9,6 +9,7 @@ import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { useNotifications } from '@/modules/core/notifications/use-notifications';
 import { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import { OverlayMode, parseOverlayMode } from '@/modules/history/balances/use-accounting-overlay';
+import { highlightedIssueKindQuery } from '@/modules/history/data-issues/transforms';
 import {
   HIGHLIGHT_LOADING_START_TIMEOUT,
   HighlightTargetTypes,
@@ -64,7 +65,7 @@ export function useHistoryEventNavigationConsumer(
   const { notifyError } = useNotifications();
 
   watchImmediate(route, ({ query }) => {
-    const { targetGroupIdentifier, highlightedAccountingEvent, highlightedNegativeBalanceEvent, asset, overlay } = query;
+    const { targetGroupIdentifier, highlightedAccountingEvent, highlightedIssueKind, highlightedNegativeBalanceEvent, asset, overlay } = query;
     if (!targetGroupIdentifier)
       return;
 
@@ -85,6 +86,7 @@ export function useHistoryEventNavigationConsumer(
       assetFilter: typeof asset === 'string' ? asset : undefined,
       ...(highlightedAccountingEvent ? { highlightedAccountingEvent: Number(highlightedAccountingEvent) } : {}),
       ...(highlightedNegativeBalanceEvent ? { highlightedNegativeBalanceEvent: Number(highlightedNegativeBalanceEvent) } : {}),
+      ...(typeof highlightedIssueKind === 'string' ? { highlightedIssueKind } : {}),
       ...(overlayMode === OverlayMode.NONE ? {} : { overlay: overlayMode }),
       targetGroupIdentifier: targetGroupIdentifier.toString(),
     });
@@ -99,6 +101,7 @@ export function useHistoryEventNavigationConsumer(
       highlightedAssetMovement,
       highlightedInternalTxConflict,
       highlightedGroupIdentifier,
+      highlightedIssueKind,
       highlightedNegativeBalanceEvent,
       highlightedPotentialMatch,
       targetGroupIdentifier,
@@ -128,7 +131,7 @@ export function useHistoryEventNavigationConsumer(
     request: HistoryEventNavigationRequest,
     page: number,
   ): Record<string, string> {
-    const query: Record<string, string> = { page: page.toString() };
+    const query: Record<string, string> = { ...highlightedIssueKindQuery(request.highlightedIssueKind), page: page.toString() };
 
     if (request.highlightedAssetMovement)
       query.highlightedAssetMovement = request.highlightedAssetMovement.toString();

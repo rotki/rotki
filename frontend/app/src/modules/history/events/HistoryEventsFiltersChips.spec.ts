@@ -15,6 +15,7 @@ const chips = {
   fixQuestion: ref<ConfirmQuestion>({ confirmLabel: 'Fix', message: 'Fix 2 duplicates?', title: 'Fix duplicates' }),
   fixShownDuplicates: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
   hasDuplicateChanges: ref<boolean>(false),
+  highlightedIssueLabel: ref<string>(),
   isAutoFixable: ref<boolean>(true),
   refreshDuplicateView: vi.fn(),
   removeAccountingEventParam: vi.fn(),
@@ -62,6 +63,7 @@ describe('modules/history/events/HistoryEventsFiltersChips', () => {
     set(chips.duplicateChipText, 'Viewing auto fixable duplicates');
     set(chips.fixLoading, false);
     set(chips.hasDuplicateChanges, false);
+    set(chips.highlightedIssueLabel, undefined);
     set(chips.isAutoFixable, true);
     set(chips.showAccountingEvent, false);
     set(chips.showDuplicates, false);
@@ -112,6 +114,17 @@ describe('modules/history/events/HistoryEventsFiltersChips', () => {
     await chip.find('button').trigger('click');
 
     expect(chips[remover]).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a negative balance', undefined, 'transactions.events.show_negative_balance'],
+    ['another data issue', 'Missing price', 'transactions.events.show_data_issue::Missing price'],
+  ])('should say the event is highlighted for %s', (_, label, text) => {
+    set(chips.showNegativeBalance, true);
+    set(chips.highlightedIssueLabel, label);
+    const view = mountChips();
+
+    expect(view.find('[data-testid="negative-balance-chip"]').text()).toContain(text);
   });
 
   it('should label the duplicate chip with what the composable says it is showing', () => {

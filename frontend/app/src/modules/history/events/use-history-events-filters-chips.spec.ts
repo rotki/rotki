@@ -131,6 +131,21 @@ describe('useHistoryEventsFiltersChips', () => {
     });
   });
 
+  describe('what the event is highlighted for', () => {
+    it.each([
+      ['a missing price', 'missing_price', 'data_issues.kind.missing_price'],
+      ['a negative balance', 'negative_balance', undefined],
+      ['a link without a kind', undefined, undefined],
+      ['a kind it does not know', 'something_else', undefined],
+    ])('should name the data issue for %s', (_, highlightedIssueKind, label) => {
+      set(routeQuery, { highlightedIssueKind, highlightedNegativeBalanceEvent: '2' });
+      const { chips } = mountChips();
+
+      expect(get(chips.showNegativeBalance)).toBe(true);
+      expect(get(chips.highlightedIssueLabel)).toBe(label);
+    });
+  });
+
   describe('closing a chip', () => {
     beforeEach(() => {
       set(routeQuery, {
@@ -159,13 +174,15 @@ describe('useHistoryEventsFiltersChips', () => {
       });
     });
 
-    it('should drop the negative balance key and the group it targets', () => {
+    it('should drop the negative balance key, its issue kind and the group it targets', () => {
+      set(routeQuery, { ...get(routeQuery), highlightedIssueKind: 'missing_price' });
       const { chips } = mountChips();
 
       chips.removeNegativeBalanceParam();
 
       const [{ query }] = routerPush.mock.calls[0];
       expect(query).not.toHaveProperty('highlightedNegativeBalanceEvent');
+      expect(query).not.toHaveProperty('highlightedIssueKind');
       expect(query).not.toHaveProperty('targetGroupIdentifier');
       expect(query).toHaveProperty('highlightedAccountingEvent', '3');
     });

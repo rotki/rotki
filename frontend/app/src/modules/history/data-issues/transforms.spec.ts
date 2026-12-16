@@ -329,7 +329,7 @@ describe('data-issues transforms', () => {
         payload: { groupIdentifier: '0xpayload' },
       }))).toEqual({
         name: '/history/events/',
-        query: { highlightedNegativeBalanceEvent: '42', targetGroupIdentifier: '0xpayload' },
+        query: { highlightedIssueKind: 'missing_price', highlightedNegativeBalanceEvent: '42', targetGroupIdentifier: '0xpayload' },
       });
     });
 
@@ -343,6 +343,7 @@ describe('data-issues transforms', () => {
         name: '/history/events/',
         query: {
           asset: 'ETH',
+          highlightedIssueKind: 'invalid_event_amount',
           highlightedNegativeBalanceEvent: '42',
           targetGroupIdentifier: '0xabc',
         },
@@ -356,7 +357,7 @@ describe('data-issues transforms', () => {
         kind: IssueKind.INVALID_EVENT_AMOUNT,
       }))).toEqual({
         name: '/history/events/',
-        query: { highlightedNegativeBalanceEvent: '42' },
+        query: { highlightedIssueKind: 'invalid_event_amount', highlightedNegativeBalanceEvent: '42' },
       });
     });
 
@@ -370,6 +371,7 @@ describe('data-issues transforms', () => {
         name: '/history/events/',
         query: {
           asset: 'stETH',
+          highlightedIssueKind: 'rebasing_token',
           highlightedNegativeBalanceEvent: '9',
           targetGroupIdentifier: '0xdef',
         },

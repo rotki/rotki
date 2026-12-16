@@ -7,6 +7,7 @@ import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
+import { highlightedIssueKindQuery } from '@/modules/history/data-issues/transforms';
 import ReconciliationAmount from '@/modules/history/reconciliation/components/ReconciliationAmount.vue';
 import { blockedReasonLabel, reasonLabel, STATUS_LABEL } from '@/modules/history/reconciliation/messages';
 import { bucketEventsRoute as buildBucketEventsRoute } from '@/modules/history/reconciliation/routes';
@@ -71,6 +72,7 @@ const eventRoute = computed<RouteLocationRaw | undefined>(() => {
     query: {
       asset: bucket.asset,
       highlightedNegativeBalanceEvent: String(stop.eventIdentifier),
+      ...highlightedIssueKindQuery(bucket.issueKind),
       targetGroupIdentifier: stop.groupIdentifier,
     },
   };
