@@ -3,7 +3,7 @@ import logging
 import pytest
 
 from rotkehlchen.chain.evm.types import NodeName
-from rotkehlchen.logging import RotkehlchenLogsAdapter, redact_sensitive
+from rotkehlchen.logging import REDACTED_JSON_KEY_RE, RotkehlchenLogsAdapter, redact_sensitive
 from rotkehlchen.types import SupportedBlockchain
 from rotkehlchen.utils.redaction import redact_url
 
@@ -79,11 +79,23 @@ def test_redact_sensitive() -> None:
     }
     assert data['api_key'] == 'key'  # the input is not modified
 
-    # values that are not sensitive are preserved
+    # values that are not sensitive are preserved without unnecessary copying
     clean = {'entries': [{'asset': 'ETH', 'amount': '1'}], 'total': None}
-    assert redact_sensitive(clean) == clean
+    assert redact_sensitive(clean) is clean
     assert redact_sensitive(None) is None
     assert redact_sensitive(b'raw body') == b'raw body'
+
+    # URL keys are redacted at any depth without modifying the input
+    url_data = {'nodes': [{'endpoint': 'https://mainnet.infura.io/v3/SECRET', 'name': 'n1'}]}
+    assert redact_sensitive(url_data) == {
+        'nodes': [{'endpoint': 'https://mainnet.infura.io/[REDACTED]', 'name': 'n1'}],
+    }
+    assert url_data['nodes'][0]['endpoint'] == 'https://mainnet.infura.io/v3/SECRET'
+
+    # raw JSON pre-check matches sensitive and URL keys while skipping clean payloads
+    assert REDACTED_JSON_KEY_RE.search(b'{"result": {"entries": [{"asset": "ETH"}]}}') is None
+    assert REDACTED_JSON_KEY_RE.search(b'{"result": {"cryptocompare": {"api_key": "k"}}}') is not None  # noqa: E501
+    assert REDACTED_JSON_KEY_RE.search(b'{"result": [{"endpoint" : "https://x/k"}]}') is not None
 
 
 @pytest.mark.parametrize(('url', 'expected'), [

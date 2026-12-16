@@ -36,28 +36,56 @@ URL_KEYS: Final = frozenset((
     'beacon_rpc_endpoint',
     'btc_mempool_api',
 ))
+ALL_REDACTED_KEYS: Final = SENSITIVE_KEYS | URL_KEYS
+# Fast raw-JSON pre-check for API response debug logging: matches any redacted key name
+# followed by a JSON colon. When absent from the serialized response bytes, the response
+# cannot contain a sensitive or URL key at any depth and can be logged directly without
+# parsing JSON, traversing containers, or repr()-formatting the payload.
+REDACTED_JSON_KEY_RE: Final = re.compile(
+    b'"(?:' + b'|'.join(re.escape(key.encode()) for key in sorted(ALL_REDACTED_KEYS)) + b')"\\s*:',
+)
 # The log kwargs that carry API request bodies and responses
 REDACTED_KWARGS: Final = ('json_data', 'result')
 
 
 def redact_sensitive(data: Any) -> Any:
-    """Return a copy of data with the value of every key in SENSITIVE_KEYS replaced, and the
+    """Return data with the value of every key in SENSITIVE_KEYS replaced, and the
     credentials in the value of every key in URL_KEYS, at any depth. The input is not
     modified."""
     if isinstance(data, dict):
-        redacted = {}
+        redacted: dict[Any, Any] | None = None
+        has_redacted_keys = not ALL_REDACTED_KEYS.isdisjoint(data)
         for key, value in data.items():
-            if key in SENSITIVE_KEYS:
-                redacted[key] = REDACTED_VALUE
-            elif key in URL_KEYS and isinstance(value, str):
-                redacted[key] = redact_url(value)
+            if has_redacted_keys and key in SENSITIVE_KEYS:
+                new_value: Any = REDACTED_VALUE
+            elif has_redacted_keys and key in URL_KEYS and isinstance(value, str):
+                new_value = redact_url(value)
+            elif isinstance(value, dict | list | tuple):
+                new_value = redact_sensitive(value)
             else:
-                redacted[key] = redact_sensitive(value)
+                new_value = value
 
-        return redacted
+            if redacted is not None:
+                redacted[key] = new_value
+            elif new_value is not value:
+                redacted = dict(data)
+                redacted[key] = new_value
+
+        return data if redacted is None else redacted
 
     if isinstance(data, list | tuple):
-        return type(data)(redact_sensitive(item) for item in data)
+        redacted_items: list[Any] | None = None
+        for idx, item in enumerate(data):
+            new_item = redact_sensitive(item) if isinstance(item, dict | list | tuple) else item
+            if redacted_items is not None:
+                redacted_items.append(new_item)
+            elif new_item is not item:
+                redacted_items = list(data[:idx])
+                redacted_items.append(new_item)
+
+        if redacted_items is None:
+            return data
+        return type(data)(redacted_items)
 
     return data
 
