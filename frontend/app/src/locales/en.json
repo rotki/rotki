@@ -3439,6 +3439,7 @@
     "reconciliation": {
       "account_summary": {
         "blocked": "{count} blocked",
+        "empty": "No balances yet",
         "hidden": "{count} other balance hidden | {count} other balances hidden",
         "mismatch": "{count} mismatch | {count} mismatches",
         "not_checked": "{count} not checked",
@@ -3466,7 +3467,10 @@
         "never_checked": "Run a check to compare the balances rotki derived from your history with the balances on chain.",
         "no_accounts": "Add a blockchain account to compare its history with the balances on chain.",
         "no_accounts_title": "No accounts to check",
-        "nothing_attention": "No balances need your attention."
+        "nothing_attention": "No balances need your attention.",
+        "waiting_no_balances": "No balances have been recorded for your accounts yet. Sync your accounts or refresh balances, then run a check.",
+        "waiting_processing": "Waiting for history processing to finish. Balances will appear here once processing completes.",
+        "waiting_stale": "Process your history so rotki can derive balances and compare them with the balances on chain."
       },
       "failure": {
         "account": "Couldn't load this account's balances",
@@ -3548,7 +3552,7 @@
       },
       "table": {
         "difference": "Difference",
-        "empty_all": "This account has no balances for this view.",
+        "empty_all": "No balances to show for this view.",
         "empty_attention": "No balance mismatches or blocked processing were found. Show all balances to see what was checked.",
         "empty_placeholder": "Nothing to show for this view.",
         "error": "Could not load this account's balances.",

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { RuiButton, RuiIcon, RuiProgress, RuiTab, RuiTabs, RuiTextField } from '@rotki/ui-library';
+import { get } from '@vueuse/shared';
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { addAccountLink } from '@/modules/accounts/add-account-link';
 import DataIssuesTabs from '@/modules/history/data-issues/DataIssuesTabs.vue';
@@ -54,6 +56,16 @@ const {
   view,
   visible,
 } = useReconciliationView();
+
+const neverCheckedDescription = computed<string>(() => {
+  if (get(isProcessing))
+    return t('data_issues.reconciliation.empty.waiting_processing');
+  if (get(summary)?.stale)
+    return t('data_issues.reconciliation.empty.waiting_stale');
+  if (totalBuckets(get(totals)) === 0)
+    return t('data_issues.reconciliation.empty.waiting_no_balances');
+  return t('data_issues.reconciliation.empty.never_checked');
+});
 </script>
 
 <template>
@@ -216,7 +228,7 @@ const {
             <template #title>
               {{ t('data_issues.reconciliation.headline.never') }}
             </template>
-            {{ t('data_issues.reconciliation.empty.never_checked') }}
+            {{ neverCheckedDescription }}
           </NoDataScreen>
 
           <template v-else-if="accounts.length > 0">
@@ -262,6 +274,7 @@ const {
               />
               <span>{{ t('data_issues.reconciliation.empty.nothing_attention') }}</span>
               <RuiButton
+                v-if="totalBuckets(totals) > 0"
                 size="sm"
                 variant="text"
                 color="primary"

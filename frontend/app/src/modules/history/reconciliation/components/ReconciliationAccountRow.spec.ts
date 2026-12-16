@@ -28,7 +28,7 @@ function counts(overrides: Partial<StatusCounts> = {}): StatusCounts {
 
 function account(overrides: Partial<ReconciliationAccount> = {}): ReconciliationAccount {
   return {
-    counts: counts(),
+    counts: counts({ reconciled: 1 }),
     historySyncedTo: null,
     isExchange: false,
     lastComparedAt: null,
@@ -39,7 +39,12 @@ function account(overrides: Partial<ReconciliationAccount> = {}): Reconciliation
   };
 }
 
-function mountRow(props: { account: ReconciliationAccount; error?: unknown }): VueWrapper {
+function mountRow(props: {
+  account: ReconciliationAccount;
+  error?: unknown;
+  isOpen?: boolean;
+  view?: 'all' | 'attention';
+}): VueWrapper {
   return mount(ReconciliationAccountRow, {
     global: { stubs: { HashLink: { template: '<span data-testid="hash-link" />' } } },
     props: { colspan: 5, isOpen: false, view: 'all', ...props },
@@ -98,5 +103,25 @@ describe('reconciliation account row', () => {
     expect(strip.text()).toContain('data_issues.reconciliation.failure.account');
     expect(strip.text()).toContain('database is locked');
     expect(wrapper.find('[data-testid="reconciliation-account-summary"]').exists()).toBe(false);
+  });
+
+  it('should disable expansion for a closed zero-bucket account and allow collapsing if already open', async () => {
+    const emptyAccount = account({ counts: counts() });
+    const closed = mountRow({ account: emptyAccount, isOpen: false });
+    const closedToggle = closed.get('[data-testid="reconciliation-account-toggle"]');
+
+    expect(closedToggle.attributes('disabled')).toBeDefined();
+    expect(closed.get('[data-testid="reconciliation-account-summary"]').text())
+      .toBe('data_issues.reconciliation.account_summary.empty');
+    await closedToggle.trigger('click');
+    expect(closed.emitted('toggle')).toBeUndefined();
+
+    const open = mountRow({ account: emptyAccount, isOpen: true });
+    const openToggle = open.get('[data-testid="reconciliation-account-toggle"]');
+
+    expect(openToggle.attributes('disabled')).toBeUndefined();
+    expect(openToggle.attributes('aria-expanded')).toBe('true');
+    await openToggle.trigger('click');
+    expect(open.emitted('toggle')).toHaveLength(1);
   });
 });

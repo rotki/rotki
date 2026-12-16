@@ -6,7 +6,12 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import ReconciliationAccountIdentity from '@/modules/history/reconciliation/components/ReconciliationAccountIdentity.vue';
 import { ACCOUNT_SUMMARY_LABEL } from '@/modules/history/reconciliation/messages';
-import { type AccountSummary, accountSummaryFor, type ReconciliationView } from '@/modules/history/reconciliation/use-reconciliation-rows';
+import {
+  type AccountSummary,
+  accountSummaryFor,
+  type ReconciliationView,
+  visibleBucketCount,
+} from '@/modules/history/reconciliation/use-reconciliation-rows';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
 const { account, view, isOpen, loading = false, error, colspan } = defineProps<{
@@ -26,6 +31,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' });
 
+const canExpand = computed<boolean>(() => isOpen || visibleBucketCount(account, view) > 0);
 const summary = computed<AccountSummary>(() => accountSummaryFor(account, view));
 
 /** Red for a mismatch, amber for stopped processing only, matching the headline and the bar. */
@@ -58,6 +64,11 @@ const summaryParts = computed<string[]>(() => {
     .filter(({ count }) => count > 0)
     .map(({ count, key }) => t(ACCOUNT_SUMMARY_LABEL[key], { count }, count));
 });
+
+function onToggle(): void {
+  if (get(canExpand))
+    emit('toggle');
+}
 </script>
 
 <template>
@@ -72,9 +83,10 @@ const summaryParts = computed<string[]>(() => {
         variant="text"
         size="sm"
         class="shrink-0"
+        :disabled="!canExpand"
         :aria-expanded="isOpen"
         data-testid="reconciliation-account-toggle"
-        @click="emit('toggle')"
+        @click="onToggle()"
       >
         <RuiIcon :name="isOpen ? 'lu-chevron-down' : 'lu-chevron-right'" />
       </RuiButton>
@@ -116,7 +128,7 @@ const summaryParts = computed<string[]>(() => {
             v-else
             data-testid="reconciliation-account-summary"
           >
-            {{ summaryParts.join(' · ') }}
+            {{ summaryParts.length > 0 ? summaryParts.join(' · ') : t('data_issues.reconciliation.account_summary.empty') }}
           </span>
         </div>
       </div>
