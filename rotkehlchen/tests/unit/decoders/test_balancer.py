@@ -34,6 +34,7 @@ from rotkehlchen.types import (
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.arbitrum_one.node_inquirer import ArbitrumOneInquirer
+    from rotkehlchen.globaldb.handler import GlobalDBHandler
     from rotkehlchen.types import ChecksumEvmAddress
 
 A_BPT = Asset('eip155:1/erc20:0x59A19D8c652FA0284f44113D0ff9aBa70bd46fB4')
@@ -1087,6 +1088,79 @@ def test_balancer_gauge_withdrawal(
             notes=f'Withdraw {withdrawn_amount} ECLP-wstETH-wETH from balancer-v2 gauge',
             counterparty=CPT_BALANCER_V2,
             address=string_to_evm_address('0xdf54d2Dd06F8Be3B0c4FfC157bE54EC9cca91F3C'),
+        ),
+    ]
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('load_global_caches', [[CPT_BALANCER_V2]])
+@pytest.mark.parametrize('arbitrum_one_accounts', [['0xBFF0D8cD18d413A0062Fe84Dc901e3aa13917f12']])
+def test_balancer_gauge_withdrawal_via_relayer(
+        arbitrum_one_inquirer: ArbitrumOneInquirer,
+        arbitrum_one_accounts: list[ChecksumEvmAddress],
+        load_global_caches: list[str],
+        globaldb: GlobalDBHandler,
+) -> None:
+    """The relayer sends the pool token to the user after the gauge logs the withdrawal."""
+    pool_address = string_to_evm_address('0xFB5e6d0c1DfeD2BA000fBC040Ab8DF3615AC329c')
+    gauge_address = string_to_evm_address('0x5b6776cD9c51768Fc915caD7a7e8F5c4a6331131')
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.BALANCER_V2_POOLS, str(arbitrum_one_inquirer.chain_id.value)),
+            values=[pool_address],
+        )
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.BALANCER_V2_GAUGES, str(arbitrum_one_inquirer.chain_id.value)),
+            values=[gauge_address],
+        )
+
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=arbitrum_one_inquirer,
+        tx_hash=(tx_hash := deserialize_evm_tx_hash('0x0ddab09ea0f55d1baf81d676560db3793513b44f25bc50f9837984ab12cab464')),  # noqa: E501
+        load_global_caches=load_global_caches,
+    )
+    user_address, timestamp, gas_amount, withdrawn_amount = arbitrum_one_accounts[0], TimestampMS(1736283874000), '0.00000432721', '0.001045799101336564'  # noqa: E501
+    relayer_address = string_to_evm_address('0x9B892E515D2Ab8869F17488d64B3b918731cc70d')
+    assert events == [
+        EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=0,
+            timestamp=timestamp,
+            location=LOCATION_ARBITRUM_ONE,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_ETH,
+            amount=FVal(gas_amount),
+            location_label=user_address,
+            counterparty=CPT_GAS,
+        ), EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=1,
+            timestamp=timestamp,
+            location=LOCATION_ARBITRUM_ONE,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            asset=Asset(f'eip155:42161/erc20:{gauge_address}'),
+            amount=FVal(withdrawn_amount),
+            location_label=user_address,
+            notes=f'Return {withdrawn_amount} B-stETH-Stable-gauge to withdraw from balancer-v2 gauge',  # noqa: E501
+            counterparty=CPT_BALANCER_V2,
+            address=relayer_address,
+        ), EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=2,
+            timestamp=timestamp,
+            location=LOCATION_ARBITRUM_ONE,
+            event_type=HistoryEventType.WITHDRAWAL,
+            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            asset=Asset(f'eip155:42161/erc20:{pool_address}'),
+            amount=FVal(withdrawn_amount),
+            location_label=user_address,
+            notes=f'Withdraw {withdrawn_amount} B-stETH-Stable from balancer-v2 gauge',
+            counterparty=CPT_BALANCER_V2,
+            address=relayer_address,
         ),
     ]
 
