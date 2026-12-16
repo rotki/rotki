@@ -39,6 +39,7 @@ const { t } = useI18n({ useScope: 'global' });
 const {
   customRangeError,
   error,
+  hasProcessedSinceLoad,
   isInvalidCustomRange,
   isSnapshotUpdating,
   loadedFilter,
@@ -72,7 +73,7 @@ const isEmptyPeriod = computed<boolean>(() => {
 
 const isStaleEmptyPeriod = computed<boolean>(() => {
   const current = get(summary);
-  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0 && !get(isProcessing);
+  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0 && !get(isProcessing) && !get(hasProcessedSinceLoad);
 });
 
 const showReportSections = computed<boolean>(() => {
@@ -172,12 +173,12 @@ async function confirmRecalculate(): Promise<void> {
       </RuiAlert>
 
       <RuiAlert
-        v-if="error && !isInvalidCustomRange"
-        type="error"
-        data-testid="pnl-report-error"
+        v-else-if="error || (!loading && !summary)"
+        :type="error ? 'error' : 'info'"
+        :data-testid="error ? 'pnl-report-error' : 'pnl-report-interrupted'"
       >
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <span>{{ t('history.pnl.error', { message: error }) }}</span>
+          <span>{{ error ? t('history.pnl.error', { message: error }) : t('history.pnl.interrupted') }}</span>
           <RuiButton
             size="sm"
             variant="outlined"
@@ -218,7 +219,7 @@ async function confirmRecalculate(): Promise<void> {
         </div>
 
         <PnlHealthAlerts
-          :health="hideReportContent ? undefined : summary?.health"
+          :health="hideReportContent || hasProcessedSinceLoad ? undefined : summary?.health"
           :has-realized-events="!hideReportContent && showReportSections"
           :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
           :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"

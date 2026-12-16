@@ -14,6 +14,7 @@ import PnlReportPage from '@/pages/history/pnl/index.vue';
 const {
   customRangeErrorRef,
   errorRef,
+  hasProcessedSinceLoadRef,
   isInvalidCustomRangeRef,
   loadedFilterRef,
   loadingRef,
@@ -35,6 +36,7 @@ const {
   return {
     customRangeErrorRef: vueRef<CustomRangeError | null>(null),
     errorRef: vueRef<string | undefined>(),
+    hasProcessedSinceLoadRef: vueRef<boolean>(false),
     isInvalidCustomRangeRef: vueRef<boolean>(false),
     loadedFilterRef: vueRef<PnlSummaryFilter | undefined>({ fromTimestamp: 1735689600, toTimestamp: 1767225599 }),
     loadingRef: vueRef<boolean>(false),
@@ -56,6 +58,7 @@ vi.mock('@/modules/history/pnl/use-pnl-report', () => ({
   usePnlReport: (): ReturnType<typeof usePnlReport> => ({
     customRangeError: computed<CustomRangeError | null>(() => get(customRangeErrorRef)),
     error: readonly(errorRef),
+    hasProcessedSinceLoad: computed<boolean>(() => get(hasProcessedSinceLoadRef)),
     isInvalidCustomRange: computed<boolean>(() => get(isInvalidCustomRangeRef)),
     isSnapshotUpdating: computed<boolean>(() =>
       get(loadingRef) && Boolean(get(summaryRef)) && !get(errorRef) && !get(isInvalidCustomRangeRef)),
@@ -202,6 +205,7 @@ describe('history pnl report page', () => {
   beforeEach(() => {
     set(customRangeErrorRef, null);
     set(errorRef, undefined);
+    set(hasProcessedSinceLoadRef, false);
     set(isInvalidCustomRangeRef, false);
     set(loadedFilterRef, { fromTimestamp: 1735689600, toTimestamp: 1767225599 });
     set(loadingRef, false);
@@ -426,6 +430,19 @@ describe('history pnl report page', () => {
     expect(initialError.find('[data-testid="pnl-health-stub"]').exists()).toBe(true);
   });
 
+  it('should offer an inline retry when an interrupted load leaves no report', async () => {
+    set(summaryRef, undefined);
+    const wrapper = mountPage();
+    expect(wrapper.get('[data-testid="pnl-report-interrupted"]').text()).toContain('history.pnl.interrupted');
+    await wrapper.get('[data-testid="pnl-report-retry"]').trigger('click');
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    set(loadingRef, true);
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-report-interrupted"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-report-loading"]').exists()).toBe(true);
+  });
+
   it('should show one progress state while running on a stale empty period and handle populated, genuinely empty, and failed outcomes', async () => {
     const staleEmpty2023 = makePnlSummary({
       health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: Date.UTC(2023, 0, 1) },
@@ -446,8 +463,18 @@ describe('history pnl report page', () => {
     expect(wrapper.find('[data-testid="pnl-rules-stub"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="pnl-recalculate-button"]').attributes('disabled')).toBeDefined();
 
-    // running -> populated
     set(processingStateRef, ProcessingState.DONE);
+    set(hasProcessedSinceLoadRef, true);
+    set(loadingRef, true);
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-report-reloading"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pnl-stale-alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-stale-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pnl-processing-running-alert"]').exists()).toBe(false);
+
+    set(loadingRef, false);
+    set(hasProcessedSinceLoadRef, false);
     set(summaryRef, makePnlSummary({
       health: { openDataIssues: { byKind: {}, total: 0 }, stale: false, unprocessedFromTs: null },
       totals: makePnlTotals({ numEvents: 4 }),

@@ -41,6 +41,7 @@ import {
 } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 interface PnlReportSnapshot {
+  completedPasses: number;
   filter: PnlSummaryFilter;
   summary: PnlReportSummary;
 }
@@ -48,6 +49,7 @@ interface PnlReportSnapshot {
 interface UsePnlReportReturn {
   customRangeError: ComputedRef<CustomRangeError | null>;
   error: DeepReadonly<Ref<string | undefined>>;
+  hasProcessedSinceLoad: ComputedRef<boolean>;
   isInvalidCustomRange: ComputedRef<boolean>;
   isSnapshotUpdating: ComputedRef<boolean>;
   loadedFilter: ComputedRef<PnlSummaryFilter | undefined>;
@@ -96,7 +98,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   const { fetchPnlSummary } = usePnlReportApi();
   const { refreshSummary } = useDataIssuesSummary();
   const currencySymbol = useSetting('currencySymbol');
-  const { processingPhase } = storeToRefs(useHistoricalBalanceProcessingStore());
+  const { historicalBalanceProcessingCompleted, processingPhase } = storeToRefs(useHistoricalBalanceProcessingStore());
   const {
     failure: processingFailure,
     processNow,
@@ -118,11 +120,18 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   const filter = computed<PnlSummaryFilter>(() =>
     resolvePeriodFilter(get(modelYear), get(modelQuarter), get(modelCustomStart), get(modelCustomEnd)));
 
-  const isSnapshotUpdating = computed<boolean>(() => {
+  const hasProcessedSinceLoad = computed<boolean>(() => {
     const snapshot = get(loadedSnapshot);
-    if (!snapshot || get(error) || get(isInvalidCustomRange))
+    return !!snapshot && snapshot.completedPasses !== get(historicalBalanceProcessingCompleted);
+  });
+
+  const isSnapshotOutdated = computed<boolean>(() =>
+    get(hasProcessedSinceLoad) || !isSameFilter(get(loadedSnapshot)?.filter, get(filter)));
+
+  const isSnapshotUpdating = computed<boolean>(() => {
+    if (!get(loadedSnapshot) || get(error) || get(isInvalidCustomRange))
       return false;
-    return get(loading) || !isSameFilter(snapshot.filter, get(filter));
+    return get(loading) || get(isSnapshotOutdated);
   });
 
   const utcRangeLabel = computed<string | null>(() => {
@@ -215,14 +224,20 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
     set(loading, true);
     set(error, undefined);
     try {
+      const completedPasses = get(historicalBalanceProcessingCompleted);
       const response = await fetchPnlSummary(activeFilter, controller.signal);
       if (controller.signal.aborted)
         return;
-      set(loadedSnapshot, { filter: activeFilter, summary: response });
+      set(loadedSnapshot, { completedPasses, filter: activeFilter, summary: response });
     }
     catch (error_: unknown) {
-      if (controller.signal.aborted || isRequestCancellation(error_) || isSessionExpired(error_))
+      if (controller.signal.aborted || isSessionExpired(error_))
         return;
+      if (isRequestCancellation(error_)) {
+        if (get(isSnapshotOutdated))
+          set(loadedSnapshot, undefined);
+        return;
+      }
       set(loadedSnapshot, undefined);
       set(error, getErrorMessage(error_));
     }
@@ -264,6 +279,7 @@ export function usePnlReport(initialYear: string = String(new Date().getUTCFullY
   return {
     customRangeError,
     error: readonly(error),
+    hasProcessedSinceLoad,
     isInvalidCustomRange,
     isSnapshotUpdating,
     loadedFilter: computed<PnlSummaryFilter | undefined>(() => get(loadedSnapshot)?.filter),

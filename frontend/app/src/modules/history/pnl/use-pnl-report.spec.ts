@@ -320,6 +320,44 @@ describe('usePnlReport', () => {
     expect(get(report.loading)).toBe(false);
   });
 
+  it('should discard a different period on external cancellation and retry the selected period', async () => {
+    const report = setup('2023');
+    await flushPromises();
+    expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2023, Quarter.ALL));
+
+    fetchPnlSummary.mockRejectedValueOnce(new RequestCancelledError());
+    set(report.modelYear, '2025');
+    await flushPromises();
+
+    expect(get(report.summary)).toBeUndefined();
+    expect(get(report.loadedFilter)).toBeUndefined();
+    expect(get(report.loading)).toBe(false);
+    expect(get(report.isSnapshotUpdating)).toBe(false);
+    expect(get(report.error)).toBeUndefined();
+
+    await report.refresh();
+    expect(fetchPnlSummary).toHaveBeenLastCalledWith(getQuarterUtcBounds(2025, Quarter.ALL), expect.any(AbortSignal));
+    expect(get(report.loadedFilter)).toEqual(getQuarterUtcBounds(2025, Quarter.ALL));
+  });
+
+  it('should retain a current report on cancellation unless processing has invalidated it', async () => {
+    const report = setup();
+    await flushPromises();
+    const summary = get(report.summary);
+    expect(summary).toBeDefined();
+
+    fetchPnlSummary.mockRejectedValueOnce(new RequestCancelledError());
+    await report.refresh();
+    expect(get(report.summary)).toBe(summary);
+    expect(get(report.isSnapshotUpdating)).toBe(false);
+
+    fetchPnlSummary.mockRejectedValueOnce(new RequestCancelledError());
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    await flushPromises();
+    expect(get(report.summary)).toBeUndefined();
+    expect(get(report.loading)).toBe(false);
+  });
+
   it('should auto-reload on processing, data-issue updates, and currency changes, and delegate reprocessing', async () => {
     const staleSummary = makePnlSummary({
       health: { openDataIssues: { byKind: {}, total: 0 }, stale: true, unprocessedFromTs: 1700000000000 },
@@ -343,8 +381,10 @@ describe('usePnlReport', () => {
     expect(triggerCostBasisReprocessing).toHaveBeenCalledTimes(1);
 
     useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    expect(get(report.hasProcessedSinceLoad)).toBe(true);
     await nextTick();
     await flushPromises();
+    expect(get(report.hasProcessedSinceLoad)).toBe(false);
     expect(fetchPnlSummary).toHaveBeenCalledTimes(2);
     expect(refreshSummary).toHaveBeenCalledTimes(1);
     expect(get(report.summary)?.health.stale).toBe(false);
