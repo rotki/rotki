@@ -1,3 +1,4 @@
+from itertools import permutations
 from typing import TYPE_CHECKING, Final
 from unittest.mock import Mock, patch
 
@@ -10,12 +11,15 @@ from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_EUR, A_USDC, A_WETH
 from rotkehlchen.constants.misc import ONE, ZERO
-from rotkehlchen.db.cache import DBCacheStatic
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.filtering import EvmEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools, mark_lp_profit_stale
 from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -33,6 +37,7 @@ from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
     ChainID,
     LiquidityPoolProfitCalculationMethod,
+    SupportedBlockchain,
     Timestamp,
     TimestampMS,
     deserialize_evm_tx_hash,
@@ -251,6 +256,219 @@ def _round_trip(protocol: str | None = CPT_CURVE, lp: Asset = A_WETH) -> list[Ev
     ]
 
 
+@pytest.mark.parametrize(('exit_price', 'amount', 'event_type'), [
+    (FVal(2), 120, HistoryEventType.RECEIVE),
+    (FVal('0.5'), 45, HistoryEventType.LOSS),
+])
+def test_price_correction_preserves_event_rule(
+        database: DBHandler,
+        historian: Mock,
+        exit_price: FVal,
+        amount: int,
+        event_type: HistoryEventType,
+) -> None:
+    from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule
+
+    _method(database, 'value')
+    _store(database, _round_trip())
+    original, = process_liquidity_pool_profits(database, historian).generated_events
+    assert original.identifier is not None
+    assert original.amount == 10
+    rule_id = add_accounting_rule(
+        database, original.event_type, original.event_subtype, original.counterparty,
+        taxable=False, event_ids=[original.identifier],
+    )
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, from_ts=APRIL, include_balances=False)
+        assert lp_profit_processing_due(cursor)
+
+    historian.query_historical_price.side_effect = [ONE, exit_price]
+    updated, = process_liquidity_pool_profits(database, historian).generated_events
+    assert (updated.amount, updated.event_type) == (amount, event_type)
+    assert (updated.identifier, updated.sequence_index) == (
+        original.identifier, original.sequence_index,
+    )
+    assert _generated(database) == [updated]
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT rule_id FROM accounting_rule_events WHERE event_id=?', (updated.identifier,),
+        ).fetchone() == (rule_id,)
+        assert not lp_profit_processing_due(cursor)
+
+    before = database.conn.total_changes
+    historian.query_historical_price.side_effect = [ONE, exit_price]
+    assert process_liquidity_pool_profits(database, historian).generated_events == [updated]
+    assert database.conn.total_changes == before
+
+
+def test_cost_only_invalidation(database: DBHandler, historian: Mock) -> None:
+    _store(database, _round_trip())
+    event, = process_liquidity_pool_profits(database, historian).generated_events
+    with database.user_write() as cursor:
+        assert not lp_profit_processing_due(cursor)
+        mark_stale_from_ts(cursor, from_ts=DECEMBER, include_balances=False)
+        assert lp_profit_processing_due(cursor)
+    process_liquidity_pool_profits(database, historian)
+    with database.user_write() as cursor:
+        assert not lp_profit_processing_due(cursor)
+        database.add_to_ignored_action_ids(cursor, [event.group_identifier])
+        assert lp_profit_processing_due(cursor)
+    process_liquidity_pool_profits(database, historian)
+    assert _generated(database) == []
+    with database.conn.read_ctx() as cursor:
+        assert not lp_profit_processing_due(cursor)
+    before = database.conn.total_changes
+    process_liquidity_pool_profits(database, historian)
+    assert database.conn.total_changes == before
+
+
+def test_revision_tracks_ignored_actions_and_pools(database: DBHandler, historian: Mock) -> None:
+    # Without matching history these edits do not advance a stale timestamp.
+    process_liquidity_pool_profits(database, historian)
+    with database.user_write() as cursor:
+        assert not lp_profit_processing_due(cursor)
+        database.add_to_ignored_action_ids(cursor, ['missing-group'])
+        assert lp_profit_processing_due(cursor)
+    process_liquidity_pool_profits(database, historian)
+    with database.conn.read_ctx() as cursor:
+        assert not lp_profit_processing_due(cursor)
+    DBLiquidityPools(database).add_pool(ChainID.GNOSIS, POOL)
+    with database.conn.read_ctx() as cursor:
+        assert lp_profit_processing_due(cursor)
+
+
+@pytest.mark.parametrize('error', [
+    RemoteError(cause=FailureCause.NETWORK),
+    NoPriceForGivenTimestamp(A_DAI, A_EUR, Timestamp(APRIL // 1000), rate_limited=True),
+    NoPriceForGivenTimestamp(A_DAI, A_EUR, Timestamp(APRIL // 1000), remote_error=True),
+])
+def test_transient_price_failure(database: DBHandler, historian: Mock, error: Exception) -> None:
+    _method(database, 'value')
+    _store(database, _round_trip())
+    original, = process_liquidity_pool_profits(database, historian).generated_events
+    with database.user_write() as cursor:
+        mark_lp_profit_stale(cursor)
+    before = database.conn.total_changes
+    historian.query_historical_price.side_effect = [ONE, error]
+    result = process_liquidity_pool_profits(database, historian)
+    gap, = result.gaps
+    assert gap.reason == 'transient_price_failure'
+    assert gap.group_identifier == original.group_identifier
+    assert not result.generated_events
+    assert _generated(database) == [original]
+    assert database.conn.total_changes == before
+    with database.conn.read_ctx() as cursor:
+        assert lp_profit_processing_due(cursor)
+
+
+def _share_transfer(event_type: HistoryEventType, amount: str) -> EvmEvent:
+    return EvmEvent(
+        tx_ref=make_evm_tx_hash(), sequence_index=0, timestamp=TimestampMS(DECEMBER + 1000),
+        location=LOCATION_GNOSIS, location_label=TEST_ADDR1, address=TEST_ADDR2,
+        asset=A_WETH, amount=FVal(amount), event_type=event_type,
+        event_subtype=HistoryEventSubType.NONE,
+    )
+
+
+@pytest.mark.parametrize('user_pool', [False, True])
+def test_transferred_shares_leave_inventory(
+        database: DBHandler, historian: Mock, user_pool: bool,
+) -> None:
+    _method(database, 'value')
+    transfer = _share_transfer(HistoryEventType.SPEND, '10')
+    if user_pool:
+        DBLiquidityPools(database).add_pool(ChainID.GNOSIS, POOL)
+        transfer.asset = get_or_create_evm_token(
+            userdb=database, chain_id=ChainID.GNOSIS, evm_address=POOL, symbol='LP',
+            name='crv3pool', decimals=18,
+        )
+    lp, protocol = transfer.asset, None if user_pool else CPT_CURVE
+    _store(database, [
+        *_operation(DECEMBER, [(A_DAI, '100')], '10', lp=lp, protocol=protocol),
+        transfer,
+        *_operation(JANUARY, [(A_DAI, '300')], '10', lp=lp, protocol=protocol),
+        *_operation(APRIL, [(A_DAI, '310')], '10', lp=lp, protocol=protocol, exit_pool=True),
+    ])
+    result = process_liquidity_pool_profits(database, historian)
+    assert result.gaps == []
+    event, = _generated(database)
+    assert (event.asset, event.amount, event.event_type) == (A_EUR, 10, HistoryEventType.RECEIVE)
+
+
+def test_ignored_share_transfer(database: DBHandler, historian: Mock) -> None:
+    transfer = _share_transfer(HistoryEventType.SPEND, '10')
+    _store(database, [*_round_trip(), transfer])
+    with database.user_write() as cursor:
+        database.add_to_ignored_action_ids(cursor, [transfer.group_identifier])
+    result = process_liquidity_pool_profits(database, historian)
+    assert not result.gaps
+    event, = _generated(database)
+    assert event.amount == 10
+
+
+@pytest.mark.parametrize('method', ['value', 'token'])
+@pytest.mark.parametrize('event_type', [HistoryEventType.TRANSFER, HistoryEventType.SPEND])
+def test_internal_share_transfer(
+        database: DBHandler, historian: Mock, method: str, event_type: HistoryEventType,
+) -> None:
+    _method(database, method)
+    with database.user_write() as cursor:
+        cursor.executemany('INSERT OR IGNORE INTO blockchain_accounts VALUES (?, ?)', [
+            (SupportedBlockchain.GNOSIS.value, address) for address in (TEST_ADDR1, TEST_ADDR2)
+        ])
+    recipient_exit = _operation(APRIL, [(A_DAI, '45')], '4', exit_pool=True)
+    for leg in recipient_exit:
+        leg.location_label = TEST_ADDR2
+    transfer = _share_transfer(event_type, '4')
+    events = [*_operation(DECEMBER, [(A_DAI, '100')], '10'), transfer]
+    if event_type == HistoryEventType.SPEND:
+        receive = _share_transfer(HistoryEventType.RECEIVE, '4')
+        receive.tx_ref, receive.group_identifier = transfer.tx_ref, transfer.group_identifier
+        receive.location_label, receive.address = TEST_ADDR2, TEST_ADDR1
+        receive.sequence_index = 1
+        events.append(receive)
+    _store(database, [
+        *events, *_operation(JANUARY, [(A_DAI, '62')], '6', exit_pool=True), *recipient_exit,
+    ])
+    historian.query_historical_price.return_value = FVal(2)
+    result = process_liquidity_pool_profits(database, historian)
+    assert result.gaps == []
+    sender, recipient = _generated(database)
+    assert (sender.location_label, recipient.location_label) == (TEST_ADDR1, TEST_ADDR2)
+    assert (sender.amount, recipient.amount) == ((4, 10) if method == 'value' else (2, 5))
+
+
+def test_value_receipt_permutations(database: DBHandler, historian: Mock) -> None:
+    _method(database, 'value')
+    historian.query_historical_price.return_value = FVal(1) / 3
+    for index, tokens in enumerate(permutations([(A_ETH, '1'), (A_DAI, '2'), (A_USDC, '3')])):
+        _store(database, [
+            *_operation(DECEMBER + index * 2000, [(A_EUR, '1')], '10'),
+            *_operation(DECEMBER + index * 2000 + 1000, list(tokens), '10', exit_pool=True),
+        ])
+    result = process_liquidity_pool_profits(database, historian)
+    assert not result.gaps
+    assert len(result.generated_events) == 6
+    assert len({event.amount.num.as_tuple() for event in result.generated_events}) == 1
+
+
+def test_unmatched_warning_without_adjustment(database: DBHandler, historian: Mock) -> None:
+    _method(database, 'token')
+    _store(database, [
+        *_operation(DECEMBER, [(A_DAI, '100')], '10'),
+        *_operation(APRIL, [(A_USDC, '105')], '10', exit_pool=True),
+    ])
+    with patch.object(database.msg_aggregator, 'add_warning') as warn:
+        result = process_liquidity_pool_profits(
+            database, historian, msg_aggregator=database.msg_aggregator,
+        )
+    assert not result.generated_events
+    warn.assert_called_once()
+    message = warn.call_args.args[0]
+    assert f'-100 {A_DAI.identifier}' in message
+    assert f'+105 {A_USDC.identifier}' in message
+
+
 def test_scoped_replacement(database: DBHandler, historian: Mock) -> None:
     _method(database, 'value')
     manual = _round_trip()[0]
@@ -408,13 +626,19 @@ def test_ignored_exit_and_other_owner(database: DBHandler, historian: Mock) -> N
     assert not _generated(database)
 
 
-def test_concurrent_invalidation(database: DBHandler, historian: Mock) -> None:
+@pytest.mark.parametrize('cost_only', [True, False])
+def test_concurrent_invalidation(database: DBHandler, historian: Mock, cost_only: bool) -> None:
     _store(database, _round_trip())
     with (
         patch('rotkehlchen.tasks.liquidity_pool_profit.checkpoint') as checkpoint,
         database.user_write() as cursor,
     ):
-        checkpoint.side_effect = lambda: mark_lp_profit_stale(cursor)
+        if cost_only:
+            checkpoint.side_effect = lambda: mark_stale_from_ts(
+                cursor, from_ts=DECEMBER, include_balances=False,
+            )
+        else:
+            checkpoint.side_effect = lambda: mark_lp_profit_stale(cursor)
         result = process_liquidity_pool_profits(database, historian)
         assert lp_profit_processing_due(cursor)
     assert [gap.reason for gap in result.gaps] == ['concurrent_invalidation']
@@ -438,6 +662,9 @@ def test_lp_task_manager(task_manager: TaskManager, historian: Mock) -> None:
         assert spawn.call_args.kwargs['chain_id'] == ChainID.GNOSIS
         with task_manager.database.user_write() as cursor:
             mark_lp_profit_stale(cursor)
+            task_manager.database.set_settings(cursor, ModifiableDBSettings(
+                auto_create_profit_events=True,
+            ))
         assert task_manager._maybe_process_liquidity_pool_profits() == [spawn.return_value]
         assert spawn.call_args.kwargs['protocol'] is None
         process_liquidity_pool_profits(task_manager.database, historian)
@@ -496,8 +723,31 @@ def test_rebasing_underlying(database: DBHandler, historian: Mock, method: str) 
 
 
 def test_periodic_lp_task_runs(task_manager: TaskManager, historian: Mock) -> None:
-    _store(task_manager.database, _round_trip())
-    with patch('rotkehlchen.tasks.manager.PriceHistorian', return_value=historian):
+    database = task_manager.database
+    _store(database, _round_trip())
+    with (
+        patch('rotkehlchen.tasks.manager.PriceHistorian', return_value=historian),
+        patch.object(task_manager, '_spawn_historical_balance_processing') as balances,
+    ):
+        with database.conn.read_ctx() as cursor:
+            assert not database.get_settings(cursor).auto_create_profit_events
+            assert lp_profit_processing_due(cursor)
+        assert task_manager._maybe_process_liquidity_pool_profits() is None
+        assert task_manager._maybe_process_historical_balances() is balances.return_value
+        assert task_manager.trigger_liquidity_pool_profit_processing()
+        for manual in task_manager.task_supervisor.running_tasks(LP_PROFIT_TASK_ID):
+            manual.join(timeout=10)
+            assert manual.dead
+        assert len(_generated(database)) == 1
+        with database.user_write() as cursor:
+            database.set_settings(cursor, ModifiableDBSettings(
+                auto_create_profit_events=True,
+                lp_profit_calculation_method=LiquidityPoolProfitCalculationMethod.TOKEN,
+            ))
+            assert lp_profit_processing_due(cursor)
+        balances.reset_mock()
+        assert task_manager._maybe_process_historical_balances() is None
+        balances.assert_not_called()
         tasks = task_manager._maybe_process_liquidity_pool_profits()
         assert tasks is not None
         task, = tasks
@@ -505,24 +755,35 @@ def test_periodic_lp_task_runs(task_manager: TaskManager, historian: Mock) -> No
         assert task.dead
         assert task.get().generated_events == _generated(task_manager.database)
         assert task_manager._maybe_process_liquidity_pool_profits() is None
-    event, = _generated(task_manager.database)
-    assert event.amount == 10
+        with database.conn.read_ctx() as cursor:
+            assert not lp_profit_processing_due(cursor)
+        with patch.object(
+            task_manager.task_supervisor, 'has_task',
+            side_effect=lambda name: name == LP_PROFIT_TASK_ID,
+        ):
+            assert task_manager._maybe_process_historical_balances() is None
+            balances.assert_not_called()
+        assert task_manager._maybe_process_historical_balances() is balances.return_value
+    event, = _generated(database)
+    assert (event.asset, event.amount) == (A_DAI, 10)
 
 
-@pytest.mark.parametrize(('treatment', 'taxable', 'expected_pnl'), [
-    (TxAccountingTreatment.SWAP, True, '10'),
-    (TxAccountingTreatment.BASIS_TRANSFER, False, '10'),
-    (TxAccountingTreatment.LIQUIDITY_POOL, False, '10'),
+@pytest.mark.parametrize(('treatment', 'taxable', 'exit_pnl', 'total_after_sale_pnl'), [
+    (TxAccountingTreatment.SWAP, True, '10', '10'),
+    (TxAccountingTreatment.BASIS_TRANSFER, False, '0', '10'),
+    (TxAccountingTreatment.LIQUIDITY_POOL, False, '0', '10'),
+    (None, False, '10', '10'),
 ])
 def test_end_to_end_lp_profit_cost_basis_and_wallet_invariance(
         database: DBHandler,
         historian: Mock,
-        treatment: TxAccountingTreatment,
+        treatment: TxAccountingTreatment | None,
         taxable: bool,
-        expected_pnl: str,
+        exit_pnl: str,
+        total_after_sale_pnl: str,
 ) -> None:
     """Generated LP profit events integrate with historical balances and cost basis without
-    double-counting gains or altering wallet token balances across setting changes."""
+    double-counting gains (at exit OR on subsequent sale) or altering wallet balances."""
     from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
     from rotkehlchen.balances.historical import HistoricalBalancesManager
     from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery, HistoryEventFilterQuery
@@ -547,6 +808,14 @@ def test_end_to_end_lp_profit_cost_basis_and_wallet_invariance(
         event_type=HistoryEventType.RECEIVE,
         event_subtype=HistoryEventSubType.REWARD,
         taxable=True,
+    )
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=False,
     )
 
     seed = EvmEvent(
@@ -581,11 +850,12 @@ def test_end_to_end_lp_profit_cost_basis_and_wallet_invariance(
     # Wallet token quantities must be completely invariant to lp_profit_calculation_method!
     assert wallet_snapshots[0] == wallet_snapshots[1] == wallet_snapshots[2]
 
-    # Cost basis + PnL summary must book the EUR 10 gain ONCE, never twice.
+    sale_ts_ms = TimestampMS(APRIL + 60_000)
     price_map = {
         (A_DAI, Timestamp((DECEMBER - 1000) // 1000)): FVal(1),
         (A_DAI, Timestamp(DECEMBER // 1000)): FVal(1),
         (A_DAI, Timestamp(APRIL // 1000)): FVal(1),
+        (A_DAI, Timestamp(sale_ts_ms // 1000)): FVal(1),
     }
     run_cost_basis(
         database=database,
@@ -595,5 +865,30 @@ def test_end_to_end_lp_profit_cost_basis_and_wallet_invariance(
         taxfree_after_period=-1,
         price_map=price_map,
     )
-    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
-    assert summary['totals']['total_pnl'] == expected_pnl
+    summary_before_sale = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary_before_sale['totals']['total_pnl'] == exit_pnl
+
+    # Selling all 110 redeemed DAI for EUR 110 must yield EUR 10 total realized PnL across
+    # exit + sale under EVERY treatment (zero double taxation, zero vanishing gain).
+    sale = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=sale_ts_ms,
+        location=LOCATION_GNOSIS,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_DAI,
+        amount=FVal(110),
+        location_label=TEST_ADDR1,
+    )
+    run_cost_basis(
+        database=database,
+        events=[sale],
+        method=CostBasisMethod.FIFO,
+        main_currency=A_EUR,
+        include_crypto2crypto=taxable,
+        taxfree_after_period=-1,
+        price_map=price_map,
+    )
+    summary_after_sale = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary_after_sale['totals']['total_pnl'] == total_after_sale_pnl

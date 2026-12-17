@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from typing import TYPE_CHECKING, Any, Literal
 
 from rotkehlchen.assets.asset import Asset, UnderlyingToken
@@ -378,11 +379,11 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         lp_token = evm_address_to_identifier(
             lp_address, self.node_inquirer.chain_id,
         ) if lp_address is not None else None
-        burn_amounts = None
-        if lp_token is None and (count := REMOVE_LIQUIDITY_TOKEN_COUNTS.get(tx_log.topics[0])):
-            burn_amounts = {
+        payouts = None
+        if (count := REMOVE_LIQUIDITY_TOKEN_COUNTS.get(tx_log.topics[0])) is not None:
+            payouts = Counter(
                 int.from_bytes(tx_log.data[i:i + 32]) for i in range(0, count * 32, 32)
-            }
+            )
 
         for return_event in decoded_events:
             if (
@@ -401,7 +402,10 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 self.notify_user(event=return_event, counterparty=CPT_CURVE)
                 continue
 
-            if burn_amounts is None or asset_raw_value(return_event.amount, lp_asset) in burn_amounts:  # noqa: E501
+            if (
+                lp_token is not None or payouts is None or
+                asset_raw_value(return_event.amount, lp_asset) in payouts
+            ):
                 break
         else:
             return DEFAULT_EVM_DECODING_OUTPUT
@@ -413,20 +417,19 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         for event in decoded_events:
             if (
                 LP_OPERATION_EXTRA_DATA_KEY in (event.extra_data or {}) or
-                event.asset in withdrawn_assets
+                (payouts is None and event.asset in withdrawn_assets)
             ):
                 continue
 
             from_aave = tx_log.address in self.aave_pools and event.counterparty in (
                 CPT_AAVE_V1, CPT_AAVE_V2, CPT_AAVE_V3,
             )
-            if (
+            aave_withdrawal = (
                 from_aave and event.location_label == tx_log.address and
                 event.event_type == HistoryEventType.WITHDRAWAL and
                 event.event_subtype == HistoryEventSubType.REDEEM_WRAPPED
-            ):
-                event.location_label = owner
-            elif not (
+            )
+            if not aave_withdrawal and not (
                 event.event_type == HistoryEventType.RECEIVE and
                 event.event_subtype == HistoryEventSubType.NONE and
                 event.location_label == owner and (
@@ -442,6 +445,13 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 self.notify_user(event=event, counterparty=CPT_CURVE)
                 continue
 
+            if payouts is not None:
+                raw_amount = asset_raw_value(event.amount, crypto_asset)
+                if payouts[raw_amount] == 0:
+                    continue
+                payouts[raw_amount] -= 1
+            if aave_withdrawal:
+                event.location_label = owner
             event.event_type = HistoryEventType.WITHDRAWAL
             event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
             event.counterparty = CPT_CURVE
@@ -1036,50 +1046,53 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
             except (WrongAssetType, UnknownAsset):
                 gauge_token = None
 
+        is_deposit = context.tx_log.topics[0] == DEPOSIT_TOPIC_V2
+        expected_type = HistoryEventType.SPEND if is_deposit else HistoryEventType.RECEIVE
         for event in context.decoded_events:
-            if (  # first check against common conditions for gauge deposits
-                event.location_label == provider and
-                (event.address == gauge_address or event.address in self.curve_deposit_contracts) and  # noqa: E501
-                event.asset.is_evm_token() and
-                (
-                    (  # case of staking using deposit_and_stake
-                        event.extra_data is not None and
-                        (
-                            (
-                                (gauge_amount := event.extra_data.get('gauge_tokens')) is not None and  # user sends tokens of the pool # noqa: E501
-                                gauge_amount == raw_amount
-                            ) or (
-                                (pool_token_address := event.extra_data.get('address_pool_tokens_received')) is not None and  # case of underlying pools like 3crv in eure-3crv. The user sends USDC but the gauge received 3crv # noqa: E501
-                                pool_token_address in pool_tokens
-                            )
-                        )
-                    ) or
-                    event.amount == asset_normalized_value(  # direct deposit in the gauge
-                        amount=raw_amount,
-                        asset=(evm_asset := event.asset.resolve_to_evm_token()),
-                    )
-                )
+            extra = event.extra_data or {}
+            if (
+                LP_OPERATION_EXTRA_DATA_KEY in extra or event.location_label != provider or
+                (event.address != gauge_address and event.address not in self.curve_deposit_contracts) or  # noqa: E501
+                not event.asset.is_evm_token()
             ):
-                evm_asset = event.asset.resolve_to_evm_token()
-                event.counterparty = CPT_CURVE
-                found_event_modifying_balances = True
-                gauge_events.append(event)
-                if context.tx_log.topics[0] == DEPOSIT_TOPIC_V2:
-                    event.event_type = HistoryEventType.DEPOSIT
-                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED if gauge_token is not None else HistoryEventSubType.DEPOSIT_TO_PROTOCOL  # noqa: E501
-                    event.notes = f'Deposit {event.amount} {evm_asset.symbol} into {gauge_address} curve gauge'  # noqa: E501
-                    from_event_type = HistoryEventType.RECEIVE
-                    pair_subtype = HistoryEventSubType.RECEIVE_WRAPPED
-                    event.extra_data = None
-                    pair_note = 'Receive {{amount}} {symbol} after depositing in {address} curve gauge'  # noqa: E501
-                else:  # Withdraw
-                    event.event_type = HistoryEventType.WITHDRAWAL
-                    event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED if gauge_token is not None else HistoryEventSubType.WITHDRAW_FROM_PROTOCOL  # noqa: E501
-                    event.notes = f'Withdraw {event.amount} {evm_asset.symbol} from {gauge_address} curve gauge'  # noqa: E501
-                    from_event_type = HistoryEventType.SPEND
-                    pair_subtype = HistoryEventSubType.RETURN_WRAPPED
-                    event.extra_data = None
-                    pair_note = 'Return {{amount}} {symbol} to withdraw from {address} curve gauge'
+                continue
+
+            # Deposit-and-stake may have classified the outgoing transfer already.
+            # Its gauge receives LP tokens rather than the user's underlying asset.
+            deposit_and_stake = is_deposit and (
+                extra.get('gauge_tokens') == raw_amount or
+                extra.get('address_pool_tokens_received') in pool_tokens
+            )
+            if event.event_type != expected_type and not (
+                deposit_and_stake and event.event_type == HistoryEventType.DEPOSIT
+            ):
+                continue
+
+            evm_asset = event.asset.resolve_to_evm_token()
+            if not deposit_and_stake and event.amount != asset_normalized_value(
+                amount=raw_amount, asset=evm_asset,
+            ):
+                continue
+
+            event.counterparty = CPT_CURVE
+            found_event_modifying_balances = True
+            gauge_events.append(event)
+            if is_deposit:
+                event.event_type = HistoryEventType.DEPOSIT
+                event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED if gauge_token is not None else HistoryEventSubType.DEPOSIT_TO_PROTOCOL  # noqa: E501
+                event.notes = f'Deposit {event.amount} {evm_asset.symbol} into {gauge_address} curve gauge'  # noqa: E501
+                from_event_type = HistoryEventType.RECEIVE
+                pair_subtype = HistoryEventSubType.RECEIVE_WRAPPED
+                event.extra_data = None
+                pair_note = 'Receive {{amount}} {symbol} after depositing in {address} curve gauge'
+            else:  # Withdraw
+                event.event_type = HistoryEventType.WITHDRAWAL
+                event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED if gauge_token is not None else HistoryEventSubType.WITHDRAW_FROM_PROTOCOL  # noqa: E501
+                event.notes = f'Withdraw {event.amount} {evm_asset.symbol} from {gauge_address} curve gauge'  # noqa: E501
+                from_event_type = HistoryEventType.SPEND
+                pair_subtype = HistoryEventSubType.RETURN_WRAPPED
+                event.extra_data = None
+                pair_note = 'Return {{amount}} {symbol} to withdraw from {address} curve gauge'
 
         # `pair_note` is formatted twice, first below with `symbol` and `address`. `amount` is left
         # due to double {}. Then later in the action item `amount` is replaced by its value.

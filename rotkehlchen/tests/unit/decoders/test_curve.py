@@ -4087,3 +4087,54 @@ def test_curve_three_pool_round_trip_gnosis(
         filter_query=HistoryEventFilterQuery.make(from_ts=Timestamp(1735689600)),
     )
     assert summary_2025['totals']['total_pnl'] == '0.200097216543448681'
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+def test_curve_zap_payouts_survive_virtual_gauge(ethereum_transaction_decoder) -> None:
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    decoder.reload_data()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    zap = string_to_evm_address('0xA79828DF1850E8a3A3064576f380D90aECDD3359')
+    pool = string_to_evm_address('0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7')
+    owner = bytes.fromhex(tx.from_address[2:]).rjust(32, bytes(1))
+    unit = (10**18).to_bytes(32)
+    removal = EvmTxReceiptLog(
+        log_index=4, address=pool, data=unit * 2 + bytes(32),
+        topics=[REMOVE_LIQUIDITY_3_ASSETS, bytes.fromhex(zap[2:]).rjust(32, bytes(1))],
+    )
+    burn = make_ethereum_event(
+        index=0, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_CRV_3CRV,
+        event_type=HistoryEventType.SPEND, address=zap,
+    )
+    payouts = [make_ethereum_event(
+        index=i, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_DAI,
+        event_type=HistoryEventType.RECEIVE, address=zap,
+    ) for i in (1, 2, 3)]
+    events = [burn, *payouts]
+    decoder._decode_curve_remove_events(
+        transaction=tx, tx_log=removal, all_logs=[removal], decoded_events=events,
+        user_or_contract_address=zap,
+    )
+    assert payouts[2].extra_data is None
+    assert burn.extra_data is not None and 'lp_operation' in burn.extra_data
+    for payout in payouts[:2]:
+        assert payout.extra_data == burn.extra_data
+        assert payout.event_subtype == HistoryEventSubType.REDEEM_WRAPPED
+
+    gauge = EvmTxReceiptLog(
+        log_index=5, address=pool, topics=[WITHDRAW_TOPIC_V2, owner], data=unit,
+    )
+    wrong_direction = make_ethereum_event(
+        index=6, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_DAI,
+        event_type=HistoryEventType.SPEND, address=zap,
+    )
+    tagged_receive = payouts[2]
+    tagged_receive.extra_data = burn.extra_data.copy()
+    events = [burn, *payouts, wrong_direction]
+    before = [event.serialize() for event in events]
+    with patch.object(decoder, '_read_curve_asset', return_value=None):
+        decoder._decode_gauge_events(DecoderContext(
+            tx_log=gauge, transaction=tx, action_items=[],
+            all_logs=[removal, gauge], decoded_events=events,
+        ))
+    assert [event.serialize() for event in events] == before
