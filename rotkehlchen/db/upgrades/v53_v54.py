@@ -53,7 +53,7 @@ _OBSOLETE_ADJUSTMENT_CONFLICTS: Final = tuple(
 _V54_LOCATION_TABLES: Final = (
     ('history_events', 'location', False, """
 CREATE TABLE {table} (
-    identifier INTEGER NOT NULL PRIMARY KEY,
+    identifier INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     entry_type INTEGER NOT NULL,
     group_identifier TEXT NOT NULL,
     sequence_index INTEGER NOT NULL,
@@ -155,24 +155,6 @@ CREATE TABLE {table} (
     sequence_index INTEGER NOT NULL,
     sort_key INTEGER NOT NULL,
     UNIQUE(event_identifier, location_label, protocol, metric_key, asset)
-);"""),
-    ('data_issues', 'location', True, """
-CREATE TABLE {table} (
-    id INTEGER NOT NULL PRIMARY KEY,
-    kind TEXT NOT NULL,
-    location TEXT NOT NULL REFERENCES locations(identifier),
-    location_label TEXT NOT NULL DEFAULT '',
-    protocol TEXT NOT NULL DEFAULT '',
-    asset TEXT NOT NULL DEFAULT '',
-    event_identifier INTEGER,
-    ts_start INTEGER NOT NULL,
-    ts_end INTEGER NOT NULL,
-    severity TEXT NOT NULL,
-    state TEXT NOT NULL,
-    auto_remediation_attempts_json TEXT NOT NULL DEFAULT '[]',
-    payload_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    resolved_at INTEGER
 );"""),
     ('bucket_processing_stops', 'location', True, """
 CREATE TABLE {table} (
@@ -452,9 +434,82 @@ CREATE TABLE IF NOT EXISTS integration_connection_settings (
         raise DBUpgradeError(f'Connections with unknown locations: {violations}')
 
 
+def _get_history_events_high_water_mark(write_cursor: DBCursor) -> int:
+    """Return the highest history event identifier present across live events, backups,
+    and data issues so AUTOINCREMENT on history_events never reuses a pre-upgrade ID."""
+    row = write_cursor.execute(
+        'SELECT MAX(identifier) FROM ('
+        'SELECT MAX(identifier) AS identifier FROM history_events '
+        'UNION ALL '
+        'SELECT MAX(identifier) AS identifier FROM history_events_backup '
+        'UNION ALL '
+        'SELECT MAX(event_identifier) AS identifier FROM data_issues'
+        ')',
+    ).fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else 0
+
+
+def _ensure_sqlite_sequence_at_least(
+        write_cursor: DBCursor,
+        table: str,
+        min_seq: int,
+) -> None:
+    """Ensure sqlite_sequence for an AUTOINCREMENT table is at least min_seq
+    without lowering it."""
+    if min_seq <= 0:
+        return
+    row = write_cursor.execute(
+        'SELECT seq FROM sqlite_sequence WHERE name=?',
+        (table,),
+    ).fetchone()
+    if row is None:
+        write_cursor.execute(
+            'INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)',
+            (table, min_seq),
+        )
+    elif (row[0] or 0) < min_seq:
+        write_cursor.execute(
+            'UPDATE sqlite_sequence SET seq=? WHERE name=?',
+            (min_seq, table),
+        )
+
+
+def _recreate_data_issues_table(write_cursor: DBCursor) -> None:
+    """Drop and recreate the unreleased data_issues table with the v54 schema and indexes."""
+    write_cursor.execute('DROP TABLE IF EXISTS data_issues')
+    write_cursor.execute("""
+CREATE TABLE data_issues (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    location TEXT NOT NULL REFERENCES locations(identifier),
+    location_label TEXT NOT NULL DEFAULT '',
+    protocol TEXT NOT NULL DEFAULT '',
+    asset TEXT NOT NULL DEFAULT '',
+    event_identifier INTEGER REFERENCES history_events(identifier) ON DELETE CASCADE,
+    ts_start INTEGER NOT NULL,
+    ts_end INTEGER NOT NULL,
+    severity TEXT NOT NULL,
+    state TEXT NOT NULL,
+    auto_remediation_attempts_json TEXT NOT NULL DEFAULT '[]',
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+);""")
+    for index_sql in (
+        'CREATE INDEX IF NOT EXISTS idx_data_issues_state ON data_issues(state)',
+        'CREATE INDEX IF NOT EXISTS idx_data_issues_kind_state ON data_issues(kind, state)',
+        'CREATE INDEX IF NOT EXISTS idx_data_issues_location_label_asset ON data_issues(location, location_label, asset)',  # noqa: E501
+        'CREATE INDEX IF NOT EXISTS idx_data_issues_event_identifier ON data_issues(event_identifier)',  # noqa: E501
+        'CREATE UNIQUE INDEX IF NOT EXISTS unique_data_issues_event_scope ON data_issues(kind, location, location_label, protocol, asset, event_identifier) WHERE event_identifier IS NOT NULL',  # noqa: E501
+        'CREATE UNIQUE INDEX IF NOT EXISTS unique_data_issues_bucket_scope ON data_issues(kind, location, location_label, protocol, asset) WHERE event_identifier IS NULL',  # noqa: E501
+    ):
+        write_cursor.execute(index_sql)
+
+
 @enter_exit_debug_log(name='UserDB v53->v54 upgrade')
 def upgrade_v53_to_v54(db: DBHandler, progress_handler: DBUpgradeProgressHandler) -> None:
     """Upgrades the DB from v53 to v54. This happened in 1.45."""
+    history_events_hwm = 0
 
     @progress_step(description='Store claimable withdrawal balances.')
     def _add_awaiting_claim_balance(write_cursor: DBCursor) -> None:
@@ -567,9 +622,12 @@ def upgrade_v53_to_v54(db: DBHandler, progress_handler: DBUpgradeProgressHandler
     @progress_step(description='Add bucket processing stops and balance checks.')
     def _add_bucket_reconciliation_tables(write_cursor: DBCursor) -> None:
         """Buckets whose processing stopped on a negative balance are only known to the
-        processor from now on. Those of an existing DB are found by processing the history
-        again, which is only asked for when there is a negative balance issue to explain.
+        processor from now on. Also capture the pre-upgrade history_events high-water mark
+        before any v54 event deletions or data_issues recreation, and mark balances and cost
+        basis stale from 0 if any unreleased v53 data_issues rows will be dropped.
         """
+        nonlocal history_events_hwm
+        history_events_hwm = _get_history_events_high_water_mark(write_cursor)
         write_cursor.execute("""
 CREATE TABLE IF NOT EXISTS bucket_processing_stops (
     location CHAR(1) NOT NULL,
@@ -610,15 +668,15 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
     PRIMARY KEY (blockchain, address, asset)
 ) WITHOUT ROWID;
         """)
-        if write_cursor.execute(
-            'SELECT 1 FROM data_issues WHERE kind=? LIMIT 1',
-            ('negative_balance',),
-        ).fetchone() is not None:
+        if write_cursor.execute('SELECT 1 FROM data_issues LIMIT 1').fetchone() is not None:
+            now_ms = str(ts_now_in_ms())
             write_cursor.executemany(
                 'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
                 [
                     (DBCacheStatic.STALE_BALANCES_FROM_TS.value, '0'),
-                    (DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value, str(ts_now_in_ms())),
+                    (DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value, now_ms),
+                    (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value, '0'),
+                    (DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS.value, now_ms),
                 ],
             )
 
@@ -762,16 +820,26 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
     @progress_step(description='Convert the locations of history events.')
     def _convert_history_event_locations(write_cursor: DBCursor) -> None:
         write_cursor.switch_foreign_keys('OFF')
-        for entry in _V54_LOCATION_TABLES[:2]:
-            _rebuild_location_table(write_cursor, *entry)
-        write_cursor.switch_foreign_keys('ON')
+        try:
+            for entry in _V54_LOCATION_TABLES[:2]:
+                _rebuild_location_table(write_cursor, *entry)
+            _ensure_sqlite_sequence_at_least(
+                write_cursor=write_cursor,
+                table='history_events',
+                min_seq=history_events_hwm,
+            )
+        finally:
+            write_cursor.switch_foreign_keys('ON')
 
     @progress_step(description='Convert the locations of balances, snapshots and credentials.')
     def _convert_other_locations(write_cursor: DBCursor) -> None:
         write_cursor.switch_foreign_keys('OFF')
-        for entry in _V54_LOCATION_TABLES[2:]:
-            _rebuild_location_table(write_cursor, *entry)
-        write_cursor.switch_foreign_keys('ON')
+        try:
+            for entry in _V54_LOCATION_TABLES[2:]:
+                _rebuild_location_table(write_cursor, *entry)
+            _recreate_data_issues_table(write_cursor)
+        finally:
+            write_cursor.switch_foreign_keys('ON')
 
     @progress_step(description='Remove the old location table and verify the location tree.')
     def _finish_location_tree(write_cursor: DBCursor) -> None:
@@ -787,6 +855,8 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
                 if row[2] == 'locations'
             ]) != 0:
                 raise DBUpgradeError(f'{table} has rows with unknown locations: {violations}')
+        if len(violations := write_cursor.execute('PRAGMA foreign_key_check(data_issues)').fetchall()) != 0:  # noqa: E501
+            raise DBUpgradeError(f'data_issues has invalid foreign key references: {violations}')
         try:
             DBLocations().validate_tree(write_cursor)
         except LocationTreeError as e:

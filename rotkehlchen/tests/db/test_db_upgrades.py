@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import shutil
 import urllib.parse
@@ -3415,7 +3416,7 @@ def test_latest_upgrade_correctness(user_data_dir):
         'bucket_processing_stops', 'bucket_balance_checks', 'wallet_balance_observations',
         'locations', 'location_aliases', 'integration_connections',
         'integration_connection_settings', 'remediation_plans', 'remediation_plan_audit',
-        'event_cost_basis', 'cost_basis_checkpoints',
+        'event_cost_basis', 'cost_basis_checkpoints', 'sqlite_sequence',
     }
     new_views = views_after_upgrade - views_before
     assert new_views == set()
@@ -4986,6 +4987,7 @@ def test_upgrade_db_52_to_53(
 def test_upgrade_db_53_to_54(
         user_data_dir: Path,
         messages_aggregator: MessagesAggregator,
+        caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Test upgrading the DB from version 53 to version 54."""
     _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
@@ -5234,6 +5236,38 @@ def test_upgrade_db_53_to_54(
             'SELECT value FROM key_value_cache WHERE name=?',
             (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
         ).fetchone()[0] == '0'
+        assert cursor.execute(
+            'SELECT value FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        ).fetchone()[0] == '0'
+        # unreleased v53 data_issues rows are dropped and recreated with v54 FKs/indexes
+        assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
+        for index_name in (
+            'idx_data_issues_state',
+            'idx_data_issues_kind_state',
+            'idx_data_issues_location_label_asset',
+            'idx_data_issues_event_identifier',
+            'unique_data_issues_event_scope',
+            'unique_data_issues_bucket_scope',
+        ):
+            assert index_exists(cursor=cursor, name=index_name)
+        assert sorted(cursor.execute(
+            "SELECT \"table\", \"to\", on_delete FROM pragma_foreign_key_list('data_issues')",
+        ).fetchall()) == [
+            ('history_events', 'identifier', 'CASCADE'),
+            ('locations', 'identifier', 'NO ACTION'),
+        ]
+        assert cursor.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+        assert cursor.execute('PRAGMA foreign_key_check').fetchall() == []
+        with caplog.at_level(logging.INFO):
+            sanity_check_impl(
+                cursor=cursor,
+                db_name=db.conn.connection_type.name.lower(),
+                minimized_schema=db.conn.minimized_schema,
+                minimized_indexes=db.conn.minimized_indexes,
+            )
+        assert 'Your user database has the following unexpected tables' not in caplog.text
+        assert 'Differing indexes in the user database' not in caplog.text
         assert column_exists(cursor, 'rpc_nodes', 'is_archive')
         assert column_exists(cursor, 'rpc_nodes', 'is_pruned')
         assert index_exists(cursor=cursor, name='idx_chain_events_info_counterparty')
@@ -5290,6 +5324,58 @@ def test_upgrade_db_53_to_54(
         )
         assert db.get_setting(cursor, 'version') == 54
 
+        # Verify data_issues FK ON DELETE CASCADE, nullable bucket-scoped issues, and AUTOINCREMENT
+        target_event_id = notes_event_ids[-1]
+        cursor.execute(
+            'INSERT INTO data_issues(kind, location, asset, event_identifier, ts_start, ts_end, '
+            "severity, state, payload_json, created_at) VALUES ('negative_balance', 'ethereum', "
+            "'ETH', ?, 1, 1, 'warning', 'open', '{}', 1)",
+            (target_event_id,),
+        )
+        event_issue_id = cursor.lastrowid
+        cursor.execute(
+            'INSERT INTO data_issues(kind, location, asset, event_identifier, ts_start, ts_end, '
+            "severity, state, payload_json, created_at) VALUES ('balance_mismatch', 'ethereum', "
+            "'ETH', NULL, 1, 1, 'warning', 'open', '{}', 1)",
+        )
+        bucket_issue_id = cursor.lastrowid
+        assert bucket_issue_id > event_issue_id
+        with pytest.raises(sqlcipher.IntegrityError):  # pylint: disable=no-member
+            cursor.execute(
+                'INSERT INTO data_issues(kind, location, asset, event_identifier, ts_start, '
+                "ts_end, severity, state, payload_json, created_at) VALUES ('negative_balance', "
+                "'ethereum', 'ETH', 99999999, 1, 1, 'warning', 'open', '{}', 1)",
+            )
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (target_event_id,))
+        assert cursor.execute(
+            'SELECT id FROM data_issues',
+        ).fetchall() == [(bucket_issue_id,)]
+        cursor.execute('DELETE FROM data_issues')
+        cursor.execute(
+            'INSERT INTO data_issues(kind, location, asset, event_identifier, ts_start, ts_end, '
+            "severity, state, payload_json, created_at) VALUES ('balance_mismatch', 'ethereum', "
+            "'ETH', NULL, 2, 2, 'warning', 'open', '{}', 2)",
+        )
+        assert cursor.lastrowid > bucket_issue_id
+
+        # Verify history_events AUTOINCREMENT monotonicity after deleting highest and all events
+        max_event_id = cursor.execute('SELECT MAX(identifier) FROM history_events').fetchone()[0]
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (max_event_id,))
+        cursor.execute(
+            'INSERT INTO history_events(entry_type, group_identifier, sequence_index, timestamp, '
+            "location, asset, amount, type, subtype) VALUES (1, 'mono_after_highest', 0, "
+            "1700000000000, 'ethereum', 'ETH', '1', 'receive', 'none')",
+        )
+        after_highest_id = cursor.lastrowid
+        assert after_highest_id > max_event_id
+        cursor.execute('DELETE FROM history_events')
+        cursor.execute(
+            'INSERT INTO history_events(entry_type, group_identifier, sequence_index, timestamp, '
+            "location, asset, amount, type, subtype) VALUES (1, 'mono_after_all', 0, "
+            "1700000000000, 'ethereum', 'ETH', '1', 'receive', 'none')",
+        )
+        assert cursor.lastrowid > after_highest_id
+
     db.logout()
 
 
@@ -5334,13 +5420,6 @@ _LOCATION_ROW_INSERTS = {  # table -> (insert query, row builder taking a locati
             "VALUES ((SELECT MIN(identifier) FROM history_events), ?, 'label', ?, 'balance', '1', 'ETH', 1, 0, 0)"  # noqa: E501
         ),
         lambda loc, idx: (loc, f'protocol_{idx}'),
-    ),
-    'data_issues': (
-        (
-            'INSERT INTO data_issues(kind, location, asset, ts_start, ts_end, severity, state, payload_json, created_at) '  # noqa: E501
-            "VALUES ('negative_balance', ?, ?, 1, 2, 'warning', 'open', '{}', 1)"
-        ),
-        lambda loc, idx: (loc, f'asset_{idx}'),
     ),
 }
 
@@ -5489,7 +5568,7 @@ def test_upgrade_db_53_to_54_locations(user_data_dir, messages_aggregator, legac
                 (V53_LEGACY_LOCATION_CHARS[char][0], 'legacy locations', 1, 0)
                 for char in legacy_placement
             )
-        for table in (*_LOCATION_ROW_INSERTS, 'integration_connections'):
+        for table in (*_LOCATION_ROW_INSERTS, 'data_issues', 'integration_connections'):
             assert cursor.execute(f'PRAGMA foreign_key_check({table})').fetchall() == []
         DBLocations().validate_tree(cursor)
 
@@ -5844,4 +5923,191 @@ def test_upgrade_db_53_to_54_redecodes_erc1155(
         event_id is not None or is_kept for event_id, is_kept in zip(event_ids, kept, strict=True)
     ]
     assert other_chain_event_id in saved_event_ids
+    db.logout()
+
+
+@pytest.mark.parametrize(
+    'scenario',
+    [
+        'erc1155_deleted_all',
+        'backup_only',
+        'orphan_data_issue',
+        'hyperliquid_deleted_highest',
+        'empty_tables',
+    ],
+)
+def test_upgrade_db_53_to_54_history_events_hwm_and_data_issues(
+        user_data_dir: Path,
+        messages_aggregator: MessagesAggregator,
+        caplog: pytest.LogCaptureFixture,
+        scenario: str,
+) -> None:
+    """v53->v54 preserves the pre-upgrade history_events high-water mark across live events
+    (even when deleted during upgrade), backups, and orphan data_issues, and recreates
+    data_issues cleanly with FK cascade and staleness invalidation."""
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db_v53 = _init_db_with_target_version(
+        target_version=53,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    user = '0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12'
+    other = '0x5A0b54D5dc17e0AadC383d2db43B0a0D3E029c4c'
+    expected_min_next_id = 1
+    expect_stale = False
+
+    with db_v53.conn.write_ctx() as write_cursor:
+        write_cursor.execute("INSERT OR IGNORE INTO assets(identifier) VALUES ('ETH')")
+        write_cursor.execute('DELETE FROM history_events')
+        write_cursor.execute('DELETE FROM history_events_backup')
+        write_cursor.execute('DELETE FROM data_issues')
+        write_cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?, ?, ?)',
+            (
+                DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+                DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS.value,
+            ),
+        )
+
+        if scenario == 'erc1155_deleted_all':
+            # Only event in history_events (id=500) is deleted during upgrade by ERC1155 reset
+            write_cursor.execute('DELETE FROM blockchain_accounts')
+            write_cursor.execute(
+                "INSERT INTO blockchain_accounts(blockchain, account) VALUES ('OPTIMISM', ?)",
+                (user,),
+            )
+            tx_hash = make_evm_tx_hash()
+            write_cursor.execute(
+                'INSERT INTO evm_transactions(tx_hash, chain_id, timestamp, block_number, '
+                'from_address, to_address, value, gas, gas_price, gas_used, input_data, nonce) '
+                "VALUES(?, 10, 1, 1, ?, ?, '0', '1', '1', '1', ?, 0)",
+                (tx_hash, other, other, b''),
+            )
+            tx_id = write_cursor.lastrowid
+            write_cursor.execute('INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, 0)', (tx_id,))  # noqa: E501
+            write_cursor.execute('INSERT INTO evmtx_receipts(tx_id, status, type) VALUES(?, 1, 0)', (tx_id,))  # noqa: E501
+            write_cursor.execute(
+                'INSERT INTO evmtx_receipt_logs(tx_id, log_index, data, address) VALUES(?, 0, ?, ?)',  # noqa: E501
+                (tx_id, b'', other),
+            )
+            log_id = write_cursor.lastrowid
+            write_cursor.executemany(
+                'INSERT INTO evmtx_receipt_log_topics(log, topic, topic_index) VALUES(?, ?, ?)',
+                [
+                    (log_id, ERC1155_TRANSFER_SINGLE, 0),
+                    (log_id, address_to_bytes32(string_to_evm_address(user)), 1),
+                    (log_id, address_to_bytes32(string_to_evm_address(other)), 2),
+                    (log_id, address_to_bytes32(string_to_evm_address(user)), 3),
+                ],
+            )
+            write_cursor.execute(
+                'INSERT INTO history_events(identifier, entry_type, group_identifier, '
+                'sequence_index, timestamp, location, asset, amount, type, subtype) '
+                "VALUES (500, 2, ?, 0, 1, 'g', 'ETH', '1', 'spend', 'fee')",
+                (f'10{tx_hash!s}',),
+            )
+            expected_min_next_id = 501
+        elif scenario == 'backup_only':
+            # history_events is empty, but history_events_backup holds identifier=700
+            write_cursor.execute(
+                'INSERT INTO history_events_backup(identifier, entry_type, group_identifier, '
+                'sequence_index, timestamp, location, asset, amount, type, subtype) '
+                "VALUES (700, 1, 'backup_hwm', 0, 1, 'f', 'ETH', '1', 'receive', 'none')",
+            )
+            expected_min_next_id = 701
+        elif scenario == 'orphan_data_issue':
+            # Live event max is 10, but an orphan non-negative_balance data_issue points to 900
+            write_cursor.execute(
+                'INSERT INTO history_events(identifier, entry_type, group_identifier, '
+                'sequence_index, timestamp, location, asset, amount, type, subtype) '
+                "VALUES (10, 1, 'live_low', 0, 1, 'f', 'ETH', '1', 'receive', 'none')",
+            )
+            write_cursor.execute(
+                'INSERT INTO data_issues(kind, location, asset, event_identifier, ts_start, '
+                "ts_end, severity, state, payload_json, created_at) VALUES ('balance_mismatch', "
+                "'f', 'ETH', 900, 1, 1, 'warning', 'open', '{}', 1)",
+            )
+            expected_min_next_id = 901
+            expect_stale = True
+        elif scenario == 'hyperliquid_deleted_highest':
+            # Highest live event (id=1100) is deleted during Hyperliquid perp conversion
+            write_cursor.execute(
+                'INSERT INTO history_events(identifier, entry_type, group_identifier, '
+                'sequence_index, timestamp, location, asset, amount, type, subtype) '
+                "VALUES (10, 1, 'keep_low', 0, 1, 'f', 'ETH', '1', 'receive', 'none')",
+            )
+            open_zero_extra = json.dumps({
+                'market': 'BTC', 'side': 'A', 'direction': 'Open Short', 'closed_pnl': '0',
+            })
+            write_cursor.executemany(
+                'INSERT INTO history_events(identifier, entry_type, group_identifier, '
+                'sequence_index, timestamp, location, location_label, asset, amount, notes, '
+                'type, subtype, extra_data, ignored) VALUES (?, 0, ?, ?, 1700000000000, ?, ?, '
+                "'ETH', '1', 'Hyperliquid perp trade - Open Short', 'trade', ?, ?, 0)",
+                [
+                    (1099, 'hl_zero_del', 0, 'y', user, 'spend', open_zero_extra),
+                    (1100, 'hl_zero_del', 1, 'y', user, 'receive', open_zero_extra),
+                ],
+            )
+            expected_min_next_id = 1101
+
+    db_v53.logout()
+    db = _init_db_with_target_version(
+        target_version=54,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    with db.conn.write_ctx() as cursor:
+        assert cursor.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+        assert cursor.execute('PRAGMA foreign_key_check').fetchall() == []
+        assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
+        with caplog.at_level(logging.INFO):
+            sanity_check_impl(
+                cursor=cursor,
+                db_name=db.conn.connection_type.name.lower(),
+                minimized_schema=db.conn.minimized_schema,
+                minimized_indexes=db.conn.minimized_indexes,
+            )
+        assert 'Your user database has the following unexpected tables' not in caplog.text
+
+        stale_balances = cursor.execute(
+            'SELECT value FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.STALE_BALANCES_FROM_TS.value,),
+        ).fetchone()
+        stale_cost_basis = cursor.execute(
+            'SELECT value FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,),
+        ).fetchone()
+        if expect_stale:
+            assert stale_balances == ('0',)
+            assert stale_cost_basis == ('0',)
+        else:
+            assert stale_balances is None
+            assert stale_cost_basis is None
+
+        if scenario == 'erc1155_deleted_all':
+            assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 0
+
+        # Inserting a new event must allocate >= expected_min_next_id
+        cursor.execute(
+            'INSERT INTO history_events(entry_type, group_identifier, sequence_index, timestamp, '
+            "location, asset, amount, type, subtype) VALUES (1, 'post_upgrade_1', 0, "
+            "1700000000001, 'ethereum', 'ETH', '1', 'receive', 'none')",
+        )
+        first_new_id = cursor.lastrowid
+        assert first_new_id == expected_min_next_id
+
+        # Deleting all events and inserting again must still advance monotonically
+        cursor.execute('DELETE FROM history_events')
+        cursor.execute(
+            'INSERT INTO history_events(entry_type, group_identifier, sequence_index, timestamp, '
+            "location, asset, amount, type, subtype) VALUES (1, 'post_upgrade_2', 0, "
+            "1700000000002, 'ethereum', 'ETH', '1', 'receive', 'none')",
+        )
+        assert cursor.lastrowid == first_new_id + 1
+
     db.logout()

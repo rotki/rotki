@@ -50,8 +50,8 @@ def sanity_check_impl(
     """The implementation of the DB sanity check. Out of DBConnection to keep things cleaner"""
     # Fetch all tables and indexes from the database
     db_objects: dict[str, dict[str, tuple[str, str]]] = {'table': {}, 'index': {}}
-    # Fetch tables
-    cursor.execute("SELECT name, sql FROM sqlite_master WHERE type='table'")
+    # Fetch tables (excluding SQLite internal tables such as sqlite_sequence)
+    cursor.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")  # noqa: E501
     for (name, raw_script) in cursor:
         table_properties = re.findall(
             pattern=r'createtable.*?\((.+)\)',

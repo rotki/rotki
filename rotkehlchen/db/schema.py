@@ -479,7 +479,7 @@ CREATE TABLE IF NOT EXISTS skipped_external_events (
 
 DB_CREATE_HISTORY_EVENTS = """
 CREATE TABLE IF NOT EXISTS history_events (
-    identifier INTEGER NOT NULL PRIMARY KEY,
+    identifier INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     entry_type INTEGER NOT NULL,
     group_identifier TEXT NOT NULL,
     sequence_index INTEGER NOT NULL,
@@ -546,7 +546,9 @@ CREATE TABLE IF NOT EXISTS history_events_mappings (
 
 # Duplicate tables for storing backup copies of history events before editing them so they can be
 # restored to their original state later. Used in asset movement matching.
-DB_CREATE_HISTORY_EVENTS_BACKUP = DB_CREATE_HISTORY_EVENTS.replace('history_events', 'history_events_backup')  # noqa: E501
+DB_CREATE_HISTORY_EVENTS_BACKUP = DB_CREATE_HISTORY_EVENTS.replace(
+    'history_events', 'history_events_backup',
+).replace(' AUTOINCREMENT', '')
 DB_CREATE_CHAIN_EVENTS_INFO_BACKUP = DB_CREATE_CHAIN_EVENTS_INFO.replace(
     'chain_events_info', 'chain_events_info_backup',
 ).replace('history_events', 'history_events_backup')
@@ -958,13 +960,13 @@ CREATE TABLE IF NOT EXISTS blockchain_balances_cache (
 #   e.g., token upgrades)
 DB_CREATE_DATA_ISSUES = """
 CREATE TABLE IF NOT EXISTS data_issues (
-    id INTEGER NOT NULL PRIMARY KEY,
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
     location TEXT NOT NULL REFERENCES locations(identifier),
     location_label TEXT NOT NULL DEFAULT '',
     protocol TEXT NOT NULL DEFAULT '',
     asset TEXT NOT NULL DEFAULT '',
-    event_identifier INTEGER,
+    event_identifier INTEGER REFERENCES history_events(identifier) ON DELETE CASCADE,
     ts_start INTEGER NOT NULL,
     ts_end INTEGER NOT NULL,
     severity TEXT NOT NULL,
@@ -1177,6 +1179,7 @@ CREATE INDEX IF NOT EXISTS idx_event_cost_basis_method ON event_cost_basis(metho
 CREATE INDEX IF NOT EXISTS idx_data_issues_state ON data_issues(state);
 CREATE INDEX IF NOT EXISTS idx_data_issues_kind_state ON data_issues(kind, state);
 CREATE INDEX IF NOT EXISTS idx_data_issues_location_label_asset ON data_issues(location, location_label, asset);
+CREATE INDEX IF NOT EXISTS idx_data_issues_event_identifier ON data_issues(event_identifier);
 CREATE UNIQUE INDEX IF NOT EXISTS unique_data_issues_event_scope ON data_issues(kind, location, location_label, protocol, asset, event_identifier) WHERE event_identifier IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS unique_data_issues_bucket_scope ON data_issues(kind, location, location_label, protocol, asset) WHERE event_identifier IS NULL;
 """  # noqa: E501
