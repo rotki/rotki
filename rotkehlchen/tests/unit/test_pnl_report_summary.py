@@ -58,6 +58,10 @@ from rotkehlchen.locations.constants import (
     LOCATION_KRAKEN,
     LOCATION_OPTIMISM,
 )
+from rotkehlchen.tests.unit.test_cost_basis_materialization import (
+    run_balancer_exit,
+    run_curve_lifecycle,
+)
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
     add_eth2_validators,
@@ -5866,4 +5870,41 @@ def test_summary_entire_amount_spend_zeroes_proceeds_and_preserves_identity(
             FVal(cat_row['proceeds']) - FVal(cat_row['basis_removed']) ==
             FVal(cat_row['total_pnl'])
         )
+    _assert_breakdowns_reconcile(summary)
+
+
+@pytest.mark.parametrize(('treatment', 'taxable', 'pnl'), [
+    (TxAccountingTreatment.SWAP, False, '-101'),
+    (TxAccountingTreatment.BASIS_TRANSFER, False, '-76'),
+    (TxAccountingTreatment.LIQUIDITY_POOL, False, '-76'),
+    (TxAccountingTreatment.LIQUIDITY_POOL, True, '49'),
+])
+def test_lp_summary(
+        database: DBHandler,
+        treatment: TxAccountingTreatment,
+        taxable: bool,
+        pnl: str,
+) -> None:
+    run_balancer_exit(database, treatment=treatment, taxable=taxable)
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['settings']['lp_profit_calculation_method'] == 'hybrid'
+    assert summary['totals']['total_pnl'] == pnl
+    assert summary['totals']['num_events'] == (2 if taxable else 1)
+    assert summary['export_counts']['lot_disposals'] == (3 if taxable else 2)
+    assert [
+        (r['matched_events'], r['pnl_impact']) for r in summary['applied_rules']
+        if r['accounting_treatment'] == treatment.serialize()
+    ] == [(1, '150' if taxable else '0')]
+    _assert_breakdowns_reconcile(summary)
+
+
+def test_lp_curve_summary_2025(database: DBHandler) -> None:
+    run_curve_lifecycle(database)
+    summary = query_pnl_report_summary(
+        database, HistoryEventFilterQuery.make(from_ts=Timestamp(1735689600)),
+    )
+    assert summary['settings']['lp_profit_calculation_method'] == 'value'
+    assert summary['totals']['total_pnl'] == '0.200097216543448681'
+    assert summary['totals']['basis_removed'] == '300.05247'
+    assert summary['export_counts']['lot_disposals'] == 3
     _assert_breakdowns_reconcile(summary)
