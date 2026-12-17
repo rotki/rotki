@@ -44,6 +44,7 @@ const PENDING_TOKEN: HistoricalBalanceRow = {
   value: undefined,
 };
 
+const busy = ref<boolean>(false);
 const loading = ref<boolean>(false);
 const processingRequired = ref<boolean>(false);
 const rows = ref<HistoricalBalanceRow[]>([]);
@@ -53,6 +54,7 @@ const locations = ref<string[]>([]);
 function create(): ReturnType<typeof useHistoricalBalancesExport> {
   return useHistoricalBalancesExport({
     accounts: [],
+    busy,
     loading,
     locations,
     processingRequired,
@@ -66,6 +68,7 @@ function create(): ReturnType<typeof useHistoricalBalancesExport> {
 describe('useHistoricalBalancesExport', () => {
   beforeEach(() => {
     download.mockReset();
+    set(busy, false);
     set(loading, false);
     set(processingRequired, false);
     set(rows, [ETH]);
@@ -111,6 +114,16 @@ describe('useHistoricalBalancesExport', () => {
     expect(get(blockedReason)).toBe('historical_balances.export.blocked.pending');
     set(summary, { ...get(summary), pendingCount: 0 });
     expect(get(blockedReason)).toBeUndefined();
+  });
+
+  it('should ask to wait, not to process, while history is syncing or being processed', () => {
+    const { blockedReason } = create();
+    set(processingRequired, true);
+    set(busy, true);
+    expect(get(blockedReason)).toBe('historical_balances.export.blocked.busy');
+
+    set(busy, false);
+    expect(get(blockedReason)).toBe('historical_balances.export.blocked.processing');
   });
 
   it('should download the day as CSV in the user\'s delimiter, named after the day and any filter', () => {

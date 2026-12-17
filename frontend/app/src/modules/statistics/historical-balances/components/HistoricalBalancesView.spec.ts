@@ -15,6 +15,7 @@ const {
   blockedReason,
   empty,
   error,
+  exportBusy,
   exportCsv,
   exportProcessingRequired,
   filtered,
@@ -39,6 +40,7 @@ const {
   const { get: unwrap } = await import('@vueuse/shared');
   const valuedAt: { current?: MaybeRefOrGetter<number> } = {};
   const valuedIsToday: { current?: MaybeRefOrGetter<boolean> } = {};
+  const exportBusy: { current?: MaybeRefOrGetter<boolean> } = {};
   const exportProcessingRequired: { current?: MaybeRefOrGetter<boolean> } = {};
   const errorRef = ref<string>();
   const groupsRef = ref<unknown[]>([]);
@@ -52,6 +54,7 @@ const {
     blockedReason: ref<string>(),
     empty: ref<boolean>(false),
     error: errorRef,
+    exportBusy,
     exportCsv: vi.fn<() => void>(),
     exportProcessingRequired,
     filtered: ref<boolean>(false),
@@ -127,7 +130,8 @@ vi.mock('@/modules/statistics/historical-balances/use-historical-balances-view',
   };
 });
 vi.mock('@/modules/statistics/historical-balances/use-historical-balances-export', () => ({
-  useHistoricalBalancesExport: (source: { processingRequired: MaybeRefOrGetter<boolean> }): Record<string, unknown> => {
+  useHistoricalBalancesExport: (source: { busy: MaybeRefOrGetter<boolean>; processingRequired: MaybeRefOrGetter<boolean> }): Record<string, unknown> => {
+    exportBusy.current = source.busy;
     exportProcessingRequired.current = source.processingRequired;
     return { blockedReason, exportCsv };
   },
@@ -528,5 +532,11 @@ describe('historical balances view', () => {
     expect(wrapper.get('[data-testid=historical-balances-waiting]').text()).toContain('historical_balances.processing.syncing');
     expect(wrapper.findComponent(HistoricalBalancesTable).exists()).toBe(false);
     expect(toValue(exportProcessingRequired.current)).toBe(true);
+    expect(toValue(exportBusy.current)).toBe(true);
+
+    set(syncing, false);
+    expect(toValue(exportBusy.current)).toBe(false);
+    set(running, true);
+    expect(toValue(exportBusy.current)).toBe(true);
   });
 });

@@ -4995,6 +4995,7 @@
     "export": {
       "action": "Export CSV",
       "blocked": {
+        "busy": "History is still syncing or being processed. The export will be available once that finishes.",
         "empty": "There are no balances to export.",
         "loading": "The balances are still loading.",
         "pending": "Some prices are still loading. The export is available once every price is in.",

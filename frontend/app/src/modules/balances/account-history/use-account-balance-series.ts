@@ -1,3 +1,4 @@
+import type { HistoricalBalancesResponse } from '@/modules/history/balances/types';
 import { watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import dayjs from 'dayjs';
@@ -23,7 +24,7 @@ interface UseAccountBalanceSeriesReturn {
   loadedRange: DeepReadonly<Ref<SeriesRange | undefined>>;
   loading: DeepReadonly<Ref<boolean>>;
   error: DeepReadonly<Ref<string | undefined>>;
-  /** Events in the range are not replayed into balances yet, so the series may be behind. */
+  /** Events in the range are not replayed yet, or an edit outdated the opening balances. */
   processingRequired: DeepReadonly<Ref<boolean>>;
   refresh: () => Promise<void>;
 }
@@ -77,13 +78,13 @@ export function useAccountBalanceSeries(options: AccountBalanceSeriesOptions): U
         fetchBalanceSeries({ asset: assetId, fromTimestamp: from, locationLabel, toTimestamp: to }),
         from > 0
           ? fetchHistoricalBalances(from - 1, { asset: assetId, locationLabel })
-          : Promise.resolve({ entries: [], processingRequired: false }),
+          : Promise.resolve<HistoricalBalancesResponse>({ entries: [], processingRequired: false }),
       ]);
       if (request !== latestRequest)
         return;
       set(loaded, buildBucketSeries(opening.entries, series.entries, { from, to }));
       set(loadedRange, { from, to });
-      set(processingRequired, series.processingRequired || opening.processingRequired);
+      set(processingRequired, series.processingRequired || opening.processingRequired || opening.stale === true);
     }
     catch (error_: unknown) {
       if (request !== latestRequest)

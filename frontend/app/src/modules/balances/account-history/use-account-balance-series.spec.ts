@@ -113,6 +113,14 @@ describe('useAccountBalanceSeries', () => {
     expect(get(processingRequired)).toBe(true);
   });
 
+  it('should report pending processing when an edit outdated the opening balances', async () => {
+    fetchHistoricalBalances.mockResolvedValue({ entries: [], processingRequired: false, stale: true });
+    const { processingRequired } = create({ range: AccountHistoryRange.MONTH });
+    await flushPromises();
+
+    expect(get(processingRequired)).toBe(true);
+  });
+
   it('should load nothing until both an account and an asset are picked', async () => {
     const { asset, buckets } = create({ asset: '' });
     await flushPromises();
