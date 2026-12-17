@@ -6,39 +6,93 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.utils.misc import is_production, timestamp_to_date, ts_now
+from rotkehlchen.utils.redaction import REDACTED_VALUE, redact_url
 
 PYWSGI_RE = re.compile(r'\[(.*)\] ')
 
 TRACE = logging.DEBUG - 5
 
-REDACTED_VALUE: Final = '[REDACTED]'
-SENSITIVE_KEYS: Final = frozenset({
-    'api_key',
-    'api_secret',
-    'credentials',
+# Keys whose values are secrets in API request bodies and responses: user passwords,
+# premium credentials, exchange keys, external service keys, bank logins and OAuth tokens.
+SENSITIVE_KEYS: Final = frozenset((
+    'password',
     'new_password',
     'old_password',
+    'current_password',
+    'premium_api_key',
+    'premium_api_secret',
+    'api_key',
+    'api_secret',
     'passphrase',
-    'password',
+    'kraken_futures_api_key',
+    'kraken_futures_api_secret',
+    'access_token',
+    'refresh_token',
+    'credentials',
     'pin',
     'secret',
     'token',
     'username',
-})
+))
+# Keys whose values are node urls. Providers put the credentials in the url itself.
+URL_KEYS: Final = frozenset((
+    'endpoint',
+    'ksm_rpc_endpoint',
+    'dot_rpc_endpoint',
+    'beacon_rpc_endpoint',
+    'btc_mempool_api',
+))
+ALL_REDACTED_KEYS: Final = SENSITIVE_KEYS | URL_KEYS
+# Fast raw-JSON pre-check for API response debug logging: matches any redacted key name
+# followed by a JSON colon. When absent from the serialized response bytes, the response
+# cannot contain a sensitive or URL key at any depth and can be logged directly without
+# parsing JSON, traversing containers, or repr()-formatting the payload.
+REDACTED_JSON_KEY_RE: Final = re.compile(
+    b'"(?:' + b'|'.join(re.escape(key.encode()) for key in sorted(ALL_REDACTED_KEYS)) + b')"\\s*:',
+    re.IGNORECASE,
+)
 
 
-def _redact_sensitive_data(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: REDACTED_VALUE
-            if str(key).lower() in SENSITIVE_KEYS else _redact_sensitive_data(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_sensitive_data(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_sensitive_data(item) for item in value)
-    return value
+def redact_sensitive(data: Any) -> Any:
+    """Return data with the value of every key in SENSITIVE_KEYS replaced, and the
+    credentials in the value of every key in URL_KEYS, at any depth and in any case.
+    The input is not modified."""
+    if isinstance(data, dict):
+        redacted: dict[Any, Any] | None = None
+        for key, value in data.items():
+            name = key.lower() if isinstance(key, str) else None
+            if name in SENSITIVE_KEYS:
+                new_value: Any = REDACTED_VALUE
+            elif name in URL_KEYS and isinstance(value, str):
+                new_value = redact_url(value)
+            elif isinstance(value, dict | list | tuple):
+                new_value = redact_sensitive(value)
+            else:
+                new_value = value
+
+            if redacted is not None:
+                redacted[key] = new_value
+            elif new_value is not value:
+                redacted = dict(data)
+                redacted[key] = new_value
+
+        return data if redacted is None else redacted
+
+    if isinstance(data, list | tuple):
+        redacted_items: list[Any] | None = None
+        for idx, item in enumerate(data):
+            new_item = redact_sensitive(item) if isinstance(item, dict | list | tuple) else item
+            if redacted_items is not None:
+                redacted_items.append(new_item)
+            elif new_item is not item:
+                redacted_items = list(data[:idx])
+                redacted_items.append(new_item)
+
+        if redacted_items is None:
+            return data
+        return type(data)(redacted_items)
+
+    return data
 
 
 def add_logging_level(
@@ -122,7 +176,7 @@ class RotkehlchenLogsAdapter(logging.LoggerAdapter):
         - prepends the current task's thread name to the log message
         """
         msg = str(given_msg)
-        sanitized_kwargs = _redact_sensitive_data(dict(kwargs))
+        sanitized_kwargs = redact_sensitive(dict(kwargs))
         msg = threading.current_thread().name + ': ' + msg + ','.join(f' {k}={v}' for k, v in sanitized_kwargs.items())  # noqa: E501
         return msg, {}
 

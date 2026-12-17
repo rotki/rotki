@@ -30,7 +30,7 @@ DEFAULT_TRANSACTION_EXPLORERS: Final[dict[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE, str
     SupportedBlockchain.GNOSIS: ETHERSCAN_EXPLORER_TX_URL.format(base_url='gnosisscan.io'),
     SupportedBlockchain.SCROLL: ETHERSCAN_EXPLORER_TX_URL.format(base_url='scrollscan.com'),
     SupportedBlockchain.BINANCE_SC: ETHERSCAN_EXPLORER_TX_URL.format(base_url='bscscan.com'),
-    SupportedBlockchain.HYPERLIQUID: 'https://www.hyperscan.com/tx/',
+    SupportedBlockchain.HYPERLIQUID: ETHERSCAN_EXPLORER_TX_URL.format(base_url='hyperevmscan.io'),
     SupportedBlockchain.MONAD: ETHERSCAN_EXPLORER_TX_URL.format(base_url='monadscan.com'),
     SupportedBlockchain.SONIC: ETHERSCAN_EXPLORER_TX_URL.format(base_url='sonicscan.org'),
     SupportedBlockchain.ROBINHOOD: 'https://robinhoodchain.blockscout.com/tx/',

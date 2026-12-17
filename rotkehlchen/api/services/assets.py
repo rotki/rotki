@@ -1075,7 +1075,10 @@ class AssetsService:
                 )
                 AssetResolver.clean_memory_cache(token.identifier)
 
-                blockchain = token.chain_id.to_blockchain() if isinstance(token, EvmToken) else SupportedBlockchain.SOLANA  # noqa: E501
+                blockchain = CHAINID_TO_SUPPORTED_BLOCKCHAIN.get(token.chain_id) if isinstance(token, EvmToken) else SupportedBlockchain.SOLANA  # noqa: E501
+                if blockchain is None:
+                    continue  # rotki has no accounts in this chain, so there are no balances
+
                 with self.rotkehlchen.chains_aggregator.balances_lock:  # balance query tasks mutate the dict concurrently  # noqa: E501
                     for balances in self.rotkehlchen.chains_aggregator.balances.get(
                         chain=blockchain,

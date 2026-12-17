@@ -16,6 +16,7 @@ from rotkehlchen.types import (
     SupportedBlockchain,
 )
 from rotkehlchen.utils.mixins.enums import SerializableEnumNameMixin
+from rotkehlchen.utils.redaction import redact_url
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -40,6 +41,13 @@ class NodeName(NamedTuple):
     endpoint: str
     owned: bool
     blockchain: CHAINS_WITH_NODES_TYPE
+
+    def __repr__(self) -> str:
+        """Nodes are logged and shown in errors, and the endpoint can carry an api key"""
+        return (
+            f'NodeName(name={self.name!r}, endpoint={redact_url(self.endpoint)!r}, '
+            f'owned={self.owned!r}, blockchain={self.blockchain!r})'
+        )
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -194,10 +202,7 @@ DEFAULT_INDEXERS_ORDER: Final = SerializableChainIndexerOrder(
         ChainID.BASE: BLOCKSCOUT_PRIORITY_ORDER,
         ChainID.OPTIMISM: BLOCKSCOUT_PRIORITY_ORDER,
         ChainID.BINANCE_SC: (EvmIndexer.ETHERSCAN,),  # Blockscout and Routescan do not support BSC (will only work with premium etherscan)  # noqa: E501
-        ChainID.HYPERLIQUID: (
-            EvmIndexer.ETHERSCAN,
-            EvmIndexer.BLOCKSCOUT,
-        ),  # Routescan does not support Hyperliquid
+        ChainID.HYPERLIQUID: (EvmIndexer.ETHERSCAN,),  # Blockscout (hyperscan) and Routescan do not support Hyperliquid  # noqa: E501
         ChainID.SCROLL: (EvmIndexer.BLOCKSCOUT,),  # Etherscan removed scroll support. Routescan does not support it  # noqa: E501
         ChainID.GNOSIS: (
             EvmIndexer.BLOCKSCOUT,

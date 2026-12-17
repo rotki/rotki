@@ -141,10 +141,18 @@ Changelog
 * :feature:`12914` Beets pool joins and exits on Sonic are now decoded, and gauge balances for Beets v2 and v3 pools are queried.
 * :feature:`9110` Sonic is now a fully supported EVM chain. Transactions and balances can be tracked on it.
 * :feature:`13089` Venice.ai is now supported. VVV, sVVV and DIEM balances will be queried and events involving VVV and DIEM are now decoded.
+* :bug:`13907` Balance snapshots that rotki takes on its schedule now show up in the dashboard graph and the snapshot list while the app is open. Before, they only appeared after a restart.
+* :bug:`13509` The history sync panel no longer shows the chains count and the rows of failed chains in green when some chains failed to be queried.
+* :bug:`-` Marking a token as spam no longer fails for tokens of chains that rotki does not track accounts in, such as Linea.
+* :bug:`-` When the rotki server rejects a premium API key, rotki now shows the reason the server gave instead of "Failed to contact rotki server", which read like a network problem.
+* :bug:`-` Debug logs no longer contain premium API keys, exchange and external service API keys, Monerium tokens, API keys in the URLs of RPC nodes or the password given when changing it. These are now redacted in logged requests and responses, as the login password already was.
+* :bug:`-` Hyperliquid transaction queries no longer try the discontinued Hyperscan (Blockscout) API. Etherscan is now the only Hyperliquid indexer, existing Hyperliquid indexer settings are migrated automatically, and Hyperliquid explorer links now open on HyperEVMScan (hyperevmscan.io).
+* :bug:`-` Newly detected NFTs now link to the block explorer for their contract address and for the transaction they were seen in. Before, both only offered a copy button.
 * :bug:`13818` Bybit EU (bybit.eu) accounts can now be connected by choosing the EEA region when adding or editing a Bybit API key.
 * :bug:`-` Transactions containing Lido stETH and wstETH withdrawal request and claims are now properly decoded in rotki.
 * :bug:`-` Bridging xDAI from Gnosis chain to Ethereum is now decoded as a bridge transfer and matched with the DAI that arrives on Ethereum. Before, such transfers were shown as a plain spend.
 * :bug:`-` Several exchange deposits or withdrawals matched with events of the same transaction are now each shown with their own matched onchain event. Before, one of them was shown with all the onchain events and the others were missing from the history view.
+* :bug:`-` ParaSwap swaps from 2021, which use an older version of the swap event, are now decoded properly instead of being missed or only partly decoded.
 * :bug:`-` In the desktop app, a website open in your browser can no longer read or change your rotki data by addressing the backend services directly, receive the app's notifications, or log the asset service out. A page served by another program on your computer can no longer use the backend either. Uploaded icons and imports are now always saved inside rotki's temporary folder.
 * :bug:`-` Renaming an EVM account that is tracked on a single chain will now show the new name in the accounts table, even if the account previously had a name applying to all EVM chains.
 * :bug:`13779` Uphold CSV imports now skip transactions that did not complete. Crypto sent out of Uphold as a different asset, such as BAT sent as LTC, is now also recorded as a withdrawal.
@@ -154,6 +162,7 @@ Changelog
 * :bug:`-` Ethereum balances no longer fail to load for accounts with a leveraged crvUSD loan that used ETH as collateral. Curve loan collateral is also no longer queried as a Curve gauge.
 * :bug:`-` NFT balances no longer spend half a minute retrying and then fail when no OpenSea API key is set. OpenSea now needs your own key, which can be added in the API keys settings.
 * :bug:`-` The ETH staking page no longer takes minutes to load while querying block productions.
+* :bug:`-` Redecoding transactions on one EVM chain no longer marks already decoded transactions on other EVM chains as undecoded.
 * :bug:`-` In the desktop app, a website open in your browser can no longer make rotki delete files from the system temp directory, or write a balance snapshot or PnL report export into a folder of its choosing.
 * :bug:`-` Polkadot and Kusama balances no longer come out wrong or fail to load when both chains are queried at the same time.
 * :bug:`-` Curve CryptoSwap v1 (Tricrypto) pool deposits, withdrawals (including via zap contracts), and swaps, as well as 3-asset and Stableswap-NG imbalanced withdrawals, are now properly decoded.

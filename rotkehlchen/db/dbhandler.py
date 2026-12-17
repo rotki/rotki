@@ -223,6 +223,7 @@ from rotkehlchen.user_messages import (
 )
 from rotkehlchen.utils.hashing import file_md5
 from rotkehlchen.utils.misc import get_chunks, ts_ms_to_sec, ts_now
+from rotkehlchen.utils.redaction import redact_url
 from rotkehlchen.utils.serialization import rlk_jsondumps
 
 if TYPE_CHECKING:
@@ -5216,7 +5217,7 @@ class DBHandler:
             except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
                 raise InputError(
                     f'Node for {node.node_info.blockchain} with endpoint '
-                    f'{node.node_info.endpoint} already exists in db',
+                    f'{redact_url(node.node_info.endpoint)} already exists in db',
                 ) from e
             self.rebalance_rpc_nodes_weights(
                 write_cursor=write_cursor,
@@ -5254,7 +5255,7 @@ class DBHandler:
             except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
                 raise InputError(
                     f'Node for {node.node_info.blockchain} with endpoint '
-                    f'{node.node_info.endpoint}  already exists in db',
+                    f'{redact_url(node.node_info.endpoint)} already exists in db',
                 ) from e
 
             if cursor.rowcount == 0:

@@ -28,7 +28,7 @@ from rotkehlchen.utils.mixins.penalizable_oracle import (
     ORACLE_PROBE_TIMEOUT,
     PenalizablePriceOracleMixin,
 )
-from rotkehlchen.utils.network import create_session
+from rotkehlchen.utils.network import create_session, redact_secret
 from rotkehlchen.utils.rate_limiter import TokenBucket
 
 if TYPE_CHECKING:
@@ -122,13 +122,17 @@ class Defillama(
         return 'https://coins.llama.fi/'
 
     def probe_availability(self) -> bool:
+        api_key = self._get_api_key()
         try:
             response = self.session.get(
-                url=f'{self._base_url(self._get_api_key())}prices/current/coingecko:bitcoin',
+                url=f'{self._base_url(api_key)}prices/current/coingecko:bitcoin',
                 timeout=(ORACLE_PROBE_TIMEOUT, ORACLE_PROBE_TIMEOUT),
             )
         except requests.RequestException as e:
-            log.debug('Defillama availability probe failed due to %s', e)
+            log.debug(
+                'Defillama availability probe failed due to %s',
+                redact_secret(str(e), api_key),
+            )
             return False
         return response.status_code == HTTPStatus.OK
 
@@ -145,8 +149,9 @@ class Defillama(
         """
         if options is None:
             options = {}
-        url = self._base_url(self._get_api_key()) + f'{module}/{subpath or ""}'
-        log.debug(f'Querying defillama: {url=} with {options=}')
+        api_key = self._get_api_key()
+        url = self._base_url(api_key) + f'{module}/{subpath or ""}'
+        log.debug('Querying defillama: %s with options=%s', redact_secret(url, api_key), options)
         self._maybe_probe()
         self._rate_limiter.acquire()
         try:
@@ -158,14 +163,14 @@ class Defillama(
         except requests.exceptions.RequestException as e:
             self.note_request_failure(e)
             raise RemoteError(
-                f'Defillama API request failed due to {e!s}',
+                f'Defillama API request failed due to {redact_secret(str(e), api_key)}',
                 cause=FailureCause.NETWORK,
             ) from e
 
         if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
             self.last_rate_limit = ts_now()
             self._rate_limiter.shrink_after_429()
-            msg = f'Got rate limited by Defillama querying {url}'
+            msg = f'Got rate limited by Defillama querying {redact_secret(url, api_key)}'
             log.warning(msg)
             raise RemoteError(
                 message=msg, error_code=HTTPStatus.TOO_MANY_REQUESTS,
@@ -174,8 +179,8 @@ class Defillama(
 
         if response.status_code != 200:
             msg = (
-                f'Defillama API request {response.url} failed with HTTP status '
-                f'code: {response.status_code}'
+                f'Defillama API request {redact_secret(response.url, api_key)} failed with '
+                f'HTTP status code: {response.status_code}'
             )
             raise RemoteError(msg, cause=cause_for_status(response.status_code))
 

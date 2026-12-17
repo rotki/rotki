@@ -10,6 +10,7 @@ import requests
 from base58 import b58decode, b58encode
 
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.utils.redaction import redact_url
 
 LOOKUP_TABLE_META_SIZE: Final = 56
 PDA_MARKER: Final = b'ProgramDerivedAddress'
@@ -431,7 +432,7 @@ class Client:
         except requests.exceptions.JSONDecodeError as e:  # subclasses RequestException, so must be caught first  # noqa: E501
             raise SerdeJSONError(str(e)) from e
         except requests.exceptions.RequestException as e:
-            raise SolanaRpcException(str(e)) from e
+            raise SolanaRpcException(redact_url(self.endpoint, str(e))) from e
 
         if not isinstance(payload, dict):
             raise SerdeJSONError(f'Unexpected solana RPC response format {payload!r}')

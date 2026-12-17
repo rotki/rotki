@@ -253,7 +253,7 @@ class Coinbase(ExchangeInterface):
         if self.key_type is None:
             return ApiKeyCheck(
                 False,
-                f'Invalid API key format: {self.api_key}',
+                'Invalid API key format',
                 FailureCause.AUTH,
             )
 

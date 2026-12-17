@@ -26,6 +26,7 @@ from rotkehlchen.premium.premium import (
     Premium,
     PremiumCredentials,
     RemoteMetadata,
+    _key_rejected_error,
     get_free_capabilities,
 )
 from rotkehlchen.premium.sync import (
@@ -1235,3 +1236,58 @@ def test_premium_reactivation_reads_remote_backup_only_when_it_was_off(
         rotki.deactivate_premium_status()
         rotki.activate_premium_status(premium)  # premium coming back
         refresh.assert_called_once()
+
+
+def test_set_premium_credentials_rejected_key(rotkehlchen_api_server: APIServer) -> None:
+    """A key the rotki server rejects with a 401 says so, instead of reading like a
+    network problem."""
+    rejected = MockResponse(
+        HTTPStatus.UNAUTHORIZED,
+        '{"error":"API key not found or user not allowed to use premium"}',
+    )
+    with patch('requests.Session.post', return_value=rejected):
+        response = requests.patch(
+            api_url_for(
+                rotkehlchen_api_server,
+                'usersbynameresource',
+                name=rotkehlchen_api_server.rest_api.rotkehlchen.data.username,
+            ),
+            json={
+                'premium_api_key': VALID_PREMIUM_KEY,
+                'premium_api_secret': VALID_PREMIUM_SECRET,
+            },
+        )
+
+    assert_error_response(
+        response=response,
+        contained_in_msg=(
+            'The rotki server rejected the premium API key: '
+            'API key not found or user not allowed to use premium'
+        ),
+        status_code=HTTPStatus.FORBIDDEN,
+    )
+    assert 'Failed to contact rotki server' not in response.json()['message']
+
+
+@pytest.mark.parametrize('body', ['', '{}', '{"error":" "}', '<html>Unauthorized</html>'])
+def test_key_rejected_error_without_reason(body: str) -> None:
+    """A 401 without a usable reason gives a complete message, without the raw body"""
+    error = _key_rejected_error(MockResponse(HTTPStatus.UNAUTHORIZED, body))  # type: ignore[arg-type]
+    assert str(error) == 'The rotki server rejected the premium API key'
+    assert error.error_code == HTTPStatus.UNAUTHORIZED
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_register_device_rejected_key(rotkehlchen_api_server: APIServer) -> None:
+    """A 401 at device registration also gives the server's reason"""
+    premium = rotkehlchen_api_server.rest_api.rotkehlchen.premium
+    assert premium is not None
+    with (
+        patch.object(premium.session, 'post', return_value=MockResponse(HTTPStatus.NOT_FOUND, '{}')),  # noqa: E501
+        patch.object(premium.session, 'put', return_value=MockResponse(
+            HTTPStatus.UNAUTHORIZED,
+            '{"error":"API key not found or user not allowed to use premium"}',
+        )),
+        pytest.raises(RemoteError, match='rejected the premium API key: API key not found'),
+    ):
+        premium.authenticate_device()

@@ -43,6 +43,7 @@ from rotkehlchen.types import (
     Timestamp,
 )
 from rotkehlchen.utils.misc import ts_now
+from rotkehlchen.utils.redaction import redact_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -250,9 +251,9 @@ class RPCManagerMixin[WEB3_NODE_TYPE: (Web3, Client)](ABC):
             log.warning(
                 'Node %s (%s) is rate-limited. Cooling down for %ss. Error: %s',
                 node.name,
-                key,
+                redact_url(node.endpoint),
                 RATE_LIMIT_COOLDOWN_SECS,
-                error,
+                redact_url(node.endpoint, error),
             )
 
     def mark_node_failure(self, node: NodeName, error: str) -> None:
@@ -458,15 +459,16 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
             return True, f'Already connected to {node} {self.chain_name} node'
 
         web3, rpc_endpoint = self._init_web3(node)
+        shown_endpoint = redact_url(rpc_endpoint)
         try:  # it is here that an actual connection is attempted
             # without show_traceback web3 swallows the error (HTTP status, DNS failure, etc.)
             is_connected = web3.is_connected(show_traceback=True)
         except (requests.RequestException, ProviderConnectionError) as e:
-            message = f'Failed to connect to {self.chain_name} node {node} at endpoint {rpc_endpoint} due to {e!s}'  # noqa: E501
+            message = f'Failed to connect to {self.chain_name} node {node} at endpoint {shown_endpoint} due to {redact_url(rpc_endpoint, str(e))}'  # noqa: E501
             log.warning(message)
             return False, message
         except json.JSONDecodeError as e:
-            message = f'Failed to connect to {self.chain_name} node {node} at endpoint {rpc_endpoint} due to invalid JSON response: {e!s}'  # noqa: E501
+            message = f'Failed to connect to {self.chain_name} node {node} at endpoint {shown_endpoint} due to invalid JSON response: {e!s}'  # noqa: E501
             log.warning(message)
             return False, message
         except AssertionError:
@@ -480,8 +482,8 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
                         version = web3.net.version
                     except requests.RequestException as e:
                         msg = (
-                            f'Connected to node {node} at endpoint {rpc_endpoint} but '
-                            f'failed to request node version due to {e!s}'
+                            f'Connected to node {node} at endpoint {shown_endpoint} but '
+                            f'failed to request node version due to {redact_url(rpc_endpoint, str(e))}'  # noqa: E501
                         )
                         log.warning(msg)
                         return False, msg
@@ -492,7 +494,7 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
                         # a broken node can answer net_version with a non-string result such
                         # as an error object: {'code': 503, 'message': 'server unavailable'}
                         msg = (
-                            f'Connected to node {node} at endpoint {rpc_endpoint} but '
+                            f'Connected to node {node} at endpoint {shown_endpoint} but '
                             f'got an unexpected node version response: {version}'
                         )
                         log.warning(msg)
@@ -500,7 +502,7 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
 
                     if network_id != self.chain_id.value:
                         message = (
-                            f'Connected to {self.chain_name} node {node} at endpoint {rpc_endpoint} but '  # noqa: E501
+                            f'Connected to {self.chain_name} node {node} at endpoint {shown_endpoint} but '  # noqa: E501
                             f'it is not on the expected network value {self.chain_id.value}. '
                             f'The chain id the node is in is {network_id}.'
                         )
@@ -515,13 +517,13 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
                                 cause=FailureCause.BAD_DATA,
                             )
                     except (requests.RequestException, RemoteError) as e:
-                        msg = f'Could not query latest block due to {e!s}'
+                        msg = f'Could not query latest block due to {redact_url(rpc_endpoint, str(e))}'  # noqa: E501
                         log.warning(msg)
 
             except (Web3Exception, ValueError) as e:
                 message = (
                     f'Failed to connect to {self.chain_name} node {node} at endpoint '
-                    f'{rpc_endpoint} due to {e!s}'
+                    f'{shown_endpoint} due to {redact_url(rpc_endpoint, str(e))}'
                 )
                 log.warning(message)
                 return False, message
@@ -554,7 +556,7 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
             with self._nodes_lock:
                 if node in self._removed_nodes:
                     return False, f'RPC node {node.name} was removed'
-                log.info('Connected %s node %s at %s', self.chain_name, node, rpc_endpoint)
+                log.info('Connected %s node %s at %s', self.chain_name, node, shown_endpoint)
                 self.rpc_mapping[node] = RPCNode(
                     rpc_client=web3,
                     is_pruned=is_pruned,
@@ -563,7 +565,7 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
             return True, ''
 
         # else
-        message = f'Failed to connect to {self.chain_name} node {node} at endpoint {rpc_endpoint}'
+        message = f'Failed to connect to {self.chain_name} node {node} at endpoint {shown_endpoint}'  # noqa: E501
         log.warning(message)
         return False, message
 
@@ -618,7 +620,7 @@ class SolanaRPCMixin(RPCManagerMixin['Client']):
         except (RPCException, SolanaRpcException, SerdeJSONError) as e:
             return (
                 False,
-                f'Failed to connect to Solana RPC at {node.endpoint} due to {e}',
+                f'Failed to connect to Solana RPC at {redact_url(node.endpoint)} due to {e}',
             )
 
         if (capabilities := self.known_node_capabilities.get(node.name)) is not None:
@@ -635,7 +637,7 @@ class SolanaRPCMixin(RPCManagerMixin['Client']):
                 is_archive=is_archive,
                 supports_program_accounts=supports_program_accounts,
             )
-            log.info('Connected Solana node %s at %s', node, node.endpoint)
+            log.info('Connected Solana node %s at %s', node, redact_url(node.endpoint))
             self.rpc_mapping[node] = RPCNode(
                 rpc_client=client,
                 is_pruned=False,

@@ -1,8 +1,10 @@
 import base64
 import json
+import logging
 import re
 import uuid
 import warnings as test_warnings
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -34,6 +36,7 @@ from rotkehlchen.history.events.utils import create_group_identifier_from_unique
 from rotkehlchen.locations.constants import (
     LOCATION_COINBASE,
 )
+from rotkehlchen.tests.utils.api import api_url_for, assert_error_response
 from rotkehlchen.tests.utils.constants import A_SOL, A_XTZ
 from rotkehlchen.tests.utils.exchanges import TRANSACTIONS_RESPONSE, mock_normal_coinbase_query
 from rotkehlchen.tests.utils.factories import make_random_bytes
@@ -46,6 +49,7 @@ from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import ApiKey, ApiSecret, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
+    from rotkehlchen.api.server import APIServer
     from rotkehlchen.db.dbhandler import DBHandler
 
 
@@ -2141,3 +2145,29 @@ def test_query_balances_permission_error_is_auth(function_scope_coinbase) -> Non
 
     assert balances is None
     assert cause == FailureCause.AUTH
+
+
+def test_rejected_coinbase_key_is_not_logged(
+        rotkehlchen_api_server: APIServer,
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A malformed key is in neither the error the user gets nor the logs of that failure"""
+    caplog.set_level(logging.DEBUG)
+    response = requests.put(
+        api_url_for(rotkehlchen_api_server, 'exchangesresource'),
+        json={
+            'connector': 'coinbase',
+            'name': 'my coinbase',
+            'api_key': (api_key := 'coinbase-key-not-for-logs'),
+            'api_secret': (api_secret := 'coinbase-secret-not-for-logs'),
+        },
+    )
+    assert_error_response(
+        response=response,
+        contained_in_msg='Invalid API key format',
+        status_code=HTTPStatus.CONFLICT,
+    )
+    assert 'Failed to validate API key for coinbase exchange' in caplog.text
+    for secret in (api_key, api_secret):
+        assert secret not in response.text
+        assert secret not in caplog.text

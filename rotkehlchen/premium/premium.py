@@ -276,19 +276,49 @@ def _process_dict_response(
     return result_dict
 
 
-def _extract_error_msg(response: requests.Response) -> str:
-    """Returns the reason the server gave in its json body ('msg' or 'error'), or the raw
-    response text if the body is not a json object with one of those."""
+def _extract_error_reason(response: requests.Response) -> str | None:
+    """Returns the reason the server gave in its json body ('msg' or 'error'), or None if
+    the body is not a json object with one of those."""
     try:
         body = jsonloads_dict(response.text)
     except JSONDecodeError:
-        return response.text
+        return None
 
     for key in ('msg', 'error'):
-        if isinstance(reason := body.get(key), str) and reason != '':
+        if isinstance(reason := body.get(key), str) and reason.strip() != '':
             return reason
 
-    return response.text
+    return None
+
+
+def _extract_error_msg(response: requests.Response) -> str:
+    """Returns the reason the server gave, or the raw response text if it gave none."""
+    return _extract_error_reason(response) or response.text
+
+
+def _key_rejected_error(response: requests.Response) -> RemoteError:
+    """The error for a 401 from the rotki server at device check or registration.
+
+    The server rejected the API key, so the message gives its reason instead of the
+    generic "Failed to contact rotki server", which reads like a network problem. It stays
+    a RemoteError so the periodic premium check keeps retrying before it deactivates. The
+    error code lets callers tell it apart from a connection failure.
+    """
+    log.error(
+        'rotki server rejected the premium API key at %s with status %s and text %r',
+        response.url,
+        response.status_code,
+        response.text,
+    )
+    message = 'The rotki server rejected the premium API key'
+    if (reason := _extract_error_reason(response)) is not None:
+        message += f': {reason}'
+
+    return RemoteError(
+        message=message,
+        error_code=response.status_code,
+        cause=FailureCause.AUTH,
+    )
 
 
 def _extract_error_code(response: requests.Response) -> str | None:
@@ -747,6 +777,8 @@ class Premium:
                 return None  # Device is already registered
             case HTTPStatus.FORBIDDEN:
                 raise PremiumAuthenticationError('Premium credentials not valid')
+            case HTTPStatus.UNAUTHORIZED:
+                raise _key_rejected_error(response)
             case HTTPStatus.NOT_FOUND:
                 # Device is not registered, try to register it
                 return self._register_new_device(device_id)
@@ -818,8 +850,8 @@ class Premium:
         """
         Register a new device at the rotki server using the provided id.
         May raise:
-        - RemoteError
-        - PremiumAuthenticationError: if the queried API returns a 401 error
+        - RemoteError: also when the server rejects the API key with a 401
+        - PremiumPermissionError: if the device limit is exceeded
         """
         log.debug(f'Registering new device {device_id}')
         if (
@@ -872,6 +904,9 @@ class Premium:
             except (KeyError, JSONDecodeError):
                 error_msg = response.text
             raise PremiumPermissionError(error_msg)
+
+        if response.status_code == HTTPStatus.UNAUTHORIZED:
+            raise _key_rejected_error(response)
 
         check_response_status_code(response=response, status_codes=[HTTPStatus.CREATED])
 

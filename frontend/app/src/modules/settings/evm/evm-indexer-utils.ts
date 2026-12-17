@@ -49,6 +49,7 @@ const ETHERSCAN_AND_BLOCKSCOUT_ITEMS: Array<PrioritizedListItemData<EvmIndexer>>
 const CHAIN_SUPPORTED_INDEXERS = new Map<string, Array<PrioritizedListItemData<EvmIndexer>>>([
   ['binance_sc', [ETHERSCAN_PRIO_LIST_ITEM]],
   ['eth', ALL_INDEXER_ITEMS],
+  ['hyperliquid', [ETHERSCAN_PRIO_LIST_ITEM]],
   ['monad', [ETHERSCAN_PRIO_LIST_ITEM]],
   ['scroll', [BLOCKSCOUT_PRIO_LIST_ITEM]],
 ]);
