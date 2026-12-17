@@ -1716,6 +1716,7 @@ Getting or modifying settings
               "ipfs_gateway": "",
               "last_data_migration": 30,
               "cost_basis_method": "fifo",
+              "lp_profit_calculation_method": "value",
               "oracle_penalty_threshold_count": 5,
               "oracle_penalty_duration": 1800,
               "auto_delete_calendar_entries": true,
@@ -1763,6 +1764,7 @@ Getting or modifying settings
    :resjson list default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
    :resjson string cost_basis_method: Defines which method to use during the cost basis calculation. Currently supported: fifo, lifo.
+   :resjson string lp_profit_calculation_method: Set through the settings endpoint. The default ``value`` compares withdrawals in the main currency with the entry value attributable to the burned shares. ``token`` compares quantities of matching, non-rebasing assets. ``hybrid`` chooses one method per exit using the comparability rule under Liquidity pools.
    :resjson bool have_premium: Whether the user has an active premium subscription. Read only.
    :resjson int last_data_migration: The last data migration that ran on the database. Read only.
    :resjson string btc_mempool_api: URL of a mempool.space compatible API to query for bitcoin. Empty uses the default ones.
@@ -2535,7 +2537,17 @@ Trigger an async task
 
           {"task": "historical_balance_processing"}
 
-        :reqjson str task: Name of the task to run. Valid values are ``historical_balance_processing``, ``cost_basis_reprocessing``, ``current_balance_detection``, ``asset_movement_matching`` and ``bridge_matching``. Both matching tasks require the premium capability ``asset_movement_matching``. ``cost_basis_reprocessing`` wipes materialized cost basis and triggers reprocessing, skipping the historical balance calculation when balances are already fresh (otherwise running it first), and reuses the ``historical_balance_processing_completed`` websocket message. ``current_balance_detection`` compares the balances derived from history events with the chain balances cached by the last balance refresh and records a data issue for each mismatch. Chains and addresses skipped through ``disabled_chain_queries`` are not compared, and neither are balances with an event newer than the last refresh of their chain. The request returns only once the comparison has finished, and a ``current_balance_detection_completed`` websocket message is sent when it ends. Starting ``historical_balance_processing`` or ``cost_basis_reprocessing`` cancels a running current balance detection, since the detection must not read the balances that processing rewrites.
+        :reqjson str task: Name of the task to run. Valid values are ``liquidity_pool_profit_processing``, ``historical_balance_processing``, ``cost_basis_reprocessing``, ``current_balance_detection``, ``asset_movement_matching`` and ``bridge_matching``. Both matching tasks require the premium capability ``asset_movement_matching``. ``cost_basis_reprocessing`` wipes materialized cost basis and triggers reprocessing, skipping the historical balance calculation when balances are already fresh (otherwise running it first), and reuses the ``historical_balance_processing_completed`` websocket message. ``current_balance_detection`` compares the balances derived from history events with the chain balances cached by the last balance refresh and records a data issue for each mismatch. Chains and addresses skipped through ``disabled_chain_queries`` are not compared, and neither are balances with an event newer than the last refresh of their chain. The request returns only once the comparison has finished, and a ``current_balance_detection_completed`` websocket message is sent when it ends. Starting ``historical_balance_processing`` or ``cost_basis_reprocessing`` cancels a running current balance detection, since the detection must not read the balances that processing rewrites.
+
+        :reqjson optional[string] protocol: Restrict liquidity pool processing to one protocol, for example ``curve`` or ``balancer-v2``.
+        :reqjson optional[int] chain_id: Numeric EVM chain ID of a user-marked pool. Supply with ``pool_address``.
+        :reqjson optional[string] pool_address: Contract address of a user-marked pool. This pair selects the pool even if a protocol is supplied.
+
+      With the accounting update enabled, posting ``{"task": "liquidity_pool_profit_processing"}``
+      schedules all known protocols and user-marked pools. For one protocol, post
+      ``{"task": "liquidity_pool_profit_processing", "protocol": "curve"}``.
+      A true result means the task was scheduled. An incomplete pool selector, an active history
+      fetch or another running LP task returns false. A scoped run leaves a pending full run due.
 
       **Example Response:**
 
@@ -2554,7 +2566,7 @@ Trigger an async task
         :statuscode 200: Task started successfully
         :statuscode 401: User is not logged in
         :statuscode 403: Task is not available for the current premium tier
-        :statuscode 404: ``cost_basis_reprocessing`` or ``current_balance_detection`` was requested but the accounting update is disabled
+        :statuscode 404: ``liquidity_pool_profit_processing``, ``cost_basis_reprocessing`` or ``current_balance_detection`` was requested but the accounting update is disabled
         :statuscode 409: ``current_balance_detection`` could not start, because historical balance processing has not completed yet or history work, processing or another detection is running, or it was cancelled before finishing, for example by a historical balance processing run
         :statuscode 500: Internal Rotki error. For ``current_balance_detection`` also returned when the detection failed
 
@@ -15820,6 +15832,51 @@ Dealing with skipped external events
   :statuscode 500: Internal rotki error
 
 
+Liquidity pools
+===============
+
+With the accounting update enabled, mark contracts that represent liquidity pools on a
+specific chain. The processor reads the full deposit history, including previous years.
+Partial exits consume a proportional share of the remaining entry value and token quantities.
+
+Hybrid mode compares quantities when the entry and exit contain the same nonempty set of
+non-rebasing assets. For multiple assets, divide each withdrawn quantity by its attributable
+deposit. The smallest ratio must be at least 95% of the largest. Otherwise hybrid uses value,
+including for single-sided exits from multi-asset deposits. Missing prices prevent a value
+calculation. Shares without a known deposit contribute no profit or loss.
+
+Generated rewards and losses carry ``extra_data.lp_profit`` with the selected method,
+resolved mode, pool, operation and exit event ID. In token mode, ``unmatched_assets`` records
+signed amounts outside the comparison (positive for withdrawals and negative for deposits).
+These events measure performance and have no wallet balance effect. Reruns preserve customized
+events. Virtual Curve gauge deposits and withdrawals remain separate.
+
+.. http:get:: /api/(version)/accounting/liquidity_pools
+
+   List user-marked pools.
+
+   :query int chain_id: Optional numeric EVM chain ID.
+   :resjson array result: Pools with ``chain_id``, checksummed ``address``, nullable ``label`` and ``created_at`` in Unix seconds.
+
+.. http:put:: /api/(version)/accounting/liquidity_pools
+
+   Mark a pool and return the created record.
+
+   :reqjson int chain_id: Numeric EVM chain ID.
+   :reqjson string address: Pool contract address.
+   :reqjson optional[string] label: Display name.
+   :statuscode 409: The pool is already marked on this chain.
+
+.. http:delete:: /api/(version)/accounting/liquidity_pools
+
+   Remove a pool from the user's list.
+
+   :reqjson int chain_id: Numeric EVM chain ID.
+   :reqjson string address: Pool contract address.
+   :resjson bool result: True on success.
+   :statuscode 404: The pool was not found on this chain.
+
+
 Managing custom accounting rules
 ========================================
 
@@ -15920,7 +15977,7 @@ Managing custom accounting rules
   :reqjsonarr string event_type: The event type that the rule targets.
   :reqjsonarr string event_subtype: The event subtype that the rule targets.
   :reqjsonarr optional[string] counterparty: The counterparty that the rule targets.
-  :reqjsonarr accounting_treatment: Special rule to handle pairs of events. Can be ``swap`` or ``swap with fee``
+  :reqjsonarr accounting_treatment: Special handling for related events. Use ``liquidity_pool`` for a pool join or exit, ``swap`` for a swap or ``basis_transfer`` for a basis transfer. Responses serialize ``liquidity_pool`` as ``liquidity pool``.
   :reqjsonarr optional[list[int]] event_ids: The identifiers (integer IDs) for a specified group of events. Only required when the rule should apply to certain events.
 
   **Example Response**:

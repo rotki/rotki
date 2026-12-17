@@ -1,0 +1,571 @@
+"""Measure LP performance independently of wallet movements and taxable lot treatment."""
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Final
+
+from eth_utils import to_checksum_address
+
+from rotkehlchen.api.websockets.typedefs import UserMessageEntry
+from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.types import AssetFlag
+from rotkehlchen.chain.decoding.constants import CPT_GAS
+from rotkehlchen.chain.ethereum.modules.oneinch.liquidity.constants import CPT_ONEINCH_LIQUIDITY
+from rotkehlchen.chain.ethereum.modules.sushiswap.constants import CPT_SUSHISWAP
+from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
+from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_VERSION_MAPPING
+from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
+from rotkehlchen.chain.evm.decoding.hop.constants import CPT_HOP
+from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V1
+from rotkehlchen.chain.evm.protocol_constants import LP_TOKEN_AS_POOL_PROTOCOLS
+from rotkehlchen.concurrency import checkpoint
+from rotkehlchen.constants.misc import ONE, ZERO
+from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
+from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
+    LP_PROFIT_EXTRA_DATA_KEY,
+    LP_PROFIT_STALE_FLAG,
+    HistoryMappingState,
+)
+from rotkehlchen.db.filtering import DBMultiStringFilter, DBNestedFilter, EvmEventFilterQuery
+from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.liquidity_pools import DBLiquidityPools
+from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
+from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.events.structures.evm_event import LP_OPERATION_EXTRA_DATA_KEY, EvmEvent
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.locations.chains import location_to_chain_id
+from rotkehlchen.types import LiquidityPoolProfitCalculationMethod
+from rotkehlchen.user_messages import LocalDbProblem
+from rotkehlchen.utils.misc import ts_ms_to_sec
+
+if TYPE_CHECKING:
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.db.settings import DBSettings
+    from rotkehlchen.history.price import PriceHistorian
+    from rotkehlchen.types import ChainID, ChecksumEvmAddress
+    from rotkehlchen.user_messages import MessagesAggregator
+
+LP_PROFIT_TASK_ID: Final = 'liquidity_pool_profit_processing'
+_PROCESSED: Final = 'lp_profit_processed_revision'
+_PROTOCOLS: Final = {
+    *BALANCER_VERSION_MAPPING, *LP_TOKEN_AS_POOL_PROTOCOLS, CPT_CURVE, CPT_UNISWAP_V1,
+    CPT_SUSHISWAP, CPT_ONEINCH_LIQUIDITY, CPT_ACROSS, CPT_HOP,
+}
+_WRAPPED: Final = {
+    (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED): ('join', False),
+    (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED): ('join', True),
+    (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED): ('exit', True),
+    (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED): ('exit', False),
+}
+_PLAIN: Final = {
+    (HistoryEventType.DEPOSIT, HistoryEventSubType.NONE): True,
+    (HistoryEventType.WITHDRAWAL, HistoryEventSubType.NONE): False,
+    (HistoryEventType.SPEND, HistoryEventSubType.NONE): True,
+    (HistoryEventType.RECEIVE, HistoryEventSubType.NONE): False,
+    (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_ASSET): True,
+    (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REMOVE_ASSET): False,
+}
+
+
+@dataclass(slots=True)
+class LPProfitGap:
+    group_identifier: str
+    reason: str
+    operation_id: str
+    unmatched_shares: FVal = ZERO
+
+
+@dataclass(slots=True)
+class LPProfitProcessingResult:
+    generated_events: list[EvmEvent] = field(default_factory=list)
+    gaps: list[LPProfitGap] = field(default_factory=list)
+    unmatched_exposures: dict[int, dict[str, FVal]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _Position:
+    total_shares: FVal = ZERO
+    total_entry_value: FVal = ZERO
+    deposited_tokens: dict[str, FVal] = field(default_factory=dict)
+    has_missing_entry_prices: bool = False
+    has_unmatched_shares: bool = False
+
+
+@dataclass(slots=True)
+class _Operation:
+    protocol: str
+    pool_id: str
+    operation_id: str
+    kind: str
+    shares: list[EvmEvent] = field(default_factory=list)
+    tokens: list[EvmEvent] = field(default_factory=list)
+    ignored: bool = False
+
+
+def is_token_mode_comparable(
+        attributable_deposited: dict[str, FVal],
+        withdrawn_by_asset: dict[str, FVal],
+        rebasing_assets: frozenset[str] | None = None,
+) -> bool:
+    """Require identical nonempty, non-rebasing assets with positive quantities.
+
+    All pairs of redemption ratios must differ by at most 5% of the larger ratio.
+    Comparing the two extremes suffices and is independent of token denominations.
+    """
+    if not attributable_deposited or attributable_deposited.keys() != withdrawn_by_asset.keys():
+        return False
+
+    if rebasing_assets is None:
+        rebasing_assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+    if not rebasing_assets.isdisjoint(attributable_deposited):
+        return False
+
+    ratios = []
+    for asset, amount in attributable_deposited.items():
+        if amount <= ZERO or withdrawn_by_asset[asset] <= ZERO:
+            return False
+        ratios.append(withdrawn_by_asset[asset] / amount)
+
+    return min(ratios) >= max(ratios) * FVal('0.95')
+
+
+def _operations(
+        events: list[EvmEvent],
+        pools: dict[tuple[int, str], str],
+        ignored_assets: set[str],
+        protocol: str | None,
+        result: LPProfitProcessingResult,
+) -> list[_Operation]:
+    """Only infer an untagged wrapped operation if there is a unique share token."""
+    groups: dict[tuple, _Operation] = {}
+    for event in events:
+        extra = event.extra_data or {}
+        if LP_PROFIT_EXTRA_DATA_KEY in extra or event.counterparty == CPT_GAS:
+            continue
+
+        pair = event.event_type, event.event_subtype
+        metadata = extra.get(LP_OPERATION_EXTRA_DATA_KEY)
+        if metadata is not None and not isinstance(metadata, dict):
+            continue
+        data = metadata or {}
+        if pair in _WRAPPED and (metadata is not None or event.counterparty in _PROTOCOLS):
+            if (key := event.counterparty) is None:
+                continue
+            kind, share = _WRAPPED[pair]
+            pool = data.get('pool_id') or data.get('lp_token') or data.get('pool_address', '')
+        elif pools:
+            chain = location_to_chain_id(event.location)
+            asset = event.asset.identifier
+            address = pools.get((chain, asset)) or pools.get((chain, event.address or ''))
+            if address is None:
+                continue
+            key = f'user_pool:{chain}:{address}'
+            pool = f'eip155:{chain}/erc20:{address}'
+            if pair in _WRAPPED:
+                kind, share = _WRAPPED[pair]
+            elif pair in _PLAIN:
+                share = asset == pool
+                kind = 'join' if _PLAIN[pair] != share else 'exit'
+            else:
+                continue
+        else:
+            continue
+
+        if protocol is not None and key != protocol:
+            continue
+
+        operation_id = data.get('operation_id', kind)
+        if not isinstance(pool, str) or not isinstance(operation_id, str):
+            continue
+
+        group = (
+            event.location, event.group_identifier, event.location_label, key, pool,
+            operation_id, kind,
+        )
+        if (op := groups.get(group)) is None:
+            groups[group] = op = _Operation(key, pool, operation_id, kind)
+        (op.shares if share else op.tokens).append(event)
+        if (
+            event.asset.identifier in ignored_assets or event.amount <= ZERO or
+            data.get('operation_type', kind) != kind or
+            (share and data.get('lp_token', event.asset.identifier) != event.asset.identifier)
+        ):
+            op.ignored = True
+
+    operations = []
+    pool_ids: dict[tuple, set[str]] = defaultdict(set)
+    for op in groups.values():
+        if (
+            not op.tokens or len({leg.asset.identifier for leg in op.shares}) != 1 or
+            op.ignored
+        ):
+            result.gaps.append(LPProfitGap(
+                (op.shares or op.tokens)[0].group_identifier,
+                'incomplete_operation',
+                op.operation_id,
+            ))
+            continue
+        share_event = op.shares[0]
+        if op.pool_id and op.pool_id != share_event.asset.identifier:
+            pool_ids[share_event.location, op.protocol, share_event.asset.identifier].add(
+                op.pool_id,
+            )
+        operations.append(op)
+
+    # Old decodes only identify the share token. Use an explicit pool ID across the
+    # whole history when that mapping is unambiguous, never a shared vault address.
+    for op in operations:
+        share_event = op.shares[0]
+        token = share_event.asset.identifier
+        if not op.pool_id or op.pool_id == token:
+            ids = pool_ids.get((share_event.location, op.protocol, token))
+            op.pool_id = next(iter(ids)) if ids and len(ids) == 1 else token
+
+    return sorted(operations, key=lambda op: (
+        op.shares[0].timestamp, op.shares[0].group_identifier, op.shares[0].sequence_index,
+    ))
+
+
+def _value(
+        historian: PriceHistorian,
+        currency: Asset,
+        amounts: dict[str, FVal],
+        event: EvmEvent,
+) -> FVal | None:
+    total = ZERO
+    for asset, amount in amounts.items():
+        try:
+            price = ONE if asset == currency.identifier else historian.query_historical_price(
+                from_asset=Asset(asset),
+                to_asset=currency,
+                timestamp=ts_ms_to_sec(event.timestamp),
+            )
+        except (NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset, RemoteError):
+            return None
+
+        if price is None or price <= ZERO:
+            return None
+        total += amount * price
+    return total
+
+
+def _process_operation(
+        op: _Operation,
+        position: _Position,
+        historian: PriceHistorian,
+        settings: DBSettings,
+        rebasing: frozenset[str],
+        result: LPProfitProcessingResult,
+) -> None:
+    event = op.shares[0]
+    assert event.identifier is not None
+    shares = sum((leg.amount for leg in op.shares), ZERO)
+    amounts: dict[str, FVal] = defaultdict(lambda: ZERO)
+    for leg in op.tokens:
+        amounts[leg.asset.identifier] += leg.amount
+
+    currency = settings.main_currency
+    if op.kind == 'join':
+        position.total_shares += shares
+        for asset, amount in amounts.items():
+            position.deposited_tokens[asset] = position.deposited_tokens.get(asset, ZERO) + amount
+        if (value := _value(historian, currency, amounts, event)) is None:
+            position.has_missing_entry_prices = True
+        else:
+            position.total_entry_value += value
+        return
+
+    if shares > position.total_shares:
+        position.has_unmatched_shares = True
+        result.gaps.append(LPProfitGap(
+            event.group_identifier, 'unmatched_shares', op.operation_id,
+            shares - position.total_shares,
+        ))
+        if position.total_shares <= ZERO:
+            return
+        amounts = {a: q * position.total_shares / shares for a, q in amounts.items()}
+
+    fraction = min(shares / position.total_shares, ONE)
+    entry = position.total_entry_value * fraction
+    deposited = {a: q * fraction for a, q in position.deposited_tokens.items()}
+    missing = position.has_missing_entry_prices
+    position.total_shares -= min(shares, position.total_shares)
+    position.total_entry_value -= entry
+    for asset, amount in deposited.items():
+        position.deposited_tokens[asset] -= amount
+    if position.total_shares == ZERO:
+        position.deposited_tokens.clear()
+        position.has_missing_entry_prices = position.has_unmatched_shares = False
+
+    method = settings.lp_profit_calculation_method
+    token_mode = method == LiquidityPoolProfitCalculationMethod.TOKEN or (
+        method == LiquidityPoolProfitCalculationMethod.HYBRID and
+        is_token_mode_comparable(deposited, amounts, rebasing)
+    )
+    unmatched = {}
+    if token_mode:
+        matched = (deposited.keys() & amounts.keys()) - rebasing
+        deltas = {asset: amounts[asset] - deposited[asset] for asset in sorted(matched)}
+        unmatched = {
+            asset: amounts.get(asset, ZERO) - deposited.get(asset, ZERO)
+            for asset in sorted((deposited.keys() | amounts.keys()) - matched)
+        }
+        if unmatched:
+            result.unmatched_exposures[event.identifier] = unmatched
+    else:
+        if missing or (value := _value(historian, currency, amounts, event)) is None:
+            result.gaps.append(LPProfitGap(
+                event.group_identifier, 'missing_price', op.operation_id,
+            ))
+            return
+        deltas = {currency.identifier: value - entry}
+
+    for asset, delta in deltas.items():
+        if abs(delta) <= settings.negative_balance_dust_threshold:
+            continue
+        profit = delta > ZERO
+        result.generated_events.append(EvmEvent(
+            tx_ref=event.tx_ref,
+            group_identifier=event.group_identifier,
+            sequence_index=0,  # assigned under the writer lock
+            location=event.location,
+            location_label=event.location_label,
+            timestamp=event.timestamp,
+            event_type=HistoryEventType.RECEIVE if profit else HistoryEventType.LOSS,
+            event_subtype=(
+                HistoryEventSubType.REWARD if profit else
+                HistoryEventSubType.LIQUIDITY_PROVISION_LOSS
+            ),
+            asset=Asset(asset),
+            amount=abs(delta),
+            counterparty=op.protocol,
+            address=event.address,
+            notes=f'Liquidity pool {"profit" if profit else "loss"} in {op.protocol}',
+            extra_data={LP_PROFIT_EXTRA_DATA_KEY: {
+                'task_id': LP_PROFIT_TASK_ID,
+                'protocol': op.protocol,
+                'pool_id': op.pool_id,
+                'operation_id': op.operation_id,
+                'exit_event_id': event.identifier,
+                'method': method.serialize(),
+                'resolved_mode': 'token' if token_mode else 'value',
+                'unmatched_assets': {a: str(q) for a, q in unmatched.items()},
+            }},
+        ))
+
+
+def _revision(cursor: DBCursor) -> tuple[str, str | None]:
+    """History writes advance the balance marker, which a completed balance pass clears."""
+    values = dict(cursor.execute(
+        'SELECT name, value FROM key_value_cache WHERE name IN (?, ?, ?, ?)',
+        (LP_PROFIT_STALE_FLAG, DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,
+         DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS.value, _PROCESSED),
+    ))
+    revision = ':'.join(str(values.get(name, 0)) for name in (
+        LP_PROFIT_STALE_FLAG, DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,
+        DBCacheStatic.LAST_HISTORICAL_BALANCE_PROCESSING_TS.value,
+    ))
+    currency = cursor.execute("SELECT value FROM settings WHERE name='main_currency'").fetchone()
+    return f'{revision}:{currency[0] if currency else ""}', values.get(_PROCESSED)
+
+
+def lp_profit_processing_due(cursor: DBCursor) -> bool:
+    revision, processed = _revision(cursor)
+    return revision != processed
+
+
+def _replace_adjustments(
+        cursor: DBCursor,
+        history: DBHistoryEvents,
+        result: LPProfitProcessingResult,
+        protocol: str | None,
+) -> None:
+    """Diff by exit and asset. Preserve unchanged IDs even when another exit changes."""
+    existing = history.get_history_events_internal(
+        cursor=cursor,
+        filter_query=EvmEventFilterQuery.make(
+            state_markers=[HistoryMappingState.LP_PROFIT_ADJUSTMENT],
+        ),
+    )
+    states = history.get_event_mapping_states(
+        cursor=cursor, location=None,
+        entry_identifiers=[e.identifier for e in existing if e.identifier is not None],
+    )
+    protected: dict[int, list[tuple[str, str | None]]] = defaultdict(list)
+    obsolete = {}
+    by_exit = {}
+    for event in existing:
+        data = (event.extra_data or {}).get(LP_PROFIT_EXTRA_DATA_KEY)
+        if not isinstance(data, dict) or (
+            protocol is not None and data.get('protocol') != protocol
+        ):
+            continue
+        assert event.identifier is not None
+        if not isinstance(exit_id := data.get('exit_event_id'), int):
+            continue
+        if HistoryMappingState.CUSTOMIZED in states[event.identifier]:
+            protected[exit_id].append((event.asset.identifier, data.get('resolved_mode')))
+        else:
+            obsolete[event.identifier] = event
+            by_exit[exit_id, event.asset.identifier] = event
+
+    additions = []
+    kept = []
+    for event in result.generated_events:
+        assert event.extra_data is not None
+        data = event.extra_data[LP_PROFIT_EXTRA_DATA_KEY]
+        exit_id = data['exit_event_id']
+        # A customized token leg supersedes that asset only. A different mode would
+        # count the same exit again, so in that case preserve the override alone.
+        if any(
+            asset == event.asset.identifier or mode != data['resolved_mode']
+            for asset, mode in protected.get(exit_id, ())
+        ):
+            continue
+        kept.append(event)
+        if (old := by_exit.get((exit_id, event.asset.identifier))) is not None:
+            assert old.identifier is not None
+            event.identifier, event.sequence_index = old.identifier, old.sequence_index
+            if old == event:
+                del obsolete[old.identifier]
+                continue
+            event.identifier = None
+        additions.append(event)
+    result.generated_events = kept
+
+    if not additions and not obsolete:
+        return
+
+    if obsolete:
+        # The generic DELETE trigger invalidates wallets too. Restore their exact prior
+        # markers in this same transaction since LP adjustments have no bucket effects.
+        keys = (
+            DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+            DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value,
+        )
+        markers = list(cursor.execute(
+            'SELECT name, value FROM key_value_cache WHERE name IN (?, ?)', keys,
+        ))
+        cursor.executemany('DELETE FROM history_events WHERE identifier=?', [
+            (identifier,) for identifier in obsolete
+        ])
+        cursor.execute('DELETE FROM key_value_cache WHERE name IN (?, ?)', keys)
+        cursor.executemany('INSERT INTO key_value_cache(name, value) VALUES (?, ?)', markers)
+
+    last_index = {}
+    for event in additions:
+        group = event.group_identifier
+        if group not in last_index:
+            max_idx = cursor.execute(
+                'SELECT MAX(sequence_index) FROM history_events WHERE group_identifier=?',
+                (group,),
+            ).fetchone()[0]
+            last_index[group] = -1 if max_idx is None else max_idx
+        last_index[group] += 1
+        event.sequence_index = last_index[group]
+        event.identifier = history.add_history_event(
+            write_cursor=cursor,
+            event=event,
+            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.LP_PROFIT_ADJUSTMENT},
+            skip_tracking=True,
+        )
+        if event.identifier is None:
+            raise RuntimeError(f'Failed to insert LP adjustment for {group}')
+
+    mark_stale_from_ts(
+        write_cursor=cursor,
+        from_ts=min(event.timestamp for event in (*additions, *obsolete.values())),
+        include_balances=False,
+    )
+
+
+def process_liquidity_pool_profits(
+        database: DBHandler,
+        price_historian: PriceHistorian,
+        *,
+        protocol: str | None = None,
+        chain_id: ChainID | None = None,
+        pool_address: ChecksumEvmAddress | None = None,
+        msg_aggregator: MessagesAggregator | None = None,
+) -> LPProfitProcessingResult:
+    """Replay all years for the requested scope. Never hold a DB lock during pricing."""
+    if (chain_id is None) != (pool_address is None):
+        raise ValueError('A user pool requires both a chain ID and a pool address')
+    if chain_id is not None and pool_address is not None:
+        pool_address = to_checksum_address(pool_address)
+        protocol = f'user_pool:{chain_id.value}:{pool_address}'
+
+    result = LPProfitProcessingResult()
+    history = DBHistoryEvents(database)
+    with database.conn.read_ctx() as cursor:
+        revision, _ = _revision(cursor)
+        settings = database.get_settings(cursor)
+        ignored_assets = database.get_ignored_asset_ids(cursor)
+        pools: dict[tuple[int, str], str] = {}
+        for pool in DBLiquidityPools(database).get_pools(cursor=cursor, chain_id=chain_id):
+            if protocol is None or protocol == f'user_pool:{pool.chain_id.value}:{pool.address}':
+                pools[pool.chain_id.value, pool.address] = pool.address
+                token = f'eip155:{pool.chain_id.value}/erc20:{pool.address}'
+                pools[pool.chain_id.value, token] = pool.address
+
+        query = EvmEventFilterQuery.make(
+            type_and_subtype_combinations=_WRAPPED.keys(),
+            exclude_ignored_actions=True,
+            counterparties=[protocol] if protocol is not None and not pools else None,
+        )
+        events = history.get_history_events_internal(cursor=cursor, filter_query=query)
+        if pools:
+            plain = EvmEventFilterQuery.make(
+                type_and_subtype_combinations=_PLAIN.keys(),
+                exclude_ignored_actions=True,
+            )
+            plain.filters.append(DBNestedFilter(and_op=False, filters=[
+                DBMultiStringFilter(
+                    and_op=True, column='address', values=list(set(pools.values())),
+                ),
+                DBMultiStringFilter(
+                    and_op=True, column='asset',
+                    values=[key for _, key in pools if key.startswith('eip155:')],
+                ),
+            ]))
+            events.extend(history.get_history_events_internal(cursor=cursor, filter_query=plain))
+
+    rebasing = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
+    positions: dict[tuple, _Position] = defaultdict(_Position)
+    for op in _operations(events, pools, ignored_assets, protocol, result):
+        checkpoint()
+        share = op.shares[0]
+        if share.asset.identifier in rebasing:
+            result.gaps.append(LPProfitGap(
+                share.group_identifier, 'rebasing_shares', op.operation_id,
+            ))
+            continue
+        position = positions[
+            share.location, share.location_label, op.protocol, op.pool_id, share.asset.identifier,
+        ]
+        _process_operation(op, position, price_historian, settings, rebasing, result)
+
+    with database.conn.write_ctx() as cursor:
+        current, processed = _revision(cursor)
+        if current != revision:
+            result.gaps.append(LPProfitGap('', 'concurrent_invalidation', ''))
+            result.generated_events.clear()
+            return result
+        _replace_adjustments(cursor, history, result, protocol)
+        if protocol is None and processed != revision:
+            cursor.execute(
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
+                (_PROCESSED, revision),
+            )
+
+    if msg_aggregator is not None and (result.gaps or result.unmatched_exposures):
+        msg_aggregator.add_warning(
+            f'Liquidity pool processing found {len(result.gaps)} gaps and '
+            f'{len(result.unmatched_exposures)} exits with unmatched assets. '
+            'Check deposit history, token prices and pool weights.',
+            classification=LocalDbProblem(entry=UserMessageEntry.HISTORY_EVENT),
+        )
+    return result
