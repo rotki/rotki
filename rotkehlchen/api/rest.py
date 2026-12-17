@@ -325,7 +325,7 @@ from rotkehlchen.types import (
     TimestampMS,
     UserNote,
 )
-from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now
+from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.version_check import get_current_version
 
 if TYPE_CHECKING:
@@ -4663,18 +4663,20 @@ class RestAPI:
         """Query historical balances for all assets at a given timestamp
         by processing historical events
         """
-        processing_required, balances = HistoricalBalancesManager(
-            self.rotkehlchen.data.db,
-        ).get_balances(filter_query=filter_query, group_by_account=group_by_account)
-
-        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
-            stale = self.rotkehlchen.data.db.get_static_cache(
+        db = self.rotkehlchen.data.db
+        with db.conn.read_snapshot_ctx() as cursor:
+            stale_from = db.get_static_cache(
                 cursor=cursor,
                 name=DBCacheStatic.STALE_BALANCES_FROM_TS,
-            ) is not None
+            )
+            processing_required, balances = HistoricalBalancesManager(db).get_balances(
+                filter_query=filter_query,
+                group_by_account=group_by_account,
+            )
+        stale = stale_from is not None and int(stale_from) <= ts_sec_to_ms(filter_query.to_ts)
         result: dict[str, Any] = {'processing_required': processing_required, 'stale': stale}
         if balances is None:
-            if group_by_account is True and processing_required is False:
+            if group_by_account is True and processing_required is False and stale is False:
                 return FailResult(
                     'No historical data found',
                     HTTPStatus.NOT_FOUND,
