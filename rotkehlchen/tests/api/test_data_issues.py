@@ -1,3 +1,4 @@
+from functools import partial
 from http import HTTPStatus
 from itertools import count
 from typing import TYPE_CHECKING
@@ -1352,6 +1353,60 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
             contained_in_msg=expected_msg,
             status_code=HTTPStatus.BAD_REQUEST,
         )
+
+
+def _reject_retry_after_issue_change(
+        server: APIServer,
+        event_id: int,
+        delete_event: bool,
+        *,
+        issue_id: int,
+        **_kwargs: object,
+) -> bool:
+    database = server.rest_api.rotkehlchen.data.db
+    if delete_event:
+        with database.user_write() as cursor:
+            cursor.execute('DELETE FROM history_events WHERE identifier=?', (event_id,))
+    else:
+        DataIssuesManager(database).dismiss(issue_id)
+    return False
+
+
+@pytest.mark.parametrize('delete_event', [True, False], ids=['deleted', 'dismissed'])
+def test_retry_rejected_after_issue_change(
+        rotkehlchen_api_server: APIServer,
+        delete_event: bool,
+) -> None:
+    """A rejected retry must respect a deletion or dismissal during scheduling."""
+    server = rotkehlchen_api_server
+    event_id = _add_history_event(server)
+    issue_id = _write_issue(server, event_identifier=event_id, kind=IssueKind.REBASING_TOKEN)
+    with patch.object(
+        server.rest_api.rotkehlchen.task_manager,
+        'retry_data_issue_auto_remediation',
+        side_effect=partial(_reject_retry_after_issue_change, server, event_id, delete_event),
+    ):
+        response = requests.post(api_url_for(
+            server,
+            'dataissueretryautoremediationresource',
+            issue_id=issue_id,
+        ))
+
+    if delete_event:
+        assert_error_response(
+            response=response,
+            contained_in_msg=f'Data issue with id {issue_id} not found',
+            status_code=HTTPStatus.NOT_FOUND,
+        )
+    else:
+        assert_error_response(
+            response=response,
+            contained_in_msg=f'Data issue {issue_id} is dismissed',
+            status_code=HTTPStatus.CONFLICT,
+        )
+        issue = DataIssuesManager(server.rest_api.rotkehlchen.data.db).get_issue(issue_id)
+        assert issue.state == IssueState.DISMISSED
+        assert issue.auto_remediation_attempts == []
 
 
 def test_deleted_issue_id_is_never_reused_and_api_returns_404(

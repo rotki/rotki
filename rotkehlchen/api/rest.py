@@ -4331,6 +4331,25 @@ class RestAPI:
         issues_manager = DataIssuesManager(self.rotkehlchen.data.db)
         try:
             issue, should_schedule = issues_manager.retry_auto_remediation(issue_id)
+            if should_schedule and task_manager.retry_data_issue_auto_remediation(
+                issue_id=issue.id,
+                from_ts=TimestampMS(issue.ts_start),
+                kind=issue.kind,
+            ) is False:
+                issues_manager.update_state(
+                    issue_id=issue.id,
+                    state=IssueState.UNRESOLVED,
+                    expected_state=IssueState.AUTO_REMEDIATING,
+                    attempt=make_auto_remediation_attempt(
+                        success=False,
+                        reason='processing_already_running',
+                    ),
+                )
+                return api_response(FailResult(
+                    'Historical balance processing is already running',
+                    HTTPStatus.CONFLICT,
+                    FailureCause.CONFLICT,
+                ))
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
         except InputError as e:
@@ -4338,25 +4357,6 @@ class RestAPI:
                 str(e),
                 HTTPStatus.CONFLICT,
                 FailureCause.INVALID_INPUT,
-            ))
-
-        if should_schedule and task_manager.retry_data_issue_auto_remediation(
-            issue_id=issue.id,
-            from_ts=TimestampMS(issue.ts_start),
-            kind=issue.kind,
-        ) is False:
-            issues_manager.update_state(
-                issue_id=issue.id,
-                state=IssueState.UNRESOLVED,
-                attempt=make_auto_remediation_attempt(
-                    success=False,
-                    reason='processing_already_running',
-                ),
-            )
-            return api_response(FailResult(
-                'Historical balance processing is already running',
-                HTTPStatus.CONFLICT,
-                FailureCause.CONFLICT,
             ))
 
         return api_response(OkResult(self._serialize_data_issue(issue)))
