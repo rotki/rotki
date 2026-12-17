@@ -1201,24 +1201,27 @@ def test_deposit_withdrawal_direction(database: DBHandler) -> None:
     """Test that when there are multiple close matches due to the accounting direction being
     neutral that we narrow the match with deposits as OUT events and withdrawals as IN events.
     """
-    for movement_type, expected_match in (
-        (HistoryEventSubType.SPEND, 2),  # OUT from exchange matches with the Withdrawal (id 2)
-        (HistoryEventSubType.RECEIVE, 3),  # IN to exchange matches with the Deposit (id 3)
+    events_db = DBHistoryEvents(database)
+    for movement_type in (
+        HistoryEventSubType.SPEND,  # OUT from exchange matches with the Withdrawal
+        HistoryEventSubType.RECEIVE,  # IN to exchange matches with the Deposit
     ):
         with database.conn.write_ctx() as write_cursor:
-            DBHistoryEvents(database).add_history_events(
+            movement_id = events_db.add_history_event(
                 write_cursor=write_cursor,
-                history=[(movement_event := AssetMovement(
-                    identifier=(movement_id := 1),
+                event=(movement_event := AssetMovement(
                     location=LOCATION_KRAKEN,
-                    event_subtype=movement_type,  # type: ignore[arg-type]  # will only be spend or receive
+                    event_subtype=movement_type,
                     timestamp=TimestampMS(1520000000000),
                     asset=A_USDC,
                     amount=FVal('25'),
                     unique_id='xyz',
                     location_label='Kraken 1',
-                )), EvmEvent(
-                    identifier=2,
+                )),
+            )
+            withdrawal_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
                     tx_ref=make_evm_tx_hash(),
                     sequence_index=0,
                     timestamp=movement_event.timestamp,
@@ -1227,8 +1230,11 @@ def test_deposit_withdrawal_direction(database: DBHandler) -> None:
                     event_subtype=HistoryEventSubType.REMOVE_ASSET,
                     asset=movement_event.asset,
                     amount=movement_event.amount,
-                ), EvmEvent(
-                    identifier=3,
+                ),
+            )
+            deposit_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
                     tx_ref=make_evm_tx_hash(),
                     sequence_index=0,
                     timestamp=movement_event.timestamp,
@@ -1237,10 +1243,15 @@ def test_deposit_withdrawal_direction(database: DBHandler) -> None:
                     event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
                     asset=movement_event.asset,
                     amount=movement_event.amount,
-                )],
+                ),
             )
 
-        _match_and_check(database=database, expected_matches=[(movement_id, expected_match)])
+        expected_match_id = (
+            withdrawal_id if movement_type == HistoryEventSubType.SPEND else deposit_id
+        )
+        assert movement_id is not None
+        assert expected_match_id is not None
+        _match_and_check(database=database, expected_matches=[(movement_id, expected_match_id)])
         with database.conn.write_ctx() as write_cursor:
             write_cursor.execute('DELETE FROM history_events')
 

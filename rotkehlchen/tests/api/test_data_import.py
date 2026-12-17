@@ -678,7 +678,7 @@ def test_data_import_rotki_generic_trades(
         ), json=json_data,
     )
     assert assert_proper_sync_response_with_result(response) is True
-    assert_rotki_generic_trades_import_results(rotki, websocket_connection)
+    first_import_max_id = assert_rotki_generic_trades_import_results(rotki, websocket_connection)
     assert_all_events_have_csv_marker(rotki)
 
     # purge the existing entries to avoid duplicates
@@ -699,7 +699,11 @@ def test_data_import_rotki_generic_trades(
         ), json=json_data,
     )
     assert assert_proper_sync_response_with_result(response) is True
-    assert_rotki_generic_trades_import_results(rotki, websocket_connection)
+    assert_rotki_generic_trades_import_results(
+        rotki=rotki,
+        websocket_connection=websocket_connection,
+        identifier_offset=first_import_max_id,
+    )
     assert_all_events_have_csv_marker(rotki)
 
 
