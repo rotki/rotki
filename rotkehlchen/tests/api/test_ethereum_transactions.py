@@ -1523,10 +1523,6 @@ def test_repulling_transaction_with_internal_txs(rotkehlchen_api_server: APIServ
         tx_hash=tx_hash,
     )
 
-    # When querying the API endpoint, it returns historical events, which also include prices.
-    # However, when manually decoding the data, the prices are not retrieved.This means that
-    # if you want to compare the lists before and after you need to query prices for the events
-    # manually decoded
     filter_query = EvmEventFilterQuery.make(tx_hashes=[tx_hash])
     with database.conn.read_ctx() as cursor:
         events_before_redecoding = dbevents.get_history_events_internal(
@@ -1554,7 +1550,6 @@ def test_repulling_transaction_with_internal_txs(rotkehlchen_api_server: APIServ
     )
     assert_proper_response(response)
 
-    # query the redecoded eventss
     with database.conn.read_ctx() as cursor:
         events_after_redecoding = dbevents.get_history_events_internal(
             cursor=cursor,
@@ -1565,7 +1560,14 @@ def test_repulling_transaction_with_internal_txs(rotkehlchen_api_server: APIServ
             'SELECT fixed FROM evm_internal_tx_conflicts WHERE transaction_hash=? AND chain=?',
             (tx_hash, ChainID.ETHEREUM.serialize_for_db()),
         ).fetchone()[0] == 1
-    assert events_before_redecoding == events_after_redecoding
+
+    # Repulling replaces every row while preserving the decoded event contents.
+    assert len(events_before_redecoding) > 0
+    last_id = max(e.identifier for e in events_before_redecoding if e.identifier is not None)
+    for before, after in zip(events_before_redecoding, events_after_redecoding, strict=True):
+        assert after.identifier is not None and after.identifier > last_id
+        before.identifier = after.identifier
+        assert before == after
 
 
 @pytest.mark.parametrize('have_decoders', [True])
