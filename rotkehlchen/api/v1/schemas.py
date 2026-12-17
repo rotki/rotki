@@ -5059,6 +5059,11 @@ class DataIssuesFilterSchema(DBPaginationSchema):
     location_label = EmptyAsNoneStringField(load_default=None)
     asset = AssetField(expected_type=Asset, load_default=None)
     manual_only = fields.Boolean(load_default=False)
+    event_identifiers = DelimitedOrNormalList(
+        fields.Integer(validate=validate.Range(min=1)),
+        load_default=None,
+        validate=validate.Length(min=1, max=500),
+    )
 
     @validates_schema
     def validate_schema(
@@ -5123,6 +5128,7 @@ class DataIssuesFilterSchema(DBPaginationSchema):
                 location_label=data['location_label'],
                 asset=data['asset'],
                 manual_only=data['manual_only'],
+                event_identifiers=data['event_identifiers'],
             ),
             'pnl_report_filter': pnl_report_filter,
         }

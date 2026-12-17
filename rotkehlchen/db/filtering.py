@@ -2670,6 +2670,7 @@ class DataIssuesFilterQuery(DBFilterQuery):
             asset: Asset | None = None,
             manual_only: bool = False,
             issue_ids: Collection[int] | None = None,
+            event_identifiers: Collection[int] | None = None,
     ) -> Self:
         filter_query = cls.create(
             and_op=and_op,
@@ -2721,6 +2722,12 @@ class DataIssuesFilterQuery(DBFilterQuery):
                 and_op=True,
                 column='id',
                 values=tuple(sorted(set(issue_ids))),
+            ))
+        if event_identifiers is not None:
+            filters.append(DBJsonIntSetFilter(
+                and_op=True,
+                column='event_identifier',
+                values=tuple(sorted(set(event_identifiers))),
             ))
 
         filter_query.filters = filters

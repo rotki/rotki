@@ -16921,6 +16921,7 @@ Data Issues
     :query location_scope: Optional. How ``location`` matches. ``exact`` (default) matches only the given location. ``subtree`` also matches every location below it in the location tree, so ``{"location": "banks", "location_scope": "subtree"}`` matches every bank. The subtree of ``total`` is every location.
     :query location_label: Optional account/location label filter.
     :query asset: Optional asset identifier filter.
+    :query event_identifiers: Optional comma-separated query parameter (e.g. ``event_identifiers=1,2,3``) or JSON list of positive integer history event identifiers (1 to 500 entries) to restrict results to issues tied to those events. Bucket-scoped issues (``event_identifier`` is ``null``) are excluded when this filter is set.
     :query manual_only: Optional boolean (default ``false``). When ``true``, returns only ``resolved`` issues that were manually resolved (``payload.resolution.manual`` is ``true``), overriding any ``state`` filter.
     :query from_timestamp: Optional lower bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_end``, which is stored and returned in milliseconds).
     :query to_timestamp: Optional upper bound as a Unix timestamp in seconds for issue time range overlap (compared against ``ts_start``, which is stored and returned in milliseconds).
