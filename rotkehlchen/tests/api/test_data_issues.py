@@ -1139,6 +1139,35 @@ def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_ac
     )
 
 
+def _write_missing_cost_basis(
+        server: APIServer,
+        ts_ms: int,
+        covered: str = '0',
+        uncovered: str = '1',
+) -> tuple[int, int]:
+    event_id = _add_history_event(
+        server, group_identifier=(group_id := f'grp-{ts_ms}'), ts_start=ts_ms,
+    )
+    issue_id = DataIssuesManager(server.rest_api.rotkehlchen.data.db).write_issue(
+        kind=IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_ETHEREUM,
+        location_label='0x0000000000000000000000000000000000000001',
+        protocol=None,
+        asset='ETH',
+        payload={
+            'event_identifier': event_id,
+            'group_identifier': group_id,
+            'requested_amount': '1',
+            'covered_amount': covered,
+            'uncovered_amount': uncovered,
+            'fallback_basis': '0',
+        },
+        ts_start=ts_ms,
+        ts_end=ts_ms,
+    )
+    return event_id, issue_id
+
+
 def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServer) -> None:
     """`event_identifiers` batch-filters event-scoped issues (comma-delimited query string or JSON
     list), composes with `kind` and `state`, excludes bucket-scoped issues, and validates input."""
@@ -1146,46 +1175,26 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
     manager = DataIssuesManager(database)
     address = '0x0000000000000000000000000000000000000001'
 
-    def write_missing_cost_basis(
-            event_identifier: int,
-            ts_ms: int,
-            covered: str = '0',
-            uncovered: str = '1',
-    ) -> int:
-        return manager.write_issue(
-            kind=IssueKind.MISSING_COST_BASIS,
-            location=LOCATION_ETHEREUM,
-            location_label=address,
-            protocol=None,
-            asset='ETH',
-            payload={
-                'event_identifier': event_identifier,
-                'group_identifier': f'grp-{event_identifier}',
-                'requested_amount': '1',
-                'covered_amount': covered,
-                'uncovered_amount': uncovered,
-                'fallback_basis': '0',
-            },
-            ts_start=ts_ms,
-            ts_end=ts_ms,
-        )
-
-    open_total_id = write_missing_cost_basis(event_identifier=101, ts_ms=1_700_001_000_000)
-    open_partial_id = write_missing_cost_basis(
-        event_identifier=102,
+    total_event, open_total_id = _write_missing_cost_basis(
+        rotkehlchen_api_server, 1_700_001_000_000,
+    )
+    partial_event, open_partial_id = _write_missing_cost_basis(
+        rotkehlchen_api_server,
         ts_ms=1_700_002_000_000,
         covered='0.4',
         uncovered='0.6',
     )
-    # Different kind on event 102 to verify kind + event_identifiers composition
+    # A second kind on the same event checks that the two filters compose.
     other_kind_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=102,
+        event_identifier=partial_event,
         kind=IssueKind.NEGATIVE_BALANCE,
         ts_start=1_700_002_500_000,
     )
     # Resolved via confirm_zero_basis -> excluded under default open states
-    confirmed_zero_id = write_missing_cost_basis(event_identifier=103, ts_ms=1_700_003_000_000)
+    confirmed_zero_event, confirmed_zero_id = _write_missing_cost_basis(
+        rotkehlchen_api_server, 1_700_003_000_000,
+    )
     assert_proper_sync_response_with_result(requests.patch(
         api_url_for(
             rotkehlchen_api_server,
@@ -1195,14 +1204,18 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
         json={'note': 'confirmed zero', 'disposition': 'confirm_zero_basis'},
     ))
     # Dismissed -> excluded under default open states
-    dismissed_id = write_missing_cost_basis(event_identifier=104, ts_ms=1_700_004_000_000)
+    dismissed_event, dismissed_id = _write_missing_cost_basis(
+        rotkehlchen_api_server, 1_700_004_000_000,
+    )
     assert_proper_sync_response_with_result(requests.patch(api_url_for(
         rotkehlchen_api_server,
         'dataissuedismissresource',
         issue_id=dismissed_id,
     )))
     # Auto-resolved -> excluded under default open states
-    auto_resolved_id = write_missing_cost_basis(event_identifier=105, ts_ms=1_700_005_000_000)
+    auto_resolved_event, auto_resolved_id = _write_missing_cost_basis(
+        rotkehlchen_api_server, 1_700_005_000_000,
+    )
     manager.update_state(auto_resolved_id, IssueState.RESOLVED)
     # Bucket-scoped issue (event_identifier IS NULL) -> excluded whenever event_identifiers is set
     bucket_issue_id = manager.write_issue(
@@ -1223,6 +1236,9 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
     )
     url = api_url_for(rotkehlchen_api_server, 'dataissuesresource')
 
+    all_event_ids = ','.join(map(str, (
+        total_event, partial_event, confirmed_zero_event, dismissed_event, auto_resolved_event,
+    )))
     # Control: unfiltered open query includes the bucket-scoped issue
     unfiltered = assert_proper_sync_response_with_result(requests.get(url))
     assert bucket_issue_id in {entry['id'] for entry in unfiltered['entries']}
@@ -1230,16 +1246,16 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
     # Single event_identifier via query string
     single = assert_proper_sync_response_with_result(requests.get(
         url,
-        params={'event_identifiers': '101'},
+        params={'event_identifiers': str(total_event)},
     ))
     assert single['entries_found'] == 1
     assert [entry['id'] for entry in single['entries']] == [open_total_id]
-    assert single['entries'][0]['event_identifier'] == 101
+    assert single['entries'][0]['event_identifier'] == total_event
 
     # Multiple event_identifiers via comma-delimited query string (excludes bucket-scoped issue)
     comma = assert_proper_sync_response_with_result(requests.get(
         url,
-        params={'event_identifiers': '101,102'},
+        params={'event_identifiers': f'{total_event},{partial_event}'},
     ))
     assert comma['entries_found'] == 3
     assert [entry['id'] for entry in comma['entries']] == [
@@ -1252,7 +1268,7 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
     # Multiple event_identifiers via JSON list (deduplicates repeated IDs)
     json_list = assert_proper_sync_response_with_result(requests.get(
         url,
-        json={'event_identifiers': [101, 102, 101]},
+        json={'event_identifiers': [total_event, partial_event, total_event]},
     ))
     assert json_list['entries_found'] == 3
     assert [entry['id'] for entry in json_list['entries']] == [
@@ -1267,7 +1283,7 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
         url,
         params={
             'kind': IssueKind.MISSING_COST_BASIS.value,
-            'event_identifiers': '101,102,103,104,105',
+            'event_identifiers': all_event_ids,
         },
     ))
     assert open_mcb['entries_found'] == 2
@@ -1279,7 +1295,7 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
         params={
             'kind': IssueKind.MISSING_COST_BASIS.value,
             'state': IssueState.RESOLVED.value,
-            'event_identifiers': '101,102,103,104,105',
+            'event_identifiers': all_event_ids,
         },
     ))
     assert resolved_mcb['entries_found'] == 2
@@ -1294,7 +1310,7 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
         params={
             'kind': IssueKind.MISSING_COST_BASIS.value,
             'state': IssueState.DISMISSED.value,
-            'event_identifiers': '101,102,103,104,105',
+            'event_identifiers': all_event_ids,
         },
     ))
     assert dismissed_mcb['entries_found'] == 1
