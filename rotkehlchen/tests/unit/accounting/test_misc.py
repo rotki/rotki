@@ -39,6 +39,7 @@ from rotkehlchen.utils.misc import ts_ms_to_sec, ts_sec_to_ms
 if TYPE_CHECKING:
     from rotkehlchen.accounting.accountant import Accountant
     from rotkehlchen.api.server import APIServer
+    from rotkehlchen.assets.asset import Asset
 
 
 @pytest.mark.vcr
@@ -524,3 +525,113 @@ def test_swap_with_rate_limited_out_price_is_reported(accountant: Accountant) ->
     assert accountant.pots[0].cost_basis.missing_prices == {
         MissingPrice(from_asset=A_ETH, to_asset=A_EUR, time=ts, rate_limited=True),
     }
+
+
+@pytest.mark.parametrize('accounting_initialize_parameters', [True])
+def test_get_prices_for_swap_evaluates_legs_lazily(accountant: Accountant) -> None:
+    """get_prices_for_swap only queries the preferred leg when it succeeds, and falls back
+    (even across a rate-limit error on the preferred leg) when it fails."""
+    pot, ts = accountant.pots[0], Timestamp(1609537953)
+    queried: list[Asset] = []
+
+    def mock_get_rate(asset: Asset, timestamp: Timestamp) -> Price:
+        queried.append(asset)
+        if asset == A_ETH:
+            return Price(FVal('2000'))
+        if asset == A_EUR:
+            return Price(FVal('1'))
+        if asset == A_USDT:
+            return Price(FVal('0.9'))
+        raise NoPriceForGivenTimestamp(from_asset=asset, to_asset=pot.profit_currency, time=timestamp)  # noqa: E501
+
+    with patch.object(pot, 'get_rate_in_profit_currency', side_effect=mock_get_rate):
+        # Crypto -> crypto: prefers out (ETH), skips in (USDT)
+        queried.clear()
+        result = pot.get_prices_for_swap(
+            timestamp=ts,
+            amount_in=FVal('2000'),
+            asset_in=A_USDT,
+            amount_out=ONE,
+            asset_out=A_ETH,
+            fees_info=[],
+        )
+        assert result == (Price(FVal('2000')), Price(FVal('1')))
+        assert queried == [A_ETH]
+
+        # Crypto -> fiat: prefers in (EUR), skips out (ETH)
+        queried.clear()
+        result = pot.get_prices_for_swap(
+            timestamp=ts,
+            amount_in=FVal('2000'),
+            asset_in=A_EUR,
+            amount_out=ONE,
+            asset_out=A_ETH,
+            fees_info=[],
+        )
+        assert result == (Price(FVal('2000')), Price(FVal('1')))
+        assert queried == [A_EUR]
+
+        # Fiat -> crypto: prefers out (EUR), skips in (ETH)
+        queried.clear()
+        result = pot.get_prices_for_swap(
+            timestamp=ts,
+            amount_in=ONE,
+            asset_in=A_ETH,
+            amount_out=FVal('2000'),
+            asset_out=A_EUR,
+            fees_info=[],
+        )
+        assert result == (Price(FVal('1')), Price(FVal('2000')))
+        assert queried == [A_EUR]
+
+    # Rate-limited preferred leg still falls back to secondary leg when secondary succeeds
+    def rate_limited_out(asset: Asset, timestamp: Timestamp) -> Price:
+        queried.append(asset)
+        if asset == A_ETH:
+            raise NoPriceForGivenTimestamp(
+                from_asset=asset,
+                to_asset=pot.profit_currency,
+                time=timestamp,
+                rate_limited=True,
+            )
+        return Price(FVal('1'))
+
+    with patch.object(pot, 'get_rate_in_profit_currency', side_effect=rate_limited_out):
+        queried.clear()
+        result = pot.get_prices_for_swap(
+            timestamp=ts,
+            amount_in=FVal('2000'),
+            asset_in=A_USDT,
+            amount_out=ONE,
+            asset_out=A_ETH,
+            fees_info=[],
+        )
+        assert result == (Price(FVal('2000')), Price(FVal('1')))
+        assert queried == [A_ETH, A_USDT]
+
+
+@pytest.mark.parametrize('accounting_initialize_parameters', [True])
+def test_swap_reports_incoming_rate_limit_when_both_legs_fail(accountant: Accountant) -> None:
+    """Keep reporting the incoming asset even when the fiat leg is queried first."""
+    pot, ts = accountant.pots[0], Timestamp(1609537953)
+    errors = [
+        NoPriceForGivenTimestamp(
+            from_asset=asset,
+            to_asset=pot.profit_currency,
+            time=ts,
+            rate_limited=True,
+        ) for asset in (A_GBP, A_ETH)
+    ]
+    with (
+        patch.object(pot, 'get_rate_in_profit_currency', side_effect=errors),
+        pytest.raises(NoPriceForGivenTimestamp) as exc_info,
+    ):
+        pot.get_prices_for_swap(
+            timestamp=ts,
+            amount_in=FVal('2000'),
+            asset_in=A_GBP,
+            amount_out=ONE,
+            asset_out=A_ETH,
+            fees_info=[],
+        )
+    assert exc_info.value.from_asset == A_GBP

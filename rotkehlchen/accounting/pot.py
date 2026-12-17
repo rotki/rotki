@@ -1,6 +1,6 @@
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.accounting.cost_basis import CostBasisCalculator
 from rotkehlchen.accounting.cost_basis.prefork import (
@@ -457,16 +457,10 @@ class AccountingPot(CustomizableDateMixin):
         """
         Calculates the prices for assets going in and out of a swap/trade.
 
-        The algorithm is:
-        1. Query oracles for prices of asset_out and asset_in.
-        2.1 If either of the assets is fiat -- use its amount and price for calculations.
-        2.2. If neither of the assets is fiat -- use `out_price` if `out_price` is known,
-        otherwise `in_price`.
-        3.1 If `fee_info` is provided and it's included in the cost basis,
-        fee is included in the price of one of the assets.
-        3.2. If `asset_out` is fiat -- fee is added to `calculated_in_price`.
-        3.3. If `asset_in` is fiat -- fee is subtracted from `calculated_out_price`.
-        3.4. Otherwise fee is added to the price of the asset that was bought.
+        Prefer the fiat leg, or the outgoing leg if both have the same type. Only
+        query the other leg if the first price is unavailable. When fees are included
+        in the cost basis, subtract them from proceeds for a sale into fiat and add
+        them to the acquired asset's cost otherwise.
 
         Returns (calculated_out_price, calculated_in_price) or None if it can't find proper prices.
         """
@@ -476,33 +470,26 @@ class AccountingPot(CustomizableDateMixin):
                 f'{asset_out=} {amount_out=}. Skipping ...')
             return None
 
-        out_rate_limited: NoPriceForGivenTimestamp | None = None
-        try:
-            out_price = self.get_rate_in_profit_currency(
-                asset=asset_out,
-                timestamp=timestamp,
-            )
-        except (PriceQueryUnsupportedAsset, RemoteError):
-            out_price = None
-        except NoPriceForGivenTimestamp as e:
-            out_price = None
-            if e.rate_limited is True:
-                out_rate_limited = e
-
-        try:
-            in_price = self.get_rate_in_profit_currency(
-                asset=asset_in,
-                timestamp=timestamp,
-            )
-        except (PriceQueryUnsupportedAsset, RemoteError):
-            in_price = None
-        except NoPriceForGivenTimestamp as e:
-            in_price = None
-            if e.rate_limited is True and out_price is None:
-                raise  # in_price = out_price = None -> notify user
-
-        if out_rate_limited is not None and in_price is None:
-            raise out_rate_limited  # in_price = out_price = None -> notify user
+        in_is_fiat = asset_in.is_fiat()
+        prefer_in = in_is_fiat and not asset_out.is_fiat()
+        rate_limited_error: NoPriceForGivenTimestamp | None = None
+        for use_in in (prefer_in, not prefer_in):
+            try:
+                chosen_price = self.get_rate_in_profit_currency(
+                    asset=asset_in if use_in else asset_out,
+                    timestamp=timestamp,
+                )
+                break
+            except (PriceQueryUnsupportedAsset, RemoteError):
+                continue
+            except NoPriceForGivenTimestamp as e:
+                # When both legs are rate limited, always report the incoming asset.
+                if e.rate_limited and (use_in or rate_limited_error is None):
+                    rate_limited_error = e
+        else:
+            if rate_limited_error is not None:
+                raise rate_limited_error
+            return None
 
         # when `self.settings.include_fees_in_cost_basis == False` we completely ignore fees in
         # this function since they are not included in the cost basis
@@ -515,35 +502,19 @@ class AccountingPot(CustomizableDateMixin):
                         timestamp=timestamp,
                     )
 
-        # Determine whether to use `out_price` or `in_price` for calculations
-        price_to_use: Literal['in', 'out']
-        if asset_out.is_fiat() and out_price is not None:
-            price_to_use = 'out'  # Use `out_price` if `asset_out` is fiat
-        elif asset_in.is_fiat() and in_price is not None:
-            price_to_use = 'in'  # Use `in_price` if `asset_in` is fiat
-        elif out_price is not None:
-            price_to_use = 'out'  # Prefer `out_price` over `in_price`
-        elif in_price is not None:
-            price_to_use = 'in'
-        else:  # Can't proceed if there is no price known
-            return None
+        total_paid = (amount_in if use_in else amount_out) * chosen_price
 
-        if price_to_use == 'in':
-            total_paid = amount_in * in_price  # type: ignore[operator]  # in_price is not None
-        else:
-            total_paid = amount_out * out_price  # type: ignore[operator]  # out_price is not None
-
-        if asset_in.is_fiat():
+        if in_is_fiat:
             for fee_info in fees_info:
                 if (fee_price := fee_asset_prices.get(fee_info[1])) is not None:
                     total_paid -= fee_price * fee_info[0]  # Subtract fee from cost basis
 
             calculated_out_price = Price(total_paid / amount_out)
 
-            if price_to_use == 'in':
-                calculated_in_price = in_price
+            if use_in:
+                calculated_in_price = chosen_price
             else:
-                calculated_in_price = Price((amount_out * out_price) / amount_in)  # type: ignore[operator]  # out_price is not None
+                calculated_in_price = Price((amount_out * chosen_price) / amount_in)
 
         else:  # if asset_out is fiat or both assets are crypto or both are fiat
             for fee_info in fees_info:
@@ -552,9 +523,9 @@ class AccountingPot(CustomizableDateMixin):
 
             calculated_in_price = Price(total_paid / amount_in)
 
-            if price_to_use == 'out':
-                calculated_out_price = out_price  # type: ignore[assignment]  # out_price is not None
+            if not use_in:
+                calculated_out_price = chosen_price
             else:
-                calculated_out_price = Price((amount_in * in_price) / amount_out)  # type: ignore[operator]  # in_price is not None
+                calculated_out_price = Price((amount_in * chosen_price) / amount_out)
 
-        return (calculated_out_price, calculated_in_price)  # type: ignore[return-value]  # calculated_in_price is not None
+        return (calculated_out_price, calculated_in_price)

@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.accounting.structures.balance import Balance, BalanceType
@@ -37,10 +37,16 @@ class ManuallyTrackedBalanceWithValue(_BaseManualBalance):
     value: Balance = field(default_factory=Balance)
 
     def serialize(self) -> dict[str, Any]:
-        result = asdict(self)  # pylint: disable=no-member
-        del result['value']
-        result['asset'] = result['asset']['identifier']
-        return {**result, **self.value.serialize()}
+        return {
+            'identifier': self.identifier,
+            'asset': self.asset.identifier,
+            'label': self.label,
+            'location': self.location,
+            'tags': list(self.tags) if self.tags is not None else None,
+            'balance_type': str(self.balance_type),
+            'asset_is_missing': self.asset_is_missing,
+            **self.value.serialize(),
+        }
 
 
 def get_manually_tracked_balances(

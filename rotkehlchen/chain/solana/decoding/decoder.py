@@ -688,8 +688,9 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
         """
         log.debug(f'Starting decoding of solana transaction {transaction.signature!s}')
 
-        with self.database.conn.write_ctx() as write_cursor:
-            tx_id = transaction.get_or_query_db_id(write_cursor)
+        if (tx_id := transaction.db_id) == -1:
+            with self.database.conn.read_ctx() as read_cursor:
+                tx_id = transaction.get_or_query_db_id(read_cursor)
 
         if len(transaction.account_keys) == 0 or len(transaction.instructions) == 0:
             log.warning(

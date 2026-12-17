@@ -24,6 +24,7 @@ from rotkehlchen.chain.solana.rpc import (
     SolanaRpcException,
     TokenAccountOpts,
 )
+from rotkehlchen.chain.solana.types import SolanaTransaction
 from rotkehlchen.chain.solana.utils import (
     STAKE_ACCOUNT_DELEGATED_SIZE,
     STAKE_ACCOUNT_META_SIZE,
@@ -35,6 +36,7 @@ from rotkehlchen.chain.solana.utils import (
 )
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheDynamic
+from rotkehlchen.db.solanatx import DBSolanaTx
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
@@ -1074,3 +1076,61 @@ def test_stake_query_skips_unsupported_nodes(
     assert result[0].lamports == 2_000_000_000
     mock_incapable_client.get_program_accounts.assert_not_called()
     mock_capable_client.get_program_accounts.assert_called_once()
+
+
+@pytest.mark.parametrize('solana_accounts', [[SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')]])  # noqa: E501
+def test_decode_transaction_avoids_write_ctx_for_db_id(
+        solana_manager: SolanaManager,
+        solana_accounts: list[SolanaAddress],
+) -> None:
+    """_decode_transaction must skip DB lookup when db_id is known and use read_ctx otherwise."""
+    decoder = solana_manager.transactions_decoder
+    signature = Signature.default()
+    tx_with_id = SolanaTransaction(
+        fee=5000,
+        slot=1,
+        success=True,
+        signature=signature,
+        block_time=Timestamp(1700000000),
+        account_keys=[],
+        instructions=[],
+        db_id=42,
+    )
+    write_buffer: list[Any] = []
+    with (
+        patch.object(decoder.database.conn, 'write_ctx', wraps=decoder.database.conn.write_ctx) as write_ctx_spy,  # noqa: E501
+        patch.object(decoder.database.conn, 'read_ctx', wraps=decoder.database.conn.read_ctx) as read_ctx_spy,  # noqa: E501
+    ):
+        decoder._decode_transaction(transaction=tx_with_id, write_buffer=write_buffer)
+        write_ctx_spy.assert_not_called()
+        read_ctx_spy.assert_not_called()
+        assert write_buffer == [([], str(signature), 42)]
+
+    # Insert a transaction and test db_id == -1 path uses read_ctx, never write_ctx
+    tx_unknown_id = SolanaTransaction(
+        fee=5000,
+        slot=2,
+        success=True,
+        signature=signature,
+        block_time=Timestamp(1700000000),
+        account_keys=[],
+        instructions=[],
+        db_id=-1,
+    )
+    with decoder.database.user_write() as write_cursor:
+        DBSolanaTx(decoder.database).add_transactions(
+            write_cursor,
+            [tx_unknown_id],
+            solana_accounts[0],
+        )
+
+    write_buffer = []
+    with (
+        patch.object(decoder.database.conn, 'write_ctx', wraps=decoder.database.conn.write_ctx) as write_ctx_spy,  # noqa: E501
+        patch.object(decoder.database.conn, 'read_ctx', wraps=decoder.database.conn.read_ctx) as read_ctx_spy,  # noqa: E501
+    ):
+        decoder._decode_transaction(transaction=tx_unknown_id, write_buffer=write_buffer)
+        write_ctx_spy.assert_not_called()
+        read_ctx_spy.assert_called_once()
+        assert tx_unknown_id.db_id != -1
+        assert write_buffer == [([], str(signature), tx_unknown_id.db_id)]

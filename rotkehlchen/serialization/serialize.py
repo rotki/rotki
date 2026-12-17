@@ -142,8 +142,9 @@ _register_handlers((
     AddressbookEntry,
     AddressbookEntryWithSource,
     AssetBalance,
+    Balance,
     DefiProtocol,
-    MakerdaoVault,
+    ManuallyTrackedBalanceWithValue,
     XpubData,
     NodeName,
     SingleBlockchainAccountData,
@@ -161,11 +162,9 @@ _register_handlers((
 _register_handlers((dict, defaultdict, AttributeDict), _process_dict)
 _register_handlers((
     MakerdaoVault,
-    Balance,
     CompoundBalance,
     LiquidityPool,
     LiquidityPoolAsset,
-    ManuallyTrackedBalanceWithValue,
     Trove,
     DillBalance,
     NFTResult,

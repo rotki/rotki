@@ -1253,7 +1253,7 @@ class RestAPI:
                 chain_balances.clear()
                 chain_balances.update(filtered_balances)
 
-        result = balances.serialize()
+        result = PreSerializedDict(balances.serialize())
         if (last_refresh_ts := self.rotkehlchen.chains_aggregator.get_blockchain_balances_last_query_ts(blockchain)) != {}:  # noqa: E501
             result['last_refresh_ts'] = last_refresh_ts
 
@@ -4674,7 +4674,10 @@ class RestAPI:
                 group_by_account=group_by_account,
             )
         stale = stale_from is not None and int(stale_from) <= ts_sec_to_ms(filter_query.to_ts)
-        result: dict[str, Any] = {'processing_required': processing_required, 'stale': stale}
+        result: dict[str, Any] = PreSerializedDict({
+            'processing_required': processing_required,
+            'stale': stale,
+        })
         if balances is None:
             if group_by_account is True and processing_required is False and stale is False:
                 return FailResult(
@@ -4713,7 +4716,7 @@ class RestAPI:
             self.rotkehlchen.data.db,
         ).get_balance_series(filter_query=filter_query)
 
-        result: dict[str, Any] = {'processing_required': processing_required}
+        result: dict[str, Any] = PreSerializedDict({'processing_required': processing_required})
         if entries is None:
             if processing_required is False:
                 return FailResult(
@@ -4760,7 +4763,7 @@ class RestAPI:
         except NotFoundError as e:
             return FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND)
 
-        return OkResult({
+        return OkResult(PreSerializedDict({
             'entries': {
                 str(identifier): {
                     'processing_required': identifier in processing,
@@ -4777,7 +4780,7 @@ class RestAPI:
                     },
                 } for identifier, buckets in balances.items()
             },
-        })
+        }))
 
     def get_historical_asset_amounts(
             self,
@@ -4820,12 +4823,12 @@ class RestAPI:
         except NotFoundError as e:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
 
-        result: dict[str, Any] = {
+        result: dict[str, Any] = PreSerializedDict({
             'times': list(balances),
             'values': [str(x) for x in balances.values()],
-        }
+        })
         if last_group_identifier is not None:
-            result['last_group_identifier'] = last_group_identifier
+            result['last_group_identifier'] = list(last_group_identifier)
 
         return api_response(OkResult(result))
 
@@ -4956,7 +4959,7 @@ class RestAPI:
             to_ts=to_timestamp,
         )
 
-        result: dict[str, Any] = {'processing_required': processing_required}
+        result: dict[str, Any] = PreSerializedDict({'processing_required': processing_required})
         if data is not None:
             times, balances = data
             result['times'] = times

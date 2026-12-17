@@ -11,18 +11,26 @@ from rotkehlchen.chain.decoding.decoder import (
 )
 from rotkehlchen.chain.ethereum.modules.gitcoin.constants import GITCOIN_GRANTS_OLD1
 from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V1
+from rotkehlchen.chain.evm.decoding.balancer.v1.decoder import Balancerv1CommonDecoder
 from rotkehlchen.chain.evm.decoding.constants import (
     CPT_ACCOUNT_DELEGATION,
     ERC20_OR_ERC721_TRANSFER,
 )
 from rotkehlchen.chain.evm.decoding.interfaces import ReloadableCacheDecoderMixin
+from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
+from rotkehlchen.chain.evm.decoding.pendle.decoder import PendleCommonDecoder
 from rotkehlchen.chain.evm.decoding.structures import (
     FAILED_ENRICHMENT_OUTPUT,
     TransferEnrichmentOutput,
 )
+from rotkehlchen.chain.evm.decoding.superfluid.constants import CPT_SUPERFLUID
+from rotkehlchen.chain.evm.decoding.superfluid.decoder import SuperfluidCommonDecoder
+from rotkehlchen.chain.evm.decoding.velodrome.constants import CPT_VELODROME
+from rotkehlchen.chain.evm.decoding.velodrome.decoder import VelodromeLikeDecoder
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
-from rotkehlchen.chain.evm.types import EvmAccount, string_to_evm_address
+from rotkehlchen.chain.evm.types import EvmAccount, RemoteDataQueryStatus, string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH, A_SAI
 from rotkehlchen.db.cache import DBCacheDynamic
@@ -42,6 +50,8 @@ from rotkehlchen.db.filtering import (
 from rotkehlchen.db.history_events import HISTORY_EVENT_BULK_BATCH_SIZES, DBHistoryEvents
 from rotkehlchen.db.l2withl1feestx import DBL2WithL1FeesTx
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.cache import globaldb_set_general_cache_values
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import (
     HistoryBaseEntry,
     HistoryBaseEntryType,
@@ -66,6 +76,7 @@ from rotkehlchen.tests.utils.factories import (
 )
 from rotkehlchen.tests.utils.messages import consume_errors
 from rotkehlchen.types import (
+    CacheType,
     ChainID,
     ChecksumEvmAddress,
     EvmTransaction,
@@ -1357,3 +1368,140 @@ def test_write_tx_events_batch_bounds_lookup_statement_shapes(
         assert {row[0] for row in cursor.execute(
             "SELECT identifier FROM ignored_actions WHERE identifier LIKE 'shape_action_%'",
         )} == set(action_ids)
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_BALANCER_V1, CPT_PENDLE, CPT_SUPERFLUID, CPT_VELODROME]])  # noqa: E501
+def test_reloadable_decoder_guards_skip_redundant_globaldb_reads(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        optimism_transaction_decoder: OptimismTransactionDecoder,
+) -> None:
+    """ReloadableCacheDecoderMixin, Pendle, Superfluid, Velodrome, and BalancerV1 must skip
+    redundant GlobalDB reads when already loaded and GlobalDB has not changed, while still
+    reloading if GlobalDB is mutated externally."""
+    globaldb = GlobalDBHandler()
+
+    # 1. ReloadableCacheDecoderMixin (via Balancerv1CommonDecoder) + addresses_to_counterparties
+    bal_v1 = next(
+        d for d in ethereum_transaction_decoder.decoders.values()
+        if isinstance(d, Balancerv1CommonDecoder)
+    )
+    pool1, pool2 = make_evm_address(), make_evm_address()
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.BALANCER_V1_POOLS, str(ChainID.ETHEREUM.value)),
+            values=[pool1],
+        )
+    with patch.object(
+        bal_v1.evm_inquirer,
+        'ensure_cache_data_is_updated',
+        return_value=RemoteDataQueryStatus.NO_UPDATE,
+    ):
+        assert bal_v1.reload_data() is not None
+        assert pool1 in bal_v1.pools
+
+        # Second reload with NO_UPDATE & unchanged GlobalDB must skip reading DB completely
+        with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+            assert bal_v1.reload_data() is None
+            assert bal_v1.addresses_to_counterparties() == {pool1: bal_v1.counterparty}
+            read_spy.assert_not_called()
+
+        # External write to GlobalDB must invalidate and trigger reload even on NO_UPDATE
+        with globaldb.conn.write_ctx() as write_cursor:
+            globaldb_set_general_cache_values(
+                write_cursor=write_cursor,
+                key_parts=(CacheType.BALANCER_V1_POOLS, str(ChainID.ETHEREUM.value)),
+                values=[pool2],
+            )
+        new_mappings = bal_v1.reload_data()
+        assert new_mappings is not None
+        assert pool2 in new_mappings
+        assert pool2 in bal_v1.pools
+
+    # 2. PendleCommonDecoder: fixed inverted `len(self.sy_tokens) != 0` guard
+    pendle = next(
+        d for d in ethereum_transaction_decoder.decoders.values()
+        if isinstance(d, PendleCommonDecoder)
+    )
+    pendle_pool, pendle_sy = make_evm_address(), make_evm_address()
+    chain_id_str = str(ChainID.ETHEREUM.serialize())
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.PENDLE_POOLS, chain_id_str),
+            values=[pendle_pool],
+        )
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.PENDLE_SY_TOKENS, chain_id_str),
+            values=[pendle_sy],
+        )
+    with patch(
+        'rotkehlchen.chain.evm.decoding.pendle.decoder.should_update_protocol_cache',
+        return_value=False,
+    ):
+        assert pendle.reload_data() is not None
+        assert pendle_pool in pendle.pools
+        assert pendle_sy in pendle.sy_tokens
+        with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+            assert pendle.reload_data() is None
+            read_spy.assert_not_called()
+
+    # 3. SuperfluidCommonDecoder early return guard
+    superfluid = next(
+        d for d in optimism_transaction_decoder.decoders.values()
+        if isinstance(d, SuperfluidCommonDecoder)
+    )
+    super_token, underlying = make_evm_address(), make_evm_address()
+    opt_chain_str = str(ChainID.OPTIMISM.serialize())
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.SUPERFLUID_SUPER_TOKENS, opt_chain_str),
+            values=[f'{super_token},{underlying}'],
+        )
+    with patch(
+        'rotkehlchen.chain.evm.decoding.superfluid.decoder.should_update_protocol_cache',
+        return_value=False,
+    ):
+        assert superfluid.reload_data() is not None
+        assert superfluid.supertoken_addresses[super_token] == underlying
+        with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+            assert superfluid.reload_data() is None
+            read_spy.assert_not_called()
+
+    # 4. VelodromeLikeDecoder skips addresses_to_decoders() on unchanged NO_UPDATE
+    velodrome = next(
+        d for d in optimism_transaction_decoder.decoders.values()
+        if isinstance(d, VelodromeLikeDecoder)
+    )
+    fee_contract = make_evm_address()
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_general_cache_values(
+            write_cursor=write_cursor,
+            key_parts=(velodrome.gauge_fees_cache_type,),
+            values=[fee_contract],
+        )
+    with patch.object(
+        velodrome.evm_inquirer,
+        'ensure_cache_data_is_updated',
+        return_value=RemoteDataQueryStatus.NO_UPDATE,
+    ):
+        first = velodrome.reload_data()
+        assert first is not None
+        assert fee_contract in first
+        with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+            assert velodrome.reload_data() is None
+            read_spy.assert_not_called()
+
+        # Adding a new fee contract externally triggers reload on next call
+        fee_contract_2 = make_evm_address()
+        with globaldb.conn.write_ctx() as write_cursor:
+            globaldb_set_general_cache_values(
+                write_cursor=write_cursor,
+                key_parts=(velodrome.gauge_fees_cache_type,),
+                values=[fee_contract_2],
+            )
+        reloaded = velodrome.reload_data()
+        assert reloaded is not None
+        assert fee_contract_2 in reloaded

@@ -1,8 +1,10 @@
+import hashlib
 import json
 import logging
 import shutil
 from collections import defaultdict
 from pathlib import Path
+from string import ascii_lowercase, ascii_uppercase
 from threading import Lock
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
@@ -67,6 +69,7 @@ from rotkehlchen.types import (
     Timestamp,
     TokenKind,
 )
+from rotkehlchen.utils.data_structures import LRUCacheWithRemove
 from rotkehlchen.utils.misc import (
     timestamp_to_date,
     timestamp_to_daystart_timestamp,
@@ -101,6 +104,16 @@ HISTORICAL_PRICE_MISS_PRUNE_INTERVAL_SECONDS: Final = DAY_IN_SECONDS
 MANUAL_PRICE_CHANGES_RETENTION_MS: Final = 30 * DAY_IN_MILLISECONDS
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+type GlobalDBState = tuple[DBConnection, int]
+type ManualPrice = tuple[Asset, Asset, Price]
+_ASCII_LOWER: Final = str.maketrans(ascii_uppercase, ascii_lowercase)
+
+
+def price_asset_key(identifier: str) -> str:
+    """Match price_history's SQLite NOCASE collation, which only folds ASCII letters."""
+    return identifier.lower() if identifier.isascii() else identifier.translate(_ASCII_LOWER)
 
 
 class ManualPriceChanges(NamedTuple):
@@ -184,6 +197,8 @@ class GlobalDBHandler:
     _price_misses_global_generation: int = 0
     _price_misses_asset_generation: defaultdict[str, int]
     _price_misses_last_prune_ts: int  # when expired misses were last deleted by this process
+    _manual_current_prices_cache: LRUCacheWithRemove[str, tuple[GlobalDBState, ManualPrice | None]]
+    _collections_revision_cache: tuple[GlobalDBState, str] | None = None
 
     def __new__(   # noqa: PYI034  # singleton is an exception
             cls,
@@ -218,6 +233,8 @@ class GlobalDBHandler:
         GlobalDBHandler.__instance._price_misses_global_generation = 0
         GlobalDBHandler.__instance._price_misses_asset_generation = defaultdict(int)
         GlobalDBHandler.__instance._price_misses_last_prune_ts = 0
+        GlobalDBHandler.__instance._manual_current_prices_cache = LRUCacheWithRemove(maxsize=4096)
+        GlobalDBHandler.__instance._collections_revision_cache = None
 
         global_dir = data_dir / GLOBALDIR_NAME
         global_dir.mkdir(parents=True, exist_ok=True)
@@ -250,7 +267,21 @@ class GlobalDBHandler:
         """This should only be called after initialization of the global DB"""
         return self._data_directory / GLOBALDIR_NAME / GLOBALDB_NAME  # type: ignore [operator]
 
+    def get_change_state(self) -> GlobalDBState | None:
+        """Only reuse cached rows on the same connection, outside writes and savepoints.
+
+        Check the state before and after loading so a concurrent write cannot make
+        old rows appear current. Rolled back writes can only cause an extra read.
+        """
+        conn = self.conn
+        changes = conn.total_changes
+        if conn.write_task_ident is not None or conn.savepoint_task_ident is not None:
+            return None
+        return conn, changes
+
     def cleanup(self) -> None:
+        self._manual_current_prices_cache.clear()
+        self._collections_revision_cache = None
         self.conn.close()
         if self._packaged_db_conn is not None:
             self._packaged_db_conn.close()
@@ -1450,7 +1481,7 @@ class GlobalDBHandler:
             sources=sources,
             timestamp=timestamp,
         )
-        querystr += order_str
+        querystr += f'{order_str} LIMIT 1'
         querylist += order_bindings
 
         with GlobalDBHandler().conn.read_ctx() as cursor:
@@ -1476,39 +1507,122 @@ class GlobalDBHandler:
     ) -> list[HistoricalPrice | None]:
         """Given a list of from/to/timestamp data to query returns all values
         that could be found in the DB and None for those that could not be found.
-        """
-        querystr = (
-            'SELECT from_asset, to_asset, source_type, timestamp, price '
-            'FROM price_history WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ?'
-        )
-        querylist: list[tuple] = []
-        if source is not None:
-            querystr += ' AND source_type=? '
-            serialized_source = source.serialize_for_db()
-            for from_asset, to_asset, timestamp in query_data:
-                querylist.append((from_asset.identifier, to_asset.identifier, timestamp - max_seconds_distance, timestamp + max_seconds_distance, serialized_source))  # noqa: E501
 
+        Uses O(log N) nearest-timestamp index lookups on each side of every unique
+        `(from_asset, to_asset, timestamp)` so dense historical caches never scan
+        or materialize unrequested rows in SQLite or Python.
+        """
+        if len(query_data) == 0:
+            return []
+        if max_seconds_distance < 0:
+            return [None] * len(query_data)
+
+        serialized_source = source.serialize_for_db() if source is not None else None
+        if serialized_source is None:
+            # MANUAL serializes to 'A' (smallest source_type via DBCharEnumMixIn), so
+            # ORDER BY source_type ASC picks MANUAL first at any matched timestamp.
+            right_query = (
+                'SELECT from_asset, to_asset, source_type, timestamp, price '
+                'FROM price_history '
+                'WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                'ORDER BY timestamp ASC, source_type ASC LIMIT 1'
+            )
+            left_query = (
+                'SELECT from_asset, to_asset, source_type, timestamp, price '
+                'FROM price_history '
+                'WHERE from_asset=? AND to_asset=? AND timestamp = ('
+                '    SELECT timestamp FROM price_history '
+                '    WHERE from_asset=? AND to_asset=? AND timestamp BETWEEN ? AND ? '
+                '    ORDER BY timestamp DESC LIMIT 1'
+                ') ORDER BY source_type ASC LIMIT 1'
+            )
         else:
-            for from_asset, to_asset, timestamp in query_data:
-                querylist.append((from_asset.identifier, to_asset.identifier, timestamp - max_seconds_distance, timestamp + max_seconds_distance))  # noqa: E501
+            right_query = (
+                'SELECT from_asset, to_asset, source_type, timestamp, price '
+                'FROM price_history '
+                'WHERE from_asset=? AND to_asset=? AND source_type=? '
+                'AND timestamp BETWEEN ? AND ? '
+                'ORDER BY timestamp ASC LIMIT 1'
+            )
+            left_query = (
+                'SELECT from_asset, to_asset, source_type, timestamp, price '
+                'FROM price_history '
+                'WHERE from_asset=? AND to_asset=? AND source_type=? '
+                'AND timestamp BETWEEN ? AND ? '
+                'ORDER BY timestamp DESC LIMIT 1'
+            )
 
         prices_results: list[HistoricalPrice | None] = []
-        with GlobalDBHandler().conn.read_ctx() as cursor:
-            for query_entry, (_, _, queried_timestamp) in zip(querylist, query_data, strict=True):
-                order_str, order_bindings = _prioritize_manual_balances_query(timestamp=queried_timestamp)  # noqa: E501
-                result = cursor.execute(querystr + order_str, query_entry + tuple(order_bindings)).fetchone()  # noqa: E501
-                if result is None:
-                    prices_results.append(None)
+        query_cache: dict[tuple[str, str, Timestamp], HistoricalPrice | None] = {}
+        with GlobalDBHandler().conn.read_snapshot_ctx() as cursor:
+            for from_asset, to_asset, queried_timestamp in query_data:
+                from_key = price_asset_key(from_asset.identifier)
+                to_key = price_asset_key(to_asset.identifier)
+                cache_key = (from_key, to_key, queried_timestamp)
+                if cache_key in query_cache:
+                    prices_results.append(query_cache[cache_key])
                     continue
 
-                db_price = HistoricalPrice.deserialize_from_db(result)
-                prices_results.append(HistoricalPrice(
-                    from_asset=db_price.from_asset,
-                    to_asset=db_price.to_asset,
-                    source=db_price.source,
-                    timestamp=queried_timestamp,  # Use original queried timestamp
-                    price=db_price.price,
-                ))
+                hi = queried_timestamp + max_seconds_distance
+                if serialized_source is None:
+                    right_row = cursor.execute(
+                        right_query,
+                        (from_key, to_key, queried_timestamp, hi),
+                    ).fetchone()
+                else:
+                    right_row = cursor.execute(
+                        right_query,
+                        (from_key, to_key, serialized_source, queried_timestamp, hi),
+                    ).fetchone()
+
+                best_row = right_row
+                if right_row is None or right_row[3] != queried_timestamp:
+                    left_lo = queried_timestamp - max_seconds_distance
+                    left_hi = queried_timestamp - 1
+                    if right_row is not None:
+                        left_lo = max(left_lo, queried_timestamp - (right_row[3] - queried_timestamp))  # noqa: E501
+
+                    if left_lo <= left_hi:
+                        if serialized_source is None:
+                            left_row = cursor.execute(
+                                left_query,
+                                (from_key, to_key, from_key, to_key, left_lo, left_hi),
+                            ).fetchone()
+                        else:
+                            left_row = cursor.execute(
+                                left_query,
+                                (from_key, to_key, serialized_source, left_lo, left_hi),
+                            ).fetchone()
+
+                        if left_row is not None:
+                            if right_row is None:
+                                best_row = left_row
+                            else:
+                                left_key = (
+                                    queried_timestamp - left_row[3],
+                                    0 if left_row[2] == MANUAL_SERIALIZED else 1,
+                                )
+                                right_key = (
+                                    right_row[3] - queried_timestamp,
+                                    0 if right_row[2] == MANUAL_SERIALIZED else 1,
+                                )
+                                if left_key <= right_key:
+                                    best_row = left_row
+
+                if best_row is None:
+                    result: HistoricalPrice | None = None
+                else:
+                    db_price = HistoricalPrice.deserialize_from_db(best_row)
+                    result = HistoricalPrice(
+                        from_asset=db_price.from_asset,
+                        to_asset=db_price.to_asset,
+                        source=db_price.source,
+                        timestamp=queried_timestamp,  # Use original queried timestamp
+                        price=db_price.price,
+                    )
+
+                query_cache[cache_key] = result
+                prices_results.append(result)
 
         return prices_results
 
@@ -1748,41 +1862,65 @@ class GlobalDBHandler:
 
     @staticmethod
     def get_manual_current_price(asset: Asset) -> tuple[Asset, Price] | None:
-        """Reads manual current price of an asset. If no price is found returns None."""
-        with GlobalDBHandler().conn.read_ctx() as read_cursor:
-            result = read_cursor.execute(
-                'SELECT to_asset, price FROM price_history WHERE source_type=? AND from_asset=?',
-                (HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(), asset.identifier),
-            ).fetchone()
-
-        if result is None:
-            return None
-
-        return Asset(result[0]), deserialize_price(result[1])
+        """The stored identifier may differ in casing from the requested asset."""
+        return next(iter(GlobalDBHandler.get_manual_current_prices([asset]).values()), None)
 
     @staticmethod
     def get_manual_current_prices(
             assets: Sequence[Asset],
     ) -> dict[Asset, tuple[Asset, Price]]:
-        """Read the manual current prices for assets in bulk."""
+        """Cache hits and misses per asset. Query only missing keys via the pair index.
+
+        Filtering by source alone would scan all historical prices on every cold lookup.
+        Key returned entries by the canonical assets.identifier when present. When multiple
+        MANUAL_CURRENT rows exist for an asset, pick the first by (to_asset NOCASE, timestamp)
+        so single/bulk and cold/warm lookups stay consistent with the primary-key index order.
+        """
         if len(assets) == 0:
             return {}
 
+        instance = GlobalDBHandler()
+        state = instance.get_change_state()
         prices: dict[Asset, tuple[Asset, Price]] = {}
-        with GlobalDBHandler().conn.read_ctx() as read_cursor:
-            for chunk, placeholders in get_query_chunks(
-                    data=[asset.identifier for asset in assets],
+        missing: dict[str, ManualPrice | None] = {}
+        for asset in assets:
+            key = price_asset_key(asset.identifier)
+            if (
+                state is None or
+                (cached := instance._manual_current_prices_cache.get(key)) is None or
+                cached[0] != state
             ):
-                read_cursor.execute(
-                    'SELECT from_asset, to_asset, price FROM price_history '
-                    f'WHERE source_type=? AND from_asset IN ({placeholders})',
-                    (HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(), *chunk),
-                )
-                prices.update({
-                    Asset(from_asset): (Asset(to_asset), deserialize_price(price))
-                    for from_asset, to_asset, price in read_cursor
-                })
+                missing[key] = None
+            elif (entry := cached[1]) is not None:
+                prices[entry[0]] = (entry[1], entry[2])
 
+        if len(missing) == 0:
+            return prices
+
+        selected_rows: dict[str, tuple[tuple[str, int], str, str, str]] = {}
+        with instance.conn.read_ctx() as cursor:
+            for chunk, placeholders in get_query_chunks(data=list(missing)):
+                for from_id, to_id, raw_ts, raw_price in cursor.execute(
+                    'SELECT COALESCE(a.identifier, ph.from_asset), ph.to_asset, '
+                    'ph.timestamp, ph.price '
+                    'FROM price_history AS ph '
+                    'LEFT JOIN assets AS a ON a.identifier = ph.from_asset '
+                    f'WHERE ph.source_type=? AND ph.from_asset IN ({placeholders})',
+                    (HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(), *chunk),
+                ):
+                    key = price_asset_key(from_id)
+                    row_rank = (price_asset_key(to_id), raw_ts)
+                    if (prev := selected_rows.get(key)) is None or row_rank < prev[0]:
+                        selected_rows[key] = (row_rank, from_id, to_id, raw_price)
+
+        for key, (_, from_id, to_id, raw_price) in selected_rows.items():
+            entry = (Asset(from_id), Asset(to_id), deserialize_price(raw_price))
+            missing[key] = entry
+            prices[entry[0]] = (entry[1], entry[2])
+
+        if state is not None and state == instance.get_change_state():
+            for key, entry in missing.items():
+                instance._manual_current_prices_cache.add(key, (state, entry))
         return prices
 
     @staticmethod
@@ -2642,6 +2780,34 @@ class GlobalDBHandler:
             raise UnknownAsset(identifier)
 
         return normalized_id[0]
+
+    @staticmethod
+    def get_collections_revision() -> str:
+        """Memoize the collection digest until the next GlobalDB write."""
+        instance = GlobalDBHandler()
+        state = instance.get_change_state()
+        if (
+            state is not None and
+            (cached := instance._collections_revision_cache) is not None and
+            cached[0] == state
+        ):
+            return cached[1]
+
+        digest = hashlib.blake2b(digest_size=16)
+        with instance.conn.read_ctx() as cursor:
+            for collection_id, asset_id in cursor.execute(
+                'SELECT mm.collection_id, mm.asset '
+                'FROM multiasset_mappings AS mm '
+                'JOIN asset_collections AS ac ON mm.collection_id = ac.id '
+                'ORDER BY mm.collection_id, mm.asset',
+            ):
+                digest.update(f'{collection_id}:{asset_id}\n'.encode())
+        revision = digest.hexdigest()
+
+        if state is not None and state == instance.get_change_state():
+            instance._collections_revision_cache = (state, revision)
+
+        return revision
 
     @staticmethod
     def get_collection_main_asset(identifier: str) -> str | None:

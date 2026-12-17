@@ -5,7 +5,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
-from rotkehlchen.assets.asset import Asset, EvmToken, FiatAsset
+from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import query_uniswap_v3_position_price
@@ -321,82 +321,87 @@ class PriceHistorian:
                 max_seconds_distance=max_seconds_distance,
             )
 
-        if from_asset.is_evm_token() and (pool_token := from_asset.resolve_to_evm_token()).protocol in {CPT_UNISWAP_V2, CPT_UNISWAP_V3}:  # noqa: E501
-            if max_seconds_distance is not None:
-                cached_price_entry = GlobalDBHandler.get_historical_price(
-                    from_asset=from_asset,
-                    to_asset=to_asset,
-                    timestamp=timestamp,
-                    max_seconds_distance=max_seconds_distance,
-                )
-                return cached_price_entry.price if cached_price_entry is not None else None
-            else:
-                try:
-                    position_price = PriceHistorian.query_uniswap_position_price(
-                        pool_token=pool_token,
-                        pool_token_amount=ONE,
+        if from_asset.is_evm_token():
+            evm_token = from_asset.resolve_to_evm_token()
+            if evm_token.protocol in {CPT_UNISWAP_V2, CPT_UNISWAP_V3}:
+                if max_seconds_distance is not None:
+                    cached_price_entry = GlobalDBHandler.get_historical_price(
+                        from_asset=from_asset,
                         to_asset=to_asset,
                         timestamp=timestamp,
+                        max_seconds_distance=max_seconds_distance,
+                    )
+                    return cached_price_entry.price if cached_price_entry is not None else None
+                else:
+                    try:
+                        position_price = PriceHistorian.query_uniswap_position_price(
+                            pool_token=evm_token,
+                            pool_token_amount=ONE,
+                            to_asset=to_asset,
+                            timestamp=timestamp,
+                        )
+                    except (RemoteError, NoPriceForGivenTimestamp) as e:
+                        _raise_on_outage(e, from_asset=from_asset, to_asset=to_asset, timestamp=timestamp)  # noqa: E501
+                        log.error(
+                            'Could not query uniswap position price for %s and time %s.',
+                            from_asset.identifier,
+                            timestamp,
+                        )
+                        return None
+
+                    return _price_or_miss(position_price, from_asset, to_asset, timestamp)
+
+            if (
+                evm_token.protocol in (CPT_AERODROME, CPT_VELODROME) and
+                evm_token.token_kind == TokenKind.ERC721
+            ):  # Slipstream concentrated liquidity position
+                if max_seconds_distance is not None:
+                    cached_price_entry = GlobalDBHandler.get_historical_price(
+                        from_asset=from_asset,
+                        to_asset=to_asset,
+                        timestamp=timestamp,
+                        max_seconds_distance=max_seconds_distance,
+                    )
+                    return cached_price_entry.price if cached_price_entry is not None else None
+
+                try:
+                    evm_inquirer = Inquirer.get_evm_manager(chain_id=evm_token.chain_id).node_inquirer  # noqa: E501
+                    position_price = query_slipstream_position_price(
+                        token=evm_token,
+                        evm_inquirer=evm_inquirer,
+                        block_identifier=evm_inquirer.get_blocknumber_by_time(timestamp),
+                        price_func=lambda asset: PriceHistorian.query_historical_price(asset, to_asset, timestamp),  # noqa: E501
                     )
                 except (RemoteError, NoPriceForGivenTimestamp) as e:
                     _raise_on_outage(e, from_asset=from_asset, to_asset=to_asset, timestamp=timestamp)  # noqa: E501
-                    log.error(f'Could not query uniswap position price for {from_asset.identifier} and time {timestamp}.')  # noqa: E501
+                    log.error(
+                        'Could not query Slipstream position price',
+                        asset=from_asset.identifier,
+                        timestamp=timestamp,
+                    )
                     return None
 
                 return _price_or_miss(position_price, from_asset, to_asset, timestamp)
 
-        if (
-            from_asset.is_evm_token() and
-            (position_token := from_asset.resolve_to_evm_token()).protocol in (CPT_AERODROME, CPT_VELODROME) and  # noqa: E501
-            position_token.token_kind == TokenKind.ERC721
-        ):  # Slipstream concentrated liquidity position
-            if max_seconds_distance is not None:
-                cached_price_entry = GlobalDBHandler.get_historical_price(
-                    from_asset=from_asset,
-                    to_asset=to_asset,
-                    timestamp=timestamp,
-                    max_seconds_distance=max_seconds_distance,
-                )
-                return cached_price_entry.price if cached_price_entry is not None else None
+            if len(evm_token.underlying_tokens) != 0:
+                aggregated_price = ZERO
+                for underlying_token in evm_token.underlying_tokens:
+                    underlying_asset = EvmToken(underlying_token.get_identifier(parent_chain=evm_token.chain_id))  # noqa: E501
+                    if (underlying_price := PriceHistorian._get_cached_price_or_query(
+                        from_asset=underlying_asset,
+                        to_asset=to_asset,
+                        timestamp=timestamp,
+                        max_seconds_distance=max_seconds_distance,
+                    )) is None:
+                        # if any underlying token can't be priced the aggregated price would be
+                        # incomplete (too low), so treat the whole token as unpriced instead of
+                        # returning a partial value the user would mistake for the real one.
+                        return None
 
-            try:
-                evm_inquirer = Inquirer.get_evm_manager(chain_id=position_token.chain_id).node_inquirer  # noqa: E501
-                position_price = query_slipstream_position_price(
-                    token=position_token,
-                    evm_inquirer=evm_inquirer,
-                    block_identifier=evm_inquirer.get_blocknumber_by_time(timestamp),
-                    price_func=lambda asset: PriceHistorian.query_historical_price(asset, to_asset, timestamp),  # noqa: E501
-                )
-            except (RemoteError, NoPriceForGivenTimestamp) as e:
-                _raise_on_outage(e, from_asset=from_asset, to_asset=to_asset, timestamp=timestamp)
-                log.error(
-                    'Could not query Slipstream position price',
-                    asset=from_asset.identifier,
-                    timestamp=timestamp,
-                )
-                return None
+                    aggregated_price += FVal(underlying_price) * underlying_token.weight
 
-            return _price_or_miss(position_price, from_asset, to_asset, timestamp)
-
-        if from_asset.is_evm_token() and len((evm_token := from_asset.resolve_to_evm_token()).underlying_tokens) != 0:  # noqa: E501
-            aggregated_price = ZERO
-            for underlying_token in evm_token.underlying_tokens:
-                underlying_asset = EvmToken(underlying_token.get_identifier(parent_chain=evm_token.chain_id))  # noqa: E501
-                if (underlying_price := PriceHistorian._get_cached_price_or_query(
-                    from_asset=underlying_asset,
-                    to_asset=to_asset,
-                    timestamp=timestamp,
-                    max_seconds_distance=max_seconds_distance,
-                )) is None:
-                    # if any underlying token can't be priced the aggregated price would be
-                    # incomplete (too low), so treat the whole token as unpriced instead of
-                    # returning a partial value the user would mistake for the real one.
-                    return None
-
-                aggregated_price += FVal(underlying_price) * underlying_token.weight
-
-            if aggregated_price != ZERO:
-                return Price(aggregated_price)
+                if aggregated_price != ZERO:
+                    return Price(aggregated_price)
 
         # Prefer the collection's main asset so members with differing oracle mappings
         # still get the same price. If it has no price at this timestamp (for example,
@@ -461,22 +466,30 @@ class PriceHistorian:
 
         # Querying historical forex data is attempted first via the external apis
         # and then via any price oracle that has fiat to fiat.
+        from_is_fiat = False
+        to_is_fiat = False
+        with suppress(UnknownAsset):
+            if from_asset.is_fiat():
+                from_is_fiat = True
+                to_is_fiat = to_asset.is_fiat()
+
         rate_limited = False
         remote_error = False
-        with suppress(UnknownAsset, WrongAssetType):
-            from_asset = from_asset.resolve_to_fiat_asset()
-            to_asset = to_asset.resolve_to_fiat_asset()
-            try:
-                price = Inquirer().query_historical_fiat_exchange_rates(
-                    from_fiat_currency=from_asset,
-                    to_fiat_currency=to_asset,
-                    timestamp=timestamp,
-                )
-            except RemoteError as e:  # an oracle may still have the rate
-                rate_limited, remote_error = _outage_flags(e)
-            else:
-                if price is not None:
-                    return price
+        if from_is_fiat and to_is_fiat:
+            with suppress(UnknownAsset, WrongAssetType):
+                from_asset = from_asset.resolve_to_fiat_asset()
+                to_asset = to_asset.resolve_to_fiat_asset()
+                try:
+                    price = Inquirer().query_historical_fiat_exchange_rates(
+                        from_fiat_currency=from_asset,
+                        to_fiat_currency=to_asset,
+                        timestamp=timestamp,
+                    )
+                except RemoteError as e:  # an oracle may still have the rate
+                    rate_limited, remote_error = _outage_flags(e)
+                else:
+                    if price is not None:
+                        return price
 
         instance = PriceHistorian()
         # Read the state once: a concurrent set_oracles_order swaps it atomically, while
@@ -617,8 +630,7 @@ class PriceHistorian:
             return price
 
         # oracles price crypto in fiat but not fiat in crypto, so invert the crypto to fiat price.
-        # The forex block above already resolved a fiat `from_asset` to a FiatAsset.
-        if isinstance(from_asset, FiatAsset) and not isinstance(to_asset, FiatAsset):
+        if from_is_fiat and not to_is_fiat:
             try:
                 if (inverse_price := PriceHistorian.query_historical_price(
                     from_asset=to_asset,
@@ -654,8 +666,8 @@ class PriceHistorian:
         asset currency.
         """
         log.debug(
-            f'Querying the historical {target_asset.identifier} price of these assets: '
-            f'{", ".join(f"{asset.identifier} at {ts}" for asset, ts in assets_timestamp)}',
+            'Querying historical prices',
+            target_asset=target_asset.identifier,
             assets_timestamp=assets_timestamp,
         )
         assets_price: defaultdict[Asset, defaultdict] = defaultdict(

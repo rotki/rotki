@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.chain.optimism.node_inquirer import OptimismInquirer
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
 
 
 UNDERLYING_ASSET_PRICES = {
@@ -2883,3 +2884,322 @@ def test_batch_price_query(inquirer: Inquirer):
         A_AAVE: (FVal('212.45'), CurrentPriceOracle.COINGECKO),
         a_air: (FVal('0.01054'), CurrentPriceOracle.CRYPTOCOMPARE),
     }
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+def test_fiat_pair_prices_are_cached_and_invalidated(inquirer: Inquirer) -> None:
+    """Resolved fiat pair prices must be cached in _cached_current_price and invalidated."""
+    Inquirer._cached_current_price.clear()
+    expected = Price(FVal('0.91'))
+    with patch.object(
+        Inquirer,
+        '_query_fiat_pair',
+        return_value=(expected, CurrentPriceOracle.FIAT),
+    ) as query_mock:
+        assert Inquirer.find_price(A_USD, A_EUR) == expected
+        assert Inquirer.find_price(A_USD, A_EUR) == expected
+        assert query_mock.call_count == 1
+
+        Inquirer.remove_cache_prices_for_asset({A_USD})
+        assert Inquirer.find_price(A_USD, A_EUR) == expected
+        assert query_mock.call_count == 2
+
+
+def test_manual_current_prices_memory_cache_and_invalidation(globaldb: GlobalDBHandler) -> None:
+    """Manual current prices are cached in memory and invalidated on add/delete."""
+    # Prime cache (initially empty)
+    assert GlobalDBHandler.get_manual_current_prices([A_BTC, A_ETH]) == {}
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert GlobalDBHandler.get_manual_current_prices([A_BTC, A_ETH]) == {}
+        assert GlobalDBHandler.get_manual_current_price(A_BTC) is None
+        read_spy.assert_not_called()
+
+    # Add a manual price -> cache invalidated and reloaded
+    manual_price = Price(FVal('50000'))
+    GlobalDBHandler.add_manual_latest_price(from_asset=A_BTC, to_asset=A_USD, price=manual_price)
+    assert globaldb.get_manual_current_prices([A_BTC, A_ETH]) == {A_BTC: (A_USD, manual_price)}
+    assert GlobalDBHandler.get_manual_current_price(Asset('btc')) == (A_USD, manual_price)
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert GlobalDBHandler.get_manual_current_prices([Asset('btc'), A_ETH]) == {
+            A_BTC: (A_USD, manual_price),
+        }
+        read_spy.assert_not_called()
+
+    # Delete manual price -> cache invalidated
+    GlobalDBHandler.delete_manual_latest_price(asset=A_BTC)
+    assert GlobalDBHandler.get_manual_current_price(A_BTC) is None
+
+
+def _insert_manual_eth_price(cursor: DBCursor, price: str) -> None:
+    cursor.execute(
+        'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+        'VALUES (?, ?, ?, ?, ?)',
+        ('ETH', 'USD', HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(), ts_now(), price),
+    )
+
+
+@pytest.mark.parametrize('warm_cache', [True, False])
+@pytest.mark.parametrize('use_savepoint', [True, False])
+def test_manual_current_prices_cache_skips_uncommitted_and_rolled_back_writes(
+        globaldb: GlobalDBHandler,
+        warm_cache: bool,
+        use_savepoint: bool,
+) -> None:
+    """Active writes must see their own changes without caching rolled-back rows."""
+    if warm_cache:
+        assert globaldb.get_manual_current_price(A_ETH) is None
+
+    with (  # noqa: PT012  # rollback must follow the reads inside the transaction
+        pytest.raises(RuntimeError, match='rollback'),
+        (globaldb.conn.savepoint_ctx() if use_savepoint else globaldb.conn.write_ctx()) as cursor,
+    ):
+        _insert_manual_eth_price(cursor, '9999')
+        expected = (A_USD, Price(FVal('9999')))
+        assert globaldb.get_manual_current_price(A_ETH) == expected
+        assert globaldb.get_manual_current_prices([A_ETH]) == {A_ETH: expected}
+        raise RuntimeError('rollback')
+
+    assert globaldb.get_manual_current_price(A_ETH) is None
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert globaldb.get_manual_current_price(A_ETH) is None
+        read_spy.assert_not_called()
+
+
+def test_manual_prices_skip_cache_if_state_changes_during_read(globaldb: GlobalDBHandler) -> None:
+    """Do not publish rows read across a concurrent write."""
+    states = [globaldb.get_change_state(), None]
+    with patch.object(globaldb, 'get_change_state', side_effect=states):
+        assert globaldb.get_manual_current_price(A_ETH) is None
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert globaldb.get_manual_current_price(A_ETH) is None
+        read_spy.assert_called_once()
+
+
+def test_manual_current_oracle_processing_pairs_thread_local(globaldb: GlobalDBHandler) -> None:
+    """Concurrent threads querying the same pair must not race or falsely flag recursion."""
+    oracle = ManualCurrentOracle()
+    btc = A_BTC.resolve_to_asset_with_oracles()
+    usd = A_USD.resolve_to_asset_with_oracles()
+    manual_price = Price(FVal('100'))
+    GlobalDBHandler.add_manual_latest_price(from_asset=A_BTC, to_asset=A_EUR, price=manual_price)
+    barrier = threading.Barrier(2)
+    results: list[Price] = []
+    errors: list[BaseException] = []
+
+    def fake_find_price(from_asset: Asset, to_asset: Asset) -> Price:
+        barrier.wait(timeout=5)
+        return Price(FVal('2'))
+
+    def worker() -> None:
+        try:
+            results.append(oracle.query_current_price(btc, usd))
+        except BaseException as exc:
+            errors.append(exc)
+
+    with patch.object(Inquirer, 'find_price', side_effect=fake_find_price):
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+    assert errors == []
+    assert results == [Price(FVal('200')), Price(FVal('200'))]
+
+
+def test_manual_prices_follow_committed_writes(globaldb: GlobalDBHandler) -> None:
+    """A committed change outside the price helpers must invalidate an already warm cache."""
+    assert globaldb.get_manual_current_price(A_ETH) is None
+    with globaldb.conn.write_ctx() as cursor:
+        _insert_manual_eth_price(cursor, '42')
+    assert globaldb.get_manual_current_price(A_ETH) == (A_USD, Price(FVal(42)))
+
+
+def test_manual_price_lookup_isolates_invalid_rows(globaldb: GlobalDBHandler) -> None:
+    """An invalid price for an unrelated pair must not break all current price lookups."""
+    with globaldb.conn.write_ctx() as cursor:
+        _insert_manual_eth_price(cursor, 'bad')
+    assert globaldb.get_manual_current_prices([A_BTC]) == {}
+    assert globaldb.get_manual_current_price(A_BTC) is None
+
+
+def test_price_cache_keys_match_sqlite_nocase(globaldb: GlobalDBHandler) -> None:
+    """SQLite NOCASE folds ASCII letters only. The Kelvin sign is distinct from K."""
+    asset, other = Asset('KRW'), Asset('\N{KELVIN SIGN}RW')
+    price, ts = Price(FVal(2)), ts_now()
+    globaldb.add_manual_latest_price(from_asset=asset, to_asset=A_USD, price=price)
+    assert globaldb.get_manual_current_price(Asset('krw')) == (A_USD, price)
+    assert globaldb.get_manual_current_price(other) is None
+    result = globaldb.get_historical_prices(
+        [(asset, A_USD, ts), (other, A_USD, ts)],
+        max_seconds_distance=60,
+    )
+    assert result[0] is not None and result[0].price == price
+    assert result[1] is None
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+def test_fiat_pair_cache_invalidates_on_historical_price_mutations(
+        inquirer: Inquirer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Cached fiat pair rates must invalidate on historical add, edit, delete, and rollback."""
+    Inquirer._cached_current_price.clear()
+    now = ts_now()
+    manual_ts = Timestamp(now - 60)
+    fallback_ts = Timestamp(now - 120)
+    globaldb.add_historical_prices([
+        HistoricalPrice(
+            from_asset=A_EUR,
+            to_asset=A_USD,
+            source=HistoricalPriceOracle.XRATESCOM,
+            timestamp=fallback_ts,
+            price=Price(FVal('1.05')),
+        ),
+    ])
+    globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=manual_ts,
+        price=Price(FVal('1.10')),
+    ))
+
+    # First read populates the in-memory cache; second read must serve from memory.
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.10'))
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.10'))
+        read_spy.assert_not_called()
+
+    # Edit manual price -> cached fiat pair must immediately reflect the updated rate.
+    assert globaldb.edit_manual_price(HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=manual_ts,
+        price=Price(FVal('1.20')),
+    )) is True
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.20'))
+
+    # Add a newer manual price -> cached fiat pair must immediately reflect the new rate.
+    newer_ts = Timestamp(now - 10)
+    assert globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=newer_ts,
+        price=Price(FVal('1.25')),
+    )) is True
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.25'))
+
+    # Delete manual prices -> cached fiat pair must fall back to the remaining historical rate.
+    assert globaldb.delete_historical_price(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        timestamp=newer_ts,
+        source_type=HistoricalPriceOracle.MANUAL,
+    ) is True
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.20'))
+    assert globaldb.delete_historical_price(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        timestamp=manual_ts,
+        source_type=HistoricalPriceOracle.MANUAL,
+    ) is True
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.05'))
+
+    # Rolled-back write must be visible inside the transaction without poisoning the cache.
+    with (  # noqa: PT012  # rollback must follow the lookup inside the transaction
+        pytest.raises(RuntimeError, match='rollback'),
+        globaldb.conn.write_ctx() as cursor,
+    ):
+        cursor.execute(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            'VALUES (?, ?, ?, ?, ?)',
+            ('EUR', 'USD', HistoricalPriceOracle.MANUAL.serialize_for_db(), now, '9.99'),
+        )
+        assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('9.99'))
+        raise RuntimeError('rollback')
+
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.05'))
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+def test_manual_current_prices_deterministic_selection_with_multiple_rows(
+        inquirer: Inquirer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Multiple MANUAL_CURRENT rows for one asset must select deterministically across
+    single/bulk, cold/warm, and Inquirer lookups, even with mixed-case stored identifiers."""
+    manual_current = HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db()
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            'VALUES (?, ?, ?, ?, ?)',
+            [
+                # Different denominations: EUR precedes USD even with a later timestamp
+                ('BTC', 'USD', manual_current, 1000, '42'),
+                ('BTC', 'EUR', manual_current, 2000, '37'),
+                # Same denomination, different timestamps: earlier timestamp wins
+                ('ETH', 'USD', manual_current, 2000, '3500'),
+                ('ETH', 'USD', manual_current, 1000, '3000'),
+            ],
+        )
+
+    expected_btc = (A_EUR, Price(FVal('37')))
+    expected_eth = (A_USD, Price(FVal('3000')))
+
+    # Cold bulk read, warm bulk read, and single lookups must all agree
+    assert globaldb.get_manual_current_prices([A_BTC, A_ETH]) == {
+        A_BTC: expected_btc,
+        A_ETH: expected_eth,
+    }
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert globaldb.get_manual_current_prices([A_BTC, A_ETH]) == {
+            A_BTC: expected_btc,
+            A_ETH: expected_eth,
+        }
+        assert globaldb.get_manual_current_price(A_BTC) == expected_btc
+        assert globaldb.get_manual_current_price(A_ETH) == expected_eth
+        read_spy.assert_not_called()
+
+    # Mixed-case stored identifiers must return canonical keys, stay consistent across
+    # cold/warm reads, and be picked up by Inquirer without falling through to external oracles
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.execute(
+            'DELETE FROM price_history WHERE source_type=? AND from_asset=?',
+            (manual_current, 'BTC'),
+        )
+        cursor.executemany(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            'VALUES (?, ?, ?, ?, ?)',
+            [
+                ('btc', 'EUR', manual_current, 2000, '37'),
+                ('BTC', 'USD', manual_current, 1000, '42'),
+            ],
+        )
+
+    cold_result = globaldb.get_manual_current_prices([A_BTC])
+    assert cold_result == {A_BTC: expected_btc}
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert globaldb.get_manual_current_prices([A_BTC]) == cold_result
+        assert globaldb.get_manual_current_price(A_BTC) == expected_btc
+        read_spy.assert_not_called()
+
+    Inquirer._cached_current_price.clear()
+    globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=ts_now(),
+        price=Price(FVal('2')),
+    ))
+    with patch.object(
+        Inquirer,
+        '_query_oracle_instances',
+        side_effect=AssertionError('should not fall through to external oracles'),
+    ):
+        assert Inquirer.find_prices_and_oracles([A_BTC], A_USD) == {
+            A_BTC: (Price(FVal('74')), CurrentPriceOracle.MANUALCURRENT),
+        }
+        assert Inquirer.find_price(A_BTC, A_USD, ignore_cache=True) == Price(FVal('74'))

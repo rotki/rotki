@@ -17,9 +17,11 @@ from rotkehlchen.chain.evm.decoding.structures import (
     DecoderContext,
     EvmDecodingOutput,
 )
+from rotkehlchen.chain.evm.types import RemoteDataQueryStatus
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.globaldb.handler import GlobalDBHandler, GlobalDBState
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChainID, ChecksumEvmAddress
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
 CACHE_QUERY_METHOD_TYPE = (
     Callable[
         [
@@ -458,6 +461,7 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         # enricher rules run for every token transfer and are not gated on reload_data()
         # having populated the mapping, so they can be reached while this is still empty.
         self.cache_data: tuple[dict[ChecksumEvmAddress, Any] | set[ChecksumEvmAddress], ...] = ()
+        self._loaded_globaldb_state: GlobalDBState | None = None
 
     def cached_container(self, index: int) -> dict[ChecksumEvmAddress, Any] | set[ChecksumEvmAddress] | None:  # noqa: E501
         """Return the cache container at `index`, or None if the cache is not loaded yet."""
@@ -478,12 +482,20 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         If a query happens and any new mappings are generated they are returned,
         otherwise `None` is returned.
         """
-        self.evm_inquirer.ensure_cache_data_is_updated(
+        status = self.evm_inquirer.ensure_cache_data_is_updated(
             cache_type=self.cache_type_to_check_for_freshness,
             query_method=self.query_data_method,
             chain_id=self.chain_id,
             cache_key_parts=(str(self.chain_id.serialize_for_db()),) if self.chain_id else None,
         )
+        pre_read_state = GlobalDBHandler().get_change_state()
+        if (
+            status in (RemoteDataQueryStatus.NO_UPDATE, RemoteDataQueryStatus.FAILED) and
+            len(self.cache_data) != 0 and
+            pre_read_state is not None and
+            self._loaded_globaldb_state == pre_read_state
+        ):
+            return None
 
         if self.chain_id is None:
             new_cache_data = self.read_data_from_cache_method()
@@ -500,6 +512,9 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         ]
 
         self.cache_data = new_cache_data
+        self._loaded_globaldb_state = (
+            pre_read_state if pre_read_state == GlobalDBHandler().get_change_state() else None
+        )
         self.post_cache_update_callback()
         if sum(len(x) for x in cache_diff) == 0:
             return None

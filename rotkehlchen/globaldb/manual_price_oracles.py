@@ -1,11 +1,12 @@
 import logging
+import threading
 from typing import TYPE_CHECKING
 
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.defi import DefiPoolError
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import PriceQueryUnsupportedAsset
-from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.handler import GlobalDBHandler, price_asset_key
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.interfaces import CurrentPriceOracleInterface
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -26,7 +27,16 @@ class ManualCurrentOracle(CurrentPriceOracleInterface, DBSetterMixin):
     def __init__(self) -> None:
         super().__init__(oracle_name='manual current price oracle')
         self.db: DBHandler | None = None
-        self.processing_pairs: set[tuple[Asset, Asset]] = set()
+        self._processing_pairs_local = threading.local()
+
+    @property
+    def processing_pairs(self) -> set[tuple[Asset, Asset]]:
+        """Per-thread set of currently-evaluating pairs to guard against recursion safely."""
+        pairs: set[tuple[Asset, Asset]] | None = getattr(self._processing_pairs_local, 'pairs', None)  # noqa: E501
+        if pairs is None:
+            pairs = set()
+            self._processing_pairs_local.pairs = pairs
+        return pairs
 
     def _get_name(self) -> str:
         return self.name
@@ -55,20 +65,28 @@ class ManualCurrentOracle(CurrentPriceOracleInterface, DBSetterMixin):
     ) -> dict[AssetWithOracles, Price]:
         """Read manual prices in one query and reuse denomination conversions."""
         manual_prices = GlobalDBHandler.get_manual_current_prices(list(set(from_assets)))
+        if len(manual_prices) == 0:
+            return {}
+
+        manual_prices_by_key = {
+            price_asset_key(asset.identifier): manual_price
+            for asset, manual_price in manual_prices.items()
+        }
+        processing_pairs = self.processing_pairs
         prices, conversion_prices = {}, {}
         for from_asset in from_assets:
             pair = from_asset, to_asset
-            if pair in self.processing_pairs:
+            if pair in processing_pairs:
                 log.warning(
                     'Recursive price query detected for from_asset=%s -> to_asset=%s. Skipping.',
                     from_asset,
                     to_asset,
                 )
                 continue
-            if (manual_price := manual_prices.get(from_asset)) is None:
+            if (manual_price := manual_prices_by_key.get(price_asset_key(from_asset.identifier))) is None:  # noqa: E501
                 continue
 
-            self.processing_pairs.add(pair)
+            processing_pairs.add(pair)
             try:
                 current_to_asset, current_price = manual_price
                 if current_to_asset not in conversion_prices:
@@ -85,6 +103,6 @@ class ManualCurrentOracle(CurrentPriceOracleInterface, DBSetterMixin):
                     e,
                 )
             finally:
-                self.processing_pairs.remove(pair)
+                processing_pairs.remove(pair)
 
         return prices

@@ -13,7 +13,10 @@ from rotkehlchen.chain.evm.constants import (
     SWAPPED_TOPIC,
     ZERO_ADDRESS,
 )
-from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface, ReloadableDecoderMixin
+from rotkehlchen.chain.evm.decoding.interfaces import (
+    EvmDecoderInterface,
+    ReloadableDecoderMixin,
+)
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
     ActionItem,
@@ -21,7 +24,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
     EvmDecodingOutput,
 )
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
-from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.handler import GlobalDBHandler, GlobalDBState
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChecksumEvmAddress
@@ -79,6 +82,7 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         )
         self.pools: set[ChecksumEvmAddress] = set()
         self.sy_tokens: set[ChecksumEvmAddress] = set()
+        self._loaded_globaldb_state: GlobalDBState | None = None
 
     def _decode_pendle_events(self, context: DecoderContext) -> EvmDecodingOutput:
         """This method decodes the following pendle events:
@@ -680,29 +684,39 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def reload_data(self) -> Mapping[ChecksumEvmAddress, tuple[Any, ...]] | None:
+        chain_id_str = str(self.node_inquirer.chain_id.serialize())
         if should_update_protocol_cache(
                 userdb=self.base.database,
                 cache_key=CacheType.PENDLE_POOLS,
-                args=(str(self.node_inquirer.chain_id.serialize()),),
+                args=(chain_id_str,),
         ) or should_update_protocol_cache(
             userdb=self.base.database,
             cache_key=CacheType.PENDLE_SY_TOKENS,
-            args=(str(self.node_inquirer.chain_id.serialize()),),
+            args=(chain_id_str,),
         ):
             query_pendle_markets(self.node_inquirer.chain_id)
-        elif len(self.pools) != 0 and len(self.sy_tokens) == 0:
+        elif (
+            len(self.pools) != 0 and
+            len(self.sy_tokens) != 0 and
+            (current_state := GlobalDBHandler().get_change_state()) is not None and
+            self._loaded_globaldb_state == current_state
+        ):
             return None  # we didn't update the globaldb cache, and we have the data already
 
+        pre_read_state = GlobalDBHandler().get_change_state()
         with GlobalDBHandler().conn.read_ctx() as cursor:
             self.pools = set(globaldb_get_general_cache_values(  # type: ignore[arg-type]  # addresses are always checksummed
                 cursor=cursor,
-                key_parts=(CacheType.PENDLE_POOLS, str(self.node_inquirer.chain_id.serialize())),
+                key_parts=(CacheType.PENDLE_POOLS, chain_id_str),
             ))
             self.sy_tokens = set(globaldb_get_general_cache_values(  # type: ignore[arg-type]  # addresses are always checksummed
                 cursor=cursor,
-                key_parts=(CacheType.PENDLE_SY_TOKENS, str(self.node_inquirer.chain_id.serialize())),  # noqa: E501
+                key_parts=(CacheType.PENDLE_SY_TOKENS, chain_id_str),
             ))
 
+        self._loaded_globaldb_state = (
+            pre_read_state if pre_read_state == GlobalDBHandler().get_change_state() else None
+        )
         return self.addresses_to_decoders()
 
     def addresses_to_decoders(self) -> dict[ChecksumEvmAddress, tuple[Any, ...]]:

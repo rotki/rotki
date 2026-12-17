@@ -1,5 +1,6 @@
 import logging
-from contextlib import ExitStack
+import threading
+from contextlib import ExitStack, contextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
@@ -94,11 +95,14 @@ mocked_prices = {
 
 
 @pytest.fixture(name='fake_price_historian')
-def fixture_fake_price_historian(historical_price_oracles_order):
+def fixture_fake_price_historian(
+        historical_price_oracles_order,
+        inquirer: Inquirer,  # pylint: disable=unused-argument  # initializes pegged assets
+):
     # NB: custom fixture for quick unit testing. Do not export.
     # Since this is a singleton and we want it initialized everytime the fixture
     # is called make sure its instance is always starting from scratch
-    PriceHistorian._PriceHistorian__instance = None
+    PriceHistorian._PriceHistorian__instance = None  # type: ignore[attr-defined]
     price_historian = PriceHistorian(
         data_directory=MagicMock(spec=Path),
         cryptocompare=MagicMock(spec=Cryptocompare),
@@ -111,7 +115,8 @@ def fixture_fake_price_historian(historical_price_oracles_order):
         uniswapv3=MagicMock(spec=UniswapV3Oracle),
     )
     price_historian.set_oracles_order(historical_price_oracles_order)
-    return price_historian
+    yield price_historian
+    PriceHistorian._PriceHistorian__instance = None  # type: ignore[attr-defined]
 
 
 def test_all_common_methods_implemented():
@@ -2017,3 +2022,279 @@ def test_fiat_rate_source_outage_is_flagged_when_other_lacks_rate(
     assert xratescom.call_count == frankfurter.call_count == 1
     assert exception.rate_limited is rate_limited
     assert exception.remote_error is remote_error
+
+
+def test_price_historian_skips_fiat_resolve_for_crypto_and_resolves_evm_token_once(
+        globaldb: GlobalDBHandler,
+        fake_price_historian: PriceHistorian,
+        inquirer: Inquirer,  # pylint: disable=unused-argument
+) -> None:
+    """Crypto lookups must not raise WrongAssetType via resolve_to_fiat_asset,
+    and get_price_for_special_asset must resolve an EVM token at most once."""
+    ts = Timestamp(1720000000)
+    expected = Price(FVal('2500'))
+    globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_ETH,
+        to_asset=A_USD,
+        price=expected,
+        timestamp=ts,
+        source=HistoricalPriceOracle.MANUAL,
+    ))
+    with patch.object(
+        Asset,
+        'resolve_to_fiat_asset',
+        side_effect=AssertionError('should not call resolve_to_fiat_asset for crypto'),
+    ):
+        assert fake_price_historian.query_historical_price(A_ETH, A_USD, ts) == expected
+
+    # Regular ERC20 token (A_AAVE) should resolve_to_evm_token only once in special-asset check
+    aave_asset = Asset(A_AAVE.identifier)
+    with patch.object(
+        Asset,
+        'resolve_to_evm_token',
+        wraps=Asset.resolve_to_evm_token,
+        autospec=True,
+    ) as resolve_spy:
+        fake_price_historian.get_price_for_special_asset(
+            from_asset=aave_asset,
+            to_asset=A_USD,
+            timestamp=ts,
+        )
+        assert resolve_spy.call_count == 1
+
+
+def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
+        globaldb: GlobalDBHandler,
+) -> None:
+    """get_historical_prices preserves exact distance bounds, equidistant MANUAL priority,
+    case-insensitivity, duplicate deduplication, and ordering via indexed neighbor lookups."""
+    assert globaldb.get_historical_prices([], max_seconds_distance=DAY_IN_SECONDS) == []
+    assert globaldb.get_historical_prices(
+        [(A_BTC, A_USD, Timestamp(1000))],
+        max_seconds_distance=-1,
+    ) == [None]
+
+    base_ts = Timestamp(1700000000)
+    # Seed equidistant points:
+    # - base_ts - 100: COINGECKO (100)
+    # - base_ts + 100: MANUAL (200) -> must beat equidistant COINGECKO at base_ts!
+    # - base_ts + 500: MANUAL (300) and COINGECKO (301) -> MANUAL must win at base_ts + 500
+    # - base_ts + 700: COINGECKO (400) -> equidistant MANUAL(500) must beat CG(700) at +600
+    # - base_ts + 760: COINGECKO (450) -> closer non-manual beats farther MANUAL
+    entries = [
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts - 100), Price(FVal(100))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 100), Price(FVal(200))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 500), Price(FVal(301))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 500), Price(FVal(300))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 700), Price(FVal(400))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 760), Price(FVal(450))),  # noqa: E501
+        # Far-apart point (30 days later)
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 30 * DAY_IN_SECONDS), Price(FVal(999))),  # noqa: E501
+    ]
+    globaldb.add_historical_prices(entries)
+
+    # Unsorted + mixed-case + duplicate queries
+    contiguous_queries = [
+        (Asset('btc'), Asset('usd'), Timestamp(base_ts + 600)),  # equidistant 500(MANUAL) vs 700
+        (A_BTC, A_USD, Timestamp(base_ts)),                      # equidistant -100 vs +100(MANUAL)
+        (A_BTC, A_USD, Timestamp(base_ts + 500)),                # exact match: MANUAL beats CG
+        (A_BTC, A_USD, Timestamp(base_ts + 720)),                # closer CG(700) vs CG(760)
+        (Asset('btc'), Asset('usd'), Timestamp(base_ts + 500)),  # duplicate (case-insensitive)
+    ]
+    orig_read_snapshot_ctx = globaldb.conn.read_snapshot_ctx
+    execute_count = 0
+
+    class _CountingCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            nonlocal execute_count
+            if 'price_history' in sql:
+                execute_count += 1
+            return self._inner.execute(sql, *args, **kwargs)
+
+    @contextmanager
+    def _counting_read_snapshot_ctx():
+        with orig_read_snapshot_ctx() as cursor:
+            yield _CountingCursor(cursor)
+
+    with patch.object(globaldb.conn, 'read_snapshot_ctx', side_effect=_counting_read_snapshot_ctx):
+        res = globaldb.get_historical_prices(contiguous_queries, max_seconds_distance=200)
+
+    # Exact hit at +500 uses 1 lookup (skips left), its duplicate uses 0 lookups, and the
+    # 3 non-exact queries each use 2 bounded neighbor lookups -> 7 executes total.
+    assert execute_count == 7
+    assert [(r.price, r.source, r.timestamp) if r else None for r in res] == [
+        (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 600)),
+        (Price(FVal(200)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts)),
+        (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 500)),
+        (Price(FVal(400)), HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 720)),
+        (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 500)),
+    ]
+
+    # Far-apart timestamps (30 days apart with max_distance=200)
+    far_res = globaldb.get_historical_prices(
+        [
+            (A_BTC, A_USD, Timestamp(base_ts + 30 * DAY_IN_SECONDS)),
+            (A_BTC, A_USD, Timestamp(base_ts)),
+            (A_BTC, A_USD, Timestamp(base_ts + 15 * DAY_IN_SECONDS)),
+        ],
+        max_seconds_distance=200,
+    )
+    assert [r.price if r else None for r in far_res] == [Price(FVal(999)), Price(FVal(200)), None]
+
+
+def test_get_historical_prices_bounds_rows_on_dense_and_sparse_windows(
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Both narrow and wide (±24h) daily queries over a dense minute-level cache must fetch
+    only bounded nearest-neighbor rows instead of materializing whole intervals."""
+    base_ts = Timestamp(1700000000)
+    days = 5
+    coingecko = HistoricalPriceOracle.COINGECKO.serialize_for_db()
+    # Populate 1 price per minute across 5 days (~7,200 rows)
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT OR IGNORE INTO price_history('
+            'from_asset, to_asset, source_type, timestamp, price'
+            ') VALUES (?, ?, ?, ?, ?)',
+            [
+                ('BTC', 'USD', coingecko, base_ts + offset, str(10000 + offset // 60))
+                for offset in range(-60, days * DAY_IN_SECONDS + 120, 60)
+            ],
+        )
+
+    exact_daily_queries = [
+        (A_BTC, A_USD, Timestamp(base_ts + day * DAY_IN_SECONDS))
+        for day in range(days)
+    ]
+    offset_daily_queries = [
+        (A_BTC, A_USD, Timestamp(base_ts + day * DAY_IN_SECONDS + 20))
+        for day in range(days)
+    ]
+
+    orig_read_snapshot_ctx = globaldb.conn.read_snapshot_ctx
+    rows_fetched = 0
+
+    class _CountingResult:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def fetchone(self) -> Any:
+            nonlocal rows_fetched
+            row = self._inner.fetchone()
+            if row is not None:
+                rows_fetched += 1
+            return row
+
+    class _CountingCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            result = self._inner.execute(sql, *args, **kwargs)
+            if 'price_history' not in sql:
+                return result
+            return _CountingResult(result)
+
+    @contextmanager
+    def _counting_read_snapshot_ctx():
+        with orig_read_snapshot_ctx() as cursor:
+            yield _CountingCursor(cursor)
+
+    expected_prices = [
+        Price(FVal(10000 + (day * DAY_IN_SECONDS) // 60))
+        for day in range(days)
+    ]
+
+    for tolerance in (60, DAY_IN_SECONDS):
+        for source in (None, HistoricalPriceOracle.COINGECKO):
+            # Exact hits fetch 1 row per query (skips left lookup)
+            rows_fetched = 0
+            with patch.object(
+                globaldb.conn,
+                'read_snapshot_ctx',
+                side_effect=_counting_read_snapshot_ctx,
+            ):
+                exact_res = globaldb.get_historical_prices(
+                    exact_daily_queries,
+                    max_seconds_distance=tolerance,
+                    source=source,
+                )
+            assert rows_fetched == days
+            assert [r.price if r else None for r in exact_res] == expected_prices
+
+            # Non-exact hits (+20s) fetch at most 2 rows per query (right + left)
+            rows_fetched = 0
+            with patch.object(
+                globaldb.conn,
+                'read_snapshot_ctx',
+                side_effect=_counting_read_snapshot_ctx,
+            ):
+                offset_res = globaldb.get_historical_prices(
+                    offset_daily_queries,
+                    max_seconds_distance=tolerance,
+                    source=source,
+                )
+            assert rows_fetched == days * 2
+            assert [r.price if r else None for r in offset_res] == expected_prices
+
+
+def test_get_historical_prices_reads_both_neighbors_from_same_snapshot(
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Deleting cached prices between the right and left neighbor lookups must not
+    return a farther right-side price that was never nearest in either DB state."""
+    target_ts = Timestamp(1700000000)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(target_ts - 10), Price(FVal(100))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(target_ts + 30), Price(FVal(300))),  # noqa: E501
+    ])
+
+    orig_read_snapshot_ctx = globaldb.conn.read_snapshot_ctx
+    delete_done = threading.Event()
+    delete_errors: list[BaseException] = []
+
+    def _delete_prices() -> None:
+        try:
+            globaldb.delete_historical_prices(from_asset=A_BTC, to_asset=A_USD)
+        except BaseException as exc:
+            delete_errors.append(exc)
+        finally:
+            delete_done.set()
+
+    deleter = threading.Thread(target=_delete_prices)
+
+    class _ConcurrentDeleteCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self._selects = 0
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            result = self._inner.execute(sql, *args, **kwargs)
+            self._selects += 1
+            if self._selects == 1:
+                # Attempt a concurrent deletion between the right and left neighbor lookups.
+                deleter.start()
+                delete_done.wait(timeout=0.05)
+            return result
+
+    @contextmanager
+    def _intercepting_snapshot_ctx():
+        with orig_read_snapshot_ctx() as cursor:
+            yield _ConcurrentDeleteCursor(cursor)
+
+    with patch.object(globaldb.conn, 'read_snapshot_ctx', side_effect=_intercepting_snapshot_ctx):
+        res = globaldb.get_historical_prices(
+            [(A_BTC, A_USD, target_ts)],
+            max_seconds_distance=60,
+        )
+
+    deleter.join(timeout=5)
+    assert delete_done.is_set()
+    assert delete_errors == []
+    assert res[0] is not None
+    assert res[0].price == Price(FVal(100))
+    # Subsequent lookup observes the committed deletion
+    assert globaldb.get_historical_prices([(A_BTC, A_USD, target_ts)], max_seconds_distance=60) == [None]  # noqa: E501

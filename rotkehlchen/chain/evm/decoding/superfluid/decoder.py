@@ -11,7 +11,10 @@ from rotkehlchen.assets.utils import (
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.ethereum.utils import should_update_protocol_cache
-from rotkehlchen.chain.evm.decoding.interfaces import EvmDecoderInterface, ReloadableDecoderMixin
+from rotkehlchen.chain.evm.decoding.interfaces import (
+    EvmDecoderInterface,
+    ReloadableDecoderMixin,
+)
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
     DecoderContext,
@@ -29,7 +32,7 @@ from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
-from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.handler import GlobalDBHandler, GlobalDBState
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChecksumEvmAddress, TokenKind
@@ -61,6 +64,7 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
     ):
         super().__init__(evm_inquirer, base_tools, msg_aggregator)
         self.supertoken_addresses: dict[ChecksumEvmAddress, ChecksumEvmAddress | None] = {}
+        self._loaded_globaldb_state: GlobalDBState | None = None
         assert self.node_inquirer.chain_id in CFA_V1_ADDRESSES, f'No Superfluid CFA address defined for {self.node_inquirer.chain_id.name}'  # noqa: E501
         self.cfa_v1_address = CFA_V1_ADDRESSES[self.node_inquirer.chain_id]
 
@@ -68,13 +72,21 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         """Ensure the super token list is up to date.
         Returns a fresh addresses to decoders mapping.
         """
+        chain_id_str = str(self.node_inquirer.chain_id.serialize())
         if should_update_protocol_cache(
                 userdb=self.base.database,
                 cache_key=CacheType.SUPERFLUID_TOKEN_LIST_VERSION,
-                args=((chain_id_str := str(self.node_inquirer.chain_id.serialize())),),
+                args=(chain_id_str,),
         ) is True:
             query_superfluid_tokens(chain_id=self.node_inquirer.chain_id)
+        elif (
+            len(self.supertoken_addresses) != 0 and
+            (current_state := GlobalDBHandler().get_change_state()) is not None and
+            self._loaded_globaldb_state == current_state
+        ):
+            return None
 
+        pre_read_state = GlobalDBHandler().get_change_state()
         with GlobalDBHandler().conn.read_ctx() as cursor:
             cached_super_tokens = globaldb_get_general_cache_values(
                 cursor=cursor,
@@ -88,6 +100,9 @@ class SuperfluidCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
                 if underlying_address != 'native' else None
             )
 
+        self._loaded_globaldb_state = (
+            pre_read_state if pre_read_state == GlobalDBHandler().get_change_state() else None
+        )
         return self.addresses_to_decoders()
 
     def _get_or_create_super_token(self, address: ChecksumEvmAddress) -> EvmToken:

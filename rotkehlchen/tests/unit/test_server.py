@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import subprocess  # noqa: S404
 import sys
@@ -11,7 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from flask import Flask
 
+from rotkehlchen.api.server import APIServer
 from rotkehlchen.server import RotkehlchenServer
 
 
@@ -114,3 +117,43 @@ def test_main_logs_shutdown_error_and_exits_nonzero() -> None:
 
     log.exception.assert_called_once_with('Backend shutdown failed')
     exit_process.assert_called_once_with(1)
+
+
+def test_before_request_callback_debug_logging_keeps_percent_escapes_literal(
+        caplog: pytest.LogCaptureFixture,
+) -> None:
+    """before_request_callback keeps percent escapes literal and redacts secrets in DEBUG logs."""
+    app = Flask(__name__)
+    api_server = object.__new__(APIServer)
+    api_server.loopback_hosts_only = False
+    api_server.cors_origins = []
+    api_server.rest_api = MagicMock()
+    api_server.rest_api.session_key = None
+    api_server.rest_api.session_store = None
+
+    with (
+        patch('rotkehlchen.api.server.log.isEnabledFor', return_value=False),
+        patch('rotkehlchen.api.server.log.debug') as debug_spy,
+        app.test_request_context(
+            '/api/1/version',
+            method='POST',
+            json={'hello': 'world'},
+        ),
+    ):
+        assert api_server.before_request_callback() is None
+        debug_spy.assert_not_called()
+
+    # Exercise the real adapter. Percent escapes in request fields must stay literal.
+    with (
+        caplog.at_level(logging.DEBUG, logger='rotkehlchen.api.server'),
+        app.test_request_context(
+            '/api/1/version?q=hello%20world',
+            method='POST',
+            json={'label': '50% off', 'password': 'secret'},
+        ),
+    ):
+        assert api_server.before_request_callback() is None
+        assert 'hello%20world' in caplog.text
+        assert '50% off' in caplog.text
+        assert 'secret' not in caplog.text
+        assert '[REDACTED]' in caplog.text
