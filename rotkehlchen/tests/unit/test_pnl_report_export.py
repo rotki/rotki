@@ -72,6 +72,10 @@ from rotkehlchen.history.events.structures.types import HistoryEventSubType, His
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN
 from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.events import update_asset_movement_matched_event
+from rotkehlchen.tests.unit.test_cost_basis_materialization import (
+    run_balancer_exit,
+    run_curve_lifecycle,
+)
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
     make_evm_event,
@@ -3226,3 +3230,54 @@ def test_entire_amount_spend_summary_proceeds_reconciliation(
         FVal(grand['proceeds_usd']) - FVal(grand['basis_consumed_usd']) ==
         FVal(grand['total_pnl_usd'])
     )
+
+
+@pytest.mark.parametrize('scenario', ['curve', 'swap', 'carry'])
+def test_lp_csv_reconciliation(database: DBHandler, tmp_path: Path, scenario: str) -> None:
+    if scenario == 'curve':
+        ids = run_curve_lifecycle(database)
+        query = HistoryEventFilterQuery.make(from_ts=Timestamp(1735689600))
+        payouts = ids[-4:-1]
+        payout_basis = '300.226332216543448681'
+        pnl = '0.200097216543448681'
+    else:
+        ids = run_balancer_exit(
+            database, treatment=TxAccountingTreatment.LIQUIDITY_POOL, taxable=scenario == 'swap',
+        )
+        query = HistoryEventFilterQuery.make()
+        payouts = ids[3:6]
+        payout_basis = '600' if scenario == 'swap' else '450'
+        pnl = '49' if scenario == 'swap' else '-76'
+
+    summary = query_pnl_report_summary(database, query)
+    parsed = _export_and_parse(database, tmp_path, list(PnlExportFile), filter_query=query)
+    for kind, (_, rows) in parsed.items():
+        assert len(rows) == summary['export_counts'][kind.value]
+    settings = {r['key']: r['value'] for r in parsed[PnlExportFile.RULES_AND_SETTINGS][1]}
+    assert settings['lp_profit_calculation_method'] == (
+        'value' if scenario == 'curve' else 'hybrid'
+    )
+    acquisitions = {
+        int(r['event_id']): r for r in parsed[PnlExportFile.ACQUISITIONS_AND_TRANSFERS][1]
+    }
+    assert sum(FVal(acquisitions[i]['total_basis_eur']) for i in payouts) == FVal(payout_basis)
+    events = parsed[PnlExportFile.PNL_EVENTS][1]
+    lots = parsed[PnlExportFile.LOT_DISPOSALS][1]
+    assert sum(FVal(r['total_pnl_eur']) for r in events) == FVal(pnl)
+    assert summary['totals']['total_pnl'] == pnl
+    assert [r['total_pnl_eur'] for r in parsed[PnlExportFile.SUMMARY][1] if (
+        r['section'] == 'grand_total'
+    )] == [pnl]
+    for event in events:
+        matched = [r for r in lots if r['disposal_event_id'] == event['event_id']]
+        assert sum(FVal(r['amount_disposed']) for r in matched) == FVal(event['amount'])
+        for column in ('cost_basis_eur', 'proceeds_eur', 'expense_eur', 'total_pnl_eur'):
+            assert sum(FVal(r[column]) for r in matched) == FVal(event[column])
+    if scenario == 'curve':
+        assert acquisitions[ids[8]]['total_basis_eur'] == '0.026235'
+        assert {int(r['acquired_event_id']) for r in lots if (
+            int(r['disposal_event_id']) == ids[-1]
+        )} == {ids[6], ids[8]}
+    elif scenario == 'carry':
+        assert acquisitions[ids[2]]['rule_applied'] == 'spend/return wrapped (balancer-v2)'
+        assert {acquisitions[i]['lot_ids'] for i in payouts} == {str(ids[0])}

@@ -248,6 +248,7 @@ class CostBasisEventRow(NamedTuple):
     is_exit_or_blocknumber: int | None = None
     event_location_label: str | None = None
     event_asset_id: str | None = None
+    pool_basis: FVal | None = None
 
 
 def _extract_int_field(entry: Mapping[str, Any], key: str) -> int | None:
@@ -351,6 +352,7 @@ def _parse_spend_lots(raw_json: str | None) -> _SpendMetadata:
 
 
 class _ReceiveMetadata(NamedTuple):
+    pool_basis: FVal | None = None
     basis_dependency_event_ids: tuple[int, ...] = ()
     swap_out_event_id: int | None = None
     acb_source_event_ids: tuple[int, ...] | None = None
@@ -370,6 +372,7 @@ def _parse_receive_fields(raw_json: str | None) -> _ReceiveMetadata:
         return _ReceiveMetadata()
     raw_acb_sources = metadata.get(ACB_SOURCE_EVENT_IDS)
     return _ReceiveMetadata(
+        pool_basis=_extract_fval_field(metadata, 'pool_basis'),
         basis_dependency_event_ids=tuple(metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())),
         swap_out_event_id=_extract_int_field(metadata, SWAP_OUT_EVENT_ID),
         acb_source_event_ids=None if raw_acb_sources is None else tuple(raw_acb_sources),
@@ -450,6 +453,7 @@ def iter_cost_basis_event_rows(
     bindings = [*base_bindings, *extra_bindings]
     for raw in cursor.execute(query_sql, bindings):
         if raw[12] == CostBasisDirection.SPEND.value:
+            pool_basis = None
             spend_meta = _parse_spend_lots(raw[16])
             lots_consumed = spend_meta.lots
             swap_out_event_id = spend_meta.swap_out_event_id
@@ -464,6 +468,7 @@ def iter_cost_basis_event_rows(
             eth2_receive_breakdown = None
         else:
             recv_meta = _parse_receive_fields(raw[16])
+            pool_basis = recv_meta.pool_basis
             lots_consumed = []
             counts_cost_basis = counts_entire_amount_spend = None
             basis_transfer_in_event_id = None
@@ -517,6 +522,7 @@ def iter_cost_basis_event_rows(
             is_exit_or_blocknumber=raw[29],
             event_location_label=raw[30],
             event_asset_id=raw[31],
+            pool_basis=pool_basis,
         )
 
 
@@ -1241,7 +1247,9 @@ def resolve_effective_rule_label(
             if (
                 row.basis_transfer_in_event_id is not None and
                 rule_info is not None and
-                rule_info.rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
+                rule_info.rule.accounting_treatment in (
+                    TxAccountingTreatment.BASIS_TRANSFER, TxAccountingTreatment.LIQUIDITY_POOL,
+                )
             ):
                 return format_rule_label(rule_info)
             return BUILTIN_RULE_LABEL
@@ -1872,7 +1880,9 @@ class _SummaryAggregator:
             transfer_spend and
             is_paired_basis_transfer_spend and
             rule_info is not None and
-            rule_info.rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
+            rule_info.rule.accounting_treatment in (
+                TxAccountingTreatment.BASIS_TRANSFER, TxAccountingTreatment.LIQUIDITY_POOL,
+            )
         )
         if not (
             is_basis_transfer_spend or (
@@ -2063,7 +2073,9 @@ class _SummaryAggregator:
         for out_event_id, fee_pnl in self.paired_swap_fee_pnl_by_out_id.items():
             if (rule_id := self.attributed_event_rule_ids.get(out_event_id)) is not None:
                 acc = self.rule_accumulators[rule_id]
-                if acc.rule_info.rule.accounting_treatment == TxAccountingTreatment.SWAP:
+                if acc.rule_info.rule.accounting_treatment in (
+                    TxAccountingTreatment.SWAP, TxAccountingTreatment.LIQUIDITY_POOL,
+                ):
                     acc.pnl_impact += fee_pnl
 
     def attribute_unmaterialized_swap_out_rules(

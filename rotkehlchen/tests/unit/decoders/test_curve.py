@@ -3882,8 +3882,23 @@ def test_curve_three_pool_round_trip_gnosis(
         gnosis_inquirer,
         gnosis_transactions,
         load_global_caches,
+        monkeypatch,
 ) -> None:
     """Both mints, including the December deposit, are consumed by the April burn."""
+    from unittest.mock import Mock
+
+    from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
+    from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+    from rotkehlchen.constants.assets import A_EUR
+    from rotkehlchen.db.filtering import HistoryEventFilterQuery
+    from rotkehlchen.db.settings import ModifiableDBSettings
+    from rotkehlchen.history.price import PriceHistorian
+    from rotkehlchen.tasks.historical_balances import Bucket
+    from rotkehlchen.tasks.liquidity_pool_profit import process_liquidity_pool_profits
+    from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
+    from rotkehlchen.types import CostBasisMethod, LiquidityPoolProfitCalculationMethod, Price
+
+    monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', 'True')
     pool = string_to_evm_address('0x14875ba4DD25d985876074C5ca6F9DcbCa20C80e')
     lp_token = f'eip155:100/erc20:{pool}'
     coins = (
@@ -3904,7 +3919,9 @@ def test_curve_three_pool_round_trip_gnosis(
         )
 
     shares: list[FVal] = []
+    decoded_lp_legs: list[EvmEvent] = []
     owner = None
+    first_ts: Timestamp | None = None
     for tx_hex, amounts, lp_amount, is_exit in (
         ('0x330dd5c21dea6dafa2a68c8762f1d1ecc3832c55bf9fa2f1fa7b31f0aaef8c22',
          ('100', '100', '100'), '300', False),
@@ -3921,6 +3938,7 @@ def test_curve_three_pool_round_trip_gnosis(
             )
         if owner is None:
             owner = tx.from_address
+            first_ts = Timestamp(tx.timestamp)
             with database.user_write() as cursor:
                 database.add_blockchain_accounts(cursor, [
                     BlockchainAccountData(SupportedBlockchain.GNOSIS, owner),
@@ -3961,6 +3979,7 @@ def test_curve_three_pool_round_trip_gnosis(
             leg.location_label == owner and leg.counterparty == CPT_CURVE and
             leg.extra_data == lp_data for leg in legs
         )
+        decoded_lp_legs.extend(legs)
         share = legs.pop(0 if is_exit else -1)
         assert (share.asset.identifier, share.amount, share.address) == (
             lp_token, FVal(lp_amount), ZERO_ADDRESS,
@@ -3981,3 +4000,90 @@ def test_curve_three_pool_round_trip_gnosis(
         ]
 
     assert shares[0] + shares[1] == shares[2]
+    assert first_ts is not None and owner is not None
+
+    # Pass decoded Curve legs (already persisted by get_decoded_events_of_transaction) through
+    # LP profit processing and cost basis at fixed EUR 1/unit, excluding gas.
+    with database.user_write() as cursor:
+        cursor.execute(
+            'DELETE FROM history_events WHERE identifier IN ('
+            'SELECT identifier FROM chain_events_info WHERE counterparty=?)',
+            (CPT_GAS,),
+        )
+    for event_type, event_subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database=database,
+            event_type=event_type,
+            event_subtype=event_subtype,
+            counterparty=CPT_CURVE,
+            accounting_treatment=TxAccountingTreatment.SWAP,
+        )
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.REWARD,
+        taxable=True,
+    )
+    seed_ts = Timestamp(first_ts - 60)
+    seed_events = [
+        EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(seed_ts * 1000),
+            location=LOCATION_GNOSIS,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=Asset(f'eip155:100/erc20:{coin}'),
+            amount=FVal(qty),
+            location_label=owner,
+        ) for coin, qty in zip(coins, ('100', '100.026235', '100'), strict=True)
+    ]
+    coin_assets = {Asset(f'eip155:100/erc20:{coin}') for coin in coins}
+    timestamps = {seed_ts, *(Timestamp(ev.timestamp // 1000) for ev in decoded_lp_legs)}
+    price_map = {(asset, ts): FVal(1) for asset in coin_assets for ts in timestamps}
+    run_cost_basis(
+        database=database,
+        events=seed_events,
+        method=CostBasisMethod.FIFO,
+        main_currency=A_EUR,
+        include_crypto2crypto=True,
+        include_gas_costs=False,
+        taxfree_after_period=-1,
+        price_map=price_map,
+    )
+
+    historian = Mock(spec=PriceHistorian)
+    historian.query_historical_price.return_value = Price(ONE)
+    for lp_method in (
+        LiquidityPoolProfitCalculationMethod.VALUE,
+        LiquidityPoolProfitCalculationMethod.HYBRID,
+    ):
+        with database.user_write() as cursor:
+            database.set_settings(
+                cursor, ModifiableDBSettings(lp_profit_calculation_method=lp_method),
+            )
+        profit_result = process_liquidity_pool_profits(database, historian)
+        assert profit_result.gaps == []
+        profit_event, = profit_result.generated_events
+        assert (profit_event.asset, profit_event.amount) == (
+            A_EUR, FVal('0.200097216543448681'),
+        )
+        assert Bucket.from_event(profit_event) == []
+
+    # Re-run cost basis with the generated LP profit event present: must NOT double-count!
+    run_cost_basis(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        main_currency=A_EUR,
+        include_crypto2crypto=True,
+        taxfree_after_period=-1,
+        price_map=price_map,
+    )
+    summary_2025 = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=Timestamp(1735689600)),
+    )
+    assert summary_2025['totals']['total_pnl'] == '0.200097216543448681'

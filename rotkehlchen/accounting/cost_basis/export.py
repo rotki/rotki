@@ -1381,6 +1381,7 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 total_basis_str = (
                     str(row.eth2_principal.basis)
                     if row.eth2_principal is not None
+                    else str(row.pool_basis) if row.pool_basis is not None
                     else str(effective_amount * basis_unit)
                 )
             basis_source = row.basis_source or ''

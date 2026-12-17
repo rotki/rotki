@@ -1633,8 +1633,15 @@ def test_balancer_v2_multi_asset_exit_optimism(
         database,
         optimism_inquirer,
         optimism_transactions,
+        monkeypatch,
 ) -> None:
     """The owner of the exit also spends wstETH in a transaction sent by somebody else."""
+    from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+    from rotkehlchen.constants.assets import A_EUR
+    from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
+    from rotkehlchen.types import CostBasisMethod
+
+    monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', 'True')
     tx_hash = deserialize_evm_tx_hash('0x08001487081e882e98f5f01b5fc9276bd21a6a1ee89e9ced0c1d750366852a9d')  # noqa: E501
     with database.conn.read_ctx() as cursor:
         tx, receipt = optimism_transactions.get_or_create_transaction(
@@ -1723,3 +1730,82 @@ def test_balancer_v2_multi_asset_exit_optimism(
     assert spend.event_type == HistoryEventType.SPEND
     assert spend.amount == FVal('0.016674855626718974')
     assert spend.amount == FVal('0.000056839658536464') + payouts[0].amount
+
+    # Pass decoded legs (already persisted by get_decoded_events_of_transaction) through cost
+    # basis with controlled prices (FIFO, EUR, include_crypto2crypto=False, gas excluded).
+    with database.user_write() as cursor:
+        cursor.execute(
+            'DELETE FROM history_events WHERE identifier IN ('
+            'SELECT identifier FROM chain_events_info WHERE counterparty=?)',
+            (CPT_GAS,),
+        )
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(
+        database=database,
+        event_type=spend.event_type,
+        event_subtype=spend.event_subtype,
+        counterparty=spend.counterparty,
+        taxable=True,
+        count_cost_basis_pnl=True,
+        count_entire_amount_spend=True,
+    )
+    seed_ts = Timestamp(tx.timestamp - 3600)
+    seed_bpt = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=TimestampMS(seed_ts * 1000),
+        location=LOCATION_OPTIMISM,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=burn.asset,
+        amount=burn.amount,
+        location_label=owner,
+    )
+    seed_dust = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=TimestampMS((seed_ts - 60) * 1000),
+        location=LOCATION_OPTIMISM,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=payouts[0].asset,
+        amount=FVal('0.000056839658536464'),
+        location_label=owner,
+    )
+    spend_ts = Timestamp(spend.timestamp // 1000)
+    run_cost_basis(
+        database=database,
+        events=[seed_dust, seed_bpt],
+        method=CostBasisMethod.FIFO,
+        main_currency=A_EUR,
+        include_crypto2crypto=False,
+        include_gas_costs=False,
+        taxfree_after_period=-1,
+        price_map={
+            (seed_dust.asset, Timestamp(seed_ts - 60)): FVal(1) / seed_dust.amount,
+            (burn.asset, seed_ts): FVal(450) / burn.amount,
+            (burn.asset, Timestamp(tx.timestamp)): FVal(600) / burn.amount,
+            (payouts[0].asset, Timestamp(tx.timestamp)): FVal(100) / payouts[0].amount,
+            (payouts[1].asset, Timestamp(tx.timestamp)): FVal(200) / payouts[1].amount,
+            (payouts[2].asset, Timestamp(tx.timestamp)): FVal(300) / payouts[2].amount,
+            (spend.asset, spend_ts): FVal(5000),
+        },
+    )
+    with database.conn.read_ctx() as cursor:
+        rows = {
+            (row[0], row[1]): (row[2], row[3])
+            for row in cursor.execute(
+                'SELECT asset, direction, basis_per_unit, realized_pnl FROM event_cost_basis '
+                'WHERE timestamp >= ?',
+                (timestamp,),
+            )
+        }
+    for payout, expected_total in zip(payouts, (100, 200, 300), strict=True):
+        basis_per_unit = FVal(rows[payout.asset.identifier, 'receive'][0])
+        assert basis_per_unit * payout.amount == FVal(expected_total)
+    assert FVal(rows[spend.asset.identifier, 'spend'][1]) == FVal(-101)
