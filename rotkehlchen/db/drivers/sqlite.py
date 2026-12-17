@@ -797,7 +797,7 @@ class DBConnection:
         finally:
             # A cancelled statement (including BEGIN itself) must not leave the
             # connection pinned to its old snapshot or leaked in_transaction.
-            if self._conn.in_transaction:
+            if self._in_transaction():
                 self.rollback()
 
     @contextmanager
@@ -859,7 +859,7 @@ class DBConnection:
         """
         current_id = threading.get_ident()
         if (
-                (self._conn.in_transaction is True and self.write_task_ident == current_id) or
+                (self.write_task_ident == current_id and self._in_transaction()) or
                 self.savepoint_task_ident == current_id
         ):  # this task already owns the transaction slot: nest via a savepoint
             with self.savepoint_ctx() as cursor:
@@ -928,7 +928,7 @@ class DBConnection:
         checkpoint()  # a cancelled task should not open new savepoints
         current_id = threading.get_ident()
         if (
-                (self._conn.in_transaction is True and self.write_task_ident == current_id) or
+                (self.write_task_ident == current_id and self._in_transaction()) or
                 self.savepoint_task_ident == current_id
         ):  # nesting inside this task's own write transaction or savepoint stack
             if savepoint_name in self.savepoints:
@@ -1176,6 +1176,17 @@ class DBConnection:
                 result_text = f' with result(Status: {result[0]}, Wal file Pages: {result[1]}, Checkpointed Pages: {result[2]})'  # noqa: E501
 
             logger.trace(f'FINISH {pragma_sql}{result_text}')
+
+    def _in_transaction(self) -> bool:
+        """Whether this connection has an open transaction.
+
+        Read under statement_lock, since the driver waits for sqlite's connection mutex
+        without detaching from the interpreter. Without the lock, a garbage collection
+        during another thread's statement waits for this thread forever: that statement
+        holds the mutex while its progress callback waits for the collection to end.
+        """
+        with self.statement_lock:
+            return self._conn.in_transaction
 
     @property
     def total_changes(self) -> int:
