@@ -348,6 +348,7 @@ dependencies = [
  "axum",
  "base64",
  "caseless",
+ "chrono",
  "clap",
  "dirs",
  "file-rotate",

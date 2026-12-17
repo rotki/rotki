@@ -1,12 +1,14 @@
 use crate::args::Args;
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex, OnceLock,
 };
 
+use chrono::NaiveDateTime;
 use file_rotate::{compression::Compression, suffix::AppendCount, ContentLimit, FileRotate};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::{prelude::*, reload, Registry};
@@ -145,6 +147,13 @@ fn stdout_format(
         .with_timer(ServiceTime)
 }
 
+/// The path a develop build logs to: `<YYYYMMDD_HHMMSS>_<name>` in the same folder, the local start
+/// time, as core names `rotkehlchen.log` outside production. Each session gets its own file.
+pub fn session_logfile_path(given: &Path, started_at: &NaiveDateTime) -> PathBuf {
+    let name = given.file_name().unwrap_or_default().to_string_lossy();
+    given.with_file_name(format!("{}_{name}", started_at.format("%Y%m%d_%H%M%S")))
+}
+
 fn log_file(args: &Args) -> Option<FileRotate<AppendCount>> {
     if args.log_to_stdout {
         return None;
@@ -182,6 +191,7 @@ pub fn config_logging(args: Args) {
 #[cfg(test)]
 mod tests {
     use super::{log_filter, RotkiLogLevel};
+    use std::path::Path;
     use tracing::Level;
 
     #[test]
@@ -217,6 +227,24 @@ mod tests {
             assert!(line.contains("Z [colibri]"));
         }
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn session_logfile_is_stamped_in_the_same_folder() {
+        let started_at = chrono::NaiveDate::from_ymd_opt(2026, 1, 2)
+            .unwrap()
+            .and_hms_opt(3, 4, 5)
+            .unwrap();
+
+        for (given, expected) in [
+            ("logs/colibri.log", "logs/20260102_030405_colibri.log"),
+            ("colibri.log", "20260102_030405_colibri.log"),
+        ] {
+            assert_eq!(
+                super::session_logfile_path(Path::new(given), &started_at),
+                Path::new(expected)
+            );
+        }
     }
 
     #[test]

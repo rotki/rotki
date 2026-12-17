@@ -7,7 +7,7 @@ import process from 'node:process';
 import { buildCargoEnv, STRAWBERRY_MISSING_WARNING } from '../../app/shared/cargo-env';
 import { DEV_WEB_LOG_FILE_ENV, DEV_WEB_LOG_FILENAME } from '../../app/shared/dev-log-file';
 import { isPortFree } from '../../app/shared/port-utils';
-import { pruneSessionLogs, sessionLogName } from '../../app/shared/session-log-name';
+import { COLIBRI_LOG_FILENAME, pruneSessionLogs, sessionLogName } from '../../app/shared/session-log-name';
 import { formatPort } from '../dev-instance/format';
 import { DEFAULT_PORTS } from '../dev-instance/port-registry';
 import { createDevLogger } from './logger';
@@ -171,6 +171,7 @@ async function startBackendForMode(
     fs.mkdirSync(logDir);
   // One file per session, named like the `<date>_<time>_rotkehlchen.log` core writes beside it.
   pruneSessionLogs(logDir, DEV_WEB_LOG_FILENAME);
+  pruneSessionLogs(logDir, COLIBRI_LOG_FILENAME);
   const webLogFile = path.join(logDir, sessionLogName(DEV_WEB_LOG_FILENAME));
 
   if (opts.useProxy)

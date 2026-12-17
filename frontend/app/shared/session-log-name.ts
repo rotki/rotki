@@ -4,6 +4,9 @@ import path from 'node:path';
 /** How many develop sessions of one log keep their files; older sessions are deleted at startup. */
 const KEPT_LOG_SESSIONS = 20;
 
+/** Colibri's log. A develop colibri stamps the name itself but leaves deleting old sessions to its launcher. */
+export const COLIBRI_LOG_FILENAME = 'colibri.log';
+
 function pad(value: number): string {
   return String(value).padStart(2, '0');
 }
@@ -25,13 +28,13 @@ export function sessionLogName(filename: string, startedAt: Date = new Date()): 
 
 /**
  * The session files of `filename` that fall outside the newest `keep` sessions. A session's
- * files are its log and the size rotations of it (`<stamp>_rotki_electron.2.log.gz`), so they go
- * together. Names that are not a session of `filename` are never returned.
+ * files are its log and the size rotations of it (`<stamp>_rotki_electron.2.log.gz`, or colibri's
+ * `<stamp>_colibri.log.2`), so they go together. Names that are not a session of `filename` are never returned.
  */
 export function staleSessionLogs(names: readonly string[], filename: string, keep: number): string[] {
   const extension = path.extname(filename);
   const stem = escapeRegExp(path.basename(filename, extension));
-  const pattern = new RegExp(`^(\\d{8}_\\d{6})_${stem}(?:\\.\\d+)?${escapeRegExp(extension)}(?:\\.gz)?$`);
+  const pattern = new RegExp(`^(\\d{8}_\\d{6})_${stem}(?:\\.\\d+)?${escapeRegExp(extension)}(?:\\.(?:gz|\\d+))?$`);
 
   const sessions = new Map<string, string[]>();
   for (const name of names) {
