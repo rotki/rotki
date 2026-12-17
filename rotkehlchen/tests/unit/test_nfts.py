@@ -14,6 +14,7 @@ from rotkehlchen.constants.assets import A_ETH, A_USD, A_USDC
 from rotkehlchen.db.filtering import NFTFilterQuery
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.tests.utils.constants import DEFAULT_TESTS_MAIN_CURRENCY
 from rotkehlchen.types import ChainID, ChecksumEvmAddress, Price, SupportedBlockchain, TokenKind
@@ -532,20 +533,25 @@ def test_nft_balance_updates_only_its_own_token(
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
-@pytest.mark.parametrize(('module_active', 'nft_price', 'is_queried'), [
-    (True, '3', False),
-    (True, '0', True),
-    (False, '3', True),
+@pytest.mark.parametrize(('module_active', 'nft_price', 'price_asset_price', 'excluded', 'is_queried'), [  # noqa: E501
+    (True, '3', ONE, False, False),
+    (True, '0', ONE, False, True),
+    (True, '3', ZERO, False, True),  # the asset that the NFT is priced in has no price
+    (True, '3', ONE, True, True),  # the NFT is excluded from the valuation
+    (False, '3', ONE, False, True),
 ])
 def test_erc1155_is_not_counted_twice(
         blockchain: ChainsAggregator,
         ethereum_accounts: list[ChecksumEvmAddress],
         module_active: bool,
         nft_price: str,
+        price_asset_price: FVal,
+        excluded: bool,
         is_queried: bool,
 ) -> None:
     """While the NFT module is active, the balance of an ERC1155 token that it reports with a
-    price for the address is not queried. Other token ids of the contract are."""
+    value for the address is not queried. Other token ids of the contract are. The detection
+    does not cache a balance for it either."""
     db, address = blockchain.database, ethereum_accounts[0]
     reported, not_reported = tokens = [get_or_create_evm_token(
         userdb=db,
@@ -566,22 +572,46 @@ def test_erc1155_is_not_counted_twice(
         )
         _add_nft_module_entry(
             write_cursor=write_cursor,
-            nft_id=f'_nft_{OPENSEA_STOREFRONT}_1_{address}',
+            nft_id=(nft_id := f'_nft_{OPENSEA_STOREFRONT}_1_{address}'),
             owner_address=address,
             usd_price=nft_price,
         )
         if not module_active:
             db.set_settings(write_cursor, ModifiableDBSettings(active_modules=[]))
 
-    with patch(
-        'rotkehlchen.chain.evm.tokens.query_erc1155_balances',
-        return_value=ERC1155BalancesResult(balances={}, unknown=set()),
-    ) as query_mock:
-        blockchain.ethereum.tokens.query_tokens_for_addresses(addresses=[address])
+    with (
+        patch.object(Inquirer, 'valuation_excluded_ids', frozenset({nft_id} if excluded else ())),
+        patch.object(Inquirer, 'find_usd_prices', return_value={A_USD: price_asset_price}),
+    ):
+        with patch(
+            'rotkehlchen.chain.evm.tokens.query_erc1155_balances',
+            return_value=ERC1155BalancesResult(balances={}, unknown=set()),
+        ) as query_mock:
+            blockchain.ethereum.tokens.query_tokens_for_addresses(addresses=[address])
 
+        with (
+            patch.object(blockchain.ethereum.tokens, '_detect_tokens', return_value=(
+                {address: []}, set(), {address: {}},
+            )),
+            patch.object(GlobalDBHandler, 'get_token_detection_data', return_value=([], [])),
+            patch.object(blockchain.ethereum.tokens, '_detect_erc1155_tokens', return_value=(
+                {address: tokens},
+                ERC1155BalancesResult(
+                    balances={(address, token): ONE for token in tokens},
+                    unknown=set(),
+                ),
+            )),
+        ):
+            blockchain.ethereum.tokens._query_new_tokens([address])
+
+    expected_tokens = [reported, not_reported] if is_queried else [not_reported]
     assert set(query_mock.call_args.kwargs['candidates']) == {
-        (address, token) for token in ([reported, not_reported] if is_queried else [not_reported])
+        (address, token) for token in expected_tokens
     }
+    with db.conn.read_ctx() as cursor:
+        assert {row[0] for row in cursor.execute(
+            'SELECT asset FROM blockchain_balances_cache WHERE address=?', (address,),
+        )} == {token.identifier for token in expected_tokens}
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])

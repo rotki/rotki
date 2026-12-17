@@ -1757,8 +1757,15 @@ class DBHandler:
             balances_per_address: Mapping[ChecksumEvmAddress, Mapping[Asset | EvmToken, FVal]],
             failed_detection_addresses: set[ChecksumEvmAddress],
             queried_assets: Collection[str],
+            queried_nfts: Mapping[ChecksumEvmAddress, Collection[str]],
+            unknown_nfts: Mapping[ChecksumEvmAddress, Collection[str]],
             observed_at: Timestamp,
     ) -> None:
+        """Replace the cached token balances of the addresses with the detected ones.
+
+        `queried_assets` were queried for all addresses and `queried_nfts` only for their own
+        address. The balance of `unknown_nfts` could not be queried, so the cached one is kept.
+        """
         rows: list[tuple[str, str, str, str, str, str]] = []
         asset_category = BalanceType.ASSET.serialize_for_db()
         liability_category = BalanceType.LIABILITY.serialize_for_db()
@@ -1779,10 +1786,12 @@ class DBHandler:
                 except (DeserializationError, UnknownAsset):
                     continue
 
+            unknown = unknown_nfts.get(address, ())
+            kept_assets = (blockchain.get_native_token_id(), *unknown)
             write_cursor.execute(
                 'DELETE FROM blockchain_balances_cache WHERE blockchain=? AND address=? '
-                'AND label=? AND category=? AND asset!=?',
-                (chain, address, DEFAULT_BALANCE_LABEL, asset_category, blockchain.get_native_token_id()),  # noqa: E501
+                f'AND label=? AND category=? AND asset NOT IN ({",".join("?" * len(kept_assets))})',  # noqa: E501
+                (chain, address, DEFAULT_BALANCE_LABEL, asset_category, *kept_assets),
             )
             write_cursor.executemany(
                 'DELETE FROM blockchain_balances_cache WHERE blockchain=? AND address=? '
@@ -1793,7 +1802,7 @@ class DBHandler:
                     token.identifier,
                     token.protocol or DEFAULT_BALANCE_LABEL,
                     liability_category if token.is_liability() else asset_category,
-                ) for token in previous_tokens],
+                ) for token in previous_tokens if token.identifier not in unknown],
             )
             observation_amounts: dict[str, FVal] = {}
             for asset, amount in token_balances.items():
@@ -1818,7 +1827,7 @@ class DBHandler:
                 address=address,
                 amounts=observation_amounts,
                 previous_assets=tuple(token.identifier for token in previous_tokens),
-                queried_assets=queried_assets,
+                queried_assets={*queried_assets, *queried_nfts.get(address, ())},
                 observed_at=observed_at,
             )
 

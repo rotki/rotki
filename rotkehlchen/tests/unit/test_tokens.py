@@ -17,6 +17,7 @@ from rotkehlchen.chain.evm.decoding.summer_fi.constants import CPT_SUMMER_FI
 from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
 from rotkehlchen.chain.evm.tokens import (
     ETHERSCAN_MAX_ARGUMENTS_TO_CONTRACT,
+    TOKENS_IN_EVENTS_QUERY,
     EvmTokensWithProxies,
     generate_multicall_chunks,
     get_rpc_first_chunk_size_call_order,
@@ -1426,7 +1427,7 @@ def test_erc1155_with_unreachable_nodes(
         assert tokens._detect_erc1155_tokens(
             addresses=[address],
             detected_tokens=defaultdict(list),
-        ) == {address: [cached]}
+        )[0] == {address: [cached]}
 
 
 @pytest.mark.parametrize('number_of_eth_accounts', [1])
@@ -1551,6 +1552,76 @@ def test_erc1155_detection(
         first: {A_DAI, held},
         second: {sold},
     }
+    with database.conn.read_ctx() as cursor:  # it must not go through all events of an address
+        assert any('idx_history_events_asset' in row[3] for row in cursor.execute(
+            f'EXPLAIN QUERY PLAN {TOKENS_IN_EVENTS_QUERY}', ('eip155:1/erc1155:*',),
+        ))
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [1])
+def test_erc1155_detection_updates_cached_balances(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        database: DBHandler,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The detection replaces the cached balances of an address, so it has to save the ones of
+    the ERC1155 tokens it queried and keep the ones it could not query."""
+    monkeypatch.setenv(ROTKI_ACCOUNTING_UPDATE, 'True')
+    address = ethereum_accounts[0]
+    held, sold, unknown = detected = [_add_erc1155(database, x) for x in ('1', '2', '3')]
+    _add_receives(database, address, detected)
+    with database.user_write() as write_cursor:
+        database.save_tokens_for_address(
+            write_cursor=write_cursor,
+            address=address,
+            blockchain=SupportedBlockchain.ETHEREUM,
+            tokens=detected,
+        )
+        write_cursor.executemany(
+            'INSERT INTO blockchain_balances_cache(blockchain, address, asset, label, category, '
+            'amount) VALUES (?, ?, ?, ?, ?, ?)',
+            [(
+                SupportedBlockchain.ETHEREUM.serialize(),
+                address,
+                asset.identifier,
+                DEFAULT_BALANCE_LABEL,
+                BalanceType.ASSET.serialize_for_db(),
+                '9',
+            ) for asset in (A_ETH, *detected)],
+        )
+
+    tokens = EthereumTokens(database, ethereum_inquirer)
+    mock_balances = _mock_erc1155_balances({(address, held): 2, (address, sold): 0})
+
+    def mock_multicall_2(calls: list[tuple[ChecksumEvmAddress, str]], **kwargs: Any) -> list[tuple[bool, bytes]]:  # noqa: E501
+        if unknown.evm_address in {contract for contract, _ in calls}:
+            if len(calls) == 1:
+                raise RemoteError('node down', cause=FailureCause.NETWORK)
+            raise RequestTooLargeError('out of gas')  # splits the batch
+        return mock_balances(calls=calls, **kwargs)
+
+    with (
+        patch.object(tokens, '_detect_tokens', return_value=(
+            {address: [A_DAI]}, set(), {address: {A_DAI: ONE}},
+        )),
+        patch.object(GlobalDBHandler, 'get_token_detection_data', return_value=([], [])),
+        patch.object(ethereum_inquirer, 'multicall_2', side_effect=mock_multicall_2),
+    ):
+        tokens._query_new_tokens([address])
+
+    with database.conn.read_ctx() as cursor:
+        assert set(cursor.execute('SELECT asset, amount FROM blockchain_balances_cache')) == {
+            (A_ETH.identifier, '9'),
+            (A_DAI.identifier, '1'),
+            (held.identifier, '2'),
+            (unknown.identifier, '9'),
+        }
+        assert set(cursor.execute('SELECT asset, amount FROM wallet_balance_observations')) == {
+            (A_DAI.identifier, '1'),
+            (held.identifier, '2'),
+            (sold.identifier, '0'),
+        }
 
 
 @pytest.mark.parametrize('output', [

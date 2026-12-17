@@ -65,6 +65,7 @@ from rotkehlchen.types import (
     SupportedBlockchain,
     Timestamp,
     TimestampMS,
+    TokenKind,
 )
 from rotkehlchen.utils.misc import timestamp_to_daystart_timestamp, ts_now, ts_sec_to_ms
 
@@ -1192,6 +1193,64 @@ def test_find_onchain_historical_balance_divergence(
     assert empty['first_diverged'] is None
     assert empty['last_matching'] is None
     assert empty['probes'] == []
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('have_decoders', [True])
+def test_find_onchain_erc1155_balance_divergence(rotkehlchen_api_server: APIServer) -> None:
+    """The divergence search compares the balance of the token id for ERC1155 tokens"""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db, user_address = rotki.data.db, make_evm_address()
+    token = get_or_create_evm_token(
+        userdb=db,
+        evm_address=(contract := make_evm_address()),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC1155,
+        collectible_id='7',
+        decimals=0,
+    )
+    with db.user_write() as write_cursor:
+        DBHistoryEvents(database=db).add_history_events(write_cursor, history=[EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS((START_TS + idx) * 1000),
+            location=LOCATION_ETHEREUM,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=token,
+            amount=FVal(amount),
+            location_label=user_address,
+        ) for idx, amount in enumerate((5, 3))])
+
+    process_historical_balances(database=db, msg_aggregator=db.msg_aggregator)
+    node_inquirer = rotki.chains_aggregator.ethereum.node_inquirer
+    with (
+        patch.object(node_inquirer, 'has_archive_node', return_value=True),
+        patch.object(node_inquirer, 'get_archive_call_order', return_value=[object()]),
+        patch.object(node_inquirer, 'get_blocknumber_by_time', side_effect=lambda ts, **_: ts - START_TS + 1),  # noqa: E501
+        patch.object(
+            node_inquirer,
+            'call_contract',
+            side_effect=lambda **kwargs: {1: 5, 2: 6}[kwargs['block_identifier']],
+        ) as call_mock,
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(
+            api_url_for(rotkehlchen_api_server, 'onchainhistoricalbalancedivergenceresource'),
+            json={
+                'evm_chain': 'ethereum',
+                'address': user_address,
+                'asset': token.identifier,
+            },
+        ))
+
+    assert result['status'] == 'diverged'
+    assert result['last_matching']['tracked_balance'] == '5'
+    assert result['first_diverged']['tracked_balance'] == '8'
+    assert result['first_diverged']['onchain_balance'] == '6'
+    assert {
+        (x.kwargs['contract_address'], tuple(x.kwargs['arguments']))
+        for x in call_mock.call_args_list
+    } == {(contract, (user_address, 7))}
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
