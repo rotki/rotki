@@ -212,6 +212,7 @@ from rotkehlchen.types import (
     ExternalService,
     ExternalServiceApiCredentials,
     HistoryEventQueryType,
+    LiquidityPoolProfitCalculationMethod,
     ModuleName,
     OnlyPurgeableModuleName,
     OptionalBlockchainAddress,
@@ -1982,6 +1983,10 @@ class ModifiableSettingsSchema(Schema):
     )
     disabled_chain_queries = DisabledChainQueriesField(load_default=None)
     cost_basis_method = SerializableEnumField(enum_class=CostBasisMethod, load_default=None)
+    lp_profit_calculation_method = SerializableEnumField(
+        enum_class=LiquidityPoolProfitCalculationMethod,
+        load_default=None,
+    )
     eth_staking_taxable_after_withdrawal_enabled = fields.Boolean(load_default=None)
     address_name_priority = fields.List(fields.String(
         # validate against all sources and not the defaults, since some sources
@@ -2139,6 +2144,7 @@ class ModifiableSettingsSchema(Schema):
             evmchains_to_skip_detection=data['evmchains_to_skip_detection'],
             disabled_chain_queries=data['disabled_chain_queries'],
             cost_basis_method=data['cost_basis_method'],
+            lp_profit_calculation_method=data['lp_profit_calculation_method'],
             treat_eth2_as_eth=data['treat_eth2_as_eth'],
             eth_staking_taxable_after_withdrawal_enabled=data['eth_staking_taxable_after_withdrawal_enabled'],
             address_name_priority=data['address_name_priority'],
@@ -4582,6 +4588,36 @@ class UserAssetsExportDownloadSchema(Schema):
     file_path = NonEmptyStringField(required=True)
 
 
+class ChainIDField(fields.Field):
+    """Numeric chain ID for an EVM chain with transaction history."""
+    _chains: ClassVar = {str(chain.value): chain for chain in EVM_CHAIN_IDS_WITH_TRANSACTIONS}
+
+    def _deserialize(
+            self,
+            value: Any,
+            attr: str | None,
+            data: Mapping[str, Any] | None,
+            **kwargs: Any,
+    ) -> ChainID:
+        if not isinstance(value, str | int) or (chain := self._chains.get(str(value))) is None:
+            raise ValidationError('Unsupported EVM chain ID')
+
+        return chain
+
+
+class LiquidityPoolsQuerySchema(Schema):
+    chain_id = ChainIDField(load_default=None)
+
+
+class LiquidityPoolSchema(Schema):
+    chain_id = ChainIDField(required=True)
+    address = EvmAddressField(required=True)
+
+
+class AddLiquidityPoolSchema(LiquidityPoolSchema):
+    label = fields.String(load_default=None)
+
+
 class AccountingRuleIdSchema(Schema):
     event_type = SerializableEnumField(enum_class=HistoryEventType, required=True)
     event_subtype = SerializableEnumField(enum_class=HistoryEventSubType, required=True)
@@ -5859,6 +5895,16 @@ class FindPossibleBridgeMatchesSchema(Schema):
 
 class TriggerTaskSchema(AsyncQueryArgumentSchema):
     task = SerializableEnumField(enum_class=TaskName, required=True)
+    protocol = fields.String(load_default=None)
+    chain_id = ChainIDField(load_default=None)
+    pool_address = EvmAddressField(load_default=None)
+
+    @validates_schema
+    def validate_pool_filters(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if data['task'] != TaskName.LIQUIDITY_POOL_PROFIT_PROCESSING and any(
+            data[key] is not None for key in ('protocol', 'chain_id', 'pool_address')
+        ):
+            raise ValidationError('Pool filters require liquidity pool profit processing')
 
 
 class SchedulerSchema(Schema):

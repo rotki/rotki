@@ -38,3 +38,4 @@ class TaskName(SerializableEnumNameMixin):
     BRIDGE_MATCHING = auto()
     DATA_ISSUE_REMEDIATION = auto()
     CURRENT_BALANCE_DETECTION = auto()
+    LIQUIDITY_POOL_PROFIT_PROCESSING = auto()

@@ -1084,6 +1084,16 @@ CREATE TABLE IF NOT EXISTS event_metrics (
 );
 """
 
+DB_CREATE_USER_LIQUIDITY_POOLS = """
+CREATE TABLE IF NOT EXISTS user_liquidity_pools (
+    chain_id INTEGER NOT NULL,
+    address TEXT NOT NULL,
+    label TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (chain_id, address)
+);
+"""
+
 # Cost basis annotations of history events, one row per event, bucket and direction. The lot
 # columns are set for the receive direction and the consumption columns for the spend one.
 DB_CREATE_EVENT_COST_BASIS = """
@@ -1266,6 +1276,7 @@ BEGIN TRANSACTION;
 {DB_CREATE_BLOCKCHAIN_BALANCES_CACHE}
 {DB_CREATE_DATA_ISSUES}
 {DB_CREATE_EVENT_METRICS}
+{DB_CREATE_USER_LIQUIDITY_POOLS}
 {DB_CREATE_EVENT_COST_BASIS}
 {DB_CREATE_COST_BASIS_CHECKPOINTS}
 {DB_CREATE_BUCKET_PROCESSING_STOPS}

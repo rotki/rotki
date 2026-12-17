@@ -955,6 +955,18 @@ CREATE TABLE IF NOT EXISTS remediation_plan_audit (
     details TEXT NOT NULL
 );""")
 
+    @progress_step(description='Add user-marked liquidity pools.')
+    def _add_user_liquidity_pools(write_cursor: DBCursor) -> None:
+        write_cursor.execute("""
+CREATE TABLE IF NOT EXISTS user_liquidity_pools (
+    chain_id INTEGER NOT NULL,
+    address TEXT NOT NULL,
+    label TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (chain_id, address)
+);
+""")
+
     @progress_step(description='Add the cost basis of history events.')
     def _add_event_cost_basis(write_cursor: DBCursor) -> None:
         """Runs after the location conversion, so the table is created with the text

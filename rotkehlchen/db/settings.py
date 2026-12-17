@@ -35,6 +35,7 @@ from rotkehlchen.types import (
     ChainID,
     CostBasisMethod,
     ExternalService,
+    LiquidityPoolProfitCalculationMethod,
     ModuleName,
     SupportedBlockchain,
     Timestamp,
@@ -68,6 +69,7 @@ DEFAULT_PNL_CSV_HAVE_SUMMARY: Final = False
 DEFAULT_SSF_GRAPH_MULTIPLIER: Final = 0
 DEFAULT_LAST_DATA_MIGRATION: Final = LAST_USERDB_DATA_MIGRATION
 DEFAULT_COST_BASIS_METHOD: Final = CostBasisMethod.FIFO
+DEFAULT_LP_PROFIT_CALCULATION_METHOD: Final = LiquidityPoolProfitCalculationMethod.VALUE
 DEFAULT_TREAT_ETH2_AS_ETH: Final = True
 DEFAULT_ETH_STAKING_TAXABLE_AFTER_WITHDRAWAL_ENABLED: Final = True
 DEFAULT_INCLUDE_FEES_IN_COST_BASIS: Final = True
@@ -213,6 +215,7 @@ CachedDBSettingsFieldNames = Literal[
     'non_syncing_exchanges',
     'evmchains_to_skip_detection',
     'cost_basis_method',
+    'lp_profit_calculation_method',
     'treat_eth2_as_eth',
     'eth_staking_taxable_after_withdrawal_enabled',
     'address_name_priority',
@@ -253,6 +256,7 @@ DBSettingsFieldTypes = (
     Mapping[ChainID, Sequence[EvmIndexer]] |
     Collection[ConnectionIdentifier] |
     CostBasisMethod |
+    LiquidityPoolProfitCalculationMethod |
     Sequence[AddressNameSource] |
     Sequence[ExternalService] |
     Mapping[SupportedBlockchain, frozenset[str]]
@@ -296,6 +300,9 @@ class DBSettings:
     evmchains_to_skip_detection: Sequence[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE] = DEFAULT_CHAINS_TO_SKIP_DETECTION  # Both EVM and EVMLike chains # noqa: E501
     disabled_chain_queries: Mapping[SupportedBlockchain, frozenset[str]] = field(default_factory=dict)  # noqa: E501
     cost_basis_method: CostBasisMethod = DEFAULT_COST_BASIS_METHOD
+    lp_profit_calculation_method: LiquidityPoolProfitCalculationMethod = (
+        DEFAULT_LP_PROFIT_CALCULATION_METHOD
+    )
     treat_eth2_as_eth: bool = DEFAULT_TREAT_ETH2_AS_ETH
     eth_staking_taxable_after_withdrawal_enabled: bool = DEFAULT_ETH_STAKING_TAXABLE_AFTER_WITHDRAWAL_ENABLED  # noqa: E501
     address_name_priority: Sequence[AddressNameSource] = DEFAULT_ADDRESS_NAME_PRIORITY
@@ -383,6 +390,7 @@ class ModifiableDBSettings(NamedTuple):
     evmchains_to_skip_detection: list[SUPPORTED_EVM_EVMLIKE_CHAINS_TYPE] | None = None
     disabled_chain_queries: Mapping[SupportedBlockchain, frozenset[str]] | None = None
     cost_basis_method: CostBasisMethod | None = None
+    lp_profit_calculation_method: LiquidityPoolProfitCalculationMethod | None = None
     treat_eth2_as_eth: bool | None = None
     eth_staking_taxable_after_withdrawal_enabled: bool | None = None
     address_name_priority: list[AddressNameSource] | None = None
@@ -527,6 +535,8 @@ def db_settings_from_dict(
             }
         elif key == 'cost_basis_method':
             specified_args[key] = CostBasisMethod.deserialize(value)
+        elif key == 'lp_profit_calculation_method':
+            specified_args[key] = LiquidityPoolProfitCalculationMethod.deserialize(value)
         elif key == 'address_name_priority':
             specified_args[key] = json.loads(value)
         elif key == 'suppress_missing_key_msg_services':
@@ -549,7 +559,7 @@ def serialize_db_setting(
     `is_modifiable` represents `ModifiableDBSettings` specific flag.
     """
     # Handle settings that serialize regardless of is_modifiable
-    if setting in {'main_currency', 'cost_basis_method'}:
+    if setting in {'main_currency', 'cost_basis_method', 'lp_profit_calculation_method'}:
         return value.serialize()  # pylint: disable=no-member
     if setting in FVAL_KEYS:
         return str(value)  # FVal isn't json serializable so needs converted to string in all cases

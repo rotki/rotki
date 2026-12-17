@@ -739,6 +739,15 @@ class TaskManager:
             ts_now() - Timestamp(int(last_processing_ts)) < HISTORICAL_BALANCE_PROCESSING_REFRESH
         )
 
+    def trigger_liquidity_pool_profit_processing(
+            self,
+            protocol: str | None = None,
+            chain_id: ChainID | None = None,
+            pool_address: ChecksumEvmAddress | None = None,
+    ) -> bool:
+        """Accept the manual trigger until the LP profit processor is wired in."""
+        return True
+
     def trigger_cost_basis_reprocessing(self) -> bool:
         """Wipe materialized cost basis and trigger reprocessing.
 
