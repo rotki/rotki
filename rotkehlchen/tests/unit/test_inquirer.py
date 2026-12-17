@@ -3036,3 +3036,89 @@ def test_price_cache_keys_match_sqlite_nocase(globaldb: GlobalDBHandler) -> None
     )
     assert result[0] is not None and result[0].price == price
     assert result[1] is None
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+def test_fiat_pair_cache_invalidates_on_historical_price_mutations(
+        inquirer: Inquirer,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Cached fiat pair rates must invalidate on historical add, edit, delete, and rollback."""
+    Inquirer._cached_current_price.clear()
+    now = ts_now()
+    manual_ts = Timestamp(now - 60)
+    fallback_ts = Timestamp(now - 120)
+    globaldb.add_historical_prices([
+        HistoricalPrice(
+            from_asset=A_EUR,
+            to_asset=A_USD,
+            source=HistoricalPriceOracle.XRATESCOM,
+            timestamp=fallback_ts,
+            price=Price(FVal('1.05')),
+        ),
+    ])
+    globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=manual_ts,
+        price=Price(FVal('1.10')),
+    ))
+
+    # First read populates the in-memory cache; second read must serve from memory.
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.10'))
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.10'))
+        read_spy.assert_not_called()
+
+    # Edit manual price -> cached fiat pair must immediately reflect the updated rate.
+    assert globaldb.edit_manual_price(HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=manual_ts,
+        price=Price(FVal('1.20')),
+    )) is True
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.20'))
+
+    # Add a newer manual price -> cached fiat pair must immediately reflect the new rate.
+    newer_ts = Timestamp(now - 10)
+    assert globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=newer_ts,
+        price=Price(FVal('1.25')),
+    )) is True
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.25'))
+
+    # Delete manual prices -> cached fiat pair must fall back to the remaining historical rate.
+    assert globaldb.delete_historical_price(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        timestamp=newer_ts,
+        source_type=HistoricalPriceOracle.MANUAL,
+    ) is True
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.20'))
+    assert globaldb.delete_historical_price(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        timestamp=manual_ts,
+        source_type=HistoricalPriceOracle.MANUAL,
+    ) is True
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.05'))
+
+    # Rolled-back write must be visible inside the transaction without poisoning the cache.
+    with (  # noqa: PT012  # rollback must follow the lookup inside the transaction
+        pytest.raises(RuntimeError, match='rollback'),
+        globaldb.conn.write_ctx() as cursor,
+    ):
+        cursor.execute(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            'VALUES (?, ?, ?, ?, ?)',
+            ('EUR', 'USD', HistoricalPriceOracle.MANUAL.serialize_for_db(), now, '9.99'),
+        )
+        assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('9.99'))
+        raise RuntimeError('rollback')
+
+    assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.05'))

@@ -158,7 +158,7 @@ from rotkehlchen.externalapis.xratescom import (
 )
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import globaldb_get_unique_cache_value, read_curve_pool_tokens
-from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.handler import GlobalDBHandler, GlobalDBState
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.interfaces import CurrentPriceOracleInterface
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -420,6 +420,7 @@ class CachedPriceEntry(NamedTuple):
     price: Price
     time: Timestamp
     oracle: CurrentPriceOracle
+    db_state: GlobalDBState | None = None
 
 
 class CurrentOracleState(NamedTuple):
@@ -609,6 +610,8 @@ class Inquirer:
     ) -> CachedPriceEntry | None:
         cache = Inquirer._cached_current_price.get(cache_key)
         if cache is None or ts_now() - cache.time > CURRENT_PRICE_CACHE_SECS:
+            return None
+        if cache.db_state is not None and cache.db_state != GlobalDBHandler().get_change_state():
             return None
 
         return cache
@@ -1940,22 +1943,29 @@ class Inquirer:
         non_fiat_assets, found_prices = [], {}
         now = ts_now()
         quote: FiatAsset | None = None
+        globaldb = GlobalDBHandler()
         for from_asset in from_assets:
             if from_asset.is_fiat():
                 if quote is None:
                     quote = to_asset.resolve_to_fiat_asset()
+                db_state = globaldb.get_change_state()
                 if (price_and_oracle := Inquirer._query_fiat_pair(
                     base=from_asset.resolve_to_fiat_asset(),
                     quote=quote,
                 )) is not None:
                     found_prices[from_asset] = price_and_oracle
-                    if price_and_oracle[0] != ZERO_PRICE:
+                    if (
+                        price_and_oracle[0] != ZERO_PRICE and
+                        db_state is not None and
+                        db_state == globaldb.get_change_state()
+                    ):
                         Inquirer.set_cached_price(
                             cache_key=(from_asset, to_asset),
                             cached_price=CachedPriceEntry(
                                 price=price_and_oracle[0],
                                 time=now,
                                 oracle=price_and_oracle[1],
+                                db_state=db_state,
                             ),
                         )
                     continue
