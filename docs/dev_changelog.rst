@@ -166,7 +166,7 @@ These endpoints are only available when the experimental accounting update is en
 * **New Endpoint**: ``GET /api/(version)/data_issues/(issue_id)/explanation`` explains one issue.
 * **New Endpoint**: ``PATCH /api/(version)/data_issues/(issue_id)/reopen`` reopens a resolved or dismissed issue.
 * **New Endpoints**: ``POST /api/(version)/data_issues/remediation_plans`` previews a repair, ``GET .../(plan_id)`` returns it, ``POST .../(plan_id)/apply`` applies it, ``PATCH .../(plan_id)/reject`` declines it and ``GET .../(plan_id)/verification`` reports whether it worked.
-* **Changed Endpoint**: ``GET /api/(version)/data_issues`` accepts ``manual_only``, and ``pnl_report_scope`` with ``pnl_from_timestamp`` and ``pnl_to_timestamp`` to list the open issues affecting a PnL report.
+* **Changed Endpoint**: ``GET /api/(version)/data_issues`` accepts ``event_identifiers``, ``manual_only``, and ``pnl_report_scope`` with ``pnl_from_timestamp`` and ``pnl_to_timestamp`` to list the open issues affecting a PnL report.
 * **Changed Endpoint**: ``PATCH /api/(version)/data_issues/(issue_id)/resolve_manually`` accepts ``disposition``.
 
 Other New Endpoints

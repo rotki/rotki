@@ -7,6 +7,7 @@ import requests
 
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_DAI, A_ETH
+from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
@@ -1065,3 +1066,202 @@ def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_ac
         contained_in_msg='pnl_from_timestamp must be less than or equal to pnl_to_timestamp',
         status_code=HTTPStatus.BAD_REQUEST,
     )
+
+
+def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServer) -> None:
+    """`event_identifiers` batch-filters event-scoped issues (comma-delimited query string or JSON
+    list), composes with `kind` and `state`, excludes bucket-scoped issues, and validates input."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    manager = DataIssuesManager(database)
+    address = '0x0000000000000000000000000000000000000001'
+
+    def write_missing_cost_basis(
+            event_identifier: int,
+            ts_ms: int,
+            covered: str = '0',
+            uncovered: str = '1',
+    ) -> int:
+        return manager.write_issue(
+            kind=IssueKind.MISSING_COST_BASIS,
+            location=LOCATION_ETHEREUM,
+            location_label=address,
+            protocol=None,
+            asset='ETH',
+            payload={
+                'event_identifier': event_identifier,
+                'group_identifier': f'grp-{event_identifier}',
+                'requested_amount': '1',
+                'covered_amount': covered,
+                'uncovered_amount': uncovered,
+                'fallback_basis': '0',
+            },
+            ts_start=ts_ms,
+            ts_end=ts_ms,
+        )
+
+    open_total_id = write_missing_cost_basis(event_identifier=101, ts_ms=1_700_001_000_000)
+    open_partial_id = write_missing_cost_basis(
+        event_identifier=102,
+        ts_ms=1_700_002_000_000,
+        covered='0.4',
+        uncovered='0.6',
+    )
+    # Different kind on event 102 to verify kind + event_identifiers composition
+    other_kind_id = _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=102,
+        kind=IssueKind.NEGATIVE_BALANCE,
+        ts_start=1_700_002_500_000,
+    )
+    # Resolved via confirm_zero_basis -> excluded under default open states
+    confirmed_zero_id = write_missing_cost_basis(event_identifier=103, ts_ms=1_700_003_000_000)
+    assert_proper_sync_response_with_result(requests.patch(
+        api_url_for(
+            rotkehlchen_api_server,
+            'dataissueresolvemanuallyresource',
+            issue_id=confirmed_zero_id,
+        ),
+        json={'note': 'confirmed zero', 'disposition': 'confirm_zero_basis'},
+    ))
+    # Dismissed -> excluded under default open states
+    dismissed_id = write_missing_cost_basis(event_identifier=104, ts_ms=1_700_004_000_000)
+    assert_proper_sync_response_with_result(requests.patch(api_url_for(
+        rotkehlchen_api_server,
+        'dataissuedismissresource',
+        issue_id=dismissed_id,
+    )))
+    # Auto-resolved -> excluded under default open states
+    auto_resolved_id = write_missing_cost_basis(event_identifier=105, ts_ms=1_700_005_000_000)
+    manager.update_state(auto_resolved_id, IssueState.RESOLVED)
+    # Bucket-scoped issue (event_identifier IS NULL) -> excluded whenever event_identifiers is set
+    bucket_issue_id = manager.write_issue(
+        kind=IssueKind.CURRENT_BALANCE_MISMATCH,
+        location=LOCATION_ETHEREUM,
+        location_label=address,
+        protocol=None,
+        asset='ETH',
+        payload={
+            'delta': '1',
+            'derived_balance': '0',
+            'latest_event_identifier': None,
+            'observed_balance': '1',
+            'queried_at_ts': 1_700_006_000,
+        },
+        ts_start=1_700_006_000_000,
+        ts_end=1_700_006_000_000,
+    )
+    url = api_url_for(rotkehlchen_api_server, 'dataissuesresource')
+
+    # Control: unfiltered open query includes the bucket-scoped issue
+    unfiltered = assert_proper_sync_response_with_result(requests.get(url))
+    assert bucket_issue_id in {entry['id'] for entry in unfiltered['entries']}
+
+    # Single event_identifier via query string
+    single = assert_proper_sync_response_with_result(requests.get(
+        url,
+        params={'event_identifiers': '101'},
+    ))
+    assert single['entries_found'] == 1
+    assert [entry['id'] for entry in single['entries']] == [open_total_id]
+    assert single['entries'][0]['event_identifier'] == 101
+
+    # Multiple event_identifiers via comma-delimited query string (excludes bucket-scoped issue)
+    comma = assert_proper_sync_response_with_result(requests.get(
+        url,
+        params={'event_identifiers': '101,102'},
+    ))
+    assert comma['entries_found'] == 3
+    assert [entry['id'] for entry in comma['entries']] == [
+        other_kind_id,
+        open_partial_id,
+        open_total_id,
+    ]
+    assert bucket_issue_id not in {entry['id'] for entry in comma['entries']}
+
+    # Multiple event_identifiers via JSON list (deduplicates repeated IDs)
+    json_list = assert_proper_sync_response_with_result(requests.get(
+        url,
+        json={'event_identifiers': [101, 102, 101]},
+    ))
+    assert json_list['entries_found'] == 3
+    assert [entry['id'] for entry in json_list['entries']] == [
+        other_kind_id,
+        open_partial_id,
+        open_total_id,
+    ]
+
+    # Combining event_identifiers with kind=missing_cost_basis under default open states:
+    # returns only open missing_cost_basis rows, excluding other kinds and resolved/dismissed rows
+    open_mcb = assert_proper_sync_response_with_result(requests.get(
+        url,
+        params={
+            'kind': IssueKind.MISSING_COST_BASIS.value,
+            'event_identifiers': '101,102,103,104,105',
+        },
+    ))
+    assert open_mcb['entries_found'] == 2
+    assert [entry['id'] for entry in open_mcb['entries']] == [open_partial_id, open_total_id]
+
+    # Explicit state=resolved includes confirmed-zero-basis and auto-resolved rows
+    resolved_mcb = assert_proper_sync_response_with_result(requests.get(
+        url,
+        params={
+            'kind': IssueKind.MISSING_COST_BASIS.value,
+            'state': IssueState.RESOLVED.value,
+            'event_identifiers': '101,102,103,104,105',
+        },
+    ))
+    assert resolved_mcb['entries_found'] == 2
+    assert [entry['id'] for entry in resolved_mcb['entries']] == [
+        auto_resolved_id,
+        confirmed_zero_id,
+    ]
+
+    # Explicit state=dismissed includes dismissed row only
+    dismissed_mcb = assert_proper_sync_response_with_result(requests.get(
+        url,
+        params={
+            'kind': IssueKind.MISSING_COST_BASIS.value,
+            'state': IssueState.DISMISSED.value,
+            'event_identifiers': '101,102,103,104,105',
+        },
+    ))
+    assert dismissed_mcb['entries_found'] == 1
+    assert [entry['id'] for entry in dismissed_mcb['entries']] == [dismissed_id]
+
+    # Non-matching event_identifiers returns empty entries cleanly
+    unmatched = assert_proper_sync_response_with_result(requests.get(
+        url,
+        params={'event_identifiers': '999999'},
+    ))
+    assert unmatched['entries_found'] == 0
+    assert unmatched['entries'] == []
+
+    # Empty collection in DataIssuesFilterQuery returns no rows rather than ignoring the filter
+    assert manager.list_issues(DataIssuesFilterQuery.make(event_identifiers=[])) == []
+
+    # Invalid inputs return 400 validation errors
+    for invalid_kwargs, expected_msg in (
+        ({'params': {'event_identifiers': 'abc'}}, 'Not a valid integer'),
+        ({'params': {'event_identifiers': '1,abc'}}, 'Not a valid integer'),
+        ({'params': {'event_identifiers': '1.5'}}, 'Not a valid integer'),
+        ({'params': {'event_identifiers': '0'}}, 'Must be greater than or equal to 1'),
+        ({'params': {'event_identifiers': '-5'}}, 'Must be greater than or equal to 1'),
+        ({'json': {'event_identifiers': [0]}}, 'Must be greater than or equal to 1'),
+        ({'json': {'event_identifiers': [-1]}}, 'Must be greater than or equal to 1'),
+        ({'params': {'event_identifiers': ''}}, 'List cant be empty'),
+        ({'json': {'event_identifiers': []}}, 'List cant be empty'),
+        (
+            {'json': {'event_identifiers': list(range(1, 502))}},
+            'Length must be between 1 and 500',
+        ),
+        (
+            {'params': {'event_identifiers': ','.join(str(i) for i in range(1, 502))}},
+            'Length must be between 1 and 500',
+        ),
+    ):
+        assert_error_response(
+            response=requests.get(url, **invalid_kwargs),
+            contained_in_msg=expected_msg,
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
