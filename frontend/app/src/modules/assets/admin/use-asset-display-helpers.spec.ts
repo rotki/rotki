@@ -47,6 +47,16 @@ describe('modules/assets/admin/useAssetDisplayHelpers', () => {
       expect(display.name).toBe('Dai');
     });
 
+    it('should show the ID of a collectible without touching the asset that the edit form gets', () => {
+      const item = asset({
+        identifier: 'eip155:1/erc1155:0x0905b2277Df5c7dD6C5e3399Ece8a36621aebE85/7',
+        name: 'Invisible Friends Editions',
+      });
+
+      expect(helpers().getAsset(item).name).toBe('Invisible Friends Editions #7');
+      expect(item.name).toBe('Invisible Friends Editions');
+    });
+
     it('should fall back to the symbol when there is no name', () => {
       const display = helpers().getAsset(asset({ name: null, symbol: 'DAI' }));
 
