@@ -42,8 +42,12 @@ export function withNftId<T extends string | null | undefined>(identifier: strin
     return name;
 
   const nftId = getNftAssetIdDetail(identifier)?.nftId;
-  if (!nftId || name.endsWith(`#${nftId}`))
+  if (!nftId)
     return name;
 
-  return `${name} #${truncateAddress(nftId)}`;
+  const shortId = truncateAddress(nftId);
+  if (name.endsWith(`#${nftId}`) || name.endsWith(`#${shortId}`))
+    return name;
+
+  return `${name} #${shortId}`;
 }

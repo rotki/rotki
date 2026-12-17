@@ -44,6 +44,8 @@ describe('withNftId', () => {
   it('should shorten a long ID', () => {
     const id = '63696860322879532950422636248045700974445885945239296243379094347434336190964';
     expect(withNftId(`eip155:1/erc1155:${CONTRACT}/${id}`, 'Friends')).toBe('Friends #6369...0964');
+    expect(withNftId(`eip155:1/erc1155:${CONTRACT}/${id}`, 'Friends #6369...0964')).toBe('Friends #6369...0964');
+    expect(withNftId(`eip155:1/erc1155:${CONTRACT}/${id}`, `Friends #${id}`)).toBe(`Friends #${id}`);
   });
 
   it('should not repeat an ID the name already ends with', () => {

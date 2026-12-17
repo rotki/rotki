@@ -33,7 +33,7 @@ export function useAssetDisplayHelpers(
       return withNftId(item.identifier, item.name);
     }
     else if (item.symbol) {
-      return item.symbol;
+      return withNftId(item.identifier, item.symbol);
     }
     else if (isEvmIdentifier(item.identifier)) {
       return getAddressFromEvmIdentifier(item.identifier);
