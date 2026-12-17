@@ -2065,8 +2065,8 @@ def test_price_historian_skips_fiat_resolve_for_crypto_and_resolves_evm_token_on
 def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
         globaldb: GlobalDBHandler,
 ) -> None:
-    """get_historical_prices batches contiguous queries per pair via bisect while preserving
-    exact distance bounds, equidistant MANUAL priority, case-insensitivity, and ordering."""
+    """get_historical_prices preserves exact distance bounds, equidistant MANUAL priority,
+    case-insensitivity, duplicate deduplication, and ordering via indexed neighbor lookups."""
     assert globaldb.get_historical_prices([], max_seconds_distance=DAY_IN_SECONDS) == []
     assert globaldb.get_historical_prices(
         [(A_BTC, A_USD, Timestamp(1000))],
@@ -2087,18 +2087,18 @@ def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
         HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 500), Price(FVal(300))),  # noqa: E501
         HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 700), Price(FVal(400))),  # noqa: E501
         HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 760), Price(FVal(450))),  # noqa: E501
-        # Far-apart point (30 days later) to verify interval splitting works cleanly
+        # Far-apart point (30 days later)
         HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(base_ts + 30 * DAY_IN_SECONDS), Price(FVal(999))),  # noqa: E501
     ]
     globaldb.add_historical_prices(entries)
 
-    # Unsorted + mixed-case queries within one contiguous interval
+    # Unsorted + mixed-case + duplicate queries
     contiguous_queries = [
         (Asset('btc'), Asset('usd'), Timestamp(base_ts + 600)),  # equidistant 500(MANUAL) vs 700
         (A_BTC, A_USD, Timestamp(base_ts)),                      # equidistant -100 vs +100(MANUAL)
         (A_BTC, A_USD, Timestamp(base_ts + 500)),                # exact match: MANUAL beats CG
         (A_BTC, A_USD, Timestamp(base_ts + 720)),                # closer CG(700) vs CG(760)
-        (A_BTC, A_USD, Timestamp(base_ts + 500)),                # duplicate query
+        (Asset('btc'), Asset('usd'), Timestamp(base_ts + 500)),  # duplicate (case-insensitive)
     ]
     orig_read_ctx = globaldb.conn.read_ctx
     execute_count = 0
@@ -2121,9 +2121,9 @@ def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
     with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
         res = globaldb.get_historical_prices(contiguous_queries, max_seconds_distance=200)
 
-    # The 4 overlapping queries (+500, +500, +600, +720) merge into 1 query while the
-    # non-overlapping base_ts window runs separately so no unrequested gap is scanned.
-    assert execute_count == 2
+    # Exact hit at +500 uses 1 lookup (skips left), its duplicate uses 0 lookups, and the
+    # 3 non-exact queries each use 2 bounded neighbor lookups -> 7 executes total.
+    assert execute_count == 7
     assert [(r.price, r.source, r.timestamp) if r else None for r in res] == [
         (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 600)),
         (Price(FVal(200)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts)),
@@ -2132,25 +2132,23 @@ def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
         (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 500)),
     ]
 
-    # Far-apart timestamps (30 days apart with max_distance=200) split into separate queries
-    execute_count = 0
-    with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
-        far_res = globaldb.get_historical_prices(
-            [
-                (A_BTC, A_USD, Timestamp(base_ts + 30 * DAY_IN_SECONDS)),
-                (A_BTC, A_USD, Timestamp(base_ts)),
-                (A_BTC, A_USD, Timestamp(base_ts + 15 * DAY_IN_SECONDS)),
-            ],
-            max_seconds_distance=200,
-        )
-    assert execute_count == 3
+    # Far-apart timestamps (30 days apart with max_distance=200)
+    far_res = globaldb.get_historical_prices(
+        [
+            (A_BTC, A_USD, Timestamp(base_ts + 30 * DAY_IN_SECONDS)),
+            (A_BTC, A_USD, Timestamp(base_ts)),
+            (A_BTC, A_USD, Timestamp(base_ts + 15 * DAY_IN_SECONDS)),
+        ],
+        max_seconds_distance=200,
+    )
     assert [r.price if r else None for r in far_res] == [Price(FVal(999)), Price(FVal(200)), None]
 
 
-def test_get_historical_prices_does_not_merge_sparse_narrow_windows(
+def test_get_historical_prices_bounds_rows_on_dense_and_sparse_windows(
         globaldb: GlobalDBHandler,
 ) -> None:
-    """Daily queries with a narrow tolerance must not merge across unrequested gaps."""
+    """Both narrow and wide (±24h) daily queries over a dense minute-level cache must fetch
+    only bounded nearest-neighbor rows instead of materializing whole intervals."""
     base_ts = Timestamp(1700000000)
     days = 5
     coingecko = HistoricalPriceOracle.COINGECKO.serialize_for_db()
@@ -2166,55 +2164,69 @@ def test_get_historical_prices_does_not_merge_sparse_narrow_windows(
             ],
         )
 
-    daily_queries = [
+    exact_daily_queries = [
         (A_BTC, A_USD, Timestamp(base_ts + day * DAY_IN_SECONDS))
+        for day in range(days)
+    ]
+    offset_daily_queries = [
+        (A_BTC, A_USD, Timestamp(base_ts + day * DAY_IN_SECONDS + 20))
         for day in range(days)
     ]
 
     orig_read_ctx = globaldb.conn.read_ctx
-    execute_count = 0
-    rows_scanned = 0
+    rows_fetched = 0
+
+    class _CountingResult:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def fetchone(self) -> Any:
+            nonlocal rows_fetched
+            row = self._inner.fetchone()
+            if row is not None:
+                rows_fetched += 1
+            return row
 
     class _CountingCursor:
         def __init__(self, inner: Any) -> None:
             self._inner = inner
 
         def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
-            nonlocal execute_count, rows_scanned
             result = self._inner.execute(sql, *args, **kwargs)
             if 'price_history' not in sql:
                 return result
-            execute_count += 1
-            rows = list(result)
-            rows_scanned += len(rows)
-            return iter(rows)
+            return _CountingResult(result)
 
     @contextmanager
     def _counting_read_ctx():
         with orig_read_ctx() as cursor:
             yield _CountingCursor(cursor)
 
-    # Narrow ±60s tolerance: 5 separate windows, 3 matching minute rows each (15 total)
-    with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
-        narrow_res = globaldb.get_historical_prices(daily_queries, max_seconds_distance=60)
-
-    assert execute_count == days
-    assert rows_scanned == days * 3
-    assert [r.price if r else None for r in narrow_res] == [
+    expected_prices = [
         Price(FVal(10000 + (day * DAY_IN_SECONDS) // 60))
         for day in range(days)
     ]
 
-    # Touching ±12h windows: all 5 daily windows still merge into 1 range scan
-    execute_count = 0
-    with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
-        wide_res = globaldb.get_historical_prices(
-            daily_queries,
-            max_seconds_distance=DAY_IN_SECONDS // 2,
-        )
+    for tolerance in (60, DAY_IN_SECONDS):
+        for source in (None, HistoricalPriceOracle.COINGECKO):
+            # Exact hits fetch 1 row per query (skips left lookup)
+            rows_fetched = 0
+            with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+                exact_res = globaldb.get_historical_prices(
+                    exact_daily_queries,
+                    max_seconds_distance=tolerance,
+                    source=source,
+                )
+            assert rows_fetched == days
+            assert [r.price if r else None for r in exact_res] == expected_prices
 
-    assert execute_count == 1
-    assert [r.price if r else None for r in wide_res] == [
-        Price(FVal(10000 + (day * DAY_IN_SECONDS) // 60))
-        for day in range(days)
-    ]
+            # Non-exact hits (+20s) fetch at most 2 rows per query (right + left)
+            rows_fetched = 0
+            with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+                offset_res = globaldb.get_historical_prices(
+                    offset_daily_queries,
+                    max_seconds_distance=tolerance,
+                    source=source,
+                )
+            assert rows_fetched == days * 2
+            assert [r.price if r else None for r in offset_res] == expected_prices
