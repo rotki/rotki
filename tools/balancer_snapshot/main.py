@@ -157,6 +157,7 @@ def generate(
     }
     if baseline is not None:
         gauges.update(gauge['address'] for gauge in baseline['gauges'])
+    gauges.update(sources.get('extra_gauges', ()))
 
     by_pool = defaultdict(list)
     for gauge, (success, data) in zip(
@@ -188,8 +189,17 @@ def generate(
                 else:
                     token_calls[pool] = address, calldata('getPoolTokenInfo(address)', ('address',), (pool,))  # noqa: E501
 
+        vault = contracts[0][0]
+        if version == 1:
+            for pool in sources.get('extra_v1_pools', ()):
+                token_calls.setdefault(pool, (pool, calldata('getCurrentTokens()')))
+        elif version == 2:
+            for pool, pool_id in sources.get('extra_v2_pools', ()):
+                token_calls.setdefault(pool, (vault, calldata(
+                    'getPoolTokens(bytes32)', ('bytes32',), (bytes.fromhex(pool_id[2:]),),
+                )))
+
         if baseline is not None:
-            vault = contracts[0][0]
             for pool in baseline[f'v{version}Pools']:
                 if version == 2:
                     token_calls.setdefault(pool['address'], (vault, calldata(

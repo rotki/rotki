@@ -11,6 +11,7 @@ from freezegun import freeze_time
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.ethereum.modules.convex.convex_cache import (
     query_convex_data,
     read_convex_data_from_cache,
@@ -85,6 +86,7 @@ from rotkehlchen.tests.conftest import TestEnvironment, requires_env
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import (
+    SPAM_PROTOCOL,
     AddressbookEntry,
     CacheType,
     ChainID,
@@ -1018,8 +1020,12 @@ def test_reload_cache_timestamps(blockchain: ChainsAggregator, freezer):
     ) is False
 
 
-@pytest.mark.parametrize('existing_cache', [False, True])
-def test_balancer_cache(ethereum_inquirer, existing_cache):
+@pytest.mark.parametrize(('existing_cache', 'spam_pool'), [
+    (False, False),
+    (True, False),
+    (True, True),
+])
+def test_balancer_cache(ethereum_inquirer, existing_cache, spam_pool):
     """The snapshot fills new caches, preserves old data and imports only once."""
     chain_id = str(ethereum_inquirer.chain_id.value)
     pool = make_evm_address()
@@ -1032,6 +1038,17 @@ def test_balancer_cache(ethereum_inquirer, existing_cache):
                 (CacheType.BALANCER_V2_GAUGES, BALANCER_SOME_EXPECTED_GAUGES),
             ):
                 globaldb_set_general_cache_values(write_cursor, (cache_type, chain_id), values)
+
+    if spam_pool:
+        get_or_create_evm_token(
+            userdb=ethereum_inquirer.database,
+            evm_address=pool,
+            chain_id=ChainID.ETHEREUM,
+            protocol=SPAM_PROTOCOL,
+            name='Spam pool',
+            symbol='SPAM',
+            decimals=18,
+        )
 
     snapshot = {
         'chain_id': ethereum_inquirer.chain_id.value,
@@ -1060,8 +1077,13 @@ def test_balancer_cache(ethereum_inquirer, existing_cache):
         assert request.call_count == 1
 
     assert (asset := GlobalDBHandler.get_evm_token(pool, ChainID.ETHEREUM)) is not None
-    assert asset.protocol == 'balancer-v2'
-    assert [token.address for token in asset.underlying_tokens] == [underlying]
+    if spam_pool:
+        assert asset.protocol == SPAM_PROTOCOL
+        assert asset.name == 'Spam pool'
+        assert asset.underlying_tokens == ()
+    else:
+        assert asset.protocol == 'balancer-v2'
+        assert [token.address for token in asset.underlying_tokens] == [underlying]
     expected_pools, expected_gauges = {pool}, {gauge}
     if existing_cache:
         expected_pools |= BALANCER_SOME_EXPECTED_POOLS

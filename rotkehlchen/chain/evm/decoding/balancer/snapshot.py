@@ -28,7 +28,14 @@ from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.locations.chains import location_from_chain_id
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
-from rotkehlchen.types import CacheType, ChainID, ChecksumEvmAddress, GeneralCacheType, TokenKind
+from rotkehlchen.types import (
+    SPAM_PROTOCOL,
+    CacheType,
+    ChainID,
+    ChecksumEvmAddress,
+    GeneralCacheType,
+    TokenKind,
+)
 from rotkehlchen.user_messages import NetworkFailure
 from rotkehlchen.utils.misc import is_production, ts_now
 from rotkehlchen.utils.network import request_get
@@ -160,8 +167,12 @@ def ensure_balancer_snapshot(
         protocol, pool_cache, gauge_cache = _BALANCER_SNAPSHOT_VERSIONS[version - 1]
         encounter = TokenEncounterInfo(description=f'Importing {protocol} snapshot', should_notify=False)  # noqa: E501
         for pool in pools:
-            if (existing := GlobalDBHandler.get_evm_token(pool.address, chain_id)) is not None and existing.protocol == protocol and existing.underlying_tokens:  # noqa: E501
-                continue  # preserve metadata already resolved by the old API
+            if (
+                (existing := GlobalDBHandler.get_evm_token(pool.address, chain_id)) is not None and
+                (existing.protocol == SPAM_PROTOCOL or
+                 (existing.protocol == protocol and existing.underlying_tokens))
+            ):
+                continue
             get_or_create_evm_token(
                 userdb=inquirer.database,
                 evm_address=pool.address,

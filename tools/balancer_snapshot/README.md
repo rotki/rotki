@@ -30,3 +30,7 @@ Use `--baseline` with a v2/v3 inventory exported from the Balancer exit app to
 start the log scan after the inventory's recorded block. The input JSON keeps
 the exit app's `meta`, `v2Pools`, `v3Pools`, and `gauges` fields. The generator
 verifies the pool and gauge metadata via RPC at `--block`.
+
+The source manifest also lists supplemental pool and gauge addresses identified
+by cross-checking existing rotki caches. The generator reads their contract
+metadata at the same pinned block as the addresses discovered from logs.
