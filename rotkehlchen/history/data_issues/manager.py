@@ -1,12 +1,15 @@
 import json
 import logging
+import sqlite3
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Final, cast
+
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.utils import get_query_chunks
-from rotkehlchen.errors.misc import InputError, NotFoundError
+from rotkehlchen.errors.misc import InputError, NotFoundError, StaleHistoryError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import (
     ALLOWED_STATE_TRANSITIONS,
@@ -321,6 +324,9 @@ class DataIssuesManager:
         A dismissed issue is never revived. A resolved issue keeps a *manual* resolution
         when the rediscovered candidate is unchanged, while issues resolved automatically
         or by system cleanup reopen as soon as the candidate is seen again.
+
+        Raises `StaleHistoryError` if a foreign-key violation occurs because the referenced
+        `event_identifier` was concurrently deleted from `history_events`.
         """
         location_label = '' if location_label is None else location_label
         protocol = '' if protocol is None else protocol
@@ -330,24 +336,37 @@ class DataIssuesManager:
         created_at = ts_now()
         event_identifier = cast('EventIssuePayload', payload).get('event_identifier')
         with self.db.user_write() as write_cursor:
-            write_cursor.execute(
-                DATA_ISSUE_INSERT_QUERY,
-                (
-                    kind,
-                    location,
-                    location_label,
-                    protocol,
-                    asset,
-                    event_identifier,
-                    ts_start,
-                    ts_end,
-                    issue_severity,
-                    IssueState.OPEN,
-                    '[]',
-                    payload_json,
-                    created_at,
-                ),
-            )
+            try:
+                write_cursor.execute(
+                    DATA_ISSUE_INSERT_QUERY,
+                    (
+                        kind,
+                        location,
+                        location_label,
+                        protocol,
+                        asset,
+                        event_identifier,
+                        ts_start,
+                        ts_end,
+                        issue_severity,
+                        IssueState.OPEN,
+                        '[]',
+                        payload_json,
+                        created_at,
+                    ),
+                )
+            except (sqlcipher.IntegrityError, sqlite3.IntegrityError) as e:  # pylint: disable=no-member
+                errorcode = getattr(e, 'sqlite_errorcode', None)
+                if (
+                    event_identifier is not None and
+                    errorcode == sqlcipher.SQLITE_CONSTRAINT_FOREIGNKEY and  # pylint: disable=no-member
+                    write_cursor.execute(
+                        'SELECT 1 FROM history_events WHERE identifier = ?',
+                        (event_identifier,),
+                    ).fetchone() is None
+                ):
+                    raise StaleHistoryError from e
+                raise
             if write_cursor.rowcount == 1:
                 return write_cursor.lastrowid, IssueState.OPEN
 
