@@ -52,6 +52,7 @@ const {
 } = useHistoricalBalancesView(pricedRows);
 const { blockedReason, exportCsv } = useHistoricalBalancesExport({
   accounts: modelAccounts,
+  busy: () => get(syncing) || get(running),
   loading,
   locations: modelLocations,
   processingRequired: needsProcessing,

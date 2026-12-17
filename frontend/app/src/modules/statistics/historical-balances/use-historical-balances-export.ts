@@ -14,6 +14,8 @@ interface HistoricalBalancesExportSource {
   /** The as-of time the rows were loaded and priced for, in unix seconds. */
   timestamp: MaybeRefOrGetter<number>;
   loading: MaybeRefOrGetter<boolean>;
+  /** History is syncing or being processed, so there is nothing to do but wait. */
+  busy: MaybeRefOrGetter<boolean>;
   processingRequired: MaybeRefOrGetter<boolean>;
   locations: MaybeRefOrGetter<string[]>;
   accounts: MaybeRefOrGetter<string[]>;
@@ -43,6 +45,8 @@ export function useHistoricalBalancesExport(source: HistoricalBalancesExportSour
   const blockedReason = computed<string | undefined>(() => {
     if (toValue(source.loading))
       return t('historical_balances.export.blocked.loading');
+    if (toValue(source.busy))
+      return t('historical_balances.export.blocked.busy');
     if (toValue(source.processingRequired))
       return t('historical_balances.export.blocked.processing');
     if (toValue(source.summary).pendingCount > 0)
