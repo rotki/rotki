@@ -1,25 +1,14 @@
 import logging
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
-from rotkehlchen.assets.asset import UnderlyingToken, normalize_underlying_token_weights
-from rotkehlchen.assets.utils import TokenEncounterInfo, get_or_create_evm_token
-from rotkehlchen.chain.evm.decoding.balancer.utils import (
-    query_balancer_pools,
-    query_balancer_pools_count,
-)
 from rotkehlchen.chain.evm.types import string_to_evm_address
-from rotkehlchen.constants.misc import ONE
-from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.cache import (
     globaldb_get_general_cache_values,
-    globaldb_set_general_cache_values,
     globaldb_update_cache_last_ts,
 )
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_evm_address, deserialize_int
-from rotkehlchen.types import CacheType, ChainID, ChecksumEvmAddress, TokenKind
+from rotkehlchen.types import CacheType, ChainID, ChecksumEvmAddress
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
@@ -27,6 +16,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+_CACHE_TYPE_TO_VERSION: Final[dict[CacheType, Literal[1, 2, 3]]] = {
+    CacheType.BALANCER_V1_POOLS: 1,
+    CacheType.BALANCER_V2_POOLS: 2,
+    CacheType.BALANCER_V3_POOLS: 3,
+}
 
 
 def _get_gauge_cache_type(version: Literal[1, 2, 3]) -> Literal[CacheType.BALANCER_V1_GAUGES, CacheType.BALANCER_V2_GAUGES, CacheType.BALANCER_V3_GAUGES]:  # noqa: E501
@@ -40,122 +35,29 @@ def _get_gauge_cache_type(version: Literal[1, 2, 3]) -> Literal[CacheType.BALANC
 
 
 def query_balancer_data(
-        version: Literal[1, 2, 3],
         inquirer: EvmNodeInquirer,
-        msg_aggregator: MessagesAggregator,
-        protocol: Literal['balancer-v1', 'balancer-v2', 'balancer-v3'],
         cache_type: Literal[CacheType.BALANCER_V1_POOLS, CacheType.BALANCER_V2_POOLS, CacheType.BALANCER_V3_POOLS],  # noqa: E501
-        reload_all: bool,
+        msg_aggregator: MessagesAggregator,  # pylint: disable=unused-argument
+        reload_all: bool,  # pylint: disable=unused-argument
 ) -> tuple[set[ChecksumEvmAddress], set[ChecksumEvmAddress]]:
-    """Query and store balancer pools with their gauges.
+    """Return the balancer pools and gauges already in the cache.
 
-    May raise:
-    - RemoteError
+    Balancer wound down in 2026 and the API that listed its pools is gone. Pools are
+    withdrawal-only, so no new ones appear and the pools cached so far are kept as
+    they are. Only the cache timestamp is refreshed so the decoders stop asking.
     """
-    globaldb = GlobalDBHandler()
-    latest_pools_count = query_balancer_pools_count(
-        chain=inquirer.chain_id,
-        version=version,
-    )
-    pool_key_parts = ((str_chain_id := str(inquirer.chain_id.value)),)
-    if reload_all is False:
-        with globaldb.conn.read_ctx() as cursor:
-            existing_pools = {
-                string_to_evm_address(address)
-                for address in globaldb_get_general_cache_values(
-                    cursor=cursor,
-                    key_parts=(cache_type, *pool_key_parts),
-                )
-            }
-            existing_gauges = {
-                string_to_evm_address(address)
-                for address in globaldb_get_general_cache_values(
-                    cursor=cursor,
-                    key_parts=(_get_gauge_cache_type(version), str_chain_id),
-                )
-            }
-
-        if latest_pools_count == len(existing_pools):
-            with globaldb.conn.write_ctx() as write_cursor:
-                globaldb_update_cache_last_ts(
-                    write_cursor=write_cursor,
-                    key_parts=pool_key_parts,
-                    cache_type=cache_type,
-                )
-
-            return existing_pools, existing_gauges
-
-    pools, gauges = set(), set()
-    token_encounter_info = TokenEncounterInfo(
-        description=f'Querying {inquirer.chain_name} {protocol} balances',
-        should_notify=False,
-    )
-    for pool in query_balancer_pools(chain=inquirer.chain_id, version=version):
-        try:
-            underlying_tokens = [token for token in pool['poolTokens'] if pool['address'] != token['address']]  # noqa: E501
-            if len(underlying_tokens) == 0:
-                log.error(
-                    f'Balancer pool {pool.get("id", pool.get("address", "unknown"))} on '
-                    f'{inquirer.chain_name} has no underlying tokens. Skipping...',
-                )
-                continue
-
-            default_weight = ONE / len(underlying_tokens)
-            pool_token = get_or_create_evm_token(
-                userdb=inquirer.database,
-                chain_id=inquirer.chain_id,
-                protocol=protocol,
-                name=pool['name'].strip(),  # API responses sometimes contain trailing/leading whitespace in pool names and symbols  # noqa: E501
-                symbol=pool['symbol'].strip(),
-                decimals=deserialize_int(
-                    value=pool['decimals'],
-                    location='balancer pool token decimals',
-                ),
-                evm_address=deserialize_evm_address(pool['address']),
-                encounter=token_encounter_info,
-                underlying_tokens=normalize_underlying_token_weights([UnderlyingToken(
-                    address=get_or_create_evm_token(
-                        userdb=inquirer.database,
-                        chain_id=inquirer.chain_id,
-                        evm_address=deserialize_evm_address(token['address']),
-                        encounter=token_encounter_info,
-                    ).evm_address,
-                    token_kind=TokenKind.ERC20,
-                    weight=FVal(raw_weight) if (raw_weight := token.get('weight')) is not None else default_weight,  # noqa: E501
-                ) for token in underlying_tokens]),
-            )
-            pools.add(pool_token.evm_address)
-            if (gauge_address := ((pool.get('staking') or {}).get('gauge') or {}).get('gaugeAddress')) is not None:  # noqa: E501
-                gauges.add(deserialize_evm_address(gauge_address))
-
-        except (KeyError, ValueError, TypeError, DeserializationError) as e:
-            msg = f'missing key {e!s}' if isinstance(e, KeyError) else str(e)
-            log.error(
-                f'Failed to process {protocol} pool on {inquirer.chain_name} due to {msg}. '
-                f'Pool: {pool}. Skipping...',
-            )
-            continue
-
-    with globaldb.conn.write_ctx() as write_cursor:
-        globaldb_set_general_cache_values(
-            write_cursor=write_cursor,
-            key_parts=(cache_type, *pool_key_parts),
-            values=pools,
-        )
-        if len(gauges) > 0:
-            globaldb_set_general_cache_values(
-                write_cursor=write_cursor,
-                key_parts=(_get_gauge_cache_type(version), str_chain_id),
-                values=gauges,
-            )
-
+    with GlobalDBHandler().conn.write_ctx() as write_cursor:
         globaldb_update_cache_last_ts(
             write_cursor=write_cursor,
             cache_type=cache_type,
-            key_parts=pool_key_parts,
+            key_parts=(str(inquirer.chain_id.value),),
         )
 
-    return pools, gauges
+    return read_balancer_pools_and_gauges_from_cache(
+        chain_id=inquirer.chain_id,
+        version=_CACHE_TYPE_TO_VERSION[cache_type],
+        cache_type=cache_type,
+    )
 
 
 def read_balancer_pools_and_gauges_from_cache(

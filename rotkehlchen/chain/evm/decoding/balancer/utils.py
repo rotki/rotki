@@ -1,160 +1,209 @@
 import logging
 from decimal import DecimalException
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING
 
-import requests
-
+from rotkehlchen.assets.utils import get_or_create_evm_token, token_normalized_value_decimals
 from rotkehlchen.chain.evm.decoding.balancer.constants import (
-    BALANCER_API_CHUNK_SIZE,
-    BALANCER_API_URL,
     BALANCER_POOL_ABI,
-    CHAIN_ID_TO_BALANCER_API_MAPPINGS,
+    BALANCER_V1_POOL_ABI,
+    BALANCER_V2_VAULT_ABI,
+    BALANCER_V3_VAULT_ABI,
     CPT_BALANCER_V1,
-    CPT_BALANCER_V3,
-    GET_POOL_PRICE_QUERY,
-    GET_POOLS_COUNT_QUERY,
-    GET_POOLS_QUERY,
+    CPT_BALANCER_V2,
+    ERC4626_CONVERT_ABI,
 )
+from rotkehlchen.chain.evm.decoding.balancer.v2.constants import VAULT_ADDRESS as V2_VAULT_ADDRESS
+from rotkehlchen.chain.evm.decoding.balancer.v3.constants import VAULT_ADDRESS as V3_VAULT_ADDRESS
+from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.constants.prices import ZERO_PRICE
-from rotkehlchen.db.settings import CachedSettings
-from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.fval import FVal
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_int
 from rotkehlchen.types import Price
 
 if TYPE_CHECKING:
-    from rotkehlchen.assets.asset import EvmToken
+    from rotkehlchen.assets.asset import Asset, EvmToken
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
-    from rotkehlchen.types import ChainID
+    from rotkehlchen.fval import FVal
+    from rotkehlchen.inquirer import Inquirer
+    from rotkehlchen.types import ChecksumEvmAddress
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
-def _get_balancer_api_chain(chain: ChainID) -> str:
-    """Get Balancer API chain name or raise for unsupported chains."""
-    if (balancer_chain := CHAIN_ID_TO_BALANCER_API_MAPPINGS.get(chain)) is None:
-        raise RemoteError(f'Balancer API does not support chain {chain}')
+def _query_pool_balances(
+        pool_token: EvmToken,
+        evm_inquirer: EvmNodeInquirer,
+) -> tuple[list[ChecksumEvmAddress], list[int], int]:
+    """Query the tokens a Balancer pool holds, their raw balances and the circulating
+    supply of the pool token, all from the chain.
 
-    return balancer_chain
+    The Balancer API that used to provide pool liquidity went away with the protocol's
+    wind-down, so everything here comes from the pool or vault contracts.
 
-
-def query_balancer_api(query: str, variables: dict[str, Any]) -> dict[str, Any]:
-    """Make a request to Balancer API with standardized error handling.
-    Raises:
-    - RemoteError: If the request fails or response is invalid
-    """
-    try:
-        response = requests.post(
-            url=BALANCER_API_URL,
-            json={
-                'query': query,
-                'variables': variables,
-            },
-            timeout=CachedSettings().get_timeout_tuple(),
-        )
-        if response.status_code != 200:
-            raise RemoteError(f'Balancer API request failed with status {response.status_code}')
-
-        if 'errors' in (data := response.json()):
-            raise RemoteError(f"Balancer API query failed: {data['errors']}")
-
-        return data['data']
-    except (requests.exceptions.RequestException, KeyError) as e:
-        msg = f'missing key {e!s}' if isinstance(e, KeyError) else str(e)
-        raise RemoteError(f'Balancer API request with query={query} and vars={variables} failed due to {msg}') from e  # noqa: E501
-
-
-def query_balancer_pools_count(chain: ChainID, version: Literal[1, 2, 3]) -> int:
-    """Fetch the total number of balancer pools for the specified chain and protocol
     May raise:
     - RemoteError
     """
-    data = query_balancer_api(
-        query=GET_POOLS_COUNT_QUERY,
-        variables={
-            'chain': _get_balancer_api_chain(chain=chain),
-            'version': version,
-        },
+    if pool_token.protocol == CPT_BALANCER_V1:  # v1 and CoW AMM pools hold their own tokens
+        tokens = evm_inquirer.call_contract(
+            contract_address=pool_token.evm_address,
+            abi=BALANCER_V1_POOL_ABI,
+            method_name='getCurrentTokens',
+        )
+        balances = [evm_inquirer.call_contract(
+            contract_address=pool_token.evm_address,
+            abi=BALANCER_V1_POOL_ABI,
+            method_name='getBalance',
+            arguments=[token],
+        ) for token in tokens]
+    elif pool_token.protocol == CPT_BALANCER_V2:
+        pool_id = evm_inquirer.call_contract(
+            contract_address=pool_token.evm_address,
+            abi=BALANCER_POOL_ABI,
+            method_name='getPoolId',
+        )
+        tokens, balances, _ = evm_inquirer.call_contract(
+            contract_address=V2_VAULT_ADDRESS,
+            abi=BALANCER_V2_VAULT_ABI,
+            method_name='getPoolTokens',
+            arguments=[pool_id],
+        )
+    else:  # v3
+        tokens, _, balances, _ = evm_inquirer.call_contract(
+            contract_address=V3_VAULT_ADDRESS,
+            abi=BALANCER_V3_VAULT_ABI,
+            method_name='getPoolTokenInfo',
+            arguments=[pool_token.evm_address],
+        )
+
+    total_supply = evm_inquirer.call_contract(
+        contract_address=pool_token.evm_address,
+        abi=evm_inquirer.contracts.erc20_abi,
+        method_name='totalSupply',
     )
+    pool_tokens, pool_balances = [], []
+    for token, balance in zip(tokens, balances, strict=True):
+        if token == pool_token.evm_address:
+            # Composable stable pools list their own pre-minted BPT among the pool tokens.
+            # That BPT sits in the vault and is not part of the circulating supply.
+            total_supply -= balance
+        else:
+            pool_tokens.append(token)
+            pool_balances.append(balance)
+
+    return pool_tokens, pool_balances, total_supply
+
+
+def _query_erc4626_underlying(
+        token: EvmToken,
+        raw_amount: int,
+        evm_inquirer: EvmNodeInquirer,
+) -> tuple[EvmToken, FVal] | None:
+    """Pool tokens are often ERC4626 wrappers (like Aave static aTokens) that no price
+    oracle knows. Return their underlying token and the underlying amount that
+    `raw_amount` shares are worth, or None if the token is not an ERC4626 vault."""
     try:
-        return deserialize_int(value=data['poolGetPoolsCount'], location='balancer pool count')
-    except (DeserializationError, KeyError) as e:
-        msg = f'missing key {e!s}' if isinstance(e, KeyError) else str(e)
-        raise RemoteError(f'Balancer v{version} pools count query for {chain} failed due to {msg}') from e  # noqa: E501
-
-
-def query_balancer_pools(chain: ChainID, version: Literal[1, 2, 3]) -> list[dict[str, Any]]:
-    """Fetches and processes balancer pools from API.
-    May raise:
-    - RemoteError
-    """
-    offset, all_pools = 0, []
-    while True:
-        data = query_balancer_api(
-            query=GET_POOLS_QUERY,
-            variables={
-                'skip': offset,
-                'version': version,
-                'first': BALANCER_API_CHUNK_SIZE,
-                'chain': _get_balancer_api_chain(chain=chain),
-            },
+        underlying_address = evm_inquirer.call_contract(
+            contract_address=token.evm_address,
+            abi=ERC4626_CONVERT_ABI,
+            method_name='asset',
         )
-        try:
-            all_pools.extend(pools_chunk := data['poolGetPools'])
-        except KeyError as e:
-            raise RemoteError(f'Balancer v{version} pools query for {chain} failed due to missing key {e!s}') from e  # noqa: E501
+        underlying_amount = evm_inquirer.call_contract(
+            contract_address=token.evm_address,
+            abi=ERC4626_CONVERT_ABI,
+            method_name='convertToAssets',
+            arguments=[raw_amount],
+        )
+        underlying = get_or_create_evm_token(
+            userdb=evm_inquirer.database,
+            evm_address=underlying_address,
+            chain_id=token.chain_id,
+            evm_inquirer=evm_inquirer,
+        )
+    except (RemoteError, DeserializationError, NotERC20Conformant, ValueError):
+        return None  # not an ERC4626 vault
 
-        if len(pools_chunk) < BALANCER_API_CHUNK_SIZE:
-            break
-
-        offset += BALANCER_API_CHUNK_SIZE
-
-    return all_pools
+    return underlying, token_normalized_value_decimals(
+        token_amount=underlying_amount,
+        token_decimals=underlying.decimals,
+    )
 
 
 def get_balancer_pool_price(
         pool_token: EvmToken,
         evm_inquirer: EvmNodeInquirer,
+        inquirer: Inquirer,
 ) -> Price:
-    """Get price for a Balancer pool token
-    May raise:
-    - RemoteError
+    """Get the USD price of a Balancer pool token by valuing the tokens the pool
+    holds on-chain and dividing by the circulating supply of the pool token.
+
+    Returns ZERO_PRICE if the pool can't be queried or a pool token has no price,
+    since a partial sum would understate the pool token's value without saying so.
     """
-    # For v1 & v3 pool tokens, pool id is the pool address since they don't implement getPoolId
-    if pool_token.protocol in (CPT_BALANCER_V1, CPT_BALANCER_V3):
-        pool_id = str(pool_token.evm_address)
-    else:
-        try:
-            result = evm_inquirer.call_contract(
-                abi=BALANCER_POOL_ABI,
-                method_name='getPoolId',
-                contract_address=pool_token.evm_address,
+    try:
+        token_addresses, balances, total_supply = _query_pool_balances(
+            pool_token=pool_token,
+            evm_inquirer=evm_inquirer,
+        )
+        tokens = [get_or_create_evm_token(
+            userdb=evm_inquirer.database,
+            evm_address=address,
+            chain_id=pool_token.chain_id,
+            evm_inquirer=evm_inquirer,
+        ) for address in token_addresses]
+    except (RemoteError, DeserializationError, NotERC20Conformant, ValueError) as e:
+        log.error(
+            'Failed to query balancer pool balances',
+            pool=pool_token.evm_address,
+            chain=evm_inquirer.chain_name,
+            error=str(e),
+        )
+        return ZERO_PRICE
+
+    if total_supply <= 0 or len(tokens) == 0:
+        return ZERO_PRICE  # empty pool, as can happen for CoW AMM pools nobody funded
+
+    amounts: list[tuple[Asset, FVal]] = []
+    prices = inquirer.find_usd_prices(tokens)  # type: ignore[arg-type]  # EvmToken is an Asset
+    for token, raw_balance in zip(tokens, balances, strict=True):
+        if raw_balance == 0:
+            continue
+
+        if prices.get(token, ZERO_PRICE) == ZERO_PRICE and (
+            underlying := _query_erc4626_underlying(
+                token=token,
+                raw_amount=raw_balance,
+                evm_inquirer=evm_inquirer,
             )
-            pool_id = f'0x{result.hex()}'
-        except RemoteError as e:
+        ) is not None:
+            amounts.append(underlying)
+        else:  # an unpriced token stays in, so the check below reports it
+            amounts.append((token, token_normalized_value_decimals(
+                token_amount=raw_balance,
+                token_decimals=token.decimals,
+            )))
+
+    if len(missing := [asset for asset, _ in amounts if asset not in prices]) != 0:
+        prices |= inquirer.find_usd_prices(missing)
+
+    pool_value = ZERO
+    for asset, amount in amounts:
+        if (price := prices.get(asset, ZERO_PRICE)) == ZERO_PRICE:
             log.error(
-                f'Failed to get pool id for balancer pool {pool_token.evm_address} '
-                f'on {evm_inquirer.chain_name} due to {e!s}',
+                'Could not price a balancer pool token since one of its tokens has no price',
+                pool=pool_token.evm_address,
+                chain=evm_inquirer.chain_name,
+                token=asset.identifier,
             )
             return ZERO_PRICE
 
+        pool_value += amount * price
+
     try:
-        data = query_balancer_api(
-            query=GET_POOL_PRICE_QUERY,
-            variables={
-                'chain': _get_balancer_api_chain(chain=pool_token.chain_id),
-                'poolId': pool_id,
-            },
-        )
-        pool_data = data['poolGetPool']['dynamicData']
-        return Price(FVal(pool_data['totalLiquidity']) / FVal(pool_data['totalSupply']))
-    except (ValueError, KeyError, RemoteError, DecimalException) as e:
-        msg = f'missing key {e!s}' if isinstance(e, KeyError) else str(e)
-        log.error(
-            f'Balancer pool price for {pool_token.evm_address} query '
-            f'on {evm_inquirer.chain_name} failed due to {msg}',
-        )
+        return Price(pool_value / token_normalized_value_decimals(
+            token_amount=total_supply,
+            token_decimals=pool_token.decimals,
+        ))
+    except DecimalException:
         return ZERO_PRICE

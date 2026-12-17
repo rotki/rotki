@@ -22,7 +22,6 @@ from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import (
     query_balancer_data,
     read_balancer_pools_and_gauges_from_cache,
 )
-from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V2
 from rotkehlchen.chain.evm.decoding.beefy_finance.constants import CPT_BEEFY_FINANCE
 from rotkehlchen.chain.evm.decoding.beefy_finance.utils import query_beefy_vaults
 from rotkehlchen.chain.evm.decoding.curve.constants import (
@@ -67,7 +66,7 @@ from rotkehlchen.chain.evm.decoding.velodrome.velodrome_cache import (
     read_velodrome_pools_and_gauges_from_cache,
     save_velodrome_pool_to_cache,
 )
-from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.evm.types import RemoteDataQueryStatus, string_to_evm_address
 from rotkehlchen.chain.optimism.modules.velodrome.constants import A_VELO
 from rotkehlchen.chain.optimism.modules.velodrome.decoder import VelodromeDecoder
 from rotkehlchen.constants.resolver import evm_address_to_identifier
@@ -75,7 +74,10 @@ from rotkehlchen.constants.timing import WEEK_IN_SECONDS
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.filtering import AddressbookFilterQuery
 from rotkehlchen.errors.misc import InputError, RemoteError
-from rotkehlchen.globaldb.cache import globaldb_get_general_cache_values
+from rotkehlchen.globaldb.cache import (
+    globaldb_get_general_cache_values,
+    globaldb_set_general_cache_values,
+)
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.tests.conftest import TestEnvironment, requires_env
@@ -1011,59 +1013,38 @@ def test_reload_cache_timestamps(blockchain: ChainsAggregator, freezer):
     ) is False
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
 def test_balancer_cache(ethereum_inquirer):
+    """Balancer's pool API is gone with the protocol's wind-down, so refreshing the
+    cache keeps the cached pools and gauges as they are without any network query."""
     with GlobalDBHandler().conn.write_ctx() as write_cursor:
-        # make sure that balancer cache is clear of expected pools and gauges
-        for pool in BALANCER_SOME_EXPECTED_POOLS | BALANCER_SOME_EXPECTED_GAUGES:
-            write_cursor.execute(f"DELETE FROM general_cache WHERE value LIKE '%{pool}%'")
-            write_cursor.execute('DELETE FROM address_book WHERE address=?', (pool,))
+        for cache_type, values in (
+            (CacheType.BALANCER_V2_POOLS, BALANCER_SOME_EXPECTED_POOLS),
+            (CacheType.BALANCER_V2_GAUGES, BALANCER_SOME_EXPECTED_GAUGES),
+        ):
+            globaldb_set_general_cache_values(
+                write_cursor=write_cursor,
+                key_parts=(cache_type, (chain_id := str(ethereum_inquirer.chain_id.value))),
+                values=values,
+            )
 
-    pools, gauges = read_balancer_pools_and_gauges_from_cache(
+    with patch('requests.Session.request', side_effect=AssertionError('no network query expected')):  # noqa: E501
+        assert ethereum_inquirer.ensure_cache_data_is_updated(
+            cache_type=CacheType.BALANCER_V2_POOLS,
+            query_method=query_balancer_data,
+            cache_key_parts=(chain_id,),
+            force_refresh=True,
+        ) == RemoteDataQueryStatus.NEW_DATA
+
+    assert read_balancer_pools_and_gauges_from_cache(
         version=2,
         chain_id=ethereum_inquirer.chain_id,
         cache_type=CacheType.BALANCER_V2_POOLS,
-    )
-    assert not pools & BALANCER_SOME_EXPECTED_POOLS
-    assert not gauges & BALANCER_SOME_EXPECTED_GAUGES
-
-    ethereum_inquirer.ensure_cache_data_is_updated(
-        cache_type=CacheType.BALANCER_V2_POOLS,
-        query_method=lambda inquirer, cache_type, msg_aggregator, reload_all: query_balancer_data(
-            inquirer=inquirer,
-            cache_type=cache_type,
-            protocol=CPT_BALANCER_V2,
-            msg_aggregator=msg_aggregator,
-            version=2,
-            reload_all=reload_all,
-        ),
-    )
-    pools, gauges = read_balancer_pools_and_gauges_from_cache(
-        version=2,
-        chain_id=ethereum_inquirer.chain_id,
-        cache_type=CacheType.BALANCER_V2_POOLS,
-    )
-    assert pools >= BALANCER_SOME_EXPECTED_POOLS
-    assert gauges >= BALANCER_SOME_EXPECTED_GAUGES
-
-
-@pytest.mark.vcr
-def test_query_balancer_data_protocol_version_gnosis(gnosis_inquirer, allow_gnosis_etherscan):
-    """Test that query_balancer_data correctly sets the protocol version for tokens."""
-    with GlobalDBHandler().conn.read_ctx() as cursor:
-        assert cursor.execute('SELECT COUNT(*) FROM evm_tokens WHERE address=?', (pool_address := string_to_evm_address('0xBc2acf5E821c5c9f8667A36bB1131dAd26Ed64F9'),)).fetchone()[0] == 0  # noqa: E501
-
-    query_balancer_data(
-        version=2,
-        inquirer=gnosis_inquirer,
-        msg_aggregator=gnosis_inquirer.database.msg_aggregator,
-        protocol=CPT_BALANCER_V2,
-        cache_type=CacheType.BALANCER_V2_POOLS,
-        reload_all=True,
-    )
-
-    with GlobalDBHandler().conn.read_ctx() as cursor:
-        assert cursor.execute('SELECT protocol FROM evm_tokens WHERE address=?', (pool_address,)).fetchone()[0] == 'balancer-v2'  # noqa: E501
+    ) == (BALANCER_SOME_EXPECTED_POOLS, BALANCER_SOME_EXPECTED_GAUGES)
+    assert should_update_protocol_cache(
+        userdb=ethereum_inquirer.database,
+        cache_key=CacheType.BALANCER_V2_POOLS,
+        args=(chain_id,),
+    ) is False
 
 
 @pytest.mark.vcr

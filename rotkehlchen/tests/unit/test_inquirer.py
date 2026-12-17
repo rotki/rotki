@@ -27,6 +27,7 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import (
     CPT_BALANCER_V2,
     CPT_BALANCER_V3,
 )
+from rotkehlchen.chain.evm.decoding.balancer.utils import get_balancer_pool_price
 from rotkehlchen.chain.evm.decoding.beefy_finance.constants import CPT_BEEFY_FINANCE
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE, CURVE_CHAIN_ID
 from rotkehlchen.chain.evm.decoding.curve.curve_cache import (
@@ -2007,11 +2008,35 @@ def test_find_balancer_pool_price(database: DBHandler, inquirer_defi: Inquirer) 
             weight=FVal('0.5'),
         )],
     )
+    bal_weth_token = get_or_create_evm_token(  # v2 weighted pool
+        userdb=database,
+        evm_address=string_to_evm_address('0x5c6Ee304399DBdB9C8Ef030aB642B10820DB8F56'),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC20,
+        symbol='B-80BAL-20WETH',
+        name='Balancer 80 BAL 20 WETH',
+        decimals=18,
+        protocol=CPT_BALANCER_V2,
+        underlying_tokens=[UnderlyingToken(
+            address=string_to_evm_address('0xba100000625a3754423978a60c9317c58a424e3D'),
+            token_kind=TokenKind.ERC20,
+            weight=FVal('0.8'),
+        ), UnderlyingToken(
+            address=string_to_evm_address('0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2'),
+            token_kind=TokenKind.ERC20,
+            weight=FVal('0.2'),
+        )],
+    )
+    price = inquirer_defi.find_usd_price(asset=bal_weth_token)
+    assert price.is_close(FVal('0.645'), max_diff='0.01')
+
+    # composable stable pool, whose own BPT is excluded from its tokens and supply.
+    # It was drained in the November 2025 exploit, hence the tiny price.
     price = inquirer_defi.find_usd_price(asset=pufeth_wseth_token)
-    assert price.is_close(FVal('2619.2784'), max_diff='1e-4')
+    assert price.is_close(FVal('0.0000537'), max_diff='1e-6')
 
     price = inquirer_defi.find_usd_price(asset=ring_wsteth_token)
-    assert price.is_close(FVal('5.1319'), max_diff='1e-4')
+    assert price.is_close(FVal('1.305'), max_diff='0.02')
 
     price = inquirer_defi.find_usd_price(asset=prf_usdc_token)
     assert price == ZERO_PRICE  # This CoW AMM pool has zero liquidity and supply, so ZERO_PRICE is correct  # noqa: E501
@@ -2060,11 +2085,50 @@ def test_find_balancer_v3_pool_price(database: DBHandler, inquirer_defi: Inquire
         )],
     )
 
+    wrapped_tokens = (  # Aave static aTokens, which are ERC4626 vaults
+        '0x7Bc3485026Ac48b6cf9BaF0A377477Fff5703Af8',
+        '0xC71Ea051a5F82c67ADcF634c36FFE6334793D24C',
+        '0xD4fa2D31b7968E448877f69A96DE69f5de8cD23E',
+    )
+    boosted_stables_token = get_or_create_evm_token(  # v3 pool of ERC4626 wrapped tokens
+        userdb=database,
+        evm_address=string_to_evm_address('0x85B2b559bC2D21104C4DEFdd6EFcA8A20343361D'),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC20,
+        symbol='Aave GHO/USDT/USDC',
+        name='Balancer Aave GHO/USDT/USDC',
+        decimals=18,
+        protocol=CPT_BALANCER_V3,
+        underlying_tokens=[UnderlyingToken(
+            address=string_to_evm_address(address),
+            token_kind=TokenKind.ERC20,
+            weight=FVal(1) / 3,
+        ) for address in wrapped_tokens],
+    )
     price = inquirer_defi.find_usd_price(asset=oseth_waweth_token)
-    assert price == FVal('4407.38372893843922592300785701555915054361348676355223729348537322198887813713')  # noqa: E501
+    assert price.is_close(FVal('1476'), max_diff='15')
 
     price = inquirer_defi.find_usd_price(asset=fluid_wsteth_weth_token)
-    assert price == FVal('4387.46380885547713516547271593303658059129307871331714940131303950662658698146')  # noqa: E501
+    assert price.is_close(FVal('1490'), max_diff='15')
+
+    price = inquirer_defi.find_usd_price(asset=boosted_stables_token)
+    assert price.is_close(FVal('1.062'), max_diff='0.01')
+
+    # when no oracle prices the ERC4626 wrapped tokens, their underlying tokens are used
+    real_find_usd_prices = Inquirer.find_usd_prices
+    with patch.object(
+        target=Inquirer,
+        attribute='find_usd_prices',
+        side_effect=lambda assets, **kwargs: {
+            asset: ZERO_PRICE if asset.identifier.split(':')[-1] in wrapped_tokens else price
+            for asset, price in real_find_usd_prices(assets, **kwargs).items()
+        },
+    ):
+        assert FVal('1.062').is_close(get_balancer_pool_price(
+            pool_token=boosted_stables_token,
+            evm_inquirer=inquirer_defi.get_evm_manager(chain_id=ChainID.ETHEREUM).node_inquirer,
+            inquirer=inquirer_defi,
+        ), max_diff='0.01')
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
