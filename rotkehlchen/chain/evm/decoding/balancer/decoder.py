@@ -7,7 +7,6 @@ from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC_V2, WITHDRAW_TOPIC_V2
 from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import query_balancer_data
 from rotkehlchen.chain.evm.decoding.balancer.constants import (
     BALANCER_CACHE_TYPE_MAPPING,
-    BALANCER_VERSION_MAPPING,
     CPT_BALANCER_V1,
     CPT_BALANCER_V2,
 )
@@ -52,18 +51,15 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
             self,
             evm_inquirer=evm_inquirer,
             cache_type_to_check_for_freshness=BALANCER_CACHE_TYPE_MAPPING[counterparty],
-            query_data_method=lambda inquirer, cache_type, msg_aggregator, reload_all: query_balancer_data(  # noqa: E501
-                inquirer=inquirer,
-                cache_type=cache_type,
-                protocol=counterparty,
-                msg_aggregator=msg_aggregator,
-                version=BALANCER_VERSION_MAPPING[counterparty],
-                reload_all=reload_all,
-            ),
+            query_data_method=query_balancer_data,
             read_data_from_cache_method=read_fn,
             chain_id=evm_inquirer.chain_id,
         )
         self.counterparty: Literal['balancer-v1', 'balancer-v2', 'balancer-v3'] = counterparty
+
+    def ensure_cache_is_fresh(self) -> None:
+        """Balancer wound down and the API that listed its pools is gone, so there is
+        nothing to refresh. The decoders only use the pools already cached."""
 
     @property
     def pools(self) -> set[ChecksumEvmAddress]:
