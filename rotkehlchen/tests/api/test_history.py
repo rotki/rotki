@@ -670,7 +670,7 @@ def test_missing_prices_in_pnl_report(rotkehlchen_api_server: APIServer) -> None
         ),
     )
     result = assert_proper_sync_response_with_result(response=response, status_code=HTTPStatus.OK)
-    assert coingecko_api_calls == 2  # 1 for BTC and 1 for DAI
+    assert coingecko_api_calls == 1  # only BTC; EUR->DAI swap prices from the fiat leg
     assert result['report_id'] == 1
     assert result['missing_prices'] == [{
         'from_asset': 'BTC',
