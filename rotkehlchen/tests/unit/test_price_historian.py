@@ -2121,8 +2121,9 @@ def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
     with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
         res = globaldb.get_historical_prices(contiguous_queries, max_seconds_distance=200)
 
-    # All 5 queries on the same pair within merge gap must execute as 1 single SQL query!
-    assert execute_count == 1
+    # The 4 overlapping queries (+500, +500, +600, +720) merge into 1 query while the
+    # non-overlapping base_ts window runs separately so no unrequested gap is scanned.
+    assert execute_count == 2
     assert [(r.price, r.source, r.timestamp) if r else None for r in res] == [
         (Price(FVal(300)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts + 600)),
         (Price(FVal(200)), HistoricalPriceOracle.MANUAL, Timestamp(base_ts)),
@@ -2144,3 +2145,76 @@ def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
         )
     assert execute_count == 3
     assert [r.price if r else None for r in far_res] == [Price(FVal(999)), Price(FVal(200)), None]
+
+
+def test_get_historical_prices_does_not_merge_sparse_narrow_windows(
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Daily queries with a narrow tolerance must not merge across unrequested gaps."""
+    base_ts = Timestamp(1700000000)
+    days = 5
+    coingecko = HistoricalPriceOracle.COINGECKO.serialize_for_db()
+    # Populate 1 price per minute across 5 days (~7,200 rows)
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT OR IGNORE INTO price_history('
+            'from_asset, to_asset, source_type, timestamp, price'
+            ') VALUES (?, ?, ?, ?, ?)',
+            [
+                ('BTC', 'USD', coingecko, base_ts + offset, str(10000 + offset // 60))
+                for offset in range(-60, days * DAY_IN_SECONDS + 120, 60)
+            ],
+        )
+
+    daily_queries = [
+        (A_BTC, A_USD, Timestamp(base_ts + day * DAY_IN_SECONDS))
+        for day in range(days)
+    ]
+
+    orig_read_ctx = globaldb.conn.read_ctx
+    execute_count = 0
+    rows_scanned = 0
+
+    class _CountingCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            nonlocal execute_count, rows_scanned
+            result = self._inner.execute(sql, *args, **kwargs)
+            if 'price_history' not in sql:
+                return result
+            execute_count += 1
+            rows = list(result)
+            rows_scanned += len(rows)
+            return iter(rows)
+
+    @contextmanager
+    def _counting_read_ctx():
+        with orig_read_ctx() as cursor:
+            yield _CountingCursor(cursor)
+
+    # Narrow ±60s tolerance: 5 separate windows, 3 matching minute rows each (15 total)
+    with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+        narrow_res = globaldb.get_historical_prices(daily_queries, max_seconds_distance=60)
+
+    assert execute_count == days
+    assert rows_scanned == days * 3
+    assert [r.price if r else None for r in narrow_res] == [
+        Price(FVal(10000 + (day * DAY_IN_SECONDS) // 60))
+        for day in range(days)
+    ]
+
+    # Touching ±12h windows: all 5 daily windows still merge into 1 range scan
+    execute_count = 0
+    with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+        wide_res = globaldb.get_historical_prices(
+            daily_queries,
+            max_seconds_distance=DAY_IN_SECONDS // 2,
+        )
+
+    assert execute_count == 1
+    assert [r.price if r else None for r in wide_res] == [
+        Price(FVal(10000 + (day * DAY_IN_SECONDS) // 60))
+        for day in range(days)
+    ]

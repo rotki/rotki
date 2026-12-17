@@ -1531,20 +1531,18 @@ class GlobalDBHandler:
             base_query += ' AND source_type=?'
         base_query += ' ORDER BY timestamp ASC'
 
-        # Merge nearby query windows into one range scan while avoiding multi-year
-        # scans between far-apart timestamps.
-        merge_gap = max(max_seconds_distance, DAY_IN_SECONDS)
         prices_results: list[HistoricalPrice | None] = [None] * len(query_data)
 
         with GlobalDBHandler().conn.read_ctx() as cursor:
             for (from_id, to_id), entries in grouped.items():
                 entries.sort(key=itemgetter(0))
 
-                # Build merged (range_lo, range_hi, interval_entries) chunks
+                # Merge only overlapping or touching windows so every scanned row
+                # stays within max_seconds_distance of at least one queried timestamp.
                 intervals: list[tuple[int, int, list[tuple[Timestamp, int]]]] = []
                 for ts, idx in entries:
                     lo, hi = ts - max_seconds_distance, ts + max_seconds_distance
-                    if len(intervals) != 0 and lo <= intervals[-1][1] + merge_gap:
+                    if len(intervals) != 0 and lo <= intervals[-1][1]:
                         prev_lo, prev_hi, prev_entries = intervals[-1]
                         intervals[-1] = (prev_lo, max(prev_hi, hi), prev_entries)
                         prev_entries.append((ts, idx))
