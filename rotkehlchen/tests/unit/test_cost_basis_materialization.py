@@ -10924,7 +10924,11 @@ def test_record_failure_stale_issue_flush_does_not_mask_original_exception(
 
 
 @pytest.mark.usefixtures('queried_prices')
-def test_incomplete_swap_multileg_deletion_cascade_and_autoincrement(database: DBHandler) -> None:
+@pytest.mark.parametrize('raw_delete', [False, True])
+def test_incomplete_swap_multileg_deletion_cascade_and_autoincrement(
+        database: DBHandler,
+        raw_delete: bool,
+) -> None:
     """For a multi-leg INCOMPLETE_SWAP:
     - Deleting a non-anchor present leg leaves the issue open until reprocessing updates or
       resolves it, and AUTOINCREMENT prevents a newly inserted event from aliasing the deleted
@@ -11046,10 +11050,11 @@ def test_incomplete_swap_multileg_deletion_cascade_and_autoincrement(database: D
                 sequence_index=0,
             ),
         )
+        # The lowest ID anchors the issue even when another leg happened earlier.
         survivor_2_id = events_db.add_history_event(
             write_cursor=write_cursor,
             event=_event(
-                at=4,
+                at=3,
                 amount='10',
                 asset=A_DAI,
                 event_type=HistoryEventType.TRADE,
@@ -11072,7 +11077,23 @@ def test_incomplete_swap_multileg_deletion_cascade_and_autoincrement(database: D
         survivor_2_id,
     }
 
-    assert events_db.delete_history_events_by_identifier([anchor_2_id], force_delete=True) is None
+    assert _stale_cost_basis_from_ts(database) is None
+    if raw_delete:
+        # Clearing the issue alone must not invalidate an unchanged group.
+        with database.conn.savepoint_ctx() as cursor:
+            cursor.execute('DELETE FROM data_issues WHERE id=?', (cascaded_issue_id,))
+            assert database.get_static_cache(
+                cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            ) is None
+            database.conn.rollback_savepoint()
+
+        with database.user_write() as write_cursor:
+            write_cursor.execute('DELETE FROM history_events WHERE identifier=?', (anchor_2_id,))
+    else:
+        assert events_db.delete_history_events_by_identifier(
+            [anchor_2_id], force_delete=True,
+        ) is None
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(3))
     assert manager.list_issues(
         DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP, state=IssueState.OPEN),
     ) == []
