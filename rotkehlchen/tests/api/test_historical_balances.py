@@ -1,3 +1,4 @@
+import threading
 import time
 from http import HTTPStatus
 from typing import TYPE_CHECKING
@@ -1538,6 +1539,128 @@ def test_get_historical_asset_balance_without_premium(rotkehlchen_api_server: AP
         contained_in_msg='does not have a premium subscription',
         status_code=HTTPStatus.FORBIDDEN,
     )
+
+
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_historical_balances_after_event_edit(rotkehlchen_api_server: APIServer) -> None:
+    """Moving a processed receipt leaves an empty day and an old amount until replay."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    history = DBHistoryEvents(db)
+    event = HistoryEvent(
+        group_identifier='moved_receipt',
+        sequence_index=0,
+        timestamp=ts_sec_to_ms(DAY_AFTER_START_TS),
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        location=LOCATION_BLOCKCHAIN,
+        asset=A_ETH,
+        amount=FVal(10),
+    )
+    with db.user_write() as cursor:
+        event.identifier = history.add_history_event(write_cursor=cursor, event=event)
+    process_historical_balances(database=db, msg_aggregator=db.msg_aggregator)
+
+    event.timestamp = ts_sec_to_ms(START_TS)
+    event.amount = FVal(15)
+    with db.user_write() as cursor:
+        history.edit_history_event(
+            write_cursor=cursor,
+            event=event,
+            mapping_state=HistoryMappingState.CUSTOMIZED,
+        )
+
+    url = api_url_for(rotkehlchen_api_server, 'timestamphistoricalbalanceresource')
+    assert_error_response(
+        response=requests.post(url, json={'timestamp': START_TS - 1, 'group_by_account': True}),
+        contained_in_msg='No historical data found',
+        status_code=HTTPStatus.NOT_FOUND,
+    )
+    assert assert_proper_sync_response_with_result(requests.post(
+        url, json={'timestamp': START_TS, 'group_by_account': True},
+    )) == {'processing_required': False, 'stale': True}
+    result = assert_proper_sync_response_with_result(requests.post(
+        url, json={'timestamp': DAY_AFTER_START_TS, 'group_by_account': True},
+    ))
+    assert result['stale'] is True
+    assert result['entries'][0]['amount'] == '10'
+
+    process_historical_balances(database=db, msg_aggregator=db.msg_aggregator)
+    for timestamp in (START_TS, DAY_AFTER_START_TS):
+        result = assert_proper_sync_response_with_result(requests.post(
+            url, json={'timestamp': timestamp, 'group_by_account': True},
+        ))
+        assert result['stale'] is False
+        assert result['entries'][0]['amount'] == '15'
+
+
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_historical_balances_snapshot_consistent_during_concurrent_delete(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """A delete landing between reading the stale marker and balances cannot produce a torn 404."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    assert db.conn._read_pool is not None
+    history = DBHistoryEvents(db)
+    event = HistoryEvent(
+        group_identifier='deleted_receipt',
+        sequence_index=0,
+        timestamp=ts_sec_to_ms(START_TS),
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        location=LOCATION_BLOCKCHAIN,
+        asset=A_ETH,
+        amount=FVal(10),
+    )
+    with db.user_write() as cursor:
+        event_id = history.add_history_event(write_cursor=cursor, event=event)
+    assert event_id is not None
+    process_historical_balances(database=db, msg_aggregator=db.msg_aggregator)
+
+    original_get_balances = HistoricalBalancesManager.get_balances
+    writer_error: list[BaseException] = []
+    deleted = False
+
+    def delete_event_on_writer_thread() -> None:
+        try:
+            history.delete_history_events_by_identifier(identifiers=[event_id])
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            writer_error.append(exc)
+
+    def get_balances_with_concurrent_delete(
+            self: HistoricalBalancesManager,
+            *args: object,
+            **kwargs: object,
+    ) -> object:
+        nonlocal deleted
+        if not deleted:
+            deleted = True
+            writer = threading.Thread(target=delete_event_on_writer_thread)
+            writer.start()
+            writer.join(timeout=10)
+            assert not writer.is_alive(), 'Concurrent delete writer thread deadlocked'
+            assert len(writer_error) == 0, f'Concurrent delete failed: {writer_error[0]}'
+        return original_get_balances(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    url = api_url_for(rotkehlchen_api_server, 'timestamphistoricalbalanceresource')
+    with patch.object(
+        HistoricalBalancesManager,
+        'get_balances',
+        get_balances_with_concurrent_delete,
+    ):
+        in_flight = assert_proper_sync_response_with_result(requests.post(
+            url, json={'timestamp': START_TS, 'group_by_account': True},
+        ))
+    assert deleted is True
+    assert in_flight['stale'] is False
+    assert in_flight['processing_required'] is False
+    assert in_flight['entries'][0]['amount'] == '10'
+
+    after_delete = assert_proper_sync_response_with_result(requests.post(
+        url, json={'timestamp': START_TS, 'group_by_account': True},
+    ))
+    assert after_delete == {'processing_required': False, 'stale': True}
 
 
 @pytest.mark.parametrize('have_decoders', [True])

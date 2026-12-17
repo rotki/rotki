@@ -45,20 +45,7 @@ const chain = computed<Blockchain | undefined>(() => (
 const locationName = computed<string>(() => get(locationData)?.name ?? account.location);
 const summary = computed<AccountSummary>(() => accountSummaryFor(account, view));
 
-/** Privacy-respecting account label matching `ReconciliationAccountIdentity` and `HashLink`. */
-const accountLabel = computed<string>(() => {
-  const label = account.locationLabel;
-  if (!label) {
-    return account.isExchange
-      ? t('data_issues.reconciliation.no_exchange_label')
-      : t('data_issues.reconciliation.no_account_label');
-  }
-
-  const resolvedChain = get(chain);
-  const isAddressLike = !account.isExchange && (resolvedChain !== undefined || isValidAddress(label));
-  if (!isAddressLike)
-    return label;
-
+function formatAddressLabel(label: string, resolvedChain?: Blockchain): string {
   if (!get(scrambleData) && resolvedChain) {
     const alias = getAddressName(label, resolvedChain);
     if (alias)
@@ -69,6 +56,23 @@ const accountLabel = computed<string>(() => {
     ? scrambleIdentifier(label)
     : scrambleAddress(label);
   return truncateAddress(displayAddress, 4);
+}
+
+/** Privacy-respecting account label matching `ReconciliationAccountIdentity` and `HashLink`. */
+const accountLabel = computed<string>(() => {
+  const label = account.locationLabel;
+  const fallbackLabel = account.isExchange
+    ? t('data_issues.reconciliation.no_exchange_label')
+    : t('data_issues.reconciliation.no_account_label');
+  if (!label)
+    return fallbackLabel;
+
+  const resolvedChain = get(chain);
+  const isAddressLike = !account.isExchange && (resolvedChain !== undefined || isValidAddress(label));
+  if (!isAddressLike)
+    return get(scrambleData) ? fallbackLabel : label;
+
+  return formatAddressLabel(label, resolvedChain);
 });
 
 const toggleLabel = computed<string>(() => t('data_issues.reconciliation.action.toggle_account', {
@@ -125,7 +129,10 @@ const summaryParts = computed<string[]>(() => {
         data-testid="reconciliation-account-toggle"
         @click="emit('toggle')"
       >
-        <RuiIcon :name="isOpen ? 'lu-chevron-down' : 'lu-chevron-right'" />
+        <RuiIcon
+          :name="isOpen ? 'lu-chevron-down' : 'lu-chevron-right'"
+          aria-hidden="true"
+        />
       </RuiButton>
       <span class="flex w-2 h-7 shrink-0 items-center">
         <span

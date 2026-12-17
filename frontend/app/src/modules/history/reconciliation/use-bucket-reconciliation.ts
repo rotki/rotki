@@ -321,12 +321,13 @@ export function useBucketReconciliation(): UseBucketReconciliationReturn {
     const byKey = new Map(latest.map(account => [accountKeyOf(account), account]));
     const statusKey = statusSignature(statuses, asset);
     const loadedKeys = Object.entries(get(store.accounts))
-      .filter(([, state]) => state.loaded || (state.loading && state.statusKey !== statusKey))
+      .filter(([key, state]) => !byKey.has(key) || state.loaded || (state.loading && state.statusKey !== statusKey))
       .map(([key]) => key);
 
     await Promise.all(loadedKeys.map(async (key) => {
       const account = byKey.get(key);
       if (!account) {
+        nextAccountRequest(key);
         store.removeAccountState(key);
         return;
       }

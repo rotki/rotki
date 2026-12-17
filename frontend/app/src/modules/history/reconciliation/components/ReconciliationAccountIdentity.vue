@@ -4,6 +4,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useLocations } from '@/modules/core/common/use-locations';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
+import { useScramble } from '@/modules/settings/use-scramble';
 import HashLink from '@/modules/shell/components/HashLink.vue';
 
 const { compact = false, isExchange = false, location, locationLabel = null } = defineProps<{
@@ -17,6 +18,7 @@ const { t } = useI18n({ useScope: 'global' });
 
 const { useLocationData } = useLocations();
 const { matchChain } = useSupportedChains();
+const { scrambleData } = useScramble();
 const locationData = useLocationData(() => location);
 
 /** Only a blockchain account's label is an address; an exchange or import label is a plain name. */
@@ -36,14 +38,14 @@ const locationName = computed<string>(() => get(locationData)?.name ?? location)
     :reveal-actions="!compact"
   />
   <span
-    v-else-if="locationLabel"
+    v-else-if="locationLabel && !scrambleData"
     class="text-rui-text-secondary"
     data-testid="reconciliation-account-label"
   >
     {{ locationLabel }}
   </span>
   <span
-    v-else
+    v-else-if="!locationLabel"
     class="text-rui-text-secondary"
     data-testid="reconciliation-account-fallback-label"
   >

@@ -13,6 +13,7 @@ interface WaitingStateProps {
   processing?: boolean;
   processingState?: ProcessingState;
   progress?: HistoricalBalanceProcessingProgress;
+  syncing?: boolean;
 }
 
 function createWrapper(props: WaitingStateProps = {}): VueWrapper<InstanceType<typeof HistoricalBalancesWaitingState>> {
@@ -31,6 +32,7 @@ function createWrapper(props: WaitingStateProps = {}): VueWrapper<InstanceType<t
       processing: props.processing ?? false,
       processingState: props.processingState ?? ProcessingState.IDLE,
       progress: props.progress,
+      syncing: props.syncing ?? false,
     },
   });
 }
@@ -120,5 +122,20 @@ describe('historical balances waiting state', () => {
 
     const runFailed = createWrapper({ failure: 'db locked', processing: true, processingState: ProcessingState.RUN_FAILED });
     expect(runFailed.find('[data-testid=historical-balances-process-failed]').exists()).toBe(false);
+  });
+
+  it('should show indeterminate syncing progress and hide the action and stale errors while history is syncing', () => {
+    const wrapper = createWrapper({
+      failure: 'backend down',
+      processing: false,
+      processingState: ProcessingState.FAILED,
+      progress: { current: 50, total: 100 },
+      syncing: true,
+    });
+
+    expect(wrapper.text()).toContain('historical_balances.processing.syncing');
+    expect(wrapper.find('[data-testid=historical-balances-process]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=historical-balances-process-failed]').exists()).toBe(false);
+    expect(wrapper.getComponent(RuiProgress).props('variant')).toBe('indeterminate');
   });
 });

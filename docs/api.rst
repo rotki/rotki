@@ -17799,12 +17799,13 @@ Historical Balance Queries
         }
 
       :resjson bool processing_required: Whether historical events exist but need processing. If true, call the processing endpoint and retry.
+      :resjson bool stale: Whether an edit at or before the requested timestamp may have invalidated the calculated balances. A stale result can omit entries until processing finishes.
       :resjson object entries: (Only present when data is available and ``group_by_account`` is false) A mapping of asset identifiers to their amount as string.
       :resjson list entries: (Only present when data is available and ``group_by_account`` is true) Records with ``location``, ``location_label``, ``protocol``, ``asset``, ``amount`` and ``is_liability`` (``true`` for liability tokens such as Aave v3/Spark debt tokens; ``false`` for other assets and for unknown asset identifiers).
       :statuscode 200: Historical balances returned
       :statuscode 400: Malformed query
       :statuscode 403: User does not have premium access
-      :statuscode 404: No historical data found when ``group_by_account`` is true
+      :statuscode 404: No historical data found when ``group_by_account`` is true and neither processing nor recalculation is pending
       :statuscode 409: User is not logged in
       :statuscode 500: Internal Rotki error
 
@@ -17865,10 +17866,11 @@ Historical Balance Queries
 
       :resjson bool processing_required: Whether historical events exist but need processing.
       :resjson list entries: (Only present when data is available) Records with ``location``, ``location_label``, ``protocol``, ``asset``, ``amount`` and ``is_liability`` (``true`` for liability tokens such as Aave v3/Spark debt tokens; ``false`` for other assets and for unknown asset identifiers).
+      :resjson bool stale: Whether edits may have invalidated the current balances. A stale result can omit entries until processing finishes.
       :statuscode 200: Current derived historical balances returned
       :statuscode 400: Malformed query
       :statuscode 403: User does not have premium access
-      :statuscode 404: No historical data found
+      :statuscode 404: No historical data found and neither processing nor recalculation is pending
       :statuscode 409: User is not logged in
       :statuscode 500: Internal Rotki error
 

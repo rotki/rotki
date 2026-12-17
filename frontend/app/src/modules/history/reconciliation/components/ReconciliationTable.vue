@@ -184,14 +184,18 @@ function rowsForAccount(account: ReconciliationAccount): Row[] {
   return result;
 }
 
+function reloadMissingExpanded(current: Set<string>, candidates: ReconciliationAccount[]): void {
+  for (const account of candidates) {
+    const key = accountKeyOf(account);
+    if (current.has(key) && !details[key])
+      emit('expand', account);
+  }
+}
+
 function syncExpandedAccounts(): void {
   const current = new Set(get(expandedKeys));
   if (!autoExpand) {
-    for (const account of accounts) {
-      const key = accountKeyOf(account);
-      if (current.has(key) && !details[key])
-        emit('expand', account);
-    }
+    reloadMissingExpanded(current, accounts);
     return;
   }
 
@@ -203,6 +207,7 @@ function syncExpandedAccounts(): void {
     if (!details[key]?.loading)
       emit('expand', account);
   }
+  reloadMissingExpanded(current, accounts.slice(AUTO_EXPAND_LIMIT));
   set(expandedKeys, next);
 }
 

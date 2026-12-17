@@ -148,6 +148,7 @@ describe('reconciliation account row', () => {
     expect(namedLabel).toBe('data_issues.reconciliation.action.toggle_account::Treasury, Ethereum');
     expect(rawLabel).toBe('data_issues.reconciliation.action.toggle_account::0xd8dA...6045, Ethereum');
     expect(namedLabel).not.toBe(rawLabel);
+    expect(named.find('[data-testid="reconciliation-account-toggle"] [aria-hidden="true"]').exists()).toBe(true);
     expect(exchange.get('[data-testid="reconciliation-account-toggle"]').attributes('aria-label'))
       .toBe('data_issues.reconciliation.action.toggle_account::Kraken 1, Kraken');
     expect(unlabeledExchange.get('[data-testid="reconciliation-account-toggle"]').attributes('aria-label'))
@@ -183,5 +184,30 @@ describe('reconciliation account row', () => {
     }
     for (const leaked of [ADDRESS_B, '0xd8dA', '6045', 'Hot wallet'])
       expect(secondLabel).not.toContain(leaked);
+  });
+
+  it.each([
+    ['semi-private', { privacyMode: PrivacyMode.SEMI_PRIVATE, scrambleData: false }],
+    ['private', { privacyMode: PrivacyMode.PRIVATE, scrambleData: false }],
+    ['scramble setting', { privacyMode: PrivacyMode.NORMAL, scrambleData: true }],
+  ])('should hide exchange nicknames throughout the row and aria-label under %s mode', async (_, privacy) => {
+    const settings = useSettingsRepo();
+    const wrapper = mountRow({ account: account({ isExchange: true, location: 'kraken', locationLabel: 'Trading' }) });
+    const toggle = wrapper.get('[data-testid="reconciliation-account-toggle"]');
+
+    expect(wrapper.text()).toContain('Trading');
+    expect(toggle.attributes('aria-label')).toBe('data_issues.reconciliation.action.toggle_account::Trading, Kraken');
+
+    settings.updateFrontend(privacy);
+    await nextTick();
+    expect(wrapper.text()).not.toContain('Trading');
+    expect(wrapper.find('[data-testid="reconciliation-account-label"]').exists()).toBe(false);
+    expect(toggle.attributes('aria-label'))
+      .toBe('data_issues.reconciliation.action.toggle_account::data_issues.reconciliation.no_exchange_label, Kraken');
+
+    settings.updateFrontend({ privacyMode: PrivacyMode.NORMAL, scrambleData: false });
+    await nextTick();
+    expect(wrapper.text()).toContain('Trading');
+    expect(toggle.attributes('aria-label')).toBe('data_issues.reconciliation.action.toggle_account::Trading, Kraken');
   });
 });

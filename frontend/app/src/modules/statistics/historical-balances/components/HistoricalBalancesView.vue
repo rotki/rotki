@@ -29,9 +29,11 @@ const {
   groups,
   loadedAt,
   loading,
-  processingRequired,
+  needsProcessing,
   provisional,
   refresh,
+  running,
+  syncing,
   waitingForProcessing,
 } = useHistoricalBalancesAt(timestamp);
 const shownAt = computed<number>(() => get(loadedAt) ?? get(timestamp));
@@ -52,7 +54,7 @@ const { blockedReason, exportCsv } = useHistoricalBalancesExport({
   accounts: modelAccounts,
   loading,
   locations: modelLocations,
-  processingRequired,
+  processingRequired: needsProcessing,
   rows,
   search: modelSearch,
   summary,
@@ -62,12 +64,15 @@ const { processingPhase, processingProgress } = storeToRefs(useHistoricalBalance
 const { failure, processNow, state: processingState } = useHistoricalBalancesProcessing();
 
 const isProcessing = computed<boolean>(() =>
-  get(processingState) === ProcessingState.RUNNING
+  get(running)
+  || get(processingState) === ProcessingState.RUNNING
   || (get(processingState) === ProcessingState.DONE && get(loading)),
 );
 
+const isBusy = computed<boolean>(() => get(isProcessing) || get(syncing));
+
 const processingFailureMessage = computed<string | undefined>(() => {
-  if (get(isProcessing))
+  if (get(isBusy))
     return undefined;
   if (get(processingState) === ProcessingState.FAILED)
     return t('historical_balances.processing.failed', { message: get(failure) });
@@ -81,7 +86,7 @@ const processingFailureMessage = computed<string | undefined>(() => {
 });
 
 /** A day came back empty after events were processed, so there is nothing left to offer. */
-const emptyAfterProcessing = computed<boolean>(() => !get(processingRequired) && get(processingState) === ProcessingState.DONE);
+const emptyAfterProcessing = computed<boolean>(() => !get(needsProcessing) && get(processingState) === ProcessingState.DONE);
 
 /** Today's as-of time is now, so a refresh first moves it forward; that change reloads on its own. */
 async function reload(): Promise<void> {
@@ -144,7 +149,7 @@ async function reload(): Promise<void> {
             v-if="!emptyAfterProcessing"
             size="sm"
             color="primary"
-            :loading="isProcessing"
+            :loading="isBusy"
             data-testid="historical-balances-process"
             @click="processNow()"
           >
@@ -152,7 +157,7 @@ async function reload(): Promise<void> {
           </RuiButton>
         </div>
         <div
-          v-if="!isProcessing && processingState === ProcessingState.NOT_STARTED"
+          v-if="!isBusy && processingState === ProcessingState.NOT_STARTED"
           class="mt-2 text-body-2"
           data-testid="historical-balances-process-not-started"
         >
@@ -178,6 +183,7 @@ async function reload(): Promise<void> {
       <HistoricalBalancesWaitingState
         v-else-if="waitingForProcessing"
         :processing="isProcessing"
+        :syncing="syncing"
         :processing-state="processingState"
         :failure="failure"
         :phase="processingPhase"

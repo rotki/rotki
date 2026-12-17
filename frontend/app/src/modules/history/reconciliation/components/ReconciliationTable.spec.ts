@@ -253,6 +253,46 @@ describe('reconciliationTable', () => {
     expect(wrapper.emitted('expand')?.[1]).toStrictEqual([account]);
   });
 
+  it('should reload an already-open account past the auto-expand limit after its details were evicted', async () => {
+    const accounts = Array.from({ length: 22 }, (_, index) => makeAccount(index + 1));
+    const target = accounts[21];
+    const detail: AccountDetailState = {
+      buckets: [makeBucket('ETH')],
+      loaded: true,
+      loading: false,
+      pagination: { limit: 50, offset: 0, total: 1 },
+      statusKey: 'all',
+    };
+    const wrapper = mount(ReconciliationTable, {
+      global: {
+        plugins: [createPinia(), createRuiPlugin({})],
+        stubs: {
+          AssetDetails,
+          CounterpartyDisplay: true,
+          HashLink: true,
+          ReconciliationAmount: true,
+          RouterLink: RouterLinkStub,
+          TimeAgoDisplay: true,
+        },
+      },
+      props: {
+        accounts: [target],
+        autoExpand: true,
+        details: { [accountKeyOf(target)]: detail },
+        view: 'all',
+      },
+    });
+    expect(wrapper.emitted('expand')).toHaveLength(1);
+
+    await wrapper.setProps({ accounts: [], autoExpand: true, details: {} });
+    await wrapper.setProps({ accounts, autoExpand: true, details: {} });
+
+    const emittedAfterBroaden = (wrapper.emitted('expand') ?? []).slice(1).map(([item]) => item);
+    expect(emittedAfterBroaden).toHaveLength(21);
+    expect(emittedAfterBroaden).toContainEqual(target);
+    expect(emittedAfterBroaden).not.toContainEqual(accounts[20]);
+  });
+
   it('should ring and label flagged untrusted buckets as likely spam and marked ones as spam', async () => {
     beginSession();
     const token = 'eip155:1/erc20:0x6df1';

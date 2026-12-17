@@ -8,9 +8,11 @@ import { HistoricalBalanceProcessingPhase } from '@/modules/core/messaging/types
 import NoDataScreen from '@/modules/shell/components/NoDataScreen.vue';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
-const { failure, phase, processing, processingState, progress } = defineProps<{
+const { failure, phase, processing, processingState, progress, syncing = false } = defineProps<{
   /** Whether a processing run is active or reloading after completion. */
   processing: boolean;
+  /** Whether history events are still syncing or post-processing. */
+  syncing?: boolean;
   /** Current processing outcome for reporting not-started or failure messages. */
   processingState: ProcessingState;
   /** Failure reason when starting or running processing failed. */
@@ -27,8 +29,10 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' });
 
+const busy = computed<boolean>(() => processing || syncing);
+
 const hasDeterminateProgress = computed<boolean>(() =>
-  progress !== undefined && progress.total > 0,
+  processing && progress !== undefined && progress.total > 0,
 );
 
 const progressPercentage = computed<number>(() => {
@@ -48,11 +52,13 @@ const phaseLabel = computed<string | undefined>(() => {
 const message = computed<string>(() => {
   if (processing)
     return get(phaseLabel) ?? t('historical_balances.processing.running_message');
+  if (syncing)
+    return t('historical_balances.processing.syncing');
   return t('historical_balances.processing.waiting_message');
 });
 
 const failureMessage = computed<string | undefined>(() => {
-  if (processing)
+  if (get(busy))
     return undefined;
   if (processingState === ProcessingState.FAILED)
     return t('historical_balances.processing.failed', { message: failure });
@@ -79,7 +85,7 @@ const failureMessage = computed<string | undefined>(() => {
       </span>
 
       <div
-        v-if="processing"
+        v-if="busy"
         class="flex flex-col items-center gap-2 w-full max-w-xs"
         data-testid="historical-balances-waiting-progress"
       >
@@ -114,7 +120,7 @@ const failureMessage = computed<string | undefined>(() => {
       </RuiButton>
 
       <div
-        v-if="!processing && processingState === ProcessingState.NOT_STARTED"
+        v-if="!busy && processingState === ProcessingState.NOT_STARTED"
         class="text-body-2 text-rui-warning"
         data-testid="historical-balances-process-not-started"
       >
