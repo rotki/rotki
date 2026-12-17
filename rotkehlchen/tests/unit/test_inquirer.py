@@ -2028,15 +2028,15 @@ def test_find_balancer_pool_price(database: DBHandler, inquirer_defi: Inquirer) 
         )],
     )
     price = inquirer_defi.find_usd_price(asset=bal_weth_token)
-    assert price.is_close(FVal('0.645'), max_diff='0.01')
+    assert price.is_close(FVal('0.6438844087'), max_diff='1e-8')
 
     # composable stable pool, whose own BPT is excluded from its tokens and supply.
     # It was drained in the November 2025 exploit, hence the tiny price.
     price = inquirer_defi.find_usd_price(asset=pufeth_wseth_token)
-    assert price.is_close(FVal('0.0000537'), max_diff='1e-6')
+    assert price.is_close(FVal('0.0000536156952'), max_diff='1e-14')
 
     price = inquirer_defi.find_usd_price(asset=ring_wsteth_token)
-    assert price.is_close(FVal('1.305'), max_diff='0.02')
+    assert price.is_close(FVal('1.3063961883'), max_diff='1e-8')
 
     price = inquirer_defi.find_usd_price(asset=prf_usdc_token)
     assert price == ZERO_PRICE  # This CoW AMM pool has zero liquidity and supply, so ZERO_PRICE is correct  # noqa: E501
@@ -2106,13 +2106,13 @@ def test_find_balancer_v3_pool_price(database: DBHandler, inquirer_defi: Inquire
         ) for address in wrapped_tokens],
     )
     price = inquirer_defi.find_usd_price(asset=oseth_waweth_token)
-    assert price.is_close(FVal('1476'), max_diff='15')
+    assert price.is_close(FVal('1493.9754197779'), max_diff='1e-8')
 
     price = inquirer_defi.find_usd_price(asset=fluid_wsteth_weth_token)
-    assert price.is_close(FVal('1490'), max_diff='15')
+    assert price.is_close(FVal('1505.8228657521'), max_diff='1e-8')
 
     price = inquirer_defi.find_usd_price(asset=boosted_stables_token)
-    assert price.is_close(FVal('1.062'), max_diff='0.01')
+    assert price.is_close(FVal('1.0621243181'), max_diff='1e-8')
 
     # when no oracle prices the ERC4626 wrapped tokens, their underlying tokens are used
     real_find_usd_prices = Inquirer.find_usd_prices
@@ -2124,11 +2124,11 @@ def test_find_balancer_v3_pool_price(database: DBHandler, inquirer_defi: Inquire
             for asset, price in real_find_usd_prices(assets, **kwargs).items()
         },
     ):
-        assert FVal('1.062').is_close(get_balancer_pool_price(
+        assert FVal('1.0621342670').is_close(get_balancer_pool_price(
             pool_token=boosted_stables_token,
             evm_inquirer=inquirer_defi.get_evm_manager(chain_id=ChainID.ETHEREUM).node_inquirer,
             inquirer=inquirer_defi,
-        ), max_diff='0.01')
+        ), max_diff='1e-8')
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
