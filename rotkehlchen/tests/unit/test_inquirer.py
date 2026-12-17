@@ -3122,3 +3122,63 @@ def test_fiat_pair_cache_invalidates_on_historical_price_mutations(
         raise RuntimeError('rollback')
 
     assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.05'))
+
+
+def test_manual_current_prices_deterministic_selection_with_multiple_rows(
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Multiple MANUAL_CURRENT rows for one asset must select deterministically across
+    single/bulk and cold/warm lookups, even with mixed-case stored identifiers."""
+    manual_current = HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db()
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            'VALUES (?, ?, ?, ?, ?)',
+            [
+                # Different denominations: EUR precedes USD even with a later timestamp
+                ('BTC', 'USD', manual_current, 1000, '42'),
+                ('BTC', 'EUR', manual_current, 2000, '37'),
+                # Same denomination, different timestamps: earlier timestamp wins
+                ('ETH', 'USD', manual_current, 2000, '3500'),
+                ('ETH', 'USD', manual_current, 1000, '3000'),
+            ],
+        )
+
+    expected_btc = (A_EUR, Price(FVal('37')))
+    expected_eth = (A_USD, Price(FVal('3000')))
+
+    # Cold bulk read, warm bulk read, and single lookups must all agree
+    assert globaldb.get_manual_current_prices([A_BTC, A_ETH]) == {
+        A_BTC: expected_btc,
+        A_ETH: expected_eth,
+    }
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert globaldb.get_manual_current_prices([A_BTC, A_ETH]) == {
+            A_BTC: expected_btc,
+            A_ETH: expected_eth,
+        }
+        assert globaldb.get_manual_current_price(A_BTC) == expected_btc
+        assert globaldb.get_manual_current_price(A_ETH) == expected_eth
+        read_spy.assert_not_called()
+
+    # Mixed-case stored identifiers must produce identical results on cold and warm reads
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.execute(
+            'DELETE FROM price_history WHERE source_type=? AND from_asset=?',
+            (manual_current, 'BTC'),
+        )
+        cursor.executemany(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            'VALUES (?, ?, ?, ?, ?)',
+            [
+                ('btc', 'EUR', manual_current, 2000, '37'),
+                ('BTC', 'USD', manual_current, 1000, '42'),
+            ],
+        )
+
+    cold_result = globaldb.get_manual_current_prices([A_BTC])
+    assert cold_result == {Asset('btc'): expected_btc}
+    with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
+        assert globaldb.get_manual_current_prices([A_BTC]) == cold_result
+        assert globaldb.get_manual_current_price(A_BTC) == expected_btc
+        read_spy.assert_not_called()
