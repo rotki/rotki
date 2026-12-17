@@ -1,7 +1,10 @@
+import { One } from '@rotki/common';
 import { type ComponentMountingOptions, mount } from '@vue/test-utils';
 import flushPromises from 'flush-promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
+import { useSessionMetadataStore } from '@/modules/session/use-session-metadata-store';
+import { useStatisticsStore } from '@/modules/statistics/use-statistics-store';
 import { useStatisticsWatchers } from './use-statistics-watchers';
 import '@test/i18n';
 
@@ -75,5 +78,72 @@ describe('useStatisticsWatchers', () => {
 
     expect(mockFetchNetValue).not.toHaveBeenCalled();
     wrapper.unmount();
+  });
+
+  describe('when a new balance snapshot is saved', () => {
+    function setLastBalanceSave(timestamp: number): void {
+      const { lastBalanceSave } = storeToRefs(useSessionMetadataStore());
+      set(lastBalanceSave, timestamp);
+    }
+
+    function setSnapshots(times: number[]): void {
+      const { netValue } = storeToRefs(useStatisticsStore());
+      set(netValue, { data: times.map(() => One), times });
+    }
+
+    it('should fetch net value when the snapshot is missing from the loaded series', async () => {
+      setSnapshots([100]);
+      setLastBalanceSave(100);
+      const wrapper = mountWithWatcher();
+
+      setLastBalanceSave(200);
+      await flushPromises();
+
+      expect(mockFetchNetValue).toHaveBeenCalledOnce();
+      wrapper.unmount();
+    });
+
+    it('should fetch net value for the first snapshot of the user', async () => {
+      const wrapper = mountWithWatcher();
+
+      setLastBalanceSave(100);
+      await flushPromises();
+
+      expect(mockFetchNetValue).toHaveBeenCalledOnce();
+      wrapper.unmount();
+    });
+
+    it('should not fetch net value when the series already has the snapshot', async () => {
+      setSnapshots([100, 200]);
+      const wrapper = mountWithWatcher();
+
+      setLastBalanceSave(200);
+      await flushPromises();
+
+      expect(mockFetchNetValue).not.toHaveBeenCalled();
+      wrapper.unmount();
+    });
+
+    it('should not fetch net value when the snapshot time is cleared', async () => {
+      setLastBalanceSave(100);
+      const wrapper = mountWithWatcher();
+
+      setLastBalanceSave(0);
+      await flushPromises();
+
+      expect(mockFetchNetValue).not.toHaveBeenCalled();
+      wrapper.unmount();
+    });
+
+    it('should not fetch net value when the user is not logged in', async () => {
+      set(mockLogged, false);
+      const wrapper = mountWithWatcher();
+
+      setLastBalanceSave(100);
+      await flushPromises();
+
+      expect(mockFetchNetValue).not.toHaveBeenCalled();
+      wrapper.unmount();
+    });
   });
 });
