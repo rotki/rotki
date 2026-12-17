@@ -1809,3 +1809,34 @@ def test_balancer_v2_multi_asset_exit_optimism(
         basis_per_unit = FVal(rows[payout.asset.identifier, 'receive'][0])
         assert basis_per_unit * payout.amount == FVal(expected_total)
     assert FVal(rows[spend.asset.identifier, 'spend'][1]) == FVal(-101)
+
+
+def test_balancer_v2_missing_payout(ethereum_transaction_decoder) -> None:
+    decoder = ethereum_transaction_decoder.decoders['Balancerv2']
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    pool = A_BAL.resolve_to_evm_token().evm_address
+    log = EvmTxReceiptLog(
+        log_index=3, address=VAULT_ADDRESS,
+        topics=[
+            POOL_BALANCE_CHANGED_TOPIC, bytes.fromhex(pool[2:]) + bytes(12),
+            bytes.fromhex(tx.from_address[2:]).rjust(32, bytes(1)),
+        ],
+        data=encode(
+            ['address[]', 'int256[]', 'uint256[]'],
+            [[asset.resolve_to_evm_token().evm_address for asset in (A_DAI, A_USDC)],
+             [-10**18, -10**6], [0, 0]],
+        ),
+    )
+    events = [make_ethereum_event(
+        index=0, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_BAL,
+        event_type=HistoryEventType.SPEND, address=ZERO_ADDRESS,
+    ), make_ethereum_event(
+        index=1, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_DAI,
+        event_type=HistoryEventType.RECEIVE, address=VAULT_ADDRESS,
+    )]
+    decoder.decode_vault_events(DecoderContext(
+        tx_log=log, transaction=tx, action_items=[], all_logs=[log], decoded_events=events,
+    ))
+    for event in events:
+        assert event.extra_data is not None
+        assert event.extra_data['lp_operation']['incomplete'] is True

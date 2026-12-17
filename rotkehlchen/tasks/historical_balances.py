@@ -348,7 +348,12 @@ class Bucket(NamedTuple):
           hyperliquid bucket (see _get_wallet_protocol)
         """
         # The real join and exit legs already account for every wallet movement.
-        if LP_PROFIT_EXTRA_DATA_KEY in (event.extra_data or {}):
+        lp_profit = (event.extra_data or {}).get(LP_PROFIT_EXTRA_DATA_KEY)
+        if (
+            isinstance(lp_profit, dict) and
+            isinstance(lp_profit.get('task_id'), str) and
+            isinstance(lp_profit.get('exit_event_id'), int)
+        ):
             return BucketEffectRule.NONE, []
 
         location = event.location

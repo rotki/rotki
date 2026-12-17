@@ -6062,8 +6062,13 @@ def test_lp_profit_has_no_balance_effect(
     event = _make_balance_event(1000)
     event.event_type, event.event_subtype = event_type, subtype
     event.asset = A_EUR if method == 'value' else A_ETH
-    assert len(Bucket.from_event(event)) == 1
-    event.extra_data = {'lp_profit': {'method': method}}
+    wallet_effects = Bucket.from_event(event)
+    assert len(wallet_effects) == 1
+    event.extra_data = {'lp_profit': {'protocol': 'curve'}}
+    assert Bucket.effects_with_rule(event) == (BucketEffectRule.WALLET, wallet_effects)
+    event.extra_data = {'lp_profit': {
+        'method': method, 'task_id': 'liquidity_pool_profit_processing', 'exit_event_id': 123,
+    }}
     assert Bucket.effects_with_rule(event) == (BucketEffectRule.NONE, [])
     assert Bucket.from_event(event) == []
 

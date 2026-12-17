@@ -1,6 +1,7 @@
 import logging
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from rotkehlchen.accounting.cost_basis.liquidity_pools import is_generated_lp_profit_event
 from rotkehlchen.accounting.mixins.event import AccountingEventType
 from rotkehlchen.accounting.rules import AccountingRulesManager
 from rotkehlchen.api.websockets.typedefs import UserMessageFeature
@@ -65,6 +66,9 @@ class EventsAccountant:
             events_iterator: peekable[AccountingEventMixin],
     ) -> int:
         """Process a history base entry and return number of actions consumed from the iterator"""
+        if is_generated_lp_profit_event(event):
+            return 1
+
         event_direction = event.maybe_get_direction()
         if event_direction is None:
             log.error(
@@ -120,7 +124,11 @@ class EventsAccountant:
 
         if event_settings.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER:
             next_event = events_iterator.peek(None)
-            if not isinstance(next_event, HistoryBaseEntry) or next_event.group_identifier != event.group_identifier:  # noqa: E501
+            if (
+                not isinstance(next_event, HistoryBaseEntry) or
+                next_event.group_identifier != event.group_identifier or
+                is_generated_lp_profit_event(next_event)
+            ):
                 log.error(
                     f'Tried to process basis transfer but could not find the paired '
                     f'event for {event}',
@@ -182,7 +190,11 @@ class EventsAccountant:
                 )
                 return 1
 
-            if not isinstance(next_event, HistoryBaseEntry) or next_event.group_identifier != event.group_identifier:  # noqa: E501
+            if (
+                not isinstance(next_event, HistoryBaseEntry) or
+                next_event.group_identifier != event.group_identifier or
+                is_generated_lp_profit_event(next_event)
+            ):
                 log.error(
                     f'Tried to process accounting swap but the in '
                     f'event for {event} is not there',
@@ -197,7 +209,8 @@ class EventsAccountant:
                 isinstance(next_event, HistoryBaseEntry) and
                 next_event.group_identifier == event.group_identifier and
                 next_event.event_type == event.event_type and
-                next_event.event_subtype == HistoryEventSubType.FEE
+                next_event.event_subtype == HistoryEventSubType.FEE and
+                not is_generated_lp_profit_event(next_event)
             ):
                 fee_events.append(cast('HistoryBaseEntry', next(events_iterator)))  # guaranteed by if check  # noqa: E501
                 processed_event_count += 1

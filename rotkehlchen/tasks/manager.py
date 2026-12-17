@@ -177,7 +177,10 @@ def _admitting_balance_work[**P, R](
 
 def _maybe_process_liquidity_pool_profits(manager: TaskManager) -> list[Task] | None:
     with manager.database.conn.read_ctx() as cursor:
-        if not lp_profit_processing_due(cursor):
+        if (
+            not manager.database.get_settings(cursor).auto_create_profit_events or
+            not lp_profit_processing_due(cursor)
+        ):
             return None
     return manager._schedule_lp_processing()
 
@@ -909,6 +912,12 @@ class TaskManager:
             return None
 
         with self.database.conn.read_ctx() as cursor:
+            if self.database.get_settings(cursor).auto_create_profit_events and (
+                self.task_supervisor.has_task(LP_PROFIT_TASK_ID) or
+                lp_profit_processing_due(cursor)
+            ):
+                return None
+
             (
                 stale_from_ts,
                 last_processing_ts,

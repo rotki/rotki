@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from more_itertools import peekable
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
@@ -30,6 +31,7 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     IgnoredAwarePairLookup,
     can_start_pair,
 )
+from rotkehlchen.accounting.history_base_entries import EventsAccountant
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
@@ -11398,7 +11400,7 @@ def test_lp_group_identity_and_exclusions() -> None:
         ev.group_identifier = 'one transaction'
         ev.extra_data = dict(legs[0].extra_data or {})
         if subtype == HistoryEventSubType.NONE:
-            ev.extra_data['lp_profit'] = {'exit_event_id': 1}
+            ev.extra_data['lp_profit'] = {'task_id': 'lp', 'exit_event_id': 1}
         legs.append(ev)
     grouped = group_liquidity_pool_operations(legs, set())
     assert set(grouped) == set(range(9))
@@ -11422,6 +11424,11 @@ def test_lp_user_contract_and_residual() -> None:
     assert operation.is_complete and operation.operation_type == 'exit'
     assert operation.pool_address == pool and operation.lp_token == A_DAI.identifier
     assert operation.in_events == tuple(events[1:])
+    swap = [
+        _event(1, '1', HistoryEventType.SPEND, address=pool, tx_ref=tx),
+        _event(1, '2', HistoryEventType.RECEIVE, asset=A_USDC, address=pool, tx_ref=tx),
+    ]
+    assert not group_liquidity_pool_operations(swap, set(), {(1, pool)})
     keys = [('ETH', 1), ('ETH', 0), ('USDC', 0)]
     for order in itertools.permutations(keys):
         values = allocate_proportional_total(FVal(1), [(key, FVal(1)) for key in order])
@@ -11592,39 +11599,50 @@ def test_lp_uncovered_burn(database: DBHandler) -> None:
         assert basis == i * 4 and remaining == ZERO
 
 
-@pytest.mark.parametrize(('treatment', 'taxable', 'realizes'), [
-    (TxAccountingTreatment.SWAP, True, True),
-    (TxAccountingTreatment.SWAP, False, False),
-    (TxAccountingTreatment.BASIS_TRANSFER, True, False),
-    (TxAccountingTreatment.LIQUIDITY_POOL, False, False),
-    (TxAccountingTreatment.LIQUIDITY_POOL, True, True),
+@pytest.mark.parametrize(('treatment', 'taxable', 'realizes', 'carried'), [
+    (TxAccountingTreatment.SWAP, True, True, False),
+    (TxAccountingTreatment.SWAP, False, False, False),
+    (TxAccountingTreatment.BASIS_TRANSFER, True, False, True),
+    (TxAccountingTreatment.LIQUIDITY_POOL, False, False, True),
+    (TxAccountingTreatment.LIQUIDITY_POOL, True, True, False),
+    (None, False, False, False),
 ])
 @pytest.mark.parametrize('loss', [False, True])
 def test_lp_profit_adjustment(
         database: DBHandler,
-        treatment: TxAccountingTreatment,
+        treatment: TxAccountingTreatment | None,
         taxable: bool,
         realizes: bool,
+        carried: bool,
         loss: bool,
 ) -> None:
-    _lp_exit_rule(database, treatment)
+    _add_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+        taxable=treatment is not None, accounting_treatment=treatment,
+    )
     kind = HistoryEventType.LOSS if loss else HistoryEventType.RECEIVE
     subtype = HistoryEventSubType.LIQUIDITY_PROVISION_LOSS if loss else HistoryEventSubType.REWARD
     _add_rule(database, kind, subtype)
     _add_rule(database, HistoryEventType.SPEND)
+    gain = -10 if loss else 10
+    price = (100 + gain) // 2
+    assets = (A_DAI, A_USDC)
     prices = {
-        (A_ETH, _ts(1)): 12, (A_ETH, _ts(2)): 30, (A_DAI, _ts(2)): 1,
-        (A_USDC, _ts(2)): 1, (A_DAI, _ts(3)): 1, (A_DAI, _ts(4)): 20,
+        (A_ETH, _ts(1)): 100, (A_ETH, _ts(2)): 100 + gain, (A_DAI, _ts(3)): 1,
+        **{(asset, _ts(at)): price for asset in assets for at in (2, 4)},
     }
     ids = run_cost_basis(
-        database, [_event(1, '1', HistoryEventType.RECEIVE), *_lp_exit(2)],
-        price_map=prices, include_crypto2crypto=taxable,
+        database, [
+            _event(1, '1', HistoryEventType.RECEIVE),
+            *_lp_exit(2, payouts=((A_DAI, '1'), (A_USDC, '1'))),
+        ], price_map=prices, include_crypto2crypto=taxable, main_currency=A_EUR,
     )
-    adjustment = _event(3, '0.5', kind, subtype, asset=A_DAI, counterparty='curve')
-    adjustment.extra_data = {'lp_profit': {'exit_event_id': ids[1]}}
-    profit, spend = run_cost_basis(
-        database, [adjustment, _event(4, '1', HistoryEventType.SPEND, asset=A_DAI)],
-        price_map=prices,
+    adjustment = _event(3, '10', kind, subtype, asset=A_DAI, counterparty='curve')
+    adjustment.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': ids[1]}}
+    profit, *sales = run_cost_basis(
+        database, [adjustment, *(
+            _event(4, '1', HistoryEventType.SPEND, asset=asset) for asset in assets
+        )], price_map=prices,
     )
     incremental = _rows(database)
     with database.user_write() as cursor:
@@ -11632,24 +11650,90 @@ def test_lp_profit_adjustment(
     run_cost_basis(database, price_map=prices)
     assert _rows(database) == incremental
     rows = _rows_by_id(database, 'realized_pnl, lot_created_id, basis_removed')
-    if realizes:
+    assert rows[ids[1]][0] == (str(gain) if realizes else '0')
+    if realizes or carried:
         assert profit not in rows
-        assert rows[ids[1]][0] == '18'
     else:
-        assert rows[profit] == ('-0.5' if loss else '0.5', None, None)
-        assert rows[ids[1]][0] == '0'
-    carried = treatment == TxAccountingTreatment.BASIS_TRANSFER or (
-        treatment == TxAccountingTreatment.LIQUIDITY_POOL and not taxable
-    )
-    assert _spend_row(database, str(spend)) == (
-        [(str(ids[0 if carried else 2]), FVal(1))],
-        FVal(16 if carried else 10), FVal(4 if carried else 10), ZERO,
-    )
+        assert rows[profit] == (str(gain), None, None)
+    for i, sale in enumerate(sales):
+        assert _spend_row(database, str(sale)) == (
+            [(str(ids[0 if carried else i + 2]), FVal(1))],
+            FVal(gain // 2 if carried else 0), FVal(50 if carried else price), ZERO,
+        )
     summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
-    assert summary['totals']['total_pnl'] == str(
-        FVal(16 if carried else 10) + (FVal(18) if realizes else FVal('-0.5' if loss else '0.5')),
+    assert summary['totals']['total_pnl'] == str(gain)
+    assert summary['export_counts']['lot_disposals'] == (3 if realizes else 2)
+
+
+def test_lp_expense_only_exit_replay(database: DBHandler) -> None:
+    _add_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+        count_entire_amount_spend=True, count_cost_basis_pnl=False,
     )
-    assert summary['export_counts']['lot_disposals'] == (2 if realizes else 1)
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    prices = {
+        (A_ETH, _ts(1)): 100, (A_ETH, _ts(2)): 110, (A_DAI, _ts(2)): 10,
+        (A_USDC, _ts(2)): 50, (A_DAI, _ts(3)): 1,
+    }
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        ids = run_cost_basis(
+            database, [_event(1, '1', HistoryEventType.RECEIVE), *_lp_exit(2)], price_map=prices,
+        )
+        adjustment = _event(
+            3, '10', HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, asset=A_DAI,
+        )
+        adjustment.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': ids[1]}}
+        profit, = run_cost_basis(database, [adjustment], price_map=prices)
+    incremental = _rows(database)
+    rows = _rows_by_id(database, 'realized_pnl')
+    assert rows[ids[1]] == ('-110',)
+    assert rows[profit] == ('10',)
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, from_ts=0, include_balances=False)
+    run_cost_basis(database, price_map=prices)
+    assert _rows(database) == incremental
+
+
+@pytest.mark.parametrize('metadata', [
+    {'protocol': 'curve'}, {'exit_event_id': 1}, {'task_id': 'lp', 'exit_event_id': '1'},
+])
+def test_lp_manual_metadata(database: DBHandler, metadata: dict[str, Any]) -> None:
+    receipt = _event(1, '1', HistoryEventType.RECEIVE)
+    receipt.extra_data = {'lp_profit': metadata}
+    receipt_id, sale = run_cost_basis(
+        database, [receipt, _event(2, '1', HistoryEventType.SPEND)],
+        price_map={(A_ETH, _ts(1)): 7},
+    )
+    assert _spend_row(database, str(sale))[0] == [(str(receipt_id), FVal(1))]
+    assert _spend_row(database, str(sale))[2] == 7
+    legs = _lp_exit(3)
+    legs[0].extra_data = receipt.extra_data
+    assert group_liquidity_pool_operations(legs, set())[0].is_complete
+
+
+@pytest.mark.parametrize(('kind', 'subtype'), [
+    (HistoryEventType.RECEIVE, HistoryEventSubType.REWARD),
+    (HistoryEventType.LOSS, HistoryEventSubType.LIQUIDITY_PROVISION_LOSS),
+])
+def test_lp_legacy_inventory(
+        kind: HistoryEventType,
+        subtype: HistoryEventSubType,
+) -> None:
+    pot = MagicMock()
+    accountant = EventsAccountant(evm_accounting_aggregators=MagicMock(), pot=pot)
+    event = _event(1, '1', kind, subtype)
+    event.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': 1}}
+    with patch.object(accountant.rules_manager, 'get_event_settings') as settings:
+        settings.return_value = (BaseEventSettings(
+            taxable=True, count_entire_amount_spend=False, count_cost_basis_pnl=True,
+            accounting_treatment=None,
+        ), None)
+        assert accountant.process(event, peekable([])) == 1
+        pot.add_asset_change_event.assert_not_called()
+        event.extra_data = {'lp_profit': {'protocol': 'curve'}}
+        assert accountant.process(event, peekable([])) == 1
+        pot.add_asset_change_event.assert_called_once()
+        assert pot.add_asset_change_event.call_args.kwargs['event'] is event
 
 
 def test_lp_swap_join_override_and_fees(database: DBHandler) -> None:
@@ -11739,7 +11823,7 @@ def test_lp_two_interleaved_exits_and_early_profit(database: DBHandler) -> None:
             2, '5', HistoryEventType.RECEIVE, HistoryEventSubType.REWARD,
             asset=A_DAI, tx_ref=tx, counterparty='curve',
         )
-        reward.extra_data = {'lp_profit': {'exit_event_id': burn_id}}
+        reward.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': burn_id}}
         reward_id = db.add_history_event(cursor, reward)
     run_cost_basis(database, price_map={
         (A_ETH, _ts(1)): 1, (A_WETH, _ts(1)): 1,
@@ -11779,6 +11863,149 @@ def test_lp_user_marked_contract_materialization(database: DBHandler) -> None:
     rate, origins = _rows_by_id(database, 'basis_per_unit, lot_created_id')[ids[-1]]
     assert rate == '4'
     assert set(origins.split(',')) == {str(ids[0]), str(ids[1])}
+    assert not DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+
+    burn_tx, swap_tx = make_evm_tx_hash(), make_evm_tx_hash()
+    burn, payout, swap, receipt = run_cost_basis(
+        database, [
+            _event(3, '3', HistoryEventType.SPEND, asset=A_DAI, tx_ref=burn_tx),
+            _event(
+                3, '1', HistoryEventType.RECEIVE, address=pool, tx_ref=burn_tx, sequence_index=1,
+            ),
+            _event(4, '1', HistoryEventType.SPEND, address=pool, tx_ref=swap_tx),
+            _event(
+                4, '2', HistoryEventType.RECEIVE, address=pool, asset=A_USDC,
+                tx_ref=swap_tx, sequence_index=1,
+            ),
+        ], price_map={(A_USDC, _ts(4)): 9, (A_ETH, _ts(4)): 18},
+    )
+    rows = _rows_by_id(database, 'basis_per_unit, lot_created_id')
+    assert rows[payout][0] == '12'
+    assert _spend_row(database, str(burn))[2] == _spend_row(database, str(swap))[2] == 12
+    assert rows[receipt] == ('9', str(receipt))
+
+
+@pytest.mark.parametrize('treatment', [
+    TxAccountingTreatment.BASIS_TRANSFER, TxAccountingTreatment.LIQUIDITY_POOL,
+])
+@pytest.mark.parametrize('exit_pool', [False, True])
+def test_lp_carry_fees(
+        database: DBHandler,
+        treatment: TxAccountingTreatment,
+        exit_pool: bool,
+) -> None:
+    prices = {
+        (A_ETH, _ts(1)): 100, (A_DAI, _ts(1)): 40, (A_USDC, _ts(1)): 60,
+        (A_DAI, _ts(2)): 40, (A_USDC, _ts(2)): 60,
+        (A_WETH, _ts(1)): 2, (A_WETH, _ts(2)): 2,
+    }
+    if exit_pool:
+        _lp_exit_rule(database, treatment)
+        legs = _lp_exit(2, payouts=((A_DAI, '1'), (A_USDC, '1')))
+        expected = [FVal('40.8'), FVal('61.2')]
+    else:
+        _add_rule(
+            database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            accounting_treatment=treatment,
+        )
+        tx = make_evm_tx_hash()
+        legs = [
+            _event(
+                2, '1', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                asset=asset, tx_ref=tx, counterparty='curve', sequence_index=i,
+            ) for i, asset in enumerate((A_DAI, A_USDC))
+        ]
+        legs.append(_event(
+            2, '1', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+            tx_ref=tx, counterparty='curve', sequence_index=2,
+        ))
+        expected = [FVal(102)]
+    inputs = legs[:-len(expected)]
+    outputs = legs[-len(expected):]
+    fee = _event(
+        2, '1', HistoryEventType.SPEND, HistoryEventSubType.FEE, asset=A_WETH,
+        tx_ref=legs[0].tx_ref, counterparty='curve', sequence_index=3,
+    )
+    ids = run_cost_basis(
+        database, [
+            *(_event(1, '1', HistoryEventType.RECEIVE, asset=ev.asset) for ev in (*inputs, fee)),
+            *legs, fee,
+        ], price_map=prices, include_crypto2crypto=False, include_fees_in_cost_basis=True,
+        main_currency=A_EUR,
+    )
+    rows = _rows_by_id(database, 'basis_per_unit, lots_consumed_json, is_taxable')
+    assert rows[ids[-1]][2] == 0
+    for receipt, basis in zip(ids[-len(outputs) - 1:-1], expected, strict=True):
+        rate, raw_data, _ = rows[receipt]
+        assert FVal(rate) == basis
+        assert ids[-1] in json.loads(raw_data)['basis_dependency_event_ids']
+
+    # Force reconstruction from stored weights without access to historical fee prices.
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM cost_basis_checkpoints')
+    sales = run_cost_basis(database, [
+        _event(3, '1', HistoryEventType.SPEND, asset=ev.asset) for ev in outputs
+    ])
+    assert [_spend_row(database, str(sale))[2] for sale in sales] == expected
+
+
+@pytest.mark.parametrize('treatment', [
+    TxAccountingTreatment.SWAP, TxAccountingTreatment.BASIS_TRANSFER,
+])
+def test_lp_incomplete_balancer_payout(
+        database: DBHandler,
+        treatment: TxAccountingTreatment,
+) -> None:
+    _lp_exit_rule(database, treatment)
+    legs = _lp_exit(2, payouts=((A_DAI, '1'),))
+    for leg in legs:
+        leg.counterparty = 'balancer-v2'
+        leg.extra_data = {'lp_operation': {
+            'operation_type': 'exit', 'operation_id': 'log:3', 'lp_token': A_ETH.identifier,
+            'incomplete': True,
+        }}
+    operation = group_liquidity_pool_operations(legs, set())[0]
+    assert not operation.is_complete and operation.missing_reason == 'missing_counterpart_leg'
+    ids = run_cost_basis(
+        database, [_event(1, '1', HistoryEventType.RECEIVE), *legs],
+        price_map={(A_ETH, _ts(1)): 100, (A_ETH, _ts(2)): 110, (A_DAI, _ts(2)): 40},
+    )
+    assert _rows_by_id(database, 'basis_per_unit')[ids[2]] == ('40',)
+    issues = DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+    assert [issue.event_identifier for issue in issues] == [ids[1]]
+
+
+def test_lp_aave_deposit_pairs(database: DBHandler) -> None:
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        counterparty=CPT_AAVE_V3, accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    tx = make_evm_tx_hash()
+    legs = []
+    for i, (asset, wrapped) in enumerate(((A_DAI, A_WETH), (A_USDC, A_ETH))):
+        legs.extend([
+            _event(
+                2, '1', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                asset=asset, tx_ref=tx, counterparty=CPT_AAVE_V3, sequence_index=i * 2,
+            ), _event(
+                2, '1', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                asset=wrapped, tx_ref=tx, counterparty=CPT_AAVE_V3, sequence_index=i * 2 + 1,
+            ),
+        ])
+    assert not group_liquidity_pool_operations(legs, set())
+    ids = run_cost_basis(
+        database, [
+            _event(1, '1', HistoryEventType.RECEIVE, asset=A_DAI),
+            _event(1, '1', HistoryEventType.RECEIVE, asset=A_USDC), *legs,
+        ], price_map={(A_DAI, _ts(1)): 40, (A_USDC, _ts(1)): 60},
+    )
+    rows = _rows_by_id(database, 'basis_per_unit, lot_created_id, basis_source')
+    assert rows[ids[3]] == ('40', str(ids[0]), 'transfer_in')
+    assert rows[ids[5]] == ('60', str(ids[1]), 'transfer_in')
     assert not DataIssuesManager(database).list_issues(
         DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
     )

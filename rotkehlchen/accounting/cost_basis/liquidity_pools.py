@@ -5,6 +5,20 @@ from decimal import ROUND_DOWN, Decimal, getcontext
 from typing import TYPE_CHECKING, Final, Literal
 
 from rotkehlchen.chain.decoding.constants import CPT_GAS
+from rotkehlchen.chain.ethereum.modules.oneinch.liquidity.constants import CPT_ONEINCH_LIQUIDITY
+from rotkehlchen.chain.ethereum.modules.sushiswap.constants import CPT_SUSHISWAP
+from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
+from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_VERSION_MAPPING
+from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
+from rotkehlchen.chain.evm.decoding.hop.constants import CPT_HOP
+from rotkehlchen.chain.evm.decoding.quickswap.constants import CPT_QUICKSWAP_V3, CPT_QUICKSWAP_V4
+from rotkehlchen.chain.evm.decoding.uniswap.constants import (
+    CPT_UNISWAP_V1,
+    CPT_UNISWAP_V3,
+    CPT_UNISWAP_V4,
+)
+from rotkehlchen.chain.evm.protocol_constants import LP_TOKEN_AS_POOL_PROTOCOLS
+from rotkehlchen.chain.hyperliquid.modules.project_x.constants import CPT_PROJECT_X
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.constants import LP_PROFIT_EXTRA_DATA_KEY
 from rotkehlchen.fval import FVal
@@ -27,6 +41,11 @@ if TYPE_CHECKING:
 type _OperationType = Literal['join', 'exit']
 type _Owner = tuple[str, LocationIdentifier, str | None, str]
 type _Group = tuple[_Owner, str, str]
+_LP_PROTOCOLS: Final = {
+    *BALANCER_VERSION_MAPPING, *LP_TOKEN_AS_POOL_PROTOCOLS, CPT_CURVE, CPT_UNISWAP_V1,
+    CPT_UNISWAP_V3, CPT_UNISWAP_V4, CPT_SUSHISWAP, CPT_ONEINCH_LIQUIDITY, CPT_ACROSS,
+    CPT_HOP, CPT_QUICKSWAP_V3, CPT_QUICKSWAP_V4, CPT_PROJECT_X,
+}
 _WRAPPED_LEGS: Final[dict[tuple[HistoryEventType, HistoryEventSubType], _OperationType]] = {
     (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED): 'exit',
     (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED): 'exit',
@@ -85,6 +104,15 @@ def allocate_proportional_total(
     return amounts
 
 
+def is_generated_lp_profit_event(event: HistoryBaseEntry) -> bool:
+    """Only generated adjustments have both a task and an exit reference."""
+    return (
+        isinstance(extra := (event.extra_data or {}).get(LP_PROFIT_EXTRA_DATA_KEY), dict) and
+        isinstance(extra.get('task_id'), str) and
+        isinstance(extra.get('exit_event_id'), int)
+    )
+
+
 def group_liquidity_pool_operations(
         events: Sequence[HistoryBaseEntry],
         ignored_asset_ids: set[str],
@@ -103,17 +131,12 @@ def group_liquidity_pool_operations(
     metadata: dict[_Group, dict[str, str]] = {}
     conflicting: set[_Group] = set()
     fees: defaultdict[_Owner, list[int]] = defaultdict(list)
-    plain_wraps: set[tuple[str, LocationIdentifier]] = set()
+    incomplete: set[_Group] = set()
     for idx, event in enumerate(events):
         extra = event.extra_data or {}
         protocol = getattr(event, 'counterparty', None) or ''
         if (
-            not protocol and event.event_type == HistoryEventType.DEPOSIT and
-            event.event_subtype == HistoryEventSubType.DEPOSIT_TO_PROTOCOL
-        ):
-            plain_wraps.add((event.group_identifier, event.location))
-        if (
-            protocol == CPT_GAS or LP_PROFIT_EXTRA_DATA_KEY in extra or
+            protocol == CPT_GAS or is_generated_lp_profit_event(event) or
             event.event_type in (
                 HistoryEventType.INFORMATIONAL, HistoryEventType.TRADE,
                 HistoryEventType.MULTI_TRADE, HistoryEventType.TRANSFER,
@@ -142,6 +165,8 @@ def group_liquidity_pool_operations(
             isinstance(operation_id := tag.get('operation_id'), str)
         ):
             key = (owner, 'log', operation_id)
+            if tag.get('incomplete') is True:
+                incomplete.add(key)
             data = metadata.setdefault(key, {})
             for name in ('operation_type', 'pool_id', 'pool_address', 'lp_token'):
                 if (
@@ -194,14 +219,13 @@ def group_liquidity_pool_operations(
                 incoming.append(event)
             if kind is None:
                 kind = _WRAPPED_LEGS.get((event.event_type, event.event_subtype))
-        # A plain protocol deposit can wrap to another wallet. Its receipt belongs to
-        # the ordinary pair lookup unless a pool tag or a wrapped deposit identifies a join.
-        if (
-            source == 'wrapped' and kind == 'join' and not owner[3] and
-            not outgoing and len(incoming) == 1 and owner[:2] in plain_wraps
+        # Several ordinary one-to-one wraps in a transaction are still independent pairs.
+        if source == 'wrapped' and owner[3] not in _LP_PROTOCOLS and not (
+            (kind == 'join' and len(outgoing) > 1 and len(incoming) == 1) or
+            (kind == 'exit' and len(outgoing) == 1 and len(incoming) > 1)
         ):
             continue
-        if not (outgoing or incoming):
+        if len(outgoing) == 0 and len(incoming) == 0:
             continue
 
         lp_token = data.get('lp_token')
@@ -211,7 +235,9 @@ def group_liquidity_pool_operations(
                 len(incoming) > 1
             ) else 'join'
         shares = outgoing if kind == 'exit' else incoming
-        if (lp_token is None or source == 'contract') and len(shares) == 1:
+        if source == 'contract' and not any(ev.asset.identifier == lp_token for ev in shares):
+            continue
+        if lp_token is None and len(shares) == 1:
             lp_token = shares[0].asset.identifier
 
         ignored = tuple(ev for ev in (*outgoing, *incoming, *charges) if (
@@ -220,8 +246,9 @@ def group_liquidity_pool_operations(
         reason = None
         if ignored:
             reason = 'ignored_asset'
-        elif not outgoing or not incoming or any(
-            ev.amount <= ZERO for ev in (*outgoing, *incoming)
+        elif (
+            key in incomplete or len(outgoing) == 0 or len(incoming) == 0 or
+            any(ev.amount <= ZERO for ev in (*outgoing, *incoming))
         ):
             reason = 'missing_counterpart_leg'
         elif key in conflicting or len(shares) != 1 or shares[0].asset.identifier != lp_token:
