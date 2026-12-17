@@ -35,3 +35,65 @@ BALANCER_V3_SUPPORTED_CHAINS: Final = (
     ChainID.MONAD,
     ChainID.OPTIMISM,
 )
+
+BALANCER_V3_POOL_REGISTERED_ABI: Final[ABI] = [{
+    'anonymous': False,
+    'inputs': [
+        {'indexed': True, 'name': 'pool', 'type': 'address'},
+        {'indexed': True, 'name': 'factory', 'type': 'address'},
+        {
+            'components': [
+                {'name': 'token', 'type': 'address'},
+                {'name': 'tokenType', 'type': 'uint8'},
+                {'name': 'rateProvider', 'type': 'address'},
+                {'name': 'paysYieldFees', 'type': 'bool'},
+            ],
+            'indexed': False,
+            'name': 'tokenConfig',
+            'type': 'tuple[]',
+        },
+        {'indexed': False, 'name': 'swapFeePercentage', 'type': 'uint256'},
+        {'indexed': False, 'name': 'pauseWindowEndTime', 'type': 'uint32'},
+        {
+            'components': [
+                {'name': 'pauseManager', 'type': 'address'},
+                {'name': 'swapFeeManager', 'type': 'address'},
+                {'name': 'poolCreator', 'type': 'address'},
+            ],
+            'indexed': False,
+            'name': 'roleAccounts',
+            'type': 'tuple',
+        },
+        {
+            'components': [
+                {'name': 'enableHookAdjustedAmounts', 'type': 'bool'},
+                {'name': 'shouldCallBeforeInitialize', 'type': 'bool'},
+                {'name': 'shouldCallAfterInitialize', 'type': 'bool'},
+                {'name': 'shouldCallComputeDynamicSwapFee', 'type': 'bool'},
+                {'name': 'shouldCallBeforeSwap', 'type': 'bool'},
+                {'name': 'shouldCallAfterSwap', 'type': 'bool'},
+                {'name': 'shouldCallBeforeAddLiquidity', 'type': 'bool'},
+                {'name': 'shouldCallAfterAddLiquidity', 'type': 'bool'},
+                {'name': 'shouldCallBeforeRemoveLiquidity', 'type': 'bool'},
+                {'name': 'shouldCallAfterRemoveLiquidity', 'type': 'bool'},
+                {'name': 'hooksContract', 'type': 'address'},
+            ],
+            'indexed': False,
+            'name': 'hooksConfig',
+            'type': 'tuple',
+        },
+        {
+            'components': [
+                {'name': 'disableUnbalancedLiquidity', 'type': 'bool'},
+                {'name': 'enableAddLiquidityCustom', 'type': 'bool'},
+                {'name': 'enableRemoveLiquidityCustom', 'type': 'bool'},
+                {'name': 'enableDonation', 'type': 'bool'},
+            ],
+            'indexed': False,
+            'name': 'liquidityManagement',
+            'type': 'tuple',
+        },
+    ],
+    'name': 'PoolRegistered',
+    'type': 'event',
+}]

@@ -31,3 +31,68 @@ def test_beets_counterparties() -> None:
         label='Beets',
         image='beets.svg',
     ),)
+
+
+def test_beets_discovery_checkpoints_confirmed_blocks(sonic_inquirer) -> None:
+    from unittest.mock import patch
+
+    import pytest
+    from eth_abi import encode
+
+    from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import (
+        read_balancer_pools_and_gauges_from_cache,
+    )
+    from rotkehlchen.chain.sonic.modules.beets.discovery import query_beets_pools_and_gauges
+    from rotkehlchen.errors.cause import FailureCause
+    from rotkehlchen.errors.misc import RemoteError
+    from rotkehlchen.globaldb.cache import globaldb_get_unique_cache_value
+    from rotkehlchen.globaldb.handler import GlobalDBHandler
+    from rotkehlchen.tests.utils.factories import make_evm_address
+    from rotkehlchen.types import CacheType, ChainID
+
+    pool, underlying, gauge, other_gauge, other_pool = (make_evm_address() for _ in range(5))
+
+    def topic(address: str) -> str:
+        return '0x' + address[2:].zfill(64)
+
+    def get_logs(*, event_name: str, from_block: int, to_block: int, **_kwargs):
+        if to_block == 500_000:
+            assert from_block == 390_000
+            if event_name == 'PoolRegistered':
+                return [{'topics': ['event signature', topic(pool)]}]
+            return [{'topics': ['event signature', topic(address)]} for address in (gauge, other_gauge)]  # noqa: E501
+        assert (from_block, to_block) == (500_001, 500_001)
+        raise RemoteError('RPC timed out', cause=FailureCause.NETWORK)
+
+    with (
+        patch.object(sonic_inquirer, 'get_latest_block_number', side_effect=[500_064, 500_065]),
+        patch.object(sonic_inquirer, 'get_logs', side_effect=get_logs),
+        patch.object(sonic_inquirer, 'multicall_specific', return_value=[([underlying],)]),
+        patch.object(
+            sonic_inquirer,
+            'multicall',
+            return_value=[encode(('address',), (address,)) for address in (pool, other_pool)],
+        ),
+        patch.object(
+            sonic_inquirer,
+            'get_multiple_erc20_contracts_info',
+            return_value={pool: {'name': 'Beets LP', 'symbol': 'BPT', 'decimals': 18}},
+        ),
+    ):
+        query_beets_pools_and_gauges(sonic_inquirer, version=3)
+        with pytest.raises(RemoteError, match='RPC timed out'):
+            query_beets_pools_and_gauges(sonic_inquirer, version=3)
+
+    assert read_balancer_pools_and_gauges_from_cache(
+        chain_id=ChainID.SONIC,
+        version=3,
+        cache_type=CacheType.BALANCER_V3_POOLS,
+    ) == ({pool}, {gauge})
+    assert (asset := GlobalDBHandler.get_evm_token(pool, ChainID.SONIC)) is not None
+    assert asset.protocol == 'beets-v3'
+    assert [token.address for token in asset.underlying_tokens] == [underlying]
+    with GlobalDBHandler().conn.read_ctx() as cursor:
+        assert globaldb_get_unique_cache_value(
+            cursor=cursor,
+            key_parts=(CacheType.BEETS_DISCOVERY_BLOCK, '3'),
+        ) == '500000'

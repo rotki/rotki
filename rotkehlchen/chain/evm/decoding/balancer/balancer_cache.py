@@ -1,21 +1,18 @@
-import logging
 from typing import TYPE_CHECKING, Final, Literal
 
+from rotkehlchen.chain.evm.decoding.balancer.snapshot import ensure_balancer_snapshot
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.sonic.modules.beets.discovery import query_beets_pools_and_gauges
 from rotkehlchen.globaldb.cache import (
     globaldb_get_general_cache_values,
     globaldb_update_cache_last_ts,
 )
 from rotkehlchen.globaldb.handler import GlobalDBHandler
-from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import CacheType, ChainID, ChecksumEvmAddress
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.user_messages import MessagesAggregator
-
-logger = logging.getLogger(__name__)
-log = RotkehlchenLogsAdapter(logger)
 
 _CACHE_TYPE_TO_VERSION: Final[dict[CacheType, Literal[1, 2, 3]]] = {
     CacheType.BALANCER_V1_POOLS: 1,
@@ -38,16 +35,15 @@ def query_balancer_data(
         inquirer: EvmNodeInquirer,
         cache_type: Literal[CacheType.BALANCER_V1_POOLS, CacheType.BALANCER_V2_POOLS, CacheType.BALANCER_V3_POOLS],  # noqa: E501
         msg_aggregator: MessagesAggregator,  # pylint: disable=unused-argument
-        reload_all: bool,  # pylint: disable=unused-argument
+        reload_all: bool,
 ) -> tuple[set[ChecksumEvmAddress], set[ChecksumEvmAddress]]:
-    """Return the balancer pools and gauges already in the cache.
+    """Refresh live Beets data and return the chain's cached pools and gauges."""
+    version = _CACHE_TYPE_TO_VERSION[cache_type]
+    if inquirer.chain_id == ChainID.SONIC and version != 1:
+        query_beets_pools_and_gauges(inquirer, version)
+    elif reload_all:
+        ensure_balancer_snapshot(inquirer, version)
 
-    Balancer wound down in 2026 and the API that listed its pools is gone. Pools are
-    withdrawal-only, so no new ones appear and the pools cached so far are kept as
-    they are. This only runs for a user-requested cache refresh, since the decoders
-    skip the freshness check. It refreshes the timestamp of the pools already cached,
-    which on a chain with no cached pools updates nothing.
-    """
     with GlobalDBHandler().conn.write_ctx() as write_cursor:
         globaldb_update_cache_last_ts(
             write_cursor=write_cursor,
@@ -57,7 +53,7 @@ def query_balancer_data(
 
     return read_balancer_pools_and_gauges_from_cache(
         chain_id=inquirer.chain_id,
-        version=_CACHE_TYPE_TO_VERSION[cache_type],
+        version=version,
         cache_type=cache_type,
     )
 

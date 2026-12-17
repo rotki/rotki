@@ -31,6 +31,10 @@ from rotkehlchen.chain.decoding.decoder import TransactionDecoder
 from rotkehlchen.chain.decoding.types import CounterpartyDetails, DecodingRulesBase
 from rotkehlchen.chain.decoding.utils import decode_safely, maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.balancer.snapshot import (
+    balancer_snapshot_addresses,
+    import_balancer_snapshot_for_activity,
+)
 from rotkehlchen.chain.evm.decoding.balancer.v3.constants import BALANCER_V3_SUPPORTED_CHAINS
 from rotkehlchen.chain.evm.decoding.balancer.v3.decoder import Balancerv3CommonDecoder
 from rotkehlchen.chain.evm.decoding.beefy_finance.constants import SUPPORTED_BEEFY_CHAINS
@@ -777,6 +781,24 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         )
         return True
 
+    def _maybe_import_balancer_snapshot(self, receipt: EvmTxReceipt) -> None:
+        if len(addresses := balancer_snapshot_addresses(self.evm_inquirer.chain_id)) == 0:
+            return
+
+        versions = {
+            version for tx_log in receipt.logs
+            if (version := addresses.get(tx_log.address)) is not None and
+            tx_log.address not in self.rules.address_mappings
+        }
+        for version in versions:
+            decoder = self.decoders.get(f'Balancerv{version}')
+            if decoder is not None and import_balancer_snapshot_for_activity(
+                self.evm_inquirer,
+                version,
+            ):
+                with self.database.conn.read_ctx() as cursor:
+                    self._reload_single_decoder(cursor, decoder)
+
     def _decode_transaction_logs(
             self,
             transaction: EvmTransaction,
@@ -796,6 +818,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         else:
             tx_id = transaction.db_id
 
+        self._maybe_import_balancer_snapshot(tx_receipt)
         self.base.reset_sequence_counter(tx_receipt)
         self._erc1155_spam_verdicts.clear()
         # check if any eth transfer happened in the transaction, including in internal transactions

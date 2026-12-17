@@ -25,6 +25,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
 from rotkehlchen.chain.evm.types import RemoteDataQueryStatus
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.types import ChainID
 from rotkehlchen.utils.misc import bytes_to_address
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
-    from rotkehlchen.types import ChainID, ChecksumEvmAddress, EvmTransaction
+    from rotkehlchen.types import ChecksumEvmAddress, EvmTransaction
     from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
@@ -71,7 +72,9 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
         self.protocol_label: str = f'{protocol} v{counterparty[-1:]}'
 
     def ensure_cache_is_fresh(self) -> RemoteDataQueryStatus:
-        """The Balancer pool API is gone, so only use the pools already cached."""
+        if self.evm_inquirer.chain_id == ChainID.SONIC:
+            return super().ensure_cache_is_fresh()
+
         return RemoteDataQueryStatus.NO_UPDATE
 
     @property

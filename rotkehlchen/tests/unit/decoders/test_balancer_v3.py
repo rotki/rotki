@@ -1,4 +1,6 @@
+from contextlib import ExitStack
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -22,6 +24,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_GNOSIS,
 )
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
+from rotkehlchen.tests.utils.decoders import patch_decoder_should_update_protocol_caches
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
 from rotkehlchen.types import (
     CacheType,
@@ -451,28 +454,44 @@ def test_swap(ethereum_inquirer: EthereumInquirer, ethereum_accounts: list[Check
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('load_global_caches', [[CPT_BALANCER_V3]])
 @pytest.mark.parametrize('ethereum_accounts', [['0x719a143654a0C4621F49FA77077800ef3F5C3b40']])
-def test_gauge_deposit(
-        ethereum_inquirer: EthereumInquirer,
-        ethereum_accounts: list[ChecksumEvmAddress],
-        load_global_caches: list[str],
-        globaldb: GlobalDBHandler,
-):
-    with globaldb.conn.write_ctx() as write_cursor:
-        globaldb_set_general_cache_values(
-            write_cursor=write_cursor,
-            key_parts=(CacheType.BALANCER_V3_POOLS, str(ethereum_inquirer.chain_id.value)),
-            values=['0x57c23c58B1D8C3292c15BEcF07c62C5c52457A42'],
+def test_gauge_deposit(ethereum_manager, ethereum_accounts: list[ChecksumEvmAddress]) -> None:
+    pool = string_to_evm_address('0x57c23c58B1D8C3292c15BEcF07c62C5c52457A42')
+    gauge = string_to_evm_address('0x70A1c01902DAb7a45dcA1098Ca76A8314dd8aDbA')
+    tx_hash = deserialize_evm_tx_hash('0x50ce5d69c6856fe4501b537b81cddea6327d3082a908e587775a6356a31ab6c8')  # noqa: E501
+    ethereum_manager.transactions.get_or_query_transaction_receipt(tx_hash=tx_hash)
+    with (
+        ExitStack() as stack,
+        patch(
+            'rotkehlchen.chain.evm.decoding.decoder.balancer_snapshot_addresses',
+            return_value={pool: 3, gauge: 3},
+        ),
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
+            return_value={
+                'chain_id': ethereum_manager.node_inquirer.chain_id.value,
+                'version': 3,
+                'block': 23_000_000,
+                'pools': [{
+                    'address': pool,
+                    'name': 'Balancer osETH-waWETH',
+                    'symbol': 'osETH-waWETH',
+                    'decimals': 18,
+                    'tokens': [
+                        '0x0bfc9d54Fc184518A81162F8fB99c2eACa081202',
+                        '0xf1C9acDc66974dFB6dEcB12aA385b9cD01190E38',
+                    ],
+                    'gauges': [gauge],
+                }],
+            },
+        ) as request,
+    ):
+        patch_decoder_should_update_protocol_caches(stack)
+        events = ethereum_manager.transactions_decoder.decode_and_get_transaction_hashes(
+            tx_hashes=[tx_hash],
+            ignore_cache=True,
         )
-        globaldb_set_general_cache_values(
-            write_cursor=write_cursor,
-            key_parts=(CacheType.BALANCER_V3_GAUGES, str(ethereum_inquirer.chain_id.value)),
-            values=['0x70A1c01902DAb7a45dcA1098Ca76A8314dd8aDbA'],
-        )
-    events, _ = get_decoded_events_of_transaction(
-        evm_inquirer=ethereum_inquirer,
-        tx_hash=(tx_hash := deserialize_evm_tx_hash('0x50ce5d69c6856fe4501b537b81cddea6327d3082a908e587775a6356a31ab6c8')),  # noqa: E501
-        load_global_caches=load_global_caches,
-    )
+        request.assert_called_once()
+
     assert events == [EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
