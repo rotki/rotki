@@ -10806,7 +10806,7 @@ def test_concurrent_deletion_before_cost_basis_write_issue_aborts_stale(
             self: DataIssuesManager,
             *args: Any,
             **kwargs: Any,
-    ) -> tuple[int, IssueState]:
+    ) -> tuple[int, str | IssueState]:
         nonlocal deleted
         payload = kwargs.get('payload')
         if not deleted and isinstance(payload, dict) and payload.get('event_identifier') == target_id:  # noqa: E501
@@ -10866,7 +10866,7 @@ def test_record_failure_stale_issue_flush_does_not_mask_original_exception(
             self: DataIssuesManager,
             *args: Any,
             **kwargs: Any,
-    ) -> tuple[int, IssueState]:
+    ) -> tuple[int, str | IssueState]:
         nonlocal stale_issue_writes
         try:
             return original_write(self, *args, **kwargs)

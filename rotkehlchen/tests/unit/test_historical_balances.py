@@ -5812,7 +5812,7 @@ def test_concurrent_deletion_before_write_issue_aborts_and_marks_stale(
             self: DataIssuesManager,
             *args: Any,
             **kwargs: Any,
-    ) -> tuple[int, IssueState]:
+    ) -> tuple[int, str | IssueState]:
         nonlocal deleted
         payload = kwargs.get('payload')
         if not deleted and isinstance(payload, dict) and payload.get('event_identifier') == target_id:  # noqa: E501

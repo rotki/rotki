@@ -26,7 +26,6 @@ from rotkehlchen.history.data_issues.types import (
     DataIssue,
     DataIssueFilters,
     DataIssuePayload,
-    EventIssuePayload,
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import TimestampMS
@@ -334,7 +333,7 @@ class DataIssuesManager:
         issue_severity = severity if severity is not None else ISSUE_KIND_SEVERITY[kind]
         payload_json = json.dumps(payload, separators=(',', ':'))
         created_at = ts_now()
-        event_identifier = cast('EventIssuePayload', payload).get('event_identifier')
+        event_identifier = cast('int | None', payload.get('event_identifier'))
         with self.db.user_write() as write_cursor:
             try:
                 write_cursor.execute(

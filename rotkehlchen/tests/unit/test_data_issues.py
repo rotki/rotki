@@ -27,6 +27,7 @@ from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
+    LOCATION_KRAKEN,
 )
 from rotkehlchen.types import TimestampMS
 
@@ -791,7 +792,7 @@ def test_reopen_manual_filter_disposition_and_from_ts_scoping(database: DBHandle
     uet_event_id = _add_history_event(
         database,
         group_identifier='grp-uet',
-        location='kraken',
+        location=LOCATION_KRAKEN,
         location_label='Kraken',
         ts=400_000,
     )

@@ -5259,6 +5259,8 @@ def test_upgrade_db_53_to_54(
         ]
         assert cursor.execute('PRAGMA foreign_keys').fetchone()[0] == 1
         assert cursor.execute('PRAGMA foreign_key_check').fetchall() == []
+        assert db.conn.minimized_schema is not None
+        assert db.conn.minimized_indexes is not None
         with caplog.at_level(logging.INFO):
             sanity_check_impl(
                 cursor=cursor,
@@ -6065,6 +6067,8 @@ def test_upgrade_db_53_to_54_history_events_hwm_and_data_issues(
         assert cursor.execute('PRAGMA foreign_keys').fetchone()[0] == 1
         assert cursor.execute('PRAGMA foreign_key_check').fetchall() == []
         assert cursor.execute('SELECT COUNT(*) FROM data_issues').fetchone()[0] == 0
+        assert db.conn.minimized_schema is not None
+        assert db.conn.minimized_indexes is not None
         with caplog.at_level(logging.INFO):
             sanity_check_impl(
                 cursor=cursor,

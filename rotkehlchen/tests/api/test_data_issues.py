@@ -1369,18 +1369,17 @@ def test_deleted_issue_id_is_never_reused_and_api_returns_404(
     assert new_event_id > old_event_id
     assert new_issue_id > old_issue_id
 
-    for method, endpoint, kwargs in (
-        (requests.get, 'dataissueresource', {}),
-        (requests.patch, 'dataissuedismissresource', {}),
-        (requests.patch, 'dataissueresolvemanuallyresource', {'json': {'note': 'stale'}}),
-        (requests.patch, 'dataissuereopenresource', {}),
-        (requests.post, 'dataissueretryautoremediationresource', {}),
+    for method, endpoint, json_body in (
+        (requests.get, 'dataissueresource', None),
+        (requests.patch, 'dataissuedismissresource', None),
+        (requests.patch, 'dataissueresolvemanuallyresource', {'note': 'stale'}),
+        (requests.patch, 'dataissuereopenresource', None),
+        (requests.post, 'dataissueretryautoremediationresource', None),
     ):
+        url = api_url_for(rotkehlchen_api_server, endpoint, issue_id=old_issue_id)
+        response = method(url) if json_body is None else method(url, json=json_body)
         assert_error_response(
-            response=method(
-                api_url_for(rotkehlchen_api_server, endpoint, issue_id=old_issue_id),
-                **kwargs,
-            ),
+            response=response,
             contained_in_msg=f'Data issue with id {old_issue_id} not found',
             status_code=HTTPStatus.NOT_FOUND,
         )
