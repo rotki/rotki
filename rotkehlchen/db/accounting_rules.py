@@ -659,6 +659,10 @@ def _events_to_consume(
         generic_treatments=generic_treatments,
     )
     if accounting_treatment is not None:
+        if accounting_treatment == TxAccountingTreatment.LIQUIDITY_POOL:
+            # LP legs are processed independently and have no fixed number of paired events.
+            return ids_processed
+
         if accounting_treatment == TxAccountingTreatment.SWAP:
             _, peeked_event = events_iterator.peek((None, None))
             if peeked_event is None or peeked_event.group_identifier != event.group_identifier:

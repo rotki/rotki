@@ -3417,7 +3417,7 @@ def test_latest_upgrade_correctness(user_data_dir):
         'bucket_processing_stops', 'bucket_balance_checks', 'wallet_balance_observations',
         'locations', 'location_aliases', 'integration_connections',
         'integration_connection_settings', 'remediation_plans', 'remediation_plan_audit',
-        'event_cost_basis', 'cost_basis_checkpoints', 'sqlite_sequence',
+        'event_cost_basis', 'cost_basis_checkpoints', 'sqlite_sequence', 'user_liquidity_pools',
     }
     new_views = views_after_upgrade - views_before
     assert new_views == set()
@@ -5212,6 +5212,7 @@ def test_upgrade_db_53_to_54(
         assert not table_exists(cursor=write_cursor, name='bucket_balance_checks')
         assert not table_exists(cursor=write_cursor, name='remediation_plans')
         assert not table_exists(cursor=write_cursor, name='remediation_plan_audit')
+        assert not table_exists(cursor=write_cursor, name='user_liquidity_pools')
         assert not table_exists(cursor=write_cursor, name='event_cost_basis')
         assert not table_exists(cursor=write_cursor, name='cost_basis_checkpoints')
         write_cursor.execute(  # a negative balance issue asks for the stops to be rebuilt
@@ -5285,6 +5286,7 @@ def test_upgrade_db_53_to_54(
         assert table_exists(cursor=cursor, name='wallet_balance_observations')
         assert table_exists(cursor=cursor, name='remediation_plans')
         assert table_exists(cursor=cursor, name='remediation_plan_audit')
+        assert table_exists(cursor=cursor, name='user_liquidity_pools')
         assert table_exists(cursor=cursor, name='event_cost_basis')
         assert column_exists(cursor, 'event_cost_basis', 'is_taxable')
         assert table_exists(cursor=cursor, name='cost_basis_checkpoints')

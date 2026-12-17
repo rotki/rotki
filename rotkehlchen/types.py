@@ -831,6 +831,12 @@ class EnsMapping(NamedTuple):
     last_update: Timestamp = Timestamp(0)
 
 
+class LiquidityPoolProfitCalculationMethod(SerializableEnumNameMixin):
+    VALUE = auto()  # Compare base currency values.
+    TOKEN = auto()  # Compare token quantities.
+    HYBRID = auto()  # Compare quantities when possible, otherwise use value.
+
+
 class CostBasisMethod(SerializableEnumNameMixin):
     FIFO = auto()
     LIFO = auto()
