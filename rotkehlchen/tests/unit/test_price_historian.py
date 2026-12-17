@@ -1,4 +1,5 @@
 import logging
+import threading
 from contextlib import ExitStack, contextmanager
 from http import HTTPStatus
 from pathlib import Path
@@ -2100,7 +2101,7 @@ def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
         (A_BTC, A_USD, Timestamp(base_ts + 720)),                # closer CG(700) vs CG(760)
         (Asset('btc'), Asset('usd'), Timestamp(base_ts + 500)),  # duplicate (case-insensitive)
     ]
-    orig_read_ctx = globaldb.conn.read_ctx
+    orig_read_snapshot_ctx = globaldb.conn.read_snapshot_ctx
     execute_count = 0
 
     class _CountingCursor:
@@ -2114,11 +2115,11 @@ def test_get_historical_prices_batched_tie_breaking_and_edge_cases(
             return self._inner.execute(sql, *args, **kwargs)
 
     @contextmanager
-    def _counting_read_ctx():
-        with orig_read_ctx() as cursor:
+    def _counting_read_snapshot_ctx():
+        with orig_read_snapshot_ctx() as cursor:
             yield _CountingCursor(cursor)
 
-    with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+    with patch.object(globaldb.conn, 'read_snapshot_ctx', side_effect=_counting_read_snapshot_ctx):
         res = globaldb.get_historical_prices(contiguous_queries, max_seconds_distance=200)
 
     # Exact hit at +500 uses 1 lookup (skips left), its duplicate uses 0 lookups, and the
@@ -2173,7 +2174,7 @@ def test_get_historical_prices_bounds_rows_on_dense_and_sparse_windows(
         for day in range(days)
     ]
 
-    orig_read_ctx = globaldb.conn.read_ctx
+    orig_read_snapshot_ctx = globaldb.conn.read_snapshot_ctx
     rows_fetched = 0
 
     class _CountingResult:
@@ -2198,8 +2199,8 @@ def test_get_historical_prices_bounds_rows_on_dense_and_sparse_windows(
             return _CountingResult(result)
 
     @contextmanager
-    def _counting_read_ctx():
-        with orig_read_ctx() as cursor:
+    def _counting_read_snapshot_ctx():
+        with orig_read_snapshot_ctx() as cursor:
             yield _CountingCursor(cursor)
 
     expected_prices = [
@@ -2211,7 +2212,11 @@ def test_get_historical_prices_bounds_rows_on_dense_and_sparse_windows(
         for source in (None, HistoricalPriceOracle.COINGECKO):
             # Exact hits fetch 1 row per query (skips left lookup)
             rows_fetched = 0
-            with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+            with patch.object(
+                globaldb.conn,
+                'read_snapshot_ctx',
+                side_effect=_counting_read_snapshot_ctx,
+            ):
                 exact_res = globaldb.get_historical_prices(
                     exact_daily_queries,
                     max_seconds_distance=tolerance,
@@ -2222,7 +2227,11 @@ def test_get_historical_prices_bounds_rows_on_dense_and_sparse_windows(
 
             # Non-exact hits (+20s) fetch at most 2 rows per query (right + left)
             rows_fetched = 0
-            with patch.object(globaldb.conn, 'read_ctx', side_effect=_counting_read_ctx):
+            with patch.object(
+                globaldb.conn,
+                'read_snapshot_ctx',
+                side_effect=_counting_read_snapshot_ctx,
+            ):
                 offset_res = globaldb.get_historical_prices(
                     offset_daily_queries,
                     max_seconds_distance=tolerance,
@@ -2230,3 +2239,62 @@ def test_get_historical_prices_bounds_rows_on_dense_and_sparse_windows(
                 )
             assert rows_fetched == days * 2
             assert [r.price if r else None for r in offset_res] == expected_prices
+
+
+def test_get_historical_prices_reads_both_neighbors_from_same_snapshot(
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Deleting cached prices between the right and left neighbor lookups must not
+    return a farther right-side price that was never nearest in either DB state."""
+    target_ts = Timestamp(1700000000)
+    globaldb.add_historical_prices([
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(target_ts - 10), Price(FVal(100))),  # noqa: E501
+        HistoricalPrice(A_BTC, A_USD, HistoricalPriceOracle.COINGECKO, Timestamp(target_ts + 30), Price(FVal(300))),  # noqa: E501
+    ])
+
+    orig_read_snapshot_ctx = globaldb.conn.read_snapshot_ctx
+    delete_done = threading.Event()
+    delete_errors: list[BaseException] = []
+
+    def _delete_prices() -> None:
+        try:
+            globaldb.delete_historical_prices(from_asset=A_BTC, to_asset=A_USD)
+        except BaseException as exc:
+            delete_errors.append(exc)
+        finally:
+            delete_done.set()
+
+    deleter = threading.Thread(target=_delete_prices)
+
+    class _ConcurrentDeleteCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self._selects = 0
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            result = self._inner.execute(sql, *args, **kwargs)
+            self._selects += 1
+            if self._selects == 1:
+                # Attempt a concurrent deletion between the right and left neighbor lookups.
+                deleter.start()
+                delete_done.wait(timeout=0.05)
+            return result
+
+    @contextmanager
+    def _intercepting_snapshot_ctx():
+        with orig_read_snapshot_ctx() as cursor:
+            yield _ConcurrentDeleteCursor(cursor)
+
+    with patch.object(globaldb.conn, 'read_snapshot_ctx', side_effect=_intercepting_snapshot_ctx):
+        res = globaldb.get_historical_prices(
+            [(A_BTC, A_USD, target_ts)],
+            max_seconds_distance=60,
+        )
+
+    deleter.join(timeout=5)
+    assert delete_done.is_set()
+    assert delete_errors == []
+    assert res[0] is not None
+    assert res[0].price == Price(FVal(100))
+    # Subsequent lookup observes the committed deletion
+    assert globaldb.get_historical_prices([(A_BTC, A_USD, target_ts)], max_seconds_distance=60) == [None]  # noqa: E501

@@ -1554,7 +1554,7 @@ class GlobalDBHandler:
 
         prices_results: list[HistoricalPrice | None] = []
         query_cache: dict[tuple[str, str, Timestamp], HistoricalPrice | None] = {}
-        with GlobalDBHandler().conn.read_ctx() as cursor:
+        with GlobalDBHandler().conn.read_snapshot_ctx() as cursor:
             for from_asset, to_asset, queried_timestamp in query_data:
                 from_key = price_asset_key(from_asset.identifier)
                 to_key = price_asset_key(to_asset.identifier)
