@@ -1,14 +1,19 @@
 from typing import TYPE_CHECKING
 
 import pytest
+from eth_abi import encode
 
 from rotkehlchen.assets.asset import Asset, UnderlyingToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.constants import WITHDRAW_TOPIC_V2, ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V1, CPT_BALANCER_V2
 from rotkehlchen.chain.evm.decoding.balancer.v2.constants import VAULT_ADDRESS
-from rotkehlchen.chain.evm.decoding.balancer.v2.decoder import Balancerv2CommonDecoder
+from rotkehlchen.chain.evm.decoding.balancer.v2.decoder import (
+    POOL_BALANCE_CHANGED_TOPIC,
+    Balancerv2CommonDecoder,
+)
 from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.structures import ActionItem, DecoderContext
@@ -29,16 +34,23 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_event,
+    make_ethereum_transaction,
+    make_evm_tx_hash,
+)
 from rotkehlchen.types import (
     CacheType,
     ChainID,
     EvmTransaction,
+    SupportedBlockchain,
     Timestamp,
     TimestampMS,
     TokenKind,
     deserialize_evm_tx_hash,
 )
 from rotkehlchen.user_messages import MessagesAggregator
+from rotkehlchen.utils.misc import from_wei
 
 if TYPE_CHECKING:
     from rotkehlchen.chain.arbitrum_one.node_inquirer import ArbitrumOneInquirer
@@ -731,6 +743,13 @@ def test_balancer_v2_exit_ethereum(ethereum_inquirer, ethereum_accounts):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_id': '0x848a5564158d84b8a8fb68ab5d004fae11619a5400000000000000000000066a',
+                'pool_address': '0x848a5564158d84b8A8fb68ab5D004Fae11619A54',
+                'lp_token': 'eip155:1/erc20:0x848a5564158d84b8A8fb68ab5D004Fae11619A54',
+                'operation_id': 'log:134',
+                'operation_type': 'exit',
+            }}),
             asset=Asset('eip155:1/erc20:0x848a5564158d84b8A8fb68ab5D004Fae11619A54'),
             amount=FVal(return_amt),
             location_label=user_address,
@@ -744,6 +763,7 @@ def test_balancer_v2_exit_ethereum(ethereum_inquirer, ethereum_accounts):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0xFAe103DC9cf190eD75350761e95403b7b8aFa6c0'),
             amount=FVal(withdrawn_rsweth_amt),
             location_label=user_address,
@@ -779,6 +799,13 @@ def test_balancer_v2_exit_gnosis(gnosis_inquirer, gnosis_accounts, allow_gnosis_
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_id': '0xc9f00c3a713008ddf69b768d90d4978549bfdf9400000000000000000000006d',
+                'pool_address': '0xc9F00C3a713008DDf69b768d90d4978549bFDF94',
+                'lp_token': 'eip155:100/erc20:0xc9F00C3a713008DDf69b768d90d4978549bFDF94',
+                'operation_id': 'log:19',
+                'operation_type': 'exit',
+            }}),
             asset=Asset('eip155:100/erc20:0xc9F00C3a713008DDf69b768d90d4978549bFDF94'),
             amount=FVal(return_amt),
             location_label=user_address,
@@ -792,6 +819,7 @@ def test_balancer_v2_exit_gnosis(gnosis_inquirer, gnosis_accounts, allow_gnosis_
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:100/erc20:0xaf204776c7245bF4147c2612BF6e5972Ee483701'),
             amount=FVal(withdrawn_sdai_amt),
             location_label=user_address,
@@ -827,6 +855,13 @@ def test_balancer_v2_join_gnosis(gnosis_inquirer, gnosis_accounts, allow_gnosis_
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_id': '0xc9f00c3a713008ddf69b768d90d4978549bfdf9400000000000000000000006d',
+                'pool_address': '0xc9F00C3a713008DDf69b768d90d4978549bFDF94',
+                'lp_token': 'eip155:100/erc20:0xc9F00C3a713008DDf69b768d90d4978549bFDF94',
+                'operation_id': 'log:46',
+                'operation_type': 'join',
+            }}),
             asset=Asset('eip155:100/erc20:0xaf204776c7245bF4147c2612BF6e5972Ee483701'),
             amount=FVal(deposit_sdai_amt),
             location_label=user_address,
@@ -840,6 +875,7 @@ def test_balancer_v2_join_gnosis(gnosis_inquirer, gnosis_accounts, allow_gnosis_
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:100/erc20:0xc9F00C3a713008DDf69b768d90d4978549bFDF94'),
             amount=FVal(receive_amt),
             location_label=user_address,
@@ -890,6 +926,13 @@ def test_reth_arb(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_id': '0xd0ec47c54ca5e20aaae4616c25c825c7f48d40690000000000000000000004ef',
+                'pool_address': '0xd0EC47c54cA5e20aaAe4616c25C825c7f48D4069',
+                'lp_token': 'eip155:42161/erc20:0xd0EC47c54cA5e20aaAe4616c25C825c7f48D4069',
+                'operation_id': 'log:5',
+                'operation_type': 'join',
+            }}),
             asset=Asset('eip155:42161/erc20:0xEC70Dcb4A1EFa46b8F2D97C310C9c4790ba5ffA8'),
             amount=FVal(deposit_reth_amt),
             location_label=user_address,
@@ -903,6 +946,7 @@ def test_reth_arb(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:42161/erc20:0xd0EC47c54cA5e20aaAe4616c25C825c7f48D4069'),
             amount=FVal(receive_amt),
             location_label=user_address,
@@ -970,6 +1014,13 @@ def test_balancer_v2_join_with_gauge_deposit(
             location=LOCATION_OPTIMISM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_id': '0x9da11ff60bfc5af527f58fd61679c3ac98d040d9000000000000000000000100',
+                'pool_address': '0x9Da11Ff60bfc5aF527f58fd61679c3AC98d040d9',
+                'lp_token': 'eip155:10/erc20:0x9Da11Ff60bfc5aF527f58fd61679c3AC98d040d9',
+                'operation_id': 'log:58',
+                'operation_type': 'join',
+            }}),
             asset=Asset('eip155:10/erc20:0x7F5c764cBc14f9669B88837ca1490cCa17c31607'),
             amount=FVal(deposit_usdce_amount),
             location_label=user_address,
@@ -983,6 +1034,7 @@ def test_balancer_v2_join_with_gauge_deposit(
             location=LOCATION_OPTIMISM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:10/erc20:0x94b008aA00579c1307B0EF2c499aD98a8ce58e58'),
             amount=FVal(deposit_usdt_amount),
             location_label=user_address,
@@ -996,6 +1048,7 @@ def test_balancer_v2_join_with_gauge_deposit(
             location=LOCATION_OPTIMISM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:10/erc20:0x9Da11Ff60bfc5aF527f58fd61679c3AC98d040d9'),
             amount=FVal(receive_amount),
             location_label=user_address,
@@ -1486,3 +1539,187 @@ def test_balancer_v2_swap_repeated_pair_netted_transfers(gnosis_inquirer, gnosis
             address=VAULT_ADDRESS,
         ),
     ]
+
+
+def test_balancer_v2_multiple_operations(ethereum_transaction_decoder) -> None:
+    """Equal Vault deltas and repeated BPT transfers must each be consumed only once."""
+    decoder = ethereum_transaction_decoder.decoders['Balancerv2']
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    owner = tx.from_address
+    usdc = A_USDC.resolve_to_evm_token().evm_address
+    events = [make_ethereum_event(
+        index=0, tx_ref=tx.tx_hash, location_label=owner, asset=A_DAI,
+        event_type=HistoryEventType.RECEIVE, address=VAULT_ADDRESS,
+    ), make_ethereum_event(
+        index=1, tx_ref=tx.tx_hash, location_label=owner, asset=A_USDC,
+        event_type=HistoryEventType.SPEND, address=VAULT_ADDRESS,
+    ), make_ethereum_event(
+        index=2, tx_ref=tx.tx_hash, location_label=owner, asset=A_WETH,
+        event_type=HistoryEventType.RECEIVE, address=ZERO_ADDRESS,
+    )]
+    events[1].amount = FVal(2)
+    logs: list[EvmTxReceiptLog] = []
+    groups = []
+    for is_exit in (False, True):
+        for lp in (A_BAL, A_DAI, A_BAL):
+            pool = lp.resolve_to_evm_token().evm_address
+            pool_id = bytes.fromhex(pool[2:]) + bytes(12)
+            delta = -10**6 if is_exit else 10**6
+            log = EvmTxReceiptLog(
+                log_index=len(logs) * 4 + 6,
+                address=VAULT_ADDRESS,
+                topics=[
+                    POOL_BALANCE_CHANGED_TOPIC, pool_id,
+                    bytes.fromhex(owner[2:]).rjust(32, b'\x00'),
+                ],
+                data=encode(
+                    ['address[]', 'int256[]', 'uint256[]'],
+                    [[usdc, usdc], [delta, delta], [0, 0]],
+                ),
+            )
+            logs.append(log)
+            shares = make_ethereum_event(
+                index=len(events), tx_ref=tx.tx_hash, location_label=owner, asset=lp,
+                event_type=HistoryEventType.SPEND if is_exit else HistoryEventType.RECEIVE,
+                address=ZERO_ADDRESS,
+            )
+            shares.extra_data = {'preserved': True}
+            transfers = [make_ethereum_event(
+                index=len(events) + idx, tx_ref=tx.tx_hash, location_label=owner, asset=A_USDC,
+                event_type=HistoryEventType.RECEIVE if is_exit else HistoryEventType.SPEND,
+                address=VAULT_ADDRESS,
+            ) for idx in (1, 2)]
+            events.extend([*transfers, shares] if is_exit else [shares, *transfers])
+            groups.append((shares, transfers, {
+                'pool_address': pool,
+                'pool_id': f'0x{pool_id.hex()}',
+                'lp_token': lp.identifier,
+                'operation_type': 'exit' if is_exit else 'join',
+                'operation_id': f'log:{log.log_index}',
+            }))
+
+    for log in logs:
+        previous = [
+            (event, event.sequence_index) for event in events
+            if 'lp_operation' in (event.extra_data or {})
+        ]
+        decoder.decode_vault_events(DecoderContext(
+            tx_log=log, transaction=tx, action_items=[], all_logs=logs, decoded_events=events,
+        ))
+        assert all(event.sequence_index == index for event, index in previous)
+
+    assert all(event.extra_data is None for event in events[:3])
+    for shares, transfers, operation in groups:
+        assert shares.extra_data == {'preserved': True, 'lp_operation': operation}
+        assert all(event.extra_data == {'lp_operation': operation} for event in transfers)
+        is_exit = operation['operation_type'] == 'exit'
+        ordered = [shares, *transfers] if is_exit else [*transfers, shares]
+        assert [event.sequence_index for event in ordered] == list(range(
+            ordered[0].sequence_index, ordered[0].sequence_index + 3,
+        ))
+        assert [event.event_subtype for event in ordered] == ([
+            HistoryEventSubType.RETURN_WRAPPED,
+            HistoryEventSubType.REDEEM_WRAPPED,
+            HistoryEventSubType.REDEEM_WRAPPED,
+        ] if is_exit else [
+            HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            HistoryEventSubType.RECEIVE_WRAPPED,
+        ])
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+def test_balancer_v2_multi_asset_exit_optimism(
+        database,
+        optimism_inquirer,
+        optimism_transactions,
+) -> None:
+    """The owner of the exit also spends wstETH in a transaction sent by somebody else."""
+    tx_hash = deserialize_evm_tx_hash('0x08001487081e882e98f5f01b5fc9276bd21a6a1ee89e9ced0c1d750366852a9d')  # noqa: E501
+    with database.conn.read_ctx() as cursor:
+        tx, receipt = optimism_transactions.get_or_create_transaction(
+            cursor=cursor, tx_hash=tx_hash, relevant_address=None,
+        )
+    with database.user_write() as cursor:
+        database.add_blockchain_accounts(cursor, [
+            BlockchainAccountData(SupportedBlockchain.OPTIMISM, owner := tx.from_address),
+        ])
+
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=optimism_inquirer, tx_hash=tx_hash, transactions=optimism_transactions,
+    )
+    pool = '0x5F8893506Ddc4C271837187d14A9C87964a074Dc'
+    lp_token = f'eip155:10/erc20:{pool}'
+    pool_log, = [
+        log for log in receipt.logs if log.address == VAULT_ADDRESS and
+        log.topics[0] == POOL_BALANCE_CHANGED_TOPIC and
+        log.topics[1][:20] == bytes.fromhex(pool[2:])
+    ]
+    lp_data = {'lp_operation': {
+        'pool_address': pool,
+        'pool_id': f'0x{pool_log.topics[1].hex()}',
+        'lp_token': lp_token,
+        'operation_type': 'exit',
+        'operation_id': f'log:{pool_log.log_index}',
+    }}
+    gas, burn, *payouts = events
+    assert tx.l1_fee is not None
+    assert gas == EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=0,
+        timestamp=(timestamp := TimestampMS(tx.timestamp * 1000)),
+        location=LOCATION_OPTIMISM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.FEE,
+        asset=A_ETH,
+        amount=from_wei(FVal(tx.gas_price * tx.gas_used + tx.l1_fee)),
+        location_label=owner,
+        counterparty=CPT_GAS,
+    )
+    assert burn == EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=1,
+        timestamp=timestamp,
+        location=LOCATION_OPTIMISM,
+        event_type=HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        asset=Asset(lp_token),
+        amount=FVal('0.202344056915967066'),
+        location_label=owner,
+        counterparty=CPT_BALANCER_V2,
+        notes='Return 0.202344056915967066 bpt-ethtri to a Balancer v2 pool',
+        address=ZERO_ADDRESS,
+        extra_data=lp_data,
+    )
+    assert payouts == [EvmEvent(
+        tx_ref=tx_hash,
+        sequence_index=index,
+        timestamp=timestamp,
+        location=LOCATION_OPTIMISM,
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        asset=Asset(f'eip155:10/erc20:{address}'),
+        amount=FVal(amount),
+        location_label=owner,
+        counterparty=CPT_BALANCER_V2,
+        notes=f'Receive {amount} {symbol} after removing liquidity from a Balancer v2 pool',
+        address=VAULT_ADDRESS,
+        extra_data=lp_data,
+    ) for index, (address, amount, symbol) in enumerate((
+        ('0x1F32b1c2345538c0c6f582fCB022739c4A194Ebb', '0.01661801596818251', 'wstETH'),
+        ('0x484c2D6e3cDd945a8B2DF735e079178C1036578c', '0.028407083337401437', 'sfrxETH'),
+        ('0x9Bcef72be871e61ED4fBbc7630889beE758eb81D', '0.138851419135030181', 'rETH'),
+    ), start=2)]
+
+    later_events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=optimism_inquirer,
+        tx_hash=deserialize_evm_tx_hash('0x7bd2413e98b74e5a1e528d8e01e36f546ba87041f0b4e6ecf614adaaa54f9bee'),
+        transactions=optimism_transactions,
+        relevant_address=owner,
+    )
+    spend, = [event for event in later_events if event.asset == payouts[0].asset and
+              event.event_subtype != HistoryEventSubType.APPROVE]
+    assert spend.location_label == owner
+    assert spend.event_type == HistoryEventType.SPEND
+    assert spend.amount == FVal('0.016674855626718974')
+    assert spend.amount == FVal('0.000056839658536464') + payouts[0].amount

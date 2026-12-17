@@ -23,6 +23,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
     EvmDecodingOutput,
 )
 from rotkehlchen.chain.evm.types import RemoteDataQueryStatus
+from rotkehlchen.history.events.structures.evm_event import LP_OPERATION_EXTRA_DATA_KEY
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.misc import bytes_to_address
@@ -225,6 +226,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
             transaction: EvmTransaction,  # pylint: disable=unused-argument
             decoded_events: list[EvmEvent],
             all_logs: list[EvmTxReceiptLog],  # pylint: disable=unused-argument
+            operation_id: str | None = None,
     ) -> list[EvmEvent]:
         """Order Balancer pool events for accurate accounting.
 
@@ -232,6 +234,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
         - Deposits: asset(s) deposit -> LP token receipt
         - Withdrawals: LP token return -> asset(s) receipt
         """
+        operations: dict[str, list[EvmEvent]] = {}
         related_events: list[EvmEvent] = []
         related_events_map: dict[EvmEvent, list[EvmEvent]] = {}
         # last event is only tracked in the case of exiting a pool
@@ -241,11 +244,16 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
             if event.counterparty != self.counterparty:
                 continue
 
-            # When joining a pool:
-            # - V1: first we spend the assets, then we receive the BPT token
-            # - V2: first we receive the BPT token, then we spend the assets
-            # When exiting a pool:
-            # First we return the BPT token, then we receive the assets (both V1 and V2)
+            event_operation_id = (event.extra_data or {}).get(
+                LP_OPERATION_EXTRA_DATA_KEY, {},
+            ).get('operation_id')
+            if operation_id is not None and event_operation_id != operation_id:
+                continue  # Leave earlier operations at their original sequence indexes.
+            if event_operation_id is not None:
+                operations.setdefault(event_operation_id, []).append(event)
+                continue
+
+            # Legacy events without an operation ID are paired by transfer order.
             if (
                 event.event_type == HistoryEventType.RECEIVE and
                 event.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED
@@ -298,8 +306,11 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
         if last_event is not None and last_event.event_type == HistoryEventType.SPEND:
             related_events_map[last_event] = related_events
 
-        if len(related_events_map) == 0:
-            return decoded_events  # Not a balancer related transaction
+        for legs in operations.values():
+            legs.sort(key=lambda leg: leg.event_type in (
+                HistoryEventType.RECEIVE, HistoryEventType.WITHDRAWAL,
+            ))
+            maybe_reshuffle_events(ordered_events=legs, events_list=decoded_events)
 
         for pool_token_event, token_related_events in related_events_map.items():
             if pool_token_event.event_type == HistoryEventType.RECEIVE:
