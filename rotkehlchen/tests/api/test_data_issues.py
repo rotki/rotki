@@ -1,4 +1,5 @@
 from http import HTTPStatus
+from itertools import count
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -95,9 +96,40 @@ def test_trigger_current_balance_detection(
         )
 
 
+_EVENT_COUNTER = count(1)
+
+
+def _add_history_event(
+        server: APIServer,
+        group_identifier: str | None = None,
+        location: LocationIdentifier = LOCATION_ETHEREUM,
+        location_label: str | None = '0x0000000000000000000000000000000000000001',
+        ts_start: int = 1_000_000,
+        sequence_index: int = 0,
+) -> int:
+    database = server.rest_api.rotkehlchen.data.db
+    with database.user_write() as write_cursor:
+        event_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier=group_identifier or f'api-test-event-{next(_EVENT_COUNTER)}',
+                sequence_index=sequence_index,
+                timestamp=TimestampMS(ts_start),
+                location=location,
+                location_label=location_label,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=ONE,
+            ),
+        )
+    assert event_id is not None
+    return event_id
+
+
 def _write_issue(
         server: APIServer,
-        event_identifier: int = 1,
+        event_identifier: int | None = None,
         kind: IssueKind = IssueKind.NEGATIVE_BALANCE,
         state: IssueState = IssueState.OPEN,
         location: LocationIdentifier = LOCATION_ETHEREUM,
@@ -106,6 +138,13 @@ def _write_issue(
         ts_start: int = 1_000_000,
         ts_end: int | None = None,
 ) -> int:
+    if event_identifier is None:
+        event_identifier = _add_history_event(
+            server=server,
+            location=location,
+            location_label=location_label,
+            ts_start=ts_start,
+        )
     manager = DataIssuesManager(server.rest_api.rotkehlchen.data.db)
     issue_id = manager.write_issue(
         kind,
@@ -164,14 +203,21 @@ def test_data_issues_list_detail_and_pagination(rotkehlchen_api_server: APIServe
     )
     _write_issue(
         rotkehlchen_api_server,
-        event_identifier=2,
         state=IssueState.RESOLVED,
         asset='BTC',
         ts_start=2_000_000,
     )
+    third_group_identifier = 'optimism-negative-balance-group'
+    third_event_id = _add_history_event(
+        rotkehlchen_api_server,
+        group_identifier=third_group_identifier,
+        location=LOCATION_OPTIMISM,
+        location_label='0x0000000000000000000000000000000000000002',
+        ts_start=3_000_000,
+    )
     third_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=3,
+        event_identifier=third_event_id,
         state=IssueState.UNRESOLVED,
         location=LOCATION_OPTIMISM,
         location_label='0x0000000000000000000000000000000000000002',
@@ -185,7 +231,7 @@ def test_data_issues_list_detail_and_pagination(rotkehlchen_api_server: APIServe
     assert result['entries_limit'] == -1
     assert [entry['id'] for entry in result['entries']] == [third_id, first_id]
     assert [entry['group_identifier'] for entry in result['entries']] == [
-        None,
+        third_group_identifier,
         group_identifier,
     ]
 
@@ -291,7 +337,7 @@ def test_data_issue_write_endpoints(rotkehlchen_api_server: APIServer) -> None:
         status_code=HTTPStatus.NOT_FOUND,
     )
 
-    issue_id = _write_issue(rotkehlchen_api_server, event_identifier=2)
+    issue_id = _write_issue(rotkehlchen_api_server)
     result = assert_proper_sync_response_with_result(requests.patch(
         api_url_for(
             rotkehlchen_api_server,
@@ -328,7 +374,6 @@ def test_data_issue_write_endpoints(rotkehlchen_api_server: APIServer) -> None:
 
     rebasing_issue_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=4,
         kind=IssueKind.REBASING_TOKEN,
     )
     task_manager = rotkehlchen_api_server.rest_api.rotkehlchen.task_manager
@@ -360,7 +405,6 @@ def test_data_issue_write_endpoints(rotkehlchen_api_server: APIServer) -> None:
 
     busy_issue_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=5,
         kind=IssueKind.REBASING_TOKEN,
     )
     with patch.object(
@@ -385,7 +429,6 @@ def test_data_issue_write_endpoints(rotkehlchen_api_server: APIServer) -> None:
 
     resolved_issue_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=3,
         state=IssueState.RESOLVED,
     )
     result = assert_proper_sync_response_with_result(requests.patch(api_url_for(
@@ -413,6 +456,27 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
 ) -> None:
     database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     manager = DataIssuesManager(database)
+    missing_price_event_id = _add_history_event(
+        rotkehlchen_api_server, group_identifier='grp-price', ts_start=1_700_000_000_000,
+    )
+    missing_basis_event_id = _add_history_event(
+        rotkehlchen_api_server, group_identifier='grp-basis', ts_start=1_700_001_000_000,
+    )
+    incomplete_swap_event_id = _add_history_event(
+        rotkehlchen_api_server, group_identifier='grp-swap', ts_start=1_700_002_000_000,
+    )
+    incomplete_swap_event_id_2 = _add_history_event(
+        rotkehlchen_api_server,
+        group_identifier='grp-swap',
+        sequence_index=1,
+        ts_start=1_700_002_000_000,
+    )
+    unmatched_cex_event_id = _add_history_event(
+        rotkehlchen_api_server,
+        group_identifier='grp-cex',
+        location_label='kraken',
+        ts_start=1_700_003_000_000,
+    )
 
     missing_price_id = manager.write_issue(
         IssueKind.MISSING_PRICE,
@@ -421,7 +485,7 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 11,
+            'event_identifier': missing_price_event_id,
             'group_identifier': 'grp-price',
             'to_asset': 'USD',
             'amount': '1',
@@ -437,7 +501,7 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 12,
+            'event_identifier': missing_basis_event_id,
             'group_identifier': 'grp-basis',
             'requested_amount': '2',
             'covered_amount': '0.5',
@@ -454,11 +518,11 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 13,
+            'event_identifier': incomplete_swap_event_id,
             'group_identifier': 'grp-swap',
-            'event_identifiers': [13, 14],
+            'event_identifiers': [incomplete_swap_event_id, incomplete_swap_event_id_2],
             'present_legs': [{
-                'event_identifier': 13,
+                'event_identifier': incomplete_swap_event_id,
                 'subtype': 'spend',
                 'asset': 'ETH',
                 'amount': '1',
@@ -476,7 +540,7 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 15,
+            'event_identifier': unmatched_cex_event_id,
             'group_identifier': 'grp-cex',
             'subtype': 'spend',
             'amount': '3',
@@ -485,12 +549,12 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
         ts_end=1_700_003_000_000,
     )
 
-    # Top-level event_identifier, payload-fallback group_identifier, and suggested_actions
+    # Top-level event_identifier, joined group_identifier, and suggested_actions
     listed = assert_proper_sync_response_with_result(requests.get(
         api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
     ))
     by_id = {entry['id']: entry for entry in listed['entries']}
-    assert by_id[missing_price_id]['event_identifier'] == 11
+    assert by_id[missing_price_id]['event_identifier'] == missing_price_event_id
     assert by_id[missing_price_id]['group_identifier'] == 'grp-price'
     assert [a['action'] for a in by_id[missing_price_id]['suggested_actions']] == [
         'set_manual_price', 'ignore_asset', 'ignore_action',
@@ -515,7 +579,7 @@ def test_pnl_data_issues_actions_confirm_filter_reopen_and_retry(
     cex_actions = {a['action']: a for a in by_id[unmatched_cex_id]['suggested_actions']}
     assert cex_actions['auto_match_exchange_transfer']['params'] == {}
     assert cex_actions['manual_match_event']['params'] == {
-        'asset_movement': 15,
+        'asset_movement': unmatched_cex_event_id,
         'external': False,
     }
 
@@ -626,6 +690,18 @@ def test_resolve_manually_rejects_invalid_and_mismatched_disposition_api(
     (#14.4)."""
     db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     manager = DataIssuesManager(db)
+    mcb_event_id = _add_history_event(
+        rotkehlchen_api_server, group_identifier='grp-api-mcb', ts_start=1_700_001_000_000,
+    )
+    swap_event_id = _add_history_event(
+        rotkehlchen_api_server, group_identifier='grp-api-swap', ts_start=1_700_002_000_000,
+    )
+    swap_event_id_2 = _add_history_event(
+        rotkehlchen_api_server,
+        group_identifier='grp-api-swap',
+        sequence_index=1,
+        ts_start=1_700_002_000_000,
+    )
     mcb_id = manager.write_issue(
         kind=IssueKind.MISSING_COST_BASIS,
         location=LOCATION_ETHEREUM,
@@ -633,7 +709,7 @@ def test_resolve_manually_rejects_invalid_and_mismatched_disposition_api(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 60,
+            'event_identifier': mcb_event_id,
             'group_identifier': 'grp-api-mcb',
             'requested_amount': '1',
             'covered_amount': '0',
@@ -650,11 +726,11 @@ def test_resolve_manually_rejects_invalid_and_mismatched_disposition_api(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 61,
+            'event_identifier': swap_event_id,
             'group_identifier': 'grp-api-swap',
-            'event_identifiers': [61, 62],
+            'event_identifiers': [swap_event_id, swap_event_id_2],
             'present_legs': [{
-                'event_identifier': 61,
+                'event_identifier': swap_event_id,
                 'subtype': 'spend',
                 'asset': 'ETH',
                 'amount': '1',
@@ -730,7 +806,6 @@ def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
     # Strictly before 2025
     before_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=10,
         asset='BTC',
         ts_start=(jan_1_2025 - 200) * 1000,
         ts_end=(jan_1_2025 - 100) * 1000,
@@ -738,7 +813,6 @@ def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
     # Spans into 2025 (ts_start in 2024, ts_end in 2025) -> overlaps
     spanning_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=11,
         asset='DAI',
         ts_start=(jan_1_2025 - 100) * 1000,
         ts_end=(jan_1_2025 + 100) * 1000,
@@ -746,7 +820,6 @@ def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
     # Fully inside 2025
     inside_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=12,
         asset='ETH',
         ts_start=(jan_1_2025 + 86_400) * 1000,
         ts_end=(jan_1_2025 + 86_400) * 1000,
@@ -754,7 +827,6 @@ def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
     # Final millisecond of 2025 (2025-12-31T23:59:59.999Z) -> included
     final_ms_id = _write_issue(
         rotkehlchen_api_server,
-        event_identifier=13,
         asset='LINK',
         ts_start=dec_31_2025 * 1000 + 999,
         ts_end=dec_31_2025 * 1000 + 999,
@@ -762,7 +834,6 @@ def test_data_issues_timestamp_range_filters_ms_storage_with_seconds(
     # First millisecond of 2026 (2026-01-01T00:00:00.000Z) -> excluded
     _write_issue(
         rotkehlchen_api_server,
-        event_identifier=14,
         asset='USDC',
         ts_start=(dec_31_2025 + 1) * 1000,
         ts_end=(dec_31_2025 + 1) * 1000,
@@ -1265,3 +1336,62 @@ def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServ
             contained_in_msg=expected_msg,
             status_code=HTTPStatus.BAD_REQUEST,
         )
+
+
+def test_deleted_issue_id_is_never_reused_and_api_returns_404(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """After deleting an event cascades its issue away, a new issue gets a strictly greater ID
+    and API requests targeting the old issue ID return 404 without mutating the new issue."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    events_db = DBHistoryEvents(database)
+
+    old_event_id = _add_history_event(rotkehlchen_api_server, group_identifier='old-event-grp')
+    old_issue_id = _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=old_event_id,
+        asset='ETH',
+    )
+
+    with database.user_write() as write_cursor:
+        assert events_db.delete_events_and_track(
+            write_cursor=write_cursor,
+            where_clause='WHERE identifier = ?',
+            where_bindings=(old_event_id,),
+        ) == 1
+
+    new_event_id = _add_history_event(rotkehlchen_api_server, group_identifier='new-event-grp')
+    new_issue_id = _write_issue(
+        rotkehlchen_api_server,
+        event_identifier=new_event_id,
+        asset='DAI',
+    )
+    assert new_event_id > old_event_id
+    assert new_issue_id > old_issue_id
+
+    for method, endpoint, kwargs in (
+        (requests.get, 'dataissueresource', {}),
+        (requests.patch, 'dataissuedismissresource', {}),
+        (requests.patch, 'dataissueresolvemanuallyresource', {'json': {'note': 'stale'}}),
+        (requests.patch, 'dataissuereopenresource', {}),
+        (requests.post, 'dataissueretryautoremediationresource', {}),
+    ):
+        assert_error_response(
+            response=method(
+                api_url_for(rotkehlchen_api_server, endpoint, issue_id=old_issue_id),
+                **kwargs,
+            ),
+            contained_in_msg=f'Data issue with id {old_issue_id} not found',
+            status_code=HTTPStatus.NOT_FOUND,
+        )
+
+    fetched_new = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissueresource', issue_id=new_issue_id),
+    ))
+    assert fetched_new['id'] == new_issue_id
+    assert fetched_new['event_identifier'] == new_event_id
+    assert fetched_new['group_identifier'] == 'new-event-grp'
+    assert fetched_new['asset'] == 'DAI'
+    assert fetched_new['state'] == 'open'
+    assert 'resolution' not in fetched_new['payload']
+    assert fetched_new['auto_remediation_attempts'] == []

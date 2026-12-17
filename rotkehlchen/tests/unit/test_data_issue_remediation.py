@@ -31,6 +31,12 @@ from rotkehlchen.history.data_issues.remediation.base import (
     RemediationOutcome,
     RemediationWorkerStuckError,
 )
+from rotkehlchen.history.data_issues.remediation.plans import (
+    PlanKind,
+    apply_plan,
+    preview_redecode,
+    verify_plan,
+)
 from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -45,6 +51,7 @@ from rotkehlchen.tasks.data_issues import (
     retry_unmatched_exchange_transfer_issue,
     run_data_issue_remediation,
 )
+from rotkehlchen.tasks.historical_balances import process_historical_balances
 from rotkehlchen.tests.fixtures.messages import MockedWsMessage, MockRotkiNotifier
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
@@ -1268,3 +1275,125 @@ def test_preview_transaction_uses_chain_specific_dbtx(
     assert passed_tx.l1_fee == 1_000_000_000_000
     assert len(events) > 0
     assert any(event.event_subtype == HistoryEventSubType.FEE for event in events)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
+@pytest.mark.parametrize(('decoded_spend', 'extra_later_spend', 'expected_verdict'), [
+    (5, None, 'repaired'),
+    (11, None, 'not_repaired'),
+    (6, 5, 'new_problems_revealed'),
+])
+def test_redecode_plan_verify_marks_cascaded_baseline_deleted_without_id_collision(
+        database: DBHandler,
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        decoded_spend: int,
+        extra_later_spend: int | None,
+        expected_verdict: str,
+) -> None:
+    """Applying PlanKind.REDECODE deletes old customized events (cascading baseline issues away)
+    and monotonic data_issues.id ensures replacement or newly revealed issues never collide with
+    the deleted baseline issue IDs in verify_plan()."""
+    receive_tx_hash, spend_tx_hash = make_evm_tx_hash(), make_evm_tx_hash()
+    spend_transaction = EvmTransaction(
+        tx_hash=spend_tx_hash,
+        chain_id=ChainID.ETHEREUM,
+        timestamp=Timestamp(2),
+        block_number=1,
+        from_address=TEST_ADDR1,
+        to_address=TEST_ADDR2,
+        value=decoded_spend * 10**18,
+        gas=21_000,
+        gas_price=0,
+        gas_used=0,
+        input_data=b'',
+        nonce=0,
+    )
+    receipt_data = {
+        'transactionHash': str(spend_tx_hash),
+        'type': '0x0',
+        'status': 1,
+        'contractAddress': None,
+        'logs': [],
+    }
+    dbevents, dbtx = DBHistoryEvents(database), DBEvmTx(database)
+    with database.user_write() as write_cursor:
+        dbtx.add_transactions(
+            write_cursor=write_cursor,
+            evm_transactions=[spend_transaction],
+            relevant_address=TEST_ADDR1,
+        )
+        dbtx.add_or_ignore_receipt_data(write_cursor, ChainID.ETHEREUM, receipt_data)
+        dbevents.add_history_event(
+            write_cursor=write_cursor,
+            event=_make_event(
+                tx_hash=receive_tx_hash,
+                amount='10',
+                timestamp=1_000,
+                event_type=HistoryEventType.RECEIVE,
+            ),
+        )
+        saved_spend = _make_event(tx_hash=spend_tx_hash, amount='12', timestamp=2_000)
+        old_spend_event_id = dbevents.add_history_event(
+            write_cursor=write_cursor,
+            event=saved_spend,
+            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.CUSTOMIZED},
+        )
+        if extra_later_spend is not None:
+            dbevents.add_history_event(
+                write_cursor=write_cursor,
+                event=_make_event(
+                    tx_hash=make_evm_tx_hash(),
+                    amount=str(extra_later_spend),
+                    timestamp=3_000,
+                ),
+            )
+    assert old_spend_event_id is not None
+
+    process_historical_balances(database, database.msg_aggregator)
+    manager = DataIssuesManager(database)
+    baseline_issues = manager.list_issues(DataIssueFilters(kind=IssueKind.NEGATIVE_BALANCE))
+    assert len(baseline_issues) == 1
+    baseline_issue_id = baseline_issues[0].id
+    assert baseline_issues[0].event_identifier == old_spend_event_id
+
+    chains_aggregator = MagicMock()
+    chains_aggregator.get_evm_manager.return_value.transactions_decoder = (
+        ethereum_transaction_decoder
+    )
+    plan = preview_redecode(
+        database=database,
+        chains_aggregator=chains_aggregator,
+        group_identifiers=[saved_spend.group_identifier],
+        replace_customized=True,
+    )
+    assert plan['kind'] == PlanKind.REDECODE
+    assert plan['plan']['baseline']['open_issue_ids'] == [baseline_issue_id]
+
+    apply_plan(
+        database=database,
+        chains_aggregator=chains_aggregator,
+        plan_id=plan['plan_id'],
+        approval_method='mcp_elicitation',
+        approved_at=ts_now(),
+    )
+    verified = verify_plan(database=database, plan_id=plan['plan_id'])
+    verification = verified['verification']
+    assert verification['verdict'] == expected_verdict
+    assert verification['baseline_issues'] == [
+        {'issue_id': baseline_issue_id, 'state': 'deleted'},
+    ]
+
+    remaining_issues = manager.list_issues(DataIssueFilters(kind=IssueKind.NEGATIVE_BALANCE))
+    if expected_verdict == 'repaired':
+        assert remaining_issues == []
+        assert verification['new_open_issue_ids'] == []
+    else:
+        assert len(remaining_issues) == 1
+        replacement_issue = remaining_issues[0]
+        assert replacement_issue.id > baseline_issue_id
+        assert replacement_issue.event_identifier is not None
+        assert replacement_issue.event_identifier > old_spend_event_id
+        if expected_verdict == 'not_repaired':
+            assert verification['new_open_issue_ids'] == []
+        else:
+            assert verification['new_open_issue_ids'] == [replacement_issue.id]
