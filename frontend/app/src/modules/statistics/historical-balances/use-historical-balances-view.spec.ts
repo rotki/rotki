@@ -92,6 +92,23 @@ describe('useHistoricalBalancesView', () => {
     expect(get(view.summary).total.toString()).toBe('35');
   });
 
+  it('should return no rows for an unmatched search and restore them when cleared', async () => {
+    const view = create();
+    const original = get(view.rows);
+
+    set(view.modelSearch, 'nonexistent');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(get(view.filtered)).toBe(true);
+    expect(get(view.rows)).toEqual([]);
+    expect(get(view.summary).total.isZero()).toBe(true);
+
+    set(view.modelSearch, '');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(get(view.filtered)).toBe(false);
+    expect(get(view.rows)).toEqual(original);
+    expect(get(view.summary).total.toString()).toBe('40');
+  });
+
   it('should keep the total the same in either mode', async () => {
     const view = create();
     const total = get(view.summary).total.toString();

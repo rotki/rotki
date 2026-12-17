@@ -95,6 +95,24 @@ describe('useHistoricalBalancesExport', () => {
     expect(get(create().blockedReason)).toBe('historical_balances.export.blocked.pending');
   });
 
+  it('should prioritize loading, then processing, then outstanding prices before allowing export', () => {
+    const { blockedReason } = create();
+    set(loading, true);
+    set(processingRequired, true);
+    set(rows, []);
+    expect(get(blockedReason)).toBe('historical_balances.export.blocked.loading');
+
+    set(loading, false);
+    expect(get(blockedReason)).toBe('historical_balances.export.blocked.processing');
+    set(rows, [ETH]);
+    set(summary, { ...get(summary), pendingCount: 1 });
+    expect(get(blockedReason)).toBe('historical_balances.export.blocked.processing');
+    set(processingRequired, false);
+    expect(get(blockedReason)).toBe('historical_balances.export.blocked.pending');
+    set(summary, { ...get(summary), pendingCount: 0 });
+    expect(get(blockedReason)).toBeUndefined();
+  });
+
   it('should download the day as CSV in the user\'s delimiter, named after the day and any filter', () => {
     set(locations, ['ethereum', 'optimism']);
     create().exportCsv();

@@ -5028,6 +5028,7 @@
       "run_failed": "History processing failed: {message}",
       "run_failed_generic": "History processing failed. Try processing again.",
       "running_message": "History events are being processed. Balances for this day will appear here once processing finishes.",
+      "syncing": "Waiting for history to finish syncing and processing.",
       "waiting_message": "Your history events have not been processed yet, so balances for this day cannot be shown yet.",
       "waiting_title": "Waiting for history processing"
     },

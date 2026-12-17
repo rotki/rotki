@@ -44,6 +44,27 @@ describe('composables/api/balances/historical-balances', () => {
       ]);
     });
 
+    it('should preserve processing required when an unprocessed day omits entries', async () => {
+      server.use(
+        http.post(`${backendUrl}/api/1/balances/historical`, () =>
+          HttpResponse.json({ message: '', result: { processing_required: true } })),
+      );
+
+      const { fetchHistoricalBalances } = await getApi();
+
+      await expect(fetchHistoricalBalances(100)).resolves.toEqual({ entries: [], processingRequired: true });
+    });
+
+    it('should preserve a stale day even when all events already have metrics', async () => {
+      server.use(
+        http.post(`${backendUrl}/api/1/balances/historical`, () =>
+          HttpResponse.json({ message: '', result: { processing_required: false, stale: true } })),
+      );
+
+      const { fetchHistoricalBalances } = await getApi();
+      await expect(fetchHistoricalBalances(100)).resolves.toEqual({ entries: [], processingRequired: false, stale: true });
+    });
+
     it('should read a 404 as a date with no holdings', async () => {
       server.use(
         http.post(`${backendUrl}/api/1/balances/historical`, () =>

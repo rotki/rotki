@@ -16,15 +16,19 @@ const {
   empty,
   error,
   exportCsv,
+  exportProcessingRequired,
   filtered,
   groups,
   loadedAt,
   loading,
+  needsProcessing,
   processingRequired,
   provisional,
   refresh,
   restamp,
   rows,
+  running,
+  syncing,
   timestamp,
   triggerProcessing,
   valuedAt,
@@ -35,28 +39,38 @@ const {
   const { get: unwrap } = await import('@vueuse/shared');
   const valuedAt: { current?: MaybeRefOrGetter<number> } = {};
   const valuedIsToday: { current?: MaybeRefOrGetter<boolean> } = {};
+  const exportProcessingRequired: { current?: MaybeRefOrGetter<boolean> } = {};
   const errorRef = ref<string>();
   const groupsRef = ref<unknown[]>([]);
   const processingRequiredRef = ref<boolean>(false);
+  const runningRef = ref<boolean>(false);
+  const syncingRef = ref<boolean>(false);
+  const needsProcessingRef = computed<boolean>(() =>
+    unwrap(processingRequiredRef) || unwrap(syncingRef) || unwrap(runningRef),
+  );
   return {
     blockedReason: ref<string>(),
     empty: ref<boolean>(false),
     error: errorRef,
     exportCsv: vi.fn<() => void>(),
+    exportProcessingRequired,
     filtered: ref<boolean>(false),
     groups: groupsRef,
     loadedAt: ref<number>(),
     loading: ref<boolean>(false),
+    needsProcessing: needsProcessingRef,
     processingRequired: processingRequiredRef,
-    provisional: computed<boolean>(() => !unwrap(errorRef) && unwrap(processingRequiredRef) && unwrap(groupsRef).length > 0),
+    provisional: computed<boolean>(() => !unwrap(errorRef) && unwrap(needsProcessingRef) && unwrap(groupsRef).length > 0),
     refresh: vi.fn<() => Promise<void>>(),
     restamp: vi.fn<() => boolean>(),
     rows: ref<unknown[]>([]),
+    running: runningRef,
+    syncing: syncingRef,
     timestamp: ref<number>(1735689599),
     triggerProcessing: vi.fn<() => Promise<boolean>>(),
     valuedAt,
     valuedIsToday,
-    waitingForProcessing: computed<boolean>(() => !unwrap(errorRef) && unwrap(processingRequiredRef) && unwrap(groupsRef).length === 0),
+    waitingForProcessing: computed<boolean>(() => !unwrap(errorRef) && unwrap(needsProcessingRef) && unwrap(groupsRef).length === 0),
   };
 });
 
@@ -71,9 +85,12 @@ vi.mock('@/modules/statistics/historical-balances/use-historical-balances-at', (
     groups,
     loadedAt,
     loading,
+    needsProcessing,
     processingRequired,
     provisional,
     refresh,
+    running,
+    syncing,
     waitingForProcessing,
   }),
 }));
@@ -110,7 +127,10 @@ vi.mock('@/modules/statistics/historical-balances/use-historical-balances-view',
   };
 });
 vi.mock('@/modules/statistics/historical-balances/use-historical-balances-export', () => ({
-  useHistoricalBalancesExport: (): Record<string, unknown> => ({ blockedReason, exportCsv }),
+  useHistoricalBalancesExport: (source: { processingRequired: MaybeRefOrGetter<boolean> }): Record<string, unknown> => {
+    exportProcessingRequired.current = source.processingRequired;
+    return { blockedReason, exportCsv };
+  },
 }));
 vi.mock('@/modules/history/balances/use-historical-balances', () => ({
   useHistoricalBalances: (): { triggerHistoricalBalancesProcessing: typeof triggerProcessing } => ({
@@ -149,6 +169,8 @@ describe('historical balances view', () => {
     set(loading, false);
     set(processingRequired, false);
     set(rows, [{ amount: bigNumberify('1'), asset: 'ETH' }]);
+    set(running, false);
+    set(syncing, false);
     set(timestamp, 1735689599);
     refresh.mockReset().mockResolvedValue();
     restamp.mockReset().mockReturnValue(false);
@@ -491,5 +513,20 @@ describe('historical balances view', () => {
     expect(wrapper.find('[data-testid=historical-balances-total]').exists()).toBe(false);
     expect(wrapper.findComponent(HistoricalBalancesWaitingState).exists()).toBe(false);
     expect(wrapper.findComponent({ name: 'HistoricalBalancesTable' }).exists()).toBe(false);
+  });
+
+  it('should show syncing waiting state and block export while history sync is active', async () => {
+    set(groups, []);
+    set(rows, []);
+    set(syncing, true);
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    const waiting = wrapper.getComponent(HistoricalBalancesWaitingState);
+    expect(waiting.props('syncing')).toBe(true);
+    expect(waiting.props('processing')).toBe(false);
+    expect(wrapper.get('[data-testid=historical-balances-waiting]').text()).toContain('historical_balances.processing.syncing');
+    expect(wrapper.findComponent(HistoricalBalancesTable).exists()).toBe(false);
+    expect(toValue(exportProcessingRequired.current)).toBe(true);
   });
 });

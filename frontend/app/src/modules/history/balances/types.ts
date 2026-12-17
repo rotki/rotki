@@ -42,6 +42,7 @@ export type HistoricalBalanceEntry = z.infer<typeof HistoricalBalanceEntry>;
 
 export const HistoricalBalancesResponse = z.object({
   processingRequired: z.boolean(),
+  stale: z.boolean().optional(),
   entries: z.array(HistoricalBalanceEntry).optional().default([]),
 });
 
