@@ -106,6 +106,10 @@ For a polish or UI review pass, follow `.agents/skills/rotki-ui-polish/SKILL.md`
   Without `--instance` it uses the shared default data dir, which holds real profiles. Tear down
   with `pnpm run dev:web --clean <name> --yes`. Dev startup runs `uv sync --locked`, which drops the
   `lint` group; restore it with `uv sync --python 3.14t --group lint`.
+- Develop builds write one log per session, named `<YYYYMMDD_HHMMSS>_<name>.log`. `dev:web` puts them
+  in `frontend/logs/`: `rotkehlchen.log`, `colibri.log`, and `rotki_web.log` for the renderer and
+  starling. `pnpm dev` uses `develop_logs` next to a release's `logs` folder, with `rotki_electron.log`
+  in place of `rotki_web.log`; a non-empty `VITE_DEV_LOGS` sends those to `frontend/logs/` too.
 - After creating a test user, log in through the app, not only on the backend port, or Colibri has
   no user DB and asset lookups fail. Accounting-update features need `ROTKI_ACCOUNTING_UPDATE=True`
   in the environment: it gates the backend endpoints, the Vite flag, and the backend tests
