@@ -493,4 +493,32 @@ describe('useBucketReconciliation', () => {
     expect(store.accountState(reconciliationAccountKey('ethereum', '0x1'))).toBeUndefined();
     expect(store.accountState(reconciliationAccountKey('ethereum', '0x2'))).toBeDefined();
   });
+
+  const evictionCases: { label: string; nextStatuses?: BucketStatus[] }[] = [
+    { label: 'different view', nextStatuses: ['mismatch', 'blocked'] },
+    { label: 'same view', nextStatuses: undefined },
+  ];
+
+  it.each(evictionCases)('should invalidate in-flight requests for evicted accounts ($label)', async ({ nextStatuses }) => {
+    const store = useBucketReconciliationStore();
+    const first = account({ locationLabel: '0x1' });
+    const pending = deferred<ReconciliationAccount | undefined>();
+    store.setSummary(response({ accounts: [first] }));
+    fetchAccount.mockReturnValueOnce(pending.promise);
+
+    const { ensureAccount, reloadAccounts } = useBucketReconciliation();
+    const initial = ensureAccount(first);
+    await reloadAccounts(nextStatuses, undefined, []);
+
+    expect(store.accountState(reconciliationAccountKey('ethereum', '0x1'))).toBeUndefined();
+
+    pending.resolve(account({
+      buckets: [bucket('STALE')],
+      locationLabel: '0x1',
+      pagination: { limit: 50, offset: 0, total: 1 },
+    }));
+    await initial;
+
+    expect(store.accountState(reconciliationAccountKey('ethereum', '0x1'))).toBeUndefined();
+  });
 });

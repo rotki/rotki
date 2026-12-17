@@ -15,6 +15,7 @@ import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/
 import { useDataIssuesAutoReload } from '@/modules/history/data-issues/use-data-issues-auto-reload';
 import ReconciliationView from '@/modules/history/reconciliation/ReconciliationView.vue';
 import { useBucketReconciliationStore } from '@/modules/history/reconciliation/use-bucket-reconciliation-store';
+import { reconciliationAccountKey } from '@/modules/history/reconciliation/use-reconciliation-rows';
 import { createRuiPlugin } from '@/plugins/rui';
 
 const { detectMock, fetchAccount, fetchSummary } = vi.hoisted(() => ({
@@ -589,5 +590,43 @@ describe('reconciliationView', () => {
     expect(toggles).toHaveLength(3);
     for (const toggle of toggles)
       expect(toggle.attributes('disabled')).toBeUndefined();
+  });
+
+  it('should evict loaded details for zero-bucket accounts instead of refetching them on refresh', async () => {
+    const mismatchAcc = account({
+      counts: counts({ mismatch: 1 }),
+      locationLabel: '0x0000000000000000000000000000000000000001',
+    });
+    const drainedAcc = account({
+      counts: counts(),
+      locationLabel: '0x0000000000000000000000000000000000000001',
+    });
+    const initialReport = report(false, {
+      accounts: [mismatchAcc],
+      bucketsTotal: 1,
+      totals: counts({ mismatch: 1 }),
+    });
+    const drainedReport = report(false, {
+      accounts: [drainedAcc],
+      bucketsTotal: 0,
+      totals: counts(),
+    });
+    fetchSummary.mockResolvedValueOnce(initialReport).mockResolvedValueOnce(drainedReport);
+    fetchAccount.mockResolvedValue({ ...mismatchAcc, buckets: [], pagination: { limit: 50, offset: 0, total: 0 } });
+
+    const wrapper = mountView();
+    await flushPromises();
+    wrapper.getComponent({ name: 'ReconciliationTable' }).vm.$emit('expand', mismatchAcc);
+    await flushPromises();
+    expect(useBucketReconciliationStore().accountState(reconciliationAccountKey('ethereum', mismatchAcc.locationLabel))).toBeDefined();
+
+    fetchAccount.mockClear();
+    const reload = vi.mocked(useDataIssuesAutoReload).mock.calls[0]?.[0];
+    expect(reload).toBeDefined();
+    await reload?.();
+    await flushPromises();
+
+    expect(fetchAccount).not.toHaveBeenCalled();
+    expect(useBucketReconciliationStore().accountState(reconciliationAccountKey('ethereum', mismatchAcc.locationLabel))).toBeUndefined();
   });
 });

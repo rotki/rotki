@@ -130,11 +130,9 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     get(queriedView) ?? (get(hasActiveFilters) ? 'all' : get(defaultView) ?? 'attention'));
   const statuses = computed<BucketStatus[] | undefined>(() => statusFilterFor(get(view)));
 
-  const scopedAccounts = computed<ReconciliationAccount[]>(() =>
-    get(assetFilter) ? (get(filteredSummary)?.accounts ?? []) : get(accounts));
-
   const visible = computed<ReconciliationAccount[]>(() => {
-    const base = visibleAccounts(get(scopedAccounts), get(view));
+    const scopedAccounts = get(assetFilter) ? (get(filteredSummary)?.accounts ?? []) : get(accounts);
+    const base = visibleAccounts(scopedAccounts, get(view));
     const needle = get(accountFilter).toLowerCase();
     return needle
       ? base.filter(account => matchesAccountQuery(account, needle, getLocationData(account.location)?.name))
@@ -204,7 +202,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     const [, filteredOk] = await Promise.all([reconciliation.refreshSummary(), refreshFilteredSummary()]);
     if (get(assetFilter) && !filteredOk)
       return;
-    await reconciliation.reloadAccounts(get(statuses), get(assetFilter) || undefined, get(scopedAccounts));
+    await reconciliation.reloadAccounts(get(statuses), get(assetFilter) || undefined, get(visible));
   }
 
   async function retryFiltered(): Promise<void> {
@@ -212,7 +210,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
     const applied = await refreshFilteredSummary();
     if (!applied || get(assetFilter) !== asset)
       return;
-    await reconciliation.reloadAccounts(get(statuses), asset || undefined, get(scopedAccounts));
+    await reconciliation.reloadAccounts(get(statuses), asset || undefined, get(visible));
   }
 
   function retryFilter(): void {
@@ -326,7 +324,7 @@ export function useReconciliationView(): UseReconciliationViewReturn {
    *
    * @remarks
    * Watching both together prevents a simultaneous `?asset=` + default-view flip from reloading
-   * against an empty `scopedAccounts` before `refreshFilteredSummary` settles or firing twice.
+   * against an empty account list before `refreshFilteredSummary` settles or firing twice.
    */
   watch([assetFilter, view], ([nextAsset, nextView], [prevAsset]) => {
     if (nextAsset !== prevAsset) {
@@ -334,12 +332,12 @@ export function useReconciliationView(): UseReconciliationViewReturn {
         const applied = await refreshFilteredSummary();
         if (!applied || get(assetFilter) !== nextAsset || get(view) !== nextView)
           return;
-        await reconciliation.reloadAccounts(get(statuses), nextAsset || undefined, get(scopedAccounts));
+        await reconciliation.reloadAccounts(get(statuses), nextAsset || undefined, get(visible));
       })());
       return;
     }
 
-    startPromise(reconciliation.reloadAccounts(get(statuses), nextAsset || undefined, get(scopedAccounts)));
+    startPromise(reconciliation.reloadAccounts(get(statuses), nextAsset || undefined, get(visible)));
   });
 
   useDataIssuesAutoReload(refresh);
