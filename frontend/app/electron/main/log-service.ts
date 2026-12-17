@@ -8,11 +8,10 @@ import { LogManager } from '@electron/main/log-manager';
 import { type LogRotationConfig, RotationTiming } from '@electron/main/log-rotation-config';
 import { logLayout } from '@shared/develop-build';
 import { LogLevel } from '@shared/log-level';
-import { pruneSessionLogs } from '@shared/session-log-name';
+import { COLIBRI_LOG_FILENAME, pruneSessionLogs } from '@shared/session-log-name';
 
 const ELECTRON_LOG_FILENAME = 'rotki_electron.log';
 const CORE_LOG_FILENAME = 'rotkehlchen.log';
-const COLIBRI_LOG_FILENAME = 'colibri.log';
 const LOG_DIR = 'logs';
 
 // Console only: the log file stays plain so it remains greppable. NO_COLOR is honoured.
@@ -97,8 +96,10 @@ export class LogService {
     this.defaultLogDirectory = app.getPath('logs');
     this.logManager = new LogManager(this.logDirectory, this.electronLogFile, this.rotationConfig);
     this.updateLogDirectory();
-    if (develop)
+    if (develop) {
       pruneSessionLogs(this.logDirectory, ELECTRON_LOG_FILENAME);
+      pruneSessionLogs(this.logDirectory, COLIBRI_LOG_FILENAME);
+    }
     this.logManager.initializeRotationTimer();
   }
 

@@ -1,5 +1,6 @@
-use crate::logging::RotkiLogLevel;
+use crate::logging::{session_logfile_path, RotkiLogLevel};
 
+use chrono::Local;
 use clap::{Arg, ArgAction, Command};
 use std::path::PathBuf;
 
@@ -92,7 +93,7 @@ pub fn parse_args() -> Args {
                 .value_parser(clap::value_parser!(PathBuf))
                 .default_value(PathBuf::from("colibri.log").into_os_string())
                 .value_hint(clap::ValueHint::DirPath)
-                .help("Sets the path for the colibri logfile"),
+                .help("Sets the path for the colibri logfile. A develop build prefixes the file name with its start time"),
         )
         .arg(
             Arg::new("log-to-stdout")
@@ -153,12 +154,19 @@ pub fn parse_args() -> Args {
         )
         .get_matches();
 
+    let given_logfile_path = matches.get_one::<PathBuf>("logfile-path").unwrap();
+    let logfile_path = if is_production {
+        given_logfile_path.clone()
+    } else {
+        session_logfile_path(given_logfile_path, &Local::now().naive_local())
+    };
+
     Args {
         data_directory: matches
             .get_one::<PathBuf>("data-directory")
             .unwrap()
             .clone(),
-        logfile_path: matches.get_one::<PathBuf>("logfile-path").unwrap().clone(),
+        logfile_path,
         port: *matches.get_one::<u16>("port").unwrap(),
         log_to_stdout: *matches.get_one::<bool>("log-to-stdout").unwrap(),
         max_logfiles_num: *matches.get_one::<usize>("max-logfiles-num").unwrap(),
