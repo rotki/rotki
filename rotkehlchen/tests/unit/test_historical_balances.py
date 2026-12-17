@@ -89,6 +89,7 @@ from rotkehlchen.tasks.historical_balances import (
     BucketEffectRule,
     _flush_metrics_batch,
     _get_rebasing_reconciliation_points,
+    _maybe_add_profit_event,
     process_historical_balances,
     retry_rebasing_token_issue,
 )
@@ -6046,3 +6047,47 @@ def test_retry_rebasing_issue_cascaded_deletion_does_not_mask_outcome(
         assert _get_stale_cache_values(database)[0] == 0
     finally:
         GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=False)
+
+
+@pytest.mark.parametrize('method', ['value', 'token', 'hybrid'])
+@pytest.mark.parametrize(('event_type', 'subtype'), [
+    (HistoryEventType.RECEIVE, HistoryEventSubType.REWARD),
+    (HistoryEventType.LOSS, HistoryEventSubType.LIQUIDITY_PROVISION_LOSS),
+])
+def test_lp_profit_has_no_balance_effect(
+        method: str,
+        event_type: HistoryEventType,
+        subtype: HistoryEventSubType,
+) -> None:
+    event = _make_balance_event(1000)
+    event.event_type, event.event_subtype = event_type, subtype
+    event.asset = A_EUR if method == 'value' else A_ETH
+    assert len(Bucket.from_event(event)) == 1
+    event.extra_data = {'lp_profit': {'method': method}}
+    assert Bucket.effects_with_rule(event) == (BucketEffectRule.NONE, [])
+    assert Bucket.from_event(event) == []
+
+
+@pytest.mark.parametrize('key', ['lp_operation', 'lp_profit'])
+def test_lp_events_cannot_generate_legacy_profit(database: DBHandler, key: str) -> None:
+    event = _make_balance_event(1000)
+    event.event_type = HistoryEventType.WITHDRAWAL
+    event.event_subtype = HistoryEventSubType.WITHDRAW_FROM_PROTOCOL
+    event.counterparty = CPT_CURVE
+    directions = Bucket.from_event(event)
+    assert any(
+        bucket.protocol == CPT_CURVE and direction == EventDirection.OUT
+        for bucket, direction in directions
+    )
+    event.extra_data = {key: {}}
+    with patch.object(database, 'user_write') as write:
+        assert _maybe_add_profit_event(
+            database=database,
+            event=event,
+            bucket_balances={},
+            rebasing_assets=frozenset(),
+            negative_balance_dust_threshold=ZERO,
+            bucket_directions=directions,
+            expected_modification_ts=None,
+        ) is None
+        write.assert_not_called()
