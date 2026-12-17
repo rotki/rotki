@@ -468,13 +468,9 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         """Called whenever the cache is updated. Can be overwritten by subclasses to trigger a
         logic whenever the cache is updated."""
 
-    def reload_data(self) -> Mapping[ChecksumEvmAddress, tuple[Any, ...]] | None:
-        """Make sure cache_data is recently queried from the remote source,
-        saved in the DB and loaded to the decoder's memory.
-
-        If a query happens and any new mappings are generated they are returned,
-        otherwise `None` is returned.
-        """
+    def ensure_cache_is_fresh(self) -> None:
+        """Query the remote source and save its data if the cache is stale. Decoders
+        whose remote source is gone can override this to only use what is cached."""
         self.evm_inquirer.ensure_cache_data_is_updated(
             cache_type=self.cache_type_to_check_for_freshness,
             query_method=self.query_data_method,
@@ -482,6 +478,14 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
             cache_key_parts=(str(self.chain_id.serialize_for_db()),) if self.chain_id else None,
         )
 
+    def reload_data(self) -> Mapping[ChecksumEvmAddress, tuple[Any, ...]] | None:
+        """Make sure cache_data is recently queried from the remote source,
+        saved in the DB and loaded to the decoder's memory.
+
+        If a query happens and any new mappings are generated they are returned,
+        otherwise `None` is returned.
+        """
+        self.ensure_cache_is_fresh()
         if self.chain_id is None:
             new_cache_data = self.read_data_from_cache_method()
         else:

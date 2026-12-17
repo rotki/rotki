@@ -37,7 +37,8 @@ def _query_pool_balances(
         evm_inquirer: EvmNodeInquirer,
 ) -> tuple[list[ChecksumEvmAddress], list[int], int]:
     """Query the tokens a Balancer pool holds, their raw balances and the circulating
-    supply of the pool token, all from the chain.
+    supply of the pool token, all from the chain. Tokens the pool holds none of are
+    left out, since they add nothing to its value.
 
     The Balancer API that used to provide pool liquidity went away with the protocol's
     wind-down, so everything here comes from the pool or vault contracts.
@@ -88,7 +89,7 @@ def _query_pool_balances(
             # Composable stable pools list their own pre-minted BPT among the pool tokens.
             # That BPT sits in the vault and is not part of the circulating supply.
             total_supply -= balance
-        else:
+        elif balance > 0:
             pool_tokens.append(token)
             pool_balances.append(balance)
 
@@ -146,6 +147,9 @@ def get_balancer_pool_price(
             pool_token=pool_token,
             evm_inquirer=evm_inquirer,
         )
+        if total_supply <= 0 or len(token_addresses) == 0:
+            return ZERO_PRICE  # empty pool, as can happen for CoW AMM pools nobody funded
+
         tokens = [get_or_create_evm_token(
             userdb=evm_inquirer.database,
             evm_address=address,
@@ -161,15 +165,9 @@ def get_balancer_pool_price(
         )
         return ZERO_PRICE
 
-    if total_supply <= 0 or len(tokens) == 0:
-        return ZERO_PRICE  # empty pool, as can happen for CoW AMM pools nobody funded
-
     amounts: list[tuple[Asset, FVal]] = []
     prices = inquirer.find_usd_prices(tokens)  # type: ignore[arg-type]  # EvmToken is an Asset
     for token, raw_balance in zip(tokens, balances, strict=True):
-        if raw_balance == 0:
-            continue
-
         if prices.get(token, ZERO_PRICE) == ZERO_PRICE and (
             underlying := _query_erc4626_underlying(
                 token=token,

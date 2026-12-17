@@ -6,7 +6,7 @@ import threading
 from http import HTTPStatus
 from itertools import starmap
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest import mock
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -90,7 +90,7 @@ from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.resolver import ethaddress_to_identifier, evm_address_to_identifier
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.settings import CachedSettings
-from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.globaldb.manual_price_oracles import ManualCurrentOracle
@@ -2129,6 +2129,93 @@ def test_find_balancer_v3_pool_price(database: DBHandler, inquirer_defi: Inquire
             evm_inquirer=inquirer_defi.get_evm_manager(chain_id=ChainID.ETHEREUM).node_inquirer,
             inquirer=inquirer_defi,
         ), max_diff='1e-8')
+
+
+def _price_mocked_balancer_v2_pool(
+        balances: list[int],
+        total_supply: int,
+        prices: dict[str, Price],
+        token_b: Literal['broken', 'plain', 'vault'],
+) -> tuple[Price, MagicMock, MagicMock]:
+    """Price a mocked v2 pool of tokens A and B, with no node or oracle queried.
+
+    `prices` maps token addresses to their oracle price. Token B is either `broken`
+    (creating it as an asset fails), a `plain` token, or an ERC4626 `vault` wrapping
+    token U one to one. Returns the price, the token creation mock and the price query mock.
+    """
+    def call_contract(method_name: str, arguments: list[int] | None = None, **_: Any) -> Any:
+        if method_name == 'asset' and token_b != 'vault':
+            raise RemoteError('not an ERC4626 vault')
+
+        return {
+            'getPoolId': b'',
+            'getPoolTokens': (['A', 'B'], balances, 0),
+            'totalSupply': total_supply,
+            'asset': 'U',
+            'convertToAssets': arguments[0] if arguments else 0,
+        }[method_name]
+
+    def create_token(evm_address: str, **_: Any) -> MagicMock:
+        if evm_address == 'B' and token_b == 'broken':
+            raise NotERC20Conformant('B is broken')
+        return MagicMock(identifier=evm_address, decimals=18)
+
+    (evm_inquirer := MagicMock()).call_contract.side_effect = call_contract
+    (inquirer := MagicMock()).find_usd_prices.side_effect = lambda assets: {
+        asset: prices.get(asset.identifier, ZERO_PRICE) for asset in assets
+    }
+    with patch(
+        'rotkehlchen.chain.evm.decoding.balancer.utils.get_or_create_evm_token',
+        side_effect=create_token,
+    ) as create_token_mock:
+        return get_balancer_pool_price(
+            pool_token=MagicMock(protocol=CPT_BALANCER_V2, evm_address='P', decimals=18),
+            evm_inquirer=evm_inquirer,
+            inquirer=inquirer,
+        ), create_token_mock, inquirer.find_usd_prices
+
+
+def test_balancer_pool_price_skips_empty_and_drained_tokens() -> None:
+    """An empty pool and a token the pool holds none of are never created or priced."""
+    price, create_token_mock, find_prices_mock = _price_mocked_balancer_v2_pool(
+        balances=[0, 0],
+        total_supply=0,
+        prices={},
+        token_b='plain',
+    )
+    assert price == ZERO_PRICE
+    assert create_token_mock.call_count == 0
+    assert find_prices_mock.call_count == 0
+
+    # B can't be created, so the pool is only priced if the drained B is skipped
+    price, create_token_mock, find_prices_mock = _price_mocked_balancer_v2_pool(
+        balances=[2 * 10**18, 0],
+        total_supply=10**18,
+        prices={'A': Price(FVal(3))},
+        token_b='broken',
+    )
+    assert price == FVal(6)
+    assert [x.kwargs['evm_address'] for x in create_token_mock.call_args_list] == ['A']
+    assert [[a.identifier for a in x.args[0]] for x in find_prices_mock.call_args_list] == [['A']]
+
+
+@pytest.mark.parametrize(('token_b', 'prices', 'expected'), [
+    ('plain', {'A': Price(FVal(2))}, ZERO_PRICE),  # B has no price
+    ('vault', {'A': Price(FVal(2))}, ZERO_PRICE),  # nor does the token U that B wraps
+    ('vault', {'A': Price(FVal(2)), 'U': Price(FVal(5))}, FVal(7)),  # B is priced from U
+])
+def test_balancer_pool_price_unpriced_token(
+        token_b: Literal['plain', 'vault'],
+        prices: dict[str, Price],
+        expected: FVal,
+) -> None:
+    """A pool with a token that has no price is not priced, rather than understated."""
+    assert _price_mocked_balancer_v2_pool(
+        balances=[10**18, 10**18],
+        total_supply=10**18,
+        prices=prices,
+        token_b=token_b,
+    )[0] == expected
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

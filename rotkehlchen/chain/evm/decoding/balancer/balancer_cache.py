@@ -44,7 +44,9 @@ def query_balancer_data(
 
     Balancer wound down in 2026 and the API that listed its pools is gone. Pools are
     withdrawal-only, so no new ones appear and the pools cached so far are kept as
-    they are. Only the cache timestamp is refreshed so the decoders stop asking.
+    they are. This only runs for a user-requested cache refresh, since the decoders
+    skip the freshness check. It refreshes the timestamp of the pools already cached,
+    which on a chain with no cached pools updates nothing.
     """
     with GlobalDBHandler().conn.write_ctx() as write_cursor:
         globaldb_update_cache_last_ts(

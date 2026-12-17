@@ -57,6 +57,10 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
         )
         self.counterparty: Literal['balancer-v1', 'balancer-v2', 'balancer-v3'] = counterparty
 
+    def ensure_cache_is_fresh(self) -> None:
+        """Balancer wound down and the API that listed its pools is gone, so there is
+        nothing to refresh. The decoders only use the pools already cached."""
+
     @property
     def pools(self) -> set[ChecksumEvmAddress]:
         if (pools := self.cached_container(0)) is None:
