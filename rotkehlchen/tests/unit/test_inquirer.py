@@ -3124,11 +3124,13 @@ def test_fiat_pair_cache_invalidates_on_historical_price_mutations(
     assert Inquirer.find_price(A_EUR, A_USD) == Price(FVal('1.05'))
 
 
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
 def test_manual_current_prices_deterministic_selection_with_multiple_rows(
+        inquirer: Inquirer,
         globaldb: GlobalDBHandler,
 ) -> None:
     """Multiple MANUAL_CURRENT rows for one asset must select deterministically across
-    single/bulk and cold/warm lookups, even with mixed-case stored identifiers."""
+    single/bulk, cold/warm, and Inquirer lookups, even with mixed-case stored identifiers."""
     manual_current = HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db()
     with globaldb.conn.write_ctx() as cursor:
         cursor.executemany(
@@ -3161,7 +3163,8 @@ def test_manual_current_prices_deterministic_selection_with_multiple_rows(
         assert globaldb.get_manual_current_price(A_ETH) == expected_eth
         read_spy.assert_not_called()
 
-    # Mixed-case stored identifiers must produce identical results on cold and warm reads
+    # Mixed-case stored identifiers must return canonical keys, stay consistent across
+    # cold/warm reads, and be picked up by Inquirer without falling through to external oracles
     with globaldb.conn.write_ctx() as cursor:
         cursor.execute(
             'DELETE FROM price_history WHERE source_type=? AND from_asset=?',
@@ -3177,8 +3180,26 @@ def test_manual_current_prices_deterministic_selection_with_multiple_rows(
         )
 
     cold_result = globaldb.get_manual_current_prices([A_BTC])
-    assert cold_result == {Asset('btc'): expected_btc}
+    assert cold_result == {A_BTC: expected_btc}
     with patch.object(globaldb.conn, 'read_ctx', wraps=globaldb.conn.read_ctx) as read_spy:
         assert globaldb.get_manual_current_prices([A_BTC]) == cold_result
         assert globaldb.get_manual_current_price(A_BTC) == expected_btc
         read_spy.assert_not_called()
+
+    Inquirer._cached_current_price.clear()
+    globaldb.add_single_historical_price(HistoricalPrice(
+        from_asset=A_EUR,
+        to_asset=A_USD,
+        source=HistoricalPriceOracle.MANUAL,
+        timestamp=ts_now(),
+        price=Price(FVal('2')),
+    ))
+    with patch.object(
+        Inquirer,
+        '_query_oracle_instances',
+        side_effect=AssertionError('should not fall through to external oracles'),
+    ):
+        assert Inquirer.find_prices_and_oracles([A_BTC], A_USD) == {
+            A_BTC: (Price(FVal('74')), CurrentPriceOracle.MANUALCURRENT),
+        }
+        assert Inquirer.find_price(A_BTC, A_USD, ignore_cache=True) == Price(FVal('74'))

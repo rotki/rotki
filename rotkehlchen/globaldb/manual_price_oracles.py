@@ -6,7 +6,7 @@ from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.defi import DefiPoolError
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import PriceQueryUnsupportedAsset
-from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.handler import GlobalDBHandler, price_asset_key
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.interfaces import CurrentPriceOracleInterface
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -68,6 +68,10 @@ class ManualCurrentOracle(CurrentPriceOracleInterface, DBSetterMixin):
         if len(manual_prices) == 0:
             return {}
 
+        manual_prices_by_key = {
+            price_asset_key(asset.identifier): manual_price
+            for asset, manual_price in manual_prices.items()
+        }
         processing_pairs = self.processing_pairs
         prices, conversion_prices = {}, {}
         for from_asset in from_assets:
@@ -79,7 +83,7 @@ class ManualCurrentOracle(CurrentPriceOracleInterface, DBSetterMixin):
                     to_asset,
                 )
                 continue
-            if (manual_price := manual_prices.get(from_asset)) is None:
+            if (manual_price := manual_prices_by_key.get(price_asset_key(from_asset.identifier))) is None:  # noqa: E501
                 continue
 
             processing_pairs.add(pair)

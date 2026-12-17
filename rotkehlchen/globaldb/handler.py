@@ -113,7 +113,7 @@ type ManualPrice = tuple[Asset, Asset, Price]
 _ASCII_LOWER: Final = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
-def _price_asset_key(identifier: str) -> str:
+def price_asset_key(identifier: str) -> str:
     """Match price_history's SQLite NOCASE collation, which only folds ASCII letters."""
     return identifier.lower() if identifier.isascii() else identifier.translate(_ASCII_LOWER)
 
@@ -1519,7 +1519,7 @@ class GlobalDBHandler:
         # runs range query(ies) over idx_price_history_pair_timestamp instead of N queries.
         grouped: defaultdict[tuple[str, str], list[tuple[Timestamp, int]]] = defaultdict(list)
         for idx, (from_asset, to_asset, timestamp) in enumerate(query_data):
-            key = (_price_asset_key(from_asset.identifier), _price_asset_key(to_asset.identifier))
+            key = (price_asset_key(from_asset.identifier), price_asset_key(to_asset.identifier))
             grouped[key].append((timestamp, idx))
 
         base_query = (
@@ -1856,7 +1856,7 @@ class GlobalDBHandler:
         """Cache hits and misses per asset. Query only missing keys via the pair index.
 
         Filtering by source alone would scan all historical prices on every cold lookup.
-        Keep the database spelling of each asset in the returned mapping. When multiple
+        Key returned entries by the canonical assets.identifier when present. When multiple
         MANUAL_CURRENT rows exist for an asset, pick the first by (to_asset NOCASE, timestamp)
         so single/bulk and cold/warm lookups stay consistent with the primary-key index order.
         """
@@ -1868,7 +1868,7 @@ class GlobalDBHandler:
         prices: dict[Asset, tuple[Asset, Price]] = {}
         missing: dict[str, ManualPrice | None] = {}
         for asset in assets:
-            key = _price_asset_key(asset.identifier)
+            key = price_asset_key(asset.identifier)
             if (
                 state is None or
                 (cached := instance._manual_current_prices_cache.get(key)) is None or
@@ -1885,12 +1885,15 @@ class GlobalDBHandler:
         with instance.conn.read_ctx() as cursor:
             for chunk, placeholders in get_query_chunks(data=list(missing)):
                 for from_id, to_id, raw_ts, raw_price in cursor.execute(
-                    'SELECT from_asset, to_asset, timestamp, price FROM price_history '
-                    f'WHERE source_type=? AND from_asset IN ({placeholders})',
+                    'SELECT COALESCE(a.identifier, ph.from_asset), ph.to_asset, '
+                    'ph.timestamp, ph.price '
+                    'FROM price_history AS ph '
+                    'LEFT JOIN assets AS a ON a.identifier = ph.from_asset '
+                    f'WHERE ph.source_type=? AND ph.from_asset IN ({placeholders})',
                     (HistoricalPriceOracle.MANUAL_CURRENT.serialize_for_db(), *chunk),
                 ):
-                    key = _price_asset_key(from_id)
-                    row_rank = (_price_asset_key(to_id), raw_ts)
+                    key = price_asset_key(from_id)
+                    row_rank = (price_asset_key(to_id), raw_ts)
                     if (prev := selected_rows.get(key)) is None or row_rank < prev[0]:
                         selected_rows[key] = (row_rank, from_id, to_id, raw_price)
 
