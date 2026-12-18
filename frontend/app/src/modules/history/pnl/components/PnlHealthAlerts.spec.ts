@@ -287,7 +287,7 @@ describe('pnl health alerts', () => {
     expect(standalone.get(`[data-testid="${expectedStatusTestId}"]`).text()).toContain(expectedText);
   });
 
-  it('should route unpriced events to report-scoped missing_price issues when open, otherwise fall back to cost basis events', () => {
+  it('should route unpriced events to their cost basis events and open missing prices to report-scoped issues', () => {
     const fallback = mountAlerts({
       fromTimestamp: 1735689600,
       health: makeHealth({
@@ -319,7 +319,8 @@ describe('pnl health alerts', () => {
       numUnpricedEvents: 2,
       toTimestamp: 1767225599,
     });
-    const boundedLink = getLink(missingPriceBounded, 'pnl-unpriced-link');
+    expect(getLink(missingPriceBounded, 'pnl-unpriced-link').props('to')).toEqual(fallbackLink.props('to'));
+    const boundedLink = getLink(missingPriceBounded, 'pnl-missing-prices-link');
     expect(boundedLink.text()).toContain('history.pnl.health.add_prices');
     expect(boundedLink.props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
@@ -339,7 +340,7 @@ describe('pnl health alerts', () => {
       }),
       numUnpricedEvents: 1,
     });
-    expect(getLink(missingPriceStartOnly, 'pnl-unpriced-link').props('to')).toEqual({
+    expect(getLink(missingPriceStartOnly, 'pnl-missing-prices-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
       query: {
@@ -356,7 +357,7 @@ describe('pnl health alerts', () => {
       numUnpricedEvents: 1,
       toTimestamp: 1767225599,
     });
-    expect(getLink(missingPriceEndOnly, 'pnl-unpriced-link').props('to')).toEqual({
+    expect(getLink(missingPriceEndOnly, 'pnl-missing-prices-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
       query: {
@@ -444,7 +445,7 @@ describe('pnl health alerts', () => {
     const wrapper = mountAlerts({ health: makeHealth({ openDataIssues }), numUnpricedEvents: 10 });
 
     expect(wrapper.get('[data-testid="pnl-unpriced-row"]').text()).toMatch(/^10/);
-    expect(wrapper.get('[data-testid="pnl-unpriced-acquisitions-row"]').text()).toMatch(/^2/);
+    expect(wrapper.get('[data-testid="pnl-missing-prices-row"]').text()).toMatch(/^12/);
     expect(wrapper.get('[data-testid="pnl-cost-basis-row"]').text()).toMatch(/^7/);
     expect(getLink(wrapper, 'pnl-cost-basis-link').props('to')).toMatchObject({ query: { kind: IssueKind.MISSING_COST_BASIS } });
     expect(wrapper.get('[data-testid="pnl-data-issues-row"]').text()).toMatch(/^5.*other_data_issues/);
@@ -452,7 +453,20 @@ describe('pnl health alerts', () => {
 
     const withoutUnpriced = mountAlerts({ health: makeHealth({ openDataIssues }) });
     expect(withoutUnpriced.find('[data-testid="pnl-unpriced-row"]').exists()).toBe(false);
-    expect(withoutUnpriced.get('[data-testid="pnl-data-issues-row"]').text()).toMatch(/^17/);
+    expect(withoutUnpriced.get('[data-testid="pnl-missing-prices-row"]').text()).toMatch(/^12/);
+    expect(withoutUnpriced.get('[data-testid="pnl-data-issues-row"]').text()).toMatch(/^5/);
+  });
+
+  it('should count a dismissed unpriced disposal and an open issue on an acquisition apart, without inferring an overlap', () => {
+    const wrapper = mountAlerts({
+      health: makeHealth({ openDataIssues: { byKind: { [IssueKind.MISSING_PRICE]: 1 }, total: 1 } }),
+      numUnpricedEvents: 1,
+    });
+
+    expect(wrapper.get('[data-testid="pnl-unpriced-row"]').text()).toMatch(/^1.*unpriced_events/);
+    expect(getLink(wrapper, 'pnl-unpriced-link').props('to')).toMatchObject({ name: '/history/events/' });
+    expect(wrapper.get('[data-testid="pnl-missing-prices-row"]').text()).toMatch(/^1.*missing_prices/);
+    expect(getLink(wrapper, 'pnl-missing-prices-link').props('to')).toMatchObject({ query: { kind: IssueKind.MISSING_PRICE } });
   });
 
   it('should surface unruled events inside incomplete inputs alert only on non-empty periods', () => {
@@ -509,7 +523,7 @@ describe('pnl health alerts', () => {
     expect(incompleteAlert.classes()).toContain('pointer-events-none');
     expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0);
 
-    for (const testId of ['pnl-unpriced-link', 'pnl-data-issues-link', 'pnl-unruled-link']) {
+    for (const testId of ['pnl-unpriced-link', 'pnl-missing-prices-link', 'pnl-data-issues-link', 'pnl-unruled-link']) {
       const disabledLink = wrapper.get(`[data-testid="${testId}"]`);
       expect(disabledLink.attributes('role')).toBe('link');
       expect(disabledLink.attributes('aria-disabled')).toBe('true');
@@ -530,7 +544,7 @@ describe('pnl health alerts', () => {
       params: { tab: 'issues' },
       query: { ...updatedScope, kind: [IssueKind.NEGATIVE_BALANCE] },
     });
-    expect(getLink(wrapper, 'pnl-unpriced-link').props('to')).toEqual({
+    expect(getLink(wrapper, 'pnl-missing-prices-link').props('to')).toEqual({
       name: '/history/data-issues/[[tab]]',
       params: { tab: 'issues' },
       query: { ...updatedScope, kind: IssueKind.MISSING_PRICE },

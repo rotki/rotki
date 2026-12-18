@@ -14,7 +14,10 @@ function mountAction(props: Partial<InstanceType<typeof PnlExportAction>['$props
   return mount(PnlExportAction, {
     global: {
       stubs: {
-        PnlExportPanel: { template: '<button data-testid="panel" @click="$emit(\'close\')" />' },
+        PnlExportPanel: {
+          props: ['blockedReason', 'fromTimestamp', 'periodLabel', 'toTimestamp'],
+          template: '<button data-testid="panel" :data-blocked="blockedReason" :data-label="periodLabel" :data-from="fromTimestamp" :data-to="toTimestamp" @click="$emit(\'close\')" />',
+        },
         RuiMenu: {
           emits: ['update:modelValue'],
           props: ['modelValue'],
@@ -26,7 +29,7 @@ function mountAction(props: Partial<InstanceType<typeof PnlExportAction>['$props
         },
       },
     },
-    props: { filter, periodLabel: '2025', summary: makePnlSummary(), ...props },
+    props: { filter, summary: makePnlSummary(), ...props },
   });
 }
 
@@ -48,6 +51,25 @@ describe('pnlExportAction', () => {
     const wrapper = mountAction(props);
     expect(wrapper.get('[data-testid="pnl-export-button"]').attributes('disabled')).toBeDefined();
     expect(wrapper.get('[data-testid="reason"]').text()).toBe(`history.pnl.export.${reason}`);
+  });
+
+  it('should keep the open panel on the loaded 2025 report and block it until the newly selected period loads', async () => {
+    const wrapper = mountAction();
+    await wrapper.get('[data-testid="pnl-export-button"]').trigger('click');
+    const panel = (): ReturnType<VueWrapper['get']> => wrapper.get('[data-testid="panel"]');
+    expect(panel().attributes('data-label')).toContain('2025');
+    expect(panel().attributes()).toMatchObject({ 'data-from': '1735689600', 'data-to': '1767225599' });
+    expect(panel().attributes('data-blocked')).toBeUndefined();
+
+    await wrapper.setProps({ updating: true });
+    expect(panel().attributes('data-label')).toContain('2025');
+    expect(panel().attributes('data-label')).not.toContain('2022');
+    expect(panel().attributes('data-blocked')).toBe('history.pnl.updating');
+
+    await wrapper.setProps({ filter: { fromTimestamp: 1640995200, toTimestamp: 1672531199 }, updating: false });
+    expect(panel().attributes('data-label')).toContain('2022');
+    expect(panel().attributes()).toMatchObject({ 'data-from': '1640995200', 'data-to': '1672531199' });
+    expect(panel().attributes('data-blocked')).toBeUndefined();
   });
 
   it('should stay disabled while there is no report or it is being replaced', () => {
