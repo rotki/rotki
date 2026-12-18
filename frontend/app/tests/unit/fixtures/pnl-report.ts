@@ -7,7 +7,10 @@ import {
   PnlRuleScope,
   type PnlTotals,
 } from '@/modules/history/pnl/types';
-import { CostBasisMethod } from '@/modules/settings/types/user-settings';
+import {
+  CostBasisMethod,
+  LiquidityPoolProfitCalculationMethod,
+} from '@/modules/settings/types/user-settings';
 
 export function makePnlBreakdownRow(overrides: Partial<PnlBreakdownRow> & { key: string }): PnlBreakdownRow {
   const realizedPnl = overrides.realizedPnl ?? Zero;
@@ -49,6 +52,7 @@ export function makePnlSettings(overrides: Partial<PnlCostBasisSettings> = {}): 
     includeCrypto2crypto: true,
     includeFeesInCostBasis: true,
     includeGasCosts: true,
+    lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethod.VALUE,
     mainCurrency: 'USD',
     negativeBalanceDustThreshold: BigNumber('0.0001'),
     taxfreeAfterPeriod: null,
