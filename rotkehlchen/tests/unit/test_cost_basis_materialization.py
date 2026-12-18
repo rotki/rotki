@@ -67,7 +67,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import ModifiableDBSettings
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import RemoteError, remote_error_for_status
+from rotkehlchen.errors.misc import RemoteError, StaleHistoryError, remote_error_for_status
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
 from rotkehlchen.externalapis.hyperliquid import HyperliquidAPI
 from rotkehlchen.fval import FVal
@@ -3750,6 +3750,39 @@ def test_query_realized_pnl_readiness_gate_and_unruled_events(database: DBHandle
 
     # Sub-second boundary: an open issue at .999 of the ending second blocks readiness,
     # whereas an issue at the very first ms (.000) of the next second does NOT.
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        subsec_in_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='subsec-in',
+                sequence_index=0,
+                timestamp=TimestampMS(_ts_ms(4) + 999),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal(1),
+                location_label=TEST_ADDR1,
+            ),
+            skip_tracking=True,
+        )
+        subsec_out_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='subsec-out',
+                sequence_index=0,
+                timestamp=_ts_ms(5),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal(1),
+                location_label=TEST_ADDR1,
+            ),
+            skip_tracking=True,
+        )
+    assert subsec_in_id is not None and subsec_out_id is not None
     manager.write_issue(
         IssueKind.MISSING_PRICE,
         location=LOCATION_ETHEREUM,
@@ -3757,7 +3790,7 @@ def test_query_realized_pnl_readiness_gate_and_unruled_events(database: DBHandle
         protocol=None,
         asset=A_ETH.identifier,
         payload={
-            'event_identifier': 9901,
+            'event_identifier': subsec_in_id,
             'group_identifier': 'subsec-in',
             'to_asset': 'USD',
             'amount': '1',
@@ -3773,7 +3806,7 @@ def test_query_realized_pnl_readiness_gate_and_unruled_events(database: DBHandle
         protocol=None,
         asset=A_ETH.identifier,
         payload={
-            'event_identifier': 9902,
+            'event_identifier': subsec_out_id,
             'group_identifier': 'subsec-out',
             'to_asset': 'USD',
             'amount': '1',
@@ -10128,6 +10161,27 @@ def test_hyperliquid_perp_fills_cost_basis_and_pnl(database: DBHandler) -> None:
     assert pnl['report_readiness']['ready'] is True
 
 
+def _insert_history_event_with_identifier(
+        cursor: DBCursor,
+        event: HistoryBaseEntry,
+        identifier: int,
+) -> int:
+    """Explicitly insert a history event with a chosen identifier to simulate manual ID reuse."""
+    for idx, (insertquery, _, bindings) in enumerate(event.serialize_for_db()):
+        if idx == 0:
+            query = insertquery.replace(
+                'history_events(', 'history_events(identifier, ', 1,
+            ).replace(
+                'VALUES(', 'VALUES(?, ', 1,
+            ).replace(
+                'VALUES (', 'VALUES (?, ', 1,
+            )
+            cursor.execute(f'INSERT INTO {query}', (identifier, *bindings))
+        else:
+            cursor.execute(f'INSERT INTO {insertquery}', (identifier, *bindings))
+    return identifier
+
+
 @pytest.mark.usefixtures('queried_prices')
 def test_raw_deletion_invalidates_materialized_history(database: DBHandler) -> None:
     """Reusing a deleted rowid must not hide a change, and a rollback must undo invalidation."""
@@ -10154,9 +10208,12 @@ def test_raw_deletion_invalidates_materialized_history(database: DBHandler) -> N
             cursor, DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
         ) == version
         cursor.execute('DELETE FROM history_events WHERE identifier=?', (identifier,))
-        assert events_db.add_history_event(
-            cursor, _event(at=4, amount='1', event_type=HistoryEventType.RECEIVE),
-            skip_tracking=True,
+        # Explicitly reuse the deleted identifier (e.g. restoration/manual insert) without
+        # triggering add_history_event tracking, verifying the DELETE trigger still invalidates.
+        assert _insert_history_event_with_identifier(
+            cursor,
+            _event(at=4, amount='1', event_type=HistoryEventType.RECEIVE),
+            identifier,
         ) == identifier
 
     with database.conn.read_ctx() as cursor:
@@ -10696,3 +10753,358 @@ def test_collections_revision_memoized_and_match_cache_key_consistent(
         cached_entry = _MATCH_CACHE.get(database.conn)
         assert cached_entry is not None
         assert cached_entry.cache_key[-1] == (('kraken', 'Kraken1'),)
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('issue_case', ['pending_issue', 'unmatched_exchange_transfer'])
+def test_concurrent_deletion_before_cost_basis_write_issue_aborts_stale(
+        database: DBHandler,
+        issue_case: str,
+) -> None:
+    """Deleting an event between issue detection and DataIssuesManager.write_issue() in cost basis
+    aborts the pass as stale (not a hard failure) and retrying succeeds cleanly."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        if issue_case == 'pending_issue':
+            # Unfunded spend emits MISSING_COST_BASIS in pending_issues.
+            target_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=_event(at=1, amount='1', event_type=HistoryEventType.SPEND),
+            )
+        else:
+            # Unmatched exchange withdrawal emits UNMATCHED_EXCHANGE_TRANSFER after the loop.
+            events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=HistoryEvent(
+                    group_identifier='kraken-buy-concurrent',
+                    sequence_index=0,
+                    timestamp=_ts_ms(1),
+                    location=LOCATION_KRAKEN,
+                    location_label='Kraken',
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal(2),
+                ),
+            )
+            target_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=_asset_movement(
+                    'kraken-wd-concurrent',
+                    at=2,
+                    amount=1,
+                    location=LOCATION_KRAKEN,
+                    event_subtype=HistoryEventSubType.SPEND,
+                ),
+            )
+    assert target_id is not None
+
+    original_write = DataIssuesManager.write_issue_with_state
+    deleted = False
+
+    def delete_before_write(
+            self: DataIssuesManager,
+            *args: Any,
+            **kwargs: Any,
+    ) -> tuple[int, str | IssueState]:
+        nonlocal deleted
+        payload = kwargs.get('payload')
+        if not deleted and isinstance(payload, dict) and payload.get('event_identifier') == target_id:  # noqa: E501
+            deleted = True
+            with database.user_write() as cursor:
+                cursor.execute('DELETE FROM history_events WHERE identifier = ?', (target_id,))
+        return original_write(self, *args, **kwargs)
+
+    with patch.object(DataIssuesManager, 'write_issue_with_state', delete_before_write):
+        assert process_cost_basis(database, database.msg_aggregator) is False
+
+    assert deleted is True
+    assert DataIssuesManager(database).list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+        ) is None
+        assert get_cost_basis_stalled_info(cursor=cursor, database=database) is None
+        assert get_unprocessed_from_ts(cursor=cursor, database=database) is not None
+
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    assert DataIssuesManager(database).list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        assert get_unprocessed_from_ts(cursor=cursor, database=database) is None
+
+
+@pytest.mark.parametrize('original_exc', [
+    RuntimeError('price backend unavailable'),
+    TaskCancelledError('cost basis cancelled'),
+])
+def test_record_failure_stale_issue_flush_does_not_mask_original_exception(
+        database: DBHandler,
+        original_exc: BaseException,
+) -> None:
+    """When _record_failure() flushes pending cost basis issues and hits StaleHistoryError from a
+    concurrently deleted event, it discards stale pass progress without masking the original
+    exception or cancellation."""
+    events_db = DBHistoryEvents(database)
+    _add_rule(database, HistoryEventType.SPEND)
+    with database.user_write() as write_cursor:
+        first_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(at=1, amount='1', event_type=HistoryEventType.SPEND),
+        )
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(at=2, amount='1', event_type=HistoryEventType.RECEIVE),
+        )
+    assert first_id is not None
+
+    deleted = False
+    stale_issue_writes = 0
+    original_write = DataIssuesManager.write_issue_with_state
+
+    def spy_write(
+            self: DataIssuesManager,
+            *args: Any,
+            **kwargs: Any,
+    ) -> tuple[int, str | IssueState]:
+        nonlocal stale_issue_writes
+        try:
+            return original_write(self, *args, **kwargs)
+        except StaleHistoryError:
+            stale_issue_writes += 1
+            raise
+
+    def price_lookup(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        nonlocal deleted
+        if timestamp == _ts(1):
+            return Price(FVal(ETH_PRICES[timestamp]))
+        if not deleted and timestamp == _ts(2):
+            deleted = True
+            with database.user_write() as cursor:
+                cursor.execute('DELETE FROM history_events WHERE identifier = ?', (first_id,))
+            raise original_exc
+        return Price(FVal(ETH_PRICES[timestamp]))
+
+    with (
+        patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian,
+        patch.object(DataIssuesManager, 'write_issue_with_state', spy_write),
+    ):
+        historian.return_value.query_historical_price = price_lookup
+        with pytest.raises(type(original_exc), match=str(original_exc)):
+            process_cost_basis(database, database.msg_aggregator)
+
+    assert deleted is True
+    assert stale_issue_writes == (0 if isinstance(original_exc, TaskCancelledError) else 1)
+    assert DataIssuesManager(database).list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        failure_ts = database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
+        )
+        if isinstance(original_exc, TaskCancelledError):
+            assert failure_ts is None
+        else:
+            assert failure_ts is not None
+            assert get_unprocessed_from_ts(cursor=cursor, database=database) == TimestampMS(0)
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS,
+        ) is None
+        assert database.get_static_cache(
+            cursor=cursor,
+            name=DBCacheStatic.COST_BASIS_PASS_MODIFICATION_TS,
+        ) is None
+
+    # Retrying after the failure succeeds cleanly on the remaining event.
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price_lookup
+        assert process_cost_basis(database, database.msg_aggregator) is True
+    with database.conn.read_ctx() as cursor:
+        assert get_unprocessed_from_ts(cursor=cursor, database=database) is None
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('raw_delete', [False, True])
+def test_incomplete_swap_multileg_deletion_cascade_and_autoincrement(
+        database: DBHandler,
+        raw_delete: bool,
+) -> None:
+    """For a multi-leg INCOMPLETE_SWAP:
+    - Deleting a non-anchor present leg leaves the issue open until reprocessing updates or
+      resolves it, and AUTOINCREMENT prevents a newly inserted event from aliasing the deleted
+      leg's ID in `present_legs`.
+    - Deleting the anchor leg cascades the issue immediately, and reprocessing recreates a fresh
+      issue (with strictly greater id) anchored on the remaining leg."""
+    events_db = DBHistoryEvents(database)
+    manager = DataIssuesManager(database)
+    _add_rule(
+        database=database,
+        event_type=HistoryEventType.TRADE,
+        event_subtype=HistoryEventSubType.SPEND,
+        accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+
+    # Part 1: non-anchor leg deletion + AUTOINCREMENT non-aliasing + resolution on completion.
+    tx_non_anchor = make_evm_tx_hash()
+    with database.user_write() as write_cursor:
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(at=1, amount='5', event_type=HistoryEventType.RECEIVE),
+        )
+        anchor_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(
+                at=2,
+                amount='1',
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_non_anchor,
+                sequence_index=0,
+            ),
+        )
+        non_anchor_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(
+                at=2,
+                amount='0.5',
+                asset=A_DAI,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_non_anchor,
+                sequence_index=1,
+            ),
+        )
+    assert anchor_id is not None and non_anchor_id is not None
+    assert anchor_id < non_anchor_id
+
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    issues = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
+    assert len(issues) == 1
+    assert issues[0].event_identifier == anchor_id
+    assert {leg['event_identifier'] for leg in issues[0].payload['present_legs']} == {
+        anchor_id,
+        non_anchor_id,
+    }
+
+    # Delete the non-anchor present leg: issue stays open until reprocessing, and a newly added
+    # event receives a strictly greater identifier (never aliasing `non_anchor_id`).
+    assert events_db.delete_history_events_by_identifier(
+        [non_anchor_id],
+        force_delete=True,
+    ) is None
+    issues_after_non_anchor_delete = manager.list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+    assert len(issues_after_non_anchor_delete) == 1
+    assert issues_after_non_anchor_delete[0].state == IssueState.OPEN
+    assert issues_after_non_anchor_delete[0].event_identifier == anchor_id
+
+    with database.user_write() as write_cursor:
+        unrelated_new_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(at=3, amount='1', event_type=HistoryEventType.RECEIVE),
+        )
+    assert unrelated_new_id is not None
+    assert unrelated_new_id > non_anchor_id
+
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    issues_after_reprocess = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
+    assert len(issues_after_reprocess) == 1
+    assert issues_after_reprocess[0].state == IssueState.OPEN
+    assert issues_after_reprocess[0].event_identifier == anchor_id
+    assert [leg['event_identifier'] for leg in issues_after_reprocess[0].payload['present_legs']] == [  # noqa: E501
+        anchor_id,
+    ]
+
+    # Completing the swap with a counterpart receive leg resolves the issue.
+    with database.user_write() as write_cursor:
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(
+                at=2,
+                amount='2000',
+                asset=A_DAI,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.RECEIVE,
+                tx_ref=tx_non_anchor,
+                sequence_index=2,
+            ),
+        )
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    resolved_issues = manager.list_issues(DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP))
+    assert len(resolved_issues) == 1
+    assert resolved_issues[0].state == IssueState.RESOLVED
+
+    # Part 2: deleting the anchor leg cascades the issue immediately; reprocessing creates a new
+    # issue anchored on the surviving leg with strictly greater id.
+    tx_anchor_del = make_evm_tx_hash()
+    with database.user_write() as write_cursor:
+        anchor_2_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(
+                at=4,
+                amount='1',
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_anchor_del,
+                sequence_index=0,
+            ),
+        )
+        # The lowest ID anchors the issue even when another leg happened earlier.
+        survivor_2_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_event(
+                at=3,
+                amount='10',
+                asset=A_DAI,
+                event_type=HistoryEventType.TRADE,
+                event_subtype=HistoryEventSubType.SPEND,
+                tx_ref=tx_anchor_del,
+                sequence_index=1,
+            ),
+        )
+    assert anchor_2_id is not None and survivor_2_id is not None
+
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    open_swap_issues = manager.list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP, state=IssueState.OPEN),
+    )
+    assert len(open_swap_issues) == 1
+    cascaded_issue_id = open_swap_issues[0].id
+    assert open_swap_issues[0].event_identifier == anchor_2_id
+    assert {leg['event_identifier'] for leg in open_swap_issues[0].payload['present_legs']} == {
+        anchor_2_id,
+        survivor_2_id,
+    }
+
+    assert _stale_cost_basis_from_ts(database) is None
+    if raw_delete:
+        # Clearing the issue alone must not invalidate an unchanged group.
+        with database.conn.savepoint_ctx() as cursor:
+            cursor.execute('DELETE FROM data_issues WHERE id=?', (cascaded_issue_id,))
+            assert database.get_static_cache(
+                cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS,
+            ) is None
+            database.conn.rollback_savepoint()
+
+        with database.user_write() as write_cursor:
+            write_cursor.execute('DELETE FROM history_events WHERE identifier=?', (anchor_2_id,))
+    else:
+        assert events_db.delete_history_events_by_identifier(
+            [anchor_2_id], force_delete=True,
+        ) is None
+    assert _stale_cost_basis_from_ts(database) == str(_ts_ms(3))
+    assert manager.list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP, state=IssueState.OPEN),
+    ) == []
+
+    assert process_cost_basis(database, database.msg_aggregator) is True
+    recreated_issues = manager.list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP, state=IssueState.OPEN),
+    )
+    assert len(recreated_issues) == 1
+    assert recreated_issues[0].id > cascaded_issue_id
+    assert recreated_issues[0].event_identifier == survivor_2_id
+    assert [leg['event_identifier'] for leg in recreated_issues[0].payload['present_legs']] == [
+        survivor_2_id,
+    ]

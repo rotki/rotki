@@ -625,6 +625,35 @@ def test_realized_pnl_groups_year_boundary_week_together(
     }
 
 
+def _add_issue_parent_event(
+        database: Any,
+        *,
+        timestamp_ms: int,
+        group_identifier: str,
+        asset: Asset = A_ETH,
+        location: LocationIdentifier = LOCATION_ETHEREUM,
+        location_label: str = TEST_ADDR1,
+) -> int:
+    with database.user_write() as write_cursor:
+        identifier = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier=group_identifier,
+                sequence_index=0,
+                timestamp=TimestampMS(timestamp_ms),
+                location=location,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=asset,
+                amount=FVal(1),
+                location_label=location_label,
+            ),
+            skip_tracking=True,
+        )
+    assert identifier is not None
+    return identifier
+
+
 @pytest.mark.usefixtures('materialized_pnl')
 def test_realized_pnl_report_readiness_window_and_manual_confirmation(
         rotkehlchen_api_server: APIServer,
@@ -635,6 +664,18 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
     database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     manager = DataIssuesManager(database)
 
+    pre_window_event_id = _add_issue_parent_event(
+        database,
+        timestamp_ms=JAN_10_2023 * 1000,
+        group_identifier='pre-window-grp',
+    )
+    post_window_event_id = _add_issue_parent_event(
+        database,
+        timestamp_ms=FEB_20_2024 * 1000,
+        group_identifier='post-window-grp',
+        location=LOCATION_OPTIMISM,
+    )
+
     # Pre-window open issue (before JAN_12_2023)
     pre_window_issue_id = manager.write_issue(
         IssueKind.MISSING_COST_BASIS,
@@ -643,7 +684,7 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 500,
+            'event_identifier': pre_window_event_id,
             'group_identifier': 'pre-window-grp',
             'requested_amount': '1',
             'covered_amount': '0',
@@ -661,7 +702,7 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 501,
+            'event_identifier': post_window_event_id,
             'group_identifier': 'post-window-grp',
             'to_asset': 'USD',
             'amount': '1',
@@ -707,6 +748,16 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
 
     # Sub-second boundary: an issue at .999 of JAN_12_2023 blocks the window while one at
     # (JAN_12_2023 + 1) * 1000 (first ms after the window) does not.
+    subsec_in_event_id = _add_issue_parent_event(
+        database,
+        timestamp_ms=JAN_12_2023 * 1000 + 999,
+        group_identifier='subsec-in-grp',
+    )
+    subsec_out_event_id = _add_issue_parent_event(
+        database,
+        timestamp_ms=(JAN_12_2023 + 1) * 1000,
+        group_identifier='subsec-out-grp',
+    )
     manager.write_issue(
         IssueKind.MISSING_PRICE,
         location=LOCATION_ETHEREUM,
@@ -714,7 +765,7 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 502,
+            'event_identifier': subsec_in_event_id,
             'group_identifier': 'subsec-in-grp',
             'to_asset': 'USD',
             'amount': '1',
@@ -730,7 +781,7 @@ def test_realized_pnl_report_readiness_window_and_manual_confirmation(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 503,
+            'event_identifier': subsec_out_event_id,
             'group_identifier': 'subsec-out-grp',
             'to_asset': 'USD',
             'amount': '1',
@@ -769,6 +820,27 @@ def test_realized_pnl_report_readiness_respects_asset_and_location_filters(
     database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     manager = DataIssuesManager(database)
 
+    eth_ethereum_event_id = _add_issue_parent_event(
+        database,
+        timestamp_ms=JAN_10_2023 * 1000,
+        group_identifier='eth-ethereum-grp',
+    )
+    btc_optimism_event_id = _add_issue_parent_event(
+        database,
+        timestamp_ms=JAN_12_2023 * 1000,
+        group_identifier='btc-optimism-grp',
+        asset=A_BTC,
+        location=LOCATION_OPTIMISM,
+        location_label=TEST_ADDR2,
+    )
+    eth_kraken_event_id = _add_issue_parent_event(
+        database,
+        timestamp_ms=JAN_12_2023 * 1000,
+        group_identifier='eth-kraken-grp',
+        location=LOCATION_KRAKEN,
+        location_label='Kraken',
+    )
+
     manager.write_issue(
         IssueKind.MISSING_COST_BASIS,
         location=LOCATION_ETHEREUM,
@@ -776,7 +848,7 @@ def test_realized_pnl_report_readiness_respects_asset_and_location_filters(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 600,
+            'event_identifier': eth_ethereum_event_id,
             'group_identifier': 'eth-ethereum-grp',
             'requested_amount': '1',
             'covered_amount': '0',
@@ -793,7 +865,7 @@ def test_realized_pnl_report_readiness_respects_asset_and_location_filters(
         protocol=None,
         asset='BTC',
         payload={
-            'event_identifier': 601,
+            'event_identifier': btc_optimism_event_id,
             'group_identifier': 'btc-optimism-grp',
             'to_asset': 'USD',
             'amount': '1',
@@ -809,7 +881,7 @@ def test_realized_pnl_report_readiness_respects_asset_and_location_filters(
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 602,
+            'event_identifier': eth_kraken_event_id,
             'group_identifier': 'eth-kraken-grp',
             'subtype': 'spend',
             'amount': '1',

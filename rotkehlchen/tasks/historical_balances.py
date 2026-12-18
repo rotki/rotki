@@ -2,7 +2,6 @@ import json
 import logging
 import time
 from collections import defaultdict
-from contextlib import suppress
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 
@@ -40,7 +39,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents, get_bitcoin_counterpa
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
-from rotkehlchen.errors.misc import NotFoundError
+from rotkehlchen.errors.misc import NotFoundError, StaleHistoryError
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -753,11 +752,14 @@ def _write_rebasing_issue(
         ts_end=event.timestamp,
     )
     if issue_state == IssueState.AUTO_REMEDIATING:
-        issues_manager.update_state(
-            issue_id=issue_id,
-            state=IssueState.UNRESOLVED,
-            attempt=make_auto_remediation_attempt(success=False, reason=reason),
-        )
+        try:
+            issues_manager.update_state(
+                issue_id=issue_id,
+                state=IssueState.UNRESOLVED,
+                attempt=make_auto_remediation_attempt(success=False, reason=reason),
+            )
+        except NotFoundError as e:
+            raise StaleHistoryError from e
 
 
 @skip_if_running
@@ -894,16 +896,16 @@ def process_historical_balances(
     run_state = BucketRunState[Bucket](make_key=_bucket_key)
     resolved_rebasing_events: list[EventIssueScope] = []
     first_batch_written, send_ws_every = False, msg_aggregator.how_many_events_per_ws(total_events)
-    for idx, event in enumerate(events):
-        if len(bucket_directions := Bucket.from_event(
-            event=event,
-            treat_eth2_as_eth=treat_eth2_as_eth,
-            swapped_asset_ids=swapped_asset_ids,
-            single_exchange_labels=single_exchange_labels,
-        )) != 0:
-            adjustment = None
-            if auto_create_profit_events:
-                try:
+    try:
+        for idx, event in enumerate(events):
+            if len(bucket_directions := Bucket.from_event(
+                event=event,
+                treat_eth2_as_eth=treat_eth2_as_eth,
+                swapped_asset_ids=swapped_asset_ids,
+                single_exchange_labels=single_exchange_labels,
+            )) != 0:
+                adjustment = None
+                if auto_create_profit_events:
                     adjustment = _maybe_add_profit_event(
                         database=database,
                         event=event,
@@ -913,34 +915,10 @@ def process_historical_balances(
                         negative_balance_dust_threshold=negative_balance_dust_threshold,
                         expected_modification_ts=expected_modification_ts,
                     )
-                except StaleHistoryError:
-                    _mark_balances_for_retry(database, from_ts)
-                    return False
-            if adjustment is None:
-                _apply_to_buckets(
-                    database=database,
-                    event=event,
-                    bucket_balances=bucket_balances,
-                    chains_aggregator=chains_aggregator,
-                    metrics_batch=metrics_batch,
-                    modified_buckets=modified_buckets,
-                    run_state=run_state,
-                    resolved_rebasing_events=resolved_rebasing_events,
-                    last_run_ts=last_run_ts,
-                    rebasing_assets=rebasing_assets,
-                    rebasing_reconciliation_points=rebasing_reconciliation_points,
-                    treat_eth2_as_eth=treat_eth2_as_eth,
-                    negative_balance_dust_threshold=negative_balance_dust_threshold,
-                    bucket_directions=bucket_directions,
-                    swapped_asset_ids=swapped_asset_ids,
-                    single_exchange_labels=single_exchange_labels,
-                )
-            else:
-                events_to_apply, expected_modification_ts = adjustment
-                for event_to_apply in events_to_apply:
+                if adjustment is None:
                     _apply_to_buckets(
                         database=database,
-                        event=event_to_apply,
+                        event=event,
                         bucket_balances=bucket_balances,
                         chains_aggregator=chains_aggregator,
                         metrics_batch=metrics_batch,
@@ -952,60 +930,92 @@ def process_historical_balances(
                         rebasing_reconciliation_points=rebasing_reconciliation_points,
                         treat_eth2_as_eth=treat_eth2_as_eth,
                         negative_balance_dust_threshold=negative_balance_dust_threshold,
+                        bucket_directions=bucket_directions,
                         swapped_asset_ids=swapped_asset_ids,
                         single_exchange_labels=single_exchange_labels,
                     )
+                else:
+                    events_to_apply, expected_modification_ts = adjustment
+                    for event_to_apply in events_to_apply:
+                        _apply_to_buckets(
+                            database=database,
+                            event=event_to_apply,
+                            bucket_balances=bucket_balances,
+                            chains_aggregator=chains_aggregator,
+                            metrics_batch=metrics_batch,
+                            modified_buckets=modified_buckets,
+                            run_state=run_state,
+                            resolved_rebasing_events=resolved_rebasing_events,
+                            last_run_ts=last_run_ts,
+                            rebasing_assets=rebasing_assets,
+                            rebasing_reconciliation_points=rebasing_reconciliation_points,
+                            treat_eth2_as_eth=treat_eth2_as_eth,
+                            negative_balance_dust_threshold=negative_balance_dust_threshold,
+                            swapped_asset_ids=swapped_asset_ids,
+                            single_exchange_labels=single_exchange_labels,
+                        )
 
-        if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
-            time.sleep(0)  # release the GIL so concurrent DB readers interleave
+            if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
+                time.sleep(0)  # release the GIL so concurrent DB readers interleave
 
-        if idx % send_ws_every == 0:
-            msg_aggregator.add_message(
-                message_type=WSMessageType.PROGRESS_UPDATES,
-                data={
-                    'subtype': str(ProgressUpdateSubType.HISTORICAL_BALANCE_PROCESSING),
-                    'phase': str(HistoricalBalanceProcessingPhase.BALANCES),
-                    'total': total_events,
-                    'processed': idx,
-                },
-            )
+            if idx % send_ws_every == 0:
+                msg_aggregator.add_message(
+                    message_type=WSMessageType.PROGRESS_UPDATES,
+                    data={
+                        'subtype': str(ProgressUpdateSubType.HISTORICAL_BALANCE_PROCESSING),
+                        'phase': str(HistoricalBalanceProcessingPhase.BALANCES),
+                        'total': total_events,
+                        'processed': idx,
+                    },
+                )
 
-        if len(metrics_batch) >= METRICS_BATCH_SIZE:
-            if not _flush_metrics_batch(
-                database=database,
-                metrics_batch=metrics_batch,
-                from_ts=from_ts,
-                first_batch_written=first_batch_written,
-            ):
-                return False
-            first_batch_written, metrics_batch = True, []
-            checkpoint()  # cancellation checkpoint of the balance processing loop
-            time.sleep(0)
+            if len(metrics_batch) >= METRICS_BATCH_SIZE:
+                if not _flush_metrics_batch(
+                    database=database,
+                    metrics_batch=metrics_batch,
+                    from_ts=from_ts,
+                    first_batch_written=first_batch_written,
+                ):
+                    return False
+                first_batch_written, metrics_batch = True, []
+                checkpoint()  # cancellation checkpoint of the balance processing loop
+                time.sleep(0)
 
-    if (len(metrics_batch) != 0 or not first_batch_written) and not _flush_metrics_batch(
-        database=database,
-        metrics_batch=metrics_batch,
-        from_ts=from_ts,
-        first_batch_written=first_batch_written,
-    ):
+        if (len(metrics_batch) != 0 or not first_batch_written) and not _flush_metrics_batch(
+            database=database,
+            metrics_batch=metrics_batch,
+            from_ts=from_ts,
+            first_batch_written=first_batch_written,
+        ):
+            return False
+
+        issues_manager = DataIssuesManager(database)
+        issues_manager.resolve_superseded_negative_balance_issues(assets=rebasing_assets)
+        issues_manager.resolve_event_issues(
+            kind=IssueKind.REBASING_TOKEN,
+            issues=resolved_rebasing_events,
+        )
+        active_nb_stop_keys = {
+            (location, location_label, protocol, asset, stop.event_identifier)
+            for (location, location_label, protocol, asset), stop in run_state.stops.items()
+            if stop.issue_kind == IssueKind.NEGATIVE_BALANCE
+        }
+        issues_manager.resolve_event_issues_except(
+            kind=IssueKind.NEGATIVE_BALANCE,
+            still_active_keys=active_nb_stop_keys,
+            from_ts=from_ts,
+        )
+        _detect_unmatched_bridge_issues(database=database)
+        _finalize_processing(
+            database=database,
+            modification_ts_at_start=modification_ts_at_start,
+            from_ts=from_ts,
+            stopped_buckets=run_state.stops,
+            serialized_single_exchange_labels=serialized_single_exchange_labels,
+        )
+    except StaleHistoryError:
+        _mark_balances_for_retry(database, from_ts)
         return False
-
-    issues_manager = DataIssuesManager(database)
-    issues_manager.resolve_superseded_negative_balance_issues(assets=rebasing_assets)
-    issues_manager.resolve_event_issues(
-        kind=IssueKind.REBASING_TOKEN,
-        issues=resolved_rebasing_events,
-    )
-    active_nb_stop_keys = {
-        (location, location_label, protocol, asset, stop.event_identifier)
-        for (location, location_label, protocol, asset), stop in run_state.stops.items()
-        if stop.issue_kind == IssueKind.NEGATIVE_BALANCE
-    }
-    issues_manager.resolve_event_issues_except(
-        kind=IssueKind.NEGATIVE_BALANCE,
-        still_active_keys=active_nb_stop_keys,
-        from_ts=from_ts,
-    )
 
     msg_aggregator.add_message(
         message_type=WSMessageType.PROGRESS_UPDATES,
@@ -1015,14 +1025,6 @@ def process_historical_balances(
             'total': total_events,
             'processed': total_events,
         },
-    )
-    _detect_unmatched_bridge_issues(database=database)
-    _finalize_processing(
-        database=database,
-        modification_ts_at_start=modification_ts_at_start,
-        from_ts=from_ts,
-        stopped_buckets=run_state.stops,
-        serialized_single_exchange_labels=serialized_single_exchange_labels,
     )
     if notify_completion:
         msg_aggregator.add_message(
@@ -1043,14 +1045,21 @@ def _fail_rebasing_remediation(
         reason: str,
 ) -> None:
     issues_manager = DataIssuesManager(database)
-    if issues_manager.get_issue(issue_id).state != IssueState.AUTO_REMEDIATING:
-        return
+    try:
+        if issues_manager.get_issue(issue_id).state != IssueState.AUTO_REMEDIATING:
+            return
 
-    issues_manager.update_state(
-        issue_id=issue_id,
-        state=IssueState.UNRESOLVED,
-        attempt=make_auto_remediation_attempt(success=False, reason=reason),
-    )
+        issues_manager.update_state(
+            issue_id=issue_id,
+            state=IssueState.UNRESOLVED,
+            attempt=make_auto_remediation_attempt(success=False, reason=reason),
+        )
+    except NotFoundError:
+        log.debug(
+            'Rebasing issue %s no longer exists; skipping remediation failure (%s)',
+            issue_id,
+            reason,
+        )
 
 
 def retry_rebasing_token_issue(
@@ -1080,12 +1089,10 @@ def retry_rebasing_token_issue(
             chains_aggregator=chains_aggregator,
         )
     except TaskCancelledError:
-        with suppress(NotFoundError):
-            _fail_rebasing_remediation(database, issue_id, 'processing_cancelled')
+        _fail_rebasing_remediation(database, issue_id, 'processing_cancelled')
         raise
     except Exception:  # remediation state must recover from any processing failure
-        with suppress(NotFoundError):
-            _fail_rebasing_remediation(database, issue_id, 'processing_failed')
+        _fail_rebasing_remediation(database, issue_id, 'processing_failed')
         raise
 
     if processing_completed is None:
@@ -1096,20 +1103,26 @@ def retry_rebasing_token_issue(
         return
 
     issues_manager = DataIssuesManager(database)
-    issue = issues_manager.get_issue(issue_id)
-    attempt = make_auto_remediation_attempt(success=True)
-    if issue.state == IssueState.AUTO_REMEDIATING:
-        issues_manager.update_state(
-            issue_id=issue_id,
-            state=IssueState.RESOLVED,
-            attempt=attempt,
-            resolution={'reason': 'no_longer_reproduces'},
-        )
-    elif issue.state == IssueState.RESOLVED:
-        issues_manager.append_auto_remediation_attempt(
-            issue_id=issue_id,
-            attempt=attempt,
-            resolution={'reason': 'no_longer_reproduces'},
+    try:
+        issue = issues_manager.get_issue(issue_id)
+        attempt = make_auto_remediation_attempt(success=True)
+        if issue.state == IssueState.AUTO_REMEDIATING:
+            issues_manager.update_state(
+                issue_id=issue_id,
+                state=IssueState.RESOLVED,
+                attempt=attempt,
+                resolution={'reason': 'no_longer_reproduces'},
+            )
+        elif issue.state == IssueState.RESOLVED:
+            issues_manager.append_auto_remediation_attempt(
+                issue_id=issue_id,
+                attempt=attempt,
+                resolution={'reason': 'no_longer_reproduces'},
+            )
+    except NotFoundError:
+        log.debug(
+            'Rebasing issue %s no longer exists after reprocessing; treating remediation as done',
+            issue_id,
         )
 
 
@@ -1227,10 +1240,6 @@ def _finalize_processing(
             (DBCacheStatic.STALE_BALANCES_FROM_TS.value,
              DBCacheStatic.STALE_BALANCES_MODIFICATION_TS.value),
         )
-
-
-class StaleHistoryError(Exception):
-    """History changed while deriving rows. Roll back the batch and retry the pass."""
 
 
 def _has_missing_events(cursor: DBCursor, rows: Sequence[tuple]) -> bool:
@@ -1541,17 +1550,6 @@ def _apply_to_buckets(
             ):
                 payload['reason'] = 'untracked_exchange'
 
-            database.msg_aggregator.add_message(
-                message_type=WSMessageType.NEGATIVE_BALANCE_DETECTED,
-                data={
-                    'event_identifier': event.identifier,
-                    'group_identifier': event.group_identifier,
-                    'asset': event.asset.identifier,
-                    'bucket': bucket.serialize(),
-                    'balance_before': str(current_balance),
-                    'last_run_ts': last_run_ts,
-                },
-            )
             issues_manager = DataIssuesManager(database)
             issues_manager.write_issue(
                 IssueKind.NEGATIVE_BALANCE,
@@ -1572,6 +1570,17 @@ def _apply_to_buckets(
                     bucket.asset,
                     event.identifier,
                 )],
+            )
+            database.msg_aggregator.add_message(
+                message_type=WSMessageType.NEGATIVE_BALANCE_DETECTED,
+                data={
+                    'event_identifier': event.identifier,
+                    'group_identifier': event.group_identifier,
+                    'asset': event.asset.identifier,
+                    'bucket': bucket.serialize(),
+                    'balance_before': str(current_balance),
+                    'last_run_ts': last_run_ts,
+                },
             )
             log.warning(
                 'Negative balance detected for %s at event %s. Skipping %s.',

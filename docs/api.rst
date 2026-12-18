@@ -16947,6 +16947,10 @@ Data Issues
     Returns a single data issue with parsed ``payload``, expanded ``auto_remediation_attempts``,
     and computed ``suggested_actions``.
 
+    Deleting a history event or replacing it during transaction redecoding removes all issues
+    whose ``event_identifier`` points to that event, including dismissed and resolved issues.
+    Requests for those issue IDs then return ``404``. Bucket-scoped issues are kept.
+
     **Example Request**:
 
     .. sourcecode:: http

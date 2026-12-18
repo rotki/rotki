@@ -119,6 +119,9 @@ def test_gnosis_pay_spend(
     ]
     assert events == expected_events
 
+    events_db = DBHistoryEvents(gnosis_inquirer.database)
+    filter_query = EvmEventFilterQuery.make(tx_hashes=[tx_hash])
+    original_id, = events_db.get_history_events_identifiers(filter_query)
     with gnosis_inquirer.database.user_write() as write_cursor:
         gnosis_inquirer.database.add_external_service_credentials(
             write_cursor=write_cursor,
@@ -190,17 +193,20 @@ def test_gnosis_pay_spend(
             'get',
             side_effect=mock_gnosispay_api,
     ):
-        events = gnosis_txs_decoder.decode_and_get_transaction_hashes(ignore_cache=True, tx_hashes=[tx_hash])  # noqa: E501
-
-    with gnosis_inquirer.database.conn.read_ctx() as cursor:
-        refreshed_events = DBHistoryEvents(gnosis_inquirer.database).get_history_events_internal(
-            cursor=cursor,
-            filter_query=EvmEventFilterQuery.make(tx_hashes=[tx_hash]),
+        gnosis_txs_decoder.decode_and_get_transaction_hashes(
+            ignore_cache=True, tx_hashes=[tx_hash],
         )
 
-        expected_events[0].identifier = 1
-        expected_events[0].notes = 'Pay 8.5 EUR to :merchant_code:5411: Lidl sagt Danke in Berlin :country:DE:'  # noqa: E501
-    assert refreshed_events == expected_events
+    with gnosis_inquirer.database.conn.read_ctx() as cursor:
+        refreshed_event, = events_db.get_history_events_internal(
+            cursor=cursor,
+            filter_query=filter_query,
+        )
+
+    assert refreshed_event.identifier is not None and refreshed_event.identifier > original_id
+    expected_events[0].identifier = refreshed_event.identifier
+    expected_events[0].notes = 'Pay 8.5 EUR to :merchant_code:5411: Lidl sagt Danke in Berlin :country:DE:'  # noqa: E501
+    assert refreshed_event == expected_events[0]
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

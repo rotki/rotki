@@ -115,7 +115,23 @@ def test_history_events_location_scopes(database: DBHandler) -> None:
 
 def test_data_issues_location_scopes(database: DBHandler) -> None:
     manager = DataIssuesManager(database)
-    for location in (LOCATION_ETHEREUM, LOCATION_OPTIMISM, LOCATION_KRAKEN):
+    events_db = DBHistoryEvents(database)
+    for idx, location in enumerate((LOCATION_ETHEREUM, LOCATION_OPTIMISM, LOCATION_KRAKEN)):
+        with database.user_write() as write_cursor:
+            event_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=HistoryEvent(
+                    group_identifier=f'issue-location-{idx}',
+                    sequence_index=0,
+                    timestamp=TimestampMS(1000 + idx),
+                    location=location,
+                    asset=A_ETH,
+                    amount=ONE,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                ),
+            )
+        assert event_id is not None
         manager.write_issue(
             kind=IssueKind.NEGATIVE_BALANCE,
             location=location,
@@ -123,7 +139,7 @@ def test_data_issues_location_scopes(database: DBHandler) -> None:
             protocol=None,
             asset=A_ETH.identifier,
             payload={
-                'event_identifier': 1,
+                'event_identifier': event_id,
                 'in_memory_negative_amount': '-1',
                 'derived_balance_before_event': '1',
             },

@@ -1463,6 +1463,20 @@ def test_unmatched_exchange_transfer_issue_auto_remediated_and_resolved(
 def test_retry_unmatched_exchange_transfer_recovers_from_cancellation(database: DBHandler) -> None:
     """If remediation raises TaskCancelledError or an unexpected error, the issue transitions
     from AUTO_REMEDIATING -> UNRESOLVED instead of sticking in AUTO_REMEDIATING."""
+    with database.user_write() as write_cursor:
+        movement_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=AssetMovement(
+                group_identifier='kraken-cancel',
+                timestamp=ONCHAIN_TS,
+                location=LOCATION_KRAKEN,
+                location_label='Kraken',
+                event_subtype=HistoryEventSubType.SPEND,
+                asset=A_ETH,
+                amount=FVal('1'),
+            ),
+        )
+    assert movement_id is not None
     manager = DataIssuesManager(database)
     uet_id = manager.write_issue(
         kind=IssueKind.UNMATCHED_EXCHANGE_TRANSFER,
@@ -1471,7 +1485,7 @@ def test_retry_unmatched_exchange_transfer_recovers_from_cancellation(database: 
         protocol=None,
         asset=A_ETH.identifier,
         payload={
-            'event_identifier': 999,
+            'event_identifier': movement_id,
             'group_identifier': 'kraken-cancel',
             'subtype': 'spend',
             'amount': '1',

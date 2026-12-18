@@ -1837,6 +1837,16 @@ def test_partial_export_pushes_predicates_to_sql_and_scopes_data_issues(
         price_map={(A_ETH, JAN_10_2024): '1000', (A_ETH, FEB_15_2024): '2000'},
     )
     with database.user_write() as write_cursor:
+        unrelated_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=make_evm_event(
+                Timestamp(FEB_15_2024 + 60),
+                HistoryEventType.RECEIVE,
+                amount='1',
+            ),
+            skip_tracking=True,
+        )
+        assert unrelated_id is not None
         write_cursor.executemany(
             'INSERT INTO data_issues ('
             'kind, location, location_label, protocol, asset, event_identifier, '
@@ -1850,7 +1860,7 @@ def test_partial_export_pushes_predicates_to_sql_and_scopes_data_issues(
                 ),
                 (
                     IssueKind.MISSING_COST_BASIS.value, LOCATION_ETHEREUM, TEST_ADDR1, '',
-                    A_ETH.identifier, 999_999, FEB_15_2024 * 1000, FEB_15_2024 * 1000,
+                    A_ETH.identifier, unrelated_id, FEB_15_2024 * 1000, FEB_15_2024 * 1000,
                     IssueSeverity.WARNING.value, IssueState.OPEN.value, '{}', FEB_15_2024,
                 ),
                 (
@@ -1881,7 +1891,7 @@ def test_partial_export_pushes_predicates_to_sql_and_scopes_data_issues(
             sell_id: f'{IssueKind.INCOMPLETE_SWAP.value},{IssueKind.MISSING_PRICE.value}',
         }
         # Narrow path filters event_identifier in SQL (returning only 1 event-scoped row,
-        # not the unrelated 999_999 issue) and resolves incomplete swaps via a separate lookup.
+        # not the unrelated issue) and resolves incomplete swaps via a separate lookup.
         assert len(narrow_cursor.queries) == 2
         assert 'json_each' in narrow_cursor.queries[0][0]
         assert narrow_cursor.queries[0][1] == 1
@@ -1897,7 +1907,7 @@ def test_partial_export_pushes_predicates_to_sql_and_scopes_data_issues(
         assert 'json_each' not in broad_cursor.queries[0][0]
         assert _load_open_event_data_issues(cursor=read_cursor, event_ids=None) == {
             sell_id: f'{IssueKind.INCOMPLETE_SWAP.value},{IssueKind.MISSING_PRICE.value}',
-            999_999: IssueKind.MISSING_COST_BASIS.value,
+            unrelated_id: IssueKind.MISSING_COST_BASIS.value,
         }
 
     loaded_counts: list[int] = []

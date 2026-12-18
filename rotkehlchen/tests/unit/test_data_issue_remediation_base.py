@@ -10,6 +10,9 @@ from unittest.mock import Mock, patch
 import pytest
 
 from rotkehlchen.concurrency import Task, TaskCancelledError, cancellable_sleep, current_token
+from rotkehlchen.constants import ONE
+from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
@@ -21,7 +24,10 @@ from rotkehlchen.history.data_issues.remediation.base import (
     RemediationPipeline,
     RemediationWorkerStuckError,
 )
+from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
+from rotkehlchen.types import TimestampMS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -120,6 +126,22 @@ def test_pipeline_records_completion_when_work_finishes_after_timeout(database: 
 
 
 def _make_issue(database: DBHandler) -> DataIssue:
+    with database.user_write() as write_cursor:
+        event_id = DBHistoryEvents(database).add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='remediation-base-event',
+                sequence_index=0,
+                timestamp=TimestampMS(1),
+                location=LOCATION_ETHEREUM,
+                location_label='0xaccount',
+                asset=A_ETH,
+                amount=ONE,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+            ),
+        )
+    assert event_id is not None
     manager = DataIssuesManager(database)
     issue_id = manager.write_issue(
         kind=IssueKind.NEGATIVE_BALANCE,
@@ -128,7 +150,7 @@ def _make_issue(database: DBHandler) -> DataIssue:
         protocol=None,
         asset='ETH',
         payload={
-            'event_identifier': 1,
+            'event_identifier': event_id,
             'in_memory_negative_amount': '-1',
             'derived_balance_before_event': '0',
         },

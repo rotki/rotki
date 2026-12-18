@@ -1124,13 +1124,14 @@ def test_summary_open_data_issues_with_alias_filters(database: DBHandler) -> Non
             'asset': A_USDC.identifier,
             'event_identifier': zero_spend_id,
         },
-        # Unmatched open issue on an unrelated wallet/chain so fallback bucket query always runs
+        # Unmatched open bucket-scoped issue on an unrelated wallet/chain so fallback bucket
+        # query always runs
         {
             'kind': IssueKind.NEGATIVE_BALANCE,
             'location': LOCATION_OPTIMISM,
             'location_label': TEST_ADDR2,
             'asset': A_BTC.identifier,
-            'event_identifier': 999_999,
+            'event_identifier': None,
         },
     ])
 
@@ -4158,6 +4159,13 @@ def test_summary_cutoff_keeps_issues_on_reverse_dated_movement_dependencies(
             'present_legs': [{'event_identifier': unrelated_id}, {'event_identifier': out_id}],
         }),
     )
+    with database.user_write() as cursor:
+        unrelated_swap_id = events_db.add_history_event(
+            cursor,
+            make_evm_event(Timestamp(out_ts + 1), _T.RECEIVE, asset=A_USDC),
+            skip_tracking=True,
+        )
+    assert unrelated_swap_id is not None
     insert_data_issue(
         database=database,
         kind=IssueKind.INCOMPLETE_SWAP,
@@ -4165,8 +4173,8 @@ def test_summary_cutoff_keeps_issues_on_reverse_dated_movement_dependencies(
         location_label=TEST_ADDR1,
         asset=A_USDC.identifier,
         ts_start=out_ts,
-        event_identifier=unrelated_id + 999,
-        payload_json=json.dumps({'present_legs': [{'event_identifier': unrelated_id + 999}]}),
+        event_identifier=unrelated_swap_id,
+        payload_json=json.dumps({'present_legs': [{'event_identifier': unrelated_swap_id}]}),
     )
     summary_with_swap = query_pnl_report_summary(database, report_filter)
     assert_preloaded_parity(database, report_filter, summary_with_swap)

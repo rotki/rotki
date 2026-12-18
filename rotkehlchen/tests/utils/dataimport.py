@@ -1252,7 +1252,14 @@ def assert_nexo_results(rotki: Rotkehlchen, websocket_connection: WebsocketReade
         location_label='NXT4OTjYHHRW6xseMpUarHKKT',
         notes='Interest from Nexo',
     )]
-    assert events == expected_events
+    assert len(events) == len(expected_events)
+    assert len({event.identifier for event in events if event.identifier is not None}) == len(events)  # noqa: E501
+    for actual, expected in zip(events, expected_events, strict=True):
+        assert_is_equal_history_event(
+            actual=actual,
+            expected=expected,
+            compare_group_identifier=True,
+        )
 
 
 def assert_shapeshift_trades_import_results(rotki: Rotkehlchen):
@@ -2948,7 +2955,11 @@ def assert_binance_import_results(rotki: Rotkehlchen, websocket_connection: Webs
     assert websocket_connection.messages_num() == 0
 
 
-def assert_rotki_generic_trades_import_results(rotki: Rotkehlchen, websocket_connection: WebsocketReader):  # noqa: E501
+def assert_rotki_generic_trades_import_results(
+        rotki: Rotkehlchen,
+        websocket_connection: WebsocketReader,
+        identifier_offset: int = 0,
+) -> int:
     websocket_connection.wait_until_messages_num(num=1, timeout=10)
     assert websocket_connection.pop_message() == {
         'type': 'progress_updates',
@@ -3105,7 +3116,12 @@ def assert_rotki_generic_trades_import_results(rotki: Rotkehlchen, websocket_con
         asset=A_USD,
         amount=FVal('5.1345'),
     )]
+    if identifier_offset:
+        for event in expected_events:
+            assert event.identifier is not None
+            event.identifier += identifier_offset
     assert events == expected_events
+    return max(event.identifier for event in events if event.identifier is not None)
 
 
 def assert_rotki_generic_events_import_results(rotki: Rotkehlchen, websocket_connection: WebsocketReader):  # noqa: E501
@@ -3221,13 +3237,18 @@ def assert_rotki_generic_events_import_results(rotki: Rotkehlchen, websocket_con
 def assert_is_equal_history_event(
         actual: HistoryBaseEntry,
         expected: HistoryBaseEntry,
+        compare_group_identifier: bool = False,
 ) -> None:
-    """Compares two `HistoryEvent` objects omitting the `group_identifier` as its
-    generated randomly upon import."""
+    """Compares two `HistoryEvent` objects omitting the DB-assigned `identifier` and,
+    by default, the `group_identifier` as it is generated randomly upon import."""
+    assert type(actual) is type(expected)
     actual_dict = actual.serialize()
-    actual_dict.pop('group_identifier')
     expected_dict = expected.serialize()
-    expected_dict.pop('group_identifier')
+    assert actual_dict.pop('identifier') is not None
+    expected_dict.pop('identifier')
+    if not compare_group_identifier:
+        actual_dict.pop('group_identifier')
+        expected_dict.pop('group_identifier')
     assert actual_dict == expected_dict
 
 
@@ -3331,8 +3352,13 @@ def assert_bitcoin_tax_trades_import_results(
 
         assert len(history_events) == 7  # events from trades import + 1
         assert len(expected_history_events) == 1
-        history_events = history_events[6:]  # only check the last event
-        for actual, expected in zip(history_events, expected_history_events, strict=True):
+        trade_max_id = max(
+            event.identifier for event in history_events[:6] if event.identifier is not None
+        )
+        spending_events = history_events[6:]  # only check the last event
+        assert spending_events[0].identifier is not None
+        assert spending_events[0].identifier > trade_max_id
+        for actual, expected in zip(spending_events, expected_history_events, strict=True):
             assert_is_equal_history_event(actual=actual, expected=expected)
 
     else:

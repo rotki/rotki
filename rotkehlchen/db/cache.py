@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any, Final, TypedDict, Unpack, overload
 
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.db.constants import EXTRAINTERNALTXPREFIX
+from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.types import BTCAddress, ChecksumEvmAddress, SolanaAddress, Timestamp
 from rotkehlchen.utils.misc import ts_now_in_ms
 from rotkehlchen.utils.mixins.enums import Enum
@@ -313,11 +314,24 @@ _ADVANCE_VERSION: Final = (
 def track_history_event_deletions(write_cursor: DBCursor) -> None:
     """Invalidate accounting in the deleting transaction, even for direct SQL and reused IDs.
 
-    All user DB writes share one connection. A temporary trigger on that writer covers
+    All user DB writes share one connection. Temporary triggers on that writer cover
     committed batches and incremental opening balances without rescanning past events before
     each profit adjustment. The regular deletion helper also accounts for linked events.
     """
     now_ms = "CAST(unixepoch('subsec') * 1000 AS INTEGER)"
+    # A cascade loses the issue range used by _earliest_straddling_group_ts(). The
+    # anchor has the lowest ID, but an earlier leg can survive its deletion. Widen
+    # only cost basis here. The parent deletion below advances the version markers.
+    write_cursor.execute(
+        'CREATE TEMP TRIGGER IF NOT EXISTS track_deleted_swap_anchors '
+        'AFTER DELETE ON main.data_issues '
+        f"WHEN OLD.kind = '{IssueKind.INCOMPLETE_SWAP}' AND OLD.ts_start < OLD.ts_end "
+        'AND OLD.event_identifier IS NOT NULL '
+        'AND NOT EXISTS (SELECT 1 FROM history_events WHERE identifier = OLD.event_identifier) '
+        'BEGIN INSERT INTO key_value_cache(name, value) VALUES '
+        f"('{DBCacheStatic.STALE_COST_BASIS_FROM_TS.value}', OLD.ts_start) "
+        f'{_KEEP_EARLIEST_TS}; END',
+    )
     write_cursor.execute(
         'CREATE TEMP TRIGGER IF NOT EXISTS track_history_event_deletions '
         'AFTER DELETE ON main.history_events BEGIN '

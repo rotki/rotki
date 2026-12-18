@@ -85,7 +85,7 @@ from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
-from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.misc import RemoteError, StaleHistoryError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
@@ -129,7 +129,6 @@ from rotkehlchen.tasks.events import (
 from rotkehlchen.tasks.historical_balances import (
     MIN_EVENTS_PROCESSED_TO_SLEEP,
     Bucket,
-    StaleHistoryError,
     _get_wallet_protocol,
     get_single_exchange_labels,
     process_historical_balances,
@@ -2697,13 +2696,25 @@ def _record_failure(
         database: DBHandler,
         cost_basis_pass: _CostBasisPass,
         modification_ts_at_start: str | None,
+        from_ts: TimestampMS | None = None,
 ) -> None:
     """Record that a pass failed, keeping what it committed usable by the next pass.
 
     If nothing changed the events since the pass started, both modification markers are reset
-    together, so that the progress the pass recorded still matches the stale marker.
+    together, so that the progress the pass recorded still matches the stale marker. If
+    flushing pending issues detects a concurrently deleted event, discard the stale pass
+    progress and mark the range for retry without masking the original failure.
     """
-    _write_cost_basis_issues(database, cost_basis_pass)
+    history_stale = False
+    try:
+        _write_cost_basis_issues(database, cost_basis_pass)
+    except StaleHistoryError:
+        history_stale = True
+        cost_basis_pass.pending_issues = []
+        log.info(
+            'History changed while flushing pending cost basis issues after a failure; '
+            'discarding stale pass progress',
+        )
     with database.user_write() as write_cursor:
         database.set_static_cache(
             write_cursor=write_cursor,
@@ -2717,7 +2728,16 @@ def _record_failure(
                 DBCacheStatic.COST_BASIS_STALLED_SINCE.value,
             ),
         )
-        if modification_ts_at_start is not None:
+        if history_stale:
+            write_cursor.execute(
+                'DELETE FROM key_value_cache WHERE name IN (?, ?)',
+                (
+                    DBCacheStatic.COST_BASIS_PASS_PROCESSED_TS.value,
+                    DBCacheStatic.COST_BASIS_PASS_MODIFICATION_TS.value,
+                ),
+            )
+            invalidate_deleted_event_caches(write_cursor=write_cursor, from_ts=from_ts or 0)
+        elif modification_ts_at_start is not None:
             write_cursor.execute(
                 'UPDATE key_value_cache SET value = ? WHERE name IN (?, ?) AND value = ?',
                 (
@@ -3245,6 +3265,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 database=database,
                 cost_basis_pass=cost_basis_pass,
                 modification_ts_at_start=modification_ts_at_start,
+                from_ts=from_ts,
             )
 
     if interrupted is not None:

@@ -345,6 +345,10 @@ class DataIntegrityError(Exception):
     """Raised when an operation would corrupt or destroy data that is already stored in the DB."""
 
 
+class StaleHistoryError(Exception):
+    """History changed while deriving rows. Roll back the batch and retry the pass."""
+
+
 class AccountingError(Exception):
     """Fatal error while processing accounting events during a PnL report"""
 

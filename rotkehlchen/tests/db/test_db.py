@@ -250,6 +250,7 @@ TABLES_AT_INIT = [
     'history_event_link_ignores',
     'history_events_backup',
     'chain_events_info_backup',
+    'sqlite_sequence',  # created by SQLite for AUTOINCREMENT tables
 ]
 
 

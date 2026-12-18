@@ -27,6 +27,7 @@ from rotkehlchen.chain.evm.decoding.hop.constants import CPT_HOP
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.chain.evm.structures import EvmTxReceipt
 from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants.assets import (
     A_BTC,
     A_DAI,
@@ -3039,6 +3040,37 @@ def test_retry_rebasing_issue_finishes_remediation_state(
         database: DBHandler,
         messages_aggregator: MessagesAggregator,
 ) -> None:
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        first_event_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(1000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_DAI,
+                amount=FVal('10'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+        second_event_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(2000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_DAI,
+                amount=FVal('10'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+    assert first_event_id is not None and second_event_id is not None
     issues_manager = DataIssuesManager(database)
     issue_id = issues_manager.write_issue(
         kind=IssueKind.REBASING_TOKEN,
@@ -3047,7 +3079,7 @@ def test_retry_rebasing_issue_finishes_remediation_state(
         protocol=None,
         asset=A_DAI.identifier,
         payload={
-            'event_identifier': 1,
+            'event_identifier': first_event_id,
             'block_number': 100,
             'reason': 'archive_node_unavailable',
         },
@@ -3093,7 +3125,7 @@ def test_retry_rebasing_issue_finishes_remediation_state(
         protocol=None,
         asset=A_DAI.identifier,
         payload={
-            'event_identifier': 2,
+            'event_identifier': second_event_id,
             'block_number': 200,
             'reason': 'archive_node_unavailable',
         },
@@ -4659,8 +4691,10 @@ def test_reprocess_resolves_negative_balance_issue_when_no_events_remain_at_from
         database: DBHandler,
         messages_aggregator: MessagesAggregator,
 ) -> None:
-    """Deleting a stopping spend and reprocessing from its timestamp resolves the issue even when
-    no events remain at or after `from_ts`, while leaving earlier open issues intact."""
+    """Deleting a stopping spend cascades its issue immediately while keeping its stop row until
+    reprocessing; partial processing clears only covered stops, unaffected earlier issues remain
+    open, full deletion removes all event-scoped issues, and empty-history reprocessing clears
+    the remaining stops."""
     events_db = DBHistoryEvents(database)
     issues_manager = DataIssuesManager(database)
     with database.user_write() as write_cursor:
@@ -4703,6 +4737,7 @@ def test_reprocess_resolves_negative_balance_issue_when_no_events_remain_at_from
                 amount=FVal('2'),
             ),
         )
+    assert earlier_spend_id is not None and bad_spend_id is not None
 
     assert process_historical_balances(database, messages_aggregator) is True
     issues_before = {
@@ -4711,26 +4746,155 @@ def test_reprocess_resolves_negative_balance_issue_when_no_events_remain_at_from
     }
     assert issues_before[earlier_spend_id].state == IssueState.OPEN
     assert issues_before[bad_spend_id].state == IssueState.OPEN
+    with database.conn.read_ctx() as cursor:
+        assert set(cursor.execute(
+            'SELECT asset, event_identifier FROM bucket_processing_stops',
+        ).fetchall()) == {
+            (A_DAI.identifier, earlier_spend_id),
+            (A_EUR.identifier, bad_spend_id),
+        }
 
-    # Delete the spend at ts=2_000 so reprocessing from ts=2_000 hits total_events == 0.
-    assert bad_spend_id is not None
+    # Deleting the stopping event cascades its issue immediately while keeping its stop row
+    # until reprocessing runs.
     events_db.delete_history_events_by_identifier([bad_spend_id])
+    issues_after_delete = {
+        issue.event_identifier: issue
+        for issue in issues_manager.list_issues()
+    }
+    assert bad_spend_id not in issues_after_delete
+    assert issues_after_delete[earlier_spend_id].state == IssueState.OPEN
+    with database.conn.read_ctx() as cursor:
+        assert set(cursor.execute(
+            'SELECT asset, event_identifier FROM bucket_processing_stops',
+        ).fetchall()) == {
+            (A_DAI.identifier, earlier_spend_id),
+            (A_EUR.identifier, bad_spend_id),
+        }
+
+    # Partial reprocessing from ts=2_000 (where total_events == 0) clears only the covered stop
+    # while leaving the earlier stop and earlier open issue untouched.
     assert process_historical_balances(
         database=database,
         msg_aggregator=messages_aggregator,
         from_ts=TimestampMS(2_000),
     ) is True
+    issues_after_partial = {
+        issue.event_identifier: issue
+        for issue in issues_manager.list_issues()
+    }
+    assert list(issues_after_partial) == [earlier_spend_id]
+    assert issues_after_partial[earlier_spend_id].state == IssueState.OPEN
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT asset, event_identifier FROM bucket_processing_stops',
+        ).fetchall() == [(A_DAI.identifier, earlier_spend_id)]
 
+    # Deleting all remaining events cascades all remaining event-scoped issues immediately,
+    # and empty-history reprocessing clears the remaining stops.
+    with database.user_write() as write_cursor:
+        write_cursor.execute('DELETE FROM history_events')
+    assert issues_manager.list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT asset, event_identifier FROM bucket_processing_stops',
+        ).fetchall() == [(A_DAI.identifier, earlier_spend_id)]
+
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=messages_aggregator,
+        from_ts=None,
+    ) is True
+    assert issues_manager.list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM bucket_processing_stops').fetchone()[0] == 0
+
+
+def test_reprocess_resolves_negative_balance_issue_when_stopping_event_is_ignored(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """When a stopping event still exists in history_events (e.g. marked ignored) and no active
+    events remain at from_ts, reprocessing resolves its issue instead of deleting it and clears
+    only the covered stop."""
+    events_db = DBHistoryEvents(database)
+    issues_manager = DataIssuesManager(database)
+    with database.user_write() as write_cursor:
+        earlier_spend_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='early_bad_spend',
+                sequence_index=0,
+                timestamp=TimestampMS(500),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_DAI,
+                amount=FVal('5'),
+            ),
+        )
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='eur_in',
+                sequence_index=0,
+                timestamp=TimestampMS(1_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_EUR,
+                amount=FVal('1'),
+            ),
+        )
+        bad_spend_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=HistoryEvent(
+                group_identifier='eur_bad_spend',
+                sequence_index=0,
+                timestamp=TimestampMS(2_000),
+                location=LOCATION_KRAKEN,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_EUR,
+                amount=FVal('2'),
+            ),
+        )
+    assert earlier_spend_id is not None and bad_spend_id is not None
+
+    assert process_historical_balances(database, messages_aggregator) is True
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'UPDATE history_events SET ignored = 1 WHERE identifier = ?',
+            (bad_spend_id,),
+        )
+    # Parent event still exists, so its issue remains OPEN until reprocessing runs.
+    issues_before_reprocess = {
+        issue.event_identifier: issue
+        for issue in issues_manager.list_issues()
+    }
+    assert issues_before_reprocess[bad_spend_id].state == IssueState.OPEN
+    assert issues_before_reprocess[earlier_spend_id].state == IssueState.OPEN
+
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=messages_aggregator,
+        from_ts=TimestampMS(2_000),
+    ) is True
     issues_after_partial = {
         issue.event_identifier: issue
         for issue in issues_manager.list_issues()
     }
     assert issues_after_partial[bad_spend_id].state == IssueState.RESOLVED
     assert issues_after_partial[earlier_spend_id].state == IssueState.OPEN
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT asset, event_identifier FROM bucket_processing_stops',
+        ).fetchall() == [(A_DAI.identifier, earlier_spend_id)]
 
-    # Deleting all remaining events and running a full pass (from_ts=None) resolves earlier too.
     with database.user_write() as write_cursor:
-        write_cursor.execute('DELETE FROM history_events')
+        write_cursor.execute(
+            'UPDATE history_events SET ignored = 1 WHERE identifier = ?',
+            (earlier_spend_id,),
+        )
     assert process_historical_balances(
         database=database,
         msg_aggregator=messages_aggregator,
@@ -4741,6 +4905,9 @@ def test_reprocess_resolves_negative_balance_issue_when_no_events_remain_at_from
         for issue in issues_manager.list_issues()
     }
     assert issues_after_full[earlier_spend_id].state == IssueState.RESOLVED
+    assert issues_after_full[bad_spend_id].state == IssueState.RESOLVED
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM bucket_processing_stops').fetchone()[0] == 0
 
 
 @pytest.mark.parametrize(
@@ -5257,6 +5424,27 @@ def test_profit_adjustment_after_flushed_deletion(database: DBHandler, withdrawn
         ).fetchone() == ('3',)
 
 
+def _insert_history_event_with_identifier(
+        cursor: DBCursor,
+        event: HistoryBaseEntry,
+        identifier: int,
+) -> int:
+    """Explicitly insert a history event with a chosen identifier to simulate manual ID reuse."""
+    for idx, (insertquery, _, bindings) in enumerate(event.serialize_for_db()):
+        if idx == 0:
+            query = insertquery.replace(
+                'history_events(', 'history_events(identifier, ', 1,
+            ).replace(
+                'VALUES(', 'VALUES(?, ', 1,
+            ).replace(
+                'VALUES (', 'VALUES (?, ', 1,
+            )
+            cursor.execute(f'INSERT INTO {query}', (identifier, *bindings))
+        else:
+            cursor.execute(f'INSERT INTO {insertquery}', (identifier, *bindings))
+    return identifier
+
+
 @pytest.mark.parametrize('db_settings', [{'auto_create_profit_events': True}])
 @pytest.mark.parametrize('deleted', ['earlier', 'replaced', 'raw'])
 def test_profit_adjustment_rejects_stale_history(database: DBHandler, deleted: str) -> None:
@@ -5289,8 +5477,8 @@ def test_profit_adjustment_rejects_stale_history(database: DBHandler, deleted: s
             ) is None
             if deleted == 'replaced':
                 with database.user_write() as write_cursor:
-                    assert events_db.add_history_event(
-                        write_cursor, _make_balance_event(5000, '8'),
+                    assert _insert_history_event_with_identifier(
+                        write_cursor, _make_balance_event(5000, '8'), later.identifier,
                     ) == later.identifier
         return events
 
@@ -5326,14 +5514,14 @@ def test_profit_adjustments_allow_own_writes(database: DBHandler) -> None:
 
 @contextmanager
 def _reuse_id_after_rollback(database: DBHandler, identifier: int) -> Generator[DBCursor]:
-    """Simulate another writer immediately filling the gap once the writer lock is released."""
+    """Simulate another writer restoring the old ID once the writer lock is released."""
     try:
         with database.conn.write_ctx() as cursor:
             yield cursor
     finally:
         with database.conn.write_ctx() as cursor:
-            assert DBHistoryEvents(database).add_history_event(
-                cursor, _make_balance_event(3000),
+            assert _insert_history_event_with_identifier(
+                cursor, _make_balance_event(3000), identifier,
             ) == identifier
 
 
@@ -5361,3 +5549,500 @@ def test_metrics_deletion_checked_before_writer_release(database: DBHandler) -> 
     with database.conn.read_ctx() as cursor:
         assert cursor.execute('SELECT COUNT(*) FROM event_metrics').fetchone()[0] == 0
     assert _get_stale_cache_values(database)[0] == 0
+
+
+@pytest.mark.parametrize('stop_kind', [
+    IssueKind.NEGATIVE_BALANCE,
+    IssueKind.INVALID_EVENT_AMOUNT,
+])
+def test_deleting_stopping_event_cascades_issue_and_stop_lifecycle(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+        stop_kind: IssueKind,
+) -> None:
+    """Deleting a stopping event (NEGATIVE_BALANCE or INVALID_EVENT_AMOUNT) cascades its issue
+    immediately while keeping bucket_processing_stops with nullable issue/group links; failed or
+    cancelled reprocessing preserves the stop, while successful reprocessing replaces or clears
+    it."""
+    events_db = DBHistoryEvents(database)
+    issues_manager = DataIssuesManager(database)
+    stop_amount = FVal('2') if stop_kind == IssueKind.NEGATIVE_BALANCE else FVal('-0.5')
+    with database.user_write() as write_cursor:
+        receive_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_make_balance_event(1000, '1'),
+        )
+        stop_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(2000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=stop_amount,
+                location_label=TEST_ADDR1,
+            ),
+        )
+        later_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=_make_balance_event(3000, '0.5'),
+        )
+    assert receive_id is not None and stop_id is not None and later_id is not None
+
+    assert process_historical_balances(database, messages_aggregator) is True
+    open_issues = issues_manager.list_issues()
+    assert len(open_issues) == 1
+    assert open_issues[0].kind == stop_kind.value
+    assert open_issues[0].event_identifier == stop_id
+
+    _, _, stops_before = HistoricalBalancesManager(database).get_balances_at_events(
+        event_identifiers=[later_id],
+    )
+    assert stops_before[later_id].event_identifier == stop_id
+    assert stops_before[later_id].issue_kind == stop_kind
+    assert stops_before[later_id].issue_id == open_issues[0].id
+    assert stops_before[later_id].group_identifier is not None
+
+    # Deleting the stopping event cascades its issue immediately, while the stop survives with
+    # nullable issue_id and group_identifier links until reprocessing succeeds.
+    assert events_db.delete_history_events_by_identifier([stop_id], force_delete=True) is None
+    assert issues_manager.list_issues() == []
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT event_identifier, event_timestamp, issue_kind FROM bucket_processing_stops',
+        ).fetchall() == [(stop_id, 2000, stop_kind.value)]
+    _, _, stops_after_delete = HistoricalBalancesManager(database).get_balances_at_events(
+        event_identifiers=[later_id],
+    )
+    assert stops_after_delete[later_id].event_identifier == stop_id
+    assert stops_after_delete[later_id].issue_kind == stop_kind
+    assert stops_after_delete[later_id].issue_id is None
+    assert stops_after_delete[later_id].group_identifier is None
+
+    # Failed or cancelled reprocessing before finalization must preserve the surviving stop row.
+    for exc in (RuntimeError('processing failed'), TaskCancelledError('processing cancelled')):
+        with (
+            patch(
+                'rotkehlchen.tasks.historical_balances._finalize_processing',
+                side_effect=exc,
+            ),
+            pytest.raises(type(exc)),
+        ):
+            process_historical_balances(
+                database=database,
+                msg_aggregator=messages_aggregator,
+                from_ts=TimestampMS(2000),
+            )
+        with database.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                'SELECT event_identifier, event_timestamp, issue_kind '
+                'FROM bucket_processing_stops',
+            ).fetchall() == [(stop_id, 2000, stop_kind.value)]
+
+    # Successful reprocessing replaces the stop when another stopping event exists.
+    with database.user_write() as write_cursor:
+        replacement_stop_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(2500),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal('5'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+    assert replacement_stop_id is not None
+    assert replacement_stop_id > later_id > stop_id
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=messages_aggregator,
+        from_ts=TimestampMS(2000),
+    ) is True
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT event_identifier, event_timestamp, issue_kind FROM bucket_processing_stops',
+        ).fetchall() == [(replacement_stop_id, 2500, IssueKind.NEGATIVE_BALANCE.value)]
+    replacement_issues = issues_manager.list_issues()
+    assert len(replacement_issues) == 1
+    assert replacement_issues[0].event_identifier == replacement_stop_id
+    assert replacement_issues[0].id > open_issues[0].id
+
+    # Deleting the replacement stop and reprocessing successfully clears the stop completely.
+    assert events_db.delete_history_events_by_identifier(
+        [replacement_stop_id],
+        force_delete=True,
+    ) is None
+    assert issues_manager.list_issues() == []
+    assert process_historical_balances(
+        database=database,
+        msg_aggregator=messages_aggregator,
+        from_ts=TimestampMS(2500),
+    ) is True
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM bucket_processing_stops').fetchone()[0] == 0
+        assert cursor.execute(
+            'SELECT metric_value FROM event_metrics WHERE event_identifier = ?',
+            (later_id,),
+        ).fetchone() == ('1.5',)
+
+
+@pytest.mark.parametrize('issue_case', [
+    'negative_balance',
+    'invalid_event_amount',
+    'unmatched_bridge',
+    'rebasing_token',
+])
+def test_concurrent_deletion_before_write_issue_aborts_and_marks_stale(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+        issue_case: str,
+) -> None:
+    """Deleting an event between issue detection and DataIssuesManager.write_issue() aborts
+    historical balance processing as stale rather than raising IntegrityError or marking the pass
+    clean, and retrying succeeds."""
+    events_db = DBHistoryEvents(database)
+    with database.user_write() as write_cursor:
+        if issue_case == 'negative_balance':
+            target_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('2'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+        elif issue_case == 'invalid_event_amount':
+            target_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.SPEND,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_ETH,
+                    amount=FVal('-1'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+        elif issue_case == 'unmatched_bridge':
+            events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=_make_balance_event(1000, '5'),
+            )
+            target_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.BRIDGE,
+                    asset=A_ETH,
+                    amount=FVal('1'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+        else:  # rebasing_token
+            events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(500),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_DAI,
+                    amount=FVal('10'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+            events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(1000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.DEPOSIT,
+                    event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                    asset=A_DAI,
+                    amount=FVal('10'),
+                    location_label=TEST_ADDR1,
+                    counterparty=CPT_LIQUITY,
+                ),
+            )
+            target_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(2000),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.WITHDRAWAL,
+                    event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+                    asset=A_DAI,
+                    amount=FVal('12'),
+                    location_label=TEST_ADDR1,
+                    counterparty=CPT_LIQUITY,
+                ),
+            )
+    assert target_id is not None
+
+    original_write = DataIssuesManager.write_issue_with_state
+    deleted = False
+
+    def delete_before_write(
+            self: DataIssuesManager,
+            *args: Any,
+            **kwargs: Any,
+    ) -> tuple[int, str | IssueState]:
+        nonlocal deleted
+        payload = kwargs.get('payload')
+        if not deleted and isinstance(payload, dict) and payload.get('event_identifier') == target_id:  # noqa: E501
+            deleted = True
+            with database.user_write() as cursor:
+                cursor.execute('DELETE FROM history_events WHERE identifier = ?', (target_id,))
+        return original_write(self, *args, **kwargs)
+
+    if issue_case == 'rebasing_token':
+        GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=True)
+    try:
+        with (
+            patch.object(DataIssuesManager, 'write_issue_with_state', delete_before_write),
+            patch.object(database.msg_aggregator, 'add_message') as add_msg_mock,
+        ):
+            assert process_historical_balances(
+                database=database,
+                msg_aggregator=messages_aggregator,
+            ) is False
+        assert deleted is True
+        assert DataIssuesManager(database).list_issues() == []
+        assert _get_stale_cache_values(database)[0] == 0
+        if issue_case == 'negative_balance':
+            assert not any(
+                call.kwargs.get('message_type') == WSMessageType.NEGATIVE_BALANCE_DETECTED
+                for call in add_msg_mock.call_args_list
+            )
+
+        assert process_historical_balances(
+            database=database,
+            msg_aggregator=messages_aggregator,
+            from_ts=TimestampMS(0),
+        ) is True
+        assert DataIssuesManager(database).list_issues() == []
+        assert _get_stale_cache_values(database)[0] is None
+    finally:
+        if issue_case == 'rebasing_token':
+            GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=False)
+
+
+def test_retry_rebasing_issue_cascaded_deletion_does_not_mask_outcome(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+) -> None:
+    """When a rebasing issue is cascaded away during retry_rebasing_token_issue(), NotFoundError
+    is treated as done on success and never masks an original processing failure or
+    cancellation."""
+    events_db = DBHistoryEvents(database)
+    issues_manager = DataIssuesManager(database)
+
+    def seed_remediating_issue(ts: int) -> tuple[int, int]:
+        with database.user_write() as write_cursor:
+            event_id = events_db.add_history_event(
+                write_cursor=write_cursor,
+                event=EvmEvent(
+                    tx_ref=make_evm_tx_hash(),
+                    sequence_index=0,
+                    timestamp=TimestampMS(ts),
+                    location=LOCATION_ETHEREUM,
+                    event_type=HistoryEventType.RECEIVE,
+                    event_subtype=HistoryEventSubType.NONE,
+                    asset=A_DAI,
+                    amount=FVal('10'),
+                    location_label=TEST_ADDR1,
+                ),
+            )
+        assert event_id is not None
+        issue_id = issues_manager.write_issue(
+            kind=IssueKind.REBASING_TOKEN,
+            location=LOCATION_ETHEREUM,
+            location_label=TEST_ADDR1,
+            protocol=None,
+            asset=A_DAI.identifier,
+            payload={
+                'event_identifier': event_id,
+                'block_number': ts,
+                'reason': 'archive_node_unavailable',
+            },
+            ts_start=ts,
+            ts_end=ts,
+        )
+        issues_manager.retry_auto_remediation(issue_id)
+        return event_id, issue_id
+
+    # 1) Event deleted during successful reprocessing: NotFoundError treated as completed.
+    event_ok, issue_ok = seed_remediating_issue(1000)
+
+    def delete_and_succeed(*_args: Any, **_kwargs: Any) -> bool:
+        assert events_db.delete_history_events_by_identifier([event_ok], force_delete=True) is None
+        return True
+
+    with patch(
+        'rotkehlchen.tasks.historical_balances.process_historical_balances',
+        side_effect=delete_and_succeed,
+    ):
+        retry_rebasing_token_issue(
+            database=database,
+            msg_aggregator=messages_aggregator,
+            chains_aggregator=MagicMock(),
+            issue_id=issue_ok,
+            from_ts=TimestampMS(1000),
+        )
+    assert issues_manager.list_issues() == []
+
+    # 2) Event deleted before processing raises RuntimeError or TaskCancelledError: original
+    # exception propagates untouched instead of being masked by NotFoundError.
+    for ts, exc in (
+        (2000, RuntimeError('archive rpc failed')),
+        (3000, TaskCancelledError('task cancelled')),
+    ):
+        event_fail, issue_fail = seed_remediating_issue(ts)
+
+        def delete_and_raise(
+                *_args: Any,
+                _event_id: int = event_fail,
+                _exc: BaseException = exc,
+                **_kwargs: Any,
+        ) -> bool:
+            assert events_db.delete_history_events_by_identifier(
+                [_event_id],
+                force_delete=True,
+            ) is None
+            raise _exc
+
+        with (
+            patch(
+                'rotkehlchen.tasks.historical_balances.process_historical_balances',
+                side_effect=delete_and_raise,
+            ),
+            pytest.raises(type(exc), match=str(exc)),
+        ):
+            retry_rebasing_token_issue(
+                database=database,
+                msg_aggregator=messages_aggregator,
+                chains_aggregator=MagicMock(),
+                issue_id=issue_fail,
+                from_ts=TimestampMS(ts),
+            )
+        assert issues_manager.list_issues() == []
+
+    # 3) Deleting an AUTO_REMEDIATING rebasing event between write_issue_with_state() and
+    # update_state() inside _write_rebasing_issue() aborts balance processing as stale.
+    with database.user_write() as write_cursor:
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(3500),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_DAI,
+                amount=FVal('10'),
+                location_label=TEST_ADDR1,
+            ),
+        )
+        events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(4000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.DEPOSIT,
+                event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+                asset=A_DAI,
+                amount=FVal('10'),
+                location_label=TEST_ADDR1,
+                counterparty=CPT_LIQUITY,
+            ),
+        )
+        rebasing_withdraw_id = events_db.add_history_event(
+            write_cursor=write_cursor,
+            event=EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(5000),
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.WITHDRAWAL,
+                event_subtype=HistoryEventSubType.WITHDRAW_FROM_PROTOCOL,
+                asset=A_DAI,
+                amount=FVal('12'),
+                location_label=TEST_ADDR1,
+                counterparty=CPT_LIQUITY,
+            ),
+        )
+    assert rebasing_withdraw_id is not None
+    remediating_id = issues_manager.write_issue(
+        kind=IssueKind.REBASING_TOKEN,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        protocol=CPT_LIQUITY,
+        asset=A_DAI.identifier,
+        payload={
+            'event_identifier': rebasing_withdraw_id,
+            'block_number': None,
+            'reason': 'unsupported_bucket',
+        },
+        ts_start=5000,
+        ts_end=5000,
+    )
+    issues_manager.retry_auto_remediation(remediating_id)
+
+    original_update_state = DataIssuesManager.update_state
+    cascaded_before_update = False
+
+    def delete_before_update_state(
+            self: DataIssuesManager,
+            *args: Any,
+            **kwargs: Any,
+    ) -> Any:
+        nonlocal cascaded_before_update
+        if not cascaded_before_update and kwargs.get('issue_id') == remediating_id:
+            cascaded_before_update = True
+            with database.user_write() as cursor:
+                cursor.execute(
+                    'DELETE FROM history_events WHERE identifier = ?',
+                    (rebasing_withdraw_id,),
+                )
+        return original_update_state(self, *args, **kwargs)
+
+    GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=True)
+    try:
+        with patch.object(DataIssuesManager, 'update_state', delete_before_update_state):
+            assert process_historical_balances(
+                database=database,
+                msg_aggregator=messages_aggregator,
+            ) is False
+        assert cascaded_before_update is True
+        assert _get_stale_cache_values(database)[0] == 0
+    finally:
+        GlobalDBHandler.set_asset_flag(A_DAI.identifier, AssetFlag.REBASING, enabled=False)

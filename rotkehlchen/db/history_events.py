@@ -798,12 +798,12 @@ class DBHistoryEvents:
                 f"AND value IN ({','.join('?' * len(group_ids))})",
                 list(group_ids),
             )
-            # Also drop the deleted events' backups: identifiers (rowids) get reused
-            # after deletion and save_history_event_backup keeps the earliest row per
-            # identifier, so a surviving backup could later be restored over an
-            # unrelated event. A backup for a deleted event is unrestorable anyway --
+            # Also drop the deleted events' backups: history_events_backup has no FK to
+            # history_events, and a backup for a deleted event is unrestorable anyway --
             # every restore flow finds its targets via history_event_links, which
-            # cascade away with the event.
+            # cascade away with the event. Even though history_events.identifier uses
+            # AUTOINCREMENT so deleted identifiers are not reused, cleaning up avoids
+            # leaking orphaned backup rows.
             write_cursor.execute(
                 f"DELETE FROM history_events_backup WHERE identifier IN ({','.join('?' * len(deleted_ids))})",  # noqa: E501
                 deleted_ids,

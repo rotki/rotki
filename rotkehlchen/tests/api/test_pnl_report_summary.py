@@ -215,7 +215,7 @@ def test_pnl_report_summary_filter_schema_wiring(rotkehlchen_api_server: APIServ
         location=LOCATION_OPTIMISM,
         location_label='0x0000000000000000000000000000000000000099',
         asset=A_BTC.identifier,
-        event_identifier=999_999,
+        event_identifier=None,
         ts_start=JAN_10_2024,
     )
 
