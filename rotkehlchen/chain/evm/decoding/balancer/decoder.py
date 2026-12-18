@@ -22,6 +22,7 @@ from rotkehlchen.chain.evm.decoding.structures import (
     DecoderContext,
     EvmDecodingOutput,
 )
+from rotkehlchen.chain.evm.types import RemoteDataQueryStatus
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.misc import bytes_to_address
@@ -60,14 +61,7 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
             self,
             evm_inquirer=evm_inquirer,
             cache_type_to_check_for_freshness=BALANCER_CACHE_TYPE_MAPPING[counterparty],
-            query_data_method=lambda inquirer, cache_type, msg_aggregator, reload_all: query_balancer_data(  # noqa: E501
-                inquirer=inquirer,
-                cache_type=cache_type,
-                protocol=counterparty,
-                msg_aggregator=msg_aggregator,
-                version=BALANCER_VERSION_MAPPING[counterparty],
-                reload_all=reload_all,
-            ),
+            query_data_method=query_balancer_data,
             read_data_from_cache_method=read_fn,
             chain_id=evm_inquirer.chain_id,
         )
@@ -75,6 +69,10 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
         self.implementation_version: Literal[1, 2, 3] = BALANCER_VERSION_MAPPING[counterparty]
         protocol = 'Balancer' if counterparty.startswith('balancer') else 'Beets'
         self.protocol_label: str = f'{protocol} v{counterparty[-1:]}'
+
+    def ensure_cache_is_fresh(self) -> RemoteDataQueryStatus:
+        """The Balancer pool API is gone, so only use the pools already cached."""
+        return RemoteDataQueryStatus.NO_UPDATE
 
     @property
     def pools(self) -> set[ChecksumEvmAddress]:

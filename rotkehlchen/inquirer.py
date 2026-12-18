@@ -306,6 +306,7 @@ def get_underlying_asset_price(token: EvmToken) -> tuple[Price | None, CurrentPr
         price = get_balancer_pool_price(
             pool_token=token,
             evm_inquirer=Inquirer.get_evm_manager(chain_id=token.chain_id).node_inquirer,
+            inquirer=Inquirer(),  # Initialize here to avoid a circular import
         )
     elif token.protocol == CPT_AURA_FINANCE:
         price = get_aura_pool_price(

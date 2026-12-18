@@ -7,7 +7,7 @@ from dataclasses import replace
 from http import HTTPStatus
 from itertools import starmap
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest import mock
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -28,6 +28,7 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import (
     CPT_BALANCER_V2,
     CPT_BALANCER_V3,
 )
+from rotkehlchen.chain.evm.decoding.balancer.utils import get_balancer_pool_price
 from rotkehlchen.chain.evm.decoding.beefy_finance.constants import CPT_BEEFY_FINANCE
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE, CURVE_CHAIN_ID
 from rotkehlchen.chain.evm.decoding.curve.curve_cache import (
@@ -94,7 +95,7 @@ from rotkehlchen.constants.resolver import ethaddress_to_identifier, evm_address
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.globaldb.manual_price_oracles import ManualCurrentOracle
@@ -2258,11 +2259,35 @@ def test_find_balancer_pool_price(database: DBHandler, inquirer_defi: Inquirer) 
             weight=FVal('0.5'),
         )],
     )
+    bal_weth_token = get_or_create_evm_token(  # v2 weighted pool
+        userdb=database,
+        evm_address=string_to_evm_address('0x5c6Ee304399DBdB9C8Ef030aB642B10820DB8F56'),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC20,
+        symbol='B-80BAL-20WETH',
+        name='Balancer 80 BAL 20 WETH',
+        decimals=18,
+        protocol=CPT_BALANCER_V2,
+        underlying_tokens=[UnderlyingToken(
+            address=string_to_evm_address('0xba100000625a3754423978a60c9317c58a424e3D'),
+            token_kind=TokenKind.ERC20,
+            weight=FVal('0.8'),
+        ), UnderlyingToken(
+            address=string_to_evm_address('0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2'),
+            token_kind=TokenKind.ERC20,
+            weight=FVal('0.2'),
+        )],
+    )
+    price = inquirer_defi.find_usd_price(asset=bal_weth_token)
+    assert price.is_close(FVal('0.6438844087'), max_diff='1e-8')
+
+    # composable stable pool, whose own BPT is excluded from its tokens and supply.
+    # It was drained in the November 2025 exploit, hence the tiny price.
     price = inquirer_defi.find_usd_price(asset=pufeth_wseth_token)
-    assert price.is_close(FVal('2619.2784'), max_diff='1e-4')
+    assert price.is_close(FVal('0.0000536156952'), max_diff='1e-14')
 
     price = inquirer_defi.find_usd_price(asset=ring_wsteth_token)
-    assert price.is_close(FVal('5.1319'), max_diff='1e-4')
+    assert price.is_close(FVal('1.3063961883'), max_diff='1e-8')
 
     price = inquirer_defi.find_usd_price(asset=prf_usdc_token)
     assert price == ZERO_PRICE  # This CoW AMM pool has zero liquidity and supply, so ZERO_PRICE is correct  # noqa: E501
@@ -2311,11 +2336,137 @@ def test_find_balancer_v3_pool_price(database: DBHandler, inquirer_defi: Inquire
         )],
     )
 
+    wrapped_tokens = (  # Aave static aTokens, which are ERC4626 vaults
+        '0x7Bc3485026Ac48b6cf9BaF0A377477Fff5703Af8',
+        '0xC71Ea051a5F82c67ADcF634c36FFE6334793D24C',
+        '0xD4fa2D31b7968E448877f69A96DE69f5de8cD23E',
+    )
+    boosted_stables_token = get_or_create_evm_token(  # v3 pool of ERC4626 wrapped tokens
+        userdb=database,
+        evm_address=string_to_evm_address('0x85B2b559bC2D21104C4DEFdd6EFcA8A20343361D'),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC20,
+        symbol='Aave GHO/USDT/USDC',
+        name='Balancer Aave GHO/USDT/USDC',
+        decimals=18,
+        protocol=CPT_BALANCER_V3,
+        underlying_tokens=[UnderlyingToken(
+            address=string_to_evm_address(address),
+            token_kind=TokenKind.ERC20,
+            weight=FVal(1) / 3,
+        ) for address in wrapped_tokens],
+    )
     price = inquirer_defi.find_usd_price(asset=oseth_waweth_token)
-    assert price == FVal('4407.38372893843922592300785701555915054361348676355223729348537322198887813713')  # noqa: E501
+    assert price.is_close(FVal('1493.9754197779'), max_diff='1e-8')
 
     price = inquirer_defi.find_usd_price(asset=fluid_wsteth_weth_token)
-    assert price == FVal('4387.46380885547713516547271593303658059129307871331714940131303950662658698146')  # noqa: E501
+    assert price.is_close(FVal('1505.8228657521'), max_diff='1e-8')
+
+    price = inquirer_defi.find_usd_price(asset=boosted_stables_token)
+    assert price.is_close(FVal('1.0621243181'), max_diff='1e-8')
+
+    # when no oracle prices the ERC4626 wrapped tokens, their underlying tokens are used
+    real_find_usd_prices = Inquirer.find_usd_prices
+    with patch.object(
+        target=Inquirer,
+        attribute='find_usd_prices',
+        side_effect=lambda assets, **kwargs: {
+            asset: ZERO_PRICE if asset.identifier.split(':')[-1] in wrapped_tokens else price
+            for asset, price in real_find_usd_prices(assets, **kwargs).items()
+        },
+    ):
+        assert FVal('1.0621342670').is_close(get_balancer_pool_price(
+            pool_token=boosted_stables_token,
+            evm_inquirer=inquirer_defi.get_evm_manager(chain_id=ChainID.ETHEREUM).node_inquirer,
+            inquirer=inquirer_defi,
+        ), max_diff='1e-8')
+
+
+def _price_mocked_balancer_v2_pool(
+        balances: list[int],
+        total_supply: int,
+        prices: dict[str, Price],
+        token_b: Literal['broken', 'plain', 'vault'],
+) -> tuple[Price, MagicMock, MagicMock]:
+    """Price a mocked v2 pool of tokens A and B, with no node or oracle queried.
+
+    `prices` maps token addresses to their oracle price. Token B is either `broken`
+    (creating it as an asset fails), a `plain` token, or an ERC4626 `vault` wrapping
+    token U one to one. Returns the price, the token creation mock and the price query mock.
+    """
+    def call_contract(method_name: str, arguments: list[int] | None = None, **_: Any) -> Any:
+        if method_name == 'asset' and token_b != 'vault':
+            raise RemoteError('not an ERC4626 vault', cause=FailureCause.REMOTE_REJECTED)
+
+        return {
+            'getPoolId': b'',
+            'getPoolTokens': (['A', 'B'], balances, 0),
+            'totalSupply': total_supply,
+            'asset': 'U',
+            'convertToAssets': arguments[0] if arguments else 0,
+        }[method_name]
+
+    def create_token(evm_address: str, **_: Any) -> MagicMock:
+        if evm_address == 'B' and token_b == 'broken':
+            raise NotERC20Conformant('B is broken')
+        return MagicMock(identifier=evm_address, decimals=18)
+
+    (evm_inquirer := MagicMock()).call_contract.side_effect = call_contract
+    (inquirer := MagicMock()).find_usd_prices.side_effect = lambda assets: {
+        asset: prices.get(asset.identifier, ZERO_PRICE) for asset in assets
+    }
+    with patch(
+        'rotkehlchen.chain.evm.decoding.balancer.utils.get_or_create_evm_token',
+        side_effect=create_token,
+    ) as create_token_mock:
+        return get_balancer_pool_price(
+            pool_token=MagicMock(protocol=CPT_BALANCER_V2, evm_address='P', decimals=18),
+            evm_inquirer=evm_inquirer,
+            inquirer=inquirer,
+        ), create_token_mock, inquirer.find_usd_prices
+
+
+def test_balancer_pool_price_skips_empty_and_drained_tokens() -> None:
+    """An empty pool and a token the pool holds none of are never created or priced."""
+    price, create_token_mock, find_prices_mock = _price_mocked_balancer_v2_pool(
+        balances=[0, 0],
+        total_supply=0,
+        prices={},
+        token_b='plain',
+    )
+    assert price == ZERO_PRICE
+    assert create_token_mock.call_count == 0
+    assert find_prices_mock.call_count == 0
+
+    # B can't be created, so the pool is only priced if the drained B is skipped
+    price, create_token_mock, find_prices_mock = _price_mocked_balancer_v2_pool(
+        balances=[2 * 10**18, 0],
+        total_supply=10**18,
+        prices={'A': Price(FVal(3))},
+        token_b='broken',
+    )
+    assert price == FVal(6)
+    assert [x.kwargs['evm_address'] for x in create_token_mock.call_args_list] == ['A']
+    assert [[a.identifier for a in x.args[0]] for x in find_prices_mock.call_args_list] == [['A']]
+
+
+@pytest.mark.parametrize(('token_b', 'prices', 'expected'), [
+    ('plain', {'A': Price(FVal(2))}, ZERO_PRICE),  # B has no price
+    ('vault', {'A': Price(FVal(2))}, ZERO_PRICE),  # nor does the token U that B wraps
+    ('vault', {'A': Price(FVal(2)), 'U': Price(FVal(5))}, FVal(7)),  # B is priced from U
+])
+def test_balancer_pool_price_unpriced_token(
+        token_b: Literal['plain', 'vault'],
+        prices: dict[str, Price],
+        expected: FVal,
+) -> None:
+    """A pool with a token that has no price is not priced, rather than understated."""
+    assert _price_mocked_balancer_v2_pool(
+        balances=[10**18, 10**18],
+        total_supply=10**18,
+        prices=prices,
+        token_b=token_b,
+    )[0] == expected
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])

@@ -3,7 +3,6 @@ from unittest.mock import MagicMock, patch
 
 import machineid
 import pytest
-import requests
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.rest import _premium_failure_cause
@@ -18,7 +17,6 @@ from rotkehlchen.banks.errors import (
     BankRateLimited,
     BankSchemaDrift,
 )
-from rotkehlchen.chain.evm.decoding.balancer.utils import query_balancer_api
 from rotkehlchen.constants.assets import A_BTC, A_EUR, A_USD
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.api import PremiumAuthenticationError, PremiumPermissionError
@@ -212,22 +210,6 @@ def test_premium_failure_cause_follows_what_was_wrapped(
 ])
 def test_cause_for_credential_check(status_code: HTTPStatus, expected_cause: FailureCause) -> None:
     assert cause_for_credential_check(status_code) == expected_cause
-
-
-def test_balancer_malformed_json_is_bad_data() -> None:
-    response = requests.Response()
-    response.status_code = HTTPStatus.OK
-    response._content = b'not json'
-    with (
-        patch(
-            'rotkehlchen.chain.evm.decoding.balancer.utils.requests.post',
-            return_value=response,
-        ),
-        pytest.raises(RemoteError) as excinfo,
-    ):
-        query_balancer_api(query='query', variables={})
-
-    assert excinfo.value.cause == FailureCause.BAD_DATA
 
 
 def test_nft_current_price_reads_its_own_entry_and_leaves_out_a_module_failure() -> None:

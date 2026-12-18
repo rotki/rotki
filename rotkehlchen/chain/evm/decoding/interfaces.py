@@ -475,6 +475,15 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         """Called whenever the cache is updated. Can be overwritten by subclasses to trigger a
         logic whenever the cache is updated."""
 
+    def ensure_cache_is_fresh(self) -> RemoteDataQueryStatus:
+        """Query the remote source and save its data if the cache is stale."""
+        return self.evm_inquirer.ensure_cache_data_is_updated(
+            cache_type=self.cache_type_to_check_for_freshness,
+            query_method=self.query_data_method,
+            chain_id=self.chain_id,
+            cache_key_parts=(str(self.chain_id.serialize_for_db()),) if self.chain_id else None,
+        )
+
     def reload_data(self) -> Mapping[ChecksumEvmAddress, tuple[Any, ...]] | None:
         """Make sure cache_data is recently queried from the remote source,
         saved in the DB and loaded to the decoder's memory.
@@ -482,12 +491,7 @@ class ReloadableCacheDecoderMixin(ReloadableDecoderMixin, ABC):
         If a query happens and any new mappings are generated they are returned,
         otherwise `None` is returned.
         """
-        status = self.evm_inquirer.ensure_cache_data_is_updated(
-            cache_type=self.cache_type_to_check_for_freshness,
-            query_method=self.query_data_method,
-            chain_id=self.chain_id,
-            cache_key_parts=(str(self.chain_id.serialize_for_db()),) if self.chain_id else None,
-        )
+        status = self.ensure_cache_is_fresh()
         pre_read_state = GlobalDBHandler().get_change_state()
         if (
             status in (RemoteDataQueryStatus.NO_UPDATE, RemoteDataQueryStatus.FAILED) and

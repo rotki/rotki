@@ -5,26 +5,32 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 import requests
 
+from rotkehlchen.assets.utils import token_normalized_value_decimals
+from rotkehlchen.constants import ZERO
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, cause_for_status
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.externalapis.interface import ExternalServiceWithRecommendedApiKey
-from rotkehlchen.fval import FVal
+from rotkehlchen.externalapis.interface import ExternalServiceWithApiKey
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.serialization.deserialize import deserialize_fval, deserialize_solana_address
+from rotkehlchen.serialization.deserialize import (
+    deserialize_int_from_str,
+    deserialize_solana_address,
+)
 from rotkehlchen.types import ExternalService
-from rotkehlchen.utils.serialization import jsonloads_dict
+from rotkehlchen.utils.serialization import jsonloads_list
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.fval import FVal
     from rotkehlchen.types import SolanaAddress
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 JUPITER_API_URL: Final = 'https://api.jup.ag'
-JUPITER_PORTFOLIO_POSITIONS_ENDPOINT: Final = '/portfolio/v1/positions'
+JUPITER_BORROW_POSITIONS_ENDPOINT: Final = '/lend/v1/borrow/positions'
+JUPITER_BORROW_MARKETS: Final = ('main', 'ethena')
 
 
 class JupiterPositionReserve(NamedTuple):
@@ -38,13 +44,17 @@ class JupiterPosition(NamedTuple):
     reserves: list[JupiterPositionReserve]
 
 
-class Jupiter(ExternalServiceWithRecommendedApiKey):
+class Jupiter(ExternalServiceWithApiKey):
 
     def __init__(self, database: DBHandler) -> None:
         super().__init__(database=database, service_name=ExternalService.JUPITER)
 
-    def get_positions(self, owner: SolanaAddress) -> list[JupiterPosition]:
-        """Query Jupiter Portfolio API for Jupiter Lend positions of the given owner.
+    def get_positions(
+            self,
+            owner: SolanaAddress,
+            market: str,
+    ) -> list[JupiterPosition]:
+        """Query Jupiter Lend borrow positions for the given owner and market.
         May raise RemoteError if there was a problem with the remote query.
         """
         headers = {}
@@ -53,7 +63,8 @@ class Jupiter(ExternalServiceWithRecommendedApiKey):
 
         try:
             response = requests.get(
-                url=f'{JUPITER_API_URL}{JUPITER_PORTFOLIO_POSITIONS_ENDPOINT}/{owner}',
+                url=f'{JUPITER_API_URL}{JUPITER_BORROW_POSITIONS_ENDPOINT}',
+                params={'users': owner, 'market': market},
                 headers=headers,
                 timeout=CachedSettings().get_timeout_tuple(),
             )
@@ -77,7 +88,7 @@ class Jupiter(ExternalServiceWithRecommendedApiKey):
             )
 
         try:
-            raw_data = jsonloads_dict(response.text)
+            raw_data = jsonloads_list(response.text)
         except JSONDecodeError as e:
             raise RemoteError(
                 f'Jupiter API request {response.url} returned invalid JSON response: '
@@ -85,65 +96,52 @@ class Jupiter(ExternalServiceWithRecommendedApiKey):
                 cause=FailureCause.BAD_DATA,
             ) from e
 
-        return self._deserialize_positions(raw_data=raw_data)
+        return [
+            position for position in self._deserialize_positions(raw_data=raw_data)
+            if position.owner == owner
+        ]
 
     @staticmethod
-    def _deserialize_token_amount(raw_asset: dict[str, Any]) -> tuple[SolanaAddress, FVal]:
-        raw_asset_data = raw_asset['data']
-        return (
-            deserialize_solana_address(raw_asset_data['address']),
-            deserialize_fval(value=raw_asset_data['amount'], name='Jupiter token amount'),
-        )
-
-    @staticmethod
-    def _deserialize_positions(raw_data: dict[str, Any]) -> list[JupiterPosition]:
-        try:
-            owner = deserialize_solana_address(raw_data['owner'])
-            raw_elements = raw_data['elements']
-        except (DeserializationError, KeyError, TypeError) as e:
-            raise RemoteError(
-                f'Failed to deserialize Jupiter positions due to {e!s}',
-                cause=FailureCause.BAD_DATA,
-            ) from e
-
+    def _deserialize_positions(raw_data: list[dict[str, Any]]) -> list[JupiterPosition]:
         positions: list[JupiterPosition] = []
-        for raw_element in raw_elements:
+        for raw_position in raw_data:
             try:
-                element_type = raw_element['type']
-                element_data = raw_element['data']
-                reserves: list[JupiterPositionReserve] = []
-                if element_type == 'borrowlend':
-                    for raw_asset in element_data.get('suppliedAssets', []):
-                        token, amount = Jupiter._deserialize_token_amount(raw_asset=raw_asset)
-                        if amount != 0:
-                            reserves.append(JupiterPositionReserve(
-                                token=token,
-                                collateral_amount=amount,
-                                debt_amount=FVal(0),
-                            ))
-                    for raw_asset in element_data.get('borrowedAssets', []):
-                        token, amount = Jupiter._deserialize_token_amount(raw_asset=raw_asset)
-                        if amount != 0:
-                            reserves.append(JupiterPositionReserve(
-                                token=token,
-                                collateral_amount=FVal(0),
-                                debt_amount=amount,
-                            ))
-                elif element_type == 'liquidity':
-                    for raw_liquidity in element_data.get('liquidities', []):
-                        for raw_asset in raw_liquidity.get('assets', []):
-                            token, amount = Jupiter._deserialize_token_amount(raw_asset=raw_asset)
-                            if amount != 0:
-                                reserves.append(JupiterPositionReserve(
-                                    token=token,
-                                    collateral_amount=amount,
-                                    debt_amount=FVal(0),
-                                ))
+                if not isinstance(raw_owner := raw_position['ownerAddress'], str):
+                    raise DeserializationError('Invalid Jupiter position owner address')
 
-                if len(reserves) != 0:
+                owner = deserialize_solana_address(raw_owner)
+                vault = raw_position['vault']
+                reserves: list[JupiterPositionReserve] = []
+                # The API's borrow amount is already adjusted for dust and accrued interest.
+                for amount_key, token_key in (
+                    ('supply', 'supplyToken'),
+                    ('borrow', 'borrowToken'),
+                ):
+                    if (amount := deserialize_int_from_str(raw_position[amount_key], 'Jupiter position amount')) == 0:  # noqa: E501
+                        continue
+
+                    raw_token = vault[token_key]
+                    if (
+                        amount < 0 or
+                        not isinstance(decimals := raw_token['decimals'], int) or
+                        not 0 <= decimals <= 255
+                    ):
+                        raise DeserializationError('Invalid Jupiter position amount or token decimals')  # noqa: E501
+
+                    if not isinstance(raw_address := raw_token['address'], str):
+                        raise DeserializationError('Invalid Jupiter position token address')
+
+                    token = deserialize_solana_address(raw_address)
+                    value = token_normalized_value_decimals(amount, decimals)
+                    reserves.append(JupiterPositionReserve(
+                        token=token,
+                        collateral_amount=value if amount_key == 'supply' else ZERO,
+                        debt_amount=value if amount_key == 'borrow' else ZERO,
+                    ))
+
+                if reserves:
                     positions.append(JupiterPosition(owner=owner, reserves=reserves))
             except (DeserializationError, KeyError, TypeError, ValueError) as e:
-                log.error('Failed to deserialize Jupiter position due to %s. Skipping. Raw data: %s', e, raw_element)  # noqa: E501
-                continue
+                log.error('Failed to deserialize Jupiter position due to %s. Skipping. Raw data: %s', e, raw_position)  # noqa: E501
 
         return positions
