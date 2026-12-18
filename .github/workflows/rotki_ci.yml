@@ -109,7 +109,7 @@ jobs:
           persist-credentials: false
 
       - name: Run typos checker
-        uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b  # v1.51.1
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba  # v1.53.0
 
   code-analyze:
     name: 'Code analyze ${{ matrix.language }}'
@@ -133,14 +133,14 @@ jobs:
       # None of the three needs a build: javascript and python are read from source, and rust
       # is extracted through rust-analyzer.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370  # v4.39.1
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3  # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: none
 
       # The category keeps the existing javascript and python alert history attached.
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370  # v4.39.1
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3  # v4.39.6
         with:
           category: "/language:${{ matrix.language }}"
 
