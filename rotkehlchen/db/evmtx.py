@@ -880,15 +880,20 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
 
         marks = ','.join('?' * len(accounts))
         entrypoint_marks = ','.join('?' * len(ERC4337_ENTRYPOINTS))
+        # separate EXISTS for the Safe and the entrypoint logs, so both look the logs up by the
+        # (address, tx_id) index instead of reading every log of the transaction
         condition = (
             f'(T.from_address IN ({marks}) OR '
             f'{f"T.to_address IN ({marks}) OR " if sent_to_account else ""}EXISTS(SELECT 1 '
             'FROM evmtx_receipt_logs AS SL '
             'INNER JOIN evmtx_receipt_log_topics AS ST ON ST.log=SL.identifier '
-            f'WHERE SL.tx_id=T.identifier AND ((SL.address IN ({marks}) AND ST.topic_index=0 '
-            f'AND ST.topic=?) OR (SL.address IN ({entrypoint_marks}) AND ST.topic_index=2 '
-            f'AND ST.topic IN ({marks}) AND EXISTS(SELECT 1 FROM evmtx_receipt_log_topics AS T0 '
-            'WHERE T0.log=SL.identifier AND T0.topic_index=0 AND T0.topic=?)))))'
+            f'WHERE SL.address IN ({marks}) AND SL.tx_id=T.identifier AND ST.topic_index=0 '
+            'AND ST.topic=?) OR EXISTS(SELECT 1 FROM evmtx_receipt_logs AS SL '
+            'INNER JOIN evmtx_receipt_log_topics AS ST ON ST.log=SL.identifier '
+            f'WHERE SL.address IN ({entrypoint_marks}) AND SL.tx_id=T.identifier '
+            f'AND ST.topic_index=2 AND ST.topic IN ({marks}) AND EXISTS(SELECT 1 '
+            'FROM evmtx_receipt_log_topics AS T0 WHERE T0.log=SL.identifier '
+            'AND T0.topic_index=0 AND T0.topic=?)))'
         )
         return condition, [
             *accounts,
@@ -910,10 +915,11 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
         A transaction executed by a tracked smart account counts as made by it."""
         condition, bindings = self._own_transaction_condition(cursor=cursor, chain_id=chain_id)
         return cursor.execute(
-            'SELECT EXISTS(SELECT 1 FROM evm_transactions AS T '
-            'INNER JOIN evmtx_receipt_logs AS L ON L.tx_id=T.identifier '
-            f'WHERE T.chain_id=? AND L.address=? AND {condition})',
-            (chain_id.serialize_for_db(), address, *bindings),
+            # each transaction once, since an airdrop emits hundreds of logs in it
+            'SELECT EXISTS(SELECT 1 FROM (SELECT DISTINCT tx_id FROM evmtx_receipt_logs '
+            'WHERE address=?) AS L INNER JOIN evm_transactions AS T ON T.identifier=L.tx_id '
+            f'WHERE T.chain_id=? AND {condition})',
+            (address, chain_id.serialize_for_db(), *bindings),
         ).fetchone()[0] == 1
 
     def is_own_transaction(

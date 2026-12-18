@@ -1216,20 +1216,30 @@ def test_failed_nft_query_does_not_fail_the_address(
     assert queried_actions == ['tokentx', 'tokennfttx', 'token1155tx']
 
 
-def test_erc1155_transfers_wait_for_the_transactions(ethereum_manager: EthereumManager) -> None:
+@pytest.mark.parametrize('failed', ['txs', 'internaltxs', 'tokentxs'])
+def test_erc1155_transfers_wait_for_the_transactions(
+        ethereum_manager: EthereumManager,
+        failed: Literal['txs', 'internaltxs', 'tokentxs'],
+) -> None:
     """The ERC1155 spam filter keeps mass mints the address made by its stored transactions. If
-    they failed to be queried its own mints would be skipped, and their range saved for good."""
+    any failed to be queried its own mints would be skipped, and their range saved for good. A
+    smart account's own transactions only come from the internal and token transfer queries."""
     transactions = ethereum_manager.transactions
     queried_actions: list[str] = []
 
     def get_token_transfers(action: str, **kwargs: Any) -> RangeQueryOutcome:
         queried_actions.append(action)
+        if action == 'tokentx' and failed == 'tokentxs':
+            return RangeQueryOutcome.FAILED
         return RangeQueryOutcome.QUERIED
+
+    def outcome(range_type: str) -> RangeQueryOutcome:
+        return RangeQueryOutcome.FAILED if range_type == failed else RangeQueryOutcome.QUERIED
 
     end_ts = ts_now()
     with (
-        patch.object(transactions, '_get_transactions_for_range', return_value=RangeQueryOutcome.FAILED),  # noqa: E501
-        patch.object(transactions, '_get_internal_transactions_for_ranges', return_value=RangeQueryOutcome.QUERIED),  # noqa: E501
+        patch.object(transactions, '_get_transactions_for_range', return_value=outcome('txs')),
+        patch.object(transactions, '_get_internal_transactions_for_ranges', return_value=outcome('internaltxs')),  # noqa: E501
         patch.object(transactions, '_get_token_transfers_for_ranges', side_effect=get_token_transfers),  # noqa: E501
     ):
         assert transactions.single_address_query_transactions(

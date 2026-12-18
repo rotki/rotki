@@ -55,7 +55,7 @@ from rotkehlchen.types import (
 from rotkehlchen.utils.misc import address_to_bytes32
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.chain.ethereum.manager import EthereumManager
@@ -451,12 +451,13 @@ def _is_spammed_by_nft(
 def _is_spammed_by_erc1155(
         manager: EthereumManager,
         contract: ChecksumEvmAddress,
-        recipients: int = 1,
+        recipients: int | Sequence[int] = 1,
         other_contract_recipients: int = 0,
         token_id: int = 1,
 ) -> bool:
-    """Check an address whose only activity is a transaction sending ERC1155 tokens of the
-    contract to the given number of recipients, and of another contract to others"""
+    """Check an address whose only activity is transactions sending ERC1155 tokens of the
+    contract to the given number of recipients, one transaction per number, and of another
+    contract to others"""
     def make_log(address: ChecksumEvmAddress) -> dict[str, Any]:
         return {
             'data': '0x' + encode_abi(['uint256', 'uint256'], [token_id, 1]).hex(),
@@ -469,13 +470,15 @@ def _is_spammed_by_erc1155(
             'address': address.lower(),  # nodes return lowercase addresses
         }
 
-    receipt = {'logs': [
-        make_log(contract) for _ in range(recipients)
-    ] + [make_log(make_evm_address()) for _ in range(other_contract_recipients)]}
+    receipts = {make_evm_tx_hash(): {'logs': [
+        make_log(contract) for _ in range(count)
+    ] + [make_log(make_evm_address()) for _ in range(other_contract_recipients)]} for count in (
+        [recipients] if isinstance(recipients, int) else recipients
+    )}
     with (
         patch.object(manager.node_inquirer, 'get_blocknumber_by_time', return_value=1),
-        patch.object(manager.node_inquirer, 'get_transaction_receipt', return_value=receipt),
-        patch.object(manager.node_inquirer, 'get_token_transaction_hashes', side_effect=lambda action, **kwargs: iter([[make_evm_tx_hash()] if action == 'token1155tx' else []])),  # noqa: E501
+        patch.object(manager.node_inquirer, 'get_transaction_receipt', side_effect=receipts.__getitem__),  # noqa: E501
+        patch.object(manager.node_inquirer, 'get_token_transaction_hashes', side_effect=lambda action, **kwargs: iter([list(receipts) if action == 'token1155tx' else []])),  # noqa: E501
     ):
         return manager.transactions.address_has_been_spammed(make_evm_address())
 
@@ -496,6 +499,11 @@ def test_erc1155_tokens_make_an_address_active(ethereum_manager: EthereumManager
         ethereum_manager,
         contract,
         other_contract_recipients=MULTISEND_SPAM_THRESHOLD + 1,
+    ) is False
+    assert _is_spammed_by_erc1155(  # a multisend doesn't make the contract's later transfers spam
+        ethereum_manager,
+        contract,
+        recipients=[MULTISEND_SPAM_THRESHOLD + 1, 1],
     ) is False
 
     GlobalDBHandler.add_asset(EvmToken.initialize(

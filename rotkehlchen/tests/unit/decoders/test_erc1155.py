@@ -549,7 +549,7 @@ def test_contract_is_checked_once_per_transaction(
 
 
 @pytest.mark.parametrize(('method', 'expected_index'), [
-    ('user_sent_transaction_with_logs_of', 'idx_evmtx_receipt_logs_address (address=?'),
+    ('user_sent_transaction_with_logs_of', 'CO-ROUTINE L'),
     ('is_own_transaction', 'sqlite_autoindex_evm_transactions_1 (tx_hash=? AND chain_id=?)'),
 ])
 def test_own_transaction_queries_have_an_index(
@@ -558,8 +558,10 @@ def test_own_transaction_queries_have_an_index(
         method: str,
         expected_index: str,
 ) -> None:
-    """Without it all transactions of the chain and their logs are read for every airdrop.
-    The tracked accounts are bound as values, since a smart account can't be joined on."""
+    """Without the indexes all transactions of the chain and their logs are read for every
+    airdrop. The tracked accounts are bound as values, since a smart account can't be joined
+    on. A contract's transactions are deduplicated first, since an airdrop emits hundreds of
+    logs in one transaction."""
     with database.conn.read_ctx() as cursor:
         with patch.object(cursor, 'execute', wraps=cursor.execute) as spy:
             getattr(decoder.dbtx, method)(
@@ -571,7 +573,10 @@ def test_own_transaction_queries_have_an_index(
         plan = [row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {query}', bindings)]
 
     assert any(expected_index in step for step in plan), plan
-    assert not any(step.startswith('SCAN') and step != 'SCAN CONSTANT ROW' for step in plan), plan
+    # the Safe and the entrypoint logs are both found by address and transaction
+    assert sum(step == 'SEARCH SL USING COVERING INDEX idx_evmtx_receipt_logs_address (address=? AND tx_id=?)' for step in plan) == 2, plan  # noqa: E501
+    # only the constant row and the distinct transactions of the contract are scanned
+    assert not any(step.startswith('SCAN') and step not in {'SCAN CONSTANT ROW', 'SCAN L'} for step in plan), plan  # noqa: E501
 
 
 def test_contract_with_undecodable_name_is_queried_once(

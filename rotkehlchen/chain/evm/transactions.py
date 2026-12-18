@@ -420,9 +420,11 @@ class EvmTransactions(ABC):  # noqa: B024
         # not send. A failure leaves their range unrecorded for the next sync to retry, so it is
         # not reported as a failed query of the address's transaction history. The ERC1155 spam
         # filter skips mass mints the address did not make by the stored transactions, so they
-        # are not queried if the transactions failed, which would skip its own mints for good.
+        # are not queried if any transactions failed, which would skip its own mints for good. A
+        # smart account's transactions only come from the internal and token queries, since a
+        # bundler sends them.
         for action in ('tokennfttx', 'token1155tx'):
-            if action == 'token1155tx' and outcomes[0] == RangeQueryOutcome.FAILED:
+            if action == 'token1155tx' and RangeQueryOutcome.FAILED in outcomes:
                 continue
 
             self._get_token_transfers_for_ranges(
@@ -1581,7 +1583,6 @@ class EvmTransactions(ABC):  # noqa: B024
                 start_ts = Timestamp(result)
 
         checked_tokens = set()
-        erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
         with self.database.conn.read_ctx() as cursor:
             ignored_assets = self.database.get_ignored_asset_ids(cursor)
 
@@ -1600,6 +1601,8 @@ class EvmTransactions(ABC):  # noqa: B024
                 for tx_hash in token_tx_hashes:
                     raw_receipt_data = self.evm_inquirer.get_transaction_receipt(tx_hash)
                     detected_transfers = 0
+                    # per receipt, since a contract's verdict depends on its recipients here
+                    erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
                     for idx, log_entry in enumerate(raw_receipt_data['logs']):
                         if len(log_entry['topics']) == 0:
                             continue
