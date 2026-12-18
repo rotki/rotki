@@ -6,11 +6,7 @@ from functools import wraps
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, cast
 
 from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
-from rotkehlchen.api.websockets.typedefs import (
-    BackgroundTaskKind,
-    UserMessageEntry,
-    WSMessageType,
-)
+from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind, WSMessageType
 from rotkehlchen.chain.bitcoin.xpub import XpubManager
 from rotkehlchen.chain.ethereum.modules.makerdao.cache import (
     query_ilk_registry_and_maybe_update_cache,
@@ -44,6 +40,7 @@ from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import table_exists
 from rotkehlchen.errors.api import PremiumAuthenticationError, PremiumPermissionError
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.google_calendar import GoogleCalendarAPI
@@ -97,7 +94,6 @@ from rotkehlchen.types import (
     Timestamp,
     TimestampMS,
 )
-from rotkehlchen.user_messages import LocalDbProblem
 from rotkehlchen.utils.misc import ts_now
 
 from .events import process_eth2_events
@@ -1461,26 +1457,11 @@ class TaskManager:
     def _sync_google_calendar_task(self) -> None:
         """Background task to sync calendar events to Google Calendar."""
         google_calendar = GoogleCalendarAPI(self.database)
-
-        # Sync to Google Calendar (reads fresh DB snapshot under the profile lock)
         result = google_calendar.sync_events()
-        warnings = []
-        unresolved = result.get('unresolved_legacy_events')
-        if isinstance(unresolved, list) and len(unresolved) > 0:
-            count = len(unresolved)
-            noun = 'event' if count == 1 else 'events'
-            warnings.append(
-                f'Google Calendar sync skipped {count} existing calendar {noun} that require '
-                'confirmation before linking. Open Google Calendar settings and run a manual '
-                'sync to review and confirm them.',
-            )
         if errors := result.get('errors'):
-            noun = 'event' if len(errors) == 1 else 'events'
-            warnings.append(f'Google Calendar sync could not update {len(errors)} {noun}.')
-        if len(warnings) > 0:
-            self.msg_aggregator.add_warning(
-                ' '.join(warnings),
-                classification=LocalDbProblem(entry=UserMessageEntry.CALENDAR_EVENT),
+            raise RemoteError(
+                f'Google Calendar sync could not update {len(errors)} events',
+                cause=FailureCause.REMOTE_REJECTED,
             )
 
     def _maybe_query_graph_delegated_tokens(self) -> list[Task] | None:

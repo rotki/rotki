@@ -1,6 +1,5 @@
 from http import HTTPStatus
 from typing import TYPE_CHECKING
-from unittest.mock import patch
 
 import pytest
 import requests
@@ -514,34 +513,3 @@ def test_calendar_solana_address_validation(
         contained_in_msg='is not a solana address',
         status_code=HTTPStatus.BAD_REQUEST,
     )
-
-
-def test_google_calendar_create_new_requires_revision(rotkehlchen_api_server: APIServer) -> None:
-    url = api_url_for(rotkehlchen_api_server, 'googlecalendarresource')
-    with patch('rotkehlchen.api.services.integrations.GoogleCalendarAPI.sync_events') as sync:
-        assert_error_response(
-            requests.post(url, json={'calendar_id': 'cal', 'dismissed_sync_ids': ['entry']}),
-            contained_in_msg='dismissed_sync_ids',
-        )
-        assert_error_response(
-            requests.post(url, json={'calendar_id': 'cal', 'dismissed_events': ['entry']}),
-            contained_in_msg='dismissed_events',
-        )
-        sync.assert_not_called()
-        sync.return_value = {
-            'calendar_id': 'cal',
-            'events_processed': 1,
-            'events_created': 1,
-            'events_updated': 0,
-        }
-        result = assert_proper_sync_response_with_result(requests.post(
-            url,
-            json={'calendar_id': 'cal', 'dismissed_events': {'entry': 'reviewed'}},
-        ))
-        assert result == sync.return_value
-        sync.assert_called_once_with(
-            wait_for_lock=False,
-            expected_calendar_id='cal',
-            adopted_events=None,
-            dismissed_events={'entry': 'reviewed'},
-        )

@@ -5432,24 +5432,16 @@ def test_upgrade_db_53_to_54_calendar_restore(user_data_dir, messages_aggregator
     with patch.object(api, '_calendar_request') as request:
         request.return_value.status_code = 200
         request.return_value.json.return_value = {'items': [google_event]}
-        preview = api.sync_events()
-        assert preview['events_created'] == 0
-        assert [call.args[0] for call in request.call_args_list] == ['GET']
-        match, = preview['unresolved_legacy_events']
-        assert match['candidates'][0]['google_event_id'] == 'original'
-        result = api.sync_events(
-            expected_calendar_id='cal',
-            adopted_events={match['sync_id']: {
-                'google_event_id': 'original',
-                'etag': '"v1"',
-                'entry_revision': match['entry_revision'],
-            }},
-        )
+        result = api.sync_events()
+        assert result['events_created'] == 0
         assert result['events_updated'] == 1
-        assert [call.args[0] for call in request.call_args_list] == ['GET', 'GET', 'PATCH']
-        assert request.call_args.kwargs['headers'] == {'If-Match': '"v1"'}
+        assert [call.args[0] for call in request.call_args_list] == ['GET', 'PATCH']
+        with db.conn.read_ctx() as cursor:
+            sync_id = cursor.execute('SELECT sync_id FROM calendar').fetchone()[0]
+        assert sync_id != google_event['extendedProperties']['private'][ROTKI_EVENT_ID_PROPERTY]
+        assert request.call_args.kwargs['etag'] == '"v1"'
         assert request.call_args.kwargs['json_body'] == {
-            'extendedProperties': {'private': {ROTKI_EVENT_ID_PROPERTY: match['sync_id']}},
+            'extendedProperties': {'private': {ROTKI_EVENT_ID_PROPERTY: sync_id}},
         }
     db.logout()
 
