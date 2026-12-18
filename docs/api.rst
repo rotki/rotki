@@ -16706,11 +16706,13 @@ Google Calendar
    :resjson string calendar_id: The identifier of the Google calendar. Empty if there was nothing to sync.
    :resjson int events_processed: The number of calendar entries that were processed.
    :resjson int events_created: The number of events created in Google Calendar.
-   :resjson int events_updated: The number of events updated in Google Calendar.
+   :resjson int events_updated: The number of events updated in Google Calendar. Unchanged events are skipped.
+   :resjson array errors: Optional messages for individual events that could not be synced.
 
    :statuscode 200: The entries were synced.
    :statuscode 400: No account is connected or the sync failed.
    :statuscode 401: No user is currently logged in.
+   :statuscode 409: A Google Calendar sync is already running.
    :statuscode 500: Internal rotki error.
 
 .. http:delete:: /api/(version)/calendar/google

@@ -7,6 +7,11 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Google Calendar
+---------------
+
+* **Changed Endpoint**: ``POST /api/(version)/calendar/google`` returns ``409`` with cause ``conflict`` when a sync is already running. Unchanged events are skipped, and shared or recurring matches are reported in the optional ``errors`` list.
+
 Custom Location API
 -------------------
 
