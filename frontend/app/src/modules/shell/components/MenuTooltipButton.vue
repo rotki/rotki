@@ -3,12 +3,17 @@ import type { ForwardedProps } from '@/modules/core/common/forwarded-props';
 
 import { type ButtonProps, RuiButton, RuiTooltip } from '@rotki/ui-library';
 
+/** Named here so vue-tsc can write the declaration: the ui-library does not export `ButtonVariant`. */
+type MenuButtonVariant = NonNullable<ButtonProps['variant']>;
+
+type MenuButtonSize = NonNullable<ButtonProps['size']>;
+
 interface Props {
   tooltip: string;
   className?: string;
   href?: string;
-  variant?: ButtonProps['variant'];
-  size?: ButtonProps['size'];
+  variant?: MenuButtonVariant;
+  size?: MenuButtonSize;
   customColor?: boolean;
 }
 
