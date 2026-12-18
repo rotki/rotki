@@ -1,17 +1,17 @@
-from threading import Event
-from typing import Any, NamedTuple
+from threading import Barrier
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from rotkehlchen.chain.substrate.manager import (
-    SUBSTRATE_CODEC_LOCK,
-    SubstrateChainProperties,
-    SubstrateManager,
-)
+from rotkehlchen.chain.substrate.manager import SubstrateChainProperties, SubstrateManager
+from rotkehlchen.chain.substrate.rpc import SubstrateRpcClient, SubstrateRpcError
+from rotkehlchen.chain.substrate.ss58 import ss58_decode
+from rotkehlchen.chain.substrate.storage import system_account_storage_key
 from rotkehlchen.chain.substrate.types import (
     BlockNumber,
     KusamaNodeName,
+    NodeName,
     NodeNameAttributes,
     PolkadotNodeName,
     SubstrateAddress,
@@ -19,19 +19,109 @@ from rotkehlchen.chain.substrate.types import (
 from rotkehlchen.concurrency import result_of, spawn
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_DOT, A_KSM
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
+from rotkehlchen.tests.unit.test_substrate_storage import ACC1_KUSAMA_ACCOUNT_INFO
 from rotkehlchen.tests.utils.messages import consume_warnings
 from rotkehlchen.tests.utils.substrate import (
+    SUBSTRATE_ACC1_DOT_ADDR,
     SUBSTRATE_ACC1_KSM_ADDR,
     SUBSTRATE_ACC2_KSM_ADDR,
     attempt_connect_test_nodes,
 )
 from rotkehlchen.types import SupportedBlockchain
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
-class AccountInfo(NamedTuple):
-    value: dict[str, Any]
+BLOCK_HASH = '0x' + 'ab' * 32
+SPEC_VERSION = 2007002
+
+
+class FakeRpcClient:
+    """Answers the requests SubstrateManager makes for balances from fixed values"""
+
+    def __init__(
+            self,
+            values: dict[str, str | None] | None = None,
+            url: str = 'https://fake.node',
+            barrier: Barrier | None = None,
+            error: SubstrateRpcError | None = None,
+    ) -> None:
+        self.url = url
+        self.values = values or {}
+        self.barrier = barrier
+        self.error = error
+        self.queries: list[tuple[list[str], str]] = []
+
+    def finalized_head(self) -> str:
+        if self.error is not None:
+            raise self.error
+        return BLOCK_HASH
+
+    def spec_version(self, block_hash: str) -> int:
+        assert block_hash == BLOCK_HASH
+        return SPEC_VERSION
+
+    def query_storage_at(self, keys: Sequence[str], block_hash: str) -> dict[str, str | None]:
+        self.queries.append((list(keys), block_hash))
+        if self.barrier is not None:
+            self.barrier.wait()
+        return {key: self.values.get(key) for key in keys}
+
+    def close(self) -> None:
+        pass
+
+
+def _storage_key(address: str, ss58_format: int) -> str:
+    return system_account_storage_key(ss58_decode(address, ss58_format))
+
+
+ACC1_KSM_KEY = _storage_key(SUBSTRATE_ACC1_KSM_ADDR, 2)
+ACC2_KSM_KEY = _storage_key(SUBSTRATE_ACC2_KSM_ADDR, 2)
+ACC1_DOT_KEY = _storage_key(SUBSTRATE_ACC1_DOT_ADDR, 0)
+ACC1_KSM_AMOUNT = FVal('547.111172980019')  # (free + reserved) / 10**12
+
+
+def _make_manager(
+        reference: SubstrateManager,
+        chain: SupportedBlockchain,
+        clients: Sequence[FakeRpcClient],
+) -> SubstrateManager:
+    """A manager with no real nodes, whose nodes answer from the given fake clients"""
+    manager = SubstrateManager(
+        chain=chain,  # type: ignore[arg-type]  # a substrate chain
+        task_supervisor=reference.task_supervisor,
+        msg_aggregator=reference.msg_aggregator,
+        connect_at_start=(),
+        connect_on_startup=False,
+        own_rpc_endpoint='',
+    )
+    nodes: list[NodeName] = (
+        [KusamaNodeName.DWELLIR, KusamaNodeName.ONFINALITY, KusamaNodeName.STAKEWORLD]
+        if chain == SupportedBlockchain.KUSAMA
+        else [PolkadotNodeName.DWELLIR, PolkadotNodeName.ONFINALITY, PolkadotNodeName.STAKEWORLD]
+    )
+    manager.available_node_attributes_map = {
+        node: NodeNameAttributes(
+            node_interface=client,  # type: ignore[arg-type]  # duck-typed client
+            weight_block=BlockNumber(100 - idx),
+        ) for idx, (node, client) in enumerate(zip(nodes, clients, strict=False))
+    }
+    manager._set_available_nodes_call_order()
+    manager.chain_properties = (
+        SubstrateChainProperties(
+            ss58_format=2,
+            token=A_KSM.resolve_to_crypto_asset(),
+            token_decimals=12,
+        ) if chain == SupportedBlockchain.KUSAMA else SubstrateChainProperties(
+            ss58_format=0,
+            token=A_DOT.resolve_to_crypto_asset(),
+            token_decimals=10,
+        )
+    )
+    return manager
 
 
 @pytest.fixture(scope='module', name='kusama_available_node_attributes_map')
@@ -47,15 +137,30 @@ def test_get_account_balance(kusama_manager):
     assert balance >= ZERO
 
 
-def test_get_accounts_balance_invalid_account(kusama_manager):
-    """Test querying KSM balances with an invalid address adds the specific error
-    in `msg_aggregator` but also that the request is done for each available
-    node. RemoteError is raised by `request_available_nodes()`.
-    """
-    with pytest.raises(RemoteError) as e:
-        kusama_manager.get_accounts_balance([SUBSTRATE_ACC1_KSM_ADDR, '13mB8stSf1vdP7WzbVr82YPgGGF7cBK9N7KxiVEac9UQgYj8'])  # noqa: E501
+def test_get_accounts_balance_unreadable_account(polkadot_manager: SubstrateManager) -> None:
+    """A stored address that is not an account address of the chain, such as an account
+    index from before only account addresses were accepted, is skipped with a warning and
+    does not stop the balances of the other accounts."""
+    manager = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, [client := FakeRpcClient(
+        values={ACC1_KSM_KEY: ACC1_KUSAMA_ACCOUNT_INFO},
+    )])
+    account_index = SubstrateAddress('1FnKC')
+    assert manager.get_accounts_balance([
+        SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR),
+        account_index,
+    ]) == {SUBSTRATE_ACC1_KSM_ADDR: ACC1_KSM_AMOUNT}
+    assert client.queries == [([ACC1_KSM_KEY], BLOCK_HASH)]
+    warnings = consume_warnings(manager.msg_aggregator)
+    assert len(warnings) == 1
+    assert warnings[0].startswith('Skipping the kusama balance of 1FnKC')
 
-    assert 'kusama request failed after trying the following nodes' in str(e.value)
+    # with only unreadable accounts no node is asked at all
+    assert manager.get_accounts_balance([account_index]) == {}
+    assert len(client.queries) == 1
+    with pytest.raises(RemoteError, match='which is not a kusama account address') as e:
+        manager.get_account_balance(account_index)
+
+    assert e.value.cause == FailureCause.INVALID_INPUT
 
 
 def test_get_accounts_balance(kusama_manager):
@@ -84,161 +189,86 @@ def test_get_last_block(kusama_manager):
     assert last_block > BlockNumber(5740274)
 
 
-def test_get_account_balance_calculation(kusama_manager):
-    """Test `_get_account_balance()` balance calculation sums 'free' and 'reserved'
-    amounts and amends the decimals using the native token decimals.
-    """
-    mock_node_interface = MagicMock()
-    mock_node_interface.url.return_value = 'https://whatever.com'
-    mock_node_interface.query.return_value = AccountInfo(
-        value={
-            'nonce': 617,
-            'refcount': 1,
-            'data': {
-                'free': 92949368426409,
-                'reserved': 18055333327842,
-                'miscFrozen': 50000000000000,
-                'feeFrozen': 1000000000000,
-            },
-        },
-    )
-    balance = kusama_manager._get_account_balance(
-        account=SUBSTRATE_ACC1_KSM_ADDR,
-        node_interface=mock_node_interface,
-    )
-    assert balance == FVal(111.004701754251)  # (free + reserved)/10**12
+def test_accounts_balance_read_at_one_block(polkadot_manager: SubstrateManager) -> None:
+    """All accounts are read in one request at the finalized head, free and reserved are
+    summed and scaled by the token decimals, and an account with no storage is zero."""
+    client = FakeRpcClient(values={ACC1_KSM_KEY: ACC1_KUSAMA_ACCOUNT_INFO})
+    manager = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, [client])
+    assert manager.get_accounts_balance([
+        SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR),
+        SubstrateAddress(SUBSTRATE_ACC2_KSM_ADDR),
+    ]) == {SUBSTRATE_ACC1_KSM_ADDR: ACC1_KSM_AMOUNT, SUBSTRATE_ACC2_KSM_ADDR: ZERO}
+    assert client.queries == [([ACC1_KSM_KEY, ACC2_KSM_KEY], BLOCK_HASH)]
+    assert manager.get_account_balance(SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR)) == ACC1_KSM_AMOUNT  # noqa: E501
+    assert manager.get_accounts_balance([]) == {}
 
 
-def test_concurrent_account_queries_are_serialized(polkadot_manager: SubstrateManager) -> None:
-    """Polkadot and Kusama managers must not decode metadata concurrently."""
-    first_started, release_first = Event(), Event()
-    second_attempting, second_started = Event(), Event()
-    first_node_interface, second_node_interface = MagicMock(), MagicMock()
-    account_info = AccountInfo(value={'data': {'free': 1, 'reserved': 0}})
-    kusama_manager = SubstrateManager(
-        chain=SupportedBlockchain.KUSAMA,
-        task_supervisor=polkadot_manager.task_supervisor,
-        msg_aggregator=polkadot_manager.msg_aggregator,
-        connect_at_start=(),
-        connect_on_startup=False,
-        own_rpc_endpoint='',
-    )
-    polkadot_manager.chain_properties = SubstrateChainProperties(
-        ss58_format=0,
-        token=A_DOT.resolve_to_crypto_asset(),
-        token_decimals=10,
-    )
-    kusama_manager.chain_properties = SubstrateChainProperties(
-        ss58_format=2,
-        token=A_KSM.resolve_to_crypto_asset(),
-        token_decimals=12,
-    )
+@pytest.mark.parametrize('failing_client', [
+    FakeRpcClient(error=SubstrateRpcError('connection reset', cause=FailureCause.NETWORK)),
+    FakeRpcClient(error=SubstrateRpcError('method not found', cause=FailureCause.BAD_DATA)),
+    FakeRpcClient(values={ACC1_KSM_KEY: '0x' + '00' * 72}),  # unknown account layout
+    FakeRpcClient(values={ACC1_KSM_KEY: 'not hex'}),
+])
+def test_accounts_balance_fails_over(
+        polkadot_manager: SubstrateManager,
+        failing_client: FakeRpcClient,
+) -> None:
+    """A transport, RPC or decoding failure of one node moves on to the next node"""
+    manager = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, [
+        failing_client,
+        FakeRpcClient(values={ACC1_KSM_KEY: ACC1_KUSAMA_ACCOUNT_INFO}),
+    ])
+    assert manager.get_account_balance(SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR)) == ACC1_KSM_AMOUNT  # noqa: E501
 
-    def query_first(**kwargs: Any) -> AccountInfo:  # pylint: disable=unused-argument
-        first_started.set()
-        assert release_first.wait(timeout=5)
-        return account_info
+    failing_only = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, [failing_client])
+    with pytest.raises(RemoteError, match='kusama request failed after trying the following nodes: dwellir'):  # noqa: E501
+        failing_only.get_account_balance(SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR))
 
-    def query_second(**kwargs: Any) -> AccountInfo:  # pylint: disable=unused-argument
-        second_started.set()
-        return account_info
 
-    def get_second_balance() -> FVal:
-        second_attempting.set()
-        return kusama_manager._get_account_balance(
-            account=SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR),
-            node_interface=second_node_interface,
+def test_unknown_account_layout_error(polkadot_manager: SubstrateManager) -> None:
+    """An account layout rotki does not know fails closed, naming chain, node and runtime"""
+    client = FakeRpcClient(values={ACC1_KSM_KEY: '0x' + '00' * 72})
+    manager = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, [client])
+    with pytest.raises(RemoteError) as e:
+        manager._get_accounts_balance(
+            account_keys={SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR): ACC1_KSM_KEY},
+            node_interface=client,  # type: ignore[arg-type]  # duck-typed client
         )
 
-    first_node_interface.query.side_effect = query_first
-    second_node_interface.query.side_effect = query_second
-    first_task = spawn(
-        polkadot_manager._get_account_balance,
-        account=SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR),
-        node_interface=first_node_interface,
-    )
-    assert first_started.wait(timeout=5)
-    second_task = spawn(get_second_balance)
-    try:
-        assert second_attempting.wait(timeout=5)
-        assert second_started.wait(timeout=0.5) is False
-    finally:
-        release_first.set()
-
-    assert result_of(first_task) == FVal(10 ** -10)
-    assert result_of(second_task) == FVal(10 ** -12)
-    assert second_started.is_set()
+    assert e.value.cause == FailureCause.UNSUPPORTED
+    message = str(e.value)
+    assert message.startswith('kusama could not read the account data returned by node at endpoint https://fake.node')
+    assert f'specVersion {SPEC_VERSION} at block {BLOCK_HASH}' in message
+    assert '72 bytes long' in message
 
 
-def test_codec_lock_wait_times_out(polkadot_manager: SubstrateManager) -> None:
-    """A request waiting on a stuck codec lock holder fails with RemoteError instead of hanging,
-    so the request can fall back to the next node."""
-    polkadot_manager.chain_properties = SubstrateChainProperties(
-        ss58_format=0,
-        token=A_DOT.resolve_to_crypto_asset(),
-        token_decimals=10,
-    )
-    assert SUBSTRATE_CODEC_LOCK.acquire(timeout=5)
-    try:
-        with (
-            patch('rotkehlchen.chain.substrate.manager.SUBSTRATE_CODEC_LOCK_TIMEOUT', 0.1),
-            patch('rotkehlchen.chain.substrate.manager.SubstrateInterface') as interface_mock,
-        ):
-            with pytest.raises(RemoteError, match=r'timed out .* waiting for another substrate'):
-                polkadot_manager._get_account_balance(
-                    account=SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR),
-                    node_interface=(node_interface := MagicMock()),
-                )
-            with pytest.raises(RemoteError, match=r'timed out .* waiting for another substrate'):
-                polkadot_manager._get_node_interface(endpoint='https://example.com')
-    finally:
-        SUBSTRATE_CODEC_LOCK.release()
-
-    assert node_interface.query.call_count == 0
-    assert interface_mock.call_count == 0
-
-
-def test_node_initialization_waits_for_account_query(polkadot_manager: SubstrateManager) -> None:
-    """Type registry initialization must not overlap metadata decoding."""
-    query_started, release_query, initialization_started = Event(), Event(), Event()
-    querying_node_interface, initialized_node_interface = MagicMock(), MagicMock()
-    polkadot_manager.chain_properties = SubstrateChainProperties(
-        ss58_format=0,
-        token=A_DOT.resolve_to_crypto_asset(),
-        token_decimals=10,
-    )
-
-    def query(**kwargs: Any) -> AccountInfo:  # pylint: disable=unused-argument
-        query_started.set()
-        assert release_query.wait(timeout=5)
-        return AccountInfo(value={'data': {'free': 1, 'reserved': 0}})
-
-    def initialize(**kwargs: Any) -> MagicMock:  # pylint: disable=unused-argument
-        initialization_started.set()
-        return initialized_node_interface
-
-    querying_node_interface.query.side_effect = query
-    with patch(
-        'rotkehlchen.chain.substrate.manager.SubstrateInterface',
-        side_effect=initialize,
-    ):
-        query_task = spawn(
-            polkadot_manager._get_account_balance,
-            account=SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR),
-            node_interface=querying_node_interface,
+def test_polkadot_and_kusama_query_concurrently(polkadot_manager: SubstrateManager) -> None:
+    """Polkadot and Kusama balance queries run at the same time. Each query waits on a
+    barrier both must reach, which would time out if they were serialized."""
+    for _ in range(20):
+        barrier = Barrier(2, timeout=5)
+        kusama = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, [FakeRpcClient(
+            values={ACC1_KSM_KEY: ACC1_KUSAMA_ACCOUNT_INFO},
+            barrier=barrier,
+        )])
+        polkadot = _make_manager(polkadot_manager, SupportedBlockchain.POLKADOT, [FakeRpcClient(
+            values={ACC1_DOT_KEY: ACC1_KUSAMA_ACCOUNT_INFO},
+            barrier=barrier,
+        )])
+        kusama_task = spawn(kusama.get_account_balance, SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR))
+        polkadot_task = spawn(
+            polkadot.get_account_balance,
+            SubstrateAddress(SUBSTRATE_ACC1_DOT_ADDR),
         )
-        assert query_started.wait(timeout=5)
-        initialization_task = spawn(
-            polkadot_manager._get_node_interface,
-            endpoint='https://example.com',
-        )
-        try:
-            assert initialization_started.wait(timeout=0.5) is False
-        finally:
-            release_query.set()
+        assert result_of(kusama_task) == ACC1_KSM_AMOUNT
+        assert result_of(polkadot_task) == ACC1_KSM_AMOUNT * 100  # DOT has 10 decimals
 
-        assert result_of(query_task) == FVal(10 ** -10)
-        assert result_of(initialization_task) is initialized_node_interface
+
+def test_invalid_endpoint_scheme(polkadot_manager: SubstrateManager) -> None:
+    with pytest.raises(RemoteError, match='Unsupported Substrate node url scheme') as e:
+        polkadot_manager._get_node_interface('ftp://node.example')
+
+    assert e.value.cause == FailureCause.INVALID_INPUT
 
 
 def test_set_available_nodes_call_order(kusama_manager):
@@ -335,3 +365,11 @@ def test_connect_to_own_node(polkadot_manager: SubstrateManager):
         'polkadot manager connection to own node node',
         'polkadot manager connection to dwellir node',
     ]
+
+
+def test_http_client_makes_a_single_attempt() -> None:
+    """A dead node fails after one connect timeout, so the manager moves on to the next
+    node at once instead of waiting out connect retries."""
+    client = SubstrateRpcClient(url='https://node.example', timeout=1)
+    retries = client.transport.session.get_adapter('https://node.example').max_retries  # type: ignore[attr-defined]  # http transport
+    assert (retries.connect, retries.read, retries.status) == (0, False, 0)

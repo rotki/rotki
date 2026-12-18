@@ -54,7 +54,7 @@ def test_add_ksm_blockchain_account_invalid(rotkehlchen_api_server: APIServer) -
     )
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'], filter_query_parameters=['apikey'])  # noqa: E501
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('kusama_manager_connect_at_start', [(KusamaNodeName.OWN,)])
 @pytest.mark.parametrize('ksm_rpc_endpoint', [KUSAMA_TEST_RPC_ENDPOINT], ids=['KUSAMA_TEST_RPC_ENDPOINT'])  # setting ids to rename the argument to be processed by vcr since its value can contain characters that are illegal in windows. Affects all other similar fixtures in this file # noqa: E501
@@ -108,7 +108,7 @@ def test_add_ksm_blockchain_account(
     assert FVal(total_ksm['value']) >= ZERO
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'], filter_query_parameters=['apikey'])  # noqa: E501
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('ksm_accounts', [[SUBSTRATE_ACC1_KSM_ADDR, SUBSTRATE_ACC2_KSM_ADDR]])
 @pytest.mark.parametrize('kusama_manager_connect_at_start', [(KusamaNodeName.OWN,)])
@@ -181,7 +181,7 @@ def test_add_ksm_blockchain_account_invalid_ens_domain(rotkehlchen_api_server: A
     )
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'], filter_query_parameters=['apikey'])  # noqa: E501
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('kusama_manager_connect_at_start', [(KusamaNodeName.OWN,)])
 @pytest.mark.parametrize('ksm_rpc_endpoint', [KUSAMA_TEST_RPC_ENDPOINT], ids=['KUSAMA_TEST_RPC_ENDPOINT'])  # noqa: E501
@@ -216,7 +216,7 @@ def test_add_ksm_blockchain_account_ens_domain(rotkehlchen_api_server: APIServer
     assert rotki.chains_aggregator.kusama.available_nodes_call_order != []
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'], filter_query_parameters=['apikey'])  # noqa: E501
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('ksm_accounts', [[SUBSTRATE_ACC1_KSM_ADDR, ENS_BRUNO_KSM_ADDR]])
 @pytest.mark.parametrize('kusama_manager_connect_at_start', [(KusamaNodeName.OWN,)])

@@ -2,10 +2,7 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
-import requests
-from substrateinterface import SubstrateInterface
-from substrateinterface.exceptions import SubstrateRequestException
-
+from rotkehlchen.chain.substrate.rpc import SubstrateRpcClient, SubstrateRpcError
 from rotkehlchen.chain.substrate.types import (
     BlockNumber,
     DictNodeNameNodeAttributes,
@@ -68,13 +65,11 @@ def attempt_connect_test_nodes(
             endpoints.append(KUSAMA_TEST_RPC_ENDPOINT)
 
         for endpoint in endpoints:
+            node_interface = SubstrateRpcClient(url=endpoint, timeout=timeout)
             try:
-                node_interface = SubstrateInterface(
-                    url=endpoint,
-                    type_registry_preset='kusama',
-                    use_remote_preset=True,
-                )
-            except (requests.exceptions.RequestException, SubstrateRequestException) as e:
+                node_interface.system_chain()  # check that the node answers
+            except SubstrateRpcError as e:
+                node_interface.close()
                 message = (
                     f'Substrate tests failed to connect to {node} node at '
                     f'endpoint: {endpoint}. Connection error: {e!s}.'

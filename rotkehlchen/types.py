@@ -38,8 +38,8 @@ from rotkehlchen.utils.mixins.enums import (
 )
 
 from rotkehlchen.chain.substrate.types import SubstrateAddress  # isort:skip
-# Import directly from substrateinterface to avoid cyclic import via our substrate utils
-from substrateinterface.utils.ss58 import is_valid_ss58_address
+# Import the ss58 module directly to avoid a cyclic import via our substrate utils
+from rotkehlchen.chain.substrate.ss58 import is_valid_ss58_address  # isort:skip
 
 from rotkehlchen.chain.bitcoin.bch.validation import is_valid_bitcoin_cash_address
 from rotkehlchen.chain.bitcoin.validation import is_valid_btc_address
@@ -872,8 +872,8 @@ class AddressbookEntry(NamedTuple):
         if is_valid_btc_address(address) or is_valid_bitcoin_cash_address(address):
             return ChainType.BITCOIN
         elif (
-            is_valid_ss58_address(value=address, valid_ss58_format=0) or  # Polkadot
-            is_valid_ss58_address(value=address, valid_ss58_format=2)     # Kusama
+            is_valid_ss58_address(value=address, ss58_format=0) or  # Polkadot
+            is_valid_ss58_address(value=address, ss58_format=2)     # Kusama
         ):
             return ChainType.SUBSTRATE
         if is_valid_solana_address(address=address):
