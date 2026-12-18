@@ -39,6 +39,16 @@ vi.mock('@/modules/core/common/logging/logging', () => ({
 
 let scope: ReturnType<typeof effectScope>;
 
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: Error) => void } {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((accept, fail) => {
+    resolve = accept;
+    reject = fail;
+  });
+  return { promise, reject, resolve };
+}
+
 function oracleEntry(overrides: Partial<OraclePriceEntry> = {}): OraclePriceEntry {
   return {
     fromAsset: 'ETH',
@@ -104,6 +114,16 @@ describe('modules/history/events/prices/useEventPriceUpdateDialog', () => {
       expect(get(showModeChoice)).toBe(false);
     });
 
+    it('should offer a manual correction for missing prices even when an unused oracle has an entry', async () => {
+      fetchExistingEntry.mockResolvedValue(oracleEntry());
+      const { modelMode, save, showModeChoice } = await dialog(ref({ ...payload(), preferManual: true }));
+
+      expect(get(showModeChoice)).toBe(true);
+      expect(get(modelMode)).toBe('manual');
+      await save();
+      expect(updatePrice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'manual', price: '1500' }));
+    });
+
     it('should start empty and manual when nothing is recorded yet', async () => {
       const { modelMode, modelPrice, showModeChoice } = await dialog(ref(payload()));
 
@@ -140,6 +160,58 @@ describe('modules/history/events/prices/useEventPriceUpdateDialog', () => {
       expect(fetchExistingEntry).not.toHaveBeenCalled();
       expect(get(open)).toBe(false);
     });
+
+    it('should ignore a late price from another row after the dialog reopens', async () => {
+      const late = deferred<OraclePriceEntry>();
+      fetchExistingEntry.mockReturnValueOnce(late.promise);
+      const model = ref<EventPriceUpdatePayload | undefined>(payload());
+      const { close, existingEntry, loading, modelPrice, save } = await dialog(model);
+      expect(get(loading)).toBe(true);
+
+      close();
+      const current = { asset: 'BTC', timestamp: 1640995200123, toAsset: 'EUR' };
+      set(model, current);
+      await flushPromises();
+      expect(get(loading)).toBe(false);
+      expect(fetchExistingEntry).toHaveBeenLastCalledWith('BTC', 'EUR', 1640995200123);
+      set(modelPrice, '38400');
+      late.resolve(oracleEntry());
+      await flushPromises();
+
+      expect(get(existingEntry)).toBeUndefined();
+      expect(get(modelPrice)).toBe('38400');
+      await save();
+      expect(updatePrice).toHaveBeenCalledExactlyOnceWith({
+        existingEntry: undefined,
+        fromAsset: 'BTC',
+        mode: 'manual',
+        price: '38400',
+        timestampMs: 1640995200123,
+        toAsset: 'EUR',
+      });
+    });
+
+    it('should keep a second price pending when an earlier lookup fails late', async () => {
+      const late = deferred<OraclePriceEntry>();
+      const current = deferred<OraclePriceEntry>();
+      fetchExistingEntry.mockReturnValueOnce(late.promise).mockReturnValueOnce(current.promise);
+      const model = ref<EventPriceUpdatePayload | undefined>(payload());
+      const { loadError, loading, modelPrice, save } = await dialog(model);
+      set(model, { asset: 'BTC', timestamp: 1640995200123 });
+      await flushPromises();
+      late.reject(new Error('old price failed'));
+      await flushPromises();
+
+      expect(get(loadError)).toBeUndefined();
+      expect(get(loading)).toBe(true);
+      set(modelPrice, '17');
+      await save();
+      expect(updatePrice).not.toHaveBeenCalled();
+      current.resolve(oracleEntry({ fromAsset: 'BTC', price: bigNumberify('40') }));
+      await flushPromises();
+      expect(get(loading)).toBe(false);
+      expect(get(modelPrice)).toBe('40');
+    });
   });
 
   describe('the price field', () => {
@@ -173,6 +245,23 @@ describe('modules/history/events/prices/useEventPriceUpdateDialog', () => {
   });
 
   describe('saving', () => {
+    it('should ignore repeat saves and prevent closing until the price has been written', async () => {
+      const pending = deferred<void>();
+      updatePrice.mockReturnValueOnce(pending.promise);
+      const model = ref<EventPriceUpdatePayload | undefined>(payload());
+      const { close, modelPrice, save } = await dialog(model);
+      set(modelPrice, '1600');
+      const first = save();
+      const second = save();
+      close();
+      expect(get(model)).toEqual(payload());
+      expect(updatePrice).toHaveBeenCalledOnce();
+      pending.resolve();
+      await Promise.all([first, second]);
+      expect(get(model)).toBeUndefined();
+      expect(notifyInfo).toHaveBeenCalledOnce();
+    });
+
     it('should write the typed price against the event and close', async () => {
       const model = ref<EventPriceUpdatePayload | undefined>(payload());
       const { modelPrice, save } = await dialog(model);
@@ -275,6 +364,27 @@ describe('modules/history/events/prices/useEventPriceUpdateDialog', () => {
       await save();
 
       expect(get(saveError)).toBeUndefined();
+    });
+
+    it('should not reload and wipe the typed price when the display currency changes mid-save', async () => {
+      let resolveSave!: () => void;
+      updatePrice.mockImplementationOnce(async () => new Promise<void>((resolve) => {
+        resolveSave = resolve;
+      }));
+      const model = ref<EventPriceUpdatePayload | undefined>(payload());
+      const { loading, modelPrice, save } = await dialog(model);
+      set(modelPrice, '1600');
+      const savePromise = save();
+
+      set(currencySymbol, 'EUR');
+      await flushPromises();
+
+      expect(fetchExistingEntry).toHaveBeenCalledOnce();
+      expect(get(loading)).toBe(false);
+      expect(get(modelPrice)).toBe('1600');
+
+      resolveSave();
+      await savePromise;
     });
   });
 

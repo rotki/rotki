@@ -1,16 +1,18 @@
 import type { PendingTask } from '@/modules/core/tasks/types';
 import type { ActivityId, ActivityKind } from '@/modules/task-center/core/types';
-import { getOr, type Result } from 'plainfp/result';
+import { ok, type Result } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
 import { type MessageKey, msg } from '@/message-key';
 import { useHistoricalBalancesApi } from '@/modules/balances/api/use-historical-balances-api';
+import { captureSession } from '@/modules/core/session/session-lifecycle';
 import { onActionableError, type TaskError } from '@/modules/core/tasks/task-result';
 import {
   costBasisReprocessingActivity,
   historicalBalancesActivity,
 } from '@/modules/history/balances/historical-balances.activity';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { activityLabelFor } from '@/modules/task-center/activity-labels';
-import { useNativeTask } from '@/modules/task-center/use-native-task';
+import { type NativeActivitySpec, useNativeTask } from '@/modules/task-center/use-native-task';
 
 interface ProcessingTaskOptions {
   readonly id: ActivityId;
@@ -18,6 +20,11 @@ interface ProcessingTaskOptions {
   readonly rerunnable: boolean;
   readonly startTask: () => Promise<PendingTask>;
   readonly subtitleKey: MessageKey;
+}
+
+interface ProcessingTrigger {
+  completedBefore: number;
+  started: boolean;
 }
 
 interface UseHistoricalBalancesReturn {
@@ -51,8 +58,14 @@ export function useHistoricalBalances(): UseHistoricalBalancesReturn {
   const { t } = useI18n({ useScope: 'global' });
 
   const { processHistoricalBalances, reprocessCostBasis } = useHistoricalBalancesApi();
+  const processing = useHistoricalBalanceProcessingStore();
   const { submitTask } = useNativeTask();
 
+  /**
+   * The WebSocket completion can arrive before the previous trigger's task result is polled.
+   * A caller editing history after that completion needs a fresh pass, even if the orchestrator
+   * still shares the previous trigger's promise. Concurrent callers share the follow-up as well.
+   */
   async function runProcessingTask({
     id,
     kind,
@@ -64,21 +77,32 @@ export function useHistoricalBalances(): UseHistoricalBalancesReturn {
       return false;
     }
 
-    const outcome = await submitTask<boolean>({
+    const sameSession = captureSession();
+    const completedAtRequest = processing.historicalBalanceProcessingCompleted;
+    const activity: NativeActivitySpec<ProcessingTrigger> = {
       id,
       kind,
       rerunnable,
-      run: async ({ runTask }): Promise<Result<boolean, TaskError>> => runTask<boolean>(
-        async () => startTask(),
-      ),
+      run: async ({ runTask }): Promise<Result<ProcessingTrigger, TaskError>> => {
+        const completedBefore = processing.historicalBalanceProcessingCompleted;
+        const result = await runTask<boolean>(startTask);
+        return result.ok ? ok({ completedBefore, started: result.value }) : result;
+      },
       subtitle: activityLabelFor(subtitleKey),
       title: t('task_center.group.historical_balances'),
-    });
+    };
+
+    let outcome = await submitTask(activity);
+    if (outcome.ok && outcome.value.started && outcome.value.completedBefore < completedAtRequest && sameSession())
+      outcome = await submitTask(activity);
+
+    if (!sameSession())
+      return false;
 
     onActionableError(outcome, (error) => {
       throw new Error(error.message);
     });
-    return getOr(outcome, false);
+    return outcome.ok && outcome.value.started;
   }
 
   async function triggerHistoricalBalancesProcessing(): Promise<boolean> {

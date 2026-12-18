@@ -5,7 +5,6 @@ import { RuiButton, RuiButtonGroup, RuiCard, RuiDialog, RuiIcon, RuiProgress } f
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { useEventPriceUpdateDialog } from '@/modules/history/events/prices/use-event-price-update-dialog';
-import { useSetting } from '@/modules/settings/use-setting';
 import CardTitle from '@/modules/shell/components/CardTitle.vue';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
@@ -18,7 +17,6 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
-const currencySymbol = useSetting('currencySymbol');
 
 const {
   close,
@@ -30,6 +28,7 @@ const {
   open,
   priceErrors,
   priceValid,
+  quoteCurrency,
   retryLoad,
   save,
   saveError,
@@ -55,6 +54,8 @@ const {
           <RuiButton
             variant="text"
             icon
+            :aria-label="t('common.actions.cancel')"
+            :disabled="saving"
             @click="close()"
           >
             <RuiIcon name="lu-x" />
@@ -141,7 +142,7 @@ const {
 
         <AmountInput
           v-model="price"
-          :label="t('event_asset_price_update.price_label', { symbol: currencySymbol })"
+          :label="t('event_asset_price_update.price_label', { symbol: quoteCurrency })"
           :disabled="loading || saving"
           :error-messages="priceErrors"
         />
@@ -159,7 +160,7 @@ const {
           <RuiButton
             color="primary"
             :loading="saving"
-            :disabled="loading || !!loadError || !priceValid"
+            :disabled="loading || saving || !!loadError || !priceValid"
             @click="save()"
           >
             {{ t('common.actions.save') }}

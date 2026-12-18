@@ -6,6 +6,7 @@ import { set } from '@vueuse/shared';
 import { setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import EventAssetPriceUpdateDialog from '@/modules/history/events/prices/EventAssetPriceUpdateDialog.vue';
+import AmountInput from '@/modules/shell/components/inputs/AmountInput.vue';
 import '@test/i18n';
 
 const { loadError, retryLoad, saveError } = await vi.hoisted(async () => {
@@ -30,6 +31,7 @@ vi.mock('@/modules/history/events/prices/use-event-price-update-dialog', async (
       open: computed<boolean>(() => true),
       priceErrors: computed<string[]>(() => []),
       priceValid: computed<boolean>(() => true),
+      quoteCurrency: computed<string>(() => 'EUR'),
       retryLoad,
       save: vi.fn(() => options?.onSaved?.()),
       saveError,
@@ -100,6 +102,11 @@ describe('eventAssetPriceUpdateDialog', () => {
 
     expect(wrapper.find('[data-testid=failure-strip]').exists()).toBe(false);
     expect(wrapper.find('[data-testid=event-price-load-error]').exists()).toBe(false);
+  });
+
+  it('should label the price field with the quote currency used for this correction', () => {
+    const wrapper = mountDialog();
+    expect(wrapper.getComponent(AmountInput).attributes('label')).toBe('event_asset_price_update.price_label::EUR');
   });
 
   it('should emit saved when the dialog saves a price', async () => {
