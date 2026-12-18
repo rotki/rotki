@@ -312,7 +312,9 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         not supported. Never a guessed balance.
         """
         log.debug(
-            f'{self.chain} querying {self.chain_properties.token.identifier} balances',
+            'Querying substrate native balances',
+            chain=str(self.chain),
+            token=self.chain_properties.token.identifier,
             url=node_interface.url,
             accounts=list(account_keys),
         )
