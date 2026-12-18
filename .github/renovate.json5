@@ -49,12 +49,6 @@
     },
     // Held versions. Each rule names the symptom; reproduce it on the new version before
     // lifting the hold.
-    // vue-tsc 3.3.14 runs `pnpm run typecheck` out of the default 4 GB Node heap. 3.3.13
-    // finishes in about 90 s.
-    {
-      "allowedVersions": "<=3.3.13",
-      "matchPackageNames": ["vue-tsc"]
-    },
     // pytest 9.2.0 takes about 11 GB per process during collection: it unwraps module-level
     // names, `unittest.mock.call` yields an endless `__wrapped__` chain, and py_ecc raises the
     // recursion limit, so `-n 4` can exhaust the machine.
