@@ -33,13 +33,14 @@ from rotkehlchen.constants.timing import (
     TOKEN_DETAILS_RETRY,
 )
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
-from rotkehlchen.db.calendar import CalendarEntry, CalendarFilterQuery, DBCalendar
+from rotkehlchen.db.calendar import CalendarEntry
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EvmTransactionsFilterQuery
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.db.utils import table_exists
 from rotkehlchen.errors.api import PremiumAuthenticationError, PremiumPermissionError
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.google_calendar import GoogleCalendarAPI
@@ -1456,17 +1457,12 @@ class TaskManager:
     def _sync_google_calendar_task(self) -> None:
         """Background task to sync calendar events to Google Calendar."""
         google_calendar = GoogleCalendarAPI(self.database)
-        db_calendar = DBCalendar(self.database)
-
-        # Get all calendar entries from rotki
-        calendar_result = db_calendar.query_calendar_entry(
-            CalendarFilterQuery.make(),
-        )
-        calendar_entries = calendar_result['entries']
-
-        # Sync to Google Calendar
-        result = google_calendar.sync_events(calendar_entries)
-        log.debug(f'Google Calendar sync completed: {result}')
+        result = google_calendar.sync_events()
+        if errors := result.get('errors'):
+            raise RemoteError(
+                f'Google Calendar sync could not update {len(errors)} events',
+                cause=FailureCause.REMOTE_REJECTED,
+            )
 
     def _maybe_query_graph_delegated_tokens(self) -> list[Task] | None:
         """
