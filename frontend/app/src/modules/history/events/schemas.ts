@@ -163,6 +163,7 @@ export enum HistoryEventState {
   MATCHED = 'matched',
   CUSTOMIZED = 'customized',
   IMPORTED_FROM_CSV = 'imported from csv',
+  LP_PROFIT_ADJUSTMENT = 'lp profit adjustment',
   PROFIT_ADJUSTMENT = 'profit adjustment',
   SYNTHETIC = 'synthetic',
 }

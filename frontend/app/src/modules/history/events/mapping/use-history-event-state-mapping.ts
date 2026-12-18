@@ -34,6 +34,11 @@ export const useHistoryEventStateMapping = createSharedComposable(() => {
       color: 'success',
       label: t('transactions.events.event_states.imported_from_csv'),
     },
+    [HistoryEventState.LP_PROFIT_ADJUSTMENT]: {
+      icon: 'lu-calculator',
+      color: 'warning',
+      label: t('transactions.events.event_states.lp_profit_adjustment'),
+    },
     [HistoryEventState.PROFIT_ADJUSTMENT]: {
       icon: 'lu-calculator',
       color: 'warning',

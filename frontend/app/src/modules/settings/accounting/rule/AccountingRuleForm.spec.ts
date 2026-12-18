@@ -209,12 +209,13 @@ describe('settings/accounting/rule/AccountingRuleForm.vue', () => {
       .toMatchObject({ accountingTreatment: AccountingTreatment.SWAP });
   });
 
-  it('should offer both accounting treatments, sentence cased', () => {
+  it('should offer all accounting treatments, sentence cased', () => {
     wrapper = createWrapper({ modelValue: createRule() });
 
     expect(wrapper.findComponent(RuiAutoCompleteStub).props('options')).toStrictEqual([
       { identifier: AccountingTreatment.SWAP, label: 'Swap' },
       { identifier: AccountingTreatment.BASIS_TRANSFER, label: 'Basis transfer' },
+      { identifier: AccountingTreatment.LIQUIDITY_POOL, label: 'Liquidity pool' },
     ]);
   });
 

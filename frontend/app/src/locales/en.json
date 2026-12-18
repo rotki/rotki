@@ -8380,6 +8380,7 @@
       "event_states": {
         "customized": "Customized",
         "imported_from_csv": "Imported from CSV",
+        "lp_profit_adjustment": "LP profit adjustment",
         "matched": "Matched",
         "profit_adjustment": "Profit adjustment",
         "synthetic": "Synthetic"

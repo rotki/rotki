@@ -1,7 +1,11 @@
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
 import { AccountingTreatment } from '@/modules/settings/types/accounting';
-import { CostBasisMethod } from '@/modules/settings/types/user-settings';
+import {
+  CostBasisMethod,
+  LiquidityPoolProfitCalculationMethod,
+  LiquidityPoolProfitCalculationMethodEnum,
+} from '@/modules/settings/types/user-settings';
 
 export const PnlEventCategory = {
   DISPOSAL: 'disposal',
@@ -76,13 +80,14 @@ const PnlBreakdownsSchema = z.object({
 
 export type PnlBreakdowns = z.infer<typeof PnlBreakdownsSchema>;
 
-/** Snapshot of all 9 `COST_BASIS_SETTINGS` used to materialize cost basis. */
+/** Snapshot of all 10 `COST_BASIS_SETTINGS` used to materialize cost basis. */
 const PnlCostBasisSettingsSchema = z.object({
   costBasisMethod: CostBasisMethodSchema,
   ethStakingTaxableAfterWithdrawalEnabled: z.boolean(),
   includeCrypto2crypto: z.boolean(),
   includeFeesInCostBasis: z.boolean(),
   includeGasCosts: z.boolean(),
+  lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethodEnum.default(LiquidityPoolProfitCalculationMethod.VALUE),
   mainCurrency: z.string(),
   negativeBalanceDustThreshold: NumericString,
   /** Holding threshold in seconds, or null when tax-free holding period is disabled. */
