@@ -30,8 +30,8 @@ tower-http = { workspace = true, features = [
     "set-header",
     "timeout",
 ] }
-hyper = { version = "=1.12.0", features = ["http1", "client", "server"] }
-hyper-util = { version = "=0.1.21", features = [
+hyper = { version = "=1.13.1", features = ["http1", "client", "server"] }
+hyper-util = { version = "=0.1.22", features = [
     "client",
     "client-legacy",
     "http1",
