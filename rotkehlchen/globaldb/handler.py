@@ -669,6 +669,16 @@ class GlobalDBHandler:
         )
 
     @staticmethod
+    def get_evm_token_by_identifier(identifier: str) -> EvmToken | None:
+        """Get the exact EVM token, including placeholders, without using the resolver cache."""
+        return GlobalDBHandler._get_single_token_from_db(
+            table_name='evm_tokens',
+            token_class=EvmToken,
+            address_filter=('identifier', identifier),
+            extra_columns=['B.chain'],
+        )
+
+    @staticmethod
     def get_solana_token(address: SolanaAddress) -> SolanaToken | None:
         """Gets all details for a solana token by its address
 
@@ -2311,6 +2321,14 @@ class GlobalDBHandler:
                  'to_timestamp': entry[3],
                  } for entry in query]
 
+    @staticmethod
+    def _invalidate_pool_import_checkpoints(write_cursor: DBCursor) -> None:
+        """Asset resets remove imported pool metadata, so subsequent discovery must repair it."""
+        write_cursor.execute(
+            'DELETE FROM unique_cache WHERE key LIKE ? OR key LIKE ?',
+            (f'{CacheType.BALANCER_SNAPSHOT.serialize()}%', f'{CacheType.BEETS_DISCOVERY_BLOCK.serialize()}%'),  # noqa: E501
+        )
+
     def hard_reset_assets_list(
             self,
             user_db: DBHandler,
@@ -2383,6 +2401,7 @@ class GlobalDBHandler:
                             write_cursor.execute('INSERT INTO common_asset_details SELECT * FROM clean_db.common_asset_details;')  # noqa: E501
                             write_cursor.execute('INSERT INTO asset_collections SELECT * FROM clean_db.asset_collections')  # noqa: E501
                             write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
+                            self._invalidate_pool_import_checkpoints(write_cursor)
                             # Don't copy custom_assets as there are none in clean_db
                             write_cursor.switch_foreign_keys('ON')
                             # Get ids for assets to insert them in the user db
@@ -2480,6 +2499,7 @@ class GlobalDBHandler:
                     write_cursor.execute('INSERT INTO common_asset_details SELECT * FROM clean_db.common_asset_details;')  # noqa: E501
                     write_cursor.execute('INSERT INTO asset_collections SELECT * FROM clean_db.asset_collections')  # noqa: E501
                     write_cursor.execute('INSERT INTO multiasset_mappings SELECT * FROM clean_db.multiasset_mappings')  # noqa: E501
+                    self._invalidate_pool_import_checkpoints(write_cursor)
                     # TODO: think about how to implement multiassets insertion
                     write_cursor.switch_foreign_keys('ON')
             except rsqlite.Error as e:

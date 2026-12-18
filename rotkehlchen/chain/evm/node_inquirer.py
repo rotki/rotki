@@ -1526,6 +1526,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             call_order: Sequence[WeightedNode] | None = None,
             log_iteration_cb: LogIterationCallback | None = None,
             log_iteration_cb_arguments: GnosisWithdrawalsQueryParameters | None = None,
+            initial_block_range: int | None = None,
     ) -> list[dict[str, Any]]:
         if call_order is None:  # Default call order for logs
             call_order = [self.indexers_node]
@@ -1548,6 +1549,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             to_block=to_block,
             log_iteration_cb=log_iteration_cb,
             log_iteration_cb_arguments=log_iteration_cb_arguments,
+            initial_block_range=initial_block_range,
         )
 
     def _get_logs(
@@ -1561,6 +1563,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             to_block: int | Literal['latest'] = 'latest',
             log_iteration_cb: LogIterationCallback | None = None,
             log_iteration_cb_arguments: GnosisWithdrawalsQueryParameters | None = None,
+            initial_block_range: int | None = None,
     ) -> list[dict[str, Any]]:
         """Queries logs of an evm contract
         May raise:
@@ -1599,7 +1602,10 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 contract_address=contract_address,
                 event_name=event_name,
                 argument_filters=argument_filters,
-                initial_block_range=self.logquery_block_range(web3=web3, contract_address=contract_address),  # noqa: E501
+                initial_block_range=(
+                    self.logquery_block_range(web3=web3, contract_address=contract_address)
+                    if initial_block_range is None else initial_block_range
+                ),
                 log_iteration_cb=log_iteration_cb,
                 log_iteration_cb_arguments=log_iteration_cb_arguments,
             )

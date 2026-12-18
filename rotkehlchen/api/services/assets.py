@@ -1303,6 +1303,8 @@ class AssetsService:
                         (ChainID.OPTIMISM, optimism_inquirer),
                         (ChainID.ARBITRUM_ONE, arbitrum_inquirer),
                         (ChainID.SONIC, sonic_inquirer),
+                        (ChainID.HYPERLIQUID, self.rotkehlchen.chains_aggregator.hyperliquid.node_inquirer),  # noqa: E501
+                        (ChainID.MONAD, self.rotkehlchen.chains_aggregator.monad.node_inquirer),
                     )
                 ])
             case ProtocolsWithCache.ETH_WITHDRAWALS:

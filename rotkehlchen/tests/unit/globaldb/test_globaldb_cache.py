@@ -11,6 +11,7 @@ from freezegun import freeze_time
 
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.ethereum.modules.convex.convex_cache import (
     query_convex_data,
     read_convex_data_from_cache,
@@ -22,6 +23,7 @@ from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import (
     query_balancer_data,
     read_balancer_pools_and_gauges_from_cache,
 )
+from rotkehlchen.chain.evm.decoding.balancer.snapshot import ensure_balancer_snapshot
 from rotkehlchen.chain.evm.decoding.beefy_finance.constants import CPT_BEEFY_FINANCE
 from rotkehlchen.chain.evm.decoding.beefy_finance.utils import query_beefy_vaults
 from rotkehlchen.chain.evm.decoding.curve.constants import (
@@ -85,10 +87,12 @@ from rotkehlchen.tests.conftest import TestEnvironment, requires_env
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import (
+    SPAM_PROTOCOL,
     AddressbookEntry,
     CacheType,
     ChainID,
     SupportedBlockchain,
+    TokenKind,
 )
 
 if TYPE_CHECKING:
@@ -1018,38 +1022,118 @@ def test_reload_cache_timestamps(blockchain: ChainsAggregator, freezer):
     ) is False
 
 
-def test_balancer_cache(ethereum_inquirer):
-    """Balancer's pool API is gone with the protocol's wind-down, so refreshing the
-    cache keeps the cached pools and gauges as they are without any network query."""
-    with GlobalDBHandler().conn.write_ctx() as write_cursor:
-        for cache_type, values in (
-            (CacheType.BALANCER_V2_POOLS, BALANCER_SOME_EXPECTED_POOLS),
-            (CacheType.BALANCER_V2_GAUGES, BALANCER_SOME_EXPECTED_GAUGES),
-        ):
-            globaldb_set_general_cache_values(
-                write_cursor=write_cursor,
-                key_parts=(cache_type, (chain_id := str(ethereum_inquirer.chain_id.value))),
-                values=values,
-            )
+@pytest.mark.parametrize(('existing_cache', 'spam_pool'), [
+    (False, False),
+    (True, False),
+    (True, True),
+])
+def test_balancer_cache(ethereum_inquirer, existing_cache, spam_pool):
+    """The snapshot fills new caches, preserves old data and imports only once."""
+    chain_id = str(ethereum_inquirer.chain_id.value)
+    pool = make_evm_address()
+    gauge = make_evm_address()
+    underlying = make_evm_address()
+    if existing_cache:
+        with GlobalDBHandler().conn.write_ctx() as write_cursor:
+            for cache_type, values in (
+                (CacheType.BALANCER_V2_POOLS, BALANCER_SOME_EXPECTED_POOLS),
+                (CacheType.BALANCER_V2_GAUGES, BALANCER_SOME_EXPECTED_GAUGES),
+            ):
+                globaldb_set_general_cache_values(write_cursor, (cache_type, chain_id), values)
 
-    with patch('requests.Session.request', side_effect=AssertionError('no network query expected')):  # noqa: E501
+    if spam_pool:
+        get_or_create_evm_token(
+            userdb=ethereum_inquirer.database,
+            evm_address=pool,
+            chain_id=ChainID.ETHEREUM,
+            protocol=SPAM_PROTOCOL,
+            name='Spam pool',
+            symbol='SPAM',
+            decimals=18,
+        )
+
+    snapshot = {
+        'chain_id': ethereum_inquirer.chain_id.value,
+        'version': 2,
+        'block': 23_000_000,
+        'pools': [{
+            'address': pool,
+            'name': 'Balancer snapshot LP',
+            'symbol': 'BPT',
+            'decimals': 18,
+            'tokens': [underlying],
+            'gauges': [gauge],
+        }],
+    }
+    with (
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.snapshot_version_addresses',
+            return_value={pool, gauge},
+        ),
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
+            return_value=snapshot,
+        ) as request,
+    ):
         assert ethereum_inquirer.ensure_cache_data_is_updated(
             cache_type=CacheType.BALANCER_V2_POOLS,
             query_method=query_balancer_data,
             cache_key_parts=(chain_id,),
             force_refresh=True,
         ) == RemoteDataQueryStatus.NEW_DATA
+        assert ensure_balancer_snapshot(ethereum_inquirer, version=2) is False
+        request.assert_called_once()
+
+    assert (asset := GlobalDBHandler.get_evm_token(pool, ChainID.ETHEREUM)) is not None
+    if spam_pool:
+        assert asset.protocol == SPAM_PROTOCOL
+        assert asset.name == 'Spam pool'
+        assert asset.underlying_tokens == ()
+    else:
+        assert asset.protocol == 'balancer-v2'
+        assert [token.address for token in asset.underlying_tokens] == [underlying]
+        with ethereum_inquirer.database.conn.read_ctx() as cursor:
+            for address in (pool, underlying):
+                assert cursor.execute('SELECT 1 FROM assets WHERE identifier=?', (
+                    evm_address_to_identifier(address, ChainID.ETHEREUM, TokenKind.ERC20),
+                )).fetchone() == (1,)
+    expected_pools, expected_gauges = {pool}, {gauge}
+    if existing_cache:
+        expected_pools |= BALANCER_SOME_EXPECTED_POOLS
+        expected_gauges |= BALANCER_SOME_EXPECTED_GAUGES
 
     assert read_balancer_pools_and_gauges_from_cache(
         version=2,
         chain_id=ethereum_inquirer.chain_id,
         cache_type=CacheType.BALANCER_V2_POOLS,
-    ) == (BALANCER_SOME_EXPECTED_POOLS, BALANCER_SOME_EXPECTED_GAUGES)
+    ) == (expected_pools, expected_gauges)
     assert should_update_protocol_cache(
         userdb=ethereum_inquirer.database,
         cache_key=CacheType.BALANCER_V2_POOLS,
         args=(chain_id,),
     ) is False
+
+
+def test_balancer_invalid_snapshot_leaves_cache_untouched(ethereum_inquirer):
+    with (
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
+            return_value={'chain_id': ChainID.SONIC.value, 'version': 2, 'pools': []},
+        ),
+        pytest.raises(RemoteError, match='Invalid Balancer v2 snapshot') as exc_info,
+    ):
+        query_balancer_data(
+            inquirer=ethereum_inquirer,
+            cache_type=CacheType.BALANCER_V2_POOLS,
+            msg_aggregator=ethereum_inquirer.database.msg_aggregator,
+            reload_all=True,
+        )
+    assert exc_info.value.cause == FailureCause.BAD_DATA
+    assert read_balancer_pools_and_gauges_from_cache(
+        version=2,
+        chain_id=ethereum_inquirer.chain_id,
+        cache_type=CacheType.BALANCER_V2_POOLS,
+    ) == (set(), set())
 
 
 @pytest.mark.vcr

@@ -126,6 +126,10 @@ def _query_erc4626_underlying(
     except (RemoteError, DeserializationError, NotERC20Conformant, ValueError):
         return None  # not an ERC4626 vault
 
+    if underlying_amount != 0 and underlying.decimals is None:
+        log.error('Could not normalize ERC4626 underlying amount for %s: missing decimals', underlying.identifier)  # noqa: E501
+        return None
+
     return underlying, token_normalized_value_decimals(
         token_amount=underlying_amount,
         token_decimals=underlying.decimals,
@@ -140,9 +144,13 @@ def get_balancer_pool_price(
     """Get the USD price of a Balancer pool token by valuing the tokens the pool
     holds on-chain and dividing by the circulating supply of the pool token.
 
-    Returns ZERO_PRICE if the pool can't be queried or a pool token has no price,
-    since a partial sum would understate the pool token's value without saying so.
+    Returns ZERO_PRICE if the pool can't be queried, a component has no price, or
+    decimals needed to normalize balances or supply are missing.
     """
+    if pool_token.decimals is None:
+        log.error('Could not normalize Balancer pool supply for %s: missing decimals', pool_token.identifier)  # noqa: E501
+        return ZERO_PRICE
+
     try:
         token_addresses, balances, total_supply = _query_pool_balances(
             pool_token=pool_token,
@@ -178,6 +186,10 @@ def get_balancer_pool_price(
         ) is not None:
             amounts.append(underlying)
         else:  # an unpriced token stays in, so the check below reports it
+            if token.decimals is None:
+                log.error('Could not normalize Balancer component balance for %s: missing decimals', token.identifier)  # noqa: E501
+                return ZERO_PRICE
+
             amounts.append((token, token_normalized_value_decimals(
                 token_amount=raw_balance,
                 token_decimals=token.decimals,

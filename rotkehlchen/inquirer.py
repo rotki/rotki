@@ -43,11 +43,16 @@ from rotkehlchen.chain.evm.decoding.across.constants import CPT_ACROSS
 from rotkehlchen.chain.evm.decoding.aura_finance.constants import CPT_AURA_FINANCE
 from rotkehlchen.chain.evm.decoding.aura_finance.utils import get_aura_pool_price
 from rotkehlchen.chain.evm.decoding.balancer.constants import (
+    BALANCER_CACHE_TYPE_MAPPING,
     CPT_BALANCER_V1,
     CPT_BALANCER_V2,
     CPT_BALANCER_V3,
     CPT_BEETS_V2,
     CPT_BEETS_V3,
+)
+from rotkehlchen.chain.evm.decoding.balancer.snapshot import (
+    balancer_snapshot_addresses,
+    import_balancer_snapshot_for_activity,
 )
 from rotkehlchen.chain.evm.decoding.balancer.utils import get_balancer_pool_price
 from rotkehlchen.chain.evm.decoding.beefy_finance.constants import CPT_BEEFY_FINANCE
@@ -904,6 +909,16 @@ class Inquirer:
             asset = asset.resolve_to_evm_token()
         except (UnknownAsset, WrongAssetType):
             return None
+
+        if (
+            (asset.protocol not in BALANCER_CACHE_TYPE_MAPPING or not asset.underlying_tokens) and
+            (version := balancer_snapshot_addresses(asset.chain_id).get(asset.evm_address)) is not None and  # noqa: E501
+            import_balancer_snapshot_for_activity(
+                Inquirer.get_evm_manager(chain_id=asset.chain_id).node_inquirer,
+                version,
+            )
+        ):
+            asset = asset.resolve_to_evm_token()
 
         if (  # Prevent recursion if this asset has itself as an underlying token
             asset.evm_address in (x.address for x in asset.underlying_tokens)

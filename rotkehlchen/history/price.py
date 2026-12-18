@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 from rotkehlchen.api.websockets.typedefs import ProgressUpdateSubType, WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import query_uniswap_v3_position_price
 from rotkehlchen.chain.evm.decoding.velodrome.constants import CPT_AERODROME, CPT_VELODROME
@@ -382,6 +383,11 @@ class PriceHistorian:
                     return None
 
                 return _price_or_miss(position_price, from_asset, to_asset, timestamp)
+
+            # Balancer and Beets components describe pool membership. Their weights do not
+            # represent the amount of each token backing one LP at a historical block.
+            if evm_token.protocol in BALANCER_CACHE_TYPE_MAPPING:
+                return None
 
             if len(evm_token.underlying_tokens) != 0:
                 aggregated_price = ZERO

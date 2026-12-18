@@ -1208,6 +1208,8 @@ class CacheType(Enum):
     BALANCER_V1_POOLS = auto()
     BALANCER_V2_POOLS = auto()
     BALANCER_V3_POOLS = auto()
+    BEETS_DISCOVERY_BLOCK = auto()
+    BALANCER_SNAPSHOT = auto()
     CURVE_LENDING_VAULTS = auto()
     CURVE_LENDING_VAULT_CONTROLLER = auto()
     CURVE_LENDING_VAULT_BORROWED_TOKEN = auto()
@@ -1276,6 +1278,8 @@ class ProtocolsWithCache(SerializableEnumNameMixin):
 
 
 UniqueCacheType = Literal[
+    CacheType.BALANCER_SNAPSHOT,
+    CacheType.BEETS_DISCOVERY_BLOCK,
     CacheType.CURVE_POOL_ADDRESS,
     CacheType.MAKERDAO_VAULT_ILK,
     CacheType.CURVE_GAUGE_ADDRESS,

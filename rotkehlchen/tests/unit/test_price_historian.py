@@ -10,6 +10,7 @@ import pytest
 
 from rotkehlchen.assets.asset import Asset, EvmToken, UnderlyingToken
 from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
+from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
 from rotkehlchen.chain.evm.decoding.velodrome.constants import (
@@ -1004,6 +1005,38 @@ def test_historical_price_underlying_tokens(globaldb: GlobalDBHandler) -> None:
         max_seconds_distance=3600,
     )
     assert price == Price(FVal('67'))
+
+
+@pytest.mark.parametrize('protocol', list(BALANCER_CACHE_TYPE_MAPPING))
+def test_balancer_historical_price_uses_lp_price(
+        globaldb: GlobalDBHandler,
+        fake_price_historian: PriceHistorian,
+        protocol: str,
+) -> None:
+    token = EvmToken.initialize(
+        address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC20,
+        decimals=18,
+        name='LP',
+        symbol='BPT',
+        protocol=protocol,
+        underlying_tokens=[UnderlyingToken(
+            address=A_AAVE.resolve_to_evm_token().evm_address,
+            token_kind=TokenKind.ERC20,
+            weight=ONE,
+        )],
+    )
+    globaldb.add_asset(token)
+    for asset, price in ((A_AAVE, Price(FVal(100))), (token, Price(FVal(10)))):
+        globaldb.add_single_historical_price(HistoricalPrice(
+            from_asset=asset,
+            to_asset=A_USD,
+            price=price,
+            timestamp=(timestamp := Timestamp(1710719119)),
+            source=HistoricalPriceOracle.MANUAL,
+        ))
+    assert fake_price_historian.query_historical_price(token, A_USD, timestamp) == FVal(10)
 
 
 def test_historical_price_underlying_tokens_unpriced_when_a_leg_is_missing(

@@ -40,6 +40,11 @@ def patch_decoder_reload_data(load_global_caches: list[str] | None = None) -> Ex
     """Patch to avoid reloading on-chain data at each decoding"""
     with ExitStack() as stack:
         patch_decoder_should_update_protocol_caches(stack)
+        for target in ('chain.evm.decoding.decoder', 'inquirer'):
+            stack.enter_context(patch(
+                target=f'rotkehlchen.{target}.balancer_snapshot_addresses',
+                return_value={},
+            ))
 
         # patch_general and patch_unique are booleans to indicate if we want to patch
         # globaldb_get_general_cache_values and/or unique globaldb_get_unique_cache_value

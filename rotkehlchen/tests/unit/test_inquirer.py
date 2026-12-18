@@ -27,6 +27,8 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import (
     CPT_BALANCER_V1,
     CPT_BALANCER_V2,
     CPT_BALANCER_V3,
+    CPT_BEETS_V2,
+    CPT_BEETS_V3,
 )
 from rotkehlchen.chain.evm.decoding.balancer.utils import get_balancer_pool_price
 from rotkehlchen.chain.evm.decoding.beefy_finance.constants import CPT_BEEFY_FINANCE
@@ -95,7 +97,7 @@ from rotkehlchen.constants.resolver import ethaddress_to_identifier, evm_address
 from rotkehlchen.db.custom_assets import DBCustomAssets
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError
+from rotkehlchen.errors.misc import NotERC20Conformant, RemoteError, TokenQueryFailed
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.globaldb.manual_price_oracles import ManualCurrentOracle
@@ -117,6 +119,7 @@ from rotkehlchen.tests.unit.decoders.test_curve_lend import (
 )
 from rotkehlchen.tests.unit.test_cost_basis import ONE_PRICE
 from rotkehlchen.tests.utils.constants import A_CNY, A_JPY
+from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import (
     EVM_CHAINS_WITH_TRANSACTIONS,
@@ -2387,6 +2390,7 @@ def _price_mocked_balancer_v2_pool(
         total_supply: int,
         prices: dict[str, Price],
         token_b: Literal['broken', 'plain', 'vault'],
+        pool_decimals: int | None = 18,
 ) -> tuple[Price, MagicMock, MagicMock]:
     """Price a mocked v2 pool of tokens A and B, with no node or oracle queried.
 
@@ -2420,7 +2424,11 @@ def _price_mocked_balancer_v2_pool(
         side_effect=create_token,
     ) as create_token_mock:
         return get_balancer_pool_price(
-            pool_token=MagicMock(protocol=CPT_BALANCER_V2, evm_address='P', decimals=18),
+            pool_token=MagicMock(
+                protocol=CPT_BALANCER_V2,
+                evm_address='P',
+                decimals=pool_decimals,
+            ),
             evm_inquirer=evm_inquirer,
             inquirer=inquirer,
         ), create_token_mock, inquirer.find_usd_prices
@@ -2450,6 +2458,16 @@ def test_balancer_pool_price_skips_empty_and_drained_tokens() -> None:
     assert [[a.identifier for a in x.args[0]] for x in find_prices_mock.call_args_list] == [['A']]
 
 
+def test_balancer_pool_price_missing_supply_decimals() -> None:
+    assert _price_mocked_balancer_v2_pool(
+        balances=[10**18, 10**18],
+        total_supply=10**18,
+        prices={'A': Price(ONE), 'B': Price(ONE)},
+        token_b='plain',
+        pool_decimals=None,
+    )[0] == ZERO_PRICE
+
+
 @pytest.mark.parametrize(('token_b', 'prices', 'expected'), [
     ('plain', {'A': Price(FVal(2))}, ZERO_PRICE),  # B has no price
     ('vault', {'A': Price(FVal(2))}, ZERO_PRICE),  # nor does the token U that B wraps
@@ -2467,6 +2485,145 @@ def test_balancer_pool_price_unpriced_token(
         prices=prices,
         token_b=token_b,
     )[0] == expected
+
+
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+@pytest.mark.parametrize('vault', [False, True])
+def test_balancer_price_recovers_after_metadata_timeout(database, inquirer_defi, vault):
+    fixed_token = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        name='Fixed token',
+        symbol='FIXED',
+        decimals=18,
+    )
+    missing_token = EvmToken.initialize(
+        address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC20,
+    )
+    GlobalDBHandler.add_asset(missing_token)
+    wrapper = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        name='Vault',
+        symbol='VAULT',
+        decimals=18,
+    )
+    component = wrapper if vault else missing_token
+    pool = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        name='Balancer LP',
+        symbol='BPT',
+        decimals=18,
+        protocol=CPT_BALANCER_V2,
+        underlying_tokens=[UnderlyingToken(
+            address=token.evm_address,
+            token_kind=TokenKind.ERC20,
+            weight=FVal('0.5'),
+        ) for token in (fixed_token, component)],
+    )
+    for token in (fixed_token, missing_token):
+        GlobalDBHandler.add_manual_latest_price(from_asset=token, to_asset=A_USD, price=Price(ONE))
+
+    evm_inquirer = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    with (
+        patch.object(evm_inquirer, 'call_contract', side_effect=lambda method_name, **_: {
+            'getPoolId': b'pool id',
+            'getPoolTokens': (
+                [fixed_token.evm_address, component.evm_address],
+                [10**18, 10**18 if vault else 100 * 10**6],
+                0,
+            ),
+            'totalSupply': 10**18,
+            'asset': missing_token.evm_address,
+            'convertToAssets': 100 * 10**6,
+        }[method_name]),
+        patch.object(evm_inquirer, 'get_erc20_contract_info_and_missing', side_effect=[
+            TokenQueryFailed('metadata timed out'),
+            ({'name': 'Six decimal token', 'symbol': 'SIX', 'decimals': 6}, frozenset()),
+        ]) as metadata,
+        patch.object(Inquirer, '_query_oracle_instances', return_value={}),
+    ):
+        assert inquirer_defi.find_usd_price(pool) == ZERO_PRICE
+        assert inquirer_defi.find_usd_price(pool) == FVal(101)
+        assert inquirer_defi.find_usd_price(pool) == FVal(101)
+        assert metadata.call_count == 2
+
+
+@pytest.mark.parametrize(('protocol', 'method', 'vault_result'), [
+    (CPT_BEETS_V2, 'getPoolTokens', (['underlying'], [10**18], 0)),
+    (CPT_BEETS_V3, 'getPoolTokenInfo', (['underlying'], [], [10**18], [])),
+])
+def test_beets_pool_pricing_uses_its_vault_version(protocol, method, vault_result):
+    underlying = MagicMock(identifier='underlying', decimals=18)
+    inquirer = MagicMock()
+    inquirer.find_usd_prices.return_value = {underlying: Price(FVal('5'))}
+    evm_inquirer = MagicMock()
+    evm_inquirer.call_contract.side_effect = lambda method_name, **kwargs: {
+        'getPoolId': b'pool id',
+        method: vault_result,
+        'totalSupply': 10**18,
+    }[method_name]
+    with patch(
+        'rotkehlchen.chain.evm.decoding.balancer.utils.get_or_create_evm_token',
+        return_value=underlying,
+    ):
+        assert get_balancer_pool_price(
+            pool_token=MagicMock(protocol=protocol, evm_address=make_evm_address(), decimals=18),
+            evm_inquirer=evm_inquirer,
+            inquirer=inquirer,
+        ) == FVal('5')
+
+
+def test_balancer_snapshot_prices_an_untagged_lp_token(database, inquirer_defi):
+    pool = get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        name='Balancer LP',
+        symbol='BPT',
+        decimals=18,
+    )
+    assert pool.protocol is None
+    with (
+        patch(
+            'rotkehlchen.inquirer.balancer_snapshot_addresses',
+            return_value={pool.evm_address: 2},
+        ),
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.snapshot_version_addresses',
+            return_value={pool.evm_address},
+        ),
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
+            return_value={
+                'chain_id': ChainID.ETHEREUM.value,
+                'version': 2,
+                'block': 23_000_000,
+                'pools': [{
+                    'address': pool.evm_address,
+                    'name': pool.name,
+                    'symbol': pool.symbol,
+                    'decimals': pool.decimals,
+                    'tokens': [make_evm_address()],
+                    'gauges': [],
+                }],
+            },
+        ) as request,
+        patch(
+            'rotkehlchen.inquirer.get_balancer_pool_price',
+            return_value=(expected := Price(FVal('5'))),
+        ) as price_pool,
+    ):
+        assert inquirer_defi._maybe_get_evm_token_usd_price(pool) == (expected, CurrentPriceOracle.BLOCKCHAIN)  # noqa: E501  # pylint: disable=protected-access
+        request.assert_called_once()
+        price_pool.assert_called_once()
+        assert price_pool.call_args.kwargs['pool_token'].protocol == CPT_BALANCER_V2
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
