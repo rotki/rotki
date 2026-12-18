@@ -49,6 +49,7 @@ overrides:
 patchedDependencies:
   app-builder-lib: patches/app-builder-lib.patch
   bignumber.js@11.1.5: patches/bignumber.js@11.1.5.patch
+  happy-dom@21.0.4: patches/happy-dom@21.0.4.patch
 
 allowBuilds:
   '@parcel/watcher': true
@@ -127,7 +128,7 @@ catalog:
   knip: 6.55.0
   lint-staged: 17.7.0
   mitt: 3.0.1
-  msw: 2.15.0
+  msw: 3.0.10
   npm-run-all2: 9.1.0
   ofetch: 1.5.1
   pinia: 4.1.0

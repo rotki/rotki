@@ -8,6 +8,7 @@ import { RuiTooltipStub } from '@test/stubs/RuiTooltip';
 import { config, enableAutoUnmount, RouterLinkStub } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import consola, { type ConsolaReporter } from 'consola';
+import { HttpNetworkFrame } from 'msw/experimental';
 import { afterAll, afterEach, beforeAll, beforeEach, onTestFailed, vi } from 'vitest';
 import { computed, ref } from 'vue';
 import { beginSession } from '@/modules/core/session/session-lifecycle';
@@ -190,23 +191,27 @@ vi.mock('@rotki/ui-library', async () => {
  * @remarks
  * Under `warn` the message went to a console vitest silences for a passing test, so a component
  * querying from `onMounted` opened a real socket on every run and the suite still exited 0. The
- * error has to be thrown: `print.error` only reports, and the request proceeds regardless.
+ * error has to be thrown: `defaults.error` only reports, and the request proceeds regardless.
  *
- * Only the backend is guarded. A spec may start a server of its own and talk to it, which the
- * address import server spec does on an ephemeral port.
+ * Only HTTP requests to the backend are guarded; WebSocket frames pass. A spec may start a server
+ * of its own and talk to it, which the address import server spec does on an ephemeral port.
  */
-function failUnhandledBackendRequest(request: Request, print: { error: () => void }): void {
+function failUnhandledBackendRequest({ defaults, frame }: { frame: unknown; defaults: { error: () => void } }): void {
+  if (!(frame instanceof HttpNetworkFrame))
+    return;
+
+  const { request } = frame.data;
   const backendUrl = process.env.VITE_BACKEND_URL;
   if (!backendUrl || !request.url.startsWith(backendUrl))
     return;
 
-  print.error();
+  defaults.error();
   throw new Error(`No msw handler for ${request.method} ${request.url}`);
 }
 
 beforeAll(() => {
   server.listen({
-    onUnhandledRequest: failUnhandledBackendRequest,
+    onUnhandledFrame: failUnhandledBackendRequest,
   });
 
   class ResizeObserverMock {
