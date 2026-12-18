@@ -1,6 +1,5 @@
 import json
 import logging
-import sqlite3
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -354,7 +353,7 @@ class DataIssuesManager:
                         created_at,
                     ),
                 )
-            except (sqlcipher.IntegrityError, sqlite3.IntegrityError) as e:  # pylint: disable=no-member
+            except sqlcipher.IntegrityError as e:  # pylint: disable=no-member
                 errorcode = getattr(e, 'sqlite_errorcode', None)
                 if (
                     event_identifier is not None and
