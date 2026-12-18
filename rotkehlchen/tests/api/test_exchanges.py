@@ -91,7 +91,10 @@ from rotkehlchen.utils.misc import ts_now
 from rotkehlchen.utils.mixins.common import function_sig_key
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from rotkehlchen.api.server import APIServer
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.rotkehlchen import Rotkehlchen
     from rotkehlchen.tests.fixtures import WebsocketReader
@@ -724,7 +727,10 @@ def test_exchange_query_balances_parallel_across_locations_serial_within_locatio
     coinbase_overlapped = False
     coinbase_order: list[str] = []
 
-    def make_cross_location_query(asset, amount):
+    def make_cross_location_query(
+            asset: Asset,
+            amount: FVal,
+    ) -> Callable[[bool], ExchangeQueryBalances]:
         def _query(ignore_cache: bool = False) -> ExchangeQueryBalances:  # pylint: disable=unused-argument
             cross_location_barrier.wait()
             return ExchangeQueryBalances(
@@ -733,7 +739,10 @@ def test_exchange_query_balances_parallel_across_locations_serial_within_locatio
             )
         return _query
 
-    def make_coinbase_query(label: str, wait_barrier: bool):
+    def make_coinbase_query(
+            label: str,
+            wait_barrier: bool,
+    ) -> Callable[[bool], ExchangeQueryBalances]:
         def _query(ignore_cache: bool = False) -> ExchangeQueryBalances:  # pylint: disable=unused-argument
             nonlocal coinbase_in_flight, coinbase_overlapped
             if coinbase_in_flight:

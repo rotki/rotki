@@ -198,7 +198,7 @@ class SolanaManager(ChainManagerWithTransactions[SolanaAddress], ChainManagerWit
                     staked_balances[account] = staked_balance
                     assets_to_price[A_SOL] = None
             except RemoteError as e:
-                log.error(f'Failed to query staked SOL balance for {account} due to {e}')
+                log.error('Failed to query staked SOL balance for %s due to %s', account, e)
 
         prices = (
             Inquirer.find_holding_prices(list(assets_to_price))
