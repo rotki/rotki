@@ -117,6 +117,8 @@ def _out_leg_treatment(
         return None
 
     treatment = rule.accounting_treatment
+    if treatment == TxAccountingTreatment.LIQUIDITY_POOL:
+        return None  # Only the operation grouper can establish the pool identity.
     if treatment == TxAccountingTreatment.BASIS_TRANSFER:
         if len(bucket_directions) == 1 and bucket_directions[0][1] == EventDirection.OUT:
             return treatment
@@ -442,6 +444,7 @@ def resolve_pair_lookahead(
         treat_eth2_as_eth: bool,
         pair_lookup: IgnoredAwarePairLookup | None,
         *,
+        reserved_ids: set[int] | None = None,
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
@@ -451,6 +454,8 @@ def resolve_pair_lookahead(
     total_events = len(events)
     event = events[idx]
     pair_idx = idx + 1
+    if reserved_ids and event.identifier in reserved_ids:
+        return PairLookahead(pair_idx, None, ())
     pair_event: HistoryBaseEntry | None = None
     swap_fee_events: Sequence[HistoryBaseEntry] = ()
     if (
@@ -470,6 +475,8 @@ def resolve_pair_lookahead(
             while pair_idx < total_events and _is_informational_approval(events[pair_idx]):
                 pair_idx += 1
         pair_event = events[pair_idx] if pair_idx < total_events else None
+        if reserved_ids and pair_event is not None and pair_event.identifier in reserved_ids:
+            return PairLookahead(pair_idx, None, ())
         if (
             start_treatment != TxAccountingTreatment.BASIS_TRANSFER and
             pair_event is not None and
@@ -501,6 +508,8 @@ def resolve_pair_lookahead(
                     fee_idx=pair_idx + 1,
                 )
 
+    if reserved_ids and swap_fee_events:
+        swap_fee_events = [fee for fee in swap_fee_events if fee.identifier not in reserved_ids]
     return PairLookahead(
         pair_idx=pair_idx,
         pair_event=pair_event,

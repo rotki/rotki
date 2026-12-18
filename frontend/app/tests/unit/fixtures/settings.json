@@ -43,6 +43,7 @@
     "default_evm_indexer_order": [],
     "evm_indexers_order": {},
     "cost_basis_method": "fifo",
+    "lp_profit_calculation_method": "value",
     "treat_eth2_as_eth": true,
     "eth_staking_taxable_after_withdrawal_enabled": true,
     "address_name_priority": [

@@ -6,6 +6,7 @@ import { CollectionCommonFields } from '@/modules/core/common/collection';
 export enum AccountingTreatment {
   SWAP = 'swap',
   BASIS_TRANSFER = 'basis transfer',
+  LIQUIDITY_POOL = 'liquidity pool',
 }
 
 const AccountingTreatmentEnum = z.enum(AccountingTreatment);

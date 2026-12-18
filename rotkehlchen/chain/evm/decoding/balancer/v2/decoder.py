@@ -1,10 +1,13 @@
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any
 
-from rotkehlchen.assets.utils import asset_normalized_value
+from eth_abi import decode as decode_abi
+from eth_abi.exceptions import DecodingError
+from eth_utils import to_checksum_address
+
+from rotkehlchen.assets.utils import asset_normalized_value, asset_raw_value
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
-from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import (
     read_balancer_pools_and_gauges_from_cache,
@@ -14,7 +17,7 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import (
     BALANCER_LABEL,
     BALANCER_VERSION_MAPPING,
     CPT_BALANCER_V2,
-        BalancerCounterparty,
+    BalancerCounterparty,
 )
 from rotkehlchen.chain.evm.decoding.balancer.decoder import BalancerCommonDecoder
 from rotkehlchen.chain.evm.decoding.balancer.v2.constants import V2_SWAP, VAULT_ADDRESS
@@ -24,6 +27,11 @@ from rotkehlchen.chain.evm.decoding.structures import (
     EvmDecodingOutput,
 )
 from rotkehlchen.constants.misc import ZERO
+from rotkehlchen.constants.resolver import evm_address_to_identifier
+from rotkehlchen.history.events.structures.evm_event import (
+    LP_OPERATION_EXTRA_DATA_KEY,
+    LiquidityPoolOperationExtraData,
+)
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.misc import bytes_to_address
@@ -43,6 +51,10 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 POOL_BALANCE_CHANGED_TOPIC = b'\xe5\xce$\x90\x87\xce\x04\xf0Z\x95q\x92CT\x00\xfd\x97\x86\x8d\xba\x0ejKL\x04\x9a\xbf\x8a\xf8\r\xaex'  # noqa: E501
+
+
+class _VaultOperation(LiquidityPoolOperationExtraData, total=False):
+    incomplete: bool
 
 
 class Balancerv2CommonDecoder(BalancerCommonDecoder):
@@ -75,62 +87,106 @@ class Balancerv2CommonDecoder(BalancerCommonDecoder):
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def _decode_join_or_exit(self, context: DecoderContext) -> EvmDecodingOutput:
-        """Decodes and processes Balancer v2 pool join/exit events"""
-        send_events, receive_events = [], []
-        pool_label = self.protocol_label
-        for event in context.decoded_events:
-            token = event.asset.resolve_to_asset_with_symbol()
-            if (
-                event.event_type == HistoryEventType.SPEND and
-                event.event_subtype == HistoryEventSubType.NONE and
-                event.address == ZERO_ADDRESS
-            ):  # exit pool: return wrapped token
-                event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
-                event.notes = f'Return {event.amount} {token.symbol} to a {pool_label} pool'
-                event.counterparty = self.counterparty
-                send_events.append(event)
+        """Match one BPT mint/burn and consume each nonzero Vault delta at most once."""
+        if len(context.tx_log.topics) < 3 or len(context.tx_log.topics[1]) != 32:
+            return DEFAULT_EVM_DECODING_OUTPUT
 
-            if (
-                event.event_type == HistoryEventType.RECEIVE and
-                event.event_subtype == HistoryEventSubType.NONE and
-                event.address == context.tx_log.address
-            ):  # exit pool: withdraw token
-                event.event_type = HistoryEventType.WITHDRAWAL
-                event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
-                event.counterparty = self.counterparty
-                event.notes = f'Receive {event.amount} {token.symbol} after removing liquidity from a {pool_label} pool'  # noqa: E501
-                receive_events.append(event)
+        try:
+            tokens, deltas, protocol_fee_amounts = decode_abi(
+                ['address[]', 'int256[]', 'uint256[]'], context.tx_log.data,
+            )
+        except DecodingError:
+            return DEFAULT_EVM_DECODING_OUTPUT
 
-            if (
-                event.event_type == HistoryEventType.RECEIVE and
-                event.event_subtype == HistoryEventSubType.NONE and
-                event.address == ZERO_ADDRESS
-            ):  # join pool: receive wrapped token
-                event.event_subtype = HistoryEventSubType.RECEIVE_WRAPPED
-                event.counterparty = self.counterparty
-                event.notes = f'Receive {event.amount} {token.symbol} from a {pool_label} pool'
-                receive_events.append(event)
+        if not (len(tokens) == len(deltas) == len(protocol_fee_amounts) and any(deltas)):
+            return DEFAULT_EVM_DECODING_OUTPUT
 
-            if (
-                event.event_type == HistoryEventType.SPEND and
-                event.event_subtype == HistoryEventSubType.NONE and
-                event.address == VAULT_ADDRESS
-            ):  # join pool: deposit token
-                event.event_type = HistoryEventType.DEPOSIT
-                event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
-                event.counterparty = self.counterparty
-                event.notes = f'Deposit {event.amount} {token.symbol} to a {pool_label} pool'
-                send_events.append(event)
-
-        # Keep receive last before grouping in _check_deposits_withdrawals.
-        maybe_reshuffle_events(
-            ordered_events=send_events + receive_events,
-            events_list=context.decoded_events,
+        pool_address = to_checksum_address(context.tx_log.topics[1][:20])
+        provider = bytes_to_address(context.tx_log.topics[2])
+        lp_token = evm_address_to_identifier(pool_address, self.node_inquirer.chain_id)
+        is_exit = any(delta < 0 for delta in deltas)
+        operation_id = f'log:{context.tx_log.log_index}'
+        operation = _VaultOperation(
+            pool_id=f'0x{context.tx_log.topics[1].hex()}',
+            pool_address=pool_address,
+            lp_token=lp_token,
+            operation_id=operation_id,
+            operation_type='exit' if is_exit else 'join',
         )
+        amounts: defaultdict[str, Counter[int]] = defaultdict(Counter)
+        for token, delta in zip(tokens, deltas, strict=True):
+            if delta != 0 and (delta < 0) == is_exit:
+                identifier = evm_address_to_identifier(
+                    to_checksum_address(token), self.node_inquirer.chain_id,
+                )
+                amounts[identifier][abs(delta)] += 1
+
+        bpt_type = HistoryEventType.SPEND if is_exit else HistoryEventType.RECEIVE
+        vault_type = HistoryEventType.RECEIVE if is_exit else HistoryEventType.SPEND
+        pool_label = self.protocol_label
+        matched_bpt = False
+        for event in context.decoded_events:
+            if (
+                event.event_subtype != HistoryEventSubType.NONE or
+                event.event_type not in (HistoryEventType.SPEND, HistoryEventType.RECEIVE) or
+                LP_OPERATION_EXTRA_DATA_KEY in (event.extra_data or {}) or
+                (event.event_type == HistoryEventType.SPEND and event.location_label != provider)
+            ):
+                continue
+
+            if (
+                not matched_bpt and
+                event.address == ZERO_ADDRESS and
+                event.asset.identifier == lp_token and
+                event.event_type == bpt_type
+            ):
+                matched_bpt = True
+                symbol = event.asset.resolve_to_asset_with_symbol().symbol
+                if is_exit:
+                    event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
+                    event.notes = f'Return {event.amount} {symbol} to a {pool_label} pool'
+                else:
+                    event.event_subtype = HistoryEventSubType.RECEIVE_WRAPPED
+                    event.notes = f'Receive {event.amount} {symbol} from a {pool_label} pool'
+            elif (
+                event.address == context.tx_log.address and
+                event.event_type == vault_type
+            ):
+                asset = (
+                    self.node_inquirer.wrapped_native_token
+                    if event.asset == self.node_inquirer.native_token else event.asset
+                )
+                if (remaining := amounts.get(asset.identifier)) is None:
+                    continue
+
+                raw_amount = asset_raw_value(event.amount, asset.resolve_to_crypto_asset())
+                if remaining[raw_amount] == 0:
+                    continue
+
+                remaining[raw_amount] -= 1
+                symbol = event.asset.resolve_to_asset_with_symbol().symbol
+                if is_exit:
+                    event.event_type = HistoryEventType.WITHDRAWAL
+                    event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
+                    event.notes = f'Receive {event.amount} {symbol} after removing liquidity from a {pool_label} pool'  # noqa: E501
+                else:
+                    event.event_type = HistoryEventType.DEPOSIT
+                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED
+                    event.notes = f'Deposit {event.amount} {symbol} to a {pool_label} pool'
+            else:
+                continue
+
+            event.counterparty = self.counterparty
+            event.extra_data = (event.extra_data or {}) | {LP_OPERATION_EXTRA_DATA_KEY: operation}
+
+        if not matched_bpt or any(c > 0 for counter in amounts.values() for c in counter.values()):
+            operation['incomplete'] = True
+
         self._check_deposits_withdrawals(
             all_logs=context.all_logs,
             transaction=context.transaction,
             decoded_events=context.decoded_events,
+            operation_id=operation_id,
         )
         return DEFAULT_EVM_DECODING_OUTPUT
 

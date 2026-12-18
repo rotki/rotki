@@ -1,7 +1,12 @@
 import type { Currency } from '@/modules/assets/amount-display/currencies';
 import { Defaults } from '@/modules/core/common/defaults';
 import { McpPrivacyMode } from '@/modules/settings/types/mcp';
-import { type AccountingSettings, CostBasisMethod, type GeneralSettings } from '@/modules/settings/types/user-settings';
+import {
+  type AccountingSettings,
+  CostBasisMethod,
+  type GeneralSettings,
+  LiquidityPoolProfitCalculationMethod,
+} from '@/modules/settings/types/user-settings';
 
 export function defaultGeneralSettings(mainCurrency: Currency): GeneralSettings {
   return {
@@ -59,6 +64,7 @@ export function defaultAccountingSettings(): AccountingSettings {
     includeCrypto2crypto: true,
     includeFeesInCostBasis: false,
     includeGasCosts: true,
+    lpProfitCalculationMethod: LiquidityPoolProfitCalculationMethod.VALUE,
     negativeBalanceDustThreshold: Defaults.NEGATIVE_BALANCE_DUST_THRESHOLD,
     pnlCsvHaveSummary: false,
     pnlCsvWithFormulas: true,

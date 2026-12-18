@@ -4,8 +4,8 @@ import type { HistoryEventRequestPayload } from '@/modules/history/events/reques
 import { BigNumber, bigNumberify, HistoryEventEntryType } from '@rotki/common';
 import { server } from '@test/setup-files/server';
 import { type DefaultBodyType, http, HttpResponse } from 'msw';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { OnlineHistoryEventsQueryType } from '@/modules/history/events/schemas';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { HistoryEventState, OnlineHistoryEventsQueryType } from '@/modules/history/events/schemas';
 import { useHistoryEventsApi } from './use-history-events-api';
 
 function createNewEventPayload(overrides?: Partial<NewOnlineHistoryEventPayload>): NewOnlineHistoryEventPayload {
@@ -519,6 +519,66 @@ describe('composables/api/history/events/index', () => {
         offset: 0,
       });
       expect(result.entriesFound).toBe(0);
+    });
+
+    it('should parse a history page containing a generated LP profit adjustment event', async () => {
+      server.use(
+        http.post(`${backendUrl}/api/1/history/events`, () =>
+          HttpResponse.json({
+            message: '',
+            result: {
+              entries: [
+                {
+                  entry: {
+                    address: '0x0000000000000000000000000000000000000001',
+                    amount: '10',
+                    asset: 'eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F',
+                    counterparty: 'curve',
+                    entry_type: 'evm event',
+                    event_subtype: 'reward',
+                    event_type: 'receive',
+                    extra_data: {
+                      lp_profit: {
+                        exit_event_id: 42,
+                        method: 'hybrid',
+                        operation_id: 'log:2',
+                        pool_id: 'curve-3pool',
+                        protocol: 'curve',
+                        resolved_mode: 'token',
+                        task_id: 'liquidity_pool_profit_processing',
+                        unmatched_assets: {},
+                      },
+                    },
+                    group_identifier: '10xabc',
+                    identifier: 99,
+                    location: 'ethereum',
+                    location_label: '0x0000000000000000000000000000000000000002',
+                    notes: 'Liquidity pool profit in curve',
+                    sequence_index: 3,
+                    timestamp: 1712000000000,
+                    tx_ref: '0xabc',
+                  },
+                  event_accounting_rule_status: 'has rule',
+                  hidden: false,
+                  ignored_in_accounting: false,
+                  states: ['lp profit adjustment'],
+                },
+              ],
+              entries_found: 1,
+              entries_limit: 50,
+              entries_total: 1,
+            },
+          })),
+      );
+
+      const { fetchHistoryEvents } = useHistoryEventsApi();
+      const result = await fetchHistoryEvents(createFetchPayload());
+
+      expect(result.entries).toHaveLength(1);
+      const [first] = result.entries;
+      assert(!Array.isArray(first));
+      expect(first.states).toEqual([HistoryEventState.LP_PROFIT_ADJUSTMENT]);
+      expect(first.entry.identifier).toBe(99);
     });
 
     it('should filter a location together with the locations below it', async () => {

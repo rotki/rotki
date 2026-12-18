@@ -157,6 +157,7 @@ from rotkehlchen.db.filtering import (
 )
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.lido_csm import DBLidoCsm, LidoCsmNodeOperator
+from rotkehlchen.db.liquidity_pools import DBLiquidityPools
 from rotkehlchen.db.locations import DBLocations
 from rotkehlchen.db.reports import DBAccountingReports
 from rotkehlchen.db.settings import CachedSettings
@@ -4040,6 +4041,40 @@ class RestAPI:
         """Download history events data CSV file."""
         return self.history_service.download_history_events_csv(file_path)
 
+    @accounting_update_required('Liquidity pools are disabled', response=True)
+    def get_liquidity_pools(self, chain_id: ChainID | None) -> Response:
+        pools = DBLiquidityPools(self.rotkehlchen.data.db).get_pools(chain_id=chain_id)
+        return api_response(OkResult([pool.serialize() for pool in pools]))
+
+    @accounting_update_required('Liquidity pools are disabled', response=True)
+    def add_liquidity_pool(
+            self,
+            chain_id: ChainID,
+            address: ChecksumEvmAddress,
+            label: str | None,
+            lp_token_address: ChecksumEvmAddress | None = None,
+    ) -> Response:
+        try:
+            pool = DBLiquidityPools(self.rotkehlchen.data.db).add_pool(
+                chain_id=chain_id,
+                address=address,
+                label=label,
+                lp_token_address=lp_token_address,
+            )
+        except InputError as e:
+            return api_response(FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT))
+
+        return api_response(OkResult(pool.serialize()))
+
+    @accounting_update_required('Liquidity pools are disabled', response=True)
+    def remove_liquidity_pool(self, chain_id: ChainID, address: ChecksumEvmAddress) -> Response:
+        try:
+            DBLiquidityPools(self.rotkehlchen.data.db).remove_pool(chain_id, address)
+        except InputError as e:
+            return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
+
+        return api_response(OkResult(True))
+
     def add_accounting_rule(
             self,
             event_ids: list[int] | None,
@@ -4848,13 +4883,37 @@ class RestAPI:
             task_manager.trigger_cost_basis_reprocessing(),
         )
 
+    @accounting_update_required('Liquidity pool profit processing is disabled')
+    def _trigger_liquidity_pool_profit_processing(
+            self,
+            protocol: str | None,
+            chain_id: ChainID | None,
+            pool_address: ChecksumEvmAddress | None,
+    ) -> ApiResult:
+        return OkResult(
+            (task_manager := self.rotkehlchen.task_manager) is not None and
+            task_manager.trigger_liquidity_pool_profit_processing(
+                protocol=protocol,
+                chain_id=chain_id,
+                pool_address=pool_address,
+            ),
+        )
+
     @async_api_call()
-    def trigger_task(self, task: TaskName) -> ApiResult:
+    def trigger_task(
+            self,
+            task: TaskName,
+            protocol: str | None = None,
+            chain_id: ChainID | None = None,
+            pool_address: ChecksumEvmAddress | None = None,
+    ) -> ApiResult:
         """Trigger the specified async task."""
         if task == TaskName.HISTORICAL_BALANCE_PROCESSING:
             return self._trigger_historical_balance_processing()
         elif task == TaskName.COST_BASIS_REPROCESSING:
             return self._trigger_cost_basis_reprocessing()
+        elif task == TaskName.LIQUIDITY_POOL_PROFIT_PROCESSING:
+            return self._trigger_liquidity_pool_profit_processing(protocol, chain_id, pool_address)
         elif task == TaskName.DATA_ISSUE_REMEDIATION:
             if not __debug__ or is_accounting_update_enabled() is False:
                 return FailResult(

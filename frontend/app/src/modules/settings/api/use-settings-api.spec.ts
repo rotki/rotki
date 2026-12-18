@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, ref } from 'vue';
 import { ApiValidationError } from '@/modules/core/api/types/errors';
 import { useDisabledChainQueriesState } from '@/modules/settings/general/disabled-chain-queries/use-disabled-chain-queries-state';
+import { LiquidityPoolProfitCalculationMethod } from '@/modules/settings/types/user-settings';
 import { useSettingsApi } from './use-settings-api';
 
 const backendUrl = process.env.VITE_BACKEND_URL;
@@ -52,6 +53,7 @@ function createSettingsResponse(overrides: Record<string, unknown> = {}): Action
       evmchains_to_skip_detection: [],
       disabled_chain_queries: {},
       cost_basis_method: 'fifo',
+      lp_profit_calculation_method: 'value',
       treat_eth2_as_eth: true,
       eth_staking_taxable_after_withdrawal_enabled: true,
       address_name_priority: ['private_addressbook'],
@@ -111,7 +113,10 @@ describe('composables/api/settings/settings-api', () => {
             url: request.url,
             method: request.method,
           };
-          return HttpResponse.json(createSettingsResponse({ main_currency: 'USD' }));
+          return HttpResponse.json(createSettingsResponse({
+            lp_profit_calculation_method: 'hybrid',
+            main_currency: 'USD',
+          }));
         }),
       );
 
@@ -119,6 +124,7 @@ describe('composables/api/settings/settings-api', () => {
       const result = await getSettings();
 
       expect(capturedRequest).not.toBeNull();
+      expect(result.accounting.lpProfitCalculationMethod).toBe(LiquidityPoolProfitCalculationMethod.HYBRID);
       expect(capturedRequest!.method).toBe('GET');
       expect(capturedRequest!.url).toBe(`${backendUrl}/api/1/settings`);
 
