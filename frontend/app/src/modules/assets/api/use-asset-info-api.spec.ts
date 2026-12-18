@@ -68,6 +68,25 @@ describe('composables/api/assets/info', () => {
       expect(result.assets[debtToken].isLiability).toBe(true);
     });
 
+    it('should tell two tokens of one collection apart by their ID', async () => {
+      const collection = 'eip155:1/erc1155:0x0905b2277Df5c7dD6C5e3399Ece8a36621aebE85';
+      const token = { asset_type: 'evm token', evm_chain: 'ethereum', name: 'Friends', symbol: 'IFE' };
+
+      server.use(
+        http.post(`${colibriUrl}/assets/mappings`, () =>
+          HttpResponse.json({
+            result: { asset_collections: {}, assets: { [`${collection}/1`]: token, [`${collection}/7`]: token } },
+            message: '',
+          })),
+      );
+
+      const { assetMapping } = await getApi();
+      const { assets } = await assetMapping([`${collection}/1`, `${collection}/7`]);
+
+      expect(assets[`${collection}/1`]).toMatchObject({ name: 'Friends #1', symbol: 'IFE' });
+      expect(assets[`${collection}/7`]).toMatchObject({ name: 'Friends #7', symbol: 'IFE' });
+    });
+
     it('should handle empty identifiers', async () => {
       server.use(
         http.post(`${colibriUrl}/assets/mappings`, () =>
@@ -139,6 +158,23 @@ describe('composables/api/assets/info', () => {
       });
       expect(result).toHaveLength(2);
       expect(result[0].identifier).toBe('ETH');
+    });
+
+    it('should add the token ID to the name of a collectible', async () => {
+      const identifier = 'eip155:1/erc721:0x0905b2277Df5c7dD6C5e3399Ece8a36621aebE85/7';
+
+      server.use(
+        http.post(`${colibriUrl}/assets/search/levenshtein`, () =>
+          HttpResponse.json({
+            result: [{ asset_type: 'evm token', identifier, name: 'Friends', symbol: 'IFE' }],
+            message: '',
+          })),
+      );
+
+      const { assetSearch } = await getApi();
+      const [asset] = await assetSearch({ value: 'friends' });
+
+      expect(asset).toMatchObject({ identifier, name: 'Friends #7' });
     });
 
     it('should search with all parameters', async () => {

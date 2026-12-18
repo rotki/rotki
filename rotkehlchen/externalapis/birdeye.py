@@ -22,7 +22,7 @@ from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.interfaces import HistoricalPriceOracleInterface
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.types import ChainID, ExternalService, Price, Timestamp
+from rotkehlchen.types import ChainID, ExternalService, Price, Timestamp, TokenKind
 from rotkehlchen.utils.misc import get_chunks, set_user_agent, ts_now
 from rotkehlchen.utils.mixins.penalizable_oracle import PenalizablePriceOracleMixin
 from rotkehlchen.utils.network import create_session
@@ -131,7 +131,10 @@ class Birdeye(
 
         if asset.is_evm_token():
             token = asset.resolve_to_evm_token()
-            if (chain := CHAIN_ID_TO_BIRDEYE_CHAIN.get(token.chain_id)) is not None:
+            if (  # prices are per contract, so they can't be the one of an NFT
+                token.token_kind == TokenKind.ERC20 and
+                (chain := CHAIN_ID_TO_BIRDEYE_CHAIN.get(token.chain_id)) is not None
+            ):
                 return chain, token.evm_address
 
         raise UnsupportedAsset(asset.identifier)

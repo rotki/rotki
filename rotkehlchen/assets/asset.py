@@ -824,19 +824,19 @@ class Nft(EvmToken):
         )
         return asset
 
-    def to_erc721_identifier(self) -> str | None:
-        """Return the identifier of the ERC721 token for this NFT.
+    def to_token_identifier(self) -> str | None:
+        """Return the identifier of the ERC721 or ERC1155 token for this NFT.
 
-        Returns None for ERC1155 NFTs (`_nft_<contract>_<id>_<owner>`), which have no
-        ERC721 token.
+        The identifier of an ERC1155 NFT also has its owner (`_nft_<contract>_<id>_<owner>`),
+        which is not part of the token. Returns None if there is no token id.
         """
-        if len(identifier_parts := self.identifier[len(NFT_DIRECTIVE):].split('_')) != 2:
+        if (parts_num := len(identifier_parts := self.identifier[len(NFT_DIRECTIVE):].split('_'))) not in {2, 3}:  # noqa: E501
             return None
 
         return evm_address_to_identifier(
             address=self.evm_address,
             chain_id=self.chain_id,
-            token_type=TokenKind.ERC721,
+            token_type=TokenKind.ERC721 if parts_num == 2 else TokenKind.ERC1155,
             collectible_id=identifier_parts[1],
         )
 

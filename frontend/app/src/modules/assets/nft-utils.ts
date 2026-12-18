@@ -1,3 +1,6 @@
+import { getNftAssetIdDetail } from '@rotki/common';
+import { truncateAddress } from '@/modules/core/common/display/truncate';
+
 export function isNft(address?: string): boolean {
   if (!address)
     return false;
@@ -24,4 +27,27 @@ export function isTokenNft(identifier?: string): boolean {
 /** Whether an identifier represents any non-fungible asset format supported by rotki. */
 export function isNonFungible(identifier?: string): boolean {
   return isNft(identifier) || isTokenNft(identifier);
+}
+
+/**
+ * Adds the token ID to the name of an ERC721 or ERC1155 token, as `Invisible Friends #7`.
+ *
+ * @remarks
+ * Every token of a collection carries the name of its contract, so the ID is all that tells two of
+ * them apart. Long IDs are shortened in the middle. The result is for display and must not be saved
+ * as the name of the asset.
+ */
+export function withNftId<T extends string | null | undefined>(identifier: string, name: T): T | string {
+  if (!name || !isEvmNft(identifier))
+    return name;
+
+  const nftId = getNftAssetIdDetail(identifier)?.nftId;
+  if (!nftId)
+    return name;
+
+  const shortId = truncateAddress(nftId);
+  if (name.endsWith(`#${nftId}`) || name.endsWith(`#${shortId}`))
+    return name;
+
+  return `${name} #${shortId}`;
 }

@@ -33,7 +33,7 @@ from rotkehlchen.chain.evm.decoding.aave.v3.constants import (
     AAVE_V3_DATA_PROVIDER as AAVE_V3_DATA_PROVIDER_EVM,
 )
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
-from rotkehlchen.chain.evm.tokens import query_owned_erc721_tokens
+from rotkehlchen.chain.evm.tokens import query_erc1155_balances, query_owned_erc721_tokens
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.gnosis.modules.aave.v3.constants import (
     AAVE_V3_DATA_PROVIDER as AAVE_V3_DATA_PROVIDER_GNO,
@@ -52,7 +52,7 @@ from rotkehlchen.chain.polygon_pos.modules.monerium.constants import (
 from rotkehlchen.chain.scroll.modules.aave.v3.constants import (
     AAVE_V3_DATA_PROVIDER as AAVE_V3_DATA_PROVIDER_SCRL,
 )
-from rotkehlchen.constants.misc import ONE
+from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
 from rotkehlchen.db.constants import (
     CHAIN_EVENT_FIELDS,
@@ -754,8 +754,8 @@ def update_spark_underlying_assets(chains_aggregator: ChainsAggregator) -> None:
 
 def maybe_detect_new_tokens(database: DBHandler) -> None:
     """Checks history events with IN direction newer than the last balance snapshot and saves
-    their fungible tokens as detected. ERC721 tokens are skipped since they need an ownerOf
-    check, which detect_tokens_from_decoded_events does for newly decoded events."""
+    their fungible tokens as detected. NFTs are skipped since their ownership has to be checked
+    in the chain, which detect_tokens_from_decoded_events does for newly decoded events."""
     settings = CachedSettings().get_settings()
     if not settings.auto_detect_tokens:
         return
@@ -782,9 +782,8 @@ def maybe_detect_new_tokens(database: DBHandler) -> None:
             if (
                 event.location not in EVM_LOCATIONS or
                 not event.asset.is_evm_token() or
-                # erc721 need an ownerOf check so they are only cached by
-                # detect_tokens_from_decoded_events or a full token detection.
-                # The balances of erc1155 are not queried.
+                # the ownership of NFTs has to be checked in the chain, so they are only cached
+                # by detect_tokens_from_decoded_events or a full token detection.
                 event.asset.resolve_to_evm_token().token_kind != TokenKind.ERC20 or
                 event.maybe_get_direction() != EventDirection.IN
             ):
@@ -869,8 +868,8 @@ def detect_tokens_from_decoded_events(
     they were decoded with a counterparty or their transaction was sent by a tracked
     account. Newer receives are all considered, as maybe_detect_new_tokens did.
 
-    This is the only automatic path caching erc721 tokens, and they are only saved if the
-    account currently owns the specific token id. The tokens are added to the existing
+    This is the only automatic path caching erc721 and erc1155 tokens, and they are only saved if
+    the account currently owns the specific token id. The tokens are added to the existing
     cache, so a failed ownership check can be retried by the next full token detection
     without having lost the previously cached tokens.
     """
@@ -917,7 +916,7 @@ def detect_tokens_from_decoded_events(
                 if tx_ref in sent_by_tracked:
                     candidates[address].add(asset_id)
 
-        for address, asset_ids in candidates.items():  # skip cached tokens to avoid ownerOf calls
+        for address, asset_ids in candidates.items():  # skip cached tokens to avoid NFT calls
             asset_ids.difference_update(database.get_cached_token_ids(
                 cursor=cursor,
                 address=address,
@@ -927,7 +926,8 @@ def detect_tokens_from_decoded_events(
 
     fungible_tokens: list[tuple[ChecksumEvmAddress, EvmToken]] = []
     erc721_tokens: list[tuple[ChecksumEvmAddress, EvmToken]] = []
-    # sorted so the ownerOf calls batched into the multicall below have a deterministic
+    erc1155_tokens: list[tuple[ChecksumEvmAddress, EvmToken]] = []
+    # sorted so the calls batched into the multicall below have a deterministic
     # order regardless of set hash randomization
     for address, asset_id in sorted((a, x) for a, ids in candidates.items() for x in ids):
         try:
@@ -940,20 +940,29 @@ def detect_tokens_from_decoded_events(
 
         if token.token_kind == TokenKind.ERC721:
             erc721_tokens.append((address, token))
-        elif token.token_kind == TokenKind.ERC20:  # the balances of erc1155 are not queried
+        elif token.token_kind == TokenKind.ERC1155:
+            erc1155_tokens.append((address, token))
+        else:
             fungible_tokens.append((address, token))
 
     ownership = query_owned_erc721_tokens(evm_inquirer=evm_inquirer, candidates=erc721_tokens)
-    if len(ownership_failed := ownership.failed - ownership.reverted) != 0:  # reverted: not owned
+    erc1155_result = query_erc1155_balances(evm_inquirer=evm_inquirer, candidates=erc1155_tokens)
+    if len(ownership_failed := (
+        (ownership.failed - ownership.reverted) | erc1155_result.unknown  # reverted: not owned
+    )) != 0:
         log.error(
-            'Failed to check the ownership of %s erc721 tokens in '
+            'Failed to check the ownership of %s NFTs in '
             '%s. They will be picked up by the next full token detection.',
             len(ownership_failed),
             evm_inquirer.chain_name,
         )
 
     tokens_per_address: defaultdict[ChecksumEvmAddress, list[EvmToken]] = defaultdict(list)
-    for address, token in (*fungible_tokens, *ownership.owned):
+    for address, token in (
+        *fungible_tokens,
+        *ownership.owned,
+        *(pair for pair, balance in erc1155_result.balances.items() if balance != ZERO),
+    ):
         tokens_per_address[address].append(token)
 
     if len(tokens_per_address) == 0:

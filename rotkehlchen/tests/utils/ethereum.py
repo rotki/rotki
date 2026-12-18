@@ -524,17 +524,33 @@ def get_decoded_events_of_transaction(
     return result, decoder
 
 
-def add_evm_nft(database: DBHandler, identifier: str, name: str) -> Asset:
-    """Add the ERC721 or ERC1155 token, so that decoding it does not query its contract"""
+def add_evm_nft(
+        database: DBHandler,
+        identifier: str,
+        name: str,
+        holder: ChecksumAddress | None = None,
+) -> Asset:
+    """Add the ERC721 or ERC1155 token, so that decoding it does not query its contract. If there
+    is a holder it is also added as detected for it, so that decoding does not check its balance.
+    """
     chain, contract, collectible_id = identifier.split('/')
     token_kind, address = contract.split(':')
-    return get_or_create_evm_token(
+    token = get_or_create_evm_token(
         userdb=database,
         evm_address=string_to_evm_address(address),
-        chain_id=ChainID(int(chain.removeprefix('eip155:'))),
+        chain_id=(chain_id := ChainID(int(chain.removeprefix('eip155:')))),
         token_kind=TokenKind.ERC721 if token_kind == 'erc721' else TokenKind.ERC1155,
         collectible_id=collectible_id,
         name=name,
         symbol='',
         decimals=0,
     )
+    if holder is not None:
+        with database.user_write() as write_cursor:
+            database.add_tokens_for_address(
+                write_cursor=write_cursor,
+                address=holder,
+                blockchain=chain_id.to_blockchain(),
+                tokens=[token],
+            )
+    return token

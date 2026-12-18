@@ -14,8 +14,9 @@ from rotkehlchen.balances.historical import HistoricalBalancesManager
 from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
 from rotkehlchen.chain.evm.types import WeightedNode, asset_id_is_evm_token
 from rotkehlchen.constants import ONE, ZERO
-from rotkehlchen.constants.resolver import tokenid_to_collectible_id
+from rotkehlchen.constants.resolver import evm_address_to_identifier, tokenid_to_collectible_id
 from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import NotFoundError, RemoteError, RequestTooLargeError
 from rotkehlchen.errors.serialization import DeserializationError
@@ -37,7 +38,7 @@ from rotkehlchen.types import (
 )
 from rotkehlchen.utils.misc import combine_dicts, get_chunks, ts_now
 
-from .constants import ETHERSCAN_MAX_ARGUMENTS_TO_CONTRACT, ZERO_ADDRESS
+from .constants import ERC1155_ABI, ETHERSCAN_MAX_ARGUMENTS_TO_CONTRACT, ZERO_ADDRESS
 from .contracts import EvmContract
 
 if TYPE_CHECKING:
@@ -113,8 +114,16 @@ OTHER_MAX_TOKEN_CHUNK_LENGTH = 460
 # to multicall. In total, it occupies (7 + number of tokens passed) arguments.
 PURE_TOKENS_BALANCE_ARGUMENTS = 7
 
-# max number of ownerOf calls batched in a single multicall
-ERC721_OWNERSHIP_CHUNK_SIZE: Final = 100
+# max number of calls for NFTs with a token id batched in a single multicall
+NFT_CALLS_CHUNK_SIZE: Final = 100
+
+# Not filtered by address, since sqlite would then use the index of the address and go through
+# all of its events instead of only the ones of the tokens that match the prefix.
+TOKENS_IN_EVENTS_QUERY: Final = (
+    'SELECT DISTINCT location_label, asset FROM history_events WHERE asset GLOB ? '
+    "AND NOT EXISTS (SELECT 1 FROM multisettings WHERE name='ignored_asset' "
+    'AND value=history_events.asset) ORDER BY asset'
+)
 
 
 def generate_multicall_chunks[T](
@@ -186,6 +195,48 @@ class ERC721OwnershipResult:
     reverted: set[tuple[ChecksumEvmAddress, EvmToken]]
 
 
+def _query_nft_calls(
+        evm_inquirer: EvmNodeInquirer,
+        calls: Sequence[tuple[ChecksumEvmAddress, str]],
+        call_order: Sequence[WeightedNode] | None,
+) -> list[tuple[bool, bytes] | None]:
+    """Batch the given calls in multicalls and return a result for each of them, in order.
+
+    A result is None if the chain was not reached for its call. A batch that needs too much gas
+    is split, so that a contract that uses all of it does not fail the calls of the others. If
+    it fails also on its own it counts as a failed call, since no retry can change it.
+    """
+    results: list[tuple[bool, bytes] | None] = []
+    chunks = deque(get_chunks(calls, n=NFT_CALLS_CHUNK_SIZE))
+    while len(chunks) != 0:
+        chunk = chunks.popleft()
+        try:
+            outputs = evm_inquirer.multicall_2(
+                calls=list(chunk),
+                require_success=False,
+                call_order=call_order,
+            )
+        except RequestTooLargeError as e:
+            if len(chunk) == 1:
+                log.error('NFT call to %s failed on its own due to %s', chunk[0][0], e)
+                results.append((False, b''))
+            else:
+                half = len(chunk) // 2
+                chunks.extendleft((chunk[half:], chunk[:half]))  # the first half ends up first
+            continue
+        except RemoteError as e:
+            log.error('Failed to query %s NFT calls due to %s', len(chunk), e)
+            outputs = []
+
+        if (missing := len(chunk) - len(outputs)) > 0:
+            log.error('Got no result for %s of %s NFT calls', missing, len(chunk))
+
+        results.extend(outputs[:len(chunk)])
+        results.extend([None] * missing)
+
+    return results
+
+
 def query_owned_erc721_tokens(
         evm_inquirer: EvmNodeInquirer,
         candidates: Sequence[tuple[ChecksumEvmAddress, EvmToken]],
@@ -204,64 +255,114 @@ def query_owned_erc721_tokens(
         if (raw_collectible_id := tokenid_to_collectible_id(token.identifier)) is not None
     ]
     result = ERC721OwnershipResult(owned=set(), failed=set(), reverted=set())
-    for chunk in get_chunks(checkable, n=ERC721_OWNERSHIP_CHUNK_SIZE):
-        try:
-            outputs = evm_inquirer.multicall_2(
-                calls=[
-                    (token.evm_address, erc721_contract.encode('ownerOf', arguments=[collectible_id]))  # noqa: E501
-                    for _, token, collectible_id in chunk
-                ],
-                require_success=False,
-                call_order=call_order,
-            )
-        except RemoteError as e:
-            log.error(
-                'Failed to query the owner of %s erc721 tokens due to %s',
-                len(chunk),
-                e,
-            )
-            result.failed.update((address, token) for address, token, _ in chunk)
+    for (address, token, collectible_id), call_result in zip(checkable, _query_nft_calls(
+        evm_inquirer=evm_inquirer,
+        calls=[
+            (token.evm_address, erc721_contract.encode('ownerOf', arguments=[collectible_id]))
+            for _, token, collectible_id in checkable
+        ],
+        call_order=call_order,
+    ), strict=True):
+        if call_result is None:
+            result.failed.add((address, token))
             continue
 
-        if len(outputs) < len(chunk):
-            log.error(
-                'Multicall returned %s ownerOf results for %s calls. '
-                'Treating the ones without a result as failed',
-                len(outputs),
-                len(chunk),
+        status, output = call_result
+        if status is False or len(output) == 0:  # multicall can return success but with empty data when contract call fails  # noqa: E501
+            # expected for a burned token id, such as a closed position or used option
+            log.debug(
+                'ownerOf call failed for token %s and address %s. '
+                'The token id has no valid owner',
+                token,
+                address,
             )
-            result.failed.update((address, token) for address, token, _ in chunk[len(outputs):])
+            result.failed.add((address, token))
+            result.reverted.add((address, token))
+            continue
 
-        for (address, token, collectible_id), (status, output) in zip(chunk, outputs, strict=False):  # noqa: E501
-            if status is False or len(output) == 0:  # multicall can return success but with empty data when contract call fails  # noqa: E501
-                # expected for a burned token id, such as a closed position or used option
-                log.debug(
-                    'ownerOf call failed for token %s and address %s. '
-                    'The token id has no valid owner',
-                    token,
-                    address,
-                )
-                result.failed.add((address, token))
-                result.reverted.add((address, token))
-                continue
+        try:
+            owner = erc721_contract.decode(
+                result=output,
+                method_name='ownerOf',
+                arguments=[collectible_id],
+            )[0]
+        except DeserializationError as e:
+            log.error('Failed to read the owner of erc721 token %s due to %s', token, e)
+            result.failed.add((address, token))
+            result.reverted.add((address, token))
+            continue
 
-            try:
-                owner = erc721_contract.decode(
-                    result=output,
-                    method_name='ownerOf',
-                    arguments=[collectible_id],
-                )[0]
-            except DeserializationError as e:
-                log.error('Failed to read the owner of erc721 token %s due to %s', token, e)
-                result.failed.add((address, token))
-                result.reverted.add((address, token))
-                continue
+        if owner != address:
+            log.debug('Address %s no longer owns erc721 token %s', address, token)
+            continue
 
-            if owner != address:
-                log.debug('Address %s no longer owns erc721 token %s', address, token)
-                continue
+        result.owned.add((address, token))
 
-            result.owned.add((address, token))
+    return result
+
+
+@dataclass
+class ERC1155BalancesResult:
+    """Result of querying the balance of (address, erc1155 token) pairs via balanceOf.
+
+    Attributes:
+    - balances: normalized balance of each pair whose balance is known, also if it is zero.
+    - unknown: pairs for which the chain was not reached, because the query raised or the
+      multicall returned fewer results than calls. Callers must not drop previously cached
+      entries for them.
+
+    Pairs whose own balanceOf call failed are in neither. The chain was reached, but the
+    contract does not tell of any balance.
+    """
+    balances: dict[tuple[ChecksumEvmAddress, EvmToken], FVal]
+    unknown: set[tuple[ChecksumEvmAddress, EvmToken]]
+
+
+def query_erc1155_balances(
+        evm_inquirer: EvmNodeInquirer,
+        candidates: Sequence[tuple[ChecksumEvmAddress, EvmToken]],
+        call_order: Sequence[WeightedNode] | None = None,
+) -> ERC1155BalancesResult:
+    """Query the balance of the given (address, erc1155 token) pairs.
+
+    The balanceOf of ERC1155 also takes the token id, so the balance scan contract used for
+    ERC20 can't be used.
+    """
+    contract = EvmContract(address=ZERO_ADDRESS, abi=ERC1155_ABI)
+    checkable = [
+        (address, token, [address, int(raw_collectible_id)])
+        for address, token in candidates
+        if (raw_collectible_id := tokenid_to_collectible_id(token.identifier)) is not None
+    ]
+    result = ERC1155BalancesResult(balances={}, unknown=set())
+    for (address, token, arguments), call_result in zip(checkable, _query_nft_calls(
+        evm_inquirer=evm_inquirer,
+        calls=[
+            (token.evm_address, contract.encode('balanceOf', arguments=arguments))
+            for _, token, arguments in checkable
+        ],
+        call_order=call_order,
+    ), strict=True):
+        if call_result is None:
+            result.unknown.add((address, token))
+            continue
+
+        status, output = call_result
+        if status is False or len(output) == 0:
+            log.debug('balanceOf call failed for token %s and address %s', token, address)
+            continue
+
+        try:
+            raw_balance = contract.decode(
+                result=output,
+                method_name='balanceOf',
+                arguments=arguments,
+            )[0]
+        except DeserializationError as e:
+            log.error('Failed to read the balance of erc1155 token %s due to %s', token, e)
+            continue
+
+        result.balances[address, token] = token_normalized_value(raw_balance, token)
 
     return result
 
@@ -495,7 +596,7 @@ class EvmTokens(ABC):  # noqa: B024
         - ERC20 detection returns both detected tokens and addresses with failed detection.
         - Any address in the failed set is considered unreliable for this run and is not
           persisted to the token cache (even if partial tokens were detected).
-        - ERC721 detection is executed only for addresses that did not fail ERC20 detection.
+        - NFT detection is executed only for addresses that did not fail ERC20 detection.
 
         This avoids destructive cache overwrites (e.g. replacing previously cached tokens with
         an empty/partial list after a failed detection query).
@@ -505,25 +606,42 @@ class EvmTokens(ABC):  # noqa: B024
             chain_id=self.evm_inquirer.chain_id,
             exceptions=self._get_token_exceptions(),
         )
-        detected_erc20_tokens, failed_detection_addresses, detected_erc20_balances = self._detect_tokens(  # noqa: E501
+        detected_erc20_tokens, failed_detection_addresses, detected_balances = self._detect_tokens(
             addresses=addresses,
             tokens_to_check=erc20_tokens,
         )
-        all_detected_tokens = self._detect_erc721_tokens(
-            addresses=[
-                address for address in addresses
-                if address not in failed_detection_addresses
-            ],
-            tokens_to_check=erc721_tokens,
-            detected_tokens=detected_erc20_tokens,
+        nft_addresses = [x for x in addresses if x not in failed_detection_addresses]
+        all_detected_tokens, erc1155_result = self._detect_erc1155_tokens(
+            addresses=nft_addresses,
+            detected_tokens=self._detect_erc721_tokens(
+                addresses=nft_addresses,
+                tokens_to_check=erc721_tokens,
+                detected_tokens=detected_erc20_tokens,
+            ),
         )
+        nft_module_tokens = self._get_nft_module_tokens(nft_addresses)
+        queried_nfts: defaultdict[ChecksumEvmAddress, set[str]] = defaultdict(set)
+        for (address, token), balance in erc1155_result.balances.items():
+            if address in nft_module_tokens and token.identifier in nft_module_tokens[address][0]:
+                continue  # the balance query leaves it to the NFT module too
+
+            queried_nfts[address].add(token.identifier)
+            if balance != ZERO:
+                detected_balances[address][token] = balance
+
+        unknown_nfts: defaultdict[ChecksumEvmAddress, set[str]] = defaultdict(set)
+        for address, token in erc1155_result.unknown:
+            unknown_nfts[address].add(token.identifier)
+
         with self.db.user_write() as write_cursor:
             self.db.set_blockchain_detected_token_balances_cache(
                 write_cursor=write_cursor,
                 blockchain=self.evm_inquirer.blockchain,
-                balances_per_address=detected_erc20_balances,
+                balances_per_address=detected_balances,
                 failed_detection_addresses=failed_detection_addresses,
                 queried_assets=tuple(token.identifier for token in erc20_tokens),
+                queried_nfts=queried_nfts,
+                unknown_nfts=unknown_nfts,
                 observed_at=observed_at,
             )
             self.db.delete_balances_cache_if_chain_disabled(
@@ -577,37 +695,149 @@ class EvmTokens(ABC):  # noqa: B024
                 evm_inquirer=self.evm_inquirer,
                 candidates=[(address, token) for token in token_balances],
             )
-            # the cache gets replaced with the detected tokens, so keep the cached nfts whose
-            # ownership is unknown instead of dropping them. A reverted ownerOf is no unknown,
-            # the token id has no valid owner, so keeping it would check it on every refresh.
-            if len(failed := [
-                token for _, token in ownership.failed - ownership.reverted
-            ]) != 0:
-                with self.db.conn.read_ctx() as cursor:
-                    cached_ids = self.db.get_cached_token_ids(
-                        cursor=cursor,
-                        address=address,
-                        chain_id=self.evm_inquirer.chain_id,
-                        token_ids=[token.identifier for token in failed],
-                    )
-                log.warning(
-                    'Could not check the ownership of %s erc721 tokens of '
-                    '%s in %s. '
-                    'Keeping the %s of them that were already detected.',
-                    len(failed),
-                    address,
-                    self.evm_inquirer.chain_name,
-                    len(cached_ids),
-                )
-                ownership.owned.update(
-                    (address, token) for token in failed if token.identifier in cached_ids
-                )
+            # A reverted ownerOf is no unknown, the token id has no valid owner, so keeping it
+            # would check it on every refresh.
+            ownership.owned.update((address, token) for token in self._get_cached_nfts(
+                address=address,
+                unknown=[token for _, token in ownership.failed - ownership.reverted],
+            ))
 
             detected_tokens[address].extend(
                 token for token in token_balances if (address, token) in ownership.owned
             )
 
         return detected_tokens
+
+    def _get_cached_nfts(
+            self,
+            address: ChecksumEvmAddress,
+            unknown: list[EvmToken],
+    ) -> list[EvmToken]:
+        """Returns which of the given NFTs, for which the chain could not be reached, are already
+        detected for the address. The cache gets replaced with the detected tokens, so they have
+        to be kept instead of dropped."""
+        if len(unknown) == 0:
+            return []
+
+        with self.db.conn.read_ctx() as cursor:
+            cached_ids = self.db.get_cached_token_ids(
+                cursor=cursor,
+                address=address,
+                chain_id=self.evm_inquirer.chain_id,
+                token_ids=[token.identifier for token in unknown],
+            )
+        log.warning(
+            'Could not check %s NFTs of %s in %s. '
+            'Keeping the %s of them that were already detected.',
+            len(unknown),
+            address,
+            self.evm_inquirer.chain_name,
+            len(cached_ids),
+        )
+        return [token for token in unknown if token.identifier in cached_ids]
+
+    def _detect_erc1155_tokens(
+            self,
+            addresses: Sequence[ChecksumEvmAddress],
+            detected_tokens: dict[ChecksumEvmAddress, list[Asset]],
+    ) -> tuple[dict[ChecksumEvmAddress, list[Asset]], ERC1155BalancesResult]:
+        """Add to the detected tokens the ERC1155 tokens that the given addresses hold.
+
+        All tokens that an address has events with are checked, and not only the ones with a
+        positive balance in the events, since some transfers may be missing.
+
+        Returns the detected tokens and the result of the balance queries of all addresses.
+        """
+        all_results = ERC1155BalancesResult(balances={}, unknown=set())
+        prefix = evm_address_to_identifier(
+            address='',
+            chain_id=self.evm_inquirer.chain_id,
+            token_type=TokenKind.ERC1155,
+        )
+        identifiers: defaultdict[str | None, list[str]] = defaultdict(list)
+        with self.db.conn.read_ctx() as cursor:
+            for location_label, identifier in cursor.execute(
+                TOKENS_IN_EVENTS_QUERY,
+                (f'{prefix}*',),
+            ):
+                identifiers[location_label].append(identifier)
+
+        for address in addresses:
+            tokens = []
+            for identifier in identifiers[address]:
+                try:
+                    tokens.append(EvmToken(identifier))
+                except (UnknownAsset, WrongAssetType) as e:
+                    log.error('Skipping the detection of erc1155 token %s due to %s', identifier, e)  # noqa: E501
+
+            result = query_erc1155_balances(
+                evm_inquirer=self.evm_inquirer,
+                candidates=[(address, token) for token in tokens],
+            )
+            detected_tokens[address].extend(
+                token for (_, token), balance in result.balances.items() if balance != ZERO
+            )
+            detected_tokens[address].extend(self._get_cached_nfts(
+                address=address,
+                unknown=[token for _, token in result.unknown],
+            ))
+            all_results.balances.update(result.balances)
+            all_results.unknown.update(result.unknown)
+
+        return detected_tokens, all_results
+
+    def _get_nft_module_tokens(
+            self,
+            addresses: Sequence[ChecksumEvmAddress],
+    ) -> dict[ChecksumEvmAddress, tuple[set[str], set[ChecksumEvmAddress]]]:
+        """Returns for each address the identifiers of the tokens that the NFT module already adds
+        to its balances, and the contracts of all the NFTs the module has for it.
+
+        It is empty if the module is not active, since its stored NFTs are then not used.
+        """
+        if 'nfts' not in CachedSettings().get_settings().active_modules:
+            return {}
+
+        erc1155_prefix = evm_address_to_identifier(
+            address='',
+            chain_id=self.evm_inquirer.chain_id,
+            token_type=TokenKind.ERC1155,
+        )
+        result: dict[ChecksumEvmAddress, tuple[set[str], set[ChecksumEvmAddress]]] = {}
+        # ERC1155 tokens that the module only adds if the asset of their price has a price
+        priced_in: list[tuple[ChecksumEvmAddress, str, Asset]] = []
+        with self.db.conn.read_ctx() as cursor:
+            for address in addresses:
+                token_ids, contracts = result[address] = (set(), set())
+                for identifier, blockchain, last_price, last_price_asset in cursor.execute(
+                    'SELECT identifier, blockchain, last_price, last_price_asset FROM nfts '
+                    'WHERE owner_address=?',
+                    (address,),
+                ):
+                    if SupportedBlockchain.deserialize(blockchain) != self.evm_inquirer.blockchain:
+                        continue
+
+                    contracts.add((nft := Nft(identifier)).evm_address)
+                    if (token_id := nft.to_token_identifier()) is None:
+                        continue
+
+                    if not token_id.startswith(erc1155_prefix):
+                        token_ids.add(token_id)
+                    elif (
+                        # The module adds nothing to the balances for an NFT without a value. An
+                        # ERC1155 token still has its amount and may have a price of its own.
+                        FVal(last_price) != ZERO and
+                        identifier not in Inquirer.valuation_excluded_ids
+                    ):
+                        priced_in.append((address, token_id, Asset(last_price_asset)))
+
+        if len(priced_in) != 0:
+            prices = Inquirer.find_usd_prices(list({asset for _, _, asset in priced_in}))
+            for address, token_id, asset in priced_in:
+                if prices.get(asset, ZERO) != ZERO:
+                    result[address][0].add(token_id)
+
+        return result
 
     def detect_tokens(
             self,
@@ -715,12 +945,27 @@ class EvmTokens(ABC):  # noqa: B024
         # the NFT module's balances are only added to the balances while it is active, so its
         # stored NFTs must not hide any token once it is disabled
         nfts_module_active = 'nfts' in CachedSettings().get_settings().active_modules
-        # ERC721 token identifier -> (price, price asset) of a manual price set for the NFT
-        # while the module was active. It is carried over to the token once it is disabled.
-        nft_manual_prices: dict[str, tuple[str, str]] = {}
+        # NFT token identifier -> (price, price asset) of the manual prices set for the NFT
+        # while the module was active. They are carried over to the token once it is disabled.
+        # An ERC1155 token can have one for each of its owners.
+        nft_manual_prices: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
         erc721_candidates: list[tuple[ChecksumEvmAddress, EvmToken]] = []
+        erc1155_candidates: list[tuple[ChecksumEvmAddress, EvmToken]] = []
+        nft_module_tokens = self._get_nft_module_tokens(addresses)
 
         with self.db.conn.read_ctx() as cursor:
+            if not nfts_module_active:
+                # of all owners, so that the price does not depend on the queried addresses
+                for row in cursor.execute(
+                    'SELECT identifier, blockchain, last_price, last_price_asset FROM nfts '
+                    'WHERE manual_price=1',
+                ):
+                    if (
+                        SupportedBlockchain.deserialize(row[1]) == self.evm_inquirer.blockchain and
+                        (nft_token_id := Nft(row[0]).to_token_identifier()) is not None
+                    ):
+                        nft_manual_prices[nft_token_id].append((row[2], row[3]))
+
             for address in addresses:
                 saved_list, _ = self.db.get_tokens_for_address(
                     cursor=cursor,
@@ -732,43 +977,18 @@ class EvmTokens(ABC):  # noqa: B024
                     continue  # Do not query if we know the address has no tokens
 
                 # get NFT tokens for address and ignore them from the query to avoid duplicates.
-                # An NFT covers its own ERC721 token and every token of its contract without
+                # An NFT covers its own token and every token of its contract without
                 # a collectible id (such as a collection level token), but not the other
                 # tokens of its collection which the NFT module may not report.
-                nft_token_ids: set[str] = set()
-                nft_contracts: set[ChecksumEvmAddress] = set()
-                if nfts_module_active:
-                    for row in cursor.execute(
-                        'SELECT identifier, blockchain FROM nfts WHERE owner_address=?',
-                        (address,),
-                    ):
-                        if SupportedBlockchain.deserialize(row[1]) != self.evm_inquirer.blockchain:
-                            continue
-
-                        nft_contracts.add((nft := Nft(row[0])).evm_address)
-                        if (nft_token_id := nft.to_erc721_identifier()) is not None:
-                            nft_token_ids.add(nft_token_id)
-                else:
-                    for row in cursor.execute(
-                        'SELECT identifier, blockchain, last_price, last_price_asset FROM nfts '
-                        'WHERE owner_address=? AND manual_price=1',
-                        (address,),
-                    ):
-                        if SupportedBlockchain.deserialize(row[1]) != self.evm_inquirer.blockchain:
-                            continue
-
-                        if (nft_token_id := Nft(row[0]).to_erc721_identifier()) is not None:
-                            nft_manual_prices[nft_token_id] = row[2], row[3]
-
+                nft_token_ids, nft_contracts = nft_module_tokens.get(address, (set(), set()))
                 token_list = []
                 for token in saved_list:
-                    if (
-                        token.identifier in nft_token_ids or
-                        token.token_kind == TokenKind.ERC1155  # its balanceOf needs the token id
-                    ):
+                    if token.identifier in nft_token_ids:
                         continue
 
-                    if tokenid_to_collectible_id(token.identifier) is not None:
+                    if token.token_kind == TokenKind.ERC1155:
+                        erc1155_candidates.append((address, token))
+                    elif tokenid_to_collectible_id(token.identifier) is not None:
                         # balanceOf is the number of NFTs of the whole collection, so it
                         # can't tell whether this token id is owned
                         erc721_candidates.append((address, token))
@@ -792,6 +1012,23 @@ class EvmTokens(ABC):  # noqa: B024
                 f'in {self.evm_inquirer.chain_name}',
                 cause=FailureCause.NETWORK,
             )
+
+        erc1155_result = query_erc1155_balances(
+            evm_inquirer=self.evm_inquirer,
+            candidates=erc1155_candidates,
+            call_order=call_order,
+        )
+        if len(erc1155_result.unknown) != 0:
+            raise RemoteError(
+                f'Could not query the balance of {len(erc1155_result.unknown)} erc1155 tokens '
+                f'in {self.evm_inquirer.chain_name}',
+                cause=FailureCause.NETWORK,
+            )
+
+        for (address, token), balance in erc1155_result.balances.items():
+            if balance != ZERO:
+                tokens_with_balance.add(token)
+                addresses_to_balances[address][token] = balance
 
         # (address, collection address) -> number of the collection's token ids it owns
         owned_token_ids: Counter[tuple[ChecksumEvmAddress, ChecksumEvmAddress]] = Counter()
@@ -839,6 +1076,10 @@ class EvmTokens(ABC):  # noqa: B024
                 for address, queried_tokens in addresses_to_tokens.items():
                     amounts = {token.identifier: ZERO for token in queried_tokens}
                     amounts.update({
+                        token.identifier: ZERO
+                        for holder, token in erc1155_result.balances if holder == address
+                    })
+                    amounts.update({
                         token.identifier: balance
                         for token, balance in addresses_to_balances.get(address, {}).items()
                     })
@@ -864,13 +1105,16 @@ class EvmTokens(ABC):  # noqa: B024
         ]
         if len(unpriced_nft_tokens) != 0:
             price_asset_prices = Inquirer.find_main_currency_prices(list({
-                Asset(nft_manual_prices[token.identifier][1]) for token in unpriced_nft_tokens
+                Asset(price_asset)
+                for token in unpriced_nft_tokens
+                for _, price_asset in nft_manual_prices[token.identifier]
             }))
             for token in unpriced_nft_tokens:
-                price, price_asset = nft_manual_prices[token.identifier]
-                token_price[token] = Price(
-                    FVal(price) * price_asset_prices.get(Asset(price_asset), ZERO),
-                )
+                # a token has a single price, so use the lowest one to not overstate its value
+                token_price[token] = Price(min((
+                    value for price, price_asset in nft_manual_prices[token.identifier]
+                    if (value := FVal(price) * price_asset_prices.get(Asset(price_asset), ZERO)) != ZERO  # noqa: E501
+                ), default=ZERO))
 
         return dict(addresses_to_balances), token_price
 

@@ -309,6 +309,7 @@ def test_register_v2(ethereum_inquirer, ethereum_accounts, add_subgraph_api_key)
         database=ethereum_inquirer.database,
         identifier=f'eip155:1/erc1155:0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401/{int(token_id := '0x90c415bc9855c09ff21fab6f42d3d2d67a45f5dc8dfd1d6c7e991ee9243db6e3', 16)}',  # noqa: E501
         name='NameWrapper',
+        holder=ethereum_accounts[0],
     )
     events, decoder = get_decoded_events_of_transaction(
         evm_inquirer=ethereum_inquirer,
@@ -409,6 +410,7 @@ def test_register_v2_with_refund(
         database=ethereum_inquirer.database,
         identifier=f'eip155:1/erc1155:0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401/{int(token_id := '0xcab0f008096b10c5b1ee8668d481a092962658e81469dcfb5bc65cd167900a84', 16)}',  # noqa: E501
         name='NameWrapper',
+        holder=ethereum_accounts[0],
     )
     tx_hash = deserialize_evm_tx_hash('0x0aa66c2ca8d917c7b18a0ba022abcacdca6e50d10a941e6f57c58e329f448ee6')  # noqa: E501
     events, decoder = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)  # noqa: E501
@@ -542,6 +544,7 @@ def test_register_v2_spend_before_refund(ethereum_inquirer, ethereum_accounts):
         database=ethereum_inquirer.database,
         identifier=f'eip155:1/erc1155:0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401/{int(token_id := '0x080c3a9748f1df968ec8399d8f9cd1dbce8d4e94de3a35d1d06ea5b4fdf38eea', 16)}',  # noqa: E501
         name='NameWrapper',
+        holder=ethereum_accounts[0],
     )
     events, decoder = get_decoded_events_of_transaction(
         evm_inquirer=ethereum_inquirer,
@@ -1329,6 +1332,7 @@ def test_ens_v2_migrate_name(ethereum_inquirer, ethereum_accounts):
         database=ethereum_inquirer.database,
         identifier=f'eip155:1/erc1155:0xf60aba43E1f7F3DAB1186Ff03B561401C9Df85E2/{int(token_id := '0x3ad5e1887ef8024efa6d5070ccfda4868783a5343e1089e47fda9b4f00000000', 16)}',  # noqa: E501
         name='ENS v2 name',
+        holder=ethereum_accounts[0],
     )
     events, _ = get_decoded_events_of_transaction(
         evm_inquirer=ethereum_inquirer,

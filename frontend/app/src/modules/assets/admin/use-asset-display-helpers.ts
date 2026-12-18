@@ -1,6 +1,7 @@
 import type { Collection } from '@/modules/core/common/collection';
 import { getAddressFromEvmIdentifier, isEvmIdentifier, type SupportedAsset, toSentenceCase } from '@rotki/common';
 import { computed, type ComputedRef, type MaybeRefOrGetter, toValue } from 'vue';
+import { withNftId } from '@/modules/assets/nft-utils';
 import { CUSTOM_ASSET } from '@/modules/assets/types';
 
 export interface AssetDisplay {
@@ -29,10 +30,10 @@ export function useAssetDisplayHelpers(
 
   const getName = (item: SupportedAsset): string => {
     if (item.name) {
-      return item.name;
+      return withNftId(item.identifier, item.name);
     }
     else if (item.symbol) {
-      return item.symbol;
+      return withNftId(item.identifier, item.symbol);
     }
     else if (isEvmIdentifier(item.identifier)) {
       return getAddressFromEvmIdentifier(item.identifier);

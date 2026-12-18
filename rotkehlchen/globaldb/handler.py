@@ -907,8 +907,8 @@ class GlobalDBHandler:
         decimals we default to 18.
 
         Returns a tuple of (erc20_tokens, erc721_tokens) with each list containing
-        token detection data for that type. ERC1155 tokens are in neither, since their balanceOf
-        also needs the token id.
+        token detection data for that type. ERC1155 tokens are in neither, since they are only
+        checked for the addresses that have events with them.
         """
         erc20_tokens, erc721_tokens = [], []
         query = 'SELECT identifier, address, token_kind, decimals FROM evm_tokens WHERE chain=? AND token_kind!=?'  # noqa: E501

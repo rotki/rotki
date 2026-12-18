@@ -1,5 +1,7 @@
 import type { NftHandling } from '@/modules/assets/nft-handling';
 import type { EvmChainAddress } from '@/modules/history/events/event-payloads';
+import { mapValues } from 'es-toolkit';
+import { withNftId } from '@/modules/assets/nft-utils';
 import { AssetMap, AssetsWithId } from '@/modules/assets/types';
 import { RequestTarget } from '@/modules/core/api/constants';
 import { api } from '@/modules/core/api/rotki-api';
@@ -41,7 +43,11 @@ export function useAssetInfoApi(): UseAssetInfoApiReturn {
         ...(options?.timeout !== undefined && { timeout: options.timeout }),
       },
     );
-    return AssetMap.parse(response);
+    const { assetCollections, assets } = AssetMap.parse(response);
+    return {
+      assetCollections,
+      assets: mapValues(assets, (asset, identifier) => ({ ...asset, name: withNftId(identifier, asset.name) })),
+    };
   };
 
   const assetSearch = async (params: AssetSearchParams): Promise<AssetsWithId> => {
@@ -62,7 +68,7 @@ export function useAssetInfoApi(): UseAssetInfoApiReturn {
         signal,
       },
     );
-    return AssetsWithId.parse(response);
+    return AssetsWithId.parse(response).map(asset => ({ ...asset, name: withNftId(asset.identifier, asset.name) }));
   };
 
   const erc20details = async (payload: EvmChainAddress): Promise<PendingTask> => {

@@ -167,6 +167,7 @@ def test_ens_expiry_calendar_reminders(
         database=database,
         identifier=f'eip155:1/erc1155:0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401/{0x90c415bc9855c09ff21fab6f42d3d2d67a45f5dc8dfd1d6c7e991ee9243db6e3}',
         name='NameWrapper',
+        holder=string_to_evm_address('0xA3B9E4b2C18eFB1C767542e8eb9419B840881467'),
     )
     calendar_db = DBCalendar(database)
     all_calendar_entries = calendar_db.query_calendar_entry(CalendarFilterQuery.make())
