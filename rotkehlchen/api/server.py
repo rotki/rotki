@@ -971,7 +971,9 @@ class APIServer:
             # sessions reuse a connection just as the server closes it, surfacing
             # as spurious connection resets.
             timeout_keep_alive=300,
-            ws='websockets',
+            # uvicorn deprecated its `websockets` implementation (the legacy websockets
+            # API) and will point `websockets` at this one in a future release
+            ws='websockets-sansio',
             # Generous keepalive pings: without them a silently dead TCP peer
             # (crashed frontend, network drop without FIN) is detected only by
             # TCP retransmit timeouts (15-30 min) or never, since send() is an
