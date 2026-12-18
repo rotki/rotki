@@ -26,7 +26,7 @@ dependencies = [
     "rotki-sqlite==2026.07.2",
     "requests==2.34.2",
     "bech32==1.2.0",
-    "gql[requests]==4.0.0",
+    "gql[requests]==4.4.0",
     "scalecodec==1.2.12",
     "substrate-interface @ git+https://github.com/rotki/py-polkadot-sdk@8368cea674b1234dadee0c9575f19b220a7c8b9c",
     "beautifulsoup4==4.15.0",
@@ -35,18 +35,18 @@ dependencies = [
     "cryptography==48.0.1",
     "py-machineid==0.8.1",
     "more-itertools==10.8.0",  # for peekable iterators
-    "regex==2025.11.3",  # used for unicode information in detection of spam tokens
+    "regex==2026.12.8",  # used for unicode information in detection of spam tokens
     "eth-abi==6.0.0",
     "eth-utils==5.3.1",
     "cytoolz==1.2.0",  # 1.0.1's native extension re-enables the GIL under Python 3.14t
     # For the rest api
     "flask-cors==6.0.5",
     "flask==3.1.3",
-    "marshmallow==4.3.1",
+    "marshmallow==4.4.0",
     "webargs==8.7.1",
     "werkzeug==3.1.9",
     # the asyncio api server (uvicorn serving REST via the a2wsgi bridge + native /ws)
-    "uvicorn==0.54.0",
+    "uvicorn==0.56.0",
     "a2wsgi==1.10.11",
     "websockets==17.4",  # uvicorn's websocket protocol backend
     # We used to only use this for packaging, but now use it for the version comparison functionality
@@ -106,9 +106,9 @@ dev = [
 lint = [
     "mypy==2.4.1",
     "mypy-extensions==1.1.0",
-    "pylint==4.1.3",
-    "astroid==4.3.4",  # engine of pylint, upgrade them together
-    "ruff==0.16.10",
+    "pylint==4.2.0",
+    "astroid==4.4.1",  # engine of pylint, upgrade them together
+    "ruff==0.17.6",
     "double-indent-rotki==0.1.7",  # our fork of double indent
     "pyright==1.1.414",
     # type packages used by mypy
@@ -353,7 +353,6 @@ select = [
     "INP",
     "PT",
     "TC",
-    "TCH",
     # "PTH",  # Should do it at some point. Many hits and no autofix. When enabled fully remove from extend-select
     "INT",
     "TRY",
@@ -425,6 +424,25 @@ ignore = [
 # back: use stdlib threading/time primitives or rotkehlchen.concurrency.
 "gevent".msg = "gevent was removed; use threading/time primitives or rotkehlchen.concurrency instead"
 "geventwebsocket".msg = "geventwebsocket was removed; the uvicorn server serves /ws natively"
+
+[tool.ruff.lint.flake8-import-conventions.aliases]
+# ruff 0.17's defaults minus `datetime = "dt"`, which it added: the backend imports plain `datetime`.
+altair = "alt"
+matplotlib = "mpl"
+"matplotlib.pyplot" = "plt"
+networkx = "nx"
+numpy = "np"
+"numpy.typing" = "npt"
+pandas = "pd"
+seaborn = "sns"
+tensorflow = "tf"
+tkinter = "tk"
+holoviews = "hv"
+panel = "pn"
+"plotly.express" = "px"
+polars = "pl"
+pyarrow = "pa"
+"xml.etree.ElementTree" = "ET"
 
 [tool.ruff.lint.flake8-quotes]
 avoid-escape = true
