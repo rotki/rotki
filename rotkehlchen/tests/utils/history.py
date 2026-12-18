@@ -857,10 +857,11 @@ def assert_pnl_debug_import(filepath: Path, database: DBHandler) -> None:
         if settings_from_file.get(key) == '':
             settings_from_file[key] = getattr(default_settings, key)
 
+    default_serialized = default_settings.serialize()
     # Older debug files do not contain settings introduced after they were created.
-    for key in ('mcp_privacy_mode', 'ipfs_gateway'):
+    for key in ('mcp_privacy_mode', 'ipfs_gateway', 'lp_profit_calculation_method'):
         if key not in settings_from_file:
-            settings_from_file[key] = getattr(default_settings, key)
+            settings_from_file[key] = default_serialized[key]
 
     assert settings_from_file == settings_from_db
     assert list(ignored_actions_ids_from_db) == ignored_actions_ids_from_file

@@ -138,6 +138,13 @@ def test_beets_v2_join(sonic_inquirer, sonic_accounts):
     )
     user = sonic_accounts[0]
     vault = '0xBA12222222228d8Ba445958a75a0704d566BF2C8'
+    lp_operation = {'lp_operation': {
+        'pool_id': '0x32bac522c4f97f4913d18d81cf3be119c8cce26a000100000000000000000050',
+        'pool_address': '0x32BAC522c4F97F4913d18D81Cf3bE119c8Cce26a',
+        'lp_token': 'eip155:146/erc20:0x32BAC522c4F97F4913d18D81Cf3bE119c8Cce26a',
+        'operation_id': 'log:42',
+        'operation_type': 'join',
+    }}
     assert events == [EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
@@ -162,6 +169,7 @@ def test_beets_v2_join(sonic_inquirer, sonic_accounts):
         notes=f'Deposit {sceth_amount} scETH to a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=vault,
+        extra_data=lp_operation,
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=2,
@@ -175,6 +183,7 @@ def test_beets_v2_join(sonic_inquirer, sonic_accounts):
         notes=f'Deposit {scusd_amount} scUSD to a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=vault,
+        extra_data=lp_operation,
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=3,
@@ -188,6 +197,7 @@ def test_beets_v2_join(sonic_inquirer, sonic_accounts):
         notes=f'Deposit {sts_amount} stS to a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=vault,
+        extra_data=lp_operation,
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=4,
@@ -201,6 +211,7 @@ def test_beets_v2_join(sonic_inquirer, sonic_accounts):
         notes=f'Receive {pool_amount} 10stS-10scETH-10scUSD-70F from a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=ZERO_ADDRESS,
+        extra_data=lp_operation,
     )]
 
 
@@ -215,6 +226,13 @@ def test_beets_v2_exit(sonic_inquirer, sonic_accounts):
     )
     user = sonic_accounts[0]
     vault = '0xBA12222222228d8Ba445958a75a0704d566BF2C8'
+    lp_operation = {'lp_operation': {
+        'pool_id': '0x32bac522c4f97f4913d18d81cf3be119c8cce26a000100000000000000000050',
+        'pool_address': '0x32BAC522c4F97F4913d18D81Cf3bE119c8Cce26a',
+        'lp_token': 'eip155:146/erc20:0x32BAC522c4F97F4913d18D81Cf3bE119c8Cce26a',
+        'operation_id': 'log:6',
+        'operation_type': 'exit',
+    }}
     assert events == [EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
@@ -239,6 +257,7 @@ def test_beets_v2_exit(sonic_inquirer, sonic_accounts):
         notes=f'Return {return_amount} 10stS-10scETH-10scUSD-70F to a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=ZERO_ADDRESS,
+        extra_data=lp_operation,
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=2,
@@ -252,6 +271,7 @@ def test_beets_v2_exit(sonic_inquirer, sonic_accounts):
         notes=f'Receive {sceth_amount} scETH after removing liquidity from a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=vault,
+        extra_data=lp_operation,
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=3,
@@ -265,6 +285,7 @@ def test_beets_v2_exit(sonic_inquirer, sonic_accounts):
         notes=f'Receive {f_amount} F after removing liquidity from a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=vault,
+        extra_data=lp_operation,
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=4,
@@ -278,6 +299,7 @@ def test_beets_v2_exit(sonic_inquirer, sonic_accounts):
         notes=f'Receive {scusd_amount} scUSD after removing liquidity from a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=vault,
+        extra_data=lp_operation,
     ), EvmEvent(
         tx_ref=tx_hash,
         sequence_index=5,
@@ -291,6 +313,7 @@ def test_beets_v2_exit(sonic_inquirer, sonic_accounts):
         notes=f'Receive {sts_amount} stS after removing liquidity from a Beets v2 pool',
         counterparty=CPT_BEETS_V2,
         address=vault,
+        extra_data=lp_operation,
     )]
 
 
