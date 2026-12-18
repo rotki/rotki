@@ -82,7 +82,17 @@ const summaryWireResponse = {
     taxfree_pnl: '0',
     total_pnl: '315.25',
   },
-  unruled_events_count: 0,
+  unruled_events: [{
+    amount: '0.750000000000000001',
+    asset: 'ETH',
+    counterparty: null,
+    event_identifier: 409,
+    event_subtype: 'reward',
+    event_type: 'receive',
+    location: 'ethereum',
+    timestamp: 1747440000000,
+  }],
+  unruled_events_count: 1,
 };
 
 describe('usePnlReportApi', () => {
@@ -107,6 +117,16 @@ describe('usePnlReportApi', () => {
     expect(result.method).toBe(CostBasisMethod.FIFO);
     expect(result.rulesAttributionComplete).toBe(true);
     expect(result.appliedRules[0].pnlImpact.toString()).toBe('320.567890123456789');
+    expect(result.unruledEvents).toMatchObject([{
+      asset: 'ETH',
+      counterparty: null,
+      eventIdentifier: 409,
+      eventSubtype: 'reward',
+      eventType: 'receive',
+      location: 'ethereum',
+      timestamp: 1747440000000,
+    }]);
+    expect(result.unruledEvents[0].amount.toFixed()).toBe('0.750000000000000001');
     expect(result.settings.negativeBalanceDustThreshold.toString()).toBe('0.0001');
     expect(result.insights.netFeePnl.toString()).toBe('-5.25');
     expect(result.totals.totalPnl.toString()).toBe('315.25');

@@ -72,6 +72,18 @@ describe('dataIssueInlineActions', () => {
     expect(wrapper.find('[data-testid="data-issue-inline-match_transfer"]').exists()).toBe(true);
   });
 
+  it('should offer the price correction without ignoring a different accounting asset', async () => {
+    const issue = createIssue({ asset: 'GLM', priceAsset: 'GNT' });
+    const wrapper = mount(DataIssueInlineActions, {
+      global: { plugins: [createRuiPlugin({})] },
+      props: { issue },
+    });
+
+    expect(wrapper.find('[data-testid="data-issue-inline-ignore_asset"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="data-issue-inline-set_manual_price"]').trigger('click');
+    expect(wrapper.emitted('action')?.[0]).toStrictEqual([{ action: 'set_manual_price', issue }]);
+  });
+
   it('should show unignore_asset on incomplete_swap only when reason is ignored_asset', () => {
     const ignoredAssetWrapper = mount(DataIssueInlineActions, {
       global: { plugins: [createRuiPlugin({})] },

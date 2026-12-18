@@ -1,3 +1,4 @@
+import type { Collection } from '@/modules/core/common/collection';
 import type { PaginationRequestPayload } from '@/modules/core/common/common-types';
 import { NumericString } from '@rotki/common';
 import { z } from 'zod';
@@ -74,6 +75,13 @@ export const AutoRemediationAttempt = z.looseObject({
 
 export type AutoRemediationAttempt = z.infer<typeof AutoRemediationAttempt>;
 
+/** A report event can depend on multiple prices. The ID list is capped, the count is not. */
+const MissingPriceImpact = z.object({
+  affectedEventIds: z.array(z.number()),
+  affectedEventsCount: z.number(),
+  direct: z.boolean(),
+});
+
 /**
  * A persisted data quality issue, as served by `GET /data_issues`.
  *
@@ -93,7 +101,10 @@ export const DataIssue = z.object({
   kind: z.string().min(1),
   location: z.string(),
   locationLabel: z.string().nullable(),
+  missingPriceImpact: MissingPriceImpact.optional(),
   payload: z.record(z.string(), z.unknown()).default({}),
+  /** Historical price source when the accounting bucket combines multiple asset identifiers. */
+  priceAsset: z.string().min(1).optional(),
   protocol: z.string().nullable(),
   resolvedAt: z.number().nullable(),
   severity: z.enum(IssueSeverity),
@@ -114,10 +125,13 @@ export const DataIssuesCollectionResponse = z
     entries: z.array(DataIssue),
     entriesFound: z.number(),
     entriesLimit: z.number().default(-1),
+    numUnpricedEvents: z.number().optional(),
   })
   .transform(response => ({ ...response, entriesTotal: response.entriesFound }));
 
 export type DataIssuesCollectionResponse = z.infer<typeof DataIssuesCollectionResponse>;
+
+export type DataIssuesCollection = Collection<DataIssue> & Pick<DataIssuesCollectionResponse, 'numUnpricedEvents'>;
 
 /**
  * Request payload for listing data issues.
@@ -265,6 +279,7 @@ export type AccountingHealthStatus = typeof AccountingHealthStatus[keyof typeof 
 /** Freshness of the derived historical balances in `GET /data_issues/diagnostics/health`. */
 const AccountingHealthProcessing = z.object({
   active: z.boolean().optional(),
+  costBasisPending: z.boolean().optional(),
   costBasisStalledReason: z.string().nullish(),
   hasUnprocessedEvents: z.boolean(),
   lastProcessingTsS: z.number().nullable(),

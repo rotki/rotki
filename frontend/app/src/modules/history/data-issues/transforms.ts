@@ -253,8 +253,8 @@ const HIGHLIGHTED_EVENT_KINDS: ReadonlySet<IssueKind> = new Set([
  * issue carries no event identifier. For highlighted issue kinds the events view
  * needs both `highlightedNegativeBalanceEvent` (the event) and
  * `targetGroupIdentifier` (its group) to page to and highlight the row, so we pass
- * both when a group identifier is present. When the issue carries an asset we also
- * add it to the query so the events view filters to that asset on arrival.
+ * both when a group identifier is present. A missing price can refer to an event stored
+ * under a different asset from its accounting bucket, so only other kinds filter by asset.
  *
  * An unmatched exchange transfer opens the asset movement matching dialog only when
  * `assetMovementMatching` says the user has that premium feature: every write in that dialog
@@ -311,7 +311,7 @@ function highlightQuery(issue: DataIssue, eventIdentifier: number): Record<strin
       query.targetGroupIdentifier = groupIdentifier;
   }
 
-  if (issue.asset)
+  if (issue.asset && issue.kind !== IssueKind.MISSING_PRICE)
     query.asset = issue.asset;
 
   return query;

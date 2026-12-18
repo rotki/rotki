@@ -6,6 +6,7 @@ import {
   type PnlReportSummary,
   PnlRuleScope,
   type PnlTotals,
+  type PnlUnruledEvent,
 } from '@/modules/history/pnl/types';
 import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 
@@ -74,6 +75,19 @@ export function makePnlAppliedRule(overrides: Partial<PnlAppliedRule> & { identi
   };
 }
 
+export function makePnlUnruledEvent(overrides: Partial<PnlUnruledEvent> & { eventIdentifier: number }): PnlUnruledEvent {
+  return {
+    amount: BigNumber('0.775'),
+    asset: 'ETH',
+    counterparty: null,
+    eventSubtype: 'reward',
+    eventType: 'receive',
+    location: 'ethereum',
+    timestamp: Date.UTC(2022, 4, 17),
+    ...overrides,
+  };
+}
+
 export function makePnlSummary(overrides: Partial<PnlReportSummary> = {}): PnlReportSummary {
   return {
     appliedRules: [],
@@ -89,6 +103,7 @@ export function makePnlSummary(overrides: Partial<PnlReportSummary> = {}): PnlRe
     rulesAttributionComplete: true,
     settings: makePnlSettings(),
     totals: makePnlTotals(),
+    unruledEvents: [],
     unruledEventsCount: 0,
     ...overrides,
   };

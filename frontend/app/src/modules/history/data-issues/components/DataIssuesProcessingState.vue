@@ -52,6 +52,8 @@ const subtitle = computed<string>(() => {
     return t('data_issues.processing.pending_decoding', { count: status.pendingDecodingCount }, status.pendingDecodingCount);
   if (!status.hasCompletedFirstPass)
     return t('data_issues.processing.unprocessed_subtitle');
+  if (status.costBasisPending)
+    return t('data_issues.processing.cost_basis_pending');
   return t('data_issues.processing.stale_subtitle');
 });
 

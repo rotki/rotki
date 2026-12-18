@@ -1,14 +1,14 @@
 import type { TablePaginationData } from '@rotki/ui-library';
-import type { Collection } from '@/modules/core/common/collection';
 import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
-import type { DataIssue, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
+import type { DataIssue, DataIssuesCollection, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
 import { startPromise } from '@shared/utils';
 import { useIntervalFn, useTimeoutFn } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue, watch, type WritableComputedRef } from 'vue';
 import { useRouter } from 'vue-router';
+import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import { useServerTable } from '@/modules/core/table/use-server-table';
-import { DEFAULT_LIST_STATES, IssueState, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
+import { DEFAULT_LIST_STATES, IssueKind, IssueState, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
 import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssueFields } from '@/modules/history/data-issues/use-data-issue-fields';
 import { useDataIssueSurfaceActions, type UseDataIssueSurfaceActionsReturn } from '@/modules/history/data-issues/use-data-issue-surface-actions';
@@ -19,9 +19,19 @@ import { type DataIssuesProcessingSnapshot, useDataIssuesHealth } from '@/module
 import { type DataIssuesPnlScope, hasTerminalIssueFilter, useDataIssuesPnlScope } from '@/modules/history/data-issues/use-data-issues-pnl-scope';
 import { useDataIssuesSummary } from '@/modules/history/data-issues/use-data-issues-summary';
 
+export interface PnlIssueReview {
+  readonly loading: boolean;
+  readonly matches?: number;
+  readonly pricesOnly: boolean;
+  readonly profileOpen?: number;
+  readonly rangeLabel: string | null;
+  readonly scope: DataIssuesPnlScope;
+  readonly unpricedEvents?: number;
+}
+
 interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsReturn, 'detailBusy' | 'detailFailure'> {
   /** The page of issues the table shows. */
-  collection: Ref<Collection<DataIssue>>;
+  collection: Ref<DataIssuesCollection>;
   confirmedActive: ComputedRef<boolean>;
   confirmedCount: Ref<number>;
   counts: ReturnType<typeof useDataIssuesSummary>['counts'];
@@ -40,6 +50,7 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   dismissInlinePanels: () => void;
   fetchIssue: (id: number) => Promise<{ issue?: DataIssue; error?: string }>;
   fields: ReturnType<typeof useDataIssueFields>;
+  pillLabels: ReturnType<typeof usePillBarLabels>;
   /** The table's pill filters, bound two-way to the filter bar. */
   modelFilters: WritableComputedRef<Filters>;
   /** The table's paging, bound two-way to the table. */
@@ -64,8 +75,7 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   clearPnlScope: () => void;
   /** Active Realized PnL report scope, when navigated from a Realized PnL review link. */
   pnlScope: Readonly<Ref<DataIssuesPnlScope | undefined>>;
-  /** Formatted UTC range label for the active Realized PnL scope, or `null` for all-time. */
-  pnlScopeRangeLabel: ComputedRef<string | null>;
+  pnlReview: ComputedRef<PnlIssueReview | undefined>;
   processNow: () => Promise<void>;
   /** Reloads the table, summary, and accounting health together. */
   reloadAll: () => Promise<void>;
@@ -94,6 +104,7 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     refreshHealth,
   } = useDataIssuesHealth();
   const fields = useDataIssueFields();
+  const pillLabels = usePillBarLabels();
   const tableFilters = ref<Filters>({});
   const { pnlScope, pnlScopeParamSource, pnlScopeRangeLabel, resetPnlScope } = useDataIssuesPnlScope(() => toValue(mainPage));
 
@@ -174,6 +185,27 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
 
   const { loadedOnce, reloadAll } = useDataIssuesReload(refresh, refreshSummary, refreshHealth);
 
+  /** Filtered issue counts and the full report's unpriced events come from the same response. */
+  const pnlReview = computed<PnlIssueReview | undefined>(() => {
+    const scope = get(pnlScope);
+    if (!scope)
+      return undefined;
+
+    const { kind } = get(modelFilters);
+    const page: DataIssuesCollection = get(state);
+    const loading = get(isLoading) || !get(loadedOnce);
+    const available = !loading && !get(fetchError);
+    return {
+      loading,
+      matches: available ? page.found : undefined,
+      pricesOnly: Array.isArray(kind) ? kind.length === 1 && kind[0] === IssueKind.MISSING_PRICE : kind === IssueKind.MISSING_PRICE,
+      profileOpen: get(loadedOnce) && !get(summaryFailed) ? get(counts)[IssueState.OPEN] : undefined,
+      rangeLabel: get(pnlScopeRangeLabel),
+      scope,
+      unpricedEvents: available ? page.numUnpricedEvents : undefined,
+    };
+  });
+
   const hasAnyIssues = computed<boolean>(() => !get(isEmpty) || get(baselineTotal) > 0);
 
   const isChecking = computed<boolean>(() =>
@@ -186,11 +218,11 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
   );
 
   /** All clear only when table, summary, and health reads succeeded and history processing is current. */
-  const isAllClear = computed<boolean>(() => get(isSummaryReady) && !get(hasAnyIssues));
+  const isAllClear = computed<boolean>(() => !get(pnlScope) && get(isSummaryReady) && !get(hasAnyIssues));
 
   /** Full-page waiting screen only when no existing issues are present to keep visible. */
   const showWaitingForProcessing = computed<boolean>(() =>
-    get(loadedOnce) && !get(hasAnyIssues) && !get(summaryFailed) && !get(fetchError) && get(isWaitingForProcessing),
+    !get(pnlScope) && get(loadedOnce) && !get(hasAnyIssues) && !get(summaryFailed) && !get(fetchError) && get(isWaitingForProcessing),
   );
 
   // Holding the indicator this long keeps a fast fetch, or the remediation poll, from flickering it.
@@ -276,8 +308,9 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     isWaitingForProcessing,
     modelFilters,
     modelPagination,
+    pillLabels,
+    pnlReview,
     pnlScope,
-    pnlScopeRangeLabel,
     processingStatus,
     processNow,
     reloadAll,

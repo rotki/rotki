@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
-import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
+import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { RuiAlert, RuiButton } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
-import { computed } from 'vue';
+import { get, set } from '@vueuse/shared';
+import { computed, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import { DataIssuesFilterKeys, DataIssuesPnlScopeKeys } from '@/modules/history/data-issues/data-issue-filter-keys';
@@ -11,49 +11,49 @@ import { dataIssuesRoute as buildDataIssuesRoute } from '@/modules/history/data-
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
+import PnlUnruledEvents from '@/modules/history/pnl/components/PnlUnruledEvents.vue';
 import { formatUtcDate, isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 const {
   filter,
-  hasRealizedEvents = true,
-  health,
-  numUnpricedEvents = 0,
   processingFailure,
   processingState,
-  unruledEventsCount = 0,
+  summary,
   updating = false,
 } = defineProps<{
   filter?: PnlSummaryFilter;
-  hasRealizedEvents?: boolean;
-  health?: PnlHealth;
-  numUnpricedEvents?: number;
   processingFailure?: string;
   processingState: ProcessingState;
-  unruledEventsCount?: number;
+  summary?: PnlReportSummary;
   updating?: boolean;
 }>();
 
 const emit = defineEmits<{
   'process-now': [];
+  'review-issues': [];
+  'rule-saved': [];
 }>();
 
 const { locale, t } = useI18n({ useScope: 'global' });
+const unruledRef = useTemplateRef<InstanceType<typeof PnlUnruledEvents>>('unruledRef');
+const unruledDialogOpen = ref<boolean>(false);
 const { kindLabel } = useDataIssuesFormat();
 
-const isStale = computed<boolean>(() => Boolean(health?.stale));
+const hasRealizedEvents = computed<boolean>(() => (summary?.totals.numEvents ?? 0) > 0);
+const isStale = computed<boolean>(() => Boolean(summary?.health.stale));
 const isProcessing = computed<boolean>(() => processingState === ProcessingState.RUNNING);
-const openDataIssuesTotal = computed<number>(() => health?.openDataIssues.total ?? 0);
+const openDataIssuesTotal = computed<number>(() => summary?.health.openDataIssues.total ?? 0);
 
 const unprocessedFromDate = computed<string | null>(() => {
-  const ts = health?.unprocessedFromTs;
+  const ts = summary?.health.unprocessedFromTs;
   if (ts === null || ts === undefined || !Number.isFinite(ts) || ts <= 0)
     return null;
   return `${formatUtcDate(new Date(ts), get(locale))} · UTC`;
 });
 
 const staleAfterPeriod = computed<boolean>(() =>
-  get(isStale) && isStaleAfterPeriod(health?.unprocessedFromTs, filter?.toTimestamp));
+  get(isStale) && isStaleAfterPeriod(summary?.health.unprocessedFromTs, filter?.toTimestamp));
 
 const staleAlertType = computed<'info' | 'warning'>(() => (get(staleAfterPeriod) ? 'info' : 'warning'));
 
@@ -65,11 +65,11 @@ const staleTitle = computed<string>(() =>
 const staleDescription = computed<string>(() => {
   const date = get(unprocessedFromDate);
   if (get(staleAfterPeriod) && date) {
-    return hasRealizedEvents
+    return get(hasRealizedEvents)
       ? t('history.pnl.health.stale_after_period_description', { date })
       : t('history.pnl.health.stale_after_period_description_empty', { date });
   }
-  if (!hasRealizedEvents) {
+  if (!get(hasRealizedEvents)) {
     return date
       ? t('history.pnl.health.stale_description_empty_from', { date })
       : t('history.pnl.health.stale_description_empty');
@@ -87,10 +87,14 @@ interface ProcessingFeedback {
   title?: string;
 }
 
-const showUnruledEvents = computed<boolean>(() => hasRealizedEvents && unruledEventsCount > 0);
+const numUnpricedEvents = computed<number>(() => summary?.totals.numUnpricedEvents ?? 0);
+const unruledEventsCount = computed<number>(() => summary?.unruledEventsCount ?? 0);
+const showUnruledEvents = computed<boolean>(() => get(hasRealizedEvents) && get(unruledEventsCount) > 0);
 
 const showIncompleteInputs = computed<boolean>(() =>
-  Boolean(health) && (numUnpricedEvents > 0 || get(openDataIssuesTotal) > 0 || get(showUnruledEvents)));
+  (Boolean(summary) && (
+    get(numUnpricedEvents) > 0 || get(openDataIssuesTotal) > 0 || get(showUnruledEvents) || Boolean(summary?.unruledEvents.length)
+  )) || get(unruledDialogOpen));
 
 const processingFeedback = computed<ProcessingFeedback | null>(() => {
   switch (processingState) {
@@ -109,6 +113,13 @@ const processingFeedback = computed<ProcessingFeedback | null>(() => {
         message: t('history.pnl.health.process_not_started'),
         statusTestId: 'pnl-process-not-started',
       };
+    case ProcessingState.RUN_FAILED:
+      return {
+        alertTestId: 'pnl-processing-status-alert',
+        alertType: 'error',
+        message: processingFailure ? t('history.pnl.health.run_failed_reason', { message: processingFailure }) : t('history.pnl.health.run_failed'),
+        statusTestId: 'pnl-process-failed',
+      };
     case ProcessingState.FAILED:
       return {
         alertTestId: 'pnl-processing-status-alert',
@@ -122,15 +133,14 @@ const processingFeedback = computed<ProcessingFeedback | null>(() => {
 });
 
 const openIssueEntries = computed<Array<[string, number]>>(() =>
-  Object.entries(health?.openDataIssues.byKind ?? {}).filter(([, count]) => count > 0));
+  Object.entries(summary?.health.openDataIssues.byKind ?? {}).filter(([, count]) => count > 0));
 
 const issueBreakdownText = computed<string>(() =>
   get(openIssueEntries)
     .map(([kind, count]) => `${count} ${kindLabel(kind)}`)
     .join(', '));
 
-const hasOpenMissingPriceIssues = computed<boolean>(() =>
-  (health?.openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0) > 0);
+const missingPrices = computed<number>(() => summary?.health.openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0);
 
 const pnlScopeQuery = computed<Record<string, string>>(() => {
   const { fromTimestamp, toTimestamp } = filter ?? {};
@@ -142,7 +152,7 @@ const pnlScopeQuery = computed<Record<string, string>>(() => {
 });
 
 const unpricedEventsRoute = computed<RouteLocationRaw>(() => {
-  if (get(hasOpenMissingPriceIssues)) {
+  if (get(missingPrices) > 0) {
     return buildDataIssuesRoute({
       [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE,
       ...get(pnlScopeQuery),
@@ -159,6 +169,16 @@ function onProcessNow(): void {
     return;
   emit('process-now');
 }
+
+function reviewUnruled(): void {
+  get(unruledRef)?.review();
+}
+
+watch(() => `${filter?.fromTimestamp}:${filter?.toTimestamp}`, () => {
+  set(unruledDialogOpen, false);
+});
+
+defineExpose({ reviewUnruled });
 </script>
 
 <template>
@@ -229,24 +249,30 @@ function onProcessNow(): void {
       <span class="font-medium">{{ t('history.pnl.health.incomplete_title') }}</span>
       <div class="flex flex-col gap-1.5 text-sm">
         <div
-          v-if="numUnpricedEvents > 0"
+          v-if="numUnpricedEvents > 0 || missingPrices > 0"
           class="flex flex-wrap items-center justify-between gap-2"
           data-testid="pnl-unpriced-row"
         >
-          <span>
-            {{ t('history.pnl.health.unpriced_events', { count: numUnpricedEvents }, numUnpricedEvents) }}
-          </span>
+          <div class="flex flex-col gap-1">
+            <span v-if="numUnpricedEvents > 0">
+              {{ t('history.pnl.health.unpriced_events', { count: numUnpricedEvents }, numUnpricedEvents) }}
+            </span>
+            <span v-if="missingPrices > 0">
+              {{ t('history.pnl.health.price_dependencies', { count: missingPrices }, missingPrices) }}
+            </span>
+          </div>
           <PnlActionLink
             :to="unpricedEventsRoute"
             :disabled="updating"
             data-testid="pnl-unpriced-link"
+            @navigate="emit('review-issues')"
           >
-            {{ hasOpenMissingPriceIssues ? t('history.pnl.health.review_missing_prices') : t('history.pnl.health.inspect_unpriced') }}
+            {{ missingPrices > 0 ? t('history.pnl.health.review_missing_prices') : t('history.pnl.health.inspect_unpriced') }}
           </PnlActionLink>
         </div>
 
         <div
-          v-if="openDataIssuesTotal > 0"
+          v-if="openDataIssuesTotal > missingPrices"
           class="flex flex-wrap items-center justify-between gap-2"
           data-testid="pnl-data-issues-row"
         >
@@ -257,13 +283,23 @@ function onProcessNow(): void {
             :to="dataIssuesRoute"
             :disabled="updating"
             data-testid="pnl-data-issues-link"
+            @navigate="emit('review-issues')"
           >
             {{ t('history.pnl.health.inspect_data_issues') }}
           </PnlActionLink>
         </div>
 
+        <PnlUnruledEvents
+          v-if="summary?.unruledEvents.length || unruledDialogOpen"
+          :key="`${filter?.fromTimestamp}:${filter?.toTimestamp}`"
+          ref="unruledRef"
+          :events="summary?.unruledEvents ?? []"
+          :disabled="updating || isProcessing"
+          @dialog-open="unruledDialogOpen = $event"
+          @saved="emit('rule-saved')"
+        />
         <div
-          v-if="showUnruledEvents"
+          v-else-if="showUnruledEvents"
           class="flex flex-wrap items-center justify-between gap-2"
           data-testid="pnl-unruled-row"
         >

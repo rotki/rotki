@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { RuiAlert, RuiButton, RuiIcon, RuiProgress } from '@rotki/ui-library';
-import { get, set } from '@vueuse/shared';
-import { computed } from 'vue';
+import { get } from '@vueuse/shared';
+import { computed, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
@@ -12,13 +12,13 @@ import PnlHealthAlerts from '@/modules/history/pnl/components/PnlHealthAlerts.vu
 import PnlInsightsRow from '@/modules/history/pnl/components/PnlInsightsRow.vue';
 import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
 import PnlPeriodBar from '@/modules/history/pnl/components/PnlPeriodBar.vue';
+import PnlReviewChanges from '@/modules/history/pnl/components/PnlReviewChanges.vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
 import { isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
-import { Quarter } from '@/modules/settings/types/frontend-settings';
+import { usePnlReportActions } from '@/modules/history/pnl/use-pnl-report-actions';
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
-import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 
 definePage({
   meta: {
@@ -36,6 +36,9 @@ definePage({
 
 const { t } = useI18n({ useScope: 'global' });
 
+const healthAlerts = useTemplateRef<InstanceType<typeof PnlHealthAlerts>>('healthAlerts');
+const report = usePnlReport();
+
 const {
   customRangeError,
   error,
@@ -52,12 +55,11 @@ const {
   processingState,
   processNow,
   refresh,
-  reprocessCostBasis,
   summary,
   utcRangeLabel,
-} = usePnlReport();
+} = report;
 
-const isProcessing = computed<boolean>(() => get(processingState) === ProcessingState.RUNNING);
+const { confirmRecalculate, isProcessing, onRuleSaved, selectYear, startReview } = usePnlReportActions(report);
 
 const hideReportContent = computed<boolean>(() => Boolean(get(error)) || get(isInvalidCustomRange));
 
@@ -92,17 +94,6 @@ const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props
   title: t('history.pnl.actions.recalculate_confirm_title'),
   tone: 'warning',
 }));
-
-function selectYear(selectedYear: string): void {
-  set(modelQuarter, Quarter.ALL);
-  set(modelYear, selectedYear);
-}
-
-async function confirmRecalculate(): Promise<void> {
-  if (get(isProcessing))
-    return;
-  await reprocessCostBasis();
-}
 </script>
 
 <template>
@@ -218,16 +209,23 @@ async function confirmRecalculate(): Promise<void> {
           />
         </div>
 
+        <PnlReviewChanges
+          v-if="summary && loadedFilter && !hideReportContent"
+          :filter="loadedFilter"
+          :summary="summary"
+          :pending="isSnapshotUpdating || isProcessing || isStaleInPeriod || hasProcessedSinceLoad"
+        />
+
         <PnlHealthAlerts
-          :health="hideReportContent || hasProcessedSinceLoad ? undefined : summary?.health"
-          :has-realized-events="!hideReportContent && showReportSections"
-          :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
-          :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"
+          ref="healthAlerts"
+          :summary="hideReportContent || hasProcessedSinceLoad ? undefined : summary"
           :processing-state="processingState"
           :processing-failure="processingFailure"
           :filter="loadedFilter"
           :updating="isSnapshotUpdating"
           @process-now="processNow()"
+          @review-issues="startReview(false)"
+          @rule-saved="onRuleSaved()"
         />
 
         <div
@@ -242,7 +240,7 @@ async function confirmRecalculate(): Promise<void> {
             v-if="isEmptyPeriod || isStaleEmptyPeriod"
             :stale="isStaleEmptyPeriod"
             :filter="loadedFilter"
-            :unruled-events-count="summary.unruledEventsCount"
+            :unruled-events-count="summary.unruledEvents.length > 0 ? 0 : summary.unruledEventsCount"
             :disabled="isSnapshotUpdating"
           />
 
@@ -281,8 +279,9 @@ async function confirmRecalculate(): Promise<void> {
             :has-realized-events="showReportSections"
             :rules-attribution-complete="summary.rulesAttributionComplete"
             :unruled-events-count="summary.unruledEventsCount"
-            :profit-currency="summary.profitCurrency"
+            :can-review-unruled="summary.unruledEvents.length > 0 && !isProcessing && !hasProcessedSinceLoad"
             :period-key="loadedPeriodKey"
+            @review-unruled="healthAlerts?.reviewUnruled()"
           />
         </div>
       </div>

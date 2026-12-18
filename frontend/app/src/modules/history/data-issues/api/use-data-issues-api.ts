@@ -1,4 +1,3 @@
-import type { Collection } from '@/modules/core/common/collection';
 import type { DataIssueError } from '@/modules/history/data-issues/types';
 import { omit } from 'es-toolkit';
 import { FetchError } from 'ofetch';
@@ -13,6 +12,7 @@ import {
   AccountingHealth as AccountingHealthSchema,
   type DataIssue,
   DataIssue as DataIssueSchema,
+  type DataIssuesCollection,
   DataIssuesCollectionResponse,
   type DataIssuesRequestPayload,
 } from '@/modules/history/data-issues/schemas';
@@ -47,7 +47,7 @@ function toDataIssueError(cause: unknown): DataIssueError {
 
 interface UseDataIssuesApiReturn {
   getAccountingHealth: () => ResultAsync<AccountingHealth, DataIssueError>;
-  listIssues: (payload: DataIssuesRequestPayload) => ResultAsync<Collection<DataIssue>, DataIssueError>;
+  listIssues: (payload: DataIssuesRequestPayload) => ResultAsync<DataIssuesCollection, DataIssueError>;
   getIssue: (id: number) => ResultAsync<DataIssue, DataIssueError>;
   dismissIssue: (id: number) => ResultAsync<DataIssue, DataIssueError>;
   reopenIssue: (id: number) => ResultAsync<DataIssue, DataIssueError>;
@@ -64,7 +64,7 @@ export function useDataIssuesApi(): UseDataIssuesApiReturn {
 
   const listIssues = async (
     payload: DataIssuesRequestPayload,
-  ): ResultAsync<Collection<DataIssue>, DataIssueError> =>
+  ): ResultAsync<DataIssuesCollection, DataIssueError> =>
     fromAsync(async () => {
       const query = omit(payload, ['orderByAttributes', 'ascending']);
       const response = await api.get<unknown>(BASE, {

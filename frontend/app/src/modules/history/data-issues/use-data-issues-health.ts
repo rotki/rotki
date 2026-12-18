@@ -17,6 +17,7 @@ import { useDataIssuesHealthStore } from '@/modules/history/data-issues/use-data
 /** Plain snapshot passed to {@link DataIssuesProcessingState} so views don't forward 8 separate props. */
 export interface DataIssuesProcessingSnapshot {
   readonly active: boolean;
+  readonly costBasisPending?: boolean;
   readonly costBasisStalledReason?: string;
   readonly failed: boolean;
   readonly failure?: string;
@@ -58,6 +59,16 @@ onSessionEnd('data-issues-health', () => {
   inFlightHealth = undefined;
   queuedHealth = undefined;
 });
+
+/** A balance mismatch can take precedence over a stale cost basis in the overall status. */
+function hasPendingWork(processing: AccountingHealth['processing']): boolean {
+  return processing === undefined
+    || processing.lastProcessingTsS === null
+    || processing.staleFromTsMs !== null
+    || processing.hasUnprocessedEvents
+    || processing.costBasisPending === true
+    || !!processing.costBasisStalledReason;
+}
 
 /**
  * Tracks whether history processing has completed and is current before Data Issues may affirm
@@ -114,11 +125,7 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
       return false;
     return snapshot.status === AccountingHealthStatus.UNPROCESSED
       || snapshot.status === AccountingHealthStatus.PROCESSING_PENDING
-      || snapshot.processing === undefined
-      || snapshot.processing.lastProcessingTsS === null
-      || snapshot.processing.staleFromTsMs !== null
-      || snapshot.processing.hasUnprocessedEvents
-      || !!snapshot.processing.costBasisStalledReason
+      || hasPendingWork(snapshot.processing)
       || get(pendingDecodingCount) > 0;
   });
 
@@ -140,6 +147,7 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
 
   const processingStatus = computed<DataIssuesProcessingSnapshot>(() => ({
     active: get(isProcessingActive),
+    costBasisPending: get(health)?.processing?.costBasisPending,
     costBasisStalledReason: get(health)?.processing?.costBasisStalledReason ?? undefined,
     failed: get(processingHasFailed),
     failure: get(processingFailure),

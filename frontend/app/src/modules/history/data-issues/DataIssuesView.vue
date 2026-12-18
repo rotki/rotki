@@ -4,10 +4,10 @@ import { get, set } from '@vueuse/shared';
 import { computed, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
-import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
 import DataIssueDetailDrawer from '@/modules/history/data-issues/components/DataIssueDetailDrawer.vue';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
+import DataIssuesPnlReview from '@/modules/history/data-issues/components/DataIssuesPnlReview.vue';
 import DataIssuesProcessingState from '@/modules/history/data-issues/components/DataIssuesProcessingState.vue';
 import DataIssuesTable from '@/modules/history/data-issues/components/DataIssuesTable.vue';
 import DataIssueSummaryBar from '@/modules/history/data-issues/components/DataIssueSummaryBar.vue';
@@ -30,7 +30,6 @@ const { mainPage = false } = defineProps<{
 
 const { t } = useI18n({ useScope: 'global' });
 const router = useRouter();
-const pillLabels = usePillBarLabels();
 
 const {
   activeRemediationAction,
@@ -75,8 +74,8 @@ const {
   onResolveRequest,
   onRetry,
   openDetail,
-  pnlScope,
-  pnlScopeRangeLabel,
+  pillLabels,
+  pnlReview,
   processingStatus,
   processNow,
   reloadAll,
@@ -128,6 +127,13 @@ function onResolveFromRow(issue: ListedDataIssue): void {
   onResolveRequest();
 }
 
+/** Expose the report's processing action once a price has been saved from the drawer. */
+async function onRemediationSaved(): Promise<void> {
+  if (get(pnlReview) && get(modelPriceUpdate))
+    set(modelDrawerOpen, false);
+  await reloadAll();
+}
+
 /**
  * Closes the overlay and pinned copies of this list when it is shown as a page.
  *
@@ -154,7 +160,7 @@ onMounted(async () => {
     v-bind="$attrs"
   >
     <template #buttons>
-      <DataIssuesTabs />
+      <DataIssuesTabs :report-scoped="!!pnlReview" />
       <RuiTooltip :open-delay="400">
         <template #activator>
           <RuiButton
@@ -265,7 +271,13 @@ onMounted(async () => {
         @process="processNow()"
       />
 
+      <DataIssuesPnlReview
+        v-if="pnlReview"
+        :review="pnlReview"
+        @clear="clearPnlScope()"
+      />
       <DataIssueSummaryBar
+        v-else
         :counts="counts"
         :confirmed-count="confirmedCount"
         :confirmed-active="confirmedActive"
@@ -283,36 +295,11 @@ onMounted(async () => {
         data-testid="data-issues-action-failure"
       />
 
-      <RuiAlert
-        v-if="pnlScope"
-        type="info"
-        data-testid="data-issues-pnl-scope-banner"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-col gap-0.5">
-            <span class="font-medium">{{ t('data_issues.pnl_scope.title') }}</span>
-            <span class="text-sm">
-              {{
-                pnlScopeRangeLabel
-                  ? t('data_issues.pnl_scope.description_range', { range: pnlScopeRangeLabel })
-                  : t('data_issues.pnl_scope.description_all_time')
-              }}
-            </span>
-          </div>
-          <RuiButton
-            size="sm"
-            variant="outlined"
-            data-testid="data-issues-clear-pnl-scope"
-            @click="clearPnlScope()"
-          >
-            {{ t('data_issues.pnl_scope.clear') }}
-          </RuiButton>
-        </div>
-      </RuiAlert>
-
       <DataIssuesTable
         v-model:pagination="modelPagination"
         :rows="state.data"
+        :report-scoped="!!pnlReview"
+        :prices-only="pnlReview?.pricesOnly"
         :spam-assessments="spamAssessments"
         :spam-unavailable="spamStatus === 'unavailable'"
         :loading="showLoading"
@@ -323,6 +310,7 @@ onMounted(async () => {
         @dismiss="onDismiss($event.id)"
         @reopen="onReopen($event.id)"
         @retry="onRetry($event.id)"
+        @set-price="runRemediation({ action: 'set_manual_price', issue: $event })"
         @resolve="onResolveFromRow($event)"
         @clear-filters="clearFilters()"
       >
@@ -365,7 +353,7 @@ onMounted(async () => {
       v-model:event-form="modelEventForm"
       v-model:matching-open="modelMatchingOpen"
       v-model:sub-modal-open="modelSubModalOpen"
-      @saved="reloadAll()"
+      @saved="onRemediationSaved()"
     />
   </TablePageLayout>
 </template>

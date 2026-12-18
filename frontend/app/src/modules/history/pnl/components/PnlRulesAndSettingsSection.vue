@@ -9,6 +9,7 @@ import {
   RuiTabs,
   type TablePaginationData,
 } from '@rotki/ui-library';
+import { createReusableTemplate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -25,22 +26,26 @@ import CounterpartyDisplay from '@/modules/shell/components/display/Counterparty
 
 const {
   appliedRules,
+  canReviewUnruled = false,
   disabled = false,
   hasRealizedEvents = true,
   periodKey,
-  profitCurrency,
   rulesAttributionComplete,
   settings,
   unruledEventsCount,
 } = defineProps<{
   settings: PnlCostBasisSettings;
   appliedRules: PnlAppliedRule[];
+  canReviewUnruled?: boolean;
   disabled?: boolean;
   hasRealizedEvents?: boolean;
   periodKey: string;
   rulesAttributionComplete: boolean;
   unruledEventsCount: number;
-  profitCurrency: string;
+}>();
+
+const emit = defineEmits<{
+  'review-unruled': [];
 }>();
 
 const RulesFilter = {
@@ -80,6 +85,8 @@ const RULE_FILTER_TABS: readonly { labelKey: MessageKey; testId: string; value: 
 const RULES_AUTO_EXPAND_LIMIT = 15;
 
 const { t } = useI18n({ useScope: 'global' });
+
+const [DefineRuleCoverage, RuleCoverage] = createReusableTemplate();
 
 const userExpanded = ref<boolean | null>(null);
 const activeFilter = ref<RulesFilter>(RulesFilter.ALL);
@@ -159,6 +166,33 @@ watch(
     class="flex flex-col gap-6"
     data-testid="pnl-rules-and-settings-section"
   >
+    <DefineRuleCoverage>
+      <button
+        v-if="canReviewUnruled && unruledEventsCount > 0"
+        type="button"
+        class="min-h-6 cursor-pointer text-xs font-medium text-rui-link hover:underline focus-visible:focus-ring"
+        :disabled="disabled"
+        data-testid="pnl-rules-review-unruled"
+        @click="emit('review-unruled')"
+      >
+        {{ t('history.pnl.unruled.review_count', { count: unruledEventsCount }, unruledEventsCount) }}
+      </button>
+      <span
+        v-else-if="unruledEventsCount > 0"
+        class="text-xs text-rui-text-secondary"
+        data-testid="pnl-rules-unruled-note"
+      >
+        {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}
+      </span>
+      <span
+        v-if="!rulesAttributionComplete"
+        class="text-xs text-rui-text-secondary"
+        data-testid="pnl-rules-incomplete-note"
+      >
+        {{ t('history.pnl.rules.attribution_incomplete_note') }}
+      </span>
+    </DefineRuleCoverage>
+
     <AccountingSettingsDisplay
       :accounting-settings="displaySettings"
       :subtitle="t('history.pnl.rules.settings_subtitle')"
@@ -207,20 +241,7 @@ watch(
             >
               {{ rulesSummary }}
             </span>
-            <span
-              v-if="unruledEventsCount > 0"
-              class="text-xs text-rui-warning"
-              data-testid="pnl-rules-unruled-note"
-            >
-              {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}
-            </span>
-            <span
-              v-if="!rulesAttributionComplete"
-              class="text-xs text-rui-warning"
-              data-testid="pnl-rules-incomplete-note"
-            >
-              {{ t('history.pnl.rules.attribution_incomplete_note') }}
-            </span>
+            <RuleCoverage />
           </div>
 
           <RuiTabs
@@ -335,7 +356,7 @@ watch(
         <template #item.pnlImpact="{ row }">
           <FiatDisplay
             :value="row.pnlImpact"
-            :currency="profitCurrency"
+            :currency="settings.mainCurrency"
             pnl
             class="tabular-nums font-medium"
           />
@@ -366,20 +387,7 @@ watch(
       >
         {{ t('history.pnl.rules.empty') }}
       </span>
-      <span
-        v-if="unruledEventsCount > 0"
-        class="text-xs text-rui-warning"
-        data-testid="pnl-rules-unruled-note"
-      >
-        {{ t('history.pnl.rules.unruled_note', { count: unruledEventsCount }, unruledEventsCount) }}
-      </span>
-      <span
-        v-if="!rulesAttributionComplete"
-        class="text-xs text-rui-warning"
-        data-testid="pnl-rules-incomplete-note"
-      >
-        {{ t('history.pnl.rules.attribution_incomplete_note') }}
-      </span>
+      <RuleCoverage />
     </div>
   </div>
 </template>

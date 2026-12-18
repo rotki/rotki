@@ -93,7 +93,6 @@ function mountSection(props: Partial<InstanceType<typeof PnlRulesAndSettingsSect
     props: {
       appliedRules: makeSampleRules(),
       periodKey: '2025',
-      profitCurrency: 'EUR',
       rulesAttributionComplete: true,
       settings: makePnlSettings({
         ethStakingTaxableAfterWithdrawalEnabled: true,
@@ -194,6 +193,22 @@ describe('pnlRulesAndSettingsSection', () => {
       'history.pnl.rules.event_ids_multiple::3',
     );
   });
+
+  it.each([makeSampleRules(), []].map(appliedRules => ({ appliedRules })))(
+    'should open unmatched events from the report even with $appliedRules.length applied rules',
+    async ({ appliedRules }) => {
+      const wrapper = mountSection({ appliedRules, canReviewUnruled: true, unruledEventsCount: 2 });
+      const button = wrapper.get('[data-testid="pnl-rules-review-unruled"]');
+      expect(button.text()).toBe('history.pnl.unruled.review_count::2');
+      await button.trigger('click');
+      expect(wrapper.emitted('review-unruled')).toEqual([[]]);
+
+      await wrapper.setProps({ disabled: true });
+      expect(button.attributes('disabled')).toBeDefined();
+      await button.trigger('click');
+      expect(wrapper.emitted('review-unruled')).toHaveLength(1);
+    },
+  );
 
   it('should collapse applied rules by default when there are more than 15 rules and toggle open on click', async () => {
     const sixteenRules = Array.from({ length: 16 }, (_, idx) => makePnlAppliedRule({ identifier: idx + 1 }));
