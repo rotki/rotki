@@ -38,19 +38,27 @@ with conn.write_ctx() as cursor:
     cursor.execute('CREATE TABLE t(id INTEGER PRIMARY KEY)')
 
 started, finished = threading.Event(), threading.Event()
+errors = []
+writes_during_statement = 0
+threading.excepthook = lambda args: errors.append(repr(args.exc_value))
 
 
 def run_long_statement():
-    with conn.read_ctx() as cursor:
+    try:
+        with conn.read_ctx() as cursor:
+            started.set()
+            cursor.execute(
+                'WITH RECURSIVE c(x) AS '
+                '(SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000000) '
+                'SELECT COUNT(*) FROM c',
+            ).fetchone()
+    finally:  # also stops the writer when the statement fails
         started.set()
-        cursor.execute(
-            'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000000) '
-            'SELECT COUNT(*) FROM c',
-        ).fetchone()
-    finished.set()
+        finished.set()
 
 
 def write():
+    global writes_during_statement
     started.wait()
     while True:
         last_write = finished.is_set()
@@ -58,6 +66,7 @@ def write():
             cursor.execute('INSERT INTO t DEFAULT VALUES')
         if last_write:
             return
+        writes_during_statement += 1
 
 
 threads = [threading.Thread(target=target, daemon=True) for target in (run_long_statement, write)]
@@ -66,6 +75,10 @@ for thread in threads:
 while any(thread.is_alive() for thread in threads):
     gc.collect()
     time.sleep(0.01)  # let the long statement make progress between pauses
+if errors:
+    sys.exit(f'a thread failed: {errors}')
+if writes_during_statement == 0:
+    sys.exit('no transaction was opened while the long statement ran')
 print('finished')
 """
 
