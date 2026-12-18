@@ -56,6 +56,7 @@ from rotkehlchen.db.utils import table_exists
 from rotkehlchen.errors.api import RotkehlchenPermissionError
 from rotkehlchen.errors.misc import DBUpgradeError
 from rotkehlchen.exchanges.coinbase import CB_EVENTS_PREFIX
+from rotkehlchen.externalapis.google_calendar import ROTKI_EVENT_ID_PROPERTY, GoogleCalendarAPI
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -5181,6 +5182,14 @@ def test_upgrade_db_53_to_54(
             'bond_current, bond_required, bond_claimable, total_deposited_validators, '
             "rewards_pending, updated_ts) VALUES (1, 2, '23.1', '23.0', '0.1', 22, '0.17', 1)",
         )
+        write_cursor.execute(
+            'INSERT INTO calendar(name, timestamp, auto_delete) VALUES (?, ?, ?)',
+            ('Pre-upgrade Event 1', 1700000000, 0),
+        )
+        write_cursor.execute(
+            'INSERT INTO calendar(name, timestamp, auto_delete) VALUES (?, ?, ?)',
+            ('Pre-upgrade Event 2', 1700003600, 0),
+        )
 
     db_v53.logout()
     db = _init_db_with_target_version(
@@ -5324,6 +5333,14 @@ def test_upgrade_db_53_to_54(
             'VALUES (5, 1, ?)',
             (csm_operator_address,),
         )
+        assert column_exists(cursor, 'calendar', 'sync_id')
+        assert index_exists(cursor=cursor, name='idx_calendar_sync_id')
+        calendar_sync_ids = [
+            row[0] for row in cursor.execute('SELECT sync_id FROM calendar')
+        ]
+        assert len(calendar_sync_ids) == 2
+        assert all(isinstance(sync_id, str) and len(sync_id) > 0 for sync_id in calendar_sync_ids)
+        assert len(set(calendar_sync_ids)) == 2
         assert db.get_setting(cursor, 'version') == 54
 
         # Verify data_issues FK ON DELETE CASCADE, nullable bucket-scoped issues, and AUTOINCREMENT
@@ -5378,6 +5395,62 @@ def test_upgrade_db_53_to_54(
         )
         assert cursor.lastrowid > after_highest_id
 
+    db.logout()
+
+
+def test_upgrade_db_53_to_54_calendar_restore(user_data_dir, messages_aggregator):
+    """A second upgrade of the same backup must not duplicate events from the first one."""
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db = _init_db_with_target_version(53, user_data_dir, messages_aggregator, False)
+    with db.conn.write_ctx() as cursor:
+        cursor.execute(
+            'INSERT INTO calendar(name, timestamp, auto_delete) VALUES (?, ?, ?)',
+            ('Renewal', 1800000000, 0),
+        )
+        cursor.execute(
+            'INSERT INTO key_value_cache(name, value) VALUES (?, ?)',
+            ('google_calendar_credentials', json.dumps({
+                'token': 'mock', 'refresh_token': 'mock', 'calendar_id': 'cal',
+            })),
+        )
+    db.logout()
+    backup = user_data_dir / 'calendar-v53.backup'
+    shutil.copyfile(user_data_dir / USERDB_NAME, backup)
+
+    db = _init_db_with_target_version(54, user_data_dir, messages_aggregator, False)
+    with patch.object(GoogleCalendarAPI, '_calendar_request') as request:
+        request.return_value.status_code = 200
+        request.return_value.json.return_value = {'items': []}
+        assert GoogleCalendarAPI(db).sync_events()['events_created'] == 1
+        assert request.call_args.args[0] == 'POST'
+        google_event = {'id': 'original', 'etag': '"v1"', **request.call_args.kwargs['json_body']}
+    db.logout()
+
+    shutil.copyfile(backup, user_data_dir / USERDB_NAME)
+    db = _init_db_with_target_version(54, user_data_dir, messages_aggregator, False)
+    api = GoogleCalendarAPI(db)
+    with patch.object(api, '_calendar_request') as request:
+        request.return_value.status_code = 200
+        request.return_value.json.return_value = {'items': [google_event]}
+        preview = api.sync_events()
+        assert preview['events_created'] == 0
+        assert [call.args[0] for call in request.call_args_list] == ['GET']
+        match, = preview['unresolved_legacy_events']
+        assert match['candidates'][0]['google_event_id'] == 'original'
+        result = api.sync_events(
+            expected_calendar_id='cal',
+            adopted_events={match['sync_id']: {
+                'google_event_id': 'original',
+                'etag': '"v1"',
+                'entry_revision': match['entry_revision'],
+            }},
+        )
+        assert result['events_updated'] == 1
+        assert [call.args[0] for call in request.call_args_list] == ['GET', 'GET', 'PATCH']
+        assert request.call_args.kwargs['headers'] == {'If-Match': '"v1"'}
+        assert request.call_args.kwargs['json_body'] == {
+            'extendedProperties': {'private': {ROTKI_EVENT_ID_PROPERTY: match['sync_id']}},
+        }
     db.logout()
 
 

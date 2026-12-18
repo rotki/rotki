@@ -4031,6 +4031,24 @@ class GoogleCalendarResource(BaseMethodView):
         'access_token': fields.String(required=True),
         'refresh_token': fields.String(required=True),
     })
+    adopted_legacy_event_schema = Schema.from_dict({
+        'google_event_id': fields.String(required=True),
+        'etag': fields.String(required=True),
+        'entry_revision': fields.String(required=True),
+    })
+    post_schema = Schema.from_dict({
+        'calendar_id': fields.String(load_default=None),
+        'adopted_events': fields.Dict(
+            keys=fields.String(),
+            values=fields.Nested(adopted_legacy_event_schema),
+            load_default=None,
+        ),
+        'dismissed_events': fields.Dict(
+            keys=fields.String(),
+            values=fields.String(),
+            load_default=None,
+        ),
+    })
 
     @require_loggedin_user()
     def get(self) -> Response:
@@ -4044,9 +4062,19 @@ class GoogleCalendarResource(BaseMethodView):
         return self.rest_api.complete_google_calendar_oauth(access_token, refresh_token)
 
     @require_loggedin_user()
-    def post(self) -> Response:
+    @use_kwargs(post_schema, location='json_and_query')
+    def post(
+            self,
+            calendar_id: str | None,
+            adopted_events: dict[str, dict[str, str]] | None,
+            dismissed_events: dict[str, str] | None,
+    ) -> Response:
         """Manually sync rotki calendar events to Google Calendar."""
-        return self.rest_api.sync_google_calendar()
+        return self.rest_api.sync_google_calendar(
+            calendar_id=calendar_id,
+            adopted_events=adopted_events,
+            dismissed_events=dismissed_events,
+        )
 
     @require_loggedin_user()
     def delete(self) -> Response:
