@@ -464,8 +464,9 @@ class ChainType(SerializableEnumNameMixin):
         raise InputError(f'Invalid chain type {self} when removing accounts')
 
 
-# What an EVM chain's used_query_ranges track per address: normal, internal, ERC20 and ERC721
-EvmTxRangeType = Literal['txs', 'internaltxs', 'tokentxs', 'nfttxs']
+# What an EVM chain's used_query_ranges track per address: normal, internal, ERC20, ERC721 and
+# ERC1155 transactions
+EvmTxRangeType = Literal['txs', 'internaltxs', 'tokentxs', 'nfttxs', 'erc1155txs']
 EVM_TX_RANGE_TYPES: Final[tuple[EvmTxRangeType, ...]] = get_args(EvmTxRangeType)
 
 

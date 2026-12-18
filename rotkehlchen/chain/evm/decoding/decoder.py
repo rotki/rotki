@@ -104,6 +104,7 @@ from rotkehlchen.chain.evm.decoding.weth.constants import (
     CHAINS_WITHOUT_NATIVE_ETH,
 )
 from rotkehlchen.chain.evm.decoding.weth.decoder import WethDecoder
+from rotkehlchen.chain.evm.smart_accounts import executed_by_smart_account
 from rotkehlchen.chain.evm.token_query_failures import (
     TokenQueryFailures,
     track_token_query_failures,
@@ -1550,9 +1551,10 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
     ) -> bool | None:
         """Check if an ERC1155 token seen for the first time in the transaction is spam.
 
-        Returns False if a tracked account sent the transaction or if the user marked a token of
-        the contract as not being spam. Its name does not matter then, since real collections can
-        also have a domain in it.
+        Returns False if a tracked account made the transaction, also through a tracked smart
+        account, or if the user marked a token of the contract as not being spam. Its name does
+        not matter then, since real collections can also have a domain in it. See
+        DBEvmTx._own_transaction_condition for when an account made a transaction.
 
         Returns True if all known tokens of the contract are spam, or if the contract sent tokens
         to many recipients at once. A contract that the user has used in an own transaction is
@@ -1561,7 +1563,10 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
 
         Returns None in all other cases, where only the name can tell.
         """
-        if self.base.is_tracked(transaction.from_address):
+        if self.base.is_tracked(transaction.from_address) or any(
+            executed_by_smart_account(tx_log=tx_log, is_tracked=self.base.is_tracked)
+            for tx_log in all_logs
+        ):
             return False
 
         if (is_spam := is_spam_contract(

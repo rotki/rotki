@@ -69,6 +69,7 @@ from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.constants.timing import TOKEN_QUERY_FAILURE_COOLDOWN
+from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import (
@@ -111,6 +112,7 @@ from rotkehlchen.types import (
     EVMTxHash,
     Timestamp,
     TokenKind,
+    deserialize_evm_tx_hash,
 )
 from rotkehlchen.utils.data_structures import LRUCacheWithRemove, LRUSetCache
 from rotkehlchen.utils.misc import from_wei, get_chunks, ts_now
@@ -2569,6 +2571,21 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             ),
         )
 
+    def _is_own_transaction(self, tx_hash: str) -> bool:
+        """Whether a tracked account made the transaction, as far as the DB already knows. The
+        transactions of the account are queried before its token transfers."""
+        try:
+            deserialized_hash = deserialize_evm_tx_hash(tx_hash)
+        except DeserializationError:
+            return False
+
+        with self.database.conn.read_ctx() as cursor:
+            return DBEvmTx(self.database).is_own_transaction(
+                cursor=cursor,
+                tx_hash=deserialized_hash,
+                chain_id=self.chain_id,
+            )
+
     def get_token_transaction_hashes(
             self,
             account: ChecksumEvmAddress,
@@ -2578,13 +2595,22 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
     ) -> Iterator[list[EVMTxHash]]:
         """Return token transaction hash batches for an account.
 
-        ``action`` picks ERC20 (``tokentx``) or ERC721 (``tokennfttx``) transfers. Transfers of
-        spam NFTs are left out, so that the transactions airdropping them are never fetched.
+        ``action`` picks ERC20 (``tokentx``), ERC721 (``tokennfttx``) or ERC1155 (``token1155tx``)
+        transfers. Transfers of spam NFTs are left out, so that the transactions airdropping them
+        are never fetched.
 
         The underlying indexer response also contains timestamps and block numbers, those are
         cached in `self.block_to_timestamp_cache` while only transaction hashes are yielded.
         """
-        is_spam_transfer = make_spam_nft_transfer_filter(self.chain_id) if action == 'tokennfttx' else None  # noqa: E501
+        is_spam_transfer = None
+        if action == 'tokennfttx':
+            is_spam_transfer = make_spam_nft_transfer_filter(self.chain_id)
+        elif action == 'token1155tx':
+            is_spam_transfer = make_spam_nft_transfer_filter(
+                chain_id=self.chain_id,
+                token_kind=TokenKind.ERC1155,
+                is_own_transaction=self._is_own_transaction,
+            )
         for tx_data_batch in self._try_indexers_iterable(func=lambda indexer: indexer.get_token_transaction_data(  # noqa: E501
                 chain_id=self.chain_id,
                 account=account,

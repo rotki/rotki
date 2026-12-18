@@ -14,6 +14,11 @@ from rotkehlchen.chain.ethereum.modules.eth2.constants import (
     WITHDRAWAL_REQUEST_CONTRACT,
 )
 from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.erc4337.constants import (
+    ERC4337_ENTRYPOINTS,
+    USER_OPERATION_EVENT,
+)
+from rotkehlchen.chain.evm.decoding.safe.constants import SAFE_EXECUTION_SUCCESS
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import EvmAccount, string_to_evm_address
 from rotkehlchen.chain.gnosis.constants import GNOSIS_GENESIS
@@ -80,8 +85,9 @@ if TYPE_CHECKING:
 def evm_tx_query_range_prefixes(chain: SUPPORTED_EVM_CHAINS_TYPE) -> tuple[str, str, str]:
     """The used_query_ranges prefixes whose intersection is the transaction history coverage.
 
-    The ERC721 transfer range (``nfttxs``) is left out on purpose: it is newer than the others,
-    so counting it would mark every already synced account as not synced until it backfills.
+    The ERC721 and ERC1155 transfer ranges (``nfttxs``, ``erc1155txs``) are left out on purpose:
+    they are newer than the others, so counting them would mark every already synced account as
+    not synced until they backfill.
     """
     return (
         chain.to_range_prefix('txs'),
@@ -849,19 +855,85 @@ class DBEvmTx(DBCommonTx[ChecksumEvmAddress, EvmTransaction, EVMTxHash, EvmTrans
             ],
         )
 
+    @staticmethod
+    def _own_transaction_condition(
+            cursor: DBCursor,
+            chain_id: SUPPORTED_CHAIN_IDS,
+            sent_to_account: bool = False,
+    ) -> tuple[str, list[Any]]:
+        """The condition telling whether the transaction ``T`` was made by a tracked account.
+
+        That is if a tracked account sent it, or if a tracked smart account executed it, see
+        executed_by_smart_account.
+
+        With ``sent_to_account`` a transaction sent to a tracked account also counts, for
+        transactions stored without their receipt. A Safe only executes what its owners signed
+        and a plain account runs no code. Any other tracked contract that others can call, or an
+        EIP-7702 account delegated to such code, would be wrongly counted.
+        """
+        accounts = [row[0] for row in cursor.execute(
+            'SELECT account FROM blockchain_accounts WHERE blockchain=?',
+            (chain_id.to_blockchain().value,),
+        )]
+        if len(accounts) == 0:
+            return '0', []
+
+        marks = ','.join('?' * len(accounts))
+        entrypoint_marks = ','.join('?' * len(ERC4337_ENTRYPOINTS))
+        condition = (
+            f'(T.from_address IN ({marks}) OR '
+            f'{f"T.to_address IN ({marks}) OR " if sent_to_account else ""}EXISTS(SELECT 1 '
+            'FROM evmtx_receipt_logs AS SL '
+            'INNER JOIN evmtx_receipt_log_topics AS ST ON ST.log=SL.identifier '
+            f'WHERE SL.tx_id=T.identifier AND ((SL.address IN ({marks}) AND ST.topic_index=0 '
+            f'AND ST.topic=?) OR (SL.address IN ({entrypoint_marks}) AND ST.topic_index=2 '
+            f'AND ST.topic IN ({marks}) AND EXISTS(SELECT 1 FROM evmtx_receipt_log_topics AS T0 '
+            'WHERE T0.log=SL.identifier AND T0.topic_index=0 AND T0.topic=?)))))'
+        )
+        return condition, [
+            *accounts,
+            *(accounts if sent_to_account else []),
+            *accounts,
+            SAFE_EXECUTION_SUCCESS,
+            *ERC4337_ENTRYPOINTS,
+            *(bytes(12) + hexstring_to_bytes(account) for account in accounts),
+            USER_OPERATION_EVENT,
+        ]
+
     def user_sent_transaction_with_logs_of(
             self,
             cursor: DBCursor,
             address: ChecksumEvmAddress,
             chain_id: SUPPORTED_CHAIN_IDS,
     ) -> bool:
-        """Check if any tracked account sent a transaction in which the contract emitted a log"""
+        """Check if any tracked account made a transaction in which the contract emitted a log.
+        A transaction executed by a tracked smart account counts as made by it."""
+        condition, bindings = self._own_transaction_condition(cursor=cursor, chain_id=chain_id)
         return cursor.execute(
             'SELECT EXISTS(SELECT 1 FROM evm_transactions AS T '
-            'INNER JOIN blockchain_accounts AS A ON A.account=T.from_address AND A.blockchain=? '
-            'INNER JOIN evmtx_receipt_logs AS L '
-            'ON L.tx_id=T.identifier WHERE T.chain_id=? AND L.address=?)',
-            (chain_id.to_blockchain().value, chain_id.serialize_for_db(), address),
+            'INNER JOIN evmtx_receipt_logs AS L ON L.tx_id=T.identifier '
+            f'WHERE T.chain_id=? AND L.address=? AND {condition})',
+            (chain_id.serialize_for_db(), address, *bindings),
+        ).fetchone()[0] == 1
+
+    def is_own_transaction(
+            self,
+            cursor: DBCursor,
+            tx_hash: EVMTxHash,
+            chain_id: SUPPORTED_CHAIN_IDS,
+    ) -> bool:
+        """Check if the transaction is stored and was made by a tracked account, also through a
+        tracked smart account. The transactions of an account are stored without their receipt,
+        so one sent to a tracked account counts too, see _own_transaction_condition."""
+        condition, bindings = self._own_transaction_condition(
+            cursor=cursor,
+            chain_id=chain_id,
+            sent_to_account=True,
+        )
+        return cursor.execute(
+            'SELECT EXISTS(SELECT 1 FROM evm_transactions AS T '
+            f'WHERE T.tx_hash=? AND T.chain_id=? AND {condition})',
+            (tx_hash, chain_id.serialize_for_db(), *bindings),
         ).fetchone()[0] == 1
 
     def count_evm_transactions(self, chain_id: SUPPORTED_CHAIN_IDS) -> int:

@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import regex
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -45,25 +45,41 @@ SPAM_NFT_LURE_PATTERN: Final = regex.compile(
     r'https://|^(?=.*\b(?:claim(?:ing)?|visit|invited)\b).*[a-z]\.[a-z]{2,}',
     regex.IGNORECASE | regex.DOTALL,
 )
+# Spammers write a domain as `site . com` or `site dot com` to get past link filters. A dot with
+# a space only after it is left alone, since names have initials such as `J.K. Rowling`.
+_DOMAIN_DOT_PATTERN: Final = regex.compile(r'\s+(?:\.|dot)\s+', regex.IGNORECASE)
+_DOMAIN_PATTERN: Final = regex.compile(r'[a-z0-9]\.[a-z]{2,}', regex.IGNORECASE)
+# An ERC1155 transfer with a domain in its name is spam if its transaction used at least this much
+# gas, since that is a mint to many accounts. Real collections, such as Guild.xyz Pins, can also
+# have a domain in their name, but are minted one at a time.
+SPAM_ERC1155_MIN_GAS: Final = 1_000_000
 
 _DANGEROUS_COLLECTION_MEMBERS: dict[int, set[str]] = {}  # members in the collections of DANGEROUS_TOKEN_SYMBOLS. Maps collection id to set of assets in the collection.  # noqa: E501
 _IMPERSONATION_CHECKED_TOKENS: LRUSetCache[str] = LRUSetCache(maxsize=256)  # avoid checking the same token multiple times  # noqa: E501
 _FALSE_POSITIVE_CACHE: LRUCacheWithRemove[str, bool] = LRUCacheWithRemove(maxsize=256)  # cache the false positives marked by the user  # noqa: E501
 
 
-def make_spam_nft_transfer_filter(chain_id: ChainID) -> Callable[[dict[str, Any]], bool]:
-    """Create a check telling whether an indexer's ERC721 transfer entry is of a spam contract.
+def make_spam_nft_transfer_filter(
+        chain_id: ChainID,
+        token_kind: Literal[TokenKind.ERC721, TokenKind.ERC1155] = TokenKind.ERC721,
+        is_own_transaction: Callable[[str], bool] | None = None,
+) -> Callable[[dict[str, Any]], bool]:
+    """Create a check telling whether an indexer's NFT transfer entry is spam.
 
     A contract is spam if all its NFTs known to rotki are marked as spam, or if its name and symbol
     lure to a site. Contracts with an NFT that the user marked as not being spam never are.
     Both lists are read once here, since an account can have thousands of transfers.
+
+    An ERC1155 transfer is also spam if its amount is zero, or if its name has a domain and its
+    transaction used at least SPAM_ERC1155_MIN_GAS, unless ``is_own_transaction`` tells by the
+    transaction hash that the user made it.
     """
-    prefix = evm_address_to_identifier(address='', chain_id=chain_id, token_type=TokenKind.ERC721)
+    prefix = evm_address_to_identifier(address='', chain_id=chain_id, token_type=token_kind)
     with GlobalDBHandler().conn.read_ctx() as cursor:
         spam_contracts = {row[0] for row in cursor.execute(
             'SELECT address FROM evm_tokens WHERE chain=? AND token_kind=? '
             'GROUP BY address HAVING MIN(protocol IS ?)',
-            (chain_id.serialize_for_db(), TokenKind.ERC721.serialize_for_db(), SPAM_PROTOCOL),
+            (chain_id.serialize_for_db(), token_kind.serialize_for_db(), SPAM_PROTOCOL),
         )}
         not_spam_contracts = {
             identifier_to_evm_address(identifier)
@@ -79,9 +95,28 @@ def make_spam_nft_transfer_filter(chain_id: ChainID) -> Callable[[dict[str, Any]
         except (DeserializationError, KeyError):
             return False  # without a contract the user's choices can't be checked
 
-        return address not in not_spam_contracts and (
-            address in spam_contracts or
-            SPAM_NFT_LURE_PATTERN.search(f"{entry.get('tokenName')} {entry.get('tokenSymbol')}") is not None  # noqa: E501
+        if address in not_spam_contracts:
+            return False
+
+        name = f"{entry.get('tokenName')} {entry.get('tokenSymbol')}"
+        if address in spam_contracts or SPAM_NFT_LURE_PATTERN.search(name) is not None:
+            return True
+
+        if token_kind == TokenKind.ERC721:
+            return False
+
+        if entry.get('tokenValue') == '0':
+            return True
+
+        try:
+            gas_used = int(entry['gasUsed'])
+        except (KeyError, TypeError, ValueError):
+            return False  # without the gas a domain alone does not tell a mass mint
+
+        return (
+            gas_used >= SPAM_ERC1155_MIN_GAS and
+            _DOMAIN_PATTERN.search(_DOMAIN_DOT_PATTERN.sub('.', name)) is not None and
+            (is_own_transaction is None or not is_own_transaction(entry['hash']))
         )
 
     return is_spam_transfer

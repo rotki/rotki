@@ -56,8 +56,8 @@ from rotkehlchen.utils.misc import convert_to_int, hexstr_to_int, set_user_agent
 from rotkehlchen.utils.network import create_session, redact_params, redact_secret
 from rotkehlchen.utils.serialization import jsonloads_dict
 
-# Indexer actions listing an account's token transfers: ERC20 and ERC721 respectively
-TokenTransferAction = Literal['tokentx', 'tokennfttx']
+# Indexer actions listing an account's token transfers: ERC20, ERC721 and ERC1155 respectively
+TokenTransferAction = Literal['tokentx', 'tokennfttx', 'token1155tx']
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -275,6 +275,7 @@ class EtherscanLikeApi(ABC):
                 'txlistinternal',
                 'tokentx',
                 'tokennfttx',
+                'token1155tx',
                 'getLogs',
                 'getminedblocks',
                 'txsBeaconWithdrawal',
@@ -807,7 +808,8 @@ class EtherscanLikeApi(ABC):
     ) -> Iterator[list[tuple[EVMTxHash, Timestamp, int]]]:
         """Return token tx data batches as ``(tx_hash, timestamp, block_number)``.
 
-        ``action`` picks the transfers: ``tokentx`` for ERC20 and ``tokennfttx`` for ERC721.
+        ``action`` picks the transfers: ``tokentx`` for ERC20, ``tokennfttx`` for ERC721 and
+        ``token1155tx`` for ERC1155.
         Transfers for which ``is_spam_transfer`` returns True are left out. A transaction that
         also has other transfers is still returned.
 
@@ -919,7 +921,7 @@ class EtherscanLikeApi(ABC):
             chain_id: SUPPORTED_CHAIN_IDS,
             account: ChecksumEvmAddress,
     ) -> HasChainActivity:
-        """Queries native asset balance, transactions, internal_txs, tokentx and tokennfttx for an
+        """Queries native asset balance, transactions, internal_txs and token transfers for an
         address with limit=1 just to quickly determine if the account has had any activity in the
         chain. We make a distinction between transactions and token transfers since tokens
         are often spammed. NFTs are checked last so that an address with a balance is not judged
@@ -944,9 +946,10 @@ class EtherscanLikeApi(ABC):
             )
             if int(balance) != 0:
                 return HasChainActivity.BALANCE
-        result = self._query(chain_id=chain_id, module='account', action='tokennfttx', options=options)  # noqa: E501
-        if len(result) != 0:
-            return HasChainActivity.TOKENS
+        for action in ('tokennfttx', 'token1155tx'):
+            result = self._query(chain_id=chain_id, module='account', action=action, options=options)  # noqa: E501
+            if len(result) != 0:
+                return HasChainActivity.TOKENS
         return HasChainActivity.NONE
 
     def get_contract_abi(

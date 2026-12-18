@@ -658,7 +658,7 @@ def mock_etherscan_like_transaction_response(
                 )
 
             payload = f'{{"status":"1","message":"OK","result":[{tx_str}]}}'
-        elif action in ('tokentx', 'tokennfttx'):
+        elif action in ('tokentx', 'tokennfttx', 'token1155tx'):
             # don't return any token transactions
             payload = '{"status":"1","message":"OK","result":[]}'
         elif action == 'getblocknobytime':

@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.gnosis.node_inquirer import GnosisInquirer
     from rotkehlchen.chain.optimism.manager import OptimismManager
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.externalapis.etherscan_like import TokenTransferAction
     from rotkehlchen.types import ChecksumEvmAddress
 
 
@@ -1117,13 +1118,20 @@ def test_query_and_save_erc20_transfers_returns_only_new_hashes(
     assert queried_hashes == [new_tx.tx_hash]
 
 
-def test_erc721_transfers_have_their_own_range(
+@pytest.mark.parametrize(('action', 'range_type'), [
+    ('tokennfttx', 'nfttxs'),
+    ('token1155tx', 'erc1155txs'),
+])
+def test_nft_transfers_have_their_own_range(
         database: DBHandler,
         ethereum_manager: EthereumManager,
+        action: TokenTransferAction,
+        range_type: EvmTxRangeType,
 ) -> None:
-    """ERC721 transfers are listed with tokennfttx and tracked in the nfttxs range only.
+    """ERC721 and ERC1155 transfers are each listed with their own action and tracked in their
+    own range only.
 
-    Indexers list ERC721 transfers apart from ERC20 ones, so NFTs arriving in transactions
+    Indexers list NFT transfers apart from ERC20 ones, so NFTs arriving in transactions
     the account did not send were never fetched. Their own range lets accounts whose ERC20
     transfers are already synced backfill them, and it is cleared with the account's other
     transaction ranges.
@@ -1150,18 +1158,21 @@ def test_erc721_transfers_have_their_own_range(
             address=address,
             start_ts=Timestamp(1000),
             end_ts=Timestamp(2000),
-            action='tokennfttx',
+            action=action,
         ) == RangeQueryOutcome.QUERIED
 
-    assert actions == ['tokennfttx']
+    assert actions == [action]
     ensure_in_db.assert_called_once_with(tx_hashes=[tx_hash], relevant_address=address)
     names = {
         prefix: f'{inquirer.blockchain.to_range_prefix(prefix)}_{address}'
-        for prefix in ('tokentxs', 'nfttxs')
+        for prefix in EVM_TX_RANGE_TYPES
     }
     with database.conn.read_ctx() as cursor:
-        assert database.get_used_query_range(cursor=cursor, name=names['nfttxs']) == (1000, 2000)
-        assert database.get_used_query_range(cursor=cursor, name=names['tokentxs']) is None
+        ranges = {
+            prefix: database.get_used_query_range(cursor=cursor, name=name)
+            for prefix, name in names.items()
+        }
+    assert {prefix: x for prefix, x in ranges.items() if x is not None} == {range_type: (1000, 2000)}  # noqa: E501
 
     with database.user_write() as write_cursor:
         DBEvmTx(database).delete_transactions(
@@ -1169,11 +1180,15 @@ def test_erc721_transfers_have_their_own_range(
             address=address,
             chain=SupportedBlockchain.ETHEREUM,
         )
-        assert database.get_used_query_range(cursor=write_cursor, name=names['nfttxs']) is None
+        assert database.get_used_query_range(cursor=write_cursor, name=names[range_type]) is None
 
 
-def test_failed_erc721_query_does_not_fail_the_address(ethereum_manager: EthereumManager) -> None:
-    """An ERC721 transfer query that fails must not report the address's history as failed.
+@pytest.mark.parametrize('failing_action', ['tokennfttx', 'token1155tx'])
+def test_failed_nft_query_does_not_fail_the_address(
+        ethereum_manager: EthereumManager,
+        failing_action: TokenTransferAction,
+) -> None:
+    """An NFT transfer query that fails must not report the address's history as failed.
 
     NFT discovery only adds transfers on top of the normal, internal and ERC20 transactions.
     Its range stays unrecorded, so the next sync retries it.
@@ -1183,7 +1198,7 @@ def test_failed_erc721_query_does_not_fail_the_address(ethereum_manager: Ethereu
 
     def get_token_transfers(action: str, **kwargs: Any) -> RangeQueryOutcome:
         queried_actions.append(action)
-        return RangeQueryOutcome.FAILED if action == 'tokennfttx' else RangeQueryOutcome.QUERIED
+        return RangeQueryOutcome.FAILED if action == failing_action else RangeQueryOutcome.QUERIED
 
     end_ts = ts_now()
     with (
@@ -1198,15 +1213,41 @@ def test_failed_erc721_query_does_not_fail_the_address(ethereum_manager: Ethereu
             query_end=QueryEnd(timestamp=end_ts, block=100, failed=frozenset()),
         ) is True
 
+    assert queried_actions == ['tokentx', 'tokennfttx', 'token1155tx']
+
+
+def test_erc1155_transfers_wait_for_the_transactions(ethereum_manager: EthereumManager) -> None:
+    """The ERC1155 spam filter keeps mass mints the address made by its stored transactions. If
+    they failed to be queried its own mints would be skipped, and their range saved for good."""
+    transactions = ethereum_manager.transactions
+    queried_actions: list[str] = []
+
+    def get_token_transfers(action: str, **kwargs: Any) -> RangeQueryOutcome:
+        queried_actions.append(action)
+        return RangeQueryOutcome.QUERIED
+
+    end_ts = ts_now()
+    with (
+        patch.object(transactions, '_get_transactions_for_range', return_value=RangeQueryOutcome.FAILED),  # noqa: E501
+        patch.object(transactions, '_get_internal_transactions_for_ranges', return_value=RangeQueryOutcome.QUERIED),  # noqa: E501
+        patch.object(transactions, '_get_token_transfers_for_ranges', side_effect=get_token_transfers),  # noqa: E501
+    ):
+        assert transactions.single_address_query_transactions(
+            address=make_evm_address(),
+            start_ts=Timestamp(0),
+            end_ts=end_ts,
+            query_end=QueryEnd(timestamp=end_ts, block=100, failed=frozenset()),
+        ) is False
+
     assert queried_actions == ['tokentx', 'tokennfttx']
 
 
 @pytest.mark.parametrize('chain', [SupportedBlockchain.ETHEREUM, None])
-def test_chain_purge_clears_erc721_range(
+def test_chain_purge_clears_nft_ranges(
         database: DBHandler,
         chain: Literal[SupportedBlockchain.ETHEREUM] | None,
 ) -> None:
-    """Purging the transactions of one or all chains clears their ERC721 transfer ranges with the
+    """Purging the transactions of one or all chains clears their NFT transfer ranges with the
     others.
     """
     address = make_evm_address()
@@ -1317,9 +1358,9 @@ def test_indexers_fall_back_properly(
         for txs_mock in txs_mocks
     )
     # Check that the token transfer queries happened once per kind for all used indexers
-    assert all(hashes_mock.call_count == 2 for hashes_mock in hashes_mocks)
+    assert all(hashes_mock.call_count == 3 for hashes_mock in hashes_mocks)
     assert all(
-        [x.kwargs['action'] for x in hashes_mock.call_args_list] == ['tokentx', 'tokennfttx']
+        [x.kwargs['action'] for x in hashes_mock.call_args_list] == ['tokentx', 'tokennfttx', 'token1155tx']  # noqa: E501
         for hashes_mock in hashes_mocks
     )
     assert all(hashes_mock.call_args_list == hashes_mocks[0].call_args_list for hashes_mock in hashes_mocks)  # noqa: E501
@@ -1522,11 +1563,12 @@ def test_split_range_keeps_progress_of_later_chunks(
             'internaltxs': '_get_internal_transactions_for_ranges',
             'tokentxs': '_get_token_transfers_for_ranges',
             'nfttxs': '_get_token_transfers_for_ranges',
+            'erc1155txs': '_get_token_transfers_for_ranges',
         }[prefix])(
             address=(address := make_evm_address()),
             start_ts=Timestamp(1_000_000),
             end_ts=Timestamp(101_000_000),
-            **({'action': 'tokennfttx'} if prefix == 'nfttxs' else {}),
+            **({'action': action} if (action := {'nfttxs': 'tokennfttx', 'erc1155txs': 'token1155tx'}.get(prefix)) else {}),  # noqa: E501
         )
 
     with (database := transactions.database).conn.read_ctx() as cursor:
@@ -1836,9 +1878,9 @@ def test_sync_resolves_its_end_once(
         )
 
     assert resolved_ts.count(sync_end_ts) == 1, 'the end of the sync must be resolved once'
-    assert end_blocks == [end_block] * 8, 'two addresses x four query kinds'
+    assert end_blocks == [end_block] * 10, 'two addresses x five query kinds'
     # recording the ranges clamps them to how far the indexers reach, read off the same block
-    assert [x.kwargs['block_number'] for x in block_timestamp.call_args_list] == [end_block] * 8
+    assert [x.kwargs['block_number'] for x in block_timestamp.call_args_list] == [end_block] * 10
     with database.conn.read_ctx() as cursor:
         for address in addresses:
             for prefix in EVM_TX_RANGE_TYPES:

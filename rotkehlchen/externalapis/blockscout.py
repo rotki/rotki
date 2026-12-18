@@ -297,7 +297,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             # transaction comes close to a full page of internal txs, so the server default
             # returns all of them and pagination never kicks in.
             return None
-        if action in {'txlist', 'txlistinternal', 'tokentx', 'tokennfttx'}:
+        if action in {'txlist', 'txlistinternal', 'tokentx', 'tokennfttx', 'token1155tx'}:
             return {'page': '1', 'offset': str(self.pagination_limit)}
         return None
 
@@ -423,7 +423,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             self,
             chain_id: SUPPORTED_CHAIN_IDS,
             module: Literal['account'],
-            action: Literal['txlistinternal', 'txlist', 'tokentx', 'tokennfttx', 'getminedblocks'],
+            action: Literal['txlistinternal', 'txlist', 'tokentx', 'tokennfttx', 'token1155tx', 'getminedblocks'],  # noqa: E501
             options: dict[str, Any] | None = None,
             timeout: tuple[int, int] | None = None,
     ) -> list[dict[str, Any]]:
@@ -521,7 +521,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             )
 
         if module == 'account':
-            if action in ('txlistinternal', 'txlist', 'tokentx', 'tokennfttx', 'getminedblocks'):
+            if action in ('txlistinternal', 'txlist', 'tokentx', 'tokennfttx', 'token1155tx', 'getminedblocks'):  # noqa: E501
                 if not isinstance(result, list):
                     raise RemoteError(
                         f'Expected a list result from blockscout v1 response with {query_args}: {response}',  # noqa: E501
@@ -958,7 +958,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             chain_id: SUPPORTED_CHAIN_IDS,
             account: ChecksumEvmAddress,
     ) -> HasChainActivity:
-        """Queries native asset balance, transactions, internal_txs, tokentx and tokennfttx for an
+        """Queries native asset balance, transactions, internal_txs and token transfers for an
         address just to quickly determine if the account has had any activity in the chain.
         We make a distinction between transactions and token transfers since tokens
         are often spammed. NFTs are checked last so that an address with a balance is not judged
@@ -1010,13 +1010,10 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             if balance != 0:
                 return HasChainActivity.BALANCE
 
-        result, _ = self._query_for_activity(
-            chain_id=chain_id,
-            account=account,
-            action='tokennfttx',
-        )
-        if isinstance(result, list) and len(result) != 0:
-            return HasChainActivity.TOKENS
+        for action in ('tokennfttx', 'token1155tx'):
+            result, _ = self._query_for_activity(chain_id=chain_id, account=account, action=action)
+            if isinstance(result, list) and len(result) != 0:
+                return HasChainActivity.TOKENS
 
         return HasChainActivity.NONE
 
@@ -1024,7 +1021,7 @@ class Blockscout(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
             self,
             chain_id: SUPPORTED_CHAIN_IDS,
             account: ChecksumEvmAddress,
-            action: Literal['txlist', 'txlistinternal', 'tokentx', 'tokennfttx', 'balance'],
+            action: Literal['txlist', 'txlistinternal', 'tokentx', 'tokennfttx', 'token1155tx', 'balance'],  # noqa: E501
     ) -> tuple[list[dict[str, Any]] | int, bool]:
         """Query a Blockscout account action for activity detection.
 
