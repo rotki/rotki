@@ -44,7 +44,7 @@
     "test:unit": "vitest --coverage",
     "test:unit:run": "vitest run --coverage",
     "test:unit:fast": "vitest run --no-coverage",
-    "typecheck": "vue-tsc --build --force",
+    "typecheck": "NODE_OPTIONS=--max-old-space-size=8192 vue-tsc --build --force",
     "traces": "vue-tsc --build --force --generateTrace traces"
   },
   "dependencies": {

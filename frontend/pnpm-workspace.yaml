@@ -152,10 +152,10 @@ catalog:
   vite-plugin-vue-devtools: 8.2.1
   vitest: 5.1.2
   vue: 3.5.47
-  vue-component-type-helpers: 3.3.13
+  vue-component-type-helpers: 3.4.1
   vue-echarts: 8.3.2
   vue-i18n: 11.4.28
   vue-router: 5.7.0
-  vue-tsc: 3.3.13
+  vue-tsc: 3.4.1
   ws: 8.23.2
   zod: 4.6.7
