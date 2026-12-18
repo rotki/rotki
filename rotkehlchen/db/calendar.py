@@ -23,8 +23,6 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from rotkehlchen.db.dbhandler import DBHandler
 
 
@@ -415,117 +413,6 @@ class DBCalendar:
                 if isinstance(sync_id, str) and sync_id:
                     results.append((entry, sync_id))
         return results
-
-    def revalidate_entries_with_sync_ids(
-            self,
-            entries: Sequence[tuple[CalendarEntry, str]],
-    ) -> list[tuple[CalendarEntry, str]]:
-        """Revalidate pre-loaded ``(entry, sync_id)`` pairs against the current DB state.
-
-        Replaces each entry with the latest DB row for its ``sync_id`` and omits rows
-        deleted since the snapshot was taken. Synthetic pairs passed against an empty
-        ``calendar`` table or with ``identifier <= 0`` are kept unchanged.
-        """
-        sync_ids = list(dict.fromkeys(
-            sync_id for entry, sync_id in entries if entry.identifier > 0 and sync_id
-        ))
-        if len(sync_ids) == 0:
-            return list(entries)
-
-        batch_size = 500
-        rows_by_sync_id: dict[str, CalendarEntry] = {}
-        with self.db.conn.read_ctx() as cursor:
-            for offset in range(0, len(sync_ids), batch_size):
-                batch = sync_ids[offset:offset + batch_size]
-                placeholders = ','.join('?' * len(batch))
-                for row in cursor.execute(
-                    'SELECT identifier, name, description, counterparty, timestamp, address, '
-                    'blockchain, color, auto_delete, sync_id FROM calendar '
-                    f'WHERE sync_id IN ({placeholders})',
-                    batch,
-                ):
-                    if isinstance(row_sync_id := row[9], str) and row_sync_id:
-                        rows_by_sync_id[row_sync_id] = CalendarEntry.deserialize_from_db(row[:9])
-
-        revalidated: list[tuple[CalendarEntry, str]] = []
-        for entry, sync_id in entries:
-            if entry.identifier <= 0:
-                revalidated.append((entry, sync_id))
-            elif (current_entry := rows_by_sync_id.get(sync_id)) is not None:
-                revalidated.append((current_entry, sync_id))
-        return revalidated
-
-    def resolve_entries_with_sync_ids(
-            self,
-            entries: Sequence[CalendarEntry],
-    ) -> list[tuple[CalendarEntry, str | None]]:
-        """Resolve persistent sync IDs for plain ``CalendarEntry`` objects in one DB snapshot.
-
-        Skips any entry whose row no longer matches the provided payload (for example if it
-        was deleted and its SQLite rowid was reused by another entry). Synthetic entries
-        passed against an empty ``calendar`` table fall back to ``None`` sync IDs.
-        """
-        positive_ids = list(dict.fromkeys(e.identifier for e in entries if e.identifier > 0))
-        if len(positive_ids) == 0:
-            return [(entry, None) for entry in entries]
-
-        batch_size = 500
-
-        def _read_snapshot() -> tuple[bool, dict[int, tuple[CalendarEntry, str | None]]]:
-            rows_by_id: dict[int, tuple[CalendarEntry, str | None]] = {}
-            with self.db.conn.read_ctx() as cursor:
-                has_any_rows = (
-                    cursor.execute('SELECT 1 FROM calendar LIMIT 1').fetchone() is not None
-                )
-                for offset in range(0, len(positive_ids), batch_size):
-                    batch = positive_ids[offset:offset + batch_size]
-                    placeholders = ','.join('?' * len(batch))
-                    for row in cursor.execute(
-                        'SELECT identifier, name, description, counterparty, timestamp, address, '
-                        'blockchain, color, auto_delete, sync_id FROM calendar '
-                        f'WHERE identifier IN ({placeholders})',
-                        batch,
-                    ):
-                        db_entry = CalendarEntry.deserialize_from_db(row[:9])
-                        raw_sync_id = row[9]
-                        sync_id = (
-                            raw_sync_id
-                            if isinstance(raw_sync_id, str) and raw_sync_id
-                            else None
-                        )
-                        rows_by_id[db_entry.identifier] = (db_entry, sync_id)
-            return has_any_rows, rows_by_id
-
-        has_any_rows, rows_by_id = _read_snapshot()
-        missing_ids = [
-            row_id
-            for row_id, (_db_entry, sync_id) in rows_by_id.items()
-            if sync_id is None
-        ]
-        if len(missing_ids) > 0:
-            with self.db.user_write() as write_cursor:
-                for row_id in missing_ids:
-                    write_cursor.execute(
-                        "UPDATE calendar SET sync_id=? WHERE identifier=? AND (sync_id IS NULL OR sync_id='')",  # noqa: E501
-                        (uuid.uuid4().hex, row_id),
-                    )
-            has_any_rows, rows_by_id = _read_snapshot()
-
-        resolved: list[tuple[CalendarEntry, str | None]] = []
-        for entry in entries:
-            if entry.identifier <= 0:
-                resolved.append((entry, None))
-                continue
-            row_match = rows_by_id.get(entry.identifier)
-            if row_match is None:
-                if not has_any_rows:
-                    resolved.append((entry, None))
-                continue
-            db_entry, sync_id = row_match
-            if db_entry != entry or sync_id is None:
-                continue
-            resolved.append((entry, sync_id))
-        return resolved
 
     def count_reminder_entries(self, event_id: int) -> int:
         """Count the existing reminders using the id of the linked event"""

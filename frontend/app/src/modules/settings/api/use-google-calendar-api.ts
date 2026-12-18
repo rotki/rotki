@@ -7,7 +7,6 @@ import {
   GoogleCalendarDisconnectResultSchema,
   type GoogleCalendarStatus,
   GoogleCalendarStatusSchema,
-  type GoogleCalendarSyncOptions,
   type GoogleCalendarSyncResult,
   GoogleCalendarSyncResultSchema,
 } from '@/modules/settings/types/google-calendar';
@@ -15,7 +14,7 @@ import {
 export function useGoogleCalendarApi(): {
   getStatus: () => Promise<GoogleCalendarStatus>;
   completeOAuth: (accessToken: string, refreshToken: string) => Promise<GoogleCalendarAuthResult>;
-  syncCalendar: (options?: GoogleCalendarSyncOptions) => Promise<GoogleCalendarSyncResult>;
+  syncCalendar: () => Promise<GoogleCalendarSyncResult>;
   disconnect: () => Promise<GoogleCalendarDisconnectResult>;
 } {
   const getStatus = async (): Promise<GoogleCalendarStatus> => {
@@ -26,10 +25,10 @@ export function useGoogleCalendarApi(): {
     return GoogleCalendarStatusSchema.parse(response);
   };
 
-  const syncCalendar = async (options?: GoogleCalendarSyncOptions): Promise<GoogleCalendarSyncResult> => {
+  const syncCalendar = async (): Promise<GoogleCalendarSyncResult> => {
     const response = await api.post<GoogleCalendarSyncResult>(
       '/calendar/google',
-      options,
+      undefined,
       { validStatuses: VALID_WITH_SESSION_STATUS },
     );
     return GoogleCalendarSyncResultSchema.parse(response);

@@ -16677,15 +16677,6 @@ Google Calendar
 
    Doing a POST on this endpoint copies the calendar entries of rotki to the connected Google Calendar.
 
-   Existing Google events that may match entries created before persistent sync IDs were introduced
-   are returned in ``unresolved_legacy_events``. Submit a second POST with the calendar ID and the
-   selected decision to link an event or create a separate entry. The local revision and Google
-   ETag must match the reviewed preview. Shared and recurring events cannot be linked.
-
-   :<json string calendar_id: The Google calendar ID from the preview, required for decisions.
-   :<json object adopted_events: Map of local sync IDs to objects containing ``google_event_id``, ``etag`` and ``entry_revision``.
-   :<json object dismissed_events: Map of local sync IDs to reviewed local revision strings.
-
    **Example Request**:
 
    .. http:example:: curl wget httpie python-requests
@@ -16717,7 +16708,6 @@ Google Calendar
    :resjson int events_created: The number of events created in Google Calendar.
    :resjson int events_updated: The number of events updated in Google Calendar. Unchanged events are skipped.
    :resjson array errors: Optional messages for individual events that could not be synced.
-   :resjson array unresolved_legacy_events: Optional pending matches with the local sync ID, revision, notes, start and end times, and Google candidates with their ETag, visibility restriction, notes and times.
 
    :statuscode 200: The entries were synced.
    :statuscode 400: No account is connected or the sync failed.

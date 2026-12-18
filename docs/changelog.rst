@@ -2,7 +2,7 @@
 Changelog
 =========
 
-* :bug:`-` Google Calendar sync now tracks individual rotki calendar entries across edits and asks you to review possible matches with older Google events before linking them or creating separate events. The preview shows both event descriptions and end times.
+* :bug:`-` Google Calendar sync now tracks each rotki entry across edits and automatically links matching events on the first sync after updating. If a match is ambiguous, shared or recurring, rotki creates a separate event and leaves the original untouched.
 
 * :bug:`-` rotki downloads the Balancer pool and gauge snapshot on first use and discovers new Beets pools and gauges on Sonic directly from the chain.
 * :feature:`4911` ERC1155 tokens sent to your EVM accounts in transactions you did not make, such as airdrops, mints made for you or transfers from your other wallets, now appear in your transaction history. rotki now asks the indexers for each account's ERC1155 transfers. On the first sync after updating, it fetches them for the whole history of each account once. Transfers of zero tokens, of collections whose known tokens are all spam, and mass mints with a site in their name are skipped before they are fetched. EVM chains where your address only received ERC1155 tokens are now detected as active.

@@ -3,7 +3,6 @@ import { RuiButton, RuiIcon, RuiTextArea } from '@rotki/ui-library';
 import { startPromise } from '@shared/utils';
 import { onMounted, onUnmounted } from 'vue';
 import { useI18n } from 'vue-i18n';
-import GoogleCalendarLegacyMatches from '@/modules/calendar/GoogleCalendarLegacyMatches.vue';
 import { useGoogleCalendarIntegration } from '@/modules/calendar/use-google-calendar-integration';
 import { useBackendMessages } from '@/modules/shell/app/use-backend-messages';
 import { useInterop } from '@/modules/shell/app/use-electron-interop';
@@ -15,14 +14,12 @@ const { isPackaged } = useInterop();
 const { registerOAuthCallbackHandler, unregisterOAuthCallbackHandler } = useBackendMessages();
 
 const {
-  adoptLegacyEvent,
   cancelAuthorization,
   cancelTokenInput,
   checkStatus,
   connect,
   connectedUserEmail,
   disconnect,
-  dismissLegacyEvent,
   failure,
   handleOAuthCallback,
   isAuthorizing,
@@ -33,7 +30,6 @@ const {
   showTokenInput,
   submitManualToken,
   sync,
-  unresolvedLegacyEvents,
 } = useGoogleCalendarIntegration();
 
 onMounted(() => {
@@ -201,14 +197,6 @@ onUnmounted(() => {
           {{ t('external_services.google_calendar.disconnect') }}
         </RuiButton>
       </div>
-
-      <GoogleCalendarLegacyMatches
-        v-if="unresolvedLegacyEvents.length > 0"
-        :events="unresolvedLegacyEvents"
-        :is-syncing="isSyncing"
-        @adopt="adoptLegacyEvent($event)"
-        @dismiss="dismissLegacyEvent($event)"
-      />
     </div>
   </div>
 </template>

@@ -156,7 +156,6 @@ class UserMessageEntry(StrEnum):
     SETTING = auto()
     ADDRESSBOOK_ENTRY = auto()
     ASSET_UPDATE = auto()
-    CALENDAR_EVENT = auto()
 
 
 class UserMessageOperation(StrEnum):
