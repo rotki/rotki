@@ -82,7 +82,7 @@ interface UseControlReturn {
 }
 
 /** What one service's row in a `status` reply says, reduced to what the app uses. */
-export interface ControlServiceInfo {
+interface ControlServiceInfo {
   readonly autostart: boolean;
   readonly state: StarlingServiceStatus;
 }
@@ -99,7 +99,7 @@ const CONTROL_ENDPOINT = '/_control';
 const available = ref<boolean>(false);
 
 /** Raised for a JSON-RPC `error` reply, so callers see a refused op as a failure. */
-export class ControlError extends Error {
+class ControlError extends Error {
   readonly code: number;
 
   constructor(message: string, options: ErrorOptions & { code: number }) {

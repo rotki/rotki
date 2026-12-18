@@ -1,5 +1,5 @@
-import { blake2b } from '@noble/hashes/blake2';
-import { sha256 } from '@noble/hashes/sha2';
+import { blake2b } from '@noble/hashes/blake2.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { Blockchain } from '@rotki/common';
 import { base58, bech32, bech32m, utf8 } from '@scure/base';
 
