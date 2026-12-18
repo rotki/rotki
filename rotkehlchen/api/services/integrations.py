@@ -28,6 +28,8 @@ from rotkehlchen.tasks.bridges import process_bridge_transactions
 from rotkehlchen.types import ApiKey, ExternalService, ExternalServiceApiCredentials
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from rotkehlchen.rotkehlchen import Rotkehlchen
 
 logger = logging.getLogger(__name__)
@@ -130,10 +132,34 @@ class IntegrationsService:
             'user_email': user_email,
         })
 
-    def sync_google_calendar(self) -> ApiResult:
+    def sync_google_calendar(
+            self,
+            calendar_id: str | None = None,
+            adopted_events: Mapping[str, Mapping[str, str]] | None = None,
+            dismissed_events: Mapping[str, str] | None = None,
+    ) -> ApiResult:
+        if (adopted_events or dismissed_events) and not (
+            isinstance(calendar_id, str) and calendar_id.strip()
+        ):
+            return FailResult(
+                'calendar_id is required when confirming or dismissing legacy calendar events',
+                HTTPStatus.BAD_REQUEST,
+                FailureCause.INVALID_INPUT,
+            )
         try:
             google_calendar = GoogleCalendarAPI(self.rotkehlchen.data.db)
-            result = google_calendar.sync_events(wait_for_lock=False)
+            result = google_calendar.sync_events(
+                wait_for_lock=False,
+                expected_calendar_id=calendar_id,
+                adopted_events=adopted_events,
+                dismissed_events=dismissed_events,
+            )
+        except InputError as e:
+            return FailResult(
+                str(e),
+                HTTPStatus.BAD_REQUEST,
+                FailureCause.INVALID_INPUT,
+            )
         except GoogleCalendarSyncInProgressError as e:
             return FailResult(
                 str(e),
