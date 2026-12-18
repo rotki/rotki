@@ -50,15 +50,12 @@ class Jupiter(ExternalServiceWithApiKey):
 
     def get_positions(
             self,
-            owners: list[SolanaAddress],
+            owner: SolanaAddress,
             market: str,
     ) -> list[JupiterPosition]:
-        """Query Jupiter Lend borrow positions for the given owners and market.
+        """Query Jupiter Lend borrow positions for the given owner and market.
         May raise RemoteError if there was a problem with the remote query.
         """
-        if not owners:
-            return []
-
         headers = {}
         if (api_key := self._get_api_key()) is not None:
             headers['x-api-key'] = api_key
@@ -66,7 +63,7 @@ class Jupiter(ExternalServiceWithApiKey):
         try:
             response = requests.get(
                 url=f'{JUPITER_API_URL}{JUPITER_BORROW_POSITIONS_ENDPOINT}',
-                params={'users': ','.join(owners), 'market': market},
+                params={'users': owner, 'market': market},
                 headers=headers,
                 timeout=CachedSettings().get_timeout_tuple(),
             )
@@ -90,10 +87,9 @@ class Jupiter(ExternalServiceWithApiKey):
                 f'{response.text}',
             ) from e
 
-        owner_set = set(owners)
         return [
             position for position in self._deserialize_positions(raw_data=raw_data)
-            if position.owner in owner_set
+            if position.owner == owner
         ]
 
     @staticmethod
@@ -101,7 +97,10 @@ class Jupiter(ExternalServiceWithApiKey):
         positions: list[JupiterPosition] = []
         for raw_position in raw_data:
             try:
-                owner = deserialize_solana_address(raw_position['ownerAddress'])
+                if not isinstance(raw_owner := raw_position['ownerAddress'], str):
+                    raise DeserializationError('Invalid Jupiter position owner address')
+
+                owner = deserialize_solana_address(raw_owner)
                 vault = raw_position['vault']
                 reserves: list[JupiterPositionReserve] = []
                 # The API's borrow amount is already adjusted for dust and accrued interest.
@@ -120,7 +119,10 @@ class Jupiter(ExternalServiceWithApiKey):
                     ):
                         raise DeserializationError('Invalid Jupiter position amount or token decimals')  # noqa: E501
 
-                    token = deserialize_solana_address(raw_token['address'])
+                    if not isinstance(raw_address := raw_token['address'], str):
+                        raise DeserializationError('Invalid Jupiter position token address')
+
+                    token = deserialize_solana_address(raw_address)
                     value = token_normalized_value_decimals(amount, decimals)
                     reserves.append(JupiterPositionReserve(
                         token=token,

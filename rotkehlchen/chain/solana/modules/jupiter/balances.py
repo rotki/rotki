@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from itertools import product
 from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.accounting.structures.balance import Balance, BalanceSheet
@@ -85,11 +86,11 @@ class JupiterLendBalances:
         token_assets: dict[SolanaAddress, Asset] = {}
         address_positions: dict[SolanaAddress, list[tuple[SolanaAddress, FVal, FVal]]] = {}
 
-        for market in JUPITER_BORROW_MARKETS:
+        for address, market in product(addresses, JUPITER_BORROW_MARKETS):
             try:
-                positions = self.jupiter.get_positions(owners=addresses, market=market)
+                positions = self.jupiter.get_positions(owner=address, market=market)
             except RemoteError as e:
-                log.error('Failed to query Jupiter Lend positions in market %s due to %s. Skipping.', market, e)  # noqa: E501
+                log.error('Failed to query Jupiter Lend positions for %s in market %s due to %s. Skipping.', address, market, e)  # noqa: E501
                 continue
 
             for position in positions:

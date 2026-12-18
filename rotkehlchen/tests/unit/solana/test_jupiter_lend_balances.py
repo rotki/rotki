@@ -1,5 +1,7 @@
+import json
+from http import HTTPStatus
 from typing import TYPE_CHECKING
-from unittest.mock import call, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -135,6 +137,12 @@ def test_jupiter_lend_balances_include_collateral_and_debt(
     other_owner = SolanaAddress('11111111111111111111111111111111')
     usdc_token = _token(USDC_SOLANA, 6)
     jupusd_token = _token(JUPUSD_SOLANA, 6)
+    main_position = {
+        'ownerAddress': OWNER,
+        'supply': '6004070026',
+        'borrow': '0',
+        'vault': {'supplyToken': {'address': JUPUSD_SOLANA, 'decimals': 6}},
+    }
 
     def get_token(address: SolanaAddress, **kwargs) -> SolanaToken:
         if address == USDC_SOLANA:
@@ -149,16 +157,27 @@ def test_jupiter_lend_balances_include_collateral_and_debt(
             'addresses_with_jupiter_events',
             return_value=[OWNER, other_owner],
         ),
-        patch.object(jupiter_lend_balances.jupiter, 'get_positions', side_effect=[
-            [
-                *_positions([(JUPUSD_SOLANA, FVal('6004.070026'), ZERO)]),
-                JupiterPosition(
-                    owner=other_owner,
-                    reserves=[JupiterPositionReserve(USDC_SOLANA, FVal(10), ZERO)],
-                ),
-            ],
-            _positions([(USDC_SOLANA, ZERO, FVal('1219809.898632'))]),
-        ]) as get_positions,
+        patch('requests.sessions.Session.send', side_effect=[
+            Mock(status_code=HTTPStatus.OK, text=json.dumps([
+                main_position,
+                {**main_position, 'ownerAddress': None},
+                {**main_position, 'vault': {'supplyToken': {'address': None, 'decimals': 6}}},
+                {**main_position, 'vault': {'supplyToken': {'address': 123, 'decimals': 6}}},
+            ])),
+            Mock(status_code=HTTPStatus.OK, text=json.dumps([{
+                'ownerAddress': OWNER,
+                'supply': '0',
+                'borrow': '1219809898632',
+                'vault': {'borrowToken': {'address': USDC_SOLANA, 'decimals': 6}},
+            }])),
+            Mock(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, text='market unavailable'),
+            Mock(status_code=HTTPStatus.OK, text=json.dumps([{
+                'ownerAddress': other_owner,
+                'supply': '10000000',
+                'borrow': '0',
+                'vault': {'supplyToken': {'address': USDC_SOLANA, 'decimals': 6}},
+            }])),
+        ]) as send,
         patch(
             'rotkehlchen.chain.solana.modules.jupiter.balances.get_or_create_solana_token',
             side_effect=get_token,
@@ -170,9 +189,9 @@ def test_jupiter_lend_balances_include_collateral_and_debt(
     ):
         result = jupiter_lend_balances.query_balances([OWNER, other_owner])
 
-    assert get_positions.call_args_list == [
-        call(owners=[OWNER, other_owner], market='main'),
-        call(owners=[OWNER, other_owner], market='ethena'),
+    assert [request.args[0].url for request in send.call_args_list] == [
+        f'https://api.jup.ag/lend/v1/borrow/positions?users={owner}&market={market}'
+        for owner in (OWNER, other_owner) for market in ('main', 'ethena')
     ]
     assert result[OWNER].assets[jupusd_token][CPT_JUPITER].amount == FVal('6004.070026')
     assert result[OWNER].assets[jupusd_token][CPT_JUPITER].value == FVal('6004.070026')

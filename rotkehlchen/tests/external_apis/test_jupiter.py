@@ -55,7 +55,7 @@ def test_jupiter_skips_malformed_positions(jupiter_api: Jupiter) -> None:
 
 @pytest.mark.vcr(filter_headers=['x-api-key'])
 def test_jupiter_borrow_positions_queries_api(jupiter_api: Jupiter) -> None:
-    positions = jupiter_api.get_positions(owners=[OWNER], market='main')
+    positions = jupiter_api.get_positions(owner=OWNER, market='main')
     assert positions == [
         JupiterPosition(owner=OWNER, reserves=[
             JupiterPositionReserve(
@@ -82,17 +82,16 @@ def test_jupiter_borrow_positions_queries_api(jupiter_api: Jupiter) -> None:
             ),
         ]),
     ]
-    assert jupiter_api.get_positions(owners=[OWNER], market='ethena') == []
+    assert jupiter_api.get_positions(owner=OWNER, market='ethena') == []
 
 
-def test_jupiter_get_positions_batches_owners_without_warning(jupiter_api: Jupiter) -> None:
-    other_owner = SolanaAddress('11111111111111111111111111111111')
+def test_jupiter_get_positions_filters_owner_without_warning(jupiter_api: Jupiter) -> None:
     positions_data = [{
         'ownerAddress': owner,
         'supply': '5000000',
         'borrow': '0',
         'vault': {'supplyToken': {'address': USDC_SOLANA, 'decimals': 6}},
-    } for owner in (OWNER, other_owner, JUPUSD_SOLANA)]
+    } for owner in (OWNER, JUPUSD_SOLANA)]
     with (
         patch('requests.get', return_value=Mock(
             status_code=HTTPStatus.OK,
@@ -100,16 +99,16 @@ def test_jupiter_get_positions_batches_owners_without_warning(jupiter_api: Jupit
         )) as get,
         patch.object(jupiter_api.db.msg_aggregator, 'add_missing_key_message') as warn,
     ):
-        positions = jupiter_api.get_positions(owners=[OWNER, other_owner], market='ethena')
+        positions = jupiter_api.get_positions(owner=OWNER, market='ethena')
 
     get.assert_called_once()
     assert get.call_args.kwargs['params'] == {
-        'users': f'{OWNER},{other_owner}',
+        'users': OWNER,
         'market': 'ethena',
     }
     assert get.call_args.kwargs['headers'] == {}
     warn.assert_not_called()
-    assert [position.owner for position in positions] == [OWNER, other_owner]
+    assert [position.owner for position in positions] == [OWNER]
 
 
 def test_jupiter_get_positions_handles_unauthorized(jupiter_api: Jupiter) -> None:
@@ -120,7 +119,7 @@ def test_jupiter_get_positions_handles_unauthorized(jupiter_api: Jupiter) -> Non
         patch('requests.get', return_value=response),
         pytest.raises(RemoteError, match='401 Unauthorized'),
     ):
-        jupiter_api.get_positions(owners=[OWNER], market='main')
+        jupiter_api.get_positions(owner=OWNER, market='main')
 
 
 def test_jupiter_get_positions_handles_server_error(jupiter_api: Jupiter) -> None:
@@ -131,7 +130,7 @@ def test_jupiter_get_positions_handles_server_error(jupiter_api: Jupiter) -> Non
         patch('requests.get', return_value=response),
         pytest.raises(RemoteError, match='500'),
     ):
-        jupiter_api.get_positions(owners=[OWNER], market='main')
+        jupiter_api.get_positions(owner=OWNER, market='main')
 
 
 def test_jupiter_get_positions_handles_network_error(jupiter_api: Jupiter) -> None:
@@ -140,4 +139,4 @@ def test_jupiter_get_positions_handles_network_error(jupiter_api: Jupiter) -> No
         patch('requests.get', side_effect=requests.exceptions.ConnectionError('no route')),
         pytest.raises(RemoteError, match='no route'),
     ):
-        jupiter_api.get_positions(owners=[OWNER], market='main')
+        jupiter_api.get_positions(owner=OWNER, market='main')
