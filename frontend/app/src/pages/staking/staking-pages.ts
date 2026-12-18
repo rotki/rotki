@@ -1,6 +1,12 @@
 import { type Component, defineAsyncComponent } from 'vue';
 
-export type StakingLocation = 'eth2' | 'liquity' | 'kraken' | 'lido-csm' | 'solana' | 'hyperliquid';
+const STAKING_LOCATIONS = ['eth2', 'liquity', 'kraken', 'lido-csm', 'solana', 'hyperliquid'] as const;
+
+export type StakingLocation = typeof STAKING_LOCATIONS[number];
+
+export function isStakingLocation(value: string): value is StakingLocation {
+  return STAKING_LOCATIONS.some(location => location === value);
+}
 
 /**
  * The staking page each location resolves to, loaded on demand. Kept apart from the composable so

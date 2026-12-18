@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { StakingLocation } from '@/pages/staking/staking-pages';
 import type { StakingInfo } from '@/pages/staking/use-staking-locations';
 import { RuiIcon, RuiTextField } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
@@ -10,6 +9,7 @@ import { msg } from '@/message-key';
 import { NoteLocation } from '@/modules/core/common/notes';
 import AppImage from '@/modules/shell/components/AppImage.vue';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
+import { isStakingLocation, type StakingLocation } from '@/pages/staking/staking-pages';
 import { useStakingPage } from '@/pages/staking/use-staking-page';
 
 definePage({
@@ -17,11 +17,14 @@ definePage({
     nav: { labelKey: msg.$t('navigation_menu.staking'), icon: 'lu-layers', section: 1, order: 60, drawer: 'staking' },
     noteLocation: NoteLocation.STAKING,
   },
-  props: true,
+  props: (to) => {
+    const location = to.params.location ?? '';
+    return { location: isStakingLocation(location) ? location : '' };
+  },
 });
 
-const { location: locationProp } = defineProps<{
-  location: StakingLocation | '';
+const { location: locationProp = '' } = defineProps<{
+  location?: StakingLocation | '';
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
