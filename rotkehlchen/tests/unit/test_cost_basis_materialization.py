@@ -3949,7 +3949,6 @@ def test_unmatched_exchange_transfer_skips_fiat_and_auto_ignored_movements(
 ) -> None:
     """Fiat and auto-ignored exchange movements (e.g. Coinbase Pro, unsupported chains) must
     not emit UNMATCHED_EXCHANGE_TRANSFER issues or block report readiness."""
-    from rotkehlchen.constants.assets import A_EUR
     from rotkehlchen.locations.constants import LOCATION_COINBASEPRO
 
     fiat_dep = _asset_movement(
@@ -11631,13 +11630,17 @@ def test_lp_profit_adjustment(
         (A_ETH, _ts(1)): 100, (A_ETH, _ts(2)): 100 + gain, (A_DAI, _ts(3)): 1,
         **{(asset, _ts(at)): price for asset in assets for at in (2, 4)},
     }
+    exit_events = _lp_exit(2, payouts=((A_DAI, '1'), (A_USDC, '1')))
     ids = run_cost_basis(
         database, [
             _event(1, '1', HistoryEventType.RECEIVE),
-            *_lp_exit(2, payouts=((A_DAI, '1'), (A_USDC, '1'))),
+            *exit_events,
         ], price_map=prices, include_crypto2crypto=taxable, main_currency=A_EUR,
     )
-    adjustment = _event(3, '10', kind, subtype, asset=A_DAI, counterparty='curve')
+    adjustment = _event(
+        3, '10', kind, subtype, asset=A_DAI, counterparty='curve',
+        tx_ref=exit_events[0].tx_ref, sequence_index=10,
+    )
     adjustment.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': ids[1]}}
     profit, *sales = run_cost_basis(
         database, [adjustment, *(
@@ -11676,11 +11679,13 @@ def test_lp_expense_only_exit_replay(database: DBHandler) -> None:
         (A_USDC, _ts(2)): 50, (A_DAI, _ts(3)): 1,
     }
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        exit_events = _lp_exit(2)
         ids = run_cost_basis(
-            database, [_event(1, '1', HistoryEventType.RECEIVE), *_lp_exit(2)], price_map=prices,
+            database, [_event(1, '1', HistoryEventType.RECEIVE), *exit_events], price_map=prices,
         )
         adjustment = _event(
             3, '10', HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, asset=A_DAI,
+            tx_ref=exit_events[0].tx_ref, sequence_index=10,
         )
         adjustment.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': ids[1]}}
         profit, = run_cost_basis(database, [adjustment], price_map=prices)
@@ -12006,6 +12011,222 @@ def test_lp_aave_deposit_pairs(database: DBHandler) -> None:
     rows = _rows_by_id(database, 'basis_per_unit, lot_created_id, basis_source')
     assert rows[ids[3]] == ('40', str(ids[0]), 'transfer_in')
     assert rows[ids[5]] == ('60', str(ids[1]), 'transfer_in')
+    assert not DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+
+
+def test_lp_deleted_exit_removes_or_suppresses_orphaned_adjustment(database: DBHandler) -> None:
+    """Deleting an exit must not leave uncustomized LP profit taxable while keeping overrides."""
+    from unittest.mock import Mock
+
+    from rotkehlchen.constants.misc import ONE
+    from rotkehlchen.tasks.liquidity_pool_profit import process_liquidity_pool_profits
+
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, taxable=True)
+    db_events = DBHistoryEvents(database)
+    historian = Mock()
+    historian.query_historical_price.return_value = ONE
+    prices = {(asset, _ts(t)): 1 for asset in (A_DAI, A_EUR) for t in range(1, 8)}
+
+    def _seed_round_trip(offset: int) -> tuple[int, int]:
+        join_tx, exit_tx = make_evm_tx_hash(), make_evm_tx_hash()
+        join_meta = {'lp_operation': {
+            'operation_type': 'join', 'operation_id': f'log:{offset}',
+            'pool_id': f'pool-{offset}', 'lp_token': A_WETH.identifier,
+        }}
+        exit_meta = {'lp_operation': {
+            'operation_type': 'exit', 'operation_id': f'log:{offset + 1}',
+            'pool_id': f'pool-{offset}', 'lp_token': A_WETH.identifier,
+        }}
+        with database.user_write() as cursor:
+            join_dai = _event(
+                offset, '100', HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+                asset=A_DAI, tx_ref=join_tx, counterparty='curve', sequence_index=0,
+            )
+            join_dai.extra_data = join_meta
+            join_lp = _event(
+                offset, '10', HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED,
+                asset=A_WETH, tx_ref=join_tx, counterparty='curve', sequence_index=1,
+            )
+            join_lp.extra_data = join_meta
+            burn = _event(
+                offset + 1, '10', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+                asset=A_WETH, tx_ref=exit_tx, counterparty='curve', sequence_index=0,
+            )
+            burn.extra_data = exit_meta
+            withdraw = _event(
+                offset + 1, '110', HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED,
+                asset=A_DAI, tx_ref=exit_tx, counterparty='curve', sequence_index=1,
+            )
+            withdraw.extra_data = exit_meta
+            db_events.add_history_event(cursor, join_dai)
+            db_events.add_history_event(cursor, join_lp)
+            burn_id = db_events.add_history_event(cursor, burn)
+            db_events.add_history_event(cursor, withdraw)
+        assert burn_id is not None
+        generated = process_liquidity_pool_profits(database, historian).generated_events
+        reward = next(
+            ev for ev in generated
+            if (ev.extra_data or {})['lp_profit']['exit_event_id'] == burn_id
+        )
+        assert reward.identifier is not None
+        return burn_id, reward.identifier
+
+    # 1. Control: with burn present, generated reward is taxable for 10.
+    burn_id, reward_id = _seed_round_trip(1)
+    run_cost_basis(database, price_map=prices, main_currency=A_EUR)
+    assert _rows_by_id(database, 'is_taxable, realized_pnl')[reward_id] == (1, '10')
+
+    # 2. Deleting the burn via DBHistoryEvents removes the uncustomized generated reward.
+    assert db_events.delete_history_events_by_identifier([burn_id]) is None
+    run_cost_basis(database, price_map=prices, main_currency=A_EUR)
+    assert reward_id not in _rows_by_id(database, 'is_taxable, realized_pnl')
+
+    # 3. Even if the burn is removed directly in SQL (leaving the reward row), cost basis
+    # suppresses the orphaned uncustomized adjustment.
+    burn_id_sql, reward_id_sql = _seed_round_trip(3)
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM history_events WHERE identifier=?', (burn_id_sql,))
+        mark_stale_from_ts(cursor, from_ts=0, include_balances=False)
+    run_cost_basis(database, price_map=prices, main_currency=A_EUR)
+    assert reward_id_sql not in _rows_by_id(database, 'is_taxable, realized_pnl')
+
+    # 4. Explicit user override (CUSTOMIZED) survives deletion of the exit.
+    burn_id_custom, reward_id_custom = _seed_round_trip(5)
+    with database.user_write() as cursor:
+        cursor.execute(
+            'INSERT INTO history_events_mappings(parent_identifier, name, value) VALUES (?, ?, ?)',
+            (
+                reward_id_custom,
+                HISTORY_MAPPING_KEY_STATE,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            ),
+        )
+    assert db_events.delete_history_events_by_identifier([burn_id_custom]) is None
+    run_cost_basis(database, price_map=prices, main_currency=A_EUR)
+    assert _rows_by_id(database, 'is_taxable, realized_pnl')[reward_id_custom] == (1, '10')
+
+
+def test_lp_pre_checkpoint_exit_and_mismatched_owner_adjustment(database: DBHandler) -> None:
+    """An exit before the replay checkpoint still attributes its reward, whereas a reward
+    whose owner or transaction does not match its source exit is suppressed."""
+    _add_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+        count_entire_amount_spend=True, count_cost_basis_pnl=False,
+    )
+    _add_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, taxable=True)
+    prices = {
+        (A_ETH, _ts(1)): 100, (A_ETH, _ts(2)): 110, (A_DAI, _ts(2)): 10,
+        (A_USDC, _ts(2)): 50, (A_DAI, _ts(3)): 1, (A_DAI, _ts(4)): 1,
+    }
+    exit_events = _lp_exit(2)
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        # Event at t=3 advances the checkpoint past t=2 so the exit is genuinely before start_ts.
+        ids = run_cost_basis(
+            database,
+            [
+                _event(1, '1', HistoryEventType.RECEIVE),
+                *exit_events,
+                _event(3, '1', HistoryEventType.RECEIVE, asset=A_DAI),
+            ],
+            price_map=prices,
+        )
+        valid_adj = _event(
+            4, '10', HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, asset=A_DAI,
+            tx_ref=exit_events[0].tx_ref, sequence_index=10,
+        )
+        valid_adj.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': ids[1]}}
+        wrong_owner_adj = _event(
+            4, '10', HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, asset=A_DAI,
+            tx_ref=exit_events[0].tx_ref, sequence_index=11,
+        )
+        wrong_owner_adj.location_label = TEST_ADDR2
+        wrong_owner_adj.extra_data = {'lp_profit': {'task_id': 'lp', 'exit_event_id': ids[1]}}
+        valid_id, wrong_owner_id = run_cost_basis(
+            database, [valid_adj, wrong_owner_adj], price_map=prices,
+        )
+    rows = _rows_by_id(database, 'is_taxable, realized_pnl')
+    assert rows[valid_id] == (1, '10')
+    assert wrong_owner_id not in rows
+
+
+def test_lp_user_pool_ordinary_share_transfers_and_decoded_burn(database: DBHandler) -> None:
+    """Ordinary NONE share transfers on a user pool must not emit INCOMPLETE_SWAP,
+    while explicitly decoded burns without payouts still do."""
+    from rotkehlchen.tests.utils.factories import make_evm_address
+
+    pool = A_DAI.resolve_to_evm_token().evm_address
+    other_wallet = make_evm_address()
+    DBLiquidityPools(database).add_pool(ChainID.ETHEREUM, pool)
+    tx1, tx2 = make_evm_tx_hash(), make_evm_tx_hash()
+    run_cost_basis(
+        database,
+        [
+            _event(
+                1, '2', HistoryEventType.RECEIVE, asset=A_DAI, address=other_wallet, tx_ref=tx1,
+            ),
+            _event(2, '1', HistoryEventType.SPEND, asset=A_DAI, address=other_wallet, tx_ref=tx2),
+        ],
+        price_map={(A_DAI, _ts(1)): 1, (A_DAI, _ts(2)): 1},
+    )
+    assert not DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+
+    # An explicitly decoded burn (RETURN_WRAPPED) with no payout still emits INCOMPLETE_SWAP.
+    burn_id, = run_cost_basis(
+        database,
+        [_event(
+            3, '1', HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+            asset=A_DAI, address=pool, tx_ref=make_evm_tx_hash(),
+        )],
+        price_map={(A_DAI, _ts(1)): 1, (A_DAI, _ts(2)): 1, (A_DAI, _ts(3)): 1},
+    )
+    issues = DataIssuesManager(database).list_issues(
+        DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
+    )
+    assert [issue.event_identifier for issue in issues] == [burn_id]
+
+
+def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) -> None:
+    """A user-marked pool with a separate share token contract groups joins and exits."""
+    from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+    from rotkehlchen.tests.utils.factories import make_evm_address
+
+    pool = make_evm_address()
+    share_address = A_USDC.resolve_to_evm_token().evm_address
+    DBLiquidityPools(database).add_pool(
+        ChainID.ETHEREUM, pool, lp_token_address=share_address,
+    )
+    _add_rule(
+        database, HistoryEventType.SPEND,
+        accounting_treatment=TxAccountingTreatment.LIQUIDITY_POOL,
+    )
+    join_tx, exit_tx = make_evm_tx_hash(), make_evm_tx_hash()
+    ids = run_cost_basis(
+        database,
+        [
+            _event(1, '100', HistoryEventType.RECEIVE, asset=A_DAI),
+            _event(2, '100', HistoryEventType.SPEND, asset=A_DAI, address=pool, tx_ref=join_tx),
+            _event(
+                2, '10', HistoryEventType.RECEIVE, asset=A_USDC, address=ZERO_ADDRESS,
+                tx_ref=join_tx, sequence_index=1,
+            ),
+            _event(
+                3, '10', HistoryEventType.SPEND, asset=A_USDC, address=ZERO_ADDRESS,
+                tx_ref=exit_tx,
+            ),
+            _event(
+                3, '110', HistoryEventType.RECEIVE, asset=A_DAI, address=pool,
+                tx_ref=exit_tx, sequence_index=1,
+            ),
+        ],
+        price_map={(A_DAI, _ts(1)): 1, (A_DAI, _ts(2)): 1, (A_DAI, _ts(3)): 1},
+        include_crypto2crypto=True,
+    )
+    assert _rows_by_id(database, 'basis_per_unit')[ids[2]] == ('10',)
+    assert _rows_by_id(database, 'realized_pnl')[ids[3]] == ('10',)
     assert not DataIssuesManager(database).list_issues(
         DataIssueFilters(kind=IssueKind.INCOMPLETE_SWAP),
     )

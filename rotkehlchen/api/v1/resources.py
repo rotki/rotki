@@ -3836,8 +3836,14 @@ class LiquidityPoolsResource(BaseMethodView):
             chain_id: ChainID,
             address: ChecksumEvmAddress,
             label: str | None,
+            lp_token_address: ChecksumEvmAddress | None,
     ) -> Response:
-        return self.rest_api.add_liquidity_pool(chain_id=chain_id, address=address, label=label)
+        return self.rest_api.add_liquidity_pool(
+            chain_id=chain_id,
+            address=address,
+            label=label,
+            lp_token_address=lp_token_address,
+        )
 
     @require_loggedin_user()
     @use_kwargs(delete_schema, location='json')
