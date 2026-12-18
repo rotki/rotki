@@ -1,6 +1,7 @@
 {
   "plugins": [
-    "stylelint-order"
+    "stylelint-order",
+    "@stylistic/stylelint-plugin"
   ],
   "extends": "stylelint-config-recommended-vue",
   "rules": {
@@ -38,7 +39,7 @@
     ],
     "comment-no-empty": true,
     "declaration-block-no-duplicate-properties": true,
-    "declaration-block-single-line-max-declarations": 1,
+    "@stylistic/declaration-block-single-line-max-declarations": 1,
     "function-no-unknown": [
       true,
       {
