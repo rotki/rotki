@@ -46,11 +46,10 @@ def test_query_balances_merges_evm_and_core_balances(
         ),
         patch('rotkehlchen.chain.hyperliquid.manager.HyperliquidAPI') as mock_api_cls,
         patch('rotkehlchen.chain.hyperliquid.manager.Inquirer') as mock_inquirer,
-        patch('rotkehlchen.chain.hyperliquid.manager.CachedSettings'),
     ):
         mock_api_cls.return_value.query_balances.return_value = {A_USDC: FVal('500')}
         mock_api_cls.return_value.query_staking_balance.return_value = ZERO
-        mock_inquirer.find_price.return_value = ONE
+        mock_inquirer.find_holding_prices.return_value = {A_USDC: ONE}
 
         result = hyperliquid_manager.query_balances(addresses=[ADDR_A])
 
@@ -157,7 +156,7 @@ def test_query_balances_core_failure_still_returns_evm_and_staking(
             cause=FailureCause.NETWORK,
         )
         mock_api_cls.return_value.query_staking_balance.return_value = FVal('5')
-        mock_inquirer.find_price.return_value = FVal('20')
+        mock_inquirer.find_holding_prices.return_value = {A_HYPE: FVal('20')}
         result = hyperliquid_manager.query_balances(addresses=[ADDR_A])
 
     assert result[ADDR_A].assets[A_HYPE][DEFAULT_BALANCE_LABEL].amount == ONE
@@ -181,11 +180,48 @@ def test_query_balances_staking_failure_still_returns_core_balances(
             'api down',
             cause=FailureCause.NETWORK,
         )
-        mock_inquirer.find_price.return_value = ONE
+        mock_inquirer.find_holding_prices.return_value = {A_USDC: ONE}
         result = hyperliquid_manager.query_balances(addresses=[ADDR_A])
 
     assert result[ADDR_A].assets[A_USDC][DEFAULT_BALANCE_LABEL].amount == FVal('500')
     assert A_HYPE not in result[ADDR_A].assets
+
+
+def test_query_balances_batches_core_and_staking_prices(
+        hyperliquid_manager: HyperliquidManager,
+) -> None:
+    """Core and staking balances across addresses are priced in a single batch outside the loop,
+    and duplicated HyperEVM tokens are skipped before pricing."""
+    evm_balances: defaultdict[str, BalanceSheet] = defaultdict(BalanceSheet)
+    evm_balances[ADDR_A].assets[A_WSTHYPE][DEFAULT_BALANCE_LABEL] = Balance(
+        amount=ONE,
+        value=FVal('20'),
+    )
+    with (
+        patch(
+            'rotkehlchen.chain.evm.manager.EvmManager.query_balances',
+            return_value=evm_balances,
+        ),
+        patch('rotkehlchen.chain.hyperliquid.manager.HyperliquidAPI') as mock_api_cls,
+        patch('rotkehlchen.chain.hyperliquid.manager.Inquirer') as mock_inquirer,
+    ):
+        mock_api_cls.return_value.query_staking_balance.side_effect = [FVal('2'), FVal('3')]
+        mock_api_cls.return_value.query_balances.side_effect = [
+            {A_USDC: FVal('100'), A_WSTHYPE: ONE},
+            {A_USDC: FVal('250')},
+        ]
+        mock_inquirer.find_holding_prices.return_value = {A_HYPE: FVal('20'), A_USDC: ONE}
+
+        result = hyperliquid_manager.query_balances(addresses=[ADDR_A, STAKER])
+
+    mock_inquirer.find_price.assert_not_called()
+    mock_inquirer.find_holding_prices.assert_called_once()
+    assert set(mock_inquirer.find_holding_prices.call_args[0][0]) == {A_HYPE, A_USDC}
+    assert result[ADDR_A].assets[A_HYPE][CPT_HYPER] == Balance(amount=FVal('2'), value=FVal('40'))
+    assert result[STAKER].assets[A_HYPE][CPT_HYPER] == Balance(amount=FVal('3'), value=FVal('60'))
+    assert result[ADDR_A].assets[A_USDC][DEFAULT_BALANCE_LABEL] == Balance(amount=FVal('100'), value=FVal('100'))  # noqa: E501
+    assert result[STAKER].assets[A_USDC][DEFAULT_BALANCE_LABEL] == Balance(amount=FVal('250'), value=FVal('250'))  # noqa: E501
+    assert result[ADDR_A].assets[A_WSTHYPE][DEFAULT_BALANCE_LABEL] == Balance(amount=ONE, value=FVal('20'))  # noqa: E501
 
 
 def test_query_balances_does_not_double_count_open_perp_margin(globaldb) -> None:

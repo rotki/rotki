@@ -44,6 +44,7 @@ from rotkehlchen.types import (
     SUPPORTED_CHAIN_IDS,
     ChainID,
     ChecksumEvmAddress,
+    Price,
     SupportedBlockchain,
     Timestamp,
     TimestampMS,
@@ -1412,8 +1413,7 @@ def test_balance_queries_observe_wallets_only_with_accounting_update(
     with (
         patch.object(blockchain.ethereum.node_inquirer, 'get_multi_balance', return_value={user_address: ONE}),  # noqa: E501
         patch.object(blockchain.ethereum.tokens, '_get_multicall_token_balances', return_value={user_address: {dai: FVal(5)}}),  # noqa: E501
-        patch.object(Inquirer, 'find_main_currency_prices', return_value={dai: ONE}),
-        patch.object(Inquirer, 'find_price', return_value=ONE),
+        patch.object(Inquirer, 'find_main_currency_prices', return_value={A_ETH: ONE, dai: ONE}),
     ):
         blockchain.ethereum.query_evm_chain_balances(accounts=[user_address])
 
@@ -1437,3 +1437,41 @@ def test_balance_queries_observe_wallets_only_with_accounting_update(
             dai.identifier: '5',
             A_OMG.identifier: '1',
         } if accounting_update_enabled else {})
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [1])
+def test_query_evm_chain_balances_batches_native_and_token_prices(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        database: DBHandler,
+) -> None:
+    """Native token pricing is batched together with held ERC20 tokens in one price query."""
+    user_address = ethereum_accounts[0]
+    dai = A_DAI.resolve_to_evm_token()
+    with database.user_write() as write_cursor:
+        database.save_tokens_for_address(
+            write_cursor=write_cursor,
+            address=user_address,
+            blockchain=SupportedBlockchain.ETHEREUM,
+            tokens=[dai],
+        )
+
+    with (
+        patch.object(blockchain.ethereum.node_inquirer, 'get_multi_balance', return_value={user_address: FVal(2)}),  # noqa: E501
+        patch.object(blockchain.ethereum.tokens, '_get_multicall_token_balances', return_value={user_address: {dai: FVal(5)}}),  # noqa: E501
+        patch.object(Inquirer, 'find_holding_prices', return_value={A_ETH: Price(FVal(3000)), dai: Price(ONE)}) as mock_find_prices,  # noqa: E501
+        patch.object(Inquirer, 'find_holding_price') as mock_find_price,
+    ):
+        balances = blockchain.ethereum.query_evm_chain_balances(accounts=[user_address])
+
+    mock_find_price.assert_not_called()
+    mock_find_prices.assert_called_once()
+    assert set(mock_find_prices.call_args[0][0]) == {A_ETH, dai}
+    assert balances[user_address].assets[A_ETH][DEFAULT_BALANCE_LABEL] == Balance(
+        amount=FVal(2),
+        value=FVal(6000),
+    )
+    assert balances[user_address].assets[dai][DEFAULT_BALANCE_LABEL] == Balance(
+        amount=FVal(5),
+        value=FVal(5),
+    )

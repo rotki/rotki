@@ -9,6 +9,7 @@ import pytest
 import requests
 from base58 import b58decode
 
+from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.api.websockets.typedefs import TransactionStatusStep
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_or_create_solana_token, get_solana_token
@@ -33,6 +34,8 @@ from rotkehlchen.chain.solana.utils import (
     deserialize_stake_account,
     is_solana_token_nft,
 )
+from rotkehlchen.constants import DEFAULT_BALANCE_LABEL
+from rotkehlchen.constants.assets import A_SOL
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.errors.cause import FailureCause
@@ -41,7 +44,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.helius import HELIUS_RPC_NODE_NAME
 from rotkehlchen.fval import FVal
 from rotkehlchen.serialization.deserialize import deserialize_tx_signature
-from rotkehlchen.types import SolanaAddress, SupportedBlockchain, Timestamp, TokenKind
+from rotkehlchen.types import Price, SolanaAddress, SupportedBlockchain, Timestamp, TokenKind
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -954,6 +957,37 @@ def test_get_staked_balance_no_accounts(solana_manager: SolanaManager) -> None:
             account=SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM'),
         )
         assert result == ZERO
+
+
+def test_solana_query_balances_batches_prices_outside_account_loop(
+        solana_manager: SolanaManager,
+) -> None:
+    """Native, staked, and SPL token balances across accounts are priced in a single call."""
+    addr_a = SolanaAddress('updtkJ8HAhh3rSkBCd3p9Z1Q74yJW4rMhSbScRskDPM')
+    addr_b = SolanaAddress('63eec9FfGyksm7PkVC6z8uAmqozbQcTzbkWJNsgqjkFs')
+    token_a = Asset('solana/token:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
+    token_b = Asset('solana/token:Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB')
+    with (
+        patch.object(solana_manager, 'get_multi_balance', return_value={addr_a: FVal('2'), addr_b: ZERO}),  # noqa: E501
+        patch.object(solana_manager, 'get_token_balances', side_effect=[{token_a: FVal('10')}, {token_b: FVal('20')}]),  # noqa: E501
+        patch.object(solana_manager, 'get_staked_balance', side_effect=[ZERO, FVal('3')]),
+        patch.object(solana_manager.jupiter_lend_balances, 'query_balances', return_value={}),
+        patch('rotkehlchen.chain.solana.manager.Inquirer.find_holding_prices', return_value={
+            A_SOL: Price(FVal('100')),
+            token_a: Price(ONE),
+            token_b: Price(ONE),
+        }) as mock_find_prices,
+        patch('rotkehlchen.chain.solana.manager.Inquirer.find_holding_price') as mock_find_price,
+    ):
+        balances = solana_manager.query_balances(addresses=[addr_a, addr_b])
+
+    mock_find_price.assert_not_called()
+    mock_find_prices.assert_called_once()
+    assert set(mock_find_prices.call_args[0][0]) == {A_SOL, token_a, token_b}
+    assert balances[addr_a].assets[A_SOL][DEFAULT_BALANCE_LABEL] == Balance(amount=FVal('2'), value=FVal('200'))  # noqa: E501
+    assert balances[addr_a].assets[token_a][DEFAULT_BALANCE_LABEL] == Balance(amount=FVal('10'), value=FVal('10'))  # noqa: E501
+    assert balances[addr_b].assets[token_b][DEFAULT_BALANCE_LABEL] == Balance(amount=FVal('20'), value=FVal('20'))  # noqa: E501
+    assert balances[addr_b].assets[A_SOL]['staking'] == Balance(amount=FVal('3'), value=FVal('300'))  # noqa: E501
 
 
 def test_known_capabilities_skip_probing(

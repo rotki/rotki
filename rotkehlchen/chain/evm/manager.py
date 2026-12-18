@@ -35,11 +35,11 @@ from rotkehlchen.types import CacheType, ChecksumEvmAddress, Price, Timestamp
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from ens.ens import ChecksumAddress
 
-    from rotkehlchen.assets.asset import EvmToken
+    from rotkehlchen.assets.asset import Asset, EvmToken
     from rotkehlchen.chain.ethereum.interfaces.balances import ProtocolWithBalance
     from rotkehlchen.chain.evm.proxies_inquirer import ProxyType
     from rotkehlchen.fval import FVal
@@ -115,7 +115,7 @@ class EvmManager(
     @staticmethod
     def update_balances_after_token_query(
             balance_result: dict[ChecksumEvmAddress, dict[EvmToken, FVal]],
-            token_price: dict[EvmToken, Price],
+            token_price: Mapping[EvmToken, Price] | Mapping[Asset, Price],
             balances: defaultdict[ChecksumEvmAddress, BalanceSheet],
             proxies_information: dict[ChecksumAddress, tuple[ProxyType, ChecksumAddress]] | None = None,  # noqa: E501
     ) -> None:
@@ -158,6 +158,7 @@ class EvmManager(
             self,
             accounts: Sequence[ChecksumEvmAddress],
             balances: defaultdict[ChecksumEvmAddress, BalanceSheet],
+            native_balances: Mapping[ChecksumEvmAddress, FVal] | None = None,
     ) -> defaultdict[ChecksumEvmAddress, BalanceSheet]:
         """Queries evm token balance via either etherscan or evm node
 
@@ -170,10 +171,21 @@ class EvmManager(
         - EthSyncError if querying the token balances through a provided ethereum
         client and the chain is not synced
         """
+        native_token = self.node_inquirer.native_token
+        token_price: Mapping[Asset, Price] | Mapping[EvmToken, Price]
+        native_token_price: Price | None = None
         try:
-            balance_result, token_price = self.tokens.query_tokens_for_addresses(
-                addresses=accounts,
-            )
+            if native_balances:
+                balance_result, all_prices = self.tokens.query_tokens_for_addresses(
+                    addresses=accounts,
+                    extra_assets_to_price=(native_token,),
+                )
+                token_price = all_prices
+                native_token_price = all_prices.get(native_token)
+            else:
+                balance_result, token_price = self.tokens.query_tokens_for_addresses(
+                    addresses=accounts,
+                )
         except BadFunctionCallOutput as e:
             log.error(
                 f'Assuming unsynced chain. Got web3 BadFunctionCallOutput '
@@ -183,6 +195,16 @@ class EvmManager(
                 f'Tried to use the {self.node_inquirer.blockchain!s} chain of the provided '
                 'client to query token balances but the chain is not synced.',
             ) from e
+
+        if native_balances:
+            if native_token_price is None:
+                native_token_price = Inquirer.find_holding_price(native_token)
+            for account, balance in native_balances.items():
+                if balance != ZERO:  # accounts (e.g. multisigs) can have zero balances
+                    balances[account].assets[native_token][DEFAULT_BALANCE_LABEL] = Balance(
+                        amount=balance,
+                        value=balance * native_token_price,
+                    )
 
         self.update_balances_after_token_query(
             balance_result=balance_result,
@@ -222,15 +244,14 @@ class EvmManager(
                         source=ObservationSource.BALANCE_QUERY,
                     )
 
-        native_token_price = Inquirer.find_holding_price(native_token)
-        for account, balance in native_balances.items():
-            if balance != ZERO:  # accounts (e.g. multisigs) can have zero balances
-                chain_balances[account].assets[native_token][DEFAULT_BALANCE_LABEL] = Balance(
-                    amount=balance,
-                    value=balance * native_token_price,
-                )
-
-        return self.query_evm_tokens(accounts=accounts, balances=chain_balances)
+        nonzero_native_balances = {
+            account: balance for account, balance in native_balances.items() if balance != ZERO
+        }
+        return self.query_evm_tokens(
+            accounts=accounts,
+            balances=chain_balances,
+            native_balances=nonzero_native_balances or None,
+        )
 
     def query_protocols_with_balance(
             self,

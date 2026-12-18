@@ -26,6 +26,7 @@ from rotkehlchen.chain.manager import ChainManagerWithTransactions, ChainWithEoA
 from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL, ZERO
 from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
@@ -763,6 +764,7 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
             address=ZKSYNC_LITE_SUNSET_CLAIM,
             abi=ZKSYNC_LITE_SUNSET_CLAIM_ABI,
         )
+        unclaimed_entries: list[tuple[ChecksumEvmAddress, CryptoAsset, FVal]] = []
         for address in addresses:
             with self.database.conn.read_ctx() as cursor:
                 balances_claimed = self.database.get_dynamic_cache(
@@ -851,20 +853,7 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
 
                     all_claimed = False
                     asset, amount = entries[idx][1], entries[idx][2]
-                    try:
-                        price = Inquirer.find_holding_price(asset)
-                    except RemoteError as e:
-                        log.error(
-                            'Error processing zksync lite balance entry due to inability to '
-                            'query price: %s. Skipping balance entry',
-                            e,
-                        )
-                        continue
-
-                    balances[address].assets[asset][DEFAULT_BALANCE_LABEL] = Balance(
-                        amount=amount,
-                        value=price * amount,
-                    )
+                    unclaimed_entries.append((address, asset, amount))
 
                 if all_claimed and parsing_failed is False:
                     with self.database.conn.write_ctx() as write_cursor:
@@ -877,6 +866,24 @@ class ZksyncLiteManager(ChainManagerWithTransactions[ChecksumEvmAddress], ChainW
 
             except RemoteError as e:
                 log.error('Failed to query zksync balances for %s due to %s', address, e)
+
+        if len(unclaimed_entries) != 0:
+            try:
+                prices = Inquirer.find_holding_prices(
+                    list(dict.fromkeys(asset for _, asset, _ in unclaimed_entries)),
+                )
+            except RemoteError as e:
+                log.error(
+                    'Error processing zksync lite balance entries due to inability to '
+                    'query prices: %s. Skipping balance entries',
+                    e,
+                )
+            else:
+                for address, asset, amount in unclaimed_entries:
+                    balances[address].assets[asset][DEFAULT_BALANCE_LABEL] = Balance(
+                        amount=amount,
+                        value=prices.get(asset, ZERO_PRICE) * amount,
+                    )
 
         return dict(balances)
 

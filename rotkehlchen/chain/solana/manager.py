@@ -18,6 +18,7 @@ from rotkehlchen.chain.solana.utils import (
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL
 from rotkehlchen.constants.assets import A_SOL
 from rotkehlchen.constants.misc import ZERO
+from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.misc import NotSPLConformant, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.inquirer import Inquirer
@@ -178,31 +179,51 @@ class SolanaManager(ChainManagerWithTransactions[SolanaAddress], ChainManagerWit
         May raise RemoteError if there is a problem with querying the external service.
         """
         chain_balances: defaultdict[SolanaAddress, BalanceSheet] = defaultdict(BalanceSheet)
-        native_token_price = Inquirer.find_holding_price(A_SOL)
-        for account, balance in self.get_multi_balance(addresses).items():
+        native_balances = self.get_multi_balance(addresses)
+        account_token_balances: dict[SolanaAddress, dict[Asset, FVal]] = {}
+        staked_balances: dict[SolanaAddress, FVal] = {}
+        assets_to_price: dict[Asset, None] = {}
+        if any(balance != ZERO for balance in native_balances.values()):
+            assets_to_price[A_SOL] = None
+
+        for account in addresses:
+            token_balances = self.get_token_balances(account)
+            if len(token_balances) != 0:
+                account_token_balances[account] = token_balances
+                for token in token_balances:
+                    assets_to_price[token] = None
+
+            try:
+                if (staked_balance := self.get_staked_balance(account)) != ZERO:
+                    staked_balances[account] = staked_balance
+                    assets_to_price[A_SOL] = None
+            except RemoteError as e:
+                log.error(f'Failed to query staked SOL balance for {account} due to {e}')
+
+        prices = (
+            Inquirer.find_holding_prices(list(assets_to_price))
+            if len(assets_to_price) != 0 else {}
+        )
+        native_token_price = prices.get(A_SOL, ZERO_PRICE)
+        for account, balance in native_balances.items():
             if balance != ZERO:
                 chain_balances[account].assets[A_SOL][DEFAULT_BALANCE_LABEL] = Balance(
                     amount=balance,
                     value=balance * native_token_price,
                 )
 
-        for account in addresses:
-            token_balances = self.get_token_balances(account)
-            token_prices = Inquirer.find_holding_prices(list(token_balances))
+        for account, token_balances in account_token_balances.items():
             for token, balance in token_balances.items():
                 chain_balances[account].assets[token][DEFAULT_BALANCE_LABEL] = Balance(
                     amount=balance,
-                    value=balance * token_prices[token],
+                    value=balance * prices.get(token, ZERO_PRICE),
                 )
 
-            try:
-                if (staked_balance := self.get_staked_balance(account)) != ZERO:
-                    chain_balances[account].assets[A_SOL]['staking'] = Balance(
-                        amount=staked_balance,
-                        value=staked_balance * native_token_price,
-                    )
-            except RemoteError as e:
-                log.error(f'Failed to query staked SOL balance for {account} due to {e}')
+        for account, staked_balance in staked_balances.items():
+            chain_balances[account].assets[A_SOL]['staking'] = Balance(
+                amount=staked_balance,
+                value=staked_balance * native_token_price,
+            )
 
         # Query Jupiter Lend protocol balances (collateral + debt)
         try:
