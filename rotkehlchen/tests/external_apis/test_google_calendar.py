@@ -3043,9 +3043,29 @@ def test_sync_events_protects_already_linked_events(
     assert [call.kwargs['method'] for call in request.call_args_list] == ['GET']
 
 
+@pytest.mark.parametrize('duplicate_first', [False, True])
+def test_sync_events_links_lowest_id_among_duplicate_exact_matches(
+        google_calendar_api, database, legacy_calendar, duplicate_first,
+):
+    entry, items, _, request = legacy_calendar
+    sync_id, = _store_entries(database, [entry])
+    items.insert(0 if duplicate_first else 1, {**items[0], 'id': 'second', 'etag': '"v2"'})
+
+    result = google_calendar_api.sync_events()
+    assert result['events_created'] == 0
+    assert result['events_updated'] == 1
+    listing, update = request.call_args_list
+    assert listing.kwargs['method'] == 'GET'
+    assert update.kwargs['method'] == 'PATCH'
+    assert update.kwargs['url'] == f'{_events_url("rotki_cal")}/original'
+    assert update.kwargs['headers'] == {'If-Match': '"v1"'}
+    assert update.kwargs['json'] == {
+        'extendedProperties': {'private': {ROTKI_EVENT_ID_PROPERTY: sync_id}},
+    }
+
+
 @pytest.mark.parametrize(('descriptions', 'copies'), [
     (['Different'], 2),
-    (['Wallet notes'], 2),
     (['Wallet notes', 'Wallet notes'], 1),
     (['First', 'Second'], 1),
     (['First', 'Second'], 2),
@@ -3069,12 +3089,15 @@ def test_sync_events_never_overwrites_ambiguous_matches(
     assert _stored_credentials(database)['tagged_events_only'] is True
 
 
+@pytest.mark.parametrize('duplicate', [False, True])
 @pytest.mark.parametrize('other_candidate', [False, True])
 def test_sync_events_reserves_exact_match_before_fallback(
-        google_calendar_api, database, legacy_calendar, other_candidate,
+        google_calendar_api, database, legacy_calendar, other_candidate, duplicate,
 ):
     entry, items, routes, request = legacy_calendar
     first, second = _store_entries(database, [entry._replace(description='New notes'), entry])
+    if duplicate:
+        items.append({**items[0], 'id': 'second'})
     if other_candidate:
         items.append({**items[0], 'id': 'other', 'description': 'Old notes', 'etag': '"v2"'})
         routes['PATCH', f'{_events_url("rotki_cal")}/other'] = _calendar_response(json_data={})
