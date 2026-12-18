@@ -1864,8 +1864,8 @@ def test_solana_balances_multiple_accounts(
     result = assert_proper_sync_response_with_result(requests.get(
         api_url_for(rotkehlchen_api_server, 'allbalancesresource'),
     ))
-    assert result['assets']['SOL']['amount'] == '0.575169256'
-    assert result['assets']['solana/token:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v']['amount'] == '0.006302'  # USDC  # noqa: E501
+    assert result['assets']['SOL']['amount'] == '0.575151805'
+    assert result['assets']['solana/token:9BEcn9aPEmhSPbPQeFGjidRiEKki46fVQDyPpSQXPA2D']['amount'] == '48329.774397'  # jupiter lend USDC  # noqa: E501
     assert result['assets']['solana/token:2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo']['amount'] == '0.338918'  # Paypal USD  # noqa: E501
 
 

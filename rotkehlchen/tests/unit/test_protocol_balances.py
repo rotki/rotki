@@ -1345,7 +1345,7 @@ def test_compound_v3_token_balances_liabilities(
             for token, borrowers in unique_borrows.items()
         }, underlying_tokens
 
-    def mock_query_tokens(addresses):
+    def mock_query_tokens(addresses, **_kwargs):
         return ({
             ethereum_accounts[1]: {c_usdc_v3: FVal('0.32795')},
         }, {c_usdc_v3: Price(CURRENT_PRICE_MOCK)}) if len(addresses) != 0 else ({}, {})

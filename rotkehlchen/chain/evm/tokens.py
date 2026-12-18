@@ -2,7 +2,7 @@ import logging
 from abc import ABC
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, overload
 
 from rotkehlchen.assets.asset import Asset, EvmToken, Nft
 from rotkehlchen.assets.utils import (
@@ -923,10 +923,26 @@ class EvmTokens(ABC):  # noqa: B024
 
         return tokens_per_address, failed_addresses, balances_per_address
 
+    @overload
     def query_tokens_for_addresses(
             self,
             addresses: Sequence[ChecksumEvmAddress],
-    ) -> TokenBalancesType:
+    ) -> TokenBalancesType: ...
+
+    @overload
+    def query_tokens_for_addresses(
+            self,
+            addresses: Sequence[ChecksumEvmAddress],
+            *,
+            extra_assets_to_price: Sequence[Asset],
+    ) -> tuple[dict[ChecksumEvmAddress, dict[EvmToken, FVal]], dict[Asset, Price]]: ...
+
+    def query_tokens_for_addresses(
+            self,
+            addresses: Sequence[ChecksumEvmAddress],
+            *,
+            extra_assets_to_price: Sequence[Asset] = (),
+    ) -> TokenBalancesType | tuple[dict[ChecksumEvmAddress, dict[EvmToken, FVal]], dict[Asset, Price]]:  # noqa: E501
         """Queries token balances for a list of addresses
         Returns the token balances of each address and the usd prices of the tokens.
 
@@ -1092,7 +1108,11 @@ class EvmTokens(ABC):  # noqa: B024
                         source=ObservationSource.BALANCE_QUERY,
                     )
 
-        token_price = cast('dict[EvmToken, Price]', Inquirer.find_holding_prices(list(tokens_with_balance)))  # noqa: E501
+        assets_to_price: list[Asset] = list(tokens_with_balance)
+        if len(extra_assets_to_price) != 0:
+            assets_to_price.extend(extra_assets_to_price)
+
+        token_price: dict[Asset, Price] = Inquirer.find_holding_prices(assets_to_price)
         # the NFT's manual price only fills in for a token without a price of its own, so that
         # a manual price set for the token after disabling the module is respected
         unpriced_nft_tokens = [

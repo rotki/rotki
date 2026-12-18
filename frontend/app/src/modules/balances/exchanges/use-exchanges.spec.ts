@@ -278,6 +278,28 @@ describe('useExchanges', () => {
         ['coinbase', true],
       ]);
     });
+
+    it('should start connected exchange queries concurrently instead of awaiting them serially', async () => {
+      const resolvers: Array<() => void> = [];
+      runTaskMock.mockImplementation(async () => new Promise((resolve) => {
+        resolvers.push(() => resolve(ok({ perAccount: {}, totals: {} })));
+      }));
+      useConnectedExchangesStore().setConnectedExchanges([
+        createTestExchange('kraken', 'Main'),
+        createTestExchange('coinbase', 'Only'),
+      ]);
+
+      const pending = exchanges.fetchConnectedExchangeBalances(false);
+      await flushPromises();
+      try {
+        expect(queryExchangeBalances.mock.calls.map(([location]) => location)).toEqual(['kraken', 'coinbase']);
+      }
+      finally {
+        for (const resolve of resolvers)
+          resolve();
+        await pending;
+      }
+    });
   });
 
   describe('removeExchange balance cleanup', () => {

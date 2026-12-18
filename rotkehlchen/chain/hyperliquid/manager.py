@@ -18,7 +18,6 @@ from rotkehlchen.db.cache import mark_stale_from_ts
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.ranges import DBQueryRanges
-from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.hyperliquid import (
     HyperliquidAPI,
@@ -46,6 +45,7 @@ if TYPE_CHECKING:
     from requests import Session
 
     from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.premium.premium import Premium
     from rotkehlchen.types import ChecksumEvmAddress
@@ -142,14 +142,17 @@ class HyperliquidManager(EvmManager):
                 del assets[sthype]
 
         api = self.api
-        main_currency = CachedSettings().main_currency
+        staking_balances: list[tuple[ChecksumEvmAddress, FVal]] = []
+        core_balances: list[tuple[ChecksumEvmAddress, Asset, FVal]] = []
+        assets_to_price: dict[Asset, None] = {}
         for address in addresses:
-            self._add_core_staking_balance(
-                api=api,
-                address=address,
-                main_currency=main_currency,
-                balances=balances,
-            )
+            try:
+                if (staked_amount := api.query_staking_balance(address=address)) != ZERO:
+                    staking_balances.append((address, staked_amount))
+                    assets_to_price[A_HYPE] = None
+            except RemoteError as e:
+                log.error('Failed to query Hyperliquid core staking balance for %s: %s', address, e)  # noqa: E501
+
             try:
                 proprietary_balances = api.query_balances(address=address)
             except RemoteError as e:
@@ -157,14 +160,6 @@ class HyperliquidManager(EvmManager):
                 continue
 
             for asset, amount in proprietary_balances.items():
-                try:
-                    price = Inquirer.find_price(
-                        from_asset=asset,
-                        to_asset=main_currency,
-                    )
-                except RemoteError:
-                    price = ZERO_PRICE
-
                 if (
                     asset.identifier.startswith(HYPERLIQUID_EVM_TOKEN_PREFIX) and
                     asset in balances[address].assets
@@ -175,9 +170,24 @@ class HyperliquidManager(EvmManager):
                     )
                     continue
 
+                core_balances.append((address, asset, amount))
+                assets_to_price[asset] = None
+
+        if len(assets_to_price) != 0:
+            try:
+                prices = Inquirer.find_holding_prices(list(assets_to_price))
+            except RemoteError:
+                prices = {}
+            hype_price = prices.get(A_HYPE, ZERO_PRICE)
+            for address, staked_amount in staking_balances:
+                balances[address].assets[A_HYPE][CPT_HYPER] += Balance(
+                    amount=staked_amount,
+                    value=staked_amount * hype_price,
+                )
+            for address, asset, amount in core_balances:
                 balances[address].assets[asset][DEFAULT_BALANCE_LABEL] += Balance(
                     amount=amount,
-                    value=amount * price,
+                    value=amount * prices.get(asset, ZERO_PRICE),
                 )
 
         return balances
@@ -211,31 +221,6 @@ class HyperliquidManager(EvmManager):
                 summaries[address] = summary
 
         return summaries, failed
-
-    @staticmethod
-    def _add_core_staking_balance(
-            api: HyperliquidAPI,
-            address: ChecksumEvmAddress,
-            main_currency: Asset,
-            balances: defaultdict[ChecksumEvmAddress, BalanceSheet],
-    ) -> None:
-        """Add the HYPE in the Hyperliquid core staking account of the address."""
-        try:
-            if (staked_amount := api.query_staking_balance(address=address)) == ZERO:
-                return
-        except RemoteError as e:
-            log.error('Failed to query Hyperliquid core staking balance for %s: %s', address, e)
-            return
-
-        try:
-            price = Inquirer.find_price(from_asset=A_HYPE, to_asset=main_currency)
-        except RemoteError:
-            price = ZERO_PRICE
-
-        balances[address].assets[A_HYPE][CPT_HYPER] += Balance(
-            amount=staked_amount,
-            value=staked_amount * price,
-        )
 
     def _query_legacy_funding_events(self) -> Counter[tuple[int, str | None]]:
         """Count the customized funding events under the zero hash by (timestamp, address).

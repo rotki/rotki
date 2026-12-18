@@ -47,12 +47,10 @@ export function useExchanges(): UseExchangesReturn {
    */
   const fetchConnectedExchangeBalances = async (refresh = false): Promise<void> => {
     const locations = new Set(get(connectedExchanges).map(({ location }) => location));
-    for (const location of locations) {
-      await fetchExchangeBalances({
-        ignoreCache: refresh,
-        location,
-      });
-    }
+    await Promise.allSettled(Array.from(locations, async location => fetchExchangeBalances({
+      ignoreCache: refresh,
+      location,
+    })));
   };
 
   const fetchSelectedExchangeBalances = async (exchangeLocation: string): Promise<void> => {

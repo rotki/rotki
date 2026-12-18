@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.result import ApiResult, FailResult, OkResult
+from rotkehlchen.concurrency import result_of, spawn, wait
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError, alternatives_cause, cause_of
 from rotkehlchen.errors.serialization import DeserializationError
@@ -223,30 +225,58 @@ class ExchangesService:
         else:
             exchanges = location_exchanges
 
+        exchanges_by_location: defaultdict[LocationIdentifier, list[ExchangeInterface]] = defaultdict(list)  # noqa: E501
+        for exchange in exchanges:
+            exchanges_by_location[exchange.data_location].append(exchange)
+
+        def _query_location_exchanges(
+                location_exchanges: list[ExchangeInterface],
+        ) -> list[tuple[ExchangeInterface, dict[AssetWithOracles, Balance] | None, str, FailureCause | None]]:  # noqa: E501
+            location_results = []
+            for exchange in location_exchanges:
+                try:
+                    balances, msg, cause = exchange.query_balances(ignore_cache=ignore_cache)
+                except (RemoteError, KeyError, DeserializationError) as e:
+                    balances, msg = None, f'{exchange.name} balance query failed: {e!s}'
+                    cause = cause_of(e, FailureCause.BAD_DATA)
+                location_results.append((exchange, balances, msg, cause))
+            return location_results
+
+        # Query distinct exchange providers concurrently since each talks to its own remote API,
+        # while keeping multiple connections of the same provider sequential to avoid tripping
+        # shared per-exchange/IP rate limits.
+        location_groups = list(exchanges_by_location.values())
+        if len(location_groups) == 0:
+            grouped_results: list[list[tuple[ExchangeInterface, dict[AssetWithOracles, Balance] | None, str, FailureCause | None]]] = []  # noqa: E501
+        elif len(location_groups) == 1:
+            grouped_results = [_query_location_exchanges(location_groups[0])]
+        else:
+            tasks = [
+                spawn(_query_location_exchanges, group)
+                for group in location_groups
+            ]
+            wait(tasks)
+            grouped_results = [result_of(task) for task in tasks]
+
         per_account: dict[str, dict[str, dict[AssetWithOracles, Balance]]] = {}
         totals: dict[str, dict[AssetWithOracles, Balance]] = {}
         failed_accounts: dict[str, dict[str, dict[str, str]]] = {}
         failure_causes: set[FailureCause] = set()
         errors: list[str] = []
-        for exchange in exchanges:
-            try:
-                balances, msg, cause = exchange.query_balances(ignore_cache=ignore_cache)
-            except (RemoteError, KeyError, DeserializationError) as e:
-                balances, msg = None, f'{exchange.name} balance query failed: {e!s}'
-                cause = cause_of(e, FailureCause.BAD_DATA)
+        for location_results in grouped_results:
+            for exchange, balances, msg, cause in location_results:
+                location_str = str(exchange.data_location)
+                if balances is None:
+                    failure_causes.add(cause := cause or FailureCause.INTERNAL)
+                    failed_accounts.setdefault(location_str, {})[exchange.connection_identifier] = {  # noqa: E501
+                        'message': msg,
+                        'cause': cause,
+                    }
+                    errors.append(msg)
+                    continue
 
-            location_str = str(exchange.data_location)
-            if balances is None:
-                failure_causes.add(cause := cause or FailureCause.INTERNAL)
-                failed_accounts.setdefault(location_str, {})[exchange.connection_identifier] = {
-                    'message': msg,
-                    'cause': cause,
-                }
-                errors.append(msg)
-                continue
-
-            per_account.setdefault(location_str, {})[exchange.connection_identifier] = balances
-            totals[location_str] = combine_dicts(totals.get(location_str, {}), balances)
+                per_account.setdefault(location_str, {})[exchange.connection_identifier] = balances
+                totals[location_str] = combine_dicts(totals.get(location_str, {}), balances)
 
         if len(failure_causes) == 0 and len(per_account) == 0:
             return FailResult(
