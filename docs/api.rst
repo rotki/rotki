@@ -14922,6 +14922,7 @@ PnL report summary of history events
               }],
               "rules_attribution_complete": true,
               "unruled_events_count": 0,
+              "unruled_events": [],
               "health": {
                   "stale": false,
                   "unprocessed_from_ts": null,
@@ -14945,8 +14946,9 @@ PnL report summary of history events
    :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
    :resjson object settings: The current value of each setting that the cost basis depends on. ``taxfree_after_period`` is in seconds, or null if disabled.
    :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
-   :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules`` and ``unruled_events_count`` only cover the events before it.
+   :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules``, ``unruled_events`` and ``unruled_events_count`` only cover the events before it.
    :resjson int unruled_events_count: The number of matching events that affect lots and have no accounting rule.
+   :resjson list unruled_events: The distinct history events behind ``unruled_events_count``, newest first. Each has an ``event_identifier``, ``timestamp`` in milliseconds, ``location``, original ``asset``, ``amount`` as a decimal string, ``event_type``, ``event_subtype`` and nullable ``counterparty``. These events affect lots without realizing PnL. A rule for a type and subtype without a counterparty also applies to other counterparties without more specific rules, including events outside the report.
    :resjson object health: ``stale`` is true if any of the cost basis is waiting to be processed, even if that is outside the requested period. ``unprocessed_from_ts`` is the timestamp in milliseconds from which it has to be processed, or null if it is up to date. ``open_data_issues`` counts the open data issues that affect the report, in total and by kind.
    :resjson object export_counts: The number of rows, without the header, that each file of the export endpoint would have for the same filter.
 
@@ -15890,7 +15892,7 @@ Managing custom accounting rules
   Doing a PUT request on this endpoint will allow to create a new accounting rule.
 
   .. note::
-     If ``event_ids`` id provided, those event IDs are first removed from any existing rules. They are then either added to an existing event-specific rule with matching settings or a new event-specific rule is created.
+     When you provide ``event_ids``, rotki first removes those events from any existing rules. It reuses an event-specific rule only if the type, subtype, counterparty, rule properties and linked settings match. Otherwise, it creates a new rule.
 
   **Example Request**
 
@@ -16869,6 +16871,12 @@ Data Issues
     Lists issues from the data issues inbox. By default only non-terminal states are returned
     (``open``, ``auto_remediating`` and ``unresolved``).
 
+    With ``pnl_report_scope=true`` and ``kind=missing_price``, the issues linked to the most
+    PnL events come first, before pagination. Ties and all other queries use the latest
+    ``ts_start`` first, then descending issue ID. The links describe the current calculation.
+    Correcting a price can change which lots a disposal uses. An unknown impact can still
+    be material.
+
     **Example Request**:
 
     .. sourcecode:: http
@@ -16936,6 +16944,9 @@ Data Issues
     :resjson int entries.ts_start: Start of the issue time range as a Unix timestamp in milliseconds.
     :resjson int entries.ts_end: End of the issue time range as a Unix timestamp in milliseconds.
     :resjson list entries.suggested_actions: Ordered list of machine-readable remediation hints (``action``, ``params``, ``endpoint``, ``requires_input``). Empty for ``resolved`` and ``dismissed`` issues.
+    :resjson string entries.price_asset: Only for missing prices where the requested price belongs to a different asset from the balance bucket. Use this identifier for manual prices when present. A migrated token can still need its original price, and ETH2 uses the ETH price.
+    :resjson int num_unpriced_events: Only for PnL report scope. Number of distinct events excluded from that period's realized PnL because their value is unknown. Inbox filters and pagination do not change this count.
+    :resjson object entries.missing_price_impact: Only for scoped missing prices with a known link to a PnL event. ``direct`` is true if the issue's own event was excluded. ``affected_events_count`` counts distinct events in the period, including that direct event and any dependent events linked through lot basis or pricing inputs. ``affected_event_ids`` contains up to 100 of their history event IDs, direct event first. One issue can affect several events and an event can depend on multiple prices. A missing field means no exact link is known.
     :resjson int entries_found: Total matching entries before pagination.
     :resjson int entries_limit: The number of entries the user is allowed to query. Always ``-1`` because this endpoint is unlimited.
     :statuscode 200: Query was successful.
@@ -16945,7 +16956,7 @@ Data Issues
   .. http:get:: /api/(version)/data_issues/(issue_id)
 
     Returns a single data issue with parsed ``payload``, expanded ``auto_remediation_attempts``,
-    and computed ``suggested_actions``.
+    and computed ``suggested_actions``. For missing prices, ``price_asset`` identifies the asset to price when it differs from ``asset``.
 
     **Example Request**:
 
@@ -17317,7 +17328,7 @@ All of them require the accounting update feature and return 404 when it is disa
           "status": "blocked",
           "feature_enabled": true,
           "settings": {"treat_eth2_as_eth": false, "auto_create_profit_events": true, "bridge_match_time_range_s": 14400, "bridge_match_amount_tolerance": "0.01", "reconciliation_tolerance": "0.000001"},
-          "processing": {"last_processing_ts_s": 1710000100, "stale_from_ts_ms": null, "revision": "1710000100:0", "observed_at_ts_s": 1710000200, "has_unprocessed_events": false, "last_remediation_ts_s": null, "last_current_balance_detection_ts_s": null},
+          "processing": {"last_processing_ts_s": 1710000100, "stale_from_ts_ms": null, "revision": "1710000100:0", "observed_at_ts_s": 1710000200, "has_unprocessed_events": false, "cost_basis_pending": true, "last_remediation_ts_s": null, "last_current_balance_detection_ts_s": null},
           "comparison_coverage": {"buckets_total": 3, "counts": {"blocked": 1, "not_compared": 0, "pending": 2, "reconciled": 0, "mismatch": 0}, "mismatch_breakdown": {"with_history": 0, "observed_only": 0, "observed_only_with_asset_signals": 0}, "reason_counts": {"pending": {"never_compared": 2}}},
           "stops": {"count": 1, "truncated": false, "entries": [{
             "bucket": {"location": "ethereum", "location_label": "0x443E1f9b1c866E54e914822B7d3d7165EdB6e9Ea", "protocol": null, "asset": "ETH"},
@@ -17334,6 +17345,10 @@ All of them require the accounting update feature and return 404 when it is disa
         },
         "message": ""
       }
+
+    ``processing.cost_basis_pending`` indicates whether cost basis still needs processing.
+    It remains visible when balances are current but the overall status reports a blocked
+    or mismatched balance.
 
     ``capabilities.archive_nodes_by_chain`` counts the active RPC nodes of each chain by their
     saved archive probe (``unknown`` when not probed yet). Rebasing token reconciliation and the

@@ -17,6 +17,7 @@ from rotkehlchen.tests.utils.api import (
     api_url_for,
     assert_error_response,
     assert_proper_sync_response_with_result,
+    assert_simple_ok_response,
 )
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
@@ -109,6 +110,7 @@ def test_pnl_report_summary_endpoint_full_and_filtered(
     }
     assert set(full['settings'].keys()) == set(COST_BASIS_SETTINGS)
     assert full['unruled_events_count'] == 0
+    assert full['unruled_events'] == []
     assert full['health'] == {
         'stale': False,
         'unprocessed_from_ts': None,
@@ -156,6 +158,72 @@ def test_pnl_report_summary_endpoint_full_and_filtered(
         'total': 1,
         'by_kind': {IssueKind.REBASING_TOKEN.value: 1},
     }
+
+
+def test_pnl_report_unruled_events(rotkehlchen_api_server: APIServer) -> None:
+    """Adding a rule from a filtered report only resolves matching events after processing."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    prices = {(A_ETH, JAN_10_2024): 10, (A_ETH, FEB_20_2025): 100}
+    _, first, second, unrelated = run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(
+                timestamp=ts,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.AIRDROP,
+                counterparty=counterparty,
+                amount=amount,
+            ) for ts, counterparty, amount in (
+                (JAN_10_2024, 'uniswap-v3', '4'),
+                (FEB_20_2025, 'uniswap-v3', '2'),
+                (FEB_20_2025, 'uniswap-v3', '0.5'),
+                (FEB_20_2025, None, '1'),
+            )
+        ],
+        price_map=prices,
+    )
+    period = {'from_timestamp': FEB_20_2025, 'to_timestamp': FEB_20_2025}
+    before = _query_summary(rotkehlchen_api_server, **period)
+    assert before['totals']['num_events'] == 0
+    assert before['unruled_events_count'] == 3
+    assert before['unruled_events'] == [{
+        'event_identifier': event_id,
+        'event_type': 'receive',
+        'event_subtype': 'airdrop',
+        'counterparty': counterparty,
+        'asset': A_ETH.identifier,
+        'amount': amount,
+        'timestamp': FEB_20_2025 * 1000,
+        'location': LOCATION_ETHEREUM,
+    } for event_id, counterparty, amount in (
+        (unrelated, None, '1'),
+        (second, 'uniswap-v3', '0.5'),
+        (first, 'uniswap-v3', '2'),
+    )]
+
+    event = before['unruled_events'][1]
+    assert_simple_ok_response(requests.put(
+        api_url_for(rotkehlchen_api_server, 'accountingrulesresource'),
+        json={
+            'event_type': event['event_type'],
+            'event_subtype': event['event_subtype'],
+            'counterparty': event['counterparty'],
+            'taxable': {'value': True},
+            'count_entire_amount_spend': {'value': False},
+            'count_cost_basis_pnl': {'value': False},
+        },
+    ))
+    pending = _query_summary(rotkehlchen_api_server, **period)
+    assert pending['rules_attribution_complete'] is False
+    assert pending['unruled_events'] == []
+
+    run_cost_basis(database=database, price_map=prices)
+    after = _query_summary(rotkehlchen_api_server, **period)
+    assert after['rules_attribution_complete'] is True
+    assert after['unruled_events'] == [before['unruled_events'][0]]
+    assert after['unruled_events_count'] == 1
+    assert after['applied_rules'][0]['matched_events'] == 2
+    assert after['totals']['total_pnl'] == '250'
 
 
 def test_pnl_report_summary_filter_schema_wiring(rotkehlchen_api_server: APIServer) -> None:

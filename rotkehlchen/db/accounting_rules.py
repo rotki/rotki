@@ -1,4 +1,5 @@
 import contextlib
+import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
@@ -197,10 +198,11 @@ class DBAccountingRules:
                 [(event_id,) for event_id in event_ids],
             )
 
-            # Check if there's already an event-specific rule
-            # with identical settings (type/subtype/counterparty/rule properties)
-            if (existing_rule := write_cursor.execute(
-                'SELECT identifier FROM accounting_rules '
+            # Linked properties take their value from settings, even if the stored flags agree.
+            for rule_id, stored_links in write_cursor.execute(
+                'SELECT identifier, (SELECT json_group_object(property_name, setting_name) '
+                'FROM linked_rules_properties WHERE accounting_rule=accounting_rules.identifier) '
+                'FROM accounting_rules '
                 'WHERE type=? AND subtype=? AND counterparty=? AND is_event_specific=1 '
                 'AND taxable=? AND count_entire_amount_spend=? AND count_cost_basis_pnl=? '
                 'AND accounting_treatment IS ?',
@@ -210,12 +212,15 @@ class DBAccountingRules:
                     counterparty if counterparty is not None else NO_ACCOUNTING_COUNTERPARTY,
                     *rule.serialize_for_db(),
                 ),
-            ).fetchone()) is not None:  # add event IDs to the existing event-specific rule
+            ):
+                if json.loads(stored_links) != links:
+                    continue
+
                 write_cursor.executemany(
                     'INSERT INTO accounting_rule_events(rule_id, event_id) VALUES (?, ?)',
-                    ((existing_rule[0], event_id) for event_id in event_ids),
+                    ((rule_id, event_id) for event_id in event_ids),
                 )
-                return existing_rule[0]
+                return rule_id
 
         verb = 'INSERT OR REPLACE' if force_update else 'INSERT'
         try:

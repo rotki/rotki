@@ -23,6 +23,7 @@ from rotkehlchen.chain.bitcoin.validation import is_valid_btc_address
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
+from rotkehlchen.constants.assets import A_ETH, A_ETH2
 from rotkehlchen.db.cache import (
     IGNORED_CUSTOMIZED_EVENT_DUPLICATE_PREFIX,
     DBCacheDynamic,
@@ -646,6 +647,8 @@ class DBHistoryEvents:
             assets = [from_asset.identifier]
             if to_asset != from_asset and not to_asset.is_fiat():
                 assets.append(to_asset.identifier)
+            if A_ETH.identifier in assets:  # PriceHistorian also uses ETH prices for ETH2 events.
+                assets.append(A_ETH2.identifier)
             placeholders = ','.join('?' * len(assets))
             row = write_cursor.execute(
                 f'SELECT MIN(timestamp) FROM history_events '

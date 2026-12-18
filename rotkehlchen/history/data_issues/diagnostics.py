@@ -403,6 +403,7 @@ def get_accounting_health(
         },
         'processing': processing_state | {
             'active': processing_active,
+            'cost_basis_pending': cost_basis_pending,
             'cost_basis_stalled_reason': stalled_reason,
             'has_unprocessed_events': report.processing,
             'last_remediation_ts_s': last_remediation,

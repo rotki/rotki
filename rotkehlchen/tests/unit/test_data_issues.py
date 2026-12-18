@@ -5,7 +5,10 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.constants.assets import A_DAI, A_GLM
+from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import InputError, NotFoundError
+from rotkehlchen.history.data_issues.actions import build_suggested_actions
 from rotkehlchen.history.data_issues.constants import (
     ALLOWED_STATE_TRANSITIONS,
     IssueKind,
@@ -18,10 +21,12 @@ from rotkehlchen.history.data_issues.manager import (
     _validate_state_transition,
 )
 from rotkehlchen.history.data_issues.types import DataIssueFilters, DataIssuePayload
+from rotkehlchen.history.events.structures.types import HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
-from rotkehlchen.types import TimestampMS
+from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
+from rotkehlchen.types import Timestamp, TimestampMS
 
 pytestmark = pytest.mark.accounting_update
 
@@ -432,6 +437,77 @@ def test_event_scoped_issue_uniqueness_uses_event_identifier(database: DBHandler
     assert len(manager.list_issues()) == 2
 
 
+@pytest.mark.parametrize(('same_group', 'same_time'), [(True, False), (False, True), (True, True)])
+def test_missing_price_ignores_reused_history_id(
+        database: DBHandler,
+        same_group: bool,
+        same_time: bool,
+) -> None:
+    """Re-decoding can reuse a history ID for a different leg in the very same transaction."""
+    event = make_evm_event(
+        Timestamp(200),
+        HistoryEventType.RECEIVE,
+        asset=A_DAI if same_group and same_time else Asset(
+            'eip155:1/erc20:0xa74476443119A942dE498590Fe1f2454d7D4aC0d',  # GNT became GLM
+        ),
+    )
+    with database.user_write() as cursor:
+        event_id = DBHistoryEvents(database).add_history_event(write_cursor=cursor, event=event)
+    assert event_id is not None
+    old_group = event.group_identifier if same_group else 'original-group'
+    old_timestamp = event.timestamp if same_time else event.timestamp - 1
+    manager = DataIssuesManager(database)
+    issue = manager.get_issue(manager.write_issue(
+        kind=IssueKind.MISSING_PRICE,
+        location=event.location,
+        location_label=event.location_label,
+        protocol=None,
+        asset=A_GLM.identifier,
+        payload={
+            'event_identifier': event_id,
+            'group_identifier': old_group,
+            'to_asset': 'USD',
+            'amount': '1',
+            'direction': 'receive',
+        },
+        ts_start=old_timestamp,
+        ts_end=old_timestamp,
+    ))
+    assert issue.price_asset is None
+    assert issue.group_identifier == old_group
+    assert build_suggested_actions(issue)[0]['params']['from_asset'] == A_GLM.identifier
+
+
+def test_missing_price_null_payload_group_keeps_price_asset(database: DBHandler) -> None:
+    """An explicit null group_identifier in payload must not mask a valid migrated price_asset."""
+    gnt = Asset('eip155:1/erc20:0xa74476443119A942dE498590Fe1f2454d7D4aC0d')
+    event = make_evm_event(Timestamp(1_736_899_200), HistoryEventType.RECEIVE, asset=gnt)
+    with database.user_write() as cursor:
+        event_id = DBHistoryEvents(database).add_history_event(write_cursor=cursor, event=event)
+    assert event_id is not None
+    manager = DataIssuesManager(database)
+    payload: dict[str, object] = {
+        'event_identifier': event_id,
+        'group_identifier': None,
+        'to_asset': 'USD',
+        'amount': '1',
+        'direction': 'receive',
+    }
+    issue = manager.get_issue(manager.write_issue(
+        kind=IssueKind.MISSING_PRICE,
+        location=event.location,
+        location_label=event.location_label,
+        protocol=None,
+        asset=A_GLM.identifier,
+        payload=payload,  # type: ignore[arg-type]  # simulates legacy/malformed null JSON value
+        ts_start=event.timestamp,
+        ts_end=event.timestamp,
+    ))
+    assert issue.price_asset == gnt.identifier
+    assert issue.group_identifier == event.group_identifier
+    assert build_suggested_actions(issue)[0]['params']['from_asset'] == gnt.identifier
+
+
 def test_write_issue_dismissed_not_reopened(database: DBHandler) -> None:
     manager = DataIssuesManager(database)
     issue_id = _write_negative_balance_issue(manager)
@@ -704,7 +780,6 @@ def test_add_to_ignored_assets_deletes_data_issues(database: DBHandler) -> None:
 def test_reopen_manual_filter_disposition_and_from_ts_scoping(database: DBHandler) -> None:
     from rotkehlchen.db.cache import DBCacheStatic
     from rotkehlchen.db.filtering import DataIssuesFilterQuery
-    from rotkehlchen.history.data_issues.actions import build_suggested_actions
     from rotkehlchen.history.data_issues.diagnostics import (
         explain_data_issue,
         serialize_issue,
