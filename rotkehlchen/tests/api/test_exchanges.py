@@ -1,7 +1,7 @@
 import os
 import random
 from http import HTTPStatus
-from threading import Event
+from threading import Barrier, Event
 from typing import TYPE_CHECKING, Any, Final, cast
 from unittest.mock import _patch, patch
 
@@ -704,6 +704,69 @@ def test_exchange_query_balances(rotkehlchen_api_server_with_exchanges: APIServe
     assert_binance_balances_result(result['totals']['binance'])
     assert_poloniex_balances_result(result['per_account']['poloniex'][poloniex.connection_identifier])
     assert_poloniex_balances_result(result['totals']['poloniex'])
+
+
+@pytest.mark.parametrize('number_of_eth_accounts', [0])
+@pytest.mark.parametrize('added_exchanges', [(LOCATION_BINANCE, LOCATION_POLONIEX)])
+def test_exchange_query_balances_parallel_across_locations_serial_within_location(
+        rotkehlchen_api_server_with_exchanges: APIServer,
+) -> None:
+    """Distinct exchange providers are queried concurrently while connections on the same
+    provider run sequentially so shared exchange/IP rate limits are not tripped."""
+    rotki = rotkehlchen_api_server_with_exchanges.rest_api.rotkehlchen
+    binance = try_get_first_exchange(rotki.exchange_manager, LOCATION_BINANCE, Binance)
+    poloniex = try_get_first_exchange(rotki.exchange_manager, LOCATION_POLONIEX, Poloniex)
+    assert binance is not None and poloniex is not None
+    coinbase_main, coinbase_trading = _connect_coinbase_accounts(rotki, 2)
+
+    cross_location_barrier = Barrier(3, timeout=5)
+    coinbase_in_flight = False
+    coinbase_overlapped = False
+    coinbase_order: list[str] = []
+
+    def make_cross_location_query(asset, amount):
+        def _query(ignore_cache: bool = False) -> ExchangeQueryBalances:  # pylint: disable=unused-argument
+            cross_location_barrier.wait()
+            return ExchangeQueryBalances(
+                {asset.resolve_to_asset_with_oracles(): Balance(amount=amount, value=amount)},
+                '',
+            )
+        return _query
+
+    def make_coinbase_query(label: str, wait_barrier: bool):
+        def _query(ignore_cache: bool = False) -> ExchangeQueryBalances:  # pylint: disable=unused-argument
+            nonlocal coinbase_in_flight, coinbase_overlapped
+            if coinbase_in_flight:
+                coinbase_overlapped = True
+            coinbase_in_flight = True
+            coinbase_order.append(label)
+            try:
+                if wait_barrier:
+                    cross_location_barrier.wait()
+            finally:
+                coinbase_in_flight = False
+            return ExchangeQueryBalances(
+                {A_USDT.resolve_to_asset_with_oracles(): Balance(amount=ONE, value=ONE)},
+                '',
+            )
+        return _query
+
+    with (
+        patch.object(binance, 'query_balances', side_effect=make_cross_location_query(A_BTC, ONE)),
+        patch.object(poloniex, 'query_balances', side_effect=make_cross_location_query(A_ETH, ONE)),  # noqa: E501
+        patch.object(coinbase_main, 'query_balances', side_effect=make_coinbase_query('main', True)),  # noqa: E501
+        patch.object(coinbase_trading, 'query_balances', side_effect=make_coinbase_query('trading', False)),  # noqa: E501
+    ):
+        response = requests.get(api_url_for(
+            rotkehlchen_api_server_with_exchanges,
+            'exchangebalancesresource',
+        ))
+
+    result = assert_proper_sync_response_with_result(response)
+    assert set(result['totals']) == {'binance', 'poloniex', 'coinbase'}
+    assert result['totals']['coinbase'][A_USDT.identifier] == {'amount': '2', 'value': '2'}
+    assert coinbase_overlapped is False
+    assert coinbase_order == ['main', 'trading']
 
 
 def _connect_coinbase_accounts(rotki: Rotkehlchen, count: int) -> list[Coinbase]:
