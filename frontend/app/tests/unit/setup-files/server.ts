@@ -1,3 +1,4 @@
+import { http, HttpResponse } from 'msw';
 import { setupServer } from 'msw/node';
 import { allEvmChainsHandlers } from './handlers/all-evm-chains';
 import { assetsHandlers } from './handlers/assets';
@@ -16,7 +17,25 @@ import { stakingHandlers } from './handlers/staking';
 import { supportedChainsHandlers } from './handlers/supported-chains';
 import { taskSchedulerHandlers } from './handlers/task-scheduler';
 
+/**
+ * Answers every CORS preflight.
+ *
+ * @remarks
+ * happy-dom sends a preflight before a cross-origin request with a body or custom headers, and msw 3
+ * no longer answers it on its own. It has to match every origin, not only the backend: a preflight
+ * for colibri or raw.githubusercontent.com that nothing answers goes to the real network.
+ */
+const preflightHandler = http.options('*', () => new HttpResponse(null, {
+  headers: {
+    'access-control-allow-headers': '*',
+    'access-control-allow-methods': '*',
+    'access-control-allow-origin': '*',
+  },
+  status: 204,
+}));
+
 const server = setupServer(
+  preflightHandler,
   ...historyEventsHandlers,
   ...nftsHandlers,
   ...binanceSavingsHandlers,

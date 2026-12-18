@@ -1,0 +1,38 @@
+diff --git a/lib/fetch/utilities/FetchBodyUtility.js b/lib/fetch/utilities/FetchBodyUtility.js
+index 94636f74f4015695589018bd5f1a42f1e1549f91..60347262eabf933c59d06dee5c5e472c3eb35515 100644
+--- a/lib/fetch/utilities/FetchBodyUtility.js
++++ b/lib/fetch/utilities/FetchBodyUtility.js
+@@ -197,17 +197,30 @@ export default class FetchBodyUtility {
+      * @returns ReadableStream
+      */
+     static nodeToWebStream(nodeStream) {
++        // The web stream can be cancelled before the Node.js stream has ended (capricorn86/happy-dom#2459).
++        let isDone = false;
+         const readableStream = new ReadableStream({
+             start(controller) {
+                 nodeStream.on('data', (chunk) => {
+-                    controller.enqueue(chunk);
++                    if (!isDone) {
++                        controller.enqueue(chunk);
++                    }
+                 });
+                 nodeStream.on('end', () => {
+-                    controller.close();
++                    if (!isDone) {
++                        isDone = true;
++                        controller.close();
++                    }
+                 });
+                 nodeStream.on('error', (err) => {
+-                    controller.error(err);
++                    if (!isDone) {
++                        isDone = true;
++                        controller.error(err);
++                    }
+                 });
++            },
++            cancel() {
++                isDone = true;
+             }
+         });
+         readableStream[PropertySymbol.nodeStream] = nodeStream;

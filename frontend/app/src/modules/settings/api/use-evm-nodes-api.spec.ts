@@ -37,7 +37,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       ];
 
       server.use(
-        http.get(`${backendUrl}/api/1/blockchains/ETH/nodes`, () =>
+        http.get(`${backendUrl}/api/1/blockchains/eth/nodes`, () =>
           HttpResponse.json({
             result: mockNodes,
             message: '',
@@ -66,7 +66,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       ];
 
       server.use(
-        http.get(`${backendUrl}/api/1/blockchains/OPTIMISM/nodes`, () =>
+        http.get(`${backendUrl}/api/1/blockchains/optimism/nodes`, () =>
           HttpResponse.json({
             result: mockNodes,
             message: '',
@@ -86,7 +86,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       let requestBody: DefaultBodyType = null;
 
       server.use(
-        http.put(`${backendUrl}/api/1/blockchains/ETH/nodes`, async ({ request }) => {
+        http.put(`${backendUrl}/api/1/blockchains/eth/nodes`, async ({ request }) => {
           requestBody = await request.json();
           return HttpResponse.json({
             result: true,
@@ -122,7 +122,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       let requestBody: DefaultBodyType = null;
 
       server.use(
-        http.put(`${backendUrl}/api/1/blockchains/ETH/nodes`, async ({ request }) => {
+        http.put(`${backendUrl}/api/1/blockchains/eth/nodes`, async ({ request }) => {
           requestBody = await request.json();
           return HttpResponse.json({
             result: true,
@@ -164,7 +164,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       let requestBody: DefaultBodyType = null;
 
       server.use(
-        http.patch(`${backendUrl}/api/1/blockchains/ETH/nodes`, async ({ request }) => {
+        http.patch(`${backendUrl}/api/1/blockchains/eth/nodes`, async ({ request }) => {
           requestBody = await request.json();
           return HttpResponse.json({
             result: true,
@@ -202,7 +202,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       let requestBody: DefaultBodyType = null;
 
       server.use(
-        http.patch(`${backendUrl}/api/1/blockchains/ETH/nodes`, async ({ request }) => {
+        http.patch(`${backendUrl}/api/1/blockchains/eth/nodes`, async ({ request }) => {
           requestBody = await request.json();
           return HttpResponse.json({
             result: true,
@@ -246,7 +246,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       let requestBody: DefaultBodyType = null;
 
       server.use(
-        http.delete(`${backendUrl}/api/1/blockchains/ETH/nodes`, async ({ request }) => {
+        http.delete(`${backendUrl}/api/1/blockchains/eth/nodes`, async ({ request }) => {
           requestBody = await request.json();
           return HttpResponse.json({
             result: true,
@@ -270,7 +270,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       let requestBody: DefaultBodyType = null;
 
       server.use(
-        http.post(`${backendUrl}/api/1/blockchains/ETH/nodes`, async ({ request }) => {
+        http.post(`${backendUrl}/api/1/blockchains/eth/nodes`, async ({ request }) => {
           requestBody = await request.json();
           return HttpResponse.json({
             result: { errors: [] },
@@ -292,7 +292,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
       let requestBody: DefaultBodyType = null;
 
       server.use(
-        http.post(`${backendUrl}/api/1/blockchains/ETH/nodes`, async ({ request }) => {
+        http.post(`${backendUrl}/api/1/blockchains/eth/nodes`, async ({ request }) => {
           requestBody = await request.json();
           return HttpResponse.json({
             result: { errors: [] },
@@ -310,7 +310,7 @@ describe('composables/api/settings/evm-nodes-api', () => {
 
     it('should return the nodes the backend could not connect', async () => {
       server.use(
-        http.post(`${backendUrl}/api/1/blockchains/ETH/nodes`, () =>
+        http.post(`${backendUrl}/api/1/blockchains/eth/nodes`, () =>
           HttpResponse.json({
             result: { errors: [{ name: 'my node', error: 'Failed to connect' }] },
             message: '',
