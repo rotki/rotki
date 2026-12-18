@@ -36,7 +36,11 @@ const ITEMS: AccountChainState[] = [
 ];
 
 describe('accountChainsOverflow', () => {
-  function createWrapper(items: AccountChainState[] = ITEMS, skipAddress?: string): VueWrapper {
+  function createWrapper(
+    items: AccountChainState[] = ITEMS,
+    skipAddress?: string,
+    onUpdateOpen?: (open: boolean) => void,
+  ): VueWrapper {
     return mount(AccountChainsOverflow, {
       attachTo: document.body,
       global: {
@@ -49,7 +53,7 @@ describe('accountChainsOverflow', () => {
           ChainIcon,
         },
       },
-      props: { items, skipAddress },
+      props: { items, skipAddress, 'onUpdate:open': onUpdateOpen },
     });
   }
 
@@ -57,8 +61,8 @@ describe('accountChainsOverflow', () => {
     return document.body.querySelector<HTMLElement>(`[data-testid="account-chains-more-item"][data-chain="${chain}"]`);
   }
 
-  async function opened(skipAddress?: string): Promise<VueWrapper> {
-    const wrapper = createWrapper(ITEMS, skipAddress);
+  async function opened(skipAddress?: string, onUpdateOpen?: (open: boolean) => void): Promise<VueWrapper> {
+    const wrapper = createWrapper(ITEMS, skipAddress, onUpdateOpen);
     await wrapper.find('[data-testid="account-chains-more"]').trigger('click');
     await vi.waitFor(() => expect(menuItem('optimism')).not.toBeNull());
     return wrapper;
@@ -144,10 +148,11 @@ describe('accountChainsOverflow', () => {
   });
 
   it('should report its menu closed when it goes away while open', async () => {
-    const wrapper = await opened();
+    const onUpdateOpen = vi.fn();
+    const wrapper = await opened(undefined, onUpdateOpen);
 
     wrapper.unmount();
 
-    expect(wrapper.emitted('update:open')?.at(-1)).toStrictEqual([false]);
+    expect(onUpdateOpen).toHaveBeenLastCalledWith(false);
   });
 });

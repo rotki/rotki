@@ -47,8 +47,7 @@ function mountCell(
     global: {
       plugins: [createPinia()],
       stubs: {
-        'RouterLink': RouterLinkStub,
-        'i18n-t': { template: '<span class="i18n-t"><slot name="date" /><slot /></span>' },
+        RouterLink: RouterLinkStub,
       },
     },
     props: { bucket: value, ...props },

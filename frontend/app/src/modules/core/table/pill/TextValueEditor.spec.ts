@@ -25,11 +25,15 @@ const txField: FieldDef = {
   multiple: true,
 };
 
-function createWrapper(field: FieldDef, filter: ActiveFilter): VueWrapper<InstanceType<typeof TextValueEditor>> {
+function createWrapper(
+  field: FieldDef,
+  filter: ActiveFilter,
+  onUpdate?: (filter: ActiveFilter) => void,
+): VueWrapper<InstanceType<typeof TextValueEditor>> {
   return mount(TextValueEditor, {
     // The address preview scrambles through the settings repo.
     global: { plugins: [createCustomPinia()] },
-    props: { field, filter },
+    props: { field, filter, onUpdate },
   });
 }
 
@@ -88,28 +92,30 @@ describe('textValueEditor', () => {
   });
 
   it('should commit a pending single value when the editor closes', async () => {
-    const wrapper = createWrapper(notesField, { fieldKey: 'notesSubstring', op: 'is', values: [] });
+    const onUpdate = vi.fn();
+    const wrapper = createWrapper(notesField, { fieldKey: 'notesSubstring', op: 'is', values: [] }, onUpdate);
 
     await wrapper.find('[data-testid=text-input] input').setValue('pillfilter zeta');
-    expect(wrapper.emitted('update')).toBeUndefined();
+    expect(onUpdate).not.toHaveBeenCalled();
 
     wrapper.unmount();
 
-    expect(wrapper.emitted('update')?.[0]).toEqual([
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith(
       { fieldKey: 'notesSubstring', op: 'is', values: ['pillfilter zeta'] },
-    ]);
+    );
   });
 
   it('should not re-commit on close when nothing changed', async () => {
+    const onUpdate = vi.fn();
     const wrapper = createWrapper(notesField, {
       fieldKey: 'notesSubstring',
       op: 'is',
       values: ['pillfilter zeta'],
-    });
+    }, onUpdate);
 
     wrapper.unmount();
 
-    expect(wrapper.emitted('update')).toBeUndefined();
+    expect(onUpdate).not.toHaveBeenCalled();
   });
 
   it('should not commit a value its field rejects', async () => {
