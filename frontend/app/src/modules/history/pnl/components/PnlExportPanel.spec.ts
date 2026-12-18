@@ -183,6 +183,8 @@ describe('pnlExportPanel', () => {
 
     expect(wrapper.get('[data-testid="pnl-export-error"]').text()).toContain('Cost basis is stale');
     expect(wrapper.emitted('close')).toBeUndefined();
+    // Outside the scrolling list, so a scrolled list cannot hide it.
+    expect(wrapper.find('[data-testid="pnl-export-body"] [data-testid="pnl-export-error"]').exists()).toBe(false);
 
     downloadPnlReport.mockResolvedValueOnce({ message: '', success: false });
     await wrapper.get('[data-testid="pnl-export-submit"]').trigger('click');

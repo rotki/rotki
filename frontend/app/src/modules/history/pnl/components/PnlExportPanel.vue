@@ -74,7 +74,7 @@ const maxHeight = computed<string | undefined>(() => {
 });
 
 const selectedSet = ref<Set<PnlExportFile>>(new Set(DEFAULT_PNL_EXPORT_FILES));
-/** Why the last export failed, shown above the files it was about. */
+/** Why the last export failed, shown beside the actions so it stays in view wherever the list is scrolled. */
 const failure = shallowRef<string>();
 
 const selectedFiles = computed<PnlExportFile[]>(() =>
@@ -191,13 +191,6 @@ onBeforeUnmount(() => set(isExporting, false));
         {{ t('history.pnl.export.subtitle') }}
       </p>
 
-      <FailureStrip
-        v-if="failure"
-        :title="t('history.pnl.export.error_title')"
-        :failure="failure"
-        data-testid="pnl-export-error"
-      />
-
       <div
         class="flex flex-col divide-y divide-rui-divider rounded-rui-card border border-rui-divider"
         data-testid="pnl-export-file-list"
@@ -263,6 +256,14 @@ onBeforeUnmount(() => set(isExporting, false));
         </span>
       </div>
     </div>
+
+    <FailureStrip
+      v-if="failure"
+      :title="t('history.pnl.export.error_title')"
+      :failure="failure"
+      class="shrink-0"
+      data-testid="pnl-export-error"
+    />
 
     <p
       v-if="blockedReason"
