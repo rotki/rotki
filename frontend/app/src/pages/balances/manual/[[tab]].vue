@@ -24,8 +24,8 @@ definePage({
   props: true,
 });
 
-const { tab } = defineProps<{
-  tab: string;
+const { tab = '' } = defineProps<{
+  tab?: string;
 }>();
 
 const { t } = useI18n({ useScope: 'global' });

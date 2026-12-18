@@ -155,7 +155,7 @@ catalog:
   vue-component-type-helpers: 3.3.13
   vue-echarts: 8.3.2
   vue-i18n: 11.4.28
-  vue-router: 5.4.0
+  vue-router: 5.7.0
   vue-tsc: 3.3.13
   ws: 8.23.2
   zod: 4.6.7
