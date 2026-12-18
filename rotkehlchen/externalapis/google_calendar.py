@@ -302,7 +302,7 @@ def _match_legacy_events(
         existing_events: dict[str, dict[str, Any]],
         candidates: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Reserve unique exact matches before pairing any remaining one-to-one matches.
+    """Reserve exact matches before pairing any remaining one-to-one matches.
 
     Within a title and start time, only the description (including wallet details)
     varies among local payloads. Index by it to avoid scanning every pair.
@@ -336,9 +336,11 @@ def _match_legacy_events(
                 exact.setdefault(ids[0], []).append(event_id)
 
         for sync_id, event_ids in exact.items():
-            if len(event_ids) == 1:
-                matches[sync_id] = group.pop(event_ids[0])
-                remaining.remove(sync_id)
+            matches[sync_id] = group[min(event_ids)]
+            remaining.remove(sync_id)
+            # Keep the other copies out of the fallback for a different wallet.
+            for event_id in event_ids:
+                del group[event_id]
 
         if len(remaining) == len(group) == 1:
             matches[remaining.pop()] = next(iter(group.values()))
