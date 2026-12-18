@@ -26,6 +26,7 @@ GENESIS_HASH: Final = deserialize_evm_tx_hash(ZERO_32_BYTES_HEX)  # hash for tra
 EVM_ADDRESS_REGEX: Final = re.compile(r'\b0x[a-fA-F0-9]{40}\b')
 LAST_SPAM_TXS_CACHE: Final = 'SPAM_TXS'
 LAST_SPAM_NFT_TXS_CACHE: Final = 'SPAM_NFT_TXS'
+LAST_SPAM_ERC1155_TXS_CACHE: Final = 'SPAM_ERC1155_TXS'
 
 # Fake receipt with values taken from ethereum mainnet, to emulate a receipt for the
 # genesis transactions

@@ -8,18 +8,27 @@ from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
+from eth_abi import decode as decode_abi
+from eth_abi.exceptions import DecodingError
+
 from rotkehlchen.api.websockets.typedefs import (
     TransactionStatusStep,
     TransactionStatusSubType,
     WSMessageType,
 )
 from rotkehlchen.assets.asset import EvmToken
+from rotkehlchen.assets.spam_assets import is_spam_contract
 from rotkehlchen.chain.evm.constants import (
     GENESIS_HASH,
+    LAST_SPAM_ERC1155_TXS_CACHE,
     LAST_SPAM_NFT_TXS_CACHE,
     LAST_SPAM_TXS_CACHE,
 )
-from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.decoding.constants import (
+    ERC20_OR_ERC721_TRANSFER,
+    ERC1155_TRANSFER_BATCH,
+    ERC1155_TRANSFER_SINGLE,
+)
 from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.concurrency import checkpoint
@@ -97,10 +106,23 @@ RECENT_RANGE_MARGIN: Final = 2 * DAY_IN_SECONDS
 CHAIN_TOP_LAG: Final = 15
 # Range of each token transfer listing. ERC721 transfers get their own range so adding them
 # neither resets nor depends on the ERC20 one.
+ERC1155_TRANSFER_TOPICS: Final = (ERC1155_TRANSFER_SINGLE, ERC1155_TRANSFER_BATCH)
 TOKEN_TRANSFER_RANGES: Final[dict[TokenTransferAction, EvmTxRangeType]] = {
     'tokentx': 'tokentxs',
     'tokennfttx': 'nfttxs',
+    'token1155tx': 'erc1155txs',
 }
+
+
+def _erc1155_log_token_ids(log_entry: dict[str, Any]) -> list[int] | None:
+    """Read the token ids of a raw ERC1155 transfer log. None if the log is malformed."""
+    try:
+        data = hexstring_to_bytes(log_entry['data'])
+        if hexstring_to_bytes(log_entry['topics'][0]) == ERC1155_TRANSFER_SINGLE:
+            return [decode_abi(('uint256', 'uint256'), data)[0]]
+        return list(decode_abi(('uint256[]', 'uint256[]'), data)[0])
+    except (KeyError, DeserializationError, DecodingError):
+        return None
 
 
 class RangeQueryOutcome(IntEnum):
@@ -394,16 +416,24 @@ class EvmTransactions(ABC):  # noqa: B024
                 action='tokentx',
             ),
         ]
-        # ERC721 transfers only add NFTs received in transactions the address did not send.
-        # A failure leaves their range unrecorded for the next sync to retry, so it is not
-        # reported as a failed query of the address's transaction history.
-        self._get_token_transfers_for_ranges(
-            address=address,
-            start_ts=start_ts,
-            end_ts=query_end.timestamp,
-            query_end=query_end,
-            action='tokennfttx',
-        )
+        # ERC721 and ERC1155 transfers only add NFTs received in transactions the address did
+        # not send. A failure leaves their range unrecorded for the next sync to retry, so it is
+        # not reported as a failed query of the address's transaction history. The ERC1155 spam
+        # filter skips mass mints the address did not make by the stored transactions, so they
+        # are not queried if any transactions failed, which would skip its own mints for good. A
+        # smart account's transactions only come from the internal and token queries, since a
+        # bundler sends them.
+        for action in ('tokennfttx', 'token1155tx'):
+            if action == 'token1155tx' and RangeQueryOutcome.FAILED in outcomes:
+                continue
+
+            self._get_token_transfers_for_ranges(
+                address=address,
+                start_ts=start_ts,
+                end_ts=query_end.timestamp,
+                query_end=query_end,
+                action=action,
+            )
         return RangeQueryOutcome.FAILED not in outcomes
 
     def _resolve_query_end(self, end_ts: Timestamp) -> QueryEnd:
@@ -1317,8 +1347,9 @@ class EvmTransactions(ABC):  # noqa: B024
     ) -> RangeQueryOutcome:
         """Queries the indexers for the token transfers of address in the given ranges.
 
-        ``action`` picks ERC20 (``tokentx``) or ERC721 (``tokennfttx``) transfers, each
-        tracked in its own query range. If any transfers are found, they are added in the DB.
+        ``action`` picks ERC20 (``tokentx``), ERC721 (``tokennfttx``) or ERC1155 (``token1155tx``)
+        transfers, each tracked in its own query range. If any transfers are found, they are
+        added in the DB.
         """
         location_string = f'{self.evm_inquirer.blockchain.to_range_prefix(TOKEN_TRANSFER_RANGES[action])}_{address}'  # noqa: E501
         with self.database.conn.read_ctx() as cursor:
@@ -1448,8 +1479,9 @@ class EvmTransactions(ABC):  # noqa: B024
     ) -> list[EVMTxHash] | None:
         """Helper function to abstract token transfer querying functionality for different range types
 
-        ``action`` picks ERC20 (``tokentx``) or ERC721 (``tokennfttx``) transfers. Transfers whose
-        transaction is already stored with its receipt cost only a DB read.
+        ``action`` picks ERC20 (``tokentx``), ERC721 (``tokennfttx``) or ERC1155 (``token1155tx``)
+        transfers. Transfers whose transaction is already stored with its receipt cost only a DB
+        read.
 
         If update_ranges is True, updates the database tracking for this query range.
         Otherwise, data is fetched without updating the query range.
@@ -1507,7 +1539,7 @@ class EvmTransactions(ABC):  # noqa: B024
         return queried_hashes
 
     def address_has_been_spammed(self, address: ChecksumEvmAddress) -> bool:
-        """Check whether all ERC20 and ERC721 transfers of the given address are spam.
+        """Check whether all ERC20, ERC721 and ERC1155 transfers of the given address are spam.
 
         May raise:
         - RemoteError if the transfers could not be checked.
@@ -1515,7 +1547,8 @@ class EvmTransactions(ABC):  # noqa: B024
         end_ts = ts_now()  # shared so that its block is only looked up once
         return (
             self._has_only_spam_transfers(address=address, action='tokentx', end_ts=end_ts) and
-            self._has_only_spam_transfers(address=address, action='tokennfttx', end_ts=end_ts)
+            self._has_only_spam_transfers(address=address, action='tokennfttx', end_ts=end_ts) and
+            self._has_only_spam_transfers(address=address, action='token1155tx', end_ts=end_ts)
         )
 
     def _has_only_spam_transfers(
@@ -1533,7 +1566,11 @@ class EvmTransactions(ABC):  # noqa: B024
         May raise:
         - RemoteError if the transfers could not be checked.
         """
-        cache_name = LAST_SPAM_TXS_CACHE if action == 'tokentx' else LAST_SPAM_NFT_TXS_CACHE
+        cache_name = {
+            'tokentx': LAST_SPAM_TXS_CACHE,
+            'tokennfttx': LAST_SPAM_NFT_TXS_CACHE,
+            'token1155tx': LAST_SPAM_ERC1155_TXS_CACHE,
+        }[action]
         with self.database.conn.read_ctx() as cursor:
             start_ts = Timestamp(0)
             if (result := self.database.get_dynamic_cache(
@@ -1564,6 +1601,8 @@ class EvmTransactions(ABC):  # noqa: B024
                 for tx_hash in token_tx_hashes:
                     raw_receipt_data = self.evm_inquirer.get_transaction_receipt(tx_hash)
                     detected_transfers = 0
+                    # per receipt, since a contract's verdict depends on its recipients here
+                    erc1155_verdicts: dict[ChecksumEvmAddress, bool] = {}
                     for idx, log_entry in enumerate(raw_receipt_data['logs']):
                         if len(log_entry['topics']) == 0:
                             continue
@@ -1573,6 +1612,32 @@ class EvmTransactions(ABC):  # noqa: B024
                             topic = hexstring_to_bytes(topic_raw)
                         except DeserializationError as e:
                             log.error('Failed to read topic %s in the receipt of transaction %s. %s. Skipping', topic_raw, tx_hash, e)  # noqa: E501
+                            continue
+
+                        if action == 'token1155tx':
+                            if topic not in ERC1155_TRANSFER_TOPICS:
+                                continue
+
+                            log_address = deserialize_evm_address(log_entry['address'])
+                            if (token_ids := _erc1155_log_token_ids(log_entry)) is not None and all(  # noqa: E501
+                                evm_address_to_identifier(
+                                    address=log_address,
+                                    chain_id=self.evm_inquirer.chain_id,
+                                    token_type=TokenKind.ERC1155,
+                                    collectible_id=str(token_id),
+                                ) in ignored_assets
+                                for token_id in token_ids
+                            ):
+                                continue  # only tokens the user ignored
+
+                            if log_address not in erc1155_verdicts:
+                                erc1155_verdicts[log_address] = self._is_spam_erc1155_receipt(
+                                    address=log_address,
+                                    logs=raw_receipt_data['logs'],
+                                )
+                            if erc1155_verdicts[log_address] is False:
+                                return False
+
                             continue
 
                         if topic != ERC20_OR_ERC721_TRANSFER:
@@ -1635,6 +1700,31 @@ class EvmTransactions(ABC):  # noqa: B024
             )
 
         return True
+
+    def _is_spam_erc1155_receipt(
+            self,
+            address: ChecksumEvmAddress,
+            logs: list[dict[str, Any]],
+    ) -> bool:
+        """Check if the ERC1155 transfers of a contract in a raw receipt are spam.
+
+        They are if all tokens rotki knows of the contract are spam, or if the contract sent
+        tokens to many recipients in the transaction. They are not if the user marked any of its
+        tokens as not being spam.
+        """
+        if (is_spam := is_spam_contract(
+            address=address,
+            chain_id=self.evm_inquirer.chain_id,
+            token_kind=TokenKind.ERC1155,
+        )) is not None:
+            return is_spam
+
+        return len({
+            log_entry['topics'][3].lower() for log_entry in logs
+            if len(log_entry['topics']) == 4 and
+            log_entry['address'].lower() == address.lower() and
+            hexstring_to_bytes(log_entry['topics'][0]) in ERC1155_TRANSFER_TOPICS
+        }) > MULTISEND_SPAM_THRESHOLD
 
     def ensure_tx_data_exists(
             self,

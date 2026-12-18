@@ -1,6 +1,6 @@
 from contextlib import ExitStack
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -12,7 +12,11 @@ from rotkehlchen.assets.asset import Asset, CustomAsset, EvmToken, HyperliquidTo
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag, AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
-from rotkehlchen.chain.evm.constants import LAST_SPAM_NFT_TXS_CACHE, LAST_SPAM_TXS_CACHE
+from rotkehlchen.chain.evm.constants import (
+    LAST_SPAM_ERC1155_TXS_CACHE,
+    LAST_SPAM_NFT_TXS_CACHE,
+    LAST_SPAM_TXS_CACHE,
+)
 from rotkehlchen.constants.assets import A_BTC, A_DAI, A_EUR, A_OP, A_USDC, A_WSOL
 from rotkehlchen.constants.misc import DEFAULT_BALANCE_LABEL, ONE
 from rotkehlchen.constants.resolver import (
@@ -396,21 +400,30 @@ def test_get_assets_mappings(rotkehlchen_api_server: APIServer) -> None:
     ('post', 'falsepositivespamtokenresource'),
     ('delete', 'spamtokenresource'),
 ])
+@pytest.mark.parametrize(('token_kind', 'range_type', 'spam_cache', 'other_range_type', 'other_cache'), [  # noqa: E501
+    (TokenKind.ERC721, 'nfttxs', LAST_SPAM_NFT_TXS_CACHE, 'erc1155txs', LAST_SPAM_ERC1155_TXS_CACHE),  # noqa: E501
+    (TokenKind.ERC1155, 'erc1155txs', LAST_SPAM_ERC1155_TXS_CACHE, 'nfttxs', LAST_SPAM_NFT_TXS_CACHE),  # noqa: E501
+])
 def test_unmarking_spam_nft_resets_ranges(
         rotkehlchen_api_server: APIServer,
         globaldb: GlobalDBHandler,
         method: str,
         endpoint: str,
+        token_kind: Literal[TokenKind.ERC721, TokenKind.ERC1155],
+        range_type: str,
+        spam_cache: str,
+        other_range_type: str,
+        other_cache: str,
 ) -> None:
-    """Marking an NFT as not spam queries the ERC721 transfers of its chain again, since those of
-    its contract may have been skipped. Also when detecting if the chain is active. The other
-    ranges, timestamps and chains are kept.
+    """Marking an NFT as not spam queries the transfers of its kind in its chain again, since
+    those of its contract may have been skipped. Also when detecting if the chain is active. The
+    other ranges, timestamps and chains are kept.
     """
     db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     nft = EvmToken.initialize(
         address=make_evm_address(),
         chain_id=ChainID.ETHEREUM,
-        token_kind=TokenKind.ERC721,
+        token_kind=token_kind,
         collectible_id='1',
         name='NFT',
         symbol='NFT',
@@ -423,12 +436,15 @@ def test_unmarking_spam_nft_resets_ranges(
         db.add_asset_identifiers(write_cursor, [nft.identifier])
         write_cursor.executemany(
             'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES(?, 0, 1)',
-            [(f'{name}_{address}',) for name in ('ETHnfttxs', 'ETHtokentxs', 'GNOSISnfttxs')],
+            [(f'{name}_{address}',) for name in (
+                f'ETH{range_type}', 'ETHtokentxs', f'ETH{other_range_type}', f'GNOSIS{range_type}',
+            )],
         )
         for location, location_name in (kept_checks := [
             ('ethereum', LAST_SPAM_TXS_CACHE),
-            ('gnosis', LAST_SPAM_NFT_TXS_CACHE),
-        ]) + [('ethereum', LAST_SPAM_NFT_TXS_CACHE)]:
+            ('ethereum', other_cache),
+            ('gnosis', spam_cache),
+        ]) + [('ethereum', spam_cache)]:
             db.set_dynamic_cache(
                 write_cursor=write_cursor,
                 name=DBCacheDynamic.LAST_QUERY_TS,
@@ -446,7 +462,11 @@ def test_unmarking_spam_nft_resets_ranges(
     with db.conn.read_ctx() as cursor:
         assert {row[0] for row in cursor.execute(
             'SELECT name FROM used_query_ranges WHERE name LIKE ?', (f'%{address}',),
-        )} == {f'ETHtokentxs_{address}', f'GNOSISnfttxs_{address}'}
+        )} == {
+            f'ETHtokentxs_{address}',
+            f'ETH{other_range_type}_{address}',
+            f'GNOSIS{range_type}_{address}',
+        }
         assert {row[0] for row in cursor.execute(
             'SELECT name FROM key_value_cache WHERE name LIKE ?', (f'%{address}%',),
         )} == {f'{location}_{name}_{address}_last_query_ts' for location, name in kept_checks}

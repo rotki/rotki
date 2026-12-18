@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,6 +14,11 @@ from rotkehlchen.chain.evm.decoding.constants import (
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
+from rotkehlchen.chain.evm.decoding.erc4337.constants import (
+    ERC4337_ENTRYPOINTS,
+    USER_OPERATION_EVENT,
+)
+from rotkehlchen.chain.evm.decoding.safe.constants import SAFE_EXECUTION_SUCCESS
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.evmtx import DBEvmTx
@@ -96,15 +101,17 @@ def _add_transaction(
         database: DBHandler,
         logs: list[EvmTxReceiptLog],
         from_address: ChecksumEvmAddress | None = None,
+        to_address: ChecksumEvmAddress | None = None,
 ) -> tuple[EvmTransaction, EvmTxReceipt]:
-    """Save a transaction with the given logs. Sent by an untracked address by default."""
+    """Save a transaction with the given logs. Sent by an untracked address to the contract of
+    the first log by default."""
     transaction = EvmTransaction(
         tx_hash=make_evm_tx_hash(),
         chain_id=ChainID.GNOSIS,
         timestamp=Timestamp(1700000000),
         block_number=31000000,
         from_address=from_address or make_evm_address(),
-        to_address=logs[0].address,
+        to_address=to_address or logs[0].address,
         value=0,
         gas=10000000,
         gas_price=0,
@@ -128,12 +135,46 @@ def _add_transaction(
             'INSERT INTO evmtx_receipts(tx_id, contract_address, status, type) VALUES(?, ?, ?, ?)',
             (tx_id, None, 1, 0),
         )
-        write_cursor.executemany(
-            'INSERT INTO evmtx_receipt_logs(tx_id, log_index, data, address) VALUES(?, ?, ?, ?)',
-            [(tx_id, entry.log_index, entry.data, entry.address) for entry in logs],
-        )
+        for entry in logs:
+            log_id = write_cursor.execute(
+                'INSERT INTO evmtx_receipt_logs(tx_id, log_index, data, address) '
+                'VALUES(?, ?, ?, ?) RETURNING identifier',
+                (tx_id, entry.log_index, entry.data, entry.address),
+            ).fetchone()[0]
+            write_cursor.executemany(
+                'INSERT INTO evmtx_receipt_log_topics(log, topic, topic_index) VALUES(?, ?, ?)',
+                [(log_id, topic, index) for index, topic in enumerate(entry.topics)],
+            )
 
     return transaction, receipt
+
+
+def _make_smart_account_log(
+        kind: Literal['safe', 'erc4337', 'fake_erc4337'],
+        account: ChecksumEvmAddress,
+        index: int,
+) -> EvmTxReceiptLog:
+    """Create the log of a smart account executing the transaction. The fake one is a user
+    operation event that was not emitted by an ERC-4337 entrypoint."""
+    if kind == 'safe':
+        return EvmTxReceiptLog(
+            log_index=index,
+            data=encode_abi(['bytes32', 'uint256'], [b'\x01' * 32, 0]),
+            address=account,
+            topics=[SAFE_EXECUTION_SUCCESS],
+        )
+
+    return EvmTxReceiptLog(
+        log_index=index,
+        data=b'',
+        address=ERC4337_ENTRYPOINTS[1] if kind == 'erc4337' else make_evm_address(),
+        topics=[
+            USER_OPERATION_EVENT,
+            b'\x01' * 32,  # the hash of the user operation
+            address_to_bytes32(account),  # its sender
+            address_to_bytes32(ZERO_ADDRESS),  # its paymaster
+        ],
+    )
 
 
 def _make_airdrop(
@@ -507,18 +548,35 @@ def test_contract_is_checked_once_per_transaction(
             assert query.call_count == count
 
 
-def test_used_contract_query_has_an_index(database: DBHandler, decoder: EVMTransactionDecoder) -> None:  # noqa: E501
-    """Without it all transactions of the chain and their logs are read for every airdrop"""
+@pytest.mark.parametrize(('method', 'expected_index'), [
+    ('user_sent_transaction_with_logs_of', 'CO-ROUTINE L'),
+    ('is_own_transaction', 'sqlite_autoindex_evm_transactions_1 (tx_hash=? AND chain_id=?)'),
+])
+def test_own_transaction_queries_have_an_index(
+        database: DBHandler,
+        decoder: EVMTransactionDecoder,
+        method: str,
+        expected_index: str,
+) -> None:
+    """Without the indexes all transactions of the chain and their logs are read for every
+    airdrop. The tracked accounts are bound as values, since a smart account can't be joined
+    on. A contract's transactions are deduplicated first, since an airdrop emits hundreds of
+    logs in one transaction."""
     with database.conn.read_ctx() as cursor:
-        decoder.dbtx.user_sent_transaction_with_logs_of(
-            cursor=(spy := MagicMock()),
-            address=make_evm_address(),
-            chain_id=ChainID.GNOSIS,
-        )
-        query, bindings = spy.execute.call_args.args
+        with patch.object(cursor, 'execute', wraps=cursor.execute) as spy:
+            getattr(decoder.dbtx, method)(
+                cursor=cursor,
+                chain_id=ChainID.GNOSIS,
+                **({'tx_hash': make_evm_tx_hash()} if method == 'is_own_transaction' else {'address': make_evm_address()}),  # noqa: E501
+            )
+        query, bindings = spy.call_args.args
         plan = [row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {query}', bindings)]
 
-    assert any('idx_evmtx_receipt_logs_address (address=?' in step for step in plan), plan
+    assert any(expected_index in step for step in plan), plan
+    # the Safe and the entrypoint logs are both found by address and transaction
+    assert sum(step == 'SEARCH SL USING COVERING INDEX idx_evmtx_receipt_logs_address (address=? AND tx_id=?)' for step in plan) == 2, plan  # noqa: E501
+    # only the constant row and the distinct transactions of the contract are scanned
+    assert not any(step.startswith('SCAN') and step not in {'SCAN CONSTANT ROW', 'SCAN L'} for step in plan), plan  # noqa: E501
 
 
 def test_contract_with_undecodable_name_is_queried_once(
@@ -586,3 +644,88 @@ def test_name_with_a_domain(
     assert _is_hidden(database, contract, token_id=2) is (reason is None)
     autodetect_spam_assets_in_db(database)
     assert _is_hidden(database, contract, token_id=2) is (reason is None)
+
+
+@pytest.mark.usefixtures('contract_info')
+@pytest.mark.parametrize(('kind', 'expected_hidden'), [
+    ('safe', False),
+    ('erc4337', False),
+    ('fake_erc4337', True),
+    ('called', True),  # a tracked contract can be called by anyone
+])
+def test_airdrop_made_by_a_smart_account(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        decoder: EVMTransactionDecoder,
+        kind: Literal['safe', 'erc4337', 'fake_erc4337', 'called'],
+        expected_hidden: bool,
+) -> None:
+    """A tracked smart account never sends its own transactions. An owner, relayer or bundler
+    does. A mint it made itself is kept, as if a tracked account had sent the transaction. Being
+    called is not enough, since the receipt tells whether a Safe executed it."""
+    contract, smart_account = make_evm_address(), gnosis_accounts[1]
+    logs = _make_airdrop(contract, gnosis_accounts[0], MULTISEND_SPAM_THRESHOLD + 1)
+    if kind != 'called':
+        logs.append(_make_smart_account_log(kind, smart_account, index=len(logs)))
+
+    decoder.decode_transaction_without_persistence(*_add_transaction(
+        database=database,
+        logs=logs,
+        to_address=smart_account if kind == 'called' else None,
+    ), reload=False)
+    assert _is_hidden(database, contract) is expected_hidden
+
+
+@pytest.mark.usefixtures('contract_info')
+@pytest.mark.parametrize(('kind', 'expected_hidden'), [
+    ('safe', False),
+    ('erc4337', False),
+    ('fake_erc4337', True),
+])
+def test_airdrop_of_a_contract_used_by_a_smart_account(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        decoder: EVMTransactionDecoder,
+        kind: Literal['safe', 'erc4337', 'fake_erc4337'],
+        expected_hidden: bool,
+) -> None:
+    """A contract that a tracked smart account used is not spam due to its recipients"""
+    contract, smart_account = make_evm_address(), gnosis_accounts[1]
+    _add_transaction(database=database, logs=[  # not decoded, so it also works if it is later
+        _make_log(contract, smart_account, make_evm_address(), [(8, 1)]),
+        _make_smart_account_log(kind, smart_account, index=1),
+    ])
+    decoder.decode_transaction_without_persistence(*_add_transaction(
+        database=database,
+        logs=_make_airdrop(contract, gnosis_accounts[0], MULTISEND_SPAM_THRESHOLD + 1),
+    ), reload=False)
+    assert _is_hidden(database, contract) is expected_hidden
+
+
+@pytest.mark.parametrize('kind', ['sender', 'called', 'safe', 'erc4337', 'fake_erc4337', 'untracked_safe', None])  # noqa: E501
+def test_own_transaction_lookup(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        gnosis_manager: GnosisManager,
+        kind: str | None,
+) -> None:
+    """The level 1 filter asks if a transaction is the user's by its hash, before decoding.
+    Transactions sent to a tracked Safe are stored without their receipt, so they are known as
+    the user's by being sent to it."""
+    contract, user = make_evm_address(), gnosis_accounts[1]
+    logs = [_make_log(contract, ZERO_ADDRESS, gnosis_accounts[0], [(1, 1)])]
+    if kind in {'safe', 'erc4337', 'fake_erc4337'}:
+        logs.append(_make_smart_account_log(kind, user, index=1))  # type: ignore[arg-type]
+    elif kind == 'untracked_safe':
+        logs.append(_make_smart_account_log('safe', make_evm_address(), index=1))
+
+    transaction, _ = _add_transaction(
+        database=database,
+        logs=logs,
+        from_address=user if kind == 'sender' else None,
+        to_address=user if kind == 'called' else None,
+    )
+    inquirer = gnosis_manager.node_inquirer
+    assert inquirer._is_own_transaction(str(transaction.tx_hash)) is (kind in {'sender', 'called', 'safe', 'erc4337'})  # noqa: E501
+    assert inquirer._is_own_transaction(str(make_evm_tx_hash())) is False  # not stored yet
+    assert inquirer._is_own_transaction('not a hash') is False

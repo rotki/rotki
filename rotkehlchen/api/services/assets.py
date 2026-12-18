@@ -44,7 +44,10 @@ from rotkehlchen.chain.ethereum.modules.makerdao.cache import (
 )
 from rotkehlchen.chain.ethereum.modules.yearn.utils import query_yearn_vaults
 from rotkehlchen.chain.ethereum.utils import try_download_ens_avatar
-from rotkehlchen.chain.evm.constants import LAST_SPAM_NFT_TXS_CACHE
+from rotkehlchen.chain.evm.constants import (
+    LAST_SPAM_ERC1155_TXS_CACHE,
+    LAST_SPAM_NFT_TXS_CACHE,
+)
 from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import (
     query_balancer_data,
 )
@@ -143,8 +146,15 @@ if TYPE_CHECKING:
         ConnectorAssetMappingUpdateEntry,
         CounterpartyAssetMappingDeleteEntry,
         CounterpartyAssetMappingUpdateEntry,
+        EvmTxRangeType,
         ModuleName,
     )
+
+# The query range and spam check cache of the transfers of each NFT kind
+NFT_TRANSFER_RANGES: Final[dict[TokenKind, tuple[EvmTxRangeType, str]]] = {
+    TokenKind.ERC721: ('nfttxs', LAST_SPAM_NFT_TXS_CACHE),
+    TokenKind.ERC1155: ('erc1155txs', LAST_SPAM_ERC1155_TXS_CACHE),
+}
 
 
 class AssetsService:
@@ -999,24 +1009,25 @@ class AssetsService:
 
     @staticmethod
     def _requery_nft_transfers(write_cursor: DBCursor, token: EvmToken | SolanaToken) -> None:
-        """Forget which ERC721 transfers were queried in the chain of an NFT that is no longer
-        spam, since transfers of its contract may have been skipped. This is for both tracked
-        accounts and the detection of active chains. No-op for other tokens and for chains that
-        rotki has no accounts in.
+        """Forget which NFT transfers of the token's kind were queried in the chain of an NFT that
+        is no longer spam, since transfers of its contract may have been skipped. This is for both
+        tracked accounts and the detection of active chains. No-op for other tokens and for chains
+        that rotki has no accounts in.
         """
         if (
             isinstance(token, EvmToken) and
-            token.token_kind == TokenKind.ERC721 and
+            (kind_ranges := NFT_TRANSFER_RANGES.get(token.token_kind)) is not None and
             (blockchain := CHAINID_TO_SUPPORTED_BLOCKCHAIN.get(token.chain_id)) is not None
         ):
+            range_type, spam_cache = kind_ranges
             DBEvmTx.delete_query_ranges(
                 write_cursor=write_cursor,
                 chains=(blockchain,),  # type: ignore[arg-type]  # ranges of other chains don't exist
-                range_types=('nfttxs',),
+                range_types=(range_type,),
             )
             DBHandler.delete_dynamic_caches(
                 write_cursor=write_cursor,
-                key_parts=(f'{token.chain_id.to_name()}_{LAST_SPAM_NFT_TXS_CACHE}_',),
+                key_parts=(f'{token.chain_id.to_name()}_{spam_cache}_',),
             )
 
     def add_to_spam_assets_false_positive(self, token: EvmToken | SolanaToken) -> ApiResult:

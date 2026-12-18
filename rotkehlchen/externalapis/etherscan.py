@@ -235,7 +235,7 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
         tier) and _maybe_paginate would stop after the first page whenever that
         size does not match the expected self.pagination_limit.
         """
-        if action in {'txlist', 'txlistinternal', 'tokentx', 'tokennfttx', 'txsBeaconWithdrawal', 'getminedblocks'}:  # noqa: E501
+        if action in {'txlist', 'txlistinternal', 'tokentx', 'tokennfttx', 'token1155tx', 'txsBeaconWithdrawal', 'getminedblocks'}:  # noqa: E501
             return {'page': '1', 'offset': str(self.pagination_limit)}
         return None
 
@@ -312,6 +312,7 @@ class Etherscan(ExternalServiceWithRecommendedApiKey, EtherscanLikeApi):
                     'txlistinternal',
                     'tokentx',
                     'tokennfttx',
+                    'token1155tx',
                     'txsBeaconWithdrawal',
                     'getminedblocks',
                 }

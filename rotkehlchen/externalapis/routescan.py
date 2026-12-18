@@ -106,7 +106,7 @@ class Routescan(ExternalServiceWithApiKey, EtherscanLikeApi):
         """RouteScan defaults to small pages if page/offset are omitted."""
         if action == 'txlistinternal' and 'txhash' in options:
             return {'page': '1', 'offset': '100'}
-        if action in {'txlist', 'txlistinternal', 'tokentx', 'tokennfttx'}:
+        if action in {'txlist', 'txlistinternal', 'tokentx', 'tokennfttx', 'token1155tx'}:
             return {'page': '1', 'offset': str(self.pagination_limit)}
         return None
 
