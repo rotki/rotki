@@ -90,7 +90,7 @@ catalog:
   '@vitest/istanbul-lib-coverage': 2.1.1
   '@vitest/ui': 5.1.2
   '@vue/devtools-api': 8.2.1
-  '@vue/test-utils': 2.5.1
+  '@vue/test-utils': 2.6.0
   '@vue/tsconfig': 0.9.1
   '@vueuse/core': 15.1.0
   '@vueuse/math': 15.1.0

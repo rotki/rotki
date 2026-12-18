@@ -198,7 +198,7 @@ describe('pillFilterBar', () => {
     wrapper.findComponent(PillMenu).vm.$emit('select', account);
     await nextTick();
     await nextTick();
-    const open = wrapper.findAllComponents(RuiMenuStub).filter(menu => menu.props('modelValue') === true);
+    const open = wrapper.findAllComponents(RuiMenuStub).filter(menu => menu.props('modelValue'));
     expect(open).toHaveLength(1);
   });
 
@@ -216,7 +216,7 @@ describe('pillFilterBar', () => {
     await nextTick();
     await nextTick();
     const openMenuPersistent = (): boolean | undefined => {
-      const open = wrapper.findAllComponents(RuiMenuStub).find(menu => menu.props('modelValue') === true);
+      const open = wrapper.findAllComponents(RuiMenuStub).find(menu => menu.props('modelValue'));
       assert(open, 'the added field\'s editor must be open');
       return open.props('persistent');
     };
@@ -358,7 +358,7 @@ describe('pillFilterBar', () => {
       wrapper.findComponent(PillNarrowList).vm.$emit('select', { field: protocol, kind: 'value', label: 'aave', value: 'aave' });
       await nextTick();
 
-      const open = wrapper.findAllComponents(RuiMenuStub).filter(menu => menu.props('modelValue') === true);
+      const open = wrapper.findAllComponents(RuiMenuStub).filter(menu => menu.props('modelValue'));
       expect(open).toHaveLength(1);
     });
 

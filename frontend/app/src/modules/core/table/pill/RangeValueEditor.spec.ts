@@ -21,10 +21,13 @@ const field: FieldDef = {
   valueType: 'range',
 };
 
-function createWrapper(filter: ActiveFilter): VueWrapper<InstanceType<typeof RangeValueEditor>> {
+function createWrapper(
+  filter: ActiveFilter,
+  onUpdate?: (filter: ActiveFilter) => void,
+): VueWrapper<InstanceType<typeof RangeValueEditor>> {
   return mount(RangeValueEditor, {
     global: { stubs: { RuiButtonGroup: ButtonGroupStub } },
-    props: { field, filter },
+    props: { field, filter, onUpdate },
   });
 }
 
@@ -102,16 +105,17 @@ describe('rangeValueEditor', () => {
   });
 
   it('should commit a pending range when the editor closes, rather than losing what was typed to the pending debounce', async () => {
-    const wrapper = createWrapper({ fieldKey: 'amount', op: 'between', values: [] });
+    const onUpdate = vi.fn();
+    const wrapper = createWrapper({ fieldKey: 'amount', op: 'between', values: [] }, onUpdate);
 
     await wrapper.find('[data-testid=range-min] input').setValue('100');
-    expect(wrapper.emitted('update')).toBeUndefined();
+    expect(onUpdate).not.toHaveBeenCalled();
 
     wrapper.unmount();
 
-    expect(wrapper.emitted('update')?.[0]).toEqual([
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith(
       { fieldKey: 'amount', op: 'between', range: { max: undefined, min: '100' }, values: [] },
-    ]);
+    );
   });
 
   it('should keep what is typed when the operator changes before the debounce', async () => {
