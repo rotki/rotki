@@ -5153,7 +5153,8 @@
         "incomplete_title": "Fix these before sharing the report",
         "inspect_data_issues": "Review data issues",
         "inspect_unpriced": "Inspect events",
-        "missing_cost_basis": "event with missing cost basis, counted as a cost of 0 | events with missing cost basis, counted as a cost of 0",
+        "missing_cost_basis": "event with missing cost basis. Only the uncovered amount was assigned zero cost | events with missing cost basis. Only the uncovered amounts were assigned zero cost",
+        "missing_prices": "open missing price issue, which can leave an event uncounted or at a cost of 0 | open missing price issues, which can leave events uncounted or at a cost of 0",
         "open_data_issues": "open data issue | open data issues",
         "other_data_issues": "other data issue | other data issues",
         "process_failed": "Could not start cost basis processing: {message}",
@@ -5175,7 +5176,6 @@
         "stale_description_empty_from": "History events, accounting rules, or settings changed from {date}. Process cost basis to calculate realized PnL for this period.",
         "stale_description_from": "History events, accounting rules, or settings changed from {date}. Figures below may be outdated until reprocessed.",
         "stale_title": "Cost basis needs reprocessing",
-        "unpriced_acquisitions": "more missing price, which can leave an acquisition at a cost of 0 | more missing prices, which can leave acquisitions at a cost of 0",
         "unpriced_events": "event without a price, its gain or loss is not counted | events without a price, their gains or losses are not counted",
         "unruled_events": "event without an accounting rule, counted as 0 | events without an accounting rule, counted as 0"
       },

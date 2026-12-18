@@ -248,6 +248,20 @@ describe('pnlExportPanel', () => {
     expect(wrapper.emitted('close')).toBeUndefined();
   });
 
+  it('should refuse to export and say why while the report is blocked', async () => {
+    const wrapper = mountPanel({ blockedReason: 'history.pnl.updating' });
+
+    expect(wrapper.get('[data-testid="pnl-export-blocked"]').text()).toBe('history.pnl.updating');
+    expect(wrapper.get('[data-testid="pnl-export-submit"]').attributes('disabled')).toBeDefined();
+    await wrapper.get('[data-testid="pnl-export-submit"]').trigger('click');
+    await flushPromises();
+    expect(downloadPnlReport).not.toHaveBeenCalled();
+
+    await wrapper.setProps({ blockedReason: undefined });
+    expect(wrapper.find('[data-testid="pnl-export-blocked"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-export-submit"]').attributes('disabled')).toBeUndefined();
+  });
+
   it('should ask to close when cancel is clicked', async () => {
     const wrapper = mountPanel();
     await wrapper.get('[data-testid="pnl-export-cancel"]').trigger('click');

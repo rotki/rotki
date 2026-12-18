@@ -7,9 +7,8 @@ import PnlExportAction from '@/modules/history/pnl/components/PnlExportAction.vu
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 
 /** The report's page-level actions: its settings, a recalculation and the CSV export. */
-const { filter, periodLabel, processing = false, summary, updating = false } = defineProps<{
+const { filter, processing = false, summary, updating = false } = defineProps<{
   filter?: PnlSummaryFilter;
-  periodLabel: string;
   processing?: boolean;
   summary?: PnlReportSummary;
   updating?: boolean;
@@ -54,7 +53,6 @@ const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props
   <PnlExportAction
     :summary="summary"
     :filter="filter"
-    :period-label="periodLabel"
     :processing="processing"
     :updating="updating"
   />

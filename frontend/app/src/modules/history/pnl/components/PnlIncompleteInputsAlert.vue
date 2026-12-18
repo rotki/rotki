@@ -18,8 +18,9 @@ import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
  * the place to fix it.
  *
  * @remarks
- * An unpriced event is also an open missing price issue. Beyond those, the issues cover
- * acquisitions without a price, which enter at no cost, so they get a row of their own.
+ * Unpriced events and open missing price issues are counted apart and shown as they are. They
+ * overlap without matching: a dismissed issue still leaves its event unpriced, and an issue on an
+ * acquisition leaves no event unpriced, so neither count can be derived from the other.
  */
 const {
   filter,
@@ -37,7 +38,7 @@ const {
 
 interface InputRow {
   count: number;
-  id: 'cost-basis' | 'data-issues' | 'unpriced' | 'unpriced-acquisitions' | 'unruled';
+  id: 'cost-basis' | 'data-issues' | 'missing-prices' | 'unpriced' | 'unruled';
   linkLabel: string;
   text: string;
   to: RouteLocationRaw;
@@ -62,20 +63,14 @@ const pnlScopeQuery = computed<Record<string, string>>(() => {
 const missingPriceCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_PRICE] ?? 0);
 const missingCostBasisCount = computed<number>(() => openDataIssues.byKind[IssueKind.MISSING_COST_BASIS] ?? 0);
 
-/** Missing price issues beyond the unpriced events themselves. */
-const unpricedAcquisitionsCount = computed<number>(() =>
-  (unpricedEventsCount > 0 ? Math.max(0, get(missingPriceCount) - unpricedEventsCount) : 0));
-
-const otherIssuesCount = computed<number>(() => {
-  const shownAsUnpriced = unpricedEventsCount > 0 ? get(missingPriceCount) : 0;
-  return openDataIssues.total - get(missingCostBasisCount) - shownAsUnpriced;
-});
+const otherIssuesCount = computed<number>(() =>
+  openDataIssues.total - get(missingCostBasisCount) - get(missingPriceCount));
 
 const otherIssueEntries = computed<[string, number][]>(() =>
   Object.entries(openDataIssues.byKind).filter(([kind, count]) =>
     count > 0
     && kind !== IssueKind.MISSING_COST_BASIS
-    && !(kind === IssueKind.MISSING_PRICE && unpricedEventsCount > 0)));
+    && kind !== IssueKind.MISSING_PRICE));
 
 const otherIssuesBreakdown = computed<string>(() =>
   get(otherIssueEntries)
@@ -99,22 +94,21 @@ const rows = computed<InputRow[]>(() => {
   const items: InputRow[] = [];
 
   if (unpricedEventsCount > 0) {
-    const hasIssues = get(missingPriceCount) > 0;
     items.push({
       count: unpricedEventsCount,
       id: 'unpriced',
-      linkLabel: hasIssues ? t('history.pnl.health.add_prices') : t('history.pnl.health.inspect_unpriced'),
+      linkLabel: t('history.pnl.health.inspect_unpriced'),
       text: t('history.pnl.health.unpriced_events', unpricedEventsCount),
-      to: hasIssues ? get(missingPriceRoute) : buildCostBasisEventsRoute(filter ?? {}),
+      to: buildCostBasisEventsRoute(filter ?? {}),
     });
   }
 
-  if (get(unpricedAcquisitionsCount) > 0) {
+  if (get(missingPriceCount) > 0) {
     items.push({
-      count: get(unpricedAcquisitionsCount),
-      id: 'unpriced-acquisitions',
+      count: get(missingPriceCount),
+      id: 'missing-prices',
       linkLabel: t('history.pnl.health.add_prices'),
-      text: t('history.pnl.health.unpriced_acquisitions', get(unpricedAcquisitionsCount)),
+      text: t('history.pnl.health.missing_prices', get(missingPriceCount)),
       to: get(missingPriceRoute),
     });
   }

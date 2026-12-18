@@ -106,7 +106,6 @@ async function confirmRecalculate(): Promise<void> {
       <PnlReportActions
         :summary="hideReportContent ? undefined : summary"
         :filter="loadedFilter"
-        :period-label="utcRangeLabel ?? t('history.pnl.period.all_time_utc')"
         :processing="isProcessing"
         :updating="isSnapshotUpdating"
         @recalculate="confirmRecalculate()"

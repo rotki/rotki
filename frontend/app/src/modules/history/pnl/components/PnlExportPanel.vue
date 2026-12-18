@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { RuiButton, RuiCheckbox, RuiChip, RuiIcon } from '@rotki/ui-library';
+import { useElementBounding, useWindowSize } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
-import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { type MessageKey, msg } from '@/message-key';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
@@ -21,7 +22,9 @@ interface ExportFileMeta {
 /** Whether an export is under way, so the surface holding this can refuse to close over it. */
 const isExporting = defineModel<boolean>('exporting', { default: false });
 
-const { exportCounts, fromTimestamp, method, periodLabel, profitCurrency, toTimestamp } = defineProps<{
+const { blockedReason, exportCounts, fromTimestamp, method, periodLabel, profitCurrency, toTimestamp } = defineProps<{
+  /** Why the report on screen cannot be exported right now, for example while it updates. */
+  blockedReason?: string;
   exportCounts: PnlExportCounts;
   profitCurrency: string;
   method: CostBasisMethod;
@@ -59,6 +62,16 @@ const { formatCount } = useCountFormatter();
 const { notifyInfo } = useNotifications();
 const { appSession, openDirectory } = useInterop();
 const { downloadPnlReport, exportPnlReportToDirectory } = usePnlReportApi();
+
+const root = useTemplateRef<HTMLElement>('root');
+const { top } = useElementBounding(root);
+const { height: windowHeight } = useWindowSize();
+
+/** Fits the panel below its top edge, so the actions stay on screen in a short window. */
+const maxHeight = computed<string | undefined>(() => {
+  const available = get(windowHeight) - get(top) - 16;
+  return get(top) > 0 && available > 0 ? `${available}px` : undefined;
+});
 
 const selectedSet = ref<Set<PnlExportFile>>(new Set(DEFAULT_PNL_EXPORT_FILES));
 /** Why the last export failed, shown above the files it was about. */
@@ -103,7 +116,7 @@ function toggleFile(file: PnlExportFile, checked: boolean): void {
 
 async function handleExport(): Promise<void> {
   const files = get(selectedFiles);
-  if (files.length === 0 || get(isExporting))
+  if (files.length === 0 || get(isExporting) || blockedReason)
     return;
 
   let directory: string | undefined;
@@ -155,10 +168,12 @@ onBeforeUnmount(() => set(isExporting, false));
 
 <template>
   <div
+    ref="root"
     class="flex flex-col gap-3 p-4"
+    :style="{ maxHeight }"
     data-testid="pnl-export-panel"
   >
-    <div class="flex flex-col gap-0.5">
+    <div class="flex flex-col gap-0.5 shrink-0">
       <span class="font-medium text-rui-text">{{ t('history.pnl.export.title') }}</span>
       <span
         class="text-xs text-rui-text-secondary"
@@ -168,83 +183,96 @@ onBeforeUnmount(() => set(isExporting, false));
       </span>
     </div>
 
-    <p class="text-sm text-rui-text-secondary">
-      {{ t('history.pnl.export.subtitle') }}
-    </p>
-
-    <FailureStrip
-      v-if="failure"
-      :title="t('history.pnl.export.error_title')"
-      :failure="failure"
-      data-testid="pnl-export-error"
-    />
-
     <div
-      class="flex flex-col divide-y divide-rui-divider rounded-rui-card border border-rui-divider"
-      data-testid="pnl-export-file-list"
+      class="flex flex-col gap-3 min-h-0 overflow-y-auto"
+      data-testid="pnl-export-body"
     >
+      <p class="text-sm text-rui-text-secondary">
+        {{ t('history.pnl.export.subtitle') }}
+      </p>
+
+      <FailureStrip
+        v-if="failure"
+        :title="t('history.pnl.export.error_title')"
+        :failure="failure"
+        data-testid="pnl-export-error"
+      />
+
       <div
-        v-for="file in ALL_PNL_EXPORT_FILES"
-        :key="file"
-        class="flex items-start justify-between gap-2.5 p-3"
-        :data-testid="`pnl-export-row-${file}`"
+        class="flex flex-col divide-y divide-rui-divider rounded-rui-card border border-rui-divider"
+        data-testid="pnl-export-file-list"
       >
-        <RuiCheckbox
-          :model-value="selectedSet.has(file)"
-          :disabled="isExporting"
-          color="primary"
-          details="hidden"
-          class="flex-1 min-w-0"
-          :data-testid="`pnl-export-checkbox-${file}`"
-          @update:model-value="toggleFile(file, $event)"
+        <div
+          v-for="file in ALL_PNL_EXPORT_FILES"
+          :key="file"
+          class="flex items-start justify-between gap-2.5 p-3"
+          :data-testid="`pnl-export-row-${file}`"
         >
-          <span class="flex flex-wrap items-center gap-1.5 font-mono text-sm font-medium text-rui-text">
-            {{ `${file}.csv` }}
-            <RuiChip
-              v-if="EXPORT_FILE_META[file].optional"
-              size="xs"
-              variant="tonal"
-              color="grey"
-              class="font-sans"
-            >
-              {{ t('common.optional') }}
-            </RuiChip>
+          <RuiCheckbox
+            :model-value="selectedSet.has(file)"
+            :disabled="isExporting"
+            color="primary"
+            details="hidden"
+            class="flex-1 min-w-0"
+            :data-testid="`pnl-export-checkbox-${file}`"
+            @update:model-value="toggleFile(file, $event)"
+          >
+            <span class="flex flex-wrap items-center gap-1.5 font-mono text-sm font-medium text-rui-text">
+              {{ `${file}.csv` }}
+              <RuiChip
+                v-if="EXPORT_FILE_META[file].optional"
+                size="xs"
+                variant="tonal"
+                color="grey"
+                class="font-sans"
+              >
+                {{ t('common.optional') }}
+              </RuiChip>
+            </span>
+            <span class="block mt-0.5 text-xs text-rui-text-secondary">
+              {{ t(EXPORT_FILE_META[file].descriptionKey) }}
+            </span>
+          </RuiCheckbox>
+          <span
+            class="shrink-0 text-xs font-medium text-rui-text-secondary tabular-nums whitespace-nowrap"
+            :data-testid="`pnl-export-count-${file}`"
+          >
+            {{ t('history.pnl.export.rows_count', { count: formatCount(exportCounts[file]) }, exportCounts[file]) }}
           </span>
-          <span class="block mt-0.5 text-xs text-rui-text-secondary">
-            {{ t(EXPORT_FILE_META[file].descriptionKey) }}
-          </span>
-        </RuiCheckbox>
+        </div>
+      </div>
+
+      <div
+        v-if="selectedFiles.length > 0"
+        class="flex items-center gap-2 rounded-lg bg-rui-grey-50 dark:bg-rui-grey-900 px-3 py-2 text-xs text-rui-text-secondary"
+        data-testid="pnl-export-output-info"
+      >
+        <RuiIcon
+          :name="appSession ? 'lu-folder' : (selectedFiles.length > 1 ? 'lu-file-archive' : 'lu-file-spreadsheet')"
+          size="16"
+          class="shrink-0"
+        />
+        <span v-if="appSession">
+          {{ t('history.pnl.export.electron_hint', { count: selectedFiles.length }, selectedFiles.length) }}
+        </span>
         <span
-          class="shrink-0 text-xs font-medium text-rui-text-secondary tabular-nums whitespace-nowrap"
-          :data-testid="`pnl-export-count-${file}`"
+          v-else
+          class="font-mono truncate"
         >
-          {{ t('history.pnl.export.rows_count', { count: formatCount(exportCounts[file]) }, exportCounts[file]) }}
+          {{ outputFilename }}
         </span>
       </div>
     </div>
 
-    <div
-      v-if="selectedFiles.length > 0"
-      class="flex items-center gap-2 rounded-lg bg-rui-grey-50 dark:bg-rui-grey-900 px-3 py-2 text-xs text-rui-text-secondary"
-      data-testid="pnl-export-output-info"
+    <p
+      v-if="blockedReason"
+      class="shrink-0 text-xs text-rui-text-secondary"
+      data-testid="pnl-export-blocked"
     >
-      <RuiIcon
-        :name="appSession ? 'lu-folder' : (selectedFiles.length > 1 ? 'lu-file-archive' : 'lu-file-spreadsheet')"
-        size="16"
-        class="shrink-0"
-      />
-      <span v-if="appSession">
-        {{ t('history.pnl.export.electron_hint', { count: selectedFiles.length }, selectedFiles.length) }}
-      </span>
-      <span
-        v-else
-        class="font-mono truncate"
-      >
-        {{ outputFilename }}
-      </span>
-    </div>
+      {{ blockedReason }}
+    </p>
 
-    <div class="flex justify-end gap-2">
+    <div class="flex justify-end gap-2 shrink-0">
       <RuiButton
         variant="text"
         color="primary"
@@ -256,7 +284,7 @@ onBeforeUnmount(() => set(isExporting, false));
       </RuiButton>
       <RuiButton
         color="primary"
-        :disabled="selectedFiles.length === 0 || isExporting"
+        :disabled="selectedFiles.length === 0 || isExporting || !!blockedReason"
         :loading="isExporting"
         data-testid="pnl-export-submit"
         @click="handleExport()"
