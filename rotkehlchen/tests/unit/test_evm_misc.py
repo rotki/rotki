@@ -367,7 +367,7 @@ def test_spam_erc1155_transfers_are_not_returned(ethereum_inquirer: EthereumInqu
         'hash': str(hashes[idx]),
         'timeStamp': str(1700000000 + idx),
         'blockNumber': str(18000000 + idx),
-        'contractAddress': address.lower(),
+        'contractAddress': str(address).lower(),
         'tokenName': name,
         'tokenSymbol': 'NFT',
         'tokenID': '99',
