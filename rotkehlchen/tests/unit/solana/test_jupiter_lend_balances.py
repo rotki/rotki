@@ -1,20 +1,21 @@
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
 from rotkehlchen.assets.asset import SolanaToken
-from rotkehlchen.chain.solana.modules.jupiter.balances import (
-    JUPITER_LEND_EVENT_TYPES,
-    JupiterLendBalances,
-)
+from rotkehlchen.chain.solana.modules.jupiter.balances import JupiterLendBalances
 from rotkehlchen.chain.solana.modules.jupiter.constants import CPT_JUPITER
+from rotkehlchen.chain.solana.rpc import Signature
 from rotkehlchen.constants import ZERO
-from rotkehlchen.db.filtering import SolanaEventFilterQuery
-from rotkehlchen.errors.misc import NotSPLConformant
+from rotkehlchen.constants.assets import A_SOL
+from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.misc import NotSPLConformant, RemoteError
 from rotkehlchen.externalapis.jupiter import JupiterPosition, JupiterPositionReserve
 from rotkehlchen.fval import FVal
-from rotkehlchen.types import SolanaAddress, TokenKind
+from rotkehlchen.history.events.structures.solana_event import SolanaEvent
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.types import SolanaAddress, TimestampMS, TokenKind
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -68,19 +69,41 @@ def _positions(reserves: Sequence[tuple[SolanaAddress, FVal, FVal]]) -> list[Jup
     )]
 
 
-def test_jupiter_lend_balance_addresses_are_narrowed_by_lend_event_types(
+def test_jupiter_lend_balance_addresses_are_narrowed_by_borrow_event_types(
         jupiter_lend_balances: JupiterLendBalances,
+        database: DBHandler,
 ) -> None:
-    with patch.object(
-        SolanaEventFilterQuery,
-        'make',
-        wraps=SolanaEventFilterQuery.make,
-    ) as filter_make:
-        assert jupiter_lend_balances.addresses_with_jupiter_events([OWNER]) == []
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(cursor, SolanaEvent(
+            tx_ref=Signature.default(),
+            sequence_index=0,
+            timestamp=TimestampMS(1000),
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            asset=A_SOL,
+            amount=FVal(1),
+            location_label=OWNER,
+            counterparty=CPT_JUPITER,
+        ))
 
-    filter_make.assert_called_once()
-    assert filter_make.call_args.kwargs['counterparties'] == [CPT_JUPITER]
-    assert filter_make.call_args.kwargs['type_and_subtype_combinations'] == JUPITER_LEND_EVENT_TYPES  # noqa: E501
+    with patch.object(jupiter_lend_balances.jupiter, 'get_positions') as get_positions:
+        assert jupiter_lend_balances.query_balances([OWNER]) == {}
+        get_positions.assert_not_called()
+
+    with database.user_write() as cursor:
+        DBHistoryEvents(database).add_history_event(cursor, SolanaEvent(
+            tx_ref=Signature.default(),
+            sequence_index=1,
+            timestamp=TimestampMS(1000),
+            event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.DEPOSIT_TO_PROTOCOL,
+            asset=A_SOL,
+            amount=FVal(1),
+            location_label=OWNER,
+            counterparty=CPT_JUPITER,
+        ))
+
+    assert jupiter_lend_balances.addresses_with_jupiter_events([OWNER]) == [OWNER]
 
 
 def test_jupiter_lend_balances_return_empty_without_jupiter_events(
@@ -106,10 +129,10 @@ def test_jupiter_lend_balances_return_empty_without_positions(
         assert jupiter_lend_balances.query_balances([OWNER]) == {}
 
 
-@pytest.mark.vcr(filter_headers=['x-api-key'])
 def test_jupiter_lend_balances_include_collateral_and_debt(
         jupiter_lend_balances: JupiterLendBalances,
 ) -> None:
+    other_owner = SolanaAddress('11111111111111111111111111111111')
     usdc_token = _token(USDC_SOLANA, 6)
     jupusd_token = _token(JUPUSD_SOLANA, 6)
 
@@ -124,9 +147,18 @@ def test_jupiter_lend_balances_include_collateral_and_debt(
         patch.object(
             jupiter_lend_balances,
             'addresses_with_jupiter_events',
-            return_value=[OWNER],
+            return_value=[OWNER, other_owner],
         ),
-        patch.object(jupiter_lend_balances.jupiter, '_get_api_key', return_value=None),
+        patch.object(jupiter_lend_balances.jupiter, 'get_positions', side_effect=[
+            [
+                *_positions([(JUPUSD_SOLANA, FVal('6004.070026'), ZERO)]),
+                JupiterPosition(
+                    owner=other_owner,
+                    reserves=[JupiterPositionReserve(USDC_SOLANA, FVal(10), ZERO)],
+                ),
+            ],
+            _positions([(USDC_SOLANA, ZERO, FVal('1219809.898632'))]),
+        ]) as get_positions,
         patch(
             'rotkehlchen.chain.solana.modules.jupiter.balances.get_or_create_solana_token',
             side_effect=get_token,
@@ -136,12 +168,18 @@ def test_jupiter_lend_balances_include_collateral_and_debt(
             return_value={usdc_token: FVal('1'), jupusd_token: FVal('1')},
         ),
     ):
-        result = jupiter_lend_balances.query_balances([OWNER])
+        result = jupiter_lend_balances.query_balances([OWNER, other_owner])
 
+    assert get_positions.call_args_list == [
+        call(owners=[OWNER, other_owner], market='main'),
+        call(owners=[OWNER, other_owner], market='ethena'),
+    ]
     assert result[OWNER].assets[jupusd_token][CPT_JUPITER].amount == FVal('6004.070026')
     assert result[OWNER].assets[jupusd_token][CPT_JUPITER].value == FVal('6004.070026')
     assert result[OWNER].liabilities[usdc_token][CPT_JUPITER].amount == FVal('1219809.898632')
     assert result[OWNER].liabilities[usdc_token][CPT_JUPITER].value == FVal('1219809.898632')
+    assert result[other_owner].assets[usdc_token][CPT_JUPITER].amount == FVal(10)
+    assert len(result[other_owner].liabilities) == 0
 
 
 def test_jupiter_lend_balances_keep_amounts_without_price(
@@ -155,9 +193,10 @@ def test_jupiter_lend_balances_keep_amounts_without_price(
             'addresses_with_jupiter_events',
             return_value=[OWNER],
         ),
-        patch.object(jupiter_lend_balances.jupiter, 'get_positions', return_value=_positions([
-            (USDC_SOLANA, FVal('500'), FVal(0)),
-        ])),
+        patch.object(jupiter_lend_balances.jupiter, 'get_positions', side_effect=[
+            _positions([(USDC_SOLANA, FVal('500'), ZERO)]),
+            RemoteError('ethena unavailable'),
+        ]),
         patch(
             'rotkehlchen.chain.solana.modules.jupiter.balances.get_or_create_solana_token',
             return_value=usdc_token,

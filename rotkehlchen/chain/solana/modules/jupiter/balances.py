@@ -10,6 +10,7 @@ from rotkehlchen.constants import ZERO
 from rotkehlchen.db.filtering import SolanaEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.misc import NotSPLConformant, RemoteError
+from rotkehlchen.externalapis.jupiter import JUPITER_BORROW_MARKETS
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -27,11 +28,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
-JUPITER_LEND_EVENT_TYPES: Final = (
-    (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
-    (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED),
-    (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REDEEM_WRAPPED),
-    (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+JUPITER_BORROW_EVENT_TYPES: Final = (
     (HistoryEventType.MINT, HistoryEventSubType.NFT),
     (HistoryEventType.SPEND, HistoryEventSubType.FEE),
     (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_TO_PROTOCOL),
@@ -58,21 +55,24 @@ class JupiterLendBalances:
             self,
             addresses: list[SolanaAddress],
     ) -> list[SolanaAddress]:
-        """Return addresses that have decoded Jupiter events in the DB."""
+        """Return addresses with Jupiter Borrow events. Earn tokens are wallet balances."""
+        if not addresses:
+            return []
+
         with self.database.conn.read_ctx() as cursor:
             events = DBHistoryEvents(self.database).get_history_events_internal(
                 cursor=cursor,
                 filter_query=SolanaEventFilterQuery.make(
                     location_labels=list(addresses),
                     counterparties=[CPT_JUPITER],
-                    type_and_subtype_combinations=JUPITER_LEND_EVENT_TYPES,
+                    type_and_subtype_combinations=JUPITER_BORROW_EVENT_TYPES,
                 ),
             )
 
-        return [
-            SolanaAddress(address) for address in {event.location_label for event in events}
-            if address is not None
-        ]
+        return sorted({
+            SolanaAddress(event.location_label) for event in events
+            if event.location_label is not None
+        })
 
     def query_balances(
             self,
@@ -85,11 +85,11 @@ class JupiterLendBalances:
         token_assets: dict[SolanaAddress, Asset] = {}
         address_positions: dict[SolanaAddress, list[tuple[SolanaAddress, FVal, FVal]]] = {}
 
-        for address in addresses:
+        for market in JUPITER_BORROW_MARKETS:
             try:
-                positions = self.jupiter.get_positions(owner=address)
+                positions = self.jupiter.get_positions(owners=addresses, market=market)
             except RemoteError as e:
-                log.error('Failed to query Jupiter Lend positions for %s due to %s. Skipping.', address, e)  # noqa: E501
+                log.error('Failed to query Jupiter Lend positions in market %s due to %s. Skipping.', market, e)  # noqa: E501
                 continue
 
             for position in positions:
@@ -97,7 +97,7 @@ class JupiterLendBalances:
                     if reserve.collateral_amount == 0 and reserve.debt_amount == 0:
                         continue
 
-                    address_positions.setdefault(address, []).append((
+                    address_positions.setdefault(position.owner, []).append((
                         reserve.token,
                         reserve.collateral_amount,
                         reserve.debt_amount,
