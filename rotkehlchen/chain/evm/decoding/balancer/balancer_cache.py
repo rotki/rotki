@@ -42,7 +42,7 @@ def query_balancer_data(
     if inquirer.chain_id == ChainID.SONIC and version != 1:
         query_beets_pools_and_gauges(inquirer, version)
     elif reload_all:
-        ensure_balancer_snapshot(inquirer, version)
+        ensure_balancer_snapshot(inquirer, version, force_refresh=True)
 
     with GlobalDBHandler().conn.write_ctx() as write_cursor:
         globaldb_update_cache_last_ts(

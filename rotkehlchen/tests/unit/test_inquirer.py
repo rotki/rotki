@@ -2513,6 +2513,10 @@ def test_balancer_snapshot_prices_an_untagged_lp_token(database, inquirer_defi):
             return_value={pool.evm_address: 2},
         ),
         patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.snapshot_version_addresses',
+            return_value={pool.evm_address},
+        ),
+        patch(
             'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
             return_value={
                 'chain_id': ChainID.ETHEREUM.value,

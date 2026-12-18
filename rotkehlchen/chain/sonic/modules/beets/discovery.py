@@ -1,9 +1,6 @@
-import logging
 from threading import Lock
 from typing import TYPE_CHECKING, Final, Literal
 
-from rotkehlchen.assets.asset import UnderlyingToken, normalize_underlying_token_weights
-from rotkehlchen.assets.utils import TokenEncounterInfo, get_or_create_evm_token
 from rotkehlchen.chain.evm.contracts import EvmContract
 from rotkehlchen.chain.evm.decoding.balancer.constants import (
     BALANCER_CACHE_TYPE_MAPPING,
@@ -12,6 +9,7 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import (
     CPT_BEETS_V2,
     CPT_BEETS_V3,
 )
+from rotkehlchen.chain.evm.decoding.balancer.snapshot import SnapshotPool, store_pool_tokens
 from rotkehlchen.chain.evm.decoding.balancer.v2.constants import (
     BALANCER_V2_POOL_REGISTERED_ABI,
     VAULT_ADDRESS as V2_VAULT_ADDRESS,
@@ -21,7 +19,8 @@ from rotkehlchen.chain.evm.decoding.balancer.v3.constants import (
     VAULT_ADDRESS as V3_VAULT_ADDRESS,
 )
 from rotkehlchen.chain.evm.types import string_to_evm_address
-from rotkehlchen.constants.misc import ONE
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.globaldb.cache import (
     globaldb_get_general_cache_values,
     globaldb_get_unique_cache_value,
@@ -29,8 +28,7 @@ from rotkehlchen.globaldb.cache import (
     globaldb_set_unique_cache_value,
 )
 from rotkehlchen.globaldb.handler import GlobalDBHandler
-from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.types import CacheType, TokenKind
+from rotkehlchen.types import CacheType
 from rotkehlchen.utils.misc import bytes32hexstr_to_address
 
 if TYPE_CHECKING:
@@ -38,9 +36,6 @@ if TYPE_CHECKING:
 
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.types import ChecksumEvmAddress
-
-logger = logging.getLogger(__name__)
-log = RotkehlchenLogsAdapter(logger)
 
 _GAUGE_FACTORY: Final = string_to_evm_address('0xE6338D702941998102Fc4D7550A36EA9E833bd7C')
 _GAUGE_FACTORY_ABI: Final[ABI] = [{
@@ -170,36 +165,41 @@ def query_beets_pools_and_gauges(
             return
 
         registrations = _discover_pools(inquirer, version, from_block, to_block)
+        pools = []
+        incomplete_pools = set()
+        if len(registrations) > 0:
+            metadata = inquirer.get_multiple_erc20_contracts_info(list(registrations))
+            for pool, tokens in registrations.items():
+                if len(tokens) == 0 or not {'name', 'symbol', 'decimals'} <= (info := metadata.get(pool, {})).keys():  # noqa: E501
+                    incomplete_pools.add(pool)
+                    continue
+
+                pools.append(SnapshotPool(
+                    address=pool,
+                    name=info['name'],
+                    symbol=info['symbol'],
+                    decimals=info['decimals'],
+                    tokens=tokens,
+                    gauges=(),
+                ))
+            store_pool_tokens(inquirer, protocol, pools)
+
+        completed_pools = registrations.keys() - incomplete_pools
         gauges = _discover_gauges(
             inquirer=inquirer,
             from_block=from_block,
             to_block=to_block,
-            pools=known_pools | registrations.keys(),
+            pools=known_pools | completed_pools,
         )
-        if len(registrations) > 0:
-            metadata = inquirer.get_multiple_erc20_contracts_info(list(registrations))
-            encounter = TokenEncounterInfo(description=f'Discovering {protocol} pools', should_notify=False)  # noqa: E501
-            for pool, tokens in registrations.items():
-                if len(tokens) == 0 or not {'name', 'symbol', 'decimals'} <= (info := metadata.get(pool, {})).keys():  # noqa: E501
-                    log.warning('Incomplete token metadata for %s pool %s', protocol, pool)
-                    continue
-
-                get_or_create_evm_token(
-                    userdb=inquirer.database,
-                    evm_address=pool,
-                    chain_id=inquirer.chain_id,
-                    protocol=protocol,
-                    name=info['name'],
-                    symbol=info['symbol'],
-                    decimals=info['decimals'],
-                    underlying_tokens=normalize_underlying_token_weights([
-                        UnderlyingToken(address=token, token_kind=TokenKind.ERC20, weight=ONE / len(tokens))  # noqa: E501
-                        for token in tokens
-                    ]),
-                    encounter=encounter,
-                )
 
         with globaldb.conn.write_ctx() as write_cursor:
-            globaldb_set_general_cache_values(write_cursor, (cache_type, chain), registrations)
+            globaldb_set_general_cache_values(write_cursor, (cache_type, chain), completed_pools)
             globaldb_set_general_cache_values(write_cursor, (gauge_cache_type, chain), gauges)
-            globaldb_set_unique_cache_value(write_cursor, checkpoint_key, str(to_block))
+            if len(incomplete_pools) == 0:
+                globaldb_set_unique_cache_value(write_cursor, checkpoint_key, str(to_block))
+
+        if incomplete_pools:
+            raise RemoteError(
+                f'Incomplete token metadata for {protocol} pools {sorted(incomplete_pools)}',
+                cause=FailureCause.BAD_DATA,
+            )

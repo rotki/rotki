@@ -23,6 +23,7 @@ from rotkehlchen.chain.evm.decoding.balancer.balancer_cache import (
     query_balancer_data,
     read_balancer_pools_and_gauges_from_cache,
 )
+from rotkehlchen.chain.evm.decoding.balancer.snapshot import ensure_balancer_snapshot
 from rotkehlchen.chain.evm.decoding.beefy_finance.constants import CPT_BEEFY_FINANCE
 from rotkehlchen.chain.evm.decoding.beefy_finance.utils import query_beefy_vaults
 from rotkehlchen.chain.evm.decoding.curve.constants import (
@@ -91,6 +92,7 @@ from rotkehlchen.types import (
     CacheType,
     ChainID,
     SupportedBlockchain,
+    TokenKind,
 )
 
 if TYPE_CHECKING:
@@ -1063,18 +1065,24 @@ def test_balancer_cache(ethereum_inquirer, existing_cache, spam_pool):
             'gauges': [gauge],
         }],
     }
-    with patch(
-        'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
-        return_value=snapshot,
-    ) as request:
-        for _ in range(2):
-            assert ethereum_inquirer.ensure_cache_data_is_updated(
-                cache_type=CacheType.BALANCER_V2_POOLS,
-                query_method=query_balancer_data,
-                cache_key_parts=(chain_id,),
-                force_refresh=True,
-            ) == RemoteDataQueryStatus.NEW_DATA
-        assert request.call_count == 1
+    with (
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.snapshot_version_addresses',
+            return_value={pool, gauge},
+        ),
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
+            return_value=snapshot,
+        ) as request,
+    ):
+        assert ethereum_inquirer.ensure_cache_data_is_updated(
+            cache_type=CacheType.BALANCER_V2_POOLS,
+            query_method=query_balancer_data,
+            cache_key_parts=(chain_id,),
+            force_refresh=True,
+        ) == RemoteDataQueryStatus.NEW_DATA
+        assert ensure_balancer_snapshot(ethereum_inquirer, version=2) is False
+        request.assert_called_once()
 
     assert (asset := GlobalDBHandler.get_evm_token(pool, ChainID.ETHEREUM)) is not None
     if spam_pool:
@@ -1084,6 +1092,11 @@ def test_balancer_cache(ethereum_inquirer, existing_cache, spam_pool):
     else:
         assert asset.protocol == 'balancer-v2'
         assert [token.address for token in asset.underlying_tokens] == [underlying]
+        with ethereum_inquirer.database.conn.read_ctx() as cursor:
+            for address in (pool, underlying):
+                assert cursor.execute('SELECT 1 FROM assets WHERE identifier=?', (
+                    evm_address_to_identifier(address, ChainID.ETHEREUM, TokenKind.ERC20),
+                )).fetchone() == (1,)
     expected_pools, expected_gauges = {pool}, {gauge}
     if existing_cache:
         expected_pools |= BALANCER_SOME_EXPECTED_POOLS

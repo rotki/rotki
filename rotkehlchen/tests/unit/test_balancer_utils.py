@@ -43,6 +43,7 @@ def test_beets_discovery_checkpoints_confirmed_blocks(sonic_inquirer) -> None:
         read_balancer_pools_and_gauges_from_cache,
     )
     from rotkehlchen.chain.sonic.modules.beets.discovery import query_beets_pools_and_gauges
+    from rotkehlchen.constants.resolver import evm_address_to_identifier
     from rotkehlchen.errors.cause import FailureCause
     from rotkehlchen.errors.misc import RemoteError
     from rotkehlchen.globaldb.cache import globaldb_get_unique_cache_value
@@ -65,7 +66,11 @@ def test_beets_discovery_checkpoints_confirmed_blocks(sonic_inquirer) -> None:
         raise RemoteError('RPC timed out', cause=FailureCause.NETWORK)
 
     with (
-        patch.object(sonic_inquirer, 'get_latest_block_number', side_effect=[500_064, 500_065]),
+        patch.object(
+            sonic_inquirer,
+            'get_latest_block_number',
+            side_effect=[500_064, 500_064, 500_065],
+        ),
         patch.object(sonic_inquirer, 'get_logs', side_effect=get_logs),
         patch.object(sonic_inquirer, 'multicall_specific', return_value=[([underlying],)]),
         patch.object(
@@ -76,9 +81,19 @@ def test_beets_discovery_checkpoints_confirmed_blocks(sonic_inquirer) -> None:
         patch.object(
             sonic_inquirer,
             'get_multiple_erc20_contracts_info',
-            return_value={pool: {'name': 'Beets LP', 'symbol': 'BPT', 'decimals': 18}},
+            side_effect=[
+                {pool: {'symbol': 'BPT', 'decimals': 18}},
+                {pool: {'name': 'Beets LP', 'symbol': 'BPT', 'decimals': 18}},
+            ],
         ),
     ):
+        with pytest.raises(RemoteError, match='Incomplete token metadata'):
+            query_beets_pools_and_gauges(sonic_inquirer, version=3)
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            assert globaldb_get_unique_cache_value(
+                cursor=cursor,
+                key_parts=(CacheType.BEETS_DISCOVERY_BLOCK, '3'),
+            ) is None
         query_beets_pools_and_gauges(sonic_inquirer, version=3)
         with pytest.raises(RemoteError, match='RPC timed out'):
             query_beets_pools_and_gauges(sonic_inquirer, version=3)
@@ -96,3 +111,7 @@ def test_beets_discovery_checkpoints_confirmed_blocks(sonic_inquirer) -> None:
             cursor=cursor,
             key_parts=(CacheType.BEETS_DISCOVERY_BLOCK, '3'),
         ) == '500000'
+    with sonic_inquirer.database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT 1 FROM assets WHERE identifier=?', (
+            evm_address_to_identifier(underlying, ChainID.SONIC),
+        )).fetchone() == (1,)

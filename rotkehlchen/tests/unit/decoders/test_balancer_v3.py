@@ -8,6 +8,7 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V3
+from rotkehlchen.chain.evm.decoding.balancer.snapshot import ensure_balancer_snapshot
 from rotkehlchen.chain.evm.decoding.balancer.v3.constants import VAULT_ADDRESS
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ZERO
@@ -45,7 +46,37 @@ if TYPE_CHECKING:
 @pytest.mark.parametrize('ethereum_accounts', [['0x18B5602e067e8D21A077B81914a48f84Fe82Be82']])
 def test_add_liquidity_imbalanced(ethereum_inquirer: EthereumInquirer, ethereum_accounts: list[ChecksumEvmAddress]) -> None:  # noqa: E501
     tx_hash = deserialize_evm_tx_hash('0xbc89bf067bc7ca7cff308538c90401fce967bbfeb11c588454011ff5e1aa21a9')  # noqa: E501
-    events, _ = get_decoded_events_of_transaction(evm_inquirer=ethereum_inquirer, tx_hash=tx_hash)
+    with (
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.snapshot_version_addresses',
+            return_value={pool := string_to_evm_address('0xF2d8ad2984aA8050dD1CA1e74b862b165f7a622A')},  # noqa: E501
+        ),
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
+            return_value={
+                'chain_id': ethereum_inquirer.chain_id.value,
+                'version': 3,
+                'block': 23_000_000,
+                'pools': [{
+                    'address': pool,
+                    'name': 'Rezerve Lido Blackhole',
+                    'symbol': 'wstETHR',
+                    'decimals': 18,
+                    'tokens': [
+                        '0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0',
+                        '0xb4444468e444f89e1c2CAc2F1D3ee7e336cBD1f5',
+                    ],
+                    'gauges': [],
+                }],
+            },
+        ),
+    ):
+        assert ensure_balancer_snapshot(ethereum_inquirer, version=3) is True
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=ethereum_inquirer,
+        tx_hash=tx_hash,
+        load_global_caches=[CPT_BALANCER_V3],
+    )
     assert events == [EvmEvent(
         tx_ref=tx_hash,
         sequence_index=0,
@@ -464,6 +495,10 @@ def test_gauge_deposit(ethereum_manager, ethereum_accounts: list[ChecksumEvmAddr
         patch(
             'rotkehlchen.chain.evm.decoding.decoder.balancer_snapshot_addresses',
             return_value={pool: 3, gauge: 3},
+        ),
+        patch(
+            'rotkehlchen.chain.evm.decoding.balancer.snapshot.snapshot_version_addresses',
+            return_value={pool, gauge},
         ),
         patch(
             'rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get',
