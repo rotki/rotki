@@ -4,8 +4,7 @@ from http import HTTPStatus
 from typing import Any, get_args
 
 import pytest
-from mcp import types
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client, types
 
 from rotkehlchen.mcp import accounting, analytics, server
 from rotkehlchen.mcp.backend import BackendOutcome
@@ -166,13 +165,14 @@ def test_apply_remediation_requires_user_approval(
             log_level='ERROR',
             privacy_mode='balanced',
         )
-        async with create_connected_server_and_client_session(
+        async with Client(
             mcp_server,
+            mode='legacy',
             elicitation_callback=None if client_answer == 'unsupported' else elicitation_callback,
         ) as client:
             result = await client.call_tool('apply_remediation', {'plan_id': PLAN_ID})
-        assert result.structuredContent is not None
-        return result.structuredContent
+        assert result.structured_content is not None
+        return result.structured_content
 
     result = _run(call())
     applied = ('TASK', f'data_issues/remediation_plans/{PLAN_ID}/apply')

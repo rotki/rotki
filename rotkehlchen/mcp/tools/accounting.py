@@ -2,7 +2,8 @@ import asyncio
 from typing import Any, Literal
 
 from mcp import types
-from mcp.server.fastmcp import Context  # noqa: TC002  # FastMCP injects it by its annotation
+from mcp.server.mcpserver import Context  # noqa: TC002  # MCPServer injects it by its annotation
+from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, Field
 
 from rotkehlchen.mcp import accounting
@@ -282,10 +283,17 @@ async def apply_remediation(plan_id: str, ctx: Context) -> dict[str, Any]:
     if (state := plan['result']['state']) != 'pending':
         return accounting.error_result('plan_not_pending', f'The plan is {state}')
 
-    answer = await ctx.elicit(
-        message=accounting.describe_plan_for_approval(plan['result']),
-        schema=RemediationApproval,
-    )
+    try:
+        answer = await ctx.elicit(
+            message=accounting.describe_plan_for_approval(plan['result']),
+            schema=RemediationApproval,
+        )
+    except NoBackChannelError:
+        return accounting.error_result(
+            'approval_unavailable',
+            'This MCP client cannot show approval prompts, so the plan cannot be applied '
+            "from here. A transaction can instead be redecoded from rotki's history view",
+        )
     if answer.action != 'accept' or answer.data.approve is not True:
         await asyncio.to_thread(
             accounting.reject_remediation_plan,

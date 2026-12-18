@@ -24,24 +24,18 @@ def test_setup_server_should_register_discovered_tools(monkeypatch) -> None:
     tools = []
     init_args: dict[str, object] = {}
 
-    class MockFastMCP:
+    class MockMCPServer:
         def __init__(
                 self,
                 name: str,
                 log_level: str,
-                host: str,
-                port: int,
                 auth: Any,
                 token_verifier: Any,
-                transport_security: TransportSecuritySettings,
         ) -> None:
             init_args['name'] = name
             init_args['log_level'] = log_level
-            init_args['host'] = host
-            init_args['port'] = port
             init_args['auth'] = auth
             init_args['token_verifier'] = token_verifier
-            init_args['transport_security'] = transport_security
 
         def add_tool(
                 self,
@@ -51,7 +45,7 @@ def test_setup_server_should_register_discovered_tools(monkeypatch) -> None:
         ) -> None:
             tools.append((name, description, fn))
 
-    monkeypatch.setattr(server, 'FastMCP', MockFastMCP)
+    monkeypatch.setattr(server, 'MCPServer', MockMCPServer)
 
     def fake_tool() -> dict[str, Any]:
         return {'result': 'ok'}
@@ -70,17 +64,8 @@ def test_setup_server_should_register_discovered_tools(monkeypatch) -> None:
 
     assert init_args['name'] == SERVICE_NAME
     assert init_args['log_level'] == 'DEBUG'
-    assert init_args['host'] == '127.0.0.1'
-    assert init_args['port'] == 4445
     assert init_args['auth'] is None
     assert init_args['token_verifier'] is None
-    assert isinstance(
-        transport_security := init_args['transport_security'],
-        TransportSecuritySettings,
-    )
-    assert transport_security.enable_dns_rebinding_protection is True
-    assert transport_security.allowed_hosts == ['127.0.0.1:4445']
-    assert transport_security.allowed_origins == ['http://127.0.0.1:4445']
     assert len(tools) == 1
     assert tools[0][:2] == ('fake_tool', None)
     assert tools[0][2] is not fake_tool
@@ -89,14 +74,14 @@ def test_setup_server_should_register_discovered_tools(monkeypatch) -> None:
 def test_setup_server_should_enable_bearer_authentication(monkeypatch, tmp_path: Path) -> None:
     init_args: dict[str, object] = {}
 
-    class MockFastMCP:
+    class MockMCPServer:
         def __init__(self, **kwargs: Any) -> None:
             init_args.update(kwargs)
 
         def add_tool(self, fn: Any, name: str, description: str | None = None) -> None:
             pass
 
-    monkeypatch.setattr(server, 'FastMCP', MockFastMCP)
+    monkeypatch.setattr(server, 'MCPServer', MockMCPServer)
     monkeypatch.setattr(server, 'discover_tools', list)
 
     server.setup_server(
@@ -149,7 +134,9 @@ def test_streamable_http_should_authenticate_before_protocol_handling(
     headers = {'Accept': 'application/json, text/event-stream'}
     try:
         with TestClient(
-            mcp_server.streamable_http_app(),
+            mcp_server.streamable_http_app(
+                transport_security=server.build_transport_security(host='127.0.0.1', port=4445),
+            ),
             base_url='http://127.0.0.1:4445',
         ) as client:
             unauthorized = client.post('/mcp', json=request, headers=headers)
@@ -209,23 +196,20 @@ def test_setup_server_should_gate_premium_tools(monkeypatch) -> None:
     """A premium-gated tool is wrapped so it can't run without an active subscription."""
     tools = []
 
-    class MockFastMCP:
+    class MockMCPServer:
         def __init__(
                 self,
                 name: str,
                 log_level: str,
-                host: str,
-                port: int,
                 auth: Any,
                 token_verifier: Any,
-                transport_security: TransportSecuritySettings,
         ) -> None:
             pass
 
         def add_tool(self, fn: Any, name: str, description: str | None = None) -> None:
             tools.append((name, description, fn))
 
-    monkeypatch.setattr(server, 'FastMCP', MockFastMCP)
+    monkeypatch.setattr(server, 'MCPServer', MockMCPServer)
 
     calls = []
 
@@ -281,21 +265,19 @@ def test_usage_analytics_should_only_track_premium_wall(
     })
     session = MagicMock(client_params=client_params)
     request_context = MagicMock(session=session, meta=None)
-    mcp_server = MagicMock()
-    mcp_server.get_context.return_value.request_context = request_context
+    ctx = MagicMock(request_context=request_context)
     tracker = MagicMock()
 
     def gated_tool() -> dict[str, str]:
         return {'error': error}
 
     wrapped = server._track_usage_analytics(
-        server=mcp_server,
         tracker=tracker,
         tool_function=gated_tool,
         tool_name='get_balances',
     )
 
-    assert asyncio.run(wrapped()) == {'error': error}
+    assert asyncio.run(wrapped(mcp_ctx=ctx)) == {'error': error}
     tracker.track.assert_called_once_with(
         session=session,
         client_params=client_params,
@@ -316,12 +298,12 @@ def test_privacy_mode_should_not_be_exposed_as_an_mcp_tool() -> None:
 
 
 def test_run_server_should_use_streamable_http_transport(monkeypatch) -> None:
-    setup_kwargs = {}
-    transports = []
+    setup_kwargs: dict[str, Any] = {}
+    run_kwargs: dict[str, Any] = {}
 
     class MockServer:
-        def run(self, transport: str) -> None:
-            transports.append(transport)
+        def run(self, **kwargs: Any) -> None:
+            run_kwargs.update(kwargs)
 
     def mock_setup_server(**kwargs: Any) -> MockServer:
         setup_kwargs.update(kwargs)
@@ -345,11 +327,18 @@ def test_run_server_should_use_streamable_http_transport(monkeypatch) -> None:
     finally:
         sse_logger.setLevel(previous_level)
 
-    assert setup_kwargs['host'] == '127.0.0.1'
-    assert setup_kwargs['port'] == 4445
     assert setup_kwargs['session_key'] is None
     assert setup_kwargs['session_db'] is None
-    assert transports == ['streamable-http']
+    assert run_kwargs['transport'] == 'streamable-http'
+    assert run_kwargs['host'] == '127.0.0.1'
+    assert run_kwargs['port'] == 4445
+    assert isinstance(
+        transport_security := run_kwargs['transport_security'],
+        TransportSecuritySettings,
+    )
+    assert transport_security.enable_dns_rebinding_protection is True
+    assert transport_security.allowed_hosts == ['127.0.0.1:4445']
+    assert transport_security.allowed_origins == ['http://127.0.0.1:4445']
 
 
 def test_run_server_should_use_stdio_transport(monkeypatch) -> None:

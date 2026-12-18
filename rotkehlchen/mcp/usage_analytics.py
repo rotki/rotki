@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Final, Literal
 from weakref import WeakKeyDictionary, WeakSet
@@ -23,18 +24,19 @@ from rotkehlchen.utils.misc import is_production
 
 if TYPE_CHECKING:
     from mcp.server.session import ServerSession
-    from mcp.types import InitializeRequestParams, RequestParams
+    from mcp.types import InitializeRequestParams, RequestParamsMeta
     from pydantic import BaseModel
 
 MODEL_METADATA_KEYS: Final = ('model', 'modelId', 'model_id')
 McpAnalyticsEvent = Literal['mcp_gated', 'mcp_tool_used', 'mcp_usage']
 
 
-def _model_from_metadata(metadata: BaseModel | None) -> str | None:
+def _model_from_metadata(metadata: BaseModel | Mapping[str, Any] | None) -> str | None:
     if metadata is None:
         return None
 
-    if (extra := metadata.model_extra) is None:
+    extra = metadata if isinstance(metadata, Mapping) else metadata.model_extra
+    if extra is None:
         return None
 
     for key in MODEL_METADATA_KEYS:
@@ -46,12 +48,12 @@ def _model_from_metadata(metadata: BaseModel | None) -> str | None:
 
 def _model_from_client(
         client_params: InitializeRequestParams,
-        request_meta: RequestParams.Meta | None,
+        request_meta: RequestParamsMeta | None,
 ) -> str:
     for metadata in (
         request_meta,
         client_params.meta,
-        client_params.clientInfo,
+        client_params.client_info,
         client_params,
     ):
         if (model := _model_from_metadata(metadata)) is not None:
@@ -62,14 +64,14 @@ def _model_from_client(
 
 def create_mcp_usage_analytics(
         client_params: InitializeRequestParams,
-        request_meta: RequestParams.Meta | None,
+        request_meta: RequestParamsMeta | None,
 ) -> dict[str, str]:
     """Create the MCP client details sent to Sigil.
 
     MCP does not define a model field. Clients that want to expose it can add one to
     request ``_meta``, initialize ``_meta``, ``clientInfo``, or the initialize params.
     """
-    client_info = client_params.clientInfo
+    client_info = client_params.client_info
     data = {
         'clientName': client_info.name,
         'clientVersion': client_info.version,
@@ -87,7 +89,7 @@ def create_mcp_usage_analytics(
 def maybe_submit_mcp_analytics(
         events: list[tuple[McpAnalyticsEvent, dict[str, Any]]],
         client_params: InitializeRequestParams,
-        request_meta: RequestParams.Meta | None,
+        request_meta: RequestParamsMeta | None,
 ) -> None:
     """Submit MCP events when analytics are enabled.
 
@@ -130,7 +132,7 @@ class McpUsageAnalyticsTracker:
             self,
             session: ServerSession,
             client_params: InitializeRequestParams,
-            request_meta: RequestParams.Meta | None,
+            request_meta: RequestParamsMeta | None,
             tool_name: str,
     ) -> None:
         """Record a model and each distinct tool at most once per session."""
@@ -151,7 +153,7 @@ class McpUsageAnalyticsTracker:
             self,
             session: ServerSession,
             client_params: InitializeRequestParams,
-            request_meta: RequestParams.Meta | None,
+            request_meta: RequestParamsMeta | None,
     ) -> None:
         """Record the first premium wall encountered during a session."""
         if session in self._reported_gates:
@@ -168,7 +170,7 @@ class McpUsageAnalyticsTracker:
             self,
             events: list[tuple[McpAnalyticsEvent, dict[str, Any]]],
             client_params: InitializeRequestParams,
-            request_meta: RequestParams.Meta | None,
+            request_meta: RequestParamsMeta | None,
     ) -> None:
         if not events:
             return
