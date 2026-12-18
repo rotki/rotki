@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from rotkehlchen.accounting.cost_basis.eth2 import Eth2StakingCostBasis, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     LiquidityPoolOperation,
+    UserPoolsInput,
     allocate_proportional_total,
     group_liquidity_pool_operations,
     is_generated_lp_profit_event,
@@ -89,7 +90,7 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
-from rotkehlchen.db.constants import LP_PROFIT_EXTRA_DATA_KEY
+from rotkehlchen.db.constants import LP_PROFIT_EXTRA_DATA_KEY, HistoryMappingState
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
@@ -97,6 +98,7 @@ from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES, FailureCause
 from rotkehlchen.errors.misc import RemoteError, StaleHistoryError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
@@ -122,7 +124,7 @@ from rotkehlchen.history.events.structures.eth2 import (
     EthDepositEvent,
     EthWithdrawalEvent,
 )
-from rotkehlchen.history.events.structures.evm_event import EvmEvent
+from rotkehlchen.history.events.structures.evm_event import LP_OPERATION_EXTRA_DATA_KEY, EvmEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
     HistoryEventSubType,
@@ -165,7 +167,6 @@ if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.settings import DBSettings
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
-    from rotkehlchen.types import ChecksumEvmAddress
     from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
@@ -267,6 +268,36 @@ class _PoolTransfer:
 def _leg_id(event: HistoryBaseEntry) -> int:
     assert event.identifier is not None
     return event.identifier
+
+
+def _lp_operation_matches_profit(
+        exit_lp_op: Any,
+        expected_op_id: Any,
+) -> bool:
+    """Verify an exit event's lp_operation metadata does not contradict the profit adjustment."""
+    return not isinstance(exit_lp_op, dict) or (
+        exit_lp_op.get('operation_type') in (None, 'exit') and (
+            not isinstance(expected_op_id, str) or
+            not isinstance(exit_lp_op.get('operation_id'), str) or
+            exit_lp_op['operation_id'] == expected_op_id
+        )
+    )
+
+
+def _persisted_exit_suppresses_profit(
+        cursor: DBCursor,
+        exit_id: int,
+        from_ts: TimestampMS,
+) -> bool:
+    """Whether an already-materialized exit before `from_ts` realized PnL or carried basis."""
+    return cursor.execute(
+        'SELECT 1 FROM event_cost_basis WHERE event_identifier=? AND timestamp < ? '
+        "AND direction='spend' AND ("
+        f"json_extract(lots_consumed_json, '$[0].{BASIS_TRANSFER_IN_EVENT_ID}') "
+        'IS NOT NULL OR (is_taxable=1 AND realized_pnl IS NOT NULL AND '
+        f"json_extract(lots_consumed_json, '$[0].{COUNTS_COST_BASIS}')=1))",
+        (exit_id, from_ts),
+    ).fetchone() is not None
 
 
 def _canonical_leg(event: HistoryBaseEntry) -> tuple[str, FVal, int]:
@@ -449,6 +480,7 @@ class _CostBasisPass:
         self.pool_operations: dict[int, LiquidityPoolOperation] = {}
         self._pool_transfers: dict[int, _PoolTransfer] = {}
         self._suppressed_profit_exits: set[int] = set()
+        self._suppressed_profit_event_ids: set[int] = set()
         self._pending_exits: set[int] = set()
         self._waiting_profit: dict[int, list[HistoryBaseEntry]] = {}
         self._stored_pool_weights: dict[int, tuple[list[str], FVal]] = {}
@@ -655,6 +687,7 @@ class _CostBasisPass:
         profit = (event.extra_data or {})[LP_PROFIT_EXTRA_DATA_KEY]
         exit_id = profit['exit_event_id']
         if (
+            _leg_id(event) in self._suppressed_profit_event_ids or
             exit_id in self._suppressed_profit_exits or
             (rule := self.rules.get(event)) is None or not rule.taxable
         ):
@@ -2767,7 +2800,7 @@ def _detect_incomplete_swaps(
         treat_eth2_as_eth: bool,
         cost_basis_pass: _CostBasisPass,
         *,
-        user_pool_addresses: set[tuple[int, ChecksumEvmAddress]] | None = None,
+        user_pool_addresses: UserPoolsInput | None = None,
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
@@ -3274,7 +3307,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         settings = database.get_settings(cursor)
         rules = _Rules(database=database, cursor=cursor)
         ignored_asset_ids = database.get_ignored_asset_ids(cursor=cursor)
-        user_pool_addresses = DBLiquidityPools(database).get_pool_addresses(cursor=cursor)
+        user_pool_addresses = DBLiquidityPools(database).get_pool_share_tokens(cursor=cursor)
         ignored_action_ids = database.get_ignored_action_ids(cursor)
         standalone_resolutions = _load_standalone_swap_resolutions(cursor)
         tracked_eth_accounts: set[str] = set(database.get_blockchain_accounts(cursor).eth)
@@ -3462,6 +3495,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             filter_query=event_filter,
         )
 
+        lp_profit_events: list[HistoryBaseEntry] = []
         for ev in raw_events:
             if not ev.extra_data:
                 continue
@@ -3471,24 +3505,112 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 ev.extra_data.pop(LP_PROFIT_EXTRA_DATA_KEY, None)
                 continue
             cost_basis_pass.pool_leg_ids.add(_leg_id(ev))
-            exit_id = ev.extra_data[LP_PROFIT_EXTRA_DATA_KEY]['exit_event_id']
-            cost_basis_pass._pending_exits.add(exit_id)
-            if from_ts is None or ev.timestamp < from_ts:
-                continue
-            if cursor.execute(
-                'SELECT 1 FROM event_cost_basis WHERE event_identifier=? AND timestamp < ? '
-                "AND direction='spend' AND ("
-                f"json_extract(lots_consumed_json, '$[0].{BASIS_TRANSFER_IN_EVENT_ID}') "
-                'IS NOT NULL OR (is_taxable=1 AND realized_pnl IS NOT NULL AND '
-                f"json_extract(lots_consumed_json, '$[0].{COUNTS_COST_BASIS}')=1))",
-                (exit_id, from_ts),
-            ).fetchone() is not None:
-                cost_basis_pass._suppressed_profit_exits.add(exit_id)
+            lp_profit_events.append(ev)
 
-    # An adjustment can precede its burn in the same transaction. Only wait for
-    # burns in this pass, since earlier ones were checked against persisted rows.
-    if cost_basis_pass._pending_exits:
-        cost_basis_pass._pending_exits.intersection_update(ev.identifier for ev in raw_events)
+        raw_events_by_id = {ev.identifier: ev for ev in raw_events if ev.identifier is not None}
+        customized_profit_ids: set[int] = set()
+        in_window_profit_events: list[HistoryBaseEntry] = []
+        if lp_profit_events:
+            profit_states = events_db.get_event_mapping_states(
+                cursor=cursor,
+                location=None,
+                entry_identifiers=[_leg_id(ev) for ev in lp_profit_events],
+            )
+            customized_profit_ids = {
+                event_id for event_id, states in profit_states.items()
+                if HistoryMappingState.CUSTOMIZED in states
+            }
+            missing_exit_ids = {
+                ev.extra_data[LP_PROFIT_EXTRA_DATA_KEY]['exit_event_id']
+                for ev in lp_profit_events
+                if ev.extra_data is not None and
+                ev.extra_data[LP_PROFIT_EXTRA_DATA_KEY]['exit_event_id'] not in raw_events_by_id
+            }
+            persisted_exits: dict[int, tuple[str, str, str | None, int, str, str | None, int, int]] = {}  # noqa: E501
+            if missing_exit_ids:
+                placeholders = ','.join('?' * len(missing_exit_ids))
+                for row in cursor.execute(
+                    'SELECT he.identifier, he.group_identifier, he.location, he.location_label, '
+                    'he.timestamp, he.type, he.extra_data, he.ignored, '
+                    'EXISTS(SELECT 1 FROM ignored_actions ia WHERE ia.identifier=he.group_identifier) '  # noqa: E501
+                    f'FROM history_events he WHERE he.identifier IN ({placeholders})',
+                    tuple(missing_exit_ids),
+                ):
+                    persisted_exits[row[0]] = row[1:]
+
+            for ev in lp_profit_events:
+                assert ev.extra_data is not None
+                ev_id = _leg_id(ev)
+                profit = ev.extra_data[LP_PROFIT_EXTRA_DATA_KEY]
+                exit_id: int = profit['exit_event_id']
+                expected_op_id = profit.get('operation_id')
+                is_customized = ev_id in customized_profit_ids
+
+                if (exit_ev := raw_events_by_id.get(exit_id)) is not None:
+                    exit_lp_op = (exit_ev.extra_data or {}).get(LP_OPERATION_EXTRA_DATA_KEY)
+                    if (
+                        exit_ev.group_identifier == ev.group_identifier and
+                        exit_ev.location == ev.location and
+                        exit_ev.location_label == ev.location_label and
+                        exit_ev.maybe_get_direction() == EventDirection.OUT and
+                        _lp_operation_matches_profit(exit_lp_op, expected_op_id)
+                    ):
+                        cost_basis_pass._pending_exits.add(exit_id)
+                        in_window_profit_events.append(ev)
+                        if (
+                            from_ts is not None and
+                            exit_ev.timestamp < from_ts <= ev.timestamp and
+                            _persisted_exit_suppresses_profit(cursor, exit_id, from_ts)
+                        ):
+                            cost_basis_pass._suppressed_profit_exits.add(exit_id)
+                    elif not is_customized:
+                        cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
+                    continue
+
+                persisted = persisted_exits.get(exit_id)
+                if persisted is None:
+                    if not is_customized:
+                        cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
+                    continue
+
+                (
+                    exit_group, exit_location, exit_label, exit_ts,
+                    exit_type_str, exit_extra_raw, exit_ignored, group_ignored,
+                ) = persisted
+                exit_lp_op = None
+                if exit_extra_raw:
+                    try:
+                        parsed_extra = json.loads(exit_extra_raw)
+                        if isinstance(parsed_extra, dict):
+                            exit_lp_op = parsed_extra.get(LP_OPERATION_EXTRA_DATA_KEY)
+                    except json.JSONDecodeError:
+                        exit_lp_op = None
+                try:
+                    exit_type = HistoryEventType.deserialize(exit_type_str)
+                except DeserializationError:
+                    exit_type = None
+                is_valid_pre_checkpoint = (
+                    start_ts != 0 and
+                    exit_ts < start_ts and
+                    exit_ignored == 0 and
+                    group_ignored == 0 and
+                    exit_group == ev.group_identifier and
+                    exit_location == ev.location and
+                    exit_label == ev.location_label and
+                    exit_type in (HistoryEventType.SPEND, HistoryEventType.DEPOSIT) and
+                    _lp_operation_matches_profit(exit_lp_op, expected_op_id)
+                )
+                if not is_valid_pre_checkpoint:
+                    if not is_customized:
+                        cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
+                    continue
+                if (
+                    from_ts is not None and
+                    ev.timestamp >= from_ts and
+                    _persisted_exit_suppresses_profit(cursor, exit_id, from_ts)
+                ):
+                    cost_basis_pass._suppressed_profit_exits.add(exit_id)
+
     treat_eth2_as_eth = settings.treat_eth2_as_eth
     events = raw_events
     swapped_asset_ids = resolve_bucket_asset_ids(
@@ -3520,6 +3642,26 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         bucket_cache=bucket_cache,
         single_exchange_labels=single_exchange_labels,
     )
+    if in_window_profit_events:
+        exit_id_to_op: dict[int, LiquidityPoolOperation] = {}
+        for operation in cost_basis_pass.pool_operations.values():
+            if operation.operation_type == 'exit':
+                for leg in operation.out_events:
+                    exit_id_to_op[_leg_id(leg)] = operation
+        for ev in in_window_profit_events:
+            ev_id = _leg_id(ev)
+            if ev_id in customized_profit_ids:
+                continue
+            assert ev.extra_data is not None
+            profit = ev.extra_data[LP_PROFIT_EXTRA_DATA_KEY]
+            exit_op = exit_id_to_op.get(profit['exit_event_id'])
+            expected_op_id = profit.get('operation_id')
+            if (
+                exit_op is None or
+                not exit_op.is_complete or
+                (isinstance(expected_op_id, str) and exit_op.operation_id != expected_op_id)
+            ):
+                cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
 
     cost_basis_pass.matched_transfers.index_events(events)
 

@@ -188,6 +188,65 @@ def test_pool_invalidation_matches_lp_token_asset(
         assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == '1500'
 
 
+def test_pool_with_separate_lp_token_address(
+        database: DBHandler,
+        pools: DBLiquidityPools,
+) -> None:
+    from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+
+    share_address = make_evm_address()
+    with pytest.raises(InputError, match='Invalid LP token address'):
+        pools.add_pool(
+            ChainID.ETHEREUM, POOL, lp_token_address=string_to_evm_address('invalid'),
+        )
+
+    history = DBHistoryEvents(database)
+    share_asset = Asset(f'eip155:1/erc20:{share_address}')
+    with database.user_write() as cursor:
+        cursor.execute(
+            'INSERT OR IGNORE INTO assets(identifier) VALUES (?)',
+            (share_asset.identifier,),
+        )
+        history.add_history_event(
+            cursor,
+            make_ethereum_event(
+                index=0,
+                asset=share_asset,
+                timestamp=TimestampMS(2500),
+                address=ZERO_ADDRESS,
+            ),
+            skip_tracking=True,
+        )
+
+    pool = pools.add_pool(
+        ChainID.ETHEREUM,
+        POOL,
+        label='Separate share pool',
+        lp_token_address=string_to_evm_address(str(share_address).lower()),
+    )
+    assert pool.lp_token_address == share_address
+    assert pool.share_token_address == share_address
+    assert pool.lp_token_identifier == share_asset.identifier
+    with database.conn.read_ctx() as cursor:
+        assert pools.get_pool_share_tokens(cursor) == {(1, POOL): share_address}
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == '2500'
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == '2500'
+
+    with database.user_write() as cursor:
+        cursor.execute(
+            'DELETE FROM key_value_cache WHERE name IN (?, ?)',
+            (
+                DBCacheStatic.STALE_BALANCES_FROM_TS.value,
+                DBCacheStatic.STALE_COST_BASIS_FROM_TS.value,
+            ),
+        )
+    pools.remove_pool(ChainID.ETHEREUM, POOL)
+    with database.conn.read_ctx() as cursor:
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) == '2500'
+        assert database.get_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS) == '2500'
+
+
 @pytest.mark.usefixtures('pools')
 def test_lp_method_invalidation(database: DBHandler) -> None:
     with database.user_write() as cursor:

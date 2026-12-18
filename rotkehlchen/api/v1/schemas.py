@@ -4616,6 +4616,7 @@ class LiquidityPoolSchema(Schema):
 
 class AddLiquidityPoolSchema(LiquidityPoolSchema):
     label = fields.String(load_default=None)
+    lp_token_address = EvmAddressField(load_default=None)
 
 
 class AccountingRuleIdSchema(Schema):

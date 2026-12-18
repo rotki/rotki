@@ -2120,7 +2120,77 @@ class DBHistoryEvents:
                 ) != 1:
                     return f'Tried to remove history event with id {identifier} which does not exist'  # noqa: E501
 
+        if identifiers:
+            self._delete_orphaned_lp_profit_adjustments(
+                deleted_identifiers=identifiers,
+                force_delete=force_delete,
+            )
+
         return None
+
+    def _delete_orphaned_lp_profit_adjustments(
+            self,
+            deleted_identifiers: list[int],
+            force_delete: bool,
+    ) -> None:
+        """Remove uncustomized LP profit adjustments whose source exit event was deleted."""
+        with self.db.user_write() as write_cursor:
+            lp_state = HistoryMappingState.LP_PROFIT_ADJUSTMENT.serialize_for_db()
+            customized_state = HistoryMappingState.CUSTOMIZED.serialize_for_db()
+            placeholders = ','.join('?' * len(deleted_identifiers))
+            rows = write_cursor.execute(
+                'SELECT H.identifier, H.group_identifier, H.entry_type '
+                'FROM history_events H '
+                'WHERE H.extra_data IS NOT NULL AND json_valid(H.extra_data) '
+                f'AND json_extract(H.extra_data, ?) IN ({placeholders}) '
+                'AND EXISTS ('
+                'SELECT 1 FROM history_events_mappings M '
+                'WHERE M.parent_identifier=H.identifier AND M.name=? AND M.value=?'
+                ') '
+                'AND NOT EXISTS ('
+                'SELECT 1 FROM history_events_mappings M '
+                'WHERE M.parent_identifier=H.identifier AND M.name=? AND M.value=?'
+                ')',
+                (
+                    f'$.{LP_PROFIT_EXTRA_DATA_KEY}.exit_event_id',
+                    *deleted_identifiers,
+                    HISTORY_MAPPING_KEY_STATE,
+                    lp_state,
+                    HISTORY_MAPPING_KEY_STATE,
+                    customized_state,
+                ),
+            ).fetchall()
+            if not rows:
+                return
+
+            to_delete: list[int] = []
+            if force_delete:
+                to_delete = [row[0] for row in rows]
+            else:
+                evm_btc = (
+                    HistoryBaseEntryType.EVM_EVENT.serialize_for_db(),
+                    HistoryBaseEntryType.BITCOIN_EVENT.serialize_for_db(),
+                )
+                by_group: dict[str, list[tuple[int, int]]] = {}
+                for ev_id, group_id, entry_type in rows:
+                    by_group.setdefault(group_id, []).append((ev_id, entry_type))
+                for group_id, group_rows in by_group.items():
+                    if any(entry_type in evm_btc for _, entry_type in group_rows):
+                        total_in_group = write_cursor.execute(
+                            'SELECT COUNT(*) FROM history_events WHERE group_identifier=?',
+                            (group_id,),
+                        ).fetchone()[0]
+                        if total_in_group <= len(group_rows):
+                            continue
+                    to_delete.extend(ev_id for ev_id, _ in group_rows)
+
+            if to_delete:
+                delete_placeholders = ','.join('?' * len(to_delete))
+                self.delete_events_and_track(
+                    write_cursor=write_cursor,
+                    where_clause=f'WHERE identifier IN ({delete_placeholders})',
+                    where_bindings=tuple(to_delete),
+                )
 
     def reset_eth_staking_data(
             self,

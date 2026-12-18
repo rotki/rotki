@@ -4052,9 +4052,15 @@ class RestAPI:
             chain_id: ChainID,
             address: ChecksumEvmAddress,
             label: str | None,
+            lp_token_address: ChecksumEvmAddress | None = None,
     ) -> Response:
         try:
-            pool = DBLiquidityPools(self.rotkehlchen.data.db).add_pool(chain_id, address, label)
+            pool = DBLiquidityPools(self.rotkehlchen.data.db).add_pool(
+                chain_id=chain_id,
+                address=address,
+                label=label,
+                lp_token_address=lp_token_address,
+            )
         except InputError as e:
             return api_response(FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.CONFLICT))
 

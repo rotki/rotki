@@ -30,17 +30,23 @@ def test_liquidity_pools(rotkehlchen_api_server: APIServer) -> None:
     eth = assert_proper_sync_response_with_result(requests.put(url, json=data | {'label': 'LP'}))
     assert eth['created_at'] > 0
     assert eth == {
-        'chain_id': 1, 'address': address, 'label': 'LP', 'created_at': eth['created_at'],
+        'chain_id': 1,
+        'address': address,
+        'lp_token_address': None,
+        'label': 'LP',
+        'created_at': eth['created_at'],
     }
     assert_error_response(
         requests.put(url, json=data),
         contained_in_msg='already exists',
         status_code=HTTPStatus.CONFLICT,
     )
+    share_token = make_evm_address()
     base = assert_proper_sync_response_with_result(requests.put(
-        url, json=data | {'chain_id': 8453},
+        url, json=data | {'chain_id': 8453, 'lp_token_address': str(share_token).lower()},
     ))
     assert base['label'] is None
+    assert base['lp_token_address'] == share_token
     assert assert_proper_sync_response_with_result(requests.get(url)) == [eth, base]
     filtered = requests.get(url, params={'chain_id': 1})
     assert assert_proper_sync_response_with_result(filtered) == [eth]
@@ -63,6 +69,14 @@ def test_pool_validation(rotkehlchen_api_server: APIServer) -> None:
 
     assert_error_response(
         requests.put(url, json={'chain_id': 1, 'address': 'invalid'}),
+        contained_in_msg='not an ethereum address',
+    )
+    assert_error_response(
+        requests.put(url, json={
+            'chain_id': 1,
+            'address': make_evm_address(),
+            'lp_token_address': 'invalid',
+        }),
         contained_in_msg='not an ethereum address',
     )
     assert assert_proper_sync_response_with_result(requests.get(url)) == []

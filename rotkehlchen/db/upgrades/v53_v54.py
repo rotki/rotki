@@ -961,6 +961,7 @@ CREATE TABLE IF NOT EXISTS remediation_plan_audit (
 CREATE TABLE IF NOT EXISTS user_liquidity_pools (
     chain_id INTEGER NOT NULL,
     address TEXT NOT NULL,
+    lp_token_address TEXT,
     label TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (chain_id, address)

@@ -544,7 +544,10 @@ def test_user_pool(database: DBHandler, historian: Mock) -> None:
 @pytest.mark.parametrize('missing', ['entry', 'exit'])
 def test_missing_price(database: DBHandler, historian: Mock, missing: str) -> None:
     _store(database, _round_trip())
-    historian.query_historical_price.side_effect = [ZERO] if missing == 'entry' else [ONE, None]
+    historian.query_historical_price.side_effect = (
+        [ZERO] if missing == 'entry'
+        else [ONE, NoPriceForGivenTimestamp(A_DAI, A_EUR, Timestamp(APRIL // 1000))]
+    )
     result = process_liquidity_pool_profits(database, historian)
     assert [gap.reason for gap in result.gaps] == ['missing_price']
     assert _generated(database) == []
@@ -652,9 +655,8 @@ def test_lp_task_manager(task_manager: TaskManager, historian: Mock) -> None:
     ):
         assert task_manager.trigger_liquidity_pool_profit_processing(protocol=CPT_CURVE)
         kwargs = spawn.call_args.kwargs
-        assert kwargs['method'] is process_liquidity_pool_profits
+        assert kwargs['method'] == task_manager._run_liquidity_pool_profits
         assert kwargs['protocol'] == CPT_CURVE
-        assert kwargs['database'] is task_manager.database
         assert task_manager.trigger_liquidity_pool_profit_processing(
             chain_id=ChainID.GNOSIS, pool_address=POOL,
         )
@@ -892,3 +894,185 @@ def test_end_to_end_lp_profit_cost_basis_and_wallet_invariance(
     )
     summary_after_sale = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
     assert summary_after_sale['totals']['total_pnl'] == total_after_sale_pnl
+
+
+def test_incomplete_exit_withholds_adjustment_and_consumes_shares(
+        database: DBHandler,
+        historian: Mock,
+) -> None:
+    """Incomplete Balancer exits must not fabricate losses or leave burned shares reusable."""
+    _method(database, 'value')
+    join = _operation(DECEMBER, [(A_DAI, '100')], '10', log=1)
+    incomplete_exit = _operation(APRIL, [(A_DAI, '60')], '10', exit_pool=True, log=2)
+    for leg in incomplete_exit:
+        assert leg.extra_data is not None
+        leg.extra_data['lp_operation']['incomplete'] = True
+    _store(database, [*join, *incomplete_exit])
+    result = process_liquidity_pool_profits(database, historian)
+    assert [(gap.reason, gap.operation_id) for gap in result.gaps] == [
+        ('incomplete_operation', 'log:2'),
+    ]
+    assert result.generated_events == []
+    assert _generated(database) == []
+
+
+def test_partial_incomplete_burn_followed_by_complete_exit(
+        database: DBHandler,
+        historian: Mock,
+) -> None:
+    """A partial incomplete burn consumes its shares so subsequent exits cannot reuse them."""
+    _method(database, 'value')
+    join = _operation(DECEMBER, [(A_DAI, '100')], '10', log=1)
+    partial_incomplete = _operation(APRIL, [(A_DAI, '20')], '4', exit_pool=True, log=2)
+    for leg in partial_incomplete:
+        assert leg.extra_data is not None
+        leg.extra_data['lp_operation']['incomplete'] = True
+    complete_exit = _operation(APRIL + 1000, [(A_DAI, '75')], '6', exit_pool=True, log=3)
+    over_burn = _operation(APRIL + 2000, [(A_DAI, '20')], '2', exit_pool=True, log=4)
+    _store(database, [*join, *partial_incomplete, *complete_exit, *over_burn])
+    result = process_liquidity_pool_profits(database, historian)
+    assert [(gap.reason, gap.operation_id, gap.unmatched_shares) for gap in result.gaps] == [
+        ('incomplete_operation', 'log:2', ZERO),
+        ('unmatched_shares', 'log:4', FVal(2)),
+    ]
+    event, = result.generated_events
+    assert event.event_type == HistoryEventType.RECEIVE
+    assert event.amount == FVal(15)
+    assert event.extra_data is not None
+    assert event.extra_data['lp_profit']['operation_id'] == 'log:3'
+
+
+def test_token_mode_skips_price_queries_during_oracle_outage(
+        task_manager: TaskManager,
+        historian: Mock,
+) -> None:
+    """Token mode must not query entry prices or stall scheduling during an oracle outage."""
+    database = task_manager.database
+    _store(database, _round_trip())
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            auto_create_profit_events=True,
+            lp_profit_calculation_method=LiquidityPoolProfitCalculationMethod.TOKEN,
+        ))
+    historian.query_historical_price.side_effect = RemoteError(cause=FailureCause.NETWORK)
+    with (
+        patch('rotkehlchen.tasks.manager.PriceHistorian', return_value=historian),
+        patch.object(task_manager, '_spawn_historical_balance_processing') as balances,
+    ):
+        tasks = task_manager._maybe_process_liquidity_pool_profits()
+        assert tasks is not None
+        task, = tasks
+        task.join(timeout=10)
+        assert task.dead
+        result = task.get()
+        assert not result.gaps
+        assert len(result.generated_events) == 1
+        assert (result.generated_events[0].asset, result.generated_events[0].amount) == (A_DAI, 10)
+        historian.query_historical_price.assert_not_called()
+        assert task_manager._maybe_process_historical_balances() is balances.return_value
+
+
+def test_value_mode_price_outage_backs_off_and_unblocks_balances(
+        task_manager: TaskManager,
+        historian: Mock,
+) -> None:
+    """Value-mode price outages preserve adjustments, back off retries, and unblock balances."""
+    database = task_manager.database
+    _store(database, _round_trip())
+    with database.user_write() as cursor:
+        database.set_settings(cursor, ModifiableDBSettings(
+            auto_create_profit_events=True,
+            lp_profit_calculation_method=LiquidityPoolProfitCalculationMethod.VALUE,
+        ))
+    original, = process_liquidity_pool_profits(database, historian).generated_events
+    with database.user_write() as cursor:
+        mark_lp_profit_stale(cursor)
+
+    now = Timestamp(1_750_000_000)
+    historian.query_historical_price.side_effect = RemoteError(cause=FailureCause.NETWORK)
+    with (
+        patch('rotkehlchen.tasks.manager.PriceHistorian', return_value=historian),
+        patch('rotkehlchen.tasks.manager.ts_now', side_effect=lambda: now),
+        patch.object(task_manager, '_spawn_historical_balance_processing') as balances,
+    ):
+        tasks = task_manager._maybe_process_liquidity_pool_profits()
+        assert tasks is not None
+        task, = tasks
+        task.join(timeout=10)
+        assert task.dead
+        result = task.get()
+        assert [gap.reason for gap in result.gaps] == ['transient_price_failure']
+        assert _generated(database) == [original]
+
+        # Backed off: periodic LP retries wait out the cooldown, and balances are NOT blocked.
+        assert task_manager._maybe_process_liquidity_pool_profits() is None
+        assert task_manager._maybe_process_historical_balances() is balances.return_value
+
+        # After cooldown expires and oracle recovers, retry runs and clears backoff.
+        now = Timestamp(now + 10_000)
+        historian.query_historical_price.side_effect = None
+        historian.query_historical_price.return_value = ONE
+        retry_tasks = task_manager._maybe_process_liquidity_pool_profits()
+        assert retry_tasks is not None
+        retry_task, = retry_tasks
+        retry_task.join(timeout=10)
+        assert retry_task.dead
+        assert not retry_task.get().gaps
+        with database.conn.read_ctx() as cursor:
+            assert not lp_profit_processing_due(cursor)
+
+
+def test_user_pool_with_separate_share_contract(
+        database: DBHandler,
+        historian: Mock,
+) -> None:
+    """A user-marked pool with a separate share token contract produces normal LP profit."""
+    from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+    from rotkehlchen.tests.utils.factories import make_evm_address
+
+    share_address = make_evm_address()
+    share_token = get_or_create_evm_token(
+        userdb=database,
+        chain_id=ChainID.GNOSIS,
+        evm_address=share_address,
+        symbol='SHARES',
+        name='Separate Share Token',
+        decimals=18,
+    )
+    join_tx, exit_tx = make_evm_tx_hash(), make_evm_tx_hash()
+    _store(database, [
+        EvmEvent(
+            tx_ref=join_tx, sequence_index=0, timestamp=TimestampMS(DECEMBER),
+            location=LOCATION_GNOSIS, location_label=TEST_ADDR1, address=POOL,
+            asset=A_DAI, amount=FVal(100),
+            event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.NONE,
+        ),
+        EvmEvent(
+            tx_ref=join_tx, sequence_index=1, timestamp=TimestampMS(DECEMBER),
+            location=LOCATION_GNOSIS, location_label=TEST_ADDR1, address=ZERO_ADDRESS,
+            asset=share_token, amount=FVal(10),
+            event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE,
+        ),
+        EvmEvent(
+            tx_ref=exit_tx, sequence_index=0, timestamp=TimestampMS(APRIL),
+            location=LOCATION_GNOSIS, location_label=TEST_ADDR1, address=ZERO_ADDRESS,
+            asset=share_token, amount=FVal(10),
+            event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.NONE,
+        ),
+        EvmEvent(
+            tx_ref=exit_tx, sequence_index=1, timestamp=TimestampMS(APRIL),
+            location=LOCATION_GNOSIS, location_label=TEST_ADDR1, address=POOL,
+            asset=A_DAI, amount=FVal(110),
+            event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE,
+        ),
+    ])
+    DBLiquidityPools(database).add_pool(
+        ChainID.GNOSIS, POOL, lp_token_address=share_address,
+    )
+    result = process_liquidity_pool_profits(database, historian)
+    assert not result.gaps
+    event, = result.generated_events
+    assert event.event_type == HistoryEventType.RECEIVE
+    assert event.amount == FVal(10)
+    assert event.extra_data is not None
+    assert event.extra_data['lp_profit']['protocol'] == f'user_pool:100:{POOL}'

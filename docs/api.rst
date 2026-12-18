@@ -15856,7 +15856,7 @@ events. Virtual Curve gauge deposits and withdrawals remain separate.
    List user-marked pools.
 
    :query int chain_id: Optional numeric EVM chain ID.
-   :resjson array result: Pools with ``chain_id``, checksummed ``address``, nullable ``label`` and ``created_at`` in Unix seconds.
+   :resjson array result: Pools with ``chain_id``, checksummed ``address``, nullable checksummed ``lp_token_address`` (when separate from ``address``), nullable ``label`` and ``created_at`` in Unix seconds.
 
 .. http:put:: /api/(version)/accounting/liquidity_pools
 
@@ -15864,6 +15864,7 @@ events. Virtual Curve gauge deposits and withdrawals remain separate.
 
    :reqjson int chain_id: Numeric EVM chain ID.
    :reqjson string address: Pool contract address.
+   :reqjson optional[string] lp_token_address: Share token contract address when different from ``address``.
    :reqjson optional[string] label: Display name.
    :statuscode 409: The pool is already marked on this chain.
 

@@ -1,5 +1,6 @@
 """Identify the wallet legs of liquidity operations independently of accounting policy."""
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal, getcontext
 from typing import TYPE_CHECKING, Final, Literal
@@ -39,8 +40,13 @@ if TYPE_CHECKING:
 
 
 type _OperationType = Literal['join', 'exit']
+type _OperationSource = Literal['log', 'contract', 'wrapped']
 type _Owner = tuple[str, LocationIdentifier, str | None, str]
-type _Group = tuple[_Owner, str, str]
+type _Group = tuple[_Owner, _OperationSource, str]
+type UserPoolsInput = (
+    Mapping[tuple[int, ChecksumEvmAddress], ChecksumEvmAddress] |
+    AbstractSet[tuple[int, ChecksumEvmAddress]]
+)
 _LP_PROTOCOLS: Final = {
     *BALANCER_VERSION_MAPPING, *LP_TOKEN_AS_POOL_PROTOCOLS, CPT_CURVE, CPT_UNISWAP_V1,
     CPT_UNISWAP_V3, CPT_UNISWAP_V4, CPT_SUSHISWAP, CPT_ONEINCH_LIQUIDITY, CPT_ACROSS,
@@ -73,6 +79,7 @@ class LiquidityPoolOperation:
     ignored_legs: tuple[HistoryBaseEntry, ...]
     is_complete: bool
     missing_reason: str | None
+    source: _OperationSource = 'log'
 
     @property
     def legs(self) -> tuple[HistoryBaseEntry, ...]:
@@ -116,17 +123,21 @@ def is_generated_lp_profit_event(event: HistoryBaseEntry) -> bool:
 def group_liquidity_pool_operations(
         events: Sequence[HistoryBaseEntry],
         ignored_asset_ids: set[str],
-        user_pool_addresses: AbstractSet[tuple[int, ChecksumEvmAddress]] = frozenset(),
+        user_pool_addresses: UserPoolsInput = frozenset(),
 ) -> dict[int, LiquidityPoolOperation]:
     """Map each participating input index to its operation, including excluded asset legs.
 
     A decoder's log identity takes precedence over contract and legacy wrapped-leg matching.
     Without a log, multiple possible share legs are ambiguous and cannot safely be paired.
     """
-    pool_tokens = {
-        f'eip155:{chain}/erc20:{address}': (chain, address)
-        for chain, address in user_pool_addresses
-    }
+    if isinstance(user_pool_addresses, Mapping):
+        pool_share_tokens = dict(user_pool_addresses)
+    else:
+        pool_share_tokens = {(chain, address): address for chain, address in user_pool_addresses}
+    token_to_pools: defaultdict[tuple[int, str], list[ChecksumEvmAddress]] = defaultdict(list)
+    for (chain, pool_addr), share_addr in pool_share_tokens.items():
+        token_to_pools[chain, f'eip155:{chain}/erc20:{share_addr}'].append(pool_addr)
+
     groups: defaultdict[_Group, list[int]] = defaultdict(list)
     metadata: dict[_Group, dict[str, str]] = {}
     conflicting: set[_Group] = set()
@@ -150,23 +161,30 @@ def group_liquidity_pool_operations(
 
         owner = (event.group_identifier, event.location, event.location_label, protocol)
         wrapped = _WRAPPED_LEGS.get((event.event_type, event.event_subtype))
-        address = None
-        if user_pool_addresses and isinstance(event, EvmEvent):
+        matched_pool: tuple[int, ChecksumEvmAddress, ChecksumEvmAddress] | None = None
+        if pool_share_tokens and isinstance(event, EvmEvent):
             chain = location_to_chain_id(event.location)
             if (
-                (token := pool_tokens.get(event.asset.identifier)) is not None and
-                token[0] == chain
+                event.address is not None and
+                (pool_share := pool_share_tokens.get((chain, event.address))) is not None
             ):
-                address = token[1]
-            elif event.address is not None and (chain, event.address) in user_pool_addresses:
-                address = event.address
+                matched_pool = (chain, event.address, pool_share)
+            elif (
+                (candidates := token_to_pools.get((chain, event.asset.identifier))) is not None and
+                len(candidates) == 1
+            ):
+                pool_addr = candidates[0]
+                matched_pool = (chain, pool_addr, pool_share_tokens[chain, pool_addr])
 
-        if isinstance(tag := extra.get(LP_OPERATION_EXTRA_DATA_KEY), dict) and (
-            isinstance(operation_id := tag.get('operation_id'), str)
-        ):
-            key = (owner, 'log', operation_id)
-            if tag.get('incomplete') is True:
-                incomplete.add(key)
+        tag = extra.get(LP_OPERATION_EXTRA_DATA_KEY)
+        if isinstance(tag, dict) and isinstance(operation_id := tag.get('operation_id'), str):
+            key: _Group = (owner, 'log', operation_id)
+            if (
+                wrapped is not None and
+                isinstance(tagged_op_type := tag.get('operation_type'), str) and
+                tagged_op_type != wrapped
+            ):
+                conflicting.add(key)
             data = metadata.setdefault(key, {})
             for name in ('operation_type', 'pool_id', 'pool_address', 'lp_token'):
                 if (
@@ -174,11 +192,14 @@ def group_liquidity_pool_operations(
                     data.setdefault(name, value) != value
                 ):
                     conflicting.add(key)
-        elif address is not None:
-            key = ((*owner[:3], 'user'), 'contract', address)
+        elif wrapped is not None and protocol in _LP_PROTOCOLS:
+            key = (owner, 'wrapped', wrapped)
+        elif matched_pool is not None:
+            pool_chain, pool_addr, share_addr = matched_pool
+            key = ((*owner[:3], f'user_pool:{pool_chain}:{pool_addr}'), 'contract', pool_addr)
             metadata[key] = {
-                'pool_address': address,
-                'lp_token': f'eip155:{chain}/erc20:{address}',
+                'pool_address': pool_addr,
+                'lp_token': f'eip155:{pool_chain}/erc20:{share_addr}',
             }
         elif wrapped is not None:
             key = (owner, 'wrapped', wrapped)
@@ -187,6 +208,9 @@ def group_liquidity_pool_operations(
             continue
         else:
             continue
+
+        if isinstance(tag, dict) and tag.get('incomplete') is True:
+            incomplete.add(key)
         if event.event_subtype == HistoryEventSubType.FEE or event.maybe_get_direction() in (
             EventDirection.IN, EventDirection.OUT,
         ):
@@ -235,8 +259,15 @@ def group_liquidity_pool_operations(
                 len(incoming) > 1
             ) else 'join'
         shares = outgoing if kind == 'exit' else incoming
-        if source == 'contract' and not any(ev.asset.identifier == lp_token for ev in shares):
-            continue
+        counterparts = incoming if kind == 'exit' else outgoing
+        if source == 'contract':
+            if not any(ev.asset.identifier == lp_token for ev in shares):
+                continue
+            # Plain movements of the share token with no underlying token legs are transfers.
+            if not any(ev.asset.identifier != lp_token for ev in counterparts) and all(
+                ev.event_subtype == HistoryEventSubType.NONE for ev in (*outgoing, *incoming)
+            ):
+                continue
         if lp_token is None and len(shares) == 1:
             lp_token = shares[0].asset.identifier
 
@@ -260,6 +291,7 @@ def group_liquidity_pool_operations(
             pool_address=data.get('pool_address'), lp_token=lp_token, operation_id=operation_id,
             out_events=tuple(outgoing), in_events=tuple(incoming), fee_events=tuple(charges),
             ignored_legs=ignored, is_complete=reason is None, missing_reason=reason,
+            source=source,
         )
         result.update(dict.fromkeys(sorted(indices), operation))
 
