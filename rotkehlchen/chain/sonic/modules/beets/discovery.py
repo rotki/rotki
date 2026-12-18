@@ -22,14 +22,15 @@ from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.globaldb.cache import (
+    globaldb_get_general_cache_last_queried_ts_by_key,
     globaldb_get_general_cache_values,
     globaldb_get_unique_cache_value,
-    globaldb_set_general_cache_values,
+    globaldb_set_general_cache_values_at_ts,
     globaldb_set_unique_cache_value,
 )
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.types import CacheType
-from rotkehlchen.utils.misc import bytes32hexstr_to_address
+from rotkehlchen.utils.misc import bytes32hexstr_to_address, ts_now
 
 if TYPE_CHECKING:
     from eth_typing import ABI
@@ -193,8 +194,16 @@ def query_beets_pools_and_gauges(
         )
 
         with globaldb.conn.write_ctx() as write_cursor:
-            globaldb_set_general_cache_values(write_cursor, (cache_type, chain), completed_pools)
-            globaldb_set_general_cache_values(write_cursor, (gauge_cache_type, chain), gauges)
+            for key, values in (
+                ((cache_type, chain), completed_pools),
+                ((gauge_cache_type, chain), gauges),
+            ):
+                # Partial progress must not postpone the next automatic discovery.
+                timestamp = globaldb_get_general_cache_last_queried_ts_by_key(
+                    cursor=write_cursor,
+                    key_parts=key,
+                ) if len(incomplete_pools) != 0 else ts_now()
+                globaldb_set_general_cache_values_at_ts(write_cursor, key, values, timestamp)
             if len(incomplete_pools) == 0:
                 globaldb_set_unique_cache_value(write_cursor, checkpoint_key, str(to_block))
 

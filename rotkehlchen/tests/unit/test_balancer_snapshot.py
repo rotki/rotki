@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.chain.evm.decoding.balancer.snapshot import (
     ensure_balancer_snapshot,
     import_balancer_snapshot_for_activity,
@@ -15,7 +16,7 @@ from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.globaldb.cache import globaldb_get_unique_cache_value
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.tests.utils.factories import make_evm_address
-from rotkehlchen.types import CacheType, ChainID
+from rotkehlchen.types import CacheType, ChainID, TokenKind
 
 
 @pytest.mark.parametrize('reset', ['soft', 'hard'])
@@ -110,6 +111,47 @@ def test_balancer_snapshot_rejects_missing_index_entries(ethereum_inquirer):
             assert cursor.execute('SELECT 1 FROM assets WHERE identifier=?', (
                 evm_address_to_identifier(address, ChainID.ETHEREUM),
             )).fetchone() == (1,)
+
+
+def test_balancer_snapshot_preserves_collectible_at_pool_address(ethereum_inquirer):
+    pool = make_evm_address()
+    collectible = EvmToken.initialize(
+        address=pool,
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721,
+        collectible_id='123',
+        name='Collectible',
+        symbol='NFT',
+        decimals=0,
+    )
+    GlobalDBHandler.add_asset(collectible)
+    with (
+        patch('rotkehlchen.chain.evm.decoding.balancer.snapshot.snapshot_version_addresses', return_value={pool}),  # noqa: E501
+        patch('rotkehlchen.chain.evm.decoding.balancer.snapshot.request_get', return_value={
+            'chain_id': ChainID.ETHEREUM.value,
+            'version': 3,
+            'block': 23_000_000,
+            'pools': [{
+                'address': pool,
+                'name': 'Balancer pool',
+                'symbol': 'BPT',
+                'decimals': 18,
+                'tokens': [underlying := make_evm_address()],
+                'gauges': [],
+            }],
+        }),
+    ):
+        assert import_balancer_snapshot_for_activity(ethereum_inquirer, version=3) is True
+
+    assert (lp := GlobalDBHandler.get_evm_token_by_identifier(
+        evm_address_to_identifier(pool, ChainID.ETHEREUM, TokenKind.ERC20),
+    )) is not None
+    assert lp.protocol == 'balancer-v3'
+    assert [component.address for component in lp.underlying_tokens] == [underlying]
+    assert (nft := GlobalDBHandler.get_evm_token_by_identifier(collectible.identifier)) is not None
+    assert nft.to_dict() == collectible.to_dict()
+    with ethereum_inquirer.database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT 1 FROM assets WHERE identifier=?', (lp.identifier,)).fetchone() == (1,)  # noqa: E501
 
 
 def test_balancer_concurrent_import_failure_and_manual_recovery(ethereum_inquirer):

@@ -15,6 +15,7 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import (
     CPT_BALANCER_V3,
 )
 from rotkehlchen.constants.misc import ONE
+from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, UnableToDecryptRemoteData
@@ -159,7 +160,9 @@ def store_pool_tokens(
         with userdb.get_or_create_token_lock, userdb.user_write() as user_cursor:
             with globaldb.conn.write_ctx():
                 for pool in batch:
-                    existing = GlobalDBHandler.get_evm_token(pool.address, chain_id)
+                    existing = GlobalDBHandler.get_evm_token_by_identifier(
+                        evm_address_to_identifier(pool.address, chain_id, TokenKind.ERC20),
+                    )
                     if existing is not None and (
                         existing.protocol == SPAM_PROTOCOL or
                         (

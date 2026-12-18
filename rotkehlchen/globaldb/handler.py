@@ -669,6 +669,16 @@ class GlobalDBHandler:
         )
 
     @staticmethod
+    def get_evm_token_by_identifier(identifier: str) -> EvmToken | None:
+        """Get the exact EVM token, including placeholders, without using the resolver cache."""
+        return GlobalDBHandler._get_single_token_from_db(
+            table_name='evm_tokens',
+            token_class=EvmToken,
+            address_filter=('identifier', identifier),
+            extra_columns=['B.chain'],
+        )
+
+    @staticmethod
     def get_solana_token(address: SolanaAddress) -> SolanaToken | None:
         """Gets all details for a solana token by its address
 
