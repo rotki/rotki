@@ -93,6 +93,7 @@
     "@intlify/unplugin-vue-i18n": "catalog:",
     "@pinia/testing": "catalog:",
     "@playwright/test": "catalog:",
+    "@stylistic/stylelint-plugin": "catalog:",
     "@tailwindcss/postcss": "catalog:",
     "@tsconfig/node24": "catalog:",
     "@types/d3-force": "catalog:",
