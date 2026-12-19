@@ -5039,6 +5039,55 @@ def test_upgrade_db_53_to_54(
             'INSERT OR IGNORE INTO assets(identifier) VALUES (?)',
             [('ETH',), ('SOL',), (usdc,), (matic,), (nft,)],
         )
+        # The old snapshot checkbox could omit legacy NFTs from the total alone, or
+        # from both the total and the locations. Only the first case is safe to repair.
+        write_cursor.execute(
+            'INSERT INTO assets(identifier) VALUES (?)', (legacy_nft := '_nft_0xabc_1',),
+        )
+        for timestamp, stored, blockchain in (
+            (1, '10000', '11000'),  # locations still include the NFT
+            (2, '10000', '10000'),  # locations also exclude it
+            (3, '9900', '11000'),  # unrelated discrepancy in the total
+            (4, '10000.01', '10999.99'),  # within a cent on both comparisons
+            (5, '10000', '10999.98'),  # locations outside the tolerance
+            (6, '11000.00', '11000'),  # already correct, preserve the stored text
+        ):
+            write_cursor.executemany(
+                'INSERT INTO timed_balances(timestamp, category, currency, amount, usd_value) '
+                "VALUES (?, ?, ?, '1', ?)",
+                [
+                    (timestamp, 'A', 'ETH', '10200'),
+                    (timestamp, 'B', 'ETH', '200'),
+                    (timestamp, 'A', legacy_nft, '1100'),
+                    (timestamp, 'B', legacy_nft, '100'),
+                ],
+            )
+            write_cursor.executemany(
+                'INSERT INTO timed_location_data(timestamp, location, usd_value) VALUES (?, ?, ?)',
+                [(timestamp, 'H', stored), (timestamp, 'J', blockchain)],
+            )
+
+        # At $10M the relative tolerance is ten cents. Keep the full decimal precision
+        # and leave the same mismatch alone for an ERC721 the old checkbox never excluded.
+        for timestamp, asset, value, kraken in (
+            (7, legacy_nft, '1000.123456789123456789', '1000.12'),
+            (8, nft, '1000.123456789123456789', '1000.12'),
+            (9, legacy_nft, '0.08', '0.08'),  # full and NFT-free totals both within tolerance
+        ):
+            write_cursor.executemany(
+                'INSERT INTO timed_balances(timestamp, currency, amount, usd_value) '
+                "VALUES (?, ?, '1', ?)",
+                [(timestamp, 'ETH', '10000000'), (timestamp, asset, value)],
+            )
+            write_cursor.executemany(
+                'INSERT INTO timed_location_data(timestamp, location, usd_value) VALUES (?, ?, ?)',
+                [
+                    (timestamp, 'H', '10000000.05'),
+                    (timestamp, 'J', '10000000'),
+                    (timestamp, 'B', kraken),
+                ],
+            )
+
         notes_events: list[tuple[tuple, tuple | None, str | None]] = [  # history_events row, chain_events_info row, expected notes  # noqa: E501
             ((2, 'f', user, 'ETH', '0.001', 'Burn 0.001 ETH for gas', 'spend', 'fee'), ('gas', None), None),  # noqa: E501
             ((2, 'f', user, 'ETH', '0.002', 'Burn 0.002 ETH for gas of a failed transaction', 'fail', 'fee'), ('gas', None), None),  # noqa: E501
@@ -5199,6 +5248,14 @@ def test_upgrade_db_53_to_54(
         resume_from_backup=False,
     )
     with db.conn.write_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT timestamp, usd_value FROM timed_location_data WHERE location='total' "
+            'AND timestamp BETWEEN 1 AND 9 ORDER BY timestamp',
+        ).fetchall() == [
+            (1, '11000'), (2, '10000'), (3, '9900'),
+            (4, '11000'), (5, '10000'), (6, '11000.00'),
+            (7, '10001000.123456789123456789'), (8, '10000000.05'), (9, '10000000.05'),
+        ]
         assert column_exists(cursor, 'blockchain_balances_cache', 'awaiting_claim')
         assert column_exists(cursor, 'blockchain_balances_cache', 'claims')
         # the location tree replaced the character location table

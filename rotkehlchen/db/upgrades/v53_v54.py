@@ -2,6 +2,9 @@ import json
 import logging
 import re
 import uuid
+from decimal import DecimalException
+from itertools import groupby
+from operator import itemgetter
 from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.constants.misc import ZERO
@@ -506,6 +509,47 @@ CREATE TABLE data_issues (
         write_cursor.execute(index_sql)
 
 
+def _approx_equal_usd(a: FVal, b: FVal) -> bool:
+    """Match the snapshot editor's approxEqualUsd, including its one-cent floor."""
+    if not (a.num.is_finite() and b.num.is_finite()):
+        return False
+
+    return abs(a - b) <= max(FVal('0.01'), max(abs(a), abs(b)) * FVal('1e-8'))
+
+
+def _snapshot_total_with_nfts(
+        cursor: DBCursor,
+        timestamp: int,
+        locations: dict[str, str],
+) -> FVal | None:
+    """Only restore a missing NFT amount when the other locations confirm the full total."""
+    if 'H' not in locations or len(locations) == 1:
+        return None
+
+    stored = FVal(locations['H'])
+    locations_sum = sum((FVal(v) for key, v in locations.items() if key != 'H'), ZERO)
+    if stored == locations_sum:  # no discrepancy, or the locations also exclude NFTs
+        return None
+
+    full = nfts = ZERO
+    for category, is_nft, usd_value in cursor.execute(
+        "SELECT category, currency GLOB '_nft_*', usd_value FROM timed_balances WHERE timestamp=?",
+        (timestamp,),
+    ):
+        value = FVal(usd_value) if category == 'A' else -FVal(usd_value)
+        full += value
+        if is_nft:
+            nfts += value
+
+    if (
+        not _approx_equal_usd(stored, full) and
+        _approx_equal_usd(stored, full - nfts) and
+        _approx_equal_usd(locations_sum, full)
+    ):
+        return full
+    return None
+
+
 @enter_exit_debug_log(name='UserDB v53->v54 upgrade')
 def upgrade_v53_to_v54(db: DBHandler, progress_handler: DBUpgradeProgressHandler) -> None:
     """Upgrades the DB from v53 to v54. This happened in 1.45."""
@@ -811,6 +855,36 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
             'SELECT 1 FROM xpub_mappings M WHERE M.xpub=xpubs.xpub AND '
             'M.derivation_path=xpubs.derivation_path AND M.blockchain=xpubs.blockchain AND '
             "M.address LIKE 'bc1p%')",
+        )
+
+    @progress_step(description='Restore NFT values missing from snapshot totals.')
+    def _repair_snapshot_totals(write_cursor: DBCursor) -> None:
+        # Before the location conversion, H is the total. The old checkbox only recognized
+        # _nft_ identifiers. Use the currency index to skip snapshots without them.
+        updates = []
+        with db.conn.read_ctx() as cursor:
+            rows = cursor.execute(
+                'SELECT timestamp, location, usd_value FROM timed_location_data '
+                'WHERE timestamp IN '
+                "(SELECT timestamp FROM timed_balances WHERE currency GLOB '_nft_*') "
+                'ORDER BY timestamp',
+            )
+            for timestamp, group in groupby(rows, key=itemgetter(0)):
+                try:
+                    total = _snapshot_total_with_nfts(
+                        cursor=write_cursor,
+                        timestamp=timestamp,
+                        locations={location: value for _, location, value in group},
+                    )
+                except (ValueError, DecimalException) as e:
+                    log.warning('Skipping snapshot at %s with invalid USD value: %s', timestamp, e)
+                    continue
+                if total is not None:
+                    updates.append((str(total), timestamp))
+
+        write_cursor.executemany(
+            "UPDATE timed_location_data SET usd_value=? WHERE timestamp=? AND location='H'",
+            updates,
         )
 
     @progress_step(description='Create the location tree.')
