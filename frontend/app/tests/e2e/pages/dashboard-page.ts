@@ -23,18 +23,24 @@ export class DashboardPage {
     await this.page.locator('[data-testid=blockchain-balances]').waitFor({ state: 'visible' });
 
     const balances = new Map<string, BigNumber>();
-    const elements = this.page.locator('[data-testid=blockchain-balance__summary]');
-    const count = await elements.count();
+    const summaries = this.page.locator('[data-testid=blockchain-balance__summary]');
 
-    for (let i = 0; i < count; i++) {
-      const element = elements.nth(i);
-      const location = await element.getAttribute('data-location');
-      if (!location)
-        continue;
+    // Zero-value chains can disappear when prices resolve. Read all rows together on each retry.
+    await expect.poll(async () => {
+      const rows = await summaries.evaluateAll(elements => elements.map(element => ({
+        location: element.getAttribute('data-location'),
+        amount: element.querySelector('[data-testid=display-amount]')?.textContent,
+      })));
 
-      const amountText = await element.locator('[data-testid=display-amount]').textContent();
-      updateLocationBalance(amountText ?? '0', balances, location);
-    }
+      balances.clear();
+      for (const { location, amount } of rows) {
+        if (!location || !amount)
+          return false;
+
+        updateLocationBalance(amount, balances, location);
+      }
+      return rows.length > 0;
+    }, { message: 'Waiting for all dashboard blockchain balances to load' }).toBe(true);
 
     return balances;
   }
