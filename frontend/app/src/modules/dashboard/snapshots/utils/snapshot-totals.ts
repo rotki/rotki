@@ -39,13 +39,6 @@ export function assetsTotal(balancesSnapshot: BalanceSnapshot[]): BigNumber {
   return bigNumberSum(balancesSnapshot.map(signedUsdValue));
 }
 
-/** Net USD total of the NFT balances only (assets minus liabilities). */
-export function nftsTotal(balancesSnapshot: BalanceSnapshot[]): BigNumber {
-  return bigNumberSum(
-    balancesSnapshot.map(item => (isNft(item.assetIdentifier) ? signedUsdValue(item) : Zero)),
-  );
-}
-
 /** Sum of the real (non-`total`) location rows, in USD. */
 export function locationsTotal(locationDataSnapshot: LocationDataSnapshot[]): BigNumber {
   return bigNumberSum(

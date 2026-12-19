@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import type { BigNumber } from '@rotki/common';
 import type { Snapshot } from '@/modules/dashboard/snapshots';
-import { isNft } from '@/modules/assets/nft-utils';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import LocationSelector from '@/modules/balances/LocationSelector.vue';
 import SnapshotFiatDisplay from '@/modules/dashboard/snapshots/components/SnapshotFiatDisplay.vue';
@@ -21,8 +20,6 @@ import LocationDisplay from '@/modules/history/LocationDisplay.vue';
 import { useSetting } from '@/modules/settings/use-setting';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 
-const excludeNfts = defineModel<boolean>('excludeNfts', { default: false });
-
 const {
   mismatch = null,
   previous,
@@ -32,7 +29,7 @@ const {
   /** The draft snapshot; net worth, allocation and warnings derive from it. */
   snapshot: Snapshot;
   timestamp: number;
-  /** The draft's NFT-aware sum mismatch, surfaced as the reconcile banner. */
+  /** The draft's sum mismatch, surfaced as the reconcile banner. */
   mismatch?: SnapshotSumMismatch | null;
   /** Previous snapshot's value in the net-value series (USD) and timestamp, for the delta line. */
   previous?: { value: BigNumber; timestamp: number };
@@ -63,7 +60,6 @@ const nftsInNetValue = useSetting('nftsInNetValue');
 const listed = computed<ListedNetWorth>(() =>
   listedNetWorth(snapshot, { includeNfts: get(nftsInNetValue), isIgnored: isIgnoredAsset }),
 );
-const hasNfts = computed<boolean>(() => snapshot.balancesSnapshot.some(item => isNft(item.assetIdentifier)));
 
 /** Real (non-`total`) location rows, the candidates for absorbing a reconcile. */
 const existingLocations = computed<string[]>(() =>
@@ -214,104 +210,87 @@ watch(() => get(warningMessages).map(message => message.text).join(' '), () => {
 
 <template>
   <RuiCard data-testid="snapshot-summary">
-    <div class="flex flex-wrap items-start justify-between gap-4">
-      <div>
-        <div class="text-caption text-rui-text-secondary">
-          {{ t('dashboard.snapshot.detail.summary.net_worth') }}
-        </div>
-        <!-- Reserve the text-h4 line height (2.625rem) so the loading skeleton
-             doesn't shift the layout when the converted value resolves. -->
-        <div class="min-h-[2.625rem] flex items-center">
-          <SnapshotFiatDisplay
-            class="text-h4"
-            :value="listed.value"
-            :timestamp="timestamp"
-            data-testid="snapshot-summary-net-worth"
-          />
-        </div>
-        <div
-          v-if="!listed.ignored.isZero()"
-          class="flex items-center gap-1"
-        >
-          <i18n-t
-            scope="global"
-            keypath="dashboard.snapshot.detail.summary.excludes_ignored"
-            tag="span"
-            class="text-caption text-rui-text-secondary"
-          >
-            <template #amount>
-              <SnapshotFiatDisplay
-                :value="listed.ignored"
-                :timestamp="timestamp"
-                data-testid="snapshot-summary-excluded-ignored"
-              />
-            </template>
-          </i18n-t>
-          <RuiButton
-            variant="text"
-            size="sm"
-            color="primary"
-            class="!py-0"
-            data-testid="snapshot-summary-show-excluded"
-            @click="emit('show-excluded')"
-          >
-            {{ t('dashboard.snapshot.detail.summary.show_excluded') }}
-          </RuiButton>
-        </div>
+    <div>
+      <div class="text-caption text-rui-text-secondary">
+        {{ t('dashboard.snapshot.detail.summary.net_worth') }}
+      </div>
+      <!-- Reserve the text-h4 line height (2.625rem) so the loading skeleton
+           doesn't shift the layout when the converted value resolves. -->
+      <div class="min-h-[2.625rem] flex items-center">
+        <SnapshotFiatDisplay
+          class="text-h4"
+          :value="listed.value"
+          :timestamp="timestamp"
+          data-testid="snapshot-summary-net-worth"
+        />
+      </div>
+      <div
+        v-if="!listed.ignored.isZero()"
+        class="flex items-center gap-1"
+      >
         <i18n-t
-          v-if="!listed.nfts.isZero()"
           scope="global"
-          keypath="dashboard.snapshot.detail.summary.excludes_nfts"
-          tag="div"
+          keypath="dashboard.snapshot.detail.summary.excludes_ignored"
+          tag="span"
           class="text-caption text-rui-text-secondary"
         >
           <template #amount>
             <SnapshotFiatDisplay
-              :value="listed.nfts"
+              :value="listed.ignored"
               :timestamp="timestamp"
-              data-testid="snapshot-summary-excluded-nfts"
+              data-testid="snapshot-summary-excluded-ignored"
             />
           </template>
         </i18n-t>
-        <div
-          v-if="delta && previous"
-          class="text-body-2 mt-1 flex items-center gap-1"
-          :class="delta.isNegative() ? 'text-rui-error' : 'text-rui-success'"
-          data-testid="snapshot-summary-delta"
-        >
-          <RuiIcon
-            :name="delta.isNegative() ? 'lu-trending-down' : 'lu-trending-up'"
-            size="16"
-          />
-          <SnapshotFiatDisplay
-            :value="delta"
-            :timestamp="timestamp"
-            data-testid="snapshot-summary-delta-value"
-          />
-          <span v-if="deltaPercent">{{ t('dashboard.snapshot.detail.summary.delta_percent', { percent: deltaPercent }) }}</span>
-          <span class="text-rui-text-secondary">
-            {{ t('dashboard.snapshot.detail.summary.since') }}
-            <DateDisplay
-              :timestamp="previous.timestamp"
-              class="inline"
-            />
-          </span>
-        </div>
-      </div>
-
-      <div
-        v-if="hasNfts"
-        class="flex flex-col items-end gap-2 min-w-[14rem]"
-      >
-        <RuiCheckbox
-          v-model="excludeNfts"
-          color="primary"
-          hide-details
+        <RuiButton
+          variant="text"
           size="sm"
-          data-testid="snapshot-summary-exclude-nfts"
+          color="primary"
+          class="!py-0"
+          data-testid="snapshot-summary-show-excluded"
+          @click="emit('show-excluded')"
         >
-          {{ t('dashboard.snapshot.detail.summary.exclude_nfts') }}
-        </RuiCheckbox>
+          {{ t('dashboard.snapshot.detail.summary.show_excluded') }}
+        </RuiButton>
+      </div>
+      <i18n-t
+        v-if="!listed.nfts.isZero()"
+        scope="global"
+        keypath="dashboard.snapshot.detail.summary.excludes_nfts"
+        tag="div"
+        class="text-caption text-rui-text-secondary"
+      >
+        <template #amount>
+          <SnapshotFiatDisplay
+            :value="listed.nfts"
+            :timestamp="timestamp"
+            data-testid="snapshot-summary-excluded-nfts"
+          />
+        </template>
+      </i18n-t>
+      <div
+        v-if="delta && previous"
+        class="text-body-2 mt-1 flex items-center gap-1"
+        :class="delta.isNegative() ? 'text-rui-error' : 'text-rui-success'"
+        data-testid="snapshot-summary-delta"
+      >
+        <RuiIcon
+          :name="delta.isNegative() ? 'lu-trending-down' : 'lu-trending-up'"
+          size="16"
+        />
+        <SnapshotFiatDisplay
+          :value="delta"
+          :timestamp="timestamp"
+          data-testid="snapshot-summary-delta-value"
+        />
+        <span v-if="deltaPercent">{{ t('dashboard.snapshot.detail.summary.delta_percent', { percent: deltaPercent }) }}</span>
+        <span class="text-rui-text-secondary">
+          {{ t('dashboard.snapshot.detail.summary.since') }}
+          <DateDisplay
+            :timestamp="previous.timestamp"
+            class="inline"
+          />
+        </span>
       </div>
     </div>
 
