@@ -72,7 +72,6 @@ const {
   draft,
   editBalance,
   editLocation,
-  excludeNfts,
   isDirty,
   mismatch,
   reconcileLocations,
@@ -338,7 +337,6 @@ useEventListener(window, 'beforeunload', (event: BeforeUnloadEvent) => {
       </RuiAlert>
 
       <SnapshotSummary
-        v-model:exclude-nfts="excludeNfts"
         :snapshot="draft"
         :timestamp="timestamp"
         :mismatch="mismatch"

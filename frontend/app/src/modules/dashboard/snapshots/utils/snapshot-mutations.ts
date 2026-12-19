@@ -1,7 +1,16 @@
 import type { BigNumber } from '@rotki/common';
-import type { BalanceSnapshot, Snapshot } from '@/modules/dashboard/snapshots';
+import type { BalanceSnapshot, LocationDataSnapshot, Snapshot } from '@/modules/dashboard/snapshots';
 import type { LocationBalancePreview } from '@/modules/dashboard/snapshots/utils/snapshot-location-balance';
 import { assetsTotal, locationsTotal, TOTAL_LOCATION } from '@/modules/dashboard/snapshots/utils/snapshot-totals';
+
+/** Update the full total on a copy of the location rows, creating it if missing. */
+export function setTotalRow(rows: LocationDataSnapshot[], timestamp: number, usdValue: BigNumber): void {
+  const index = rows.findIndex(item => item.location === TOTAL_LOCATION);
+  if (index > -1)
+    rows[index] = { ...rows[index], usdValue };
+  else
+    rows.push({ location: TOTAL_LOCATION, timestamp, usdValue });
+}
 
 /**
  * Rebuilds a snapshot after its balance rows change (add / edit / delete).
@@ -34,10 +43,7 @@ export function rebuildSnapshotAfterBalanceChange(params: {
       locationDataSnapshot.push({ location, timestamp, usdValue: locationBalance.after });
   }
 
-  const totalDataIndex = locationDataSnapshot.findIndex(item => item.location === TOTAL_LOCATION);
-  if (totalDataIndex > -1)
-    locationDataSnapshot[totalDataIndex].usdValue = assetsTotal(balancesSnapshot);
-
+  setTotalRow(locationDataSnapshot, timestamp, assetsTotal(balancesSnapshot));
   return { balancesSnapshot, locationDataSnapshot };
 }
 
@@ -77,10 +83,7 @@ export function reconcileOverdrawnLocations(snapshot: Snapshot, targetTotal: Big
  * Reconciles a snapshot whose location subtotals don't add up to its net worth:
  * absorbs the whole difference (`targetTotal − locationsSum`) into a single
  * location — created if missing — and snaps the stored total to `targetTotal`.
- * `targetTotal` is the tracked net worth (the balances sum, minus NFTs when they
- * are excluded), so both locations and total land on it. With locations already
- * summing to it the difference is zero, so this just fixes the total. The caller
- * picks the location.
+ * The target includes all balances, even those excluded from the displayed net worth.
  */
 export function applyReconcileLocations(snapshot: Snapshot, location: string, targetTotal: BigNumber): Snapshot {
   const diff = targetTotal.minus(locationsTotal(snapshot.locationDataSnapshot));
@@ -93,11 +96,6 @@ export function applyReconcileLocations(snapshot: Snapshot, location: string, ta
   else
     locationDataSnapshot.push({ location, timestamp, usdValue: diff });
 
-  const totalIndex = locationDataSnapshot.findIndex(item => item.location === TOTAL_LOCATION);
-  if (totalIndex > -1)
-    locationDataSnapshot[totalIndex] = { ...locationDataSnapshot[totalIndex], usdValue: targetTotal };
-  else
-    locationDataSnapshot.push({ location: TOTAL_LOCATION, timestamp, usdValue: targetTotal });
-
+  setTotalRow(locationDataSnapshot, timestamp, targetTotal);
   return { ...snapshot, locationDataSnapshot };
 }

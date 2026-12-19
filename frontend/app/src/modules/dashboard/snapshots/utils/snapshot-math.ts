@@ -5,14 +5,12 @@ import {
   locationBalanceAfterDelete,
   locationBalanceAfterEdit,
 } from '@/modules/dashboard/snapshots/utils/snapshot-location-balance';
-import { rebuildSnapshotAfterBalanceChange } from '@/modules/dashboard/snapshots/utils/snapshot-mutations';
+import { rebuildSnapshotAfterBalanceChange, setTotalRow } from '@/modules/dashboard/snapshots/utils/snapshot-mutations';
 import {
   assetsTotal,
-  getTotalEntry,
   getTotalValue,
   locationsTotal,
   signedUsdValue,
-  TOTAL_LOCATION,
 } from '@/modules/dashboard/snapshots/utils/snapshot-totals';
 
 /**
@@ -210,22 +208,10 @@ export function distributeToLocations(snapshot: Snapshot, splits: LocationSplit[
   return { ...snapshot, locationDataSnapshot };
 }
 
-/**
- * Sets the stored `total` row to `usdValue` (the value the net-worth chart
- * plots). Creates the row when absent. This is deliberately independent of the
- * two panel sums — the user is the source of truth for the canonical net worth.
- */
+/** Sets the full stored total before display exclusions, creating the row if absent. */
 export function applySetTotal(snapshot: Snapshot, usdValue: BigNumber): Snapshot {
   const locationDataSnapshot = [...snapshot.locationDataSnapshot];
-  const totalEntry = getTotalEntry(locationDataSnapshot);
-  const timestamp = totalEntry?.timestamp ?? snapshot.balancesSnapshot[0]?.timestamp ?? 0;
-  const index = locationDataSnapshot.findIndex(item => item.location === TOTAL_LOCATION);
-
-  if (index > -1)
-    locationDataSnapshot[index] = { ...locationDataSnapshot[index], usdValue };
-  else
-    locationDataSnapshot.push({ location: TOTAL_LOCATION, timestamp, usdValue });
-
+  setTotalRow(locationDataSnapshot, snapshot.balancesSnapshot[0]?.timestamp ?? 0, usdValue);
   return { ...snapshot, locationDataSnapshot };
 }
 
@@ -234,7 +220,7 @@ export interface SnapshotSumMismatch {
   balancesSum: BigNumber;
   /** Sum of the real (non-`total`) location rows, USD. */
   locationsSum: BigNumber;
-  /** Value of the stored `total` row — what the chart plots, USD. */
+  /** Value of the stored `total` row, in USD. */
   storedTotal: BigNumber;
 }
 
@@ -253,8 +239,8 @@ function defaultEpsilon(storedTotal: BigNumber): BigNumber {
  * show the breakdown. Per-location reconciliation is impossible (no join key
  * between balances and locations), so this compares the scalars only.
  */
-export function findSumMismatch(snapshot: Snapshot, epsilon?: BigNumber, balancesSumOverride?: BigNumber): SnapshotSumMismatch | null {
-  const balancesSum = balancesSumOverride ?? assetsTotal(snapshot.balancesSnapshot);
+export function findSumMismatch(snapshot: Snapshot, epsilon?: BigNumber): SnapshotSumMismatch | null {
+  const balancesSum = assetsTotal(snapshot.balancesSnapshot);
   const locationsSum = locationsTotal(snapshot.locationDataSnapshot);
   const storedTotal = getTotalValue(snapshot.locationDataSnapshot);
 

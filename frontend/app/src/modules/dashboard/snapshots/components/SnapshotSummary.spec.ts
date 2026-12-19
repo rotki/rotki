@@ -1,15 +1,18 @@
+// The summary shows the listed net worth, explains exclusions and emits reconciliation actions.
 import type { BalanceSnapshot, LocationDataSnapshot, Snapshot } from '@/modules/dashboard/snapshots';
 import { BigNumber, bigNumberify, One } from '@rotki/common';
 import { libraryDefaults } from '@test/utils/provide-defaults';
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { enableAutoUnmount, mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, type Pinia, setActivePinia } from 'pinia';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, type Ref, ref } from 'vue';
 import LocationSelector from '@/modules/balances/LocationSelector.vue';
 import { BalanceType } from '@/modules/balances/types/balances';
 import SnapshotFiatDisplay from '@/modules/dashboard/snapshots/components/SnapshotFiatDisplay.vue';
 import SnapshotSummary from '@/modules/dashboard/snapshots/components/SnapshotSummary.vue';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
+
+enableAutoUnmount(afterEach);
 
 const TIMESTAMP = 1_600_000_000;
 
@@ -96,19 +99,20 @@ describe('snapshotSummary', () => {
     expect(fiatValue(wrapper, 'snapshot-summary-excluded-ignored')).toBe(1000);
   });
 
-  it('should leave NFTs out of the headline when net value excludes them', () => {
-    useSettingsRepo().updateFrontend({ nftsInNetValue: false });
-    const wrapper = mountSummary({ snapshot: snapshot([balance('ETH', 100), balance('_nft_0xabc_1', 40)], [location('total', 140)]) });
+  it('should apply the global NFT setting once without offering a second exclusion', async () => {
+    const wrapper = mountSummary({
+      snapshot: snapshot([balance('ETH', 10000), balance('_nft_0xabc_1', 1000)], [location('blockchain', 11000), location('total', 11000)]),
+    });
 
-    expect(fiatValue(wrapper, 'snapshot-summary-net-worth')).toBe(100);
-    expect(fiatValue(wrapper, 'snapshot-summary-excluded-nfts')).toBe(40);
-  });
-
-  it('should count NFTs in the headline by default', () => {
-    const wrapper = mountSummary({ snapshot: snapshot([balance('ETH', 100), balance('_nft_0xabc_1', 40)], [location('total', 140)]) });
-
-    expect(fiatValue(wrapper, 'snapshot-summary-net-worth')).toBe(140);
+    expect(fiatValue(wrapper, 'snapshot-summary-net-worth')).toBe(11000);
     expect(wrapper.find('[data-testid=snapshot-summary-excluded-nfts]').exists()).toBe(false);
+
+    useSettingsRepo().updateFrontend({ nftsInNetValue: false });
+    await nextTick();
+
+    expect(fiatValue(wrapper, 'snapshot-summary-net-worth')).toBe(10000);
+    expect(fiatValue(wrapper, 'snapshot-summary-excluded-nfts')).toBe(1000);
+    expect(wrapper.find('[data-testid=snapshot-summary-exclude-nfts]').exists()).toBe(false);
   });
 
   it('should not mention ignored assets when the snapshot has none', () => {
@@ -138,12 +142,6 @@ describe('snapshotSummary', () => {
   it('should show the allocation glance from the location rows', () => {
     const wrapper = mountSummary({ snapshot: snapshot([balance('ETH', 100)], [location('kraken', 60), location('ledger', 40), location('total', 100)]) });
     expect(wrapper.find('[data-testid=snapshot-summary-allocation]').exists()).toBe(true);
-  });
-
-  it('should offer the exclude-NFTs toggle only when the snapshot has NFTs', () => {
-    expect(mountSummary().find('[data-testid=snapshot-summary-exclude-nfts]').exists()).toBe(false);
-    const withNft = snapshot([balance('_nft_0xabc_1', 40)], [location('total', 40)]);
-    expect(mountSummary({ snapshot: withNft }).find('[data-testid=snapshot-summary-exclude-nfts]').exists()).toBe(true);
   });
 
   it('should show the reconcile alert when a mismatch is provided', () => {
