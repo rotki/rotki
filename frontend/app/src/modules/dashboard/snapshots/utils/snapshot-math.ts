@@ -1,5 +1,6 @@
 import type { BalanceSnapshot, LocationDataSnapshot, Snapshot, SnapshotPayload } from '@/modules/dashboard/snapshots';
 import { BigNumber, bigNumberify, Zero } from '@rotki/common';
+import { isNft } from '@/modules/assets/nft-utils';
 import { bigNumberSum } from '@/modules/core/common/data/calculation';
 import {
   locationBalanceAfterDelete,
@@ -277,6 +278,21 @@ export interface MismatchRows {
 /** How far spam and ignored rows may sit from the gap and still be offered, as a share of the gap. */
 const EXCLUDED_GAP_TOLERANCE = 0.1;
 
+/** A gap can match one holding by coincidence when the old checkbox left NFTs out of locations. */
+function findGapMatches(balances: BalanceSnapshot[], gap: BigNumber): { indices: number[]; matchesNfts: boolean } {
+  const matches = (value: BigNumber): boolean => !value.isZero() && approxEqualUsd(gap, value);
+  const indices: number[] = [];
+  let nftTotal = Zero;
+  for (const [index, item] of balances.entries()) {
+    const value = signedUsdValue(item);
+    if (isNft(item.assetIdentifier))
+      nftTotal = nftTotal.plus(value);
+    if (matches(value))
+      indices.push(index);
+  }
+  return { indices, matchesNfts: matches(nftTotal) };
+}
+
 /**
  * The rows a mismatch comes down to, when their value is the amount the balances exceed the
  * locations by. That is what a user leaves behind by lowering the locations and the total to the
@@ -284,7 +300,7 @@ const EXCLUDED_GAP_TOLERANCE = 0.1;
  * the totals agree again, up to whatever the user got wrong typing the lowered totals, which is
  * left for a reconcile. `null` when nothing accounts for the gap.
  *
- * Any row matches when its value is the gap within the reconciliation epsilon, and only when no
+ * A row matches when its value is the gap within the reconciliation epsilon, and only when no
  * other row has the same value, since the offer names one asset. Spam and ignored rows also match
  * within 10% of the gap, since they are what users lower the totals around and those totals are
  * typed by hand; a real asset near a typo gap is too likely to be a coincidence for that.
@@ -299,7 +315,6 @@ export function rowsBehindMismatch(
 ): MismatchRows | null {
   const balances = snapshot.balancesSnapshot;
   const gap = mismatch.balancesSum.minus(mismatch.locationsSum);
-  const matchesGap = (value: BigNumber): boolean => !value.isZero() && approxEqualUsd(gap, value);
   const nearGap = (value: BigNumber): boolean =>
     !value.isZero() && value.isNegative() === gap.isNegative()
     && gap.minus(value).abs().isLessThanOrEqualTo(gap.abs().multipliedBy(EXCLUDED_GAP_TOLERANCE));
@@ -313,12 +328,15 @@ export function rowsBehindMismatch(
     value,
   });
 
-  const single = balances.flatMap((item, index) => matchesGap(signedUsdValue(item)) ? [index] : []);
-  if (single.length === 1) {
-    const row = balances[single[0]];
-    return found(single, signedUsdValue(row), isExcluded(row.assetIdentifier));
+  const { indices, matchesNfts } = findGapMatches(balances, gap);
+  if (indices.length === 1) {
+    const row = balances[indices[0]];
+    const excluded = isExcluded(row.assetIdentifier);
+    if (!excluded && (isNft(row.assetIdentifier) || matchesNfts))
+      return null;
+    return found(indices, signedUsdValue(row), excluded);
   }
-  if (single.length > 1)
+  if (indices.length > 1)
     return null;
 
   const excluded = balances.flatMap((item, index) => isExcluded(item.assetIdentifier) ? [index] : []);

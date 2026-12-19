@@ -10,6 +10,7 @@ import LocationSelector from '@/modules/balances/LocationSelector.vue';
 import { BalanceType } from '@/modules/balances/types/balances';
 import SnapshotFiatDisplay from '@/modules/dashboard/snapshots/components/SnapshotFiatDisplay.vue';
 import SnapshotSummary from '@/modules/dashboard/snapshots/components/SnapshotSummary.vue';
+import { useSnapshotDraft } from '@/modules/dashboard/snapshots/composables/use-snapshot-draft';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 
 enableAutoUnmount(afterEach);
@@ -199,6 +200,25 @@ describe('snapshotSummary', () => {
     await wrapper.find('[data-testid=snapshot-summary-reconcile-apply]').trigger('click');
 
     expect(wrapper.emitted<[string]>('reconcile-locations')![0][0]).toBe('ledger');
+  });
+
+  it.each([
+    { eth: 10000, nfts: [1000] },
+    // The ETH row happens to equal the combined NFT value.
+    { eth: 1000, nfts: [400, 600] },
+  ])('should offer reconciliation without deleting holdings when locations omit NFTs worth $nfts', async ({ eth, nfts }) => {
+    useSettingsRepo().updateFrontend({ nftsInNetValue: false });
+    const { draft, mismatch } = useSnapshotDraft(snapshot(
+      [balance('ETH', eth), ...nfts.map((value, i) => balance(`_nft_0xabc_${i + 1}`, value))],
+      [location('blockchain', eth), location('total', eth)],
+    ));
+    const wrapper = mountSummary({ mismatch: get(mismatch), snapshot: get(draft) });
+
+    expect(wrapper.find('[data-testid=snapshot-summary-remove-gap-rows]').exists()).toBe(false);
+    wrapper.getComponent(LocationSelector).vm.$emit('update:modelValue', 'blockchain');
+    await nextTick();
+    await wrapper.get('[data-testid=snapshot-summary-reconcile-apply]').trigger('click');
+    expect(wrapper.emitted('reconcile-locations')).toEqual([['blockchain']]);
   });
 
   it('should offer to remove the ignored rows when the locations were lowered to leave only their value out', async () => {
