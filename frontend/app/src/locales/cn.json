@@ -2362,7 +2362,7 @@
         "mismatch": {
           "assets_more": "{assets} 等另外 {count} 项",
           "balances_sum": "余额合计",
-          "description": "余额、位置与已存储的总额不一致。以余额为准，因此总额已随余额调整。可将差额计入某个位置来对齐各位置，或自行编辑各位置。",
+          "description": "余额、各位置的金额与已存储的总额不一致。要保留所有余额，请选择一个位置计入差额，或手动编辑各位置的总额。",
           "excluded_gap": "差额是 {assets} 中的 {amount}，该资产已标记为垃圾代币或已忽略。各位置本就不计入它，因此移除这项余额即可使总额一致。 | 差额是 {assets} 中的 {amount}，这些资产已标记为垃圾代币或已忽略。各位置本就不计入它们，因此移除这些余额即可使总额一致。",
           "excluded_gap_partial": "大部分差额是 {assets} 中的 {amount}，该资产已标记为垃圾代币或已忽略。各位置不计入它，移除这项余额后还剩 {rest} 需要对账。 | 大部分差额是 {assets} 中的 {amount}，这些资产已标记为垃圾代币或已忽略。各位置不计入它们，移除这些余额后还剩 {rest} 需要对账。",
           "gap_alternative": "如需保留，可改为将差额计入某个位置。",
@@ -2399,7 +2399,6 @@
           "allocation_percent": "{percent}%",
           "delta_percent": "({percent}%)",
           "edit_locations": "编辑位置",
-          "exclude_nfts": "净资产不计入 NFT",
           "excludes_ignored": "不含已忽略资产中的 {amount}",
           "excludes_nfts": "按你的 NFT 设置，不含 NFT 中的 {amount}",
           "net_worth": "净资产",

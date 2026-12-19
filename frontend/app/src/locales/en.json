@@ -3057,7 +3057,7 @@
         "mismatch": {
           "assets_more": "{assets} and {count} more",
           "balances_sum": "Sum of balances",
-          "description": "The balances, locations and stored total don't agree. The balances are the source of truth, so the total already follows them. Reconcile the locations by absorbing the difference into one of them, or edit the locations yourself.",
+          "description": "The balances, locations and stored total don't agree. To keep all balances, choose a location to absorb the difference or edit the location totals yourself.",
           "excluded_gap": "The difference is the {amount} held in {assets}, which is marked as spam or ignored. The locations already leave it out, so removing the balance makes the totals agree. | The difference is the {amount} held in {assets}, which are marked as spam or ignored. The locations already leave them out, so removing the balances makes the totals agree.",
           "excluded_gap_partial": "Most of the difference is the {amount} held in {assets}, which is marked as spam or ignored. The locations leave it out, so removing the balance leaves {rest} to reconcile. | Most of the difference is the {amount} held in {assets}, which are marked as spam or ignored. The locations leave them out, so removing the balances leaves {rest} to reconcile.",
           "gap_alternative": "To keep it, absorb the difference into a location instead.",
@@ -3095,7 +3095,6 @@
           "allocation_percent": "{percent}%",
           "delta_percent": "({percent}%)",
           "edit_locations": "Edit locations",
-          "exclude_nfts": "Exclude NFTs from net worth",
           "excludes_ignored": "Excludes {amount} in ignored assets",
           "excludes_nfts": "Excludes {amount} in NFTs, per your NFT settings",
           "net_worth": "Net worth",

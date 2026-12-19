@@ -2381,7 +2381,7 @@
         "mismatch": {
           "assets_more": "{assets} ve {count} varlık daha",
           "balances_sum": "Bakiyelerin toplamı",
-          "description": "Bakiyeler, konumlar ve kayıtlı toplam birbiriyle uyuşmuyor. Esas alınan veri bakiyeler olduğundan toplam zaten bakiyelere göre belirleniyor. Farkı konumlardan birine aktararak konumları denkleştirin veya konumları kendiniz düzenleyin.",
+          "description": "Bakiyeler, konumlar ve kayıtlı toplam birbiriyle uyuşmuyor. Tüm bakiyeleri korumak için farkın aktarılacağı bir konum seçin veya konum toplamlarını kendiniz düzenleyin.",
           "excluded_gap": "Fark, {assets} olarak tutulan {amount} tutarından kaynaklanıyor; bu varlık spam olarak işaretlenmiş veya yok sayılmış. Konumlar bunu zaten hariç tutuyor, dolayısıyla bakiyeyi kaldırmak toplamları eşitler. | Fark, {assets} olarak tutulan {amount} tutarından kaynaklanıyor; bu varlıklar spam olarak işaretlenmiş veya yok sayılmış. Konumlar bunları zaten hariç tutuyor, dolayısıyla bakiyeleri kaldırmak toplamları eşitler.",
           "excluded_gap_partial": "Farkın büyük kısmı, {assets} olarak tutulan {amount} tutarından kaynaklanıyor; bu varlık spam olarak işaretlenmiş veya yok sayılmış. Konumlar bunu hariç tutuyor, dolayısıyla bakiye kaldırıldığında denkleştirilmesi gereken {rest} tutarında fark kalır. | Farkın büyük kısmı, {assets} olarak tutulan {amount} tutarından kaynaklanıyor; bu varlıklar spam olarak işaretlenmiş veya yok sayılmış. Konumlar bunları hariç tutuyor, dolayısıyla bakiyeler kaldırıldığında denkleştirilmesi gereken {rest} tutarında fark kalır.",
           "gap_alternative": "Bakiyeyi korumak istiyorsanız farkı bunun yerine bir konuma aktarın.",
@@ -2418,7 +2418,6 @@
           "allocation_percent": "%{percent}",
           "delta_percent": "(%{percent})",
           "edit_locations": "Konumları düzenle",
-          "exclude_nfts": "NFT'leri net değerden hariç tut",
           "excludes_ignored": "Yok sayılan varlıklardaki {amount} hariç",
           "excludes_nfts": "NFT ayarlarınız gereği NFT'lerdeki {amount} hariç",
           "net_worth": "Net değer",

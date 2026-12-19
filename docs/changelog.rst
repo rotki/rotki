@@ -148,6 +148,7 @@ Changelog
 * :feature:`12914` Beets pool joins and exits on Sonic are now decoded, and gauge balances for Beets v2 and v3 pools are queried.
 * :feature:`9110` Sonic is now a fully supported EVM chain. Transactions and balances can be tracked on it.
 * :feature:`13089` Venice.ai is now supported. VVV, sVVV and DIEM balances will be queried and events involving VVV and DIEM are now decoded.
+* :bug:`13939` Balance snapshots now use the global NFT setting so the snapshot list and graph no longer subtract NFT values twice. If you saved a snapshot in rotki 1.44.0 through 1.44.3 with "Exclude NFTs from net worth" checked, open it under Statistics > Snapshots and save the proposed correction. If the editor reports a mismatch, reconcile the location totals before saving.
 * :bug:`-` Balancer and Aura pool tokens are now priced from the pools' on-chain balances, since the Balancer API stopped working after the protocol's wind-down. Before, they showed no value and every balance refresh waited for the API to time out.
 * :bug:`-` Jupiter Lend collateral and debt balances are queried through the current Borrow API, and users who only hold Earn vault tokens no longer get a misleading missing API key notification.
 * :bug:`13907` Balance snapshots that rotki takes on its schedule now show up in the dashboard graph and the snapshot list while the app is open. Before, they only appeared after a restart.

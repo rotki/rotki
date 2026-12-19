@@ -1,18 +1,17 @@
 import type { BalanceSnapshot, LocationDataSnapshot, Snapshot, SnapshotPayload } from '@/modules/dashboard/snapshots';
 import { BigNumber, bigNumberify, Zero } from '@rotki/common';
+import { isNonFungible } from '@/modules/assets/nft-utils';
 import { bigNumberSum } from '@/modules/core/common/data/calculation';
 import {
   locationBalanceAfterDelete,
   locationBalanceAfterEdit,
 } from '@/modules/dashboard/snapshots/utils/snapshot-location-balance';
-import { rebuildSnapshotAfterBalanceChange } from '@/modules/dashboard/snapshots/utils/snapshot-mutations';
+import { rebuildSnapshotAfterBalanceChange, setTotalRow } from '@/modules/dashboard/snapshots/utils/snapshot-mutations';
 import {
   assetsTotal,
-  getTotalEntry,
   getTotalValue,
   locationsTotal,
   signedUsdValue,
-  TOTAL_LOCATION,
 } from '@/modules/dashboard/snapshots/utils/snapshot-totals';
 
 /**
@@ -212,22 +211,10 @@ export function distributeToLocations(snapshot: Snapshot, splits: LocationSplit[
   return { ...snapshot, locationDataSnapshot };
 }
 
-/**
- * Sets the stored `total` row to `usdValue` (the value the net-worth chart
- * plots). Creates the row when absent. This is deliberately independent of the
- * two panel sums: the user is the source of truth for the canonical net worth.
- */
+/** Sets the full stored total before display exclusions, creating the row if absent. */
 export function applySetTotal(snapshot: Snapshot, usdValue: BigNumber): Snapshot {
   const locationDataSnapshot = [...snapshot.locationDataSnapshot];
-  const totalEntry = getTotalEntry(locationDataSnapshot);
-  const timestamp = totalEntry?.timestamp ?? snapshot.balancesSnapshot[0]?.timestamp ?? 0;
-  const index = locationDataSnapshot.findIndex(item => item.location === TOTAL_LOCATION);
-
-  if (index > -1)
-    locationDataSnapshot[index] = { ...locationDataSnapshot[index], usdValue };
-  else
-    locationDataSnapshot.push({ location: TOTAL_LOCATION, timestamp, usdValue });
-
+  setTotalRow(locationDataSnapshot, snapshot.balancesSnapshot[0]?.timestamp ?? 0, usdValue);
   return { ...snapshot, locationDataSnapshot };
 }
 
@@ -236,7 +223,7 @@ export interface SnapshotSumMismatch {
   balancesSum: BigNumber;
   /** Sum of the real (non-`total`) location rows, USD. */
   locationsSum: BigNumber;
-  /** Value of the stored `total` row: what the chart plots, USD. */
+  /** Value of the stored `total` row, in USD. */
   storedTotal: BigNumber;
 }
 
@@ -255,8 +242,8 @@ function defaultEpsilon(storedTotal: BigNumber): BigNumber {
  * show the breakdown. Per-location reconciliation is impossible (no join key
  * between balances and locations), so this compares the scalars only.
  */
-export function findSumMismatch(snapshot: Snapshot, epsilon?: BigNumber, balancesSumOverride?: BigNumber): SnapshotSumMismatch | null {
-  const balancesSum = balancesSumOverride ?? assetsTotal(snapshot.balancesSnapshot);
+export function findSumMismatch(snapshot: Snapshot, epsilon?: BigNumber): SnapshotSumMismatch | null {
+  const balancesSum = assetsTotal(snapshot.balancesSnapshot);
   const locationsSum = locationsTotal(snapshot.locationDataSnapshot);
   const storedTotal = getTotalValue(snapshot.locationDataSnapshot);
 
@@ -293,6 +280,21 @@ export interface MismatchRows {
 /** How far spam and ignored rows may sit from the gap and still be offered, as a share of the gap. */
 const EXCLUDED_GAP_TOLERANCE = 0.1;
 
+/** A gap can match one holding by coincidence when the old checkbox left NFTs out of locations. */
+function findGapMatches(balances: BalanceSnapshot[], gap: BigNumber): { indices: number[]; matchesNfts: boolean } {
+  const matches = (value: BigNumber): boolean => !value.isZero() && approxEqualUsd(gap, value);
+  const indices: number[] = [];
+  let nftTotal = Zero;
+  for (const [index, item] of balances.entries()) {
+    const value = signedUsdValue(item);
+    if (isNonFungible(item.assetIdentifier))
+      nftTotal = nftTotal.plus(value);
+    if (matches(value))
+      indices.push(index);
+  }
+  return { indices, matchesNfts: matches(nftTotal) };
+}
+
 /**
  * The rows a mismatch comes down to, when their value is the amount the balances exceed the
  * locations by. That is what a user leaves behind by lowering the locations and the total to the
@@ -300,7 +302,7 @@ const EXCLUDED_GAP_TOLERANCE = 0.1;
  * the totals agree again, up to whatever the user got wrong typing the lowered totals, which is
  * left for a reconcile. `null` when nothing accounts for the gap.
  *
- * Any row matches when its value is the gap within the reconciliation epsilon, and only when no
+ * A row matches when its value is the gap within the reconciliation epsilon, and only when no
  * other row has the same value, since the offer names one asset. Spam and ignored rows also match
  * within 10% of the gap, since they are what users lower the totals around and those totals are
  * typed by hand; a real asset near a typo gap is too likely to be a coincidence for that.
@@ -318,7 +320,6 @@ export function rowsBehindMismatch(
 ): MismatchRows | null {
   const balances = snapshot.balancesSnapshot;
   const gap = mismatch.balancesSum.minus(mismatch.locationsSum);
-  const matchesGap = (value: BigNumber): boolean => !value.isZero() && approxEqualUsd(gap, value);
   const nearGap = (value: BigNumber): boolean =>
     !value.isZero() && value.isNegative() === gap.isNegative()
     && gap.minus(value).abs().isLessThanOrEqualTo(gap.abs().multipliedBy(EXCLUDED_GAP_TOLERANCE));
@@ -330,12 +331,15 @@ export function rowsBehindMismatch(
     value,
   });
 
-  const single = balances.flatMap((item, index) => matchesGap(signedUsdValue(item)) ? [index] : []);
-  if (single.length === 1) {
-    const row = balances[single[0]];
-    return found(single, signedUsdValue(row), isExcluded(row.assetIdentifier));
+  const { indices, matchesNfts } = findGapMatches(balances, gap);
+  if (indices.length === 1) {
+    const row = balances[indices[0]];
+    const excluded = isExcluded(row.assetIdentifier);
+    if (!excluded && (isNonFungible(row.assetIdentifier) || matchesNfts))
+      return null;
+    return found(indices, signedUsdValue(row), excluded);
   }
-  if (single.length > 1)
+  if (indices.length > 1)
     return null;
 
   const excluded = balances.flatMap((item, index) => isExcluded(item.assetIdentifier) ? [index] : []);

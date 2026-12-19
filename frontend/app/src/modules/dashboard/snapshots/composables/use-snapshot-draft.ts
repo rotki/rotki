@@ -1,8 +1,8 @@
 import type { ActionStatus } from '@/modules/core/common/action';
 import type { LocationDataSnapshot, Snapshot } from '@/modules/dashboard/snapshots';
 import { get, set } from '@vueuse/shared';
-import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, ref, shallowReadonly, shallowRef, toValue, watch, type WritableComputedRef } from 'vue';
-import { inferExcludeNfts, retrackTotal, seedDraft, trackedTotal } from '@/modules/dashboard/snapshots/utils/snapshot-draft-total';
+import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, ref, shallowReadonly, shallowRef, toValue, watch } from 'vue';
+import { seedDraft } from '@/modules/dashboard/snapshots/utils/snapshot-draft-total';
 import {
   applyBalanceAdd,
   applyBalanceDelete,
@@ -21,15 +21,14 @@ import {
   type SnapshotSumMismatch,
 } from '@/modules/dashboard/snapshots/utils/snapshot-math';
 import { applyBalanceBulkDelete, applyReconcileLocations } from '@/modules/dashboard/snapshots/utils/snapshot-mutations';
+import { assetsTotal } from '@/modules/dashboard/snapshots/utils/snapshot-totals';
 
 /** Maximum depth of the undo history (full draft states). */
 const UNDO_LIMIT = 50;
 
-/** A full undo entry: the draft, the NFT-exclusion flag and the pending spam marks at that point. */
+/** A full undo entry: the draft and the pending spam marks at that point. */
 interface DraftState {
   snapshot: Snapshot;
-  /** Whether NFTs are excluded from the tracked net worth at this point. */
-  excludeNfts: boolean;
   /** Assets to mark as spam on save, as queued at this point. */
   pendingSpam: string[];
 }
@@ -59,8 +58,6 @@ interface UseSnapshotDraftReturn {
   changes: ComputedRef<SnapshotDraftChange[]>;
   mismatch: ComputedRef<SnapshotSumMismatch | null>;
   canUndo: ComputedRef<boolean>;
-  /** Whether NFTs are excluded from the (always auto-tracked) net worth (writable). */
-  excludeNfts: WritableComputedRef<boolean>;
   addBalance: (mutation: BalanceMutation) => void;
   editBalance: (index: number, mutation: BalanceMutation) => void;
   /**
@@ -98,19 +95,11 @@ interface UseSnapshotDraftReturn {
 }
 
 /**
- * The snapshot editor's brain. Owns a local `draft`, the last-saved `original`,
- * an undo history, and the total-tracking *mode*. Every mutation dispatches to
- * the pure `snapshot-math` transforms (no Vue, no I/O), so dirtiness, the
- * change list, the sum mismatch and undo are all derived deterministically.
+ * Tracks the snapshot draft, the saved original and a bounded undo history.
  *
- * Net worth ALWAYS tracks the balances (assets − liabilities, minus NFTs when
- * excluded). The balances are the source of truth, so there is no manual total.
- * A stale stored total is corrected to the balances on load (an unsaved change)
- * and re-tracked after every balance mutation; only the NFT-exclusion flag is
- * inferred on load.
- *
- * Undo uses a bounded full-state stack (snapshot, the NFT flag and the pending
- * spam marks) rather than op-inversion, which is simpler and cannot desync.
+ * @remarks
+ * The stored total includes every balance. The global NFT setting affects only the displayed
+ * net worth. Each undo entry restores both the snapshot and the pending spam marks.
  *
  * @param initial - the loaded snapshot, as a value, ref or getter; the draft is re-seeded whenever
  * it changes, such as on navigating to a different snapshot
@@ -121,13 +110,9 @@ export function useSnapshotDraft(initial: MaybeRefOrGetter<Snapshot | undefined>
   const undoStack = ref<DraftState[]>([]);
   const pendingSpam = shallowRef<string[]>([]);
 
-  const excludeNftsState = shallowRef<boolean>(false);
-
   /** Seeds the draft from `baseline`, dropping the undo history and every pending spam mark. */
   function reseed(baseline: Snapshot | undefined): void {
-    if (baseline)
-      set(excludeNftsState, inferExcludeNfts(baseline));
-    set(draft, baseline ? seedDraft(baseline, get(excludeNftsState)) : undefined);
+    set(draft, baseline ? seedDraft(baseline) : undefined);
     set(undoStack, []);
     set(pendingSpam, []);
   }
@@ -145,7 +130,7 @@ export function useSnapshotDraft(initial: MaybeRefOrGetter<Snapshot | undefined>
   watch(() => toValue(initial), reset, { immediate: true });
 
   /**
-   * Pushes the current draft, mode and pending spam marks onto the undo stack before a mutation.
+   * Pushes the current draft and pending spam marks onto the undo stack before a mutation.
    *
    * @remarks
    * The snapshot is cloned in, because the rebuild helpers mutate location rows in place and would
@@ -156,39 +141,19 @@ export function useSnapshotDraft(initial: MaybeRefOrGetter<Snapshot | undefined>
     if (!current)
       return;
     const entry: DraftState = {
-      excludeNfts: get(excludeNftsState),
       pendingSpam: get(pendingSpam),
       snapshot: cloneSnapshot(current),
     };
     set(undoStack, [...get(undoStack), entry].slice(-UNDO_LIMIT));
   }
 
-  /** A plain draft transform (no re-tracking), for location ops and reconcile. */
+  /** Records an undo entry before applying a draft change. */
   function mutate(transform: (snapshot: Snapshot) => Snapshot): void {
     const current = get(draft);
     if (!current)
       return;
     pushUndo();
     set(draft, transform(current));
-  }
-
-  /** A balance transform that re-asserts the tracked total afterwards. */
-  function mutateBalance(transform: (snapshot: Snapshot) => Snapshot): void {
-    mutate(snapshot => retrackTotal(transform(snapshot), get(excludeNftsState)));
-  }
-
-  /**
-   * A mode change: snapshots the undo entry *before* flipping any flag (so undo
-   * restores the prior mode), then optionally re-derives the draft total.
-   */
-  function changeMode(mutateFlags: () => void, transform?: (snapshot: Snapshot) => Snapshot): void {
-    const current = get(draft);
-    if (!current)
-      return;
-    pushUndo();
-    mutateFlags();
-    if (transform)
-      set(draft, transform(current));
   }
 
   const changes = computed<SnapshotDraftChange[]>(() => {
@@ -204,31 +169,24 @@ export function useSnapshotDraft(initial: MaybeRefOrGetter<Snapshot | undefined>
 
   const isDirty = computed<boolean>(() => get(dirtyCount) > 0);
 
-  /**
-   * Where the locations stop summing to the total, if they do.
-   *
-   * @remarks
-   * Compared against the NFT-aware tracked net worth rather than the full balances, so excluding
-   * NFTs does not read as a permanent mismatch.
-   */
   const mismatch = computed<SnapshotSumMismatch | null>(() => {
     const current = get(draft);
-    return current ? findSumMismatch(current, undefined, trackedTotal(current, get(excludeNftsState))) : null;
+    return current ? findSumMismatch(current) : null;
   });
 
   const canUndo = computed<boolean>(() => get(undoStack).length > 0);
 
   function addBalance(mutation: BalanceMutation): void {
-    mutateBalance(snapshot => applyBalanceAdd(snapshot, mutation));
+    mutate(snapshot => applyBalanceAdd(snapshot, mutation));
   }
 
   function editBalance(index: number, mutation: BalanceMutation): void {
-    mutateBalance(snapshot => applyBalanceEdit(snapshot, index, mutation));
+    mutate(snapshot => applyBalanceEdit(snapshot, index, mutation));
   }
 
   function deleteBalance(index: number, location: LocationAttribution, markSpam: boolean = false): void {
     const asset = get(draft)?.balancesSnapshot[index]?.assetIdentifier;
-    mutateBalance(snapshot => applyBalanceDelete(snapshot, index, location));
+    mutate(snapshot => applyBalanceDelete(snapshot, index, location));
     const pending = get(pendingSpam);
     if (markSpam && asset && !pending.includes(asset))
       set(pendingSpam, [...pending, asset]);
@@ -237,7 +195,7 @@ export function useSnapshotDraft(initial: MaybeRefOrGetter<Snapshot | undefined>
   function deleteBalances(indices: number[]): void {
     if (indices.length === 0)
       return;
-    mutateBalance(snapshot => applyBalanceBulkDelete(snapshot, indices));
+    mutate(snapshot => applyBalanceBulkDelete(snapshot, indices));
   }
 
   function addLocation(location: LocationDataSnapshot): void {
@@ -268,19 +226,8 @@ export function useSnapshotDraft(initial: MaybeRefOrGetter<Snapshot | undefined>
    * edit keeps the snapshot reconciled.
    */
   function reconcileLocations(location: string): void {
-    mutate(snapshot => applyReconcileLocations(snapshot, location, trackedTotal(snapshot, get(excludeNftsState))));
+    mutate(snapshot => applyReconcileLocations(snapshot, location, assetsTotal(snapshot.balancesSnapshot)));
   }
-
-  function setExcludeNfts(value: boolean): void {
-    if (value === get(excludeNftsState))
-      return;
-    changeMode(() => set(excludeNftsState, value), snapshot => retrackTotal(snapshot, value));
-  }
-
-  const excludeNfts = computed<boolean>({
-    get: () => get(excludeNftsState),
-    set: setExcludeNfts,
-  });
 
   function undo(): void {
     const stack = get(undoStack);
@@ -289,7 +236,6 @@ export function useSnapshotDraft(initial: MaybeRefOrGetter<Snapshot | undefined>
       return;
     set(undoStack, stack.slice(0, -1));
     set(draft, previous.snapshot);
-    set(excludeNftsState, previous.excludeNfts);
     set(pendingSpam, previous.pendingSpam);
   }
 
@@ -333,7 +279,6 @@ export function useSnapshotDraft(initial: MaybeRefOrGetter<Snapshot | undefined>
     draft: shallowReadonly(draft),
     editBalance,
     editLocation,
-    excludeNfts,
     isDirty,
     mismatch,
     original: shallowReadonly(original),

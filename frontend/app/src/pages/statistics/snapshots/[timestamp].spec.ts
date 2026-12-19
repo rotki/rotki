@@ -123,7 +123,7 @@ describe('pages/statistics/snapshots/[timestamp]', () => {
           SnapshotBalancesTable: { emits: ['add', 'edit', 'delete', 'bulk-delete'], props: ['snapshot', 'timestamp'], template: '<div data-testid="balances-stub" />' },
           SnapshotEditorToolbar: { emits: ['save', 'discard', 'undo', 'export', 'delete', 'navigate'], props: ['timestamp', 'changes', 'canUndo', 'saving', 'hasPrev', 'hasNext'], template: '<div data-testid="toolbar-stub" />' },
           SnapshotLocationsDrawer: { emits: ['add', 'edit', 'delete', 'distribute'], props: ['snapshot', 'timestamp', 'modelValue'], template: '<div data-testid="locations-stub" />' },
-          SnapshotSummary: { props: ['snapshot', 'timestamp', 'previous', 'autoTrack', 'excludeNfts'], template: '<div data-testid="summary-stub" />' },
+          SnapshotSummary: { props: ['snapshot', 'timestamp', 'previous', 'mismatch'], template: '<div data-testid="summary-stub" />' },
         },
       },
     });

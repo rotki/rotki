@@ -61,7 +61,6 @@ const {
   draft,
   editBalance,
   editLocation,
-  excludeNfts,
   isDirty,
   loadError,
   loading,
@@ -181,7 +180,6 @@ onKeyStroke(['z', 'Z'], (event) => {
       </RuiAlert>
 
       <SnapshotSummary
-        v-model:exclude-nfts="excludeNfts"
         :snapshot="draft"
         :timestamp="timestamp"
         :mismatch="mismatch"

@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { nextTick, ref } from 'vue';
 import { BalanceType } from '@/modules/balances/types/balances';
 import { useSnapshotDraft } from '@/modules/dashboard/snapshots/composables/use-snapshot-draft';
-import { getTotalValue } from '@/modules/dashboard/snapshots/utils/snapshot-totals';
+import { getTotalValue, listedNetWorth } from '@/modules/dashboard/snapshots/utils/snapshot-totals';
 
 const TS = 1_600_000_000;
 
@@ -195,18 +195,53 @@ describe('modules/dashboard/snapshots/composables/use-snapshot-draft', () => {
     expect(get(draft)?.balancesSnapshot[0].usdValue.toNumber()).toBe(200);
   });
 
-  it('should not exclude NFTs when the stored total matches the full balances', () => {
-    const { excludeNfts } = useSnapshotDraft(snapshot());
-    expect(get(excludeNfts)).toBe(false);
+  it('should save the full total after an edit so the NFT setting stays reversible', async () => {
+    const { commit, editBalance, isDirty, mismatch } = useSnapshotDraft({
+      balancesSnapshot: [balance('ETH', 10000), balance('_nft_0xabc_1', 500)],
+      locationDataSnapshot: [location('blockchain', 10500), location('total', 10500)],
+    });
+    expect(get(isDirty)).toBe(false);
+
+    editBalance(1, { balance: balance('_nft_0xabc_1', 1000), location: 'blockchain' });
+    expect(get(mismatch)).toBeNull();
+
+    const save = vi.fn<(snapshot: Snapshot) => Promise<boolean>>().mockResolvedValue(true);
+    await commit(save, markSpamWith());
+    const saved = save.mock.calls[0][0];
+    expect(getTotalValue(saved.locationDataSnapshot).toNumber()).toBe(11000);
+    expect(listedNetWorth(saved, { includeNfts: false, isIgnored: () => false }).value.toNumber()).toBe(10000);
+    expect(listedNetWorth(saved, { includeNfts: true, isIgnored: () => false }).value.toNumber()).toBe(11000);
   });
 
-  it('should infer NFT exclusion when the total matches assets minus NFTs', () => {
-    const snap: Snapshot = {
-      balancesSnapshot: [balance('BTC', 100), balance('_nft_0xabc_1', 40)],
-      locationDataSnapshot: [location('total', 100)],
-    };
-    const { excludeNfts } = useSnapshotDraft(snap);
-    expect(get(excludeNfts)).toBe(true);
+  it('should restore NFTs to a saved total when the locations still include them', async () => {
+    const { commit, isDirty, mismatch } = useSnapshotDraft({
+      balancesSnapshot: [balance('ETH', 10000), balance('_nft_0xabc_1', 1000)],
+      locationDataSnapshot: [location('blockchain', 11000), location('total', 10000)],
+    });
+
+    expect(get(isDirty)).toBe(true);
+    expect(get(mismatch)).toBeNull();
+
+    const save = vi.fn<(snapshot: Snapshot) => Promise<boolean>>().mockResolvedValue(true);
+    await commit(save, markSpamWith());
+    const saved = save.mock.calls[0][0];
+    expect(getTotalValue(saved.locationDataSnapshot).toNumber()).toBe(11000);
+    expect(get(useSnapshotDraft(saved).isDirty)).toBe(false);
+  });
+
+  it('should require reconciliation when both the locations and the total exclude NFTs', () => {
+    const { draft, isDirty, mismatch, reconcileLocations } = useSnapshotDraft({
+      balancesSnapshot: [balance('ETH', 10000), balance('_nft_0xabc_1', 1000)],
+      locationDataSnapshot: [location('blockchain', 10000), location('total', 10000)],
+    });
+
+    expect(get(isDirty)).toBe(false);
+    expect(get(mismatch)?.balancesSum.toNumber()).toBe(11000);
+
+    reconcileLocations('blockchain');
+
+    expect(get(mismatch)).toBeNull();
+    expect(getTotalValue(get(draft)!.locationDataSnapshot).toNumber()).toBe(11000);
   });
 
   it('should correct a stale stored total on load as an unsaved change', () => {
@@ -290,21 +325,6 @@ describe('modules/dashboard/snapshots/composables/use-snapshot-draft', () => {
     const { draft, editBalance } = useSnapshotDraft(snapshot());
     editBalance(0, { balance: balance('BTC', 200), location: 'kraken' });
     expect(getTotalValue(get(draft)!.locationDataSnapshot).toNumber()).toBe(250);
-  });
-
-  it('should re-derive the total when toggling exclude-NFTs and restore it on undo', () => {
-    const snap: Snapshot = {
-      balancesSnapshot: [balance('BTC', 100), balance('_nft_0xabc_1', 40)],
-      locationDataSnapshot: [location('total', 140)],
-    };
-    const { draft, excludeNfts, undo } = useSnapshotDraft(snap);
-
-    set(excludeNfts, true);
-    expect(getTotalValue(get(draft)!.locationDataSnapshot).toNumber()).toBe(100);
-
-    undo();
-    expect(get(excludeNfts)).toBe(false);
-    expect(getTotalValue(get(draft)!.locationDataSnapshot).toNumber()).toBe(140);
   });
 
   it('should expose the structured change list', () => {

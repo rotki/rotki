@@ -7,7 +7,6 @@ import {
   getTotalValue,
   listedNetWorth,
   locationsTotal,
-  nftsTotal,
   signedUsdValue,
   TOTAL_LOCATION,
 } from '@/modules/dashboard/snapshots/utils/snapshot-totals';
@@ -52,17 +51,6 @@ describe('modules/dashboard/snapshots/utils/snapshot-totals', () => {
     expect(assetsTotal([]).toNumber()).toBe(0);
   });
 
-  it('should only count NFT balances in nftsTotal', () => {
-    const snapshot = [
-      balance({ assetIdentifier: 'ETH', usdValue: '100' }),
-      balance({ assetIdentifier: '_nft_0xabc_1', usdValue: '40' }),
-      balance({ assetIdentifier: '_nft_0xabc_2', category: BalanceType.LIABILITY, usdValue: '10' }),
-      balance({ assetIdentifier: 'eip155:1/erc721:0xabc/1', usdValue: '20' }),
-      balance({ assetIdentifier: 'solana/nft:Mint111', usdValue: '10' }),
-    ];
-    expect(nftsTotal(snapshot).toNumber()).toBe(60);
-  });
-
   it('should sum only non-total rows in locationsTotal', () => {
     const rows = [
       location('blockchain', '70'),
@@ -89,7 +77,8 @@ describe('modules/dashboard/snapshots/utils/snapshot-totals', () => {
         balance({ assetIdentifier: 'ETH', usdValue: '100' }),
         balance({ assetIdentifier: 'SPAM', usdValue: '1000' }),
         balance({ assetIdentifier: 'DEBT', category: BalanceType.LIABILITY, usdValue: '20' }),
-        balance({ assetIdentifier: '_nft_0xabc_1', usdValue: '40' }),
+        balance({ assetIdentifier: '_nft_0xabc_1', usdValue: '50' }),
+        balance({ assetIdentifier: '_nft_0xabc_3', category: BalanceType.LIABILITY, usdValue: '10' }),
         balance({ assetIdentifier: '_nft_0xabc_2', usdValue: '5' }),
       ],
       locationDataSnapshot: [location(TOTAL_LOCATION, '1125')],

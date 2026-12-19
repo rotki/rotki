@@ -77,15 +77,16 @@ describe('modules/dashboard/snapshots/utils/snapshot-mutations', () => {
     expect(result.locationDataSnapshot.find(i => i.location === 'total')?.usdValue.toNumber()).toBe(100);
   });
 
-  it('should not throw when there is no total row', () => {
+  it('should create the full total when the row is missing', () => {
     const snap = snapshot([balance('100')], [location('kraken', '40')]);
-    expect(() => rebuildSnapshotAfterBalanceChange({
+    const result = rebuildSnapshotAfterBalanceChange({
       balancesSnapshot: [balance('100')],
       location: '',
       locationBalance: null,
       snapshot: snap,
       timestamp: 1700000000,
-    })).not.toThrow();
+    });
+    expect(getTotalValue(result.locationDataSnapshot).toNumber()).toBe(100);
   });
 
   describe('applyBalanceBulkDelete', () => {
