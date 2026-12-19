@@ -2,7 +2,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple, NewType
 
 if TYPE_CHECKING:
-    from substrateinterface import SubstrateInterface
+    from .rpc import SubstrateRpcClient
 
 SubstrateAddress = NewType('SubstrateAddress', str)
 SubstratePublicKey = NewType('SubstratePublicKey', str)
@@ -95,7 +95,7 @@ NodeName = KusamaNodeName | PolkadotNodeName
 
 
 class NodeNameAttributes(NamedTuple):
-    node_interface: SubstrateInterface
+    node_interface: SubstrateRpcClient
     weight_block: BlockNumber
 
 

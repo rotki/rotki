@@ -1,19 +1,11 @@
 import logging
-from contextlib import contextmanager
-from functools import partial, wraps
-from threading import Lock
+from functools import wraps
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from urllib.parse import urlparse
 
-import requests
-from substrateinterface import SubstrateInterface
-from substrateinterface.exceptions import BlockNotFound, SubstrateRequestException
-from substrateinterface.transport import HttpTransport
-from websocket import WebSocketException
-
 from rotkehlchen.accounting.structures.balance import Balance, BalanceSheet
-from rotkehlchen.api.websockets.typedefs import UserMessageRecord
+from rotkehlchen.api.websockets.typedefs import UserMessageEntry, UserMessageRecord
 from rotkehlchen.assets.asset import CryptoAsset
 from rotkehlchen.chain.manager import ChainManager
 from rotkehlchen.concurrency import cancellable_sleep
@@ -27,8 +19,11 @@ from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.locations.constants import LOCATION_KUSAMA, LOCATION_POLKADOT
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import SUPPORTED_SUBSTRATE_CHAINS_TYPE, SupportedBlockchain
-from rotkehlchen.user_messages import NetworkFailure
+from rotkehlchen.user_messages import LocalDbProblem, NetworkFailure
 
+from .rpc import SubstrateRpcClient, SubstrateRpcError
+from .ss58 import ss58_decode
+from .storage import UnsupportedAccountLayout, decode_account_balance, system_account_storage_key
 from .types import (
     BlockNumber,
     DictNodeNameNodeAttributes,
@@ -39,10 +34,10 @@ from .types import (
     PolkadotNodeName,
     SubstrateAddress,
 )
-from .utils import SUBSTRATE_NODE_CONNECTION_TIMEOUT
+from .utils import SUBSTRATE_NODE_CONNECTION_TIMEOUT, get_ss58_format
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from rotkehlchen.tasks.supervisor import TaskSupervisor
     from rotkehlchen.user_messages import MessagesAggregator
@@ -53,38 +48,11 @@ log = RotkehlchenLogsAdapter(logger)
 # Number of blocks after which to consider not synced
 SUBSTRATE_BLOCKS_THRESHOLD = 10
 
-# scalecodec mutates shared decoder class state while loading per-interface registries, so
-# metadata-dependent calls must not overlap until this is fixed upstream:
-# https://github.com/JAMdotTech/py-scale-codec/issues/138
-SUBSTRATE_CODEC_LOCK: Final = Lock()
-# The lock holder does network IO (remote type registry preset download without a
-# timeout, metadata and storage requests), so waiters give up instead of blocking forever.
-SUBSTRATE_CODEC_LOCK_TIMEOUT: Final = 2 * SUBSTRATE_NODE_CONNECTION_TIMEOUT
-
-
-@contextmanager
-def substrate_codec_access(chain: SupportedBlockchain, endpoint: str) -> Generator[None]:
-    """Hold the substrate codec lock for the duration of the block.
-
-    May raise:
-    - RemoteError: the lock could not be acquired within SUBSTRATE_CODEC_LOCK_TIMEOUT.
-    """
-    if not SUBSTRATE_CODEC_LOCK.acquire(timeout=SUBSTRATE_CODEC_LOCK_TIMEOUT):
-        raise RemoteError(
-            f'{chain} timed out after {SUBSTRATE_CODEC_LOCK_TIMEOUT} seconds waiting for '
-            f'another substrate request to finish before using node at endpoint {endpoint}',
-            cause=FailureCause.NETWORK,
-        )
-    try:
-        yield
-    finally:
-        SUBSTRATE_CODEC_LOCK.release()
-
 
 class SubstrateChainProperties(NamedTuple):
     """These properties are populated straight from the blockchain.
 
-    Chain properties from `<SubstrateInterface>.properties` response:
+    Chain properties from the `system_properties` response:
     - 'ss58Format' (int): the default Substrate address format of the chain.
     - 'tokenDecimals' (int): the number of decimals of the native token.
     - 'tokenSymbol' (str): the identifier of the native token.
@@ -102,13 +70,12 @@ def request_available_nodes(func: Callable) -> Callable:
     call is successful returns, otherwise calls it again for the next node.
 
     How to use: decorate any SubstrateManager instance method that requests the
-    chain via `node_interface` (<SubstrateInterface>). Make sure `node_interface`
+    chain via `node_interface` (<SubstrateRpcClient>). Make sure `node_interface`
     is a keyword argument of the decorated instance method.
 
     NB: every time a new method is decorated with this function or an existing
-    one is modified, make sure its exceptions are handled as expected. It may
-    require to extend the exceptions tuple of the try...except block that wraps
-    the method call.
+    one is modified, make sure it only raises RemoteError for a node failure, so
+    the next node is tried.
     """
     @wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -165,23 +132,15 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
     ) -> None:
         """An interface to any Substrate chain supported by rotki.
 
-        It uses Polkascan py-substrate-interface for interacting with the
-        substrate blockchains.
+        It reads native token balances through the small JSON-RPC client in
+        `rotkehlchen.chain.substrate.rpc`. That client only covers what this manager
+        needs on purpose: if rotki ever needs extrinsics, arbitrary pallet storage or
+        events, adopt a maintained general client such as subxt
+        (https://github.com/paritytech/subxt) rather than growing it.
 
-        Official substrate chains documentation:
-        https://substrate.dev/rustdocs/v2.0.0/sc_service/index.html
-        https://wiki.polkadot.network/kusama/kusama-getting-started/
-        https://wiki.polkadot.network/en/
-
-        External Address Format (SS58) documentation:
-        https://github.com/paritytech/substrate/wiki/External-Address-Format-(SS58)
-
-        Polkascan py-scale-codec:
-        https://github.com/polkascan/py-scale-codec/tree/master
-
-        Polkascan py-substrate-interface:
-        https://github.com/polkascan/py-substrate-interface
-        https://jamdottech.github.io/py-polkadot-sdk/reference/base/
+        Official documentation:
+        https://docs.polkadot.com/
+        https://polkadot.js.org/docs/substrate/rpc/
         """
         log.debug(f'Initializing {chain} manager')
         self.chain = chain
@@ -202,7 +161,7 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
                 own_rpc_endpoint=own_rpc_endpoint,
             )
 
-    def _check_chain(self, node_interface: SubstrateInterface) -> None:
+    def _check_chain(self, node_interface: SubstrateRpcClient) -> None:
         """Validate a node connects to the expected chain.
 
         May raise:
@@ -219,7 +178,7 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
             log.error(message)
             raise RemoteError(message, cause=FailureCause.BAD_DATA)
 
-    def _check_node_synchronization(self, node_interface: SubstrateInterface) -> BlockNumber:
+    def _check_node_synchronization(self, node_interface: SubstrateRpcClient) -> BlockNumber:
         """Check the node synchronization comparing its last block against the
         highest last block of the nodes already connected. Return the last block
         obtained via the node interface.
@@ -269,12 +228,15 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
             log.debug('%s already connected to %s at %s', self.chain, node, endpoint)
             return
 
+        node_interface = None
         try:
             node_interface = self._get_node_interface(endpoint)
             self._check_chain(node_interface)
             last_block = self._check_node_synchronization(node_interface)
             self._set_chain_properties(node_interface)
         except RemoteError as e:
+            if node_interface is not None:
+                node_interface.close()
             raise RemoteError(
                 f'{self.chain} failed to connect to {node} at endpoint {endpoint}, '
                 f'due to {e!s}.',
@@ -296,111 +258,142 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
             return f'http://{endpoint}'
         return endpoint
 
-    def _get_account_balance(
+    def _remote_error(
             self,
-            account: SubstrateAddress,
-            node_interface: SubstrateInterface,
-    ) -> FVal:
-        """Given an account get its amount of chain native token.
+            action: str,
+            node_interface: SubstrateRpcClient,
+            error: SubstrateRpcError,
+    ) -> RemoteError:
+        message = (
+            f'{self.chain} failed to request {action} '
+            f'at endpoint: {node_interface.url} due to: {error!s}.'
+        )
+        log.error(message)
+        return RemoteError(message, cause=error.cause)
 
-        More information about an account balance in the Substrate AccountData
-        documentation.
+    def _account_storage_keys(
+            self,
+            accounts: Sequence[SubstrateAddress],
+    ) -> dict[SubstrateAddress, str]:
+        """Map each account to its `System.Account` storage key, skipping with a warning
+        the accounts that are not a 32-byte account address of this chain. Stored accounts
+        may use SS58 forms new input no longer accepts, and one of them must not stop the
+        balances of the others.
+        """
+        ss58_format = get_ss58_format(self.chain)
+        keys = {}
+        for account in accounts:
+            try:
+                keys[account] = system_account_storage_key(ss58_decode(account, ss58_format))
+            except ValueError as e:
+                self.msg_aggregator.add_warning(
+                    f'Skipping the {self.chain} balance of {account}, which is not a '
+                    f'{self.chain} account address rotki can query: {e!s}. Remove it and '
+                    f'add the account address instead.',
+                    classification=LocalDbProblem(entry=UserMessageEntry.BLOCKCHAIN_ACCOUNT),
+                    subject=(
+                        LOCATION_POLKADOT if self.chain == SupportedBlockchain.POLKADOT
+                        else LOCATION_KUSAMA
+                    ),
+                )
+
+        return keys
+
+    def _get_accounts_balance(
+            self,
+            account_keys: dict[SubstrateAddress, str],
+            node_interface: SubstrateRpcClient,
+    ) -> dict[SubstrateAddress, FVal]:
+        """Read the native token amount of every account at the latest finalized
+        block, so all of them come from the same chain state.
+
+        May raise:
+        - RemoteError: the node failed, or returned an account in a layout that is
+        not supported. Never a guessed balance.
         """
         log.debug(
-            f'{self.chain} querying {self.chain_properties.token.identifier} balance',
+            'Querying substrate native balances',
+            chain=str(self.chain),
+            token=self.chain_properties.token.identifier,
             url=node_interface.url,
-            account=account,
+            accounts=list(account_keys),
         )
         try:
-            # timeouts are enforced at the transport level, set in _get_node_interface
-            with substrate_codec_access(chain=self.chain, endpoint=node_interface.url):
-                result = node_interface.query(
-                    module='System',
-                    storage_function='Account',
-                    params=[account],
-                )
-        except (
-                requests.exceptions.RequestException,
-                SubstrateRequestException,
-                ValueError,
-                WebSocketException,
-                BlockNotFound,
-                AttributeError,  # happens in substrate library when timeout occurs some times
-        ) as e:
-            message = (
-                f'{self.chain} failed to request {self.chain_properties.token.identifier} account '
-                f'balance at endpoint {node_interface.url} due to: {e!s}'
+            block_hash = node_interface.finalized_head()
+            spec_version = node_interface.spec_version(block_hash)
+            values = node_interface.query_storage_at(
+                keys=list(account_keys.values()),
+                block_hash=block_hash,
             )
-            log.error(message, account=account)
-            raise RemoteError(message, cause=FailureCause.NETWORK) from e
+        except SubstrateRpcError as e:
+            raise self._remote_error(
+                action=f'{self.chain_properties.token.identifier} account balances',
+                node_interface=node_interface,
+                error=e,
+            ) from e
 
-        log.debug(
-            f'{self.chain} account balance',
-            account=account,
-            result=result,
-        )
+        balances = {}
+        decimals = FVal(10 ** self.chain_properties.token_decimals)
+        for account, key in account_keys.items():
+            try:
+                account_balance = decode_account_balance(values[key])
+            except ValueError as e:  # UnsupportedAccountLayout included
+                message = (
+                    f'{self.chain} could not read the account data returned by node at '
+                    f'endpoint {node_interface.url} for runtime specVersion {spec_version} '
+                    f'at block {block_hash}: {e!s}'
+                )
+                log.error(message, account=account)
+                raise RemoteError(
+                    message,
+                    cause=(
+                        FailureCause.UNSUPPORTED
+                        if isinstance(e, UnsupportedAccountLayout)
+                        else FailureCause.BAD_DATA
+                    ),
+                ) from e
 
-        account_data = result.value['data']
-        return (
-            FVal(account_data['free'] + account_data['reserved']) /
-            FVal(10 ** self.chain_properties.token_decimals)
-        )
+            balances[account] = FVal(account_balance.total) / decimals
 
-    def _get_chain_id(self, node_interface: SubstrateInterface) -> str:
+        return balances
+
+    def _get_chain_id(self, node_interface: SubstrateRpcClient) -> str:
         """Return the chain identifier (name for substrate chains)"""
         log.debug(f'{self.chain} querying chain ID', url=node_interface.url)
         try:
-            chain_id = node_interface.chain
-        except (
-            requests.exceptions.RequestException,
-            SubstrateRequestException,
-            WebSocketException,
-        ) as e:
-            message = (
-                f'{self.chain} failed to request chain ID '
-                f'at endpoint: {node_interface.url} due to: {e!s}.'
-            )
-            log.error(message)
-            raise RemoteError(message, cause=FailureCause.NETWORK) from e
+            chain_id = node_interface.system_chain()
+        except SubstrateRpcError as e:
+            raise self._remote_error('chain ID', node_interface, e) from e
 
         log.debug(f'{self.chain} chain ID', chain_id=chain_id)
         return chain_id
 
     def _get_chain_properties(
             self,
-            node_interface: SubstrateInterface,
+            node_interface: SubstrateRpcClient,
     ) -> SubstrateChainProperties:
         """Return the chain properties"""
         log.debug(f'{self.chain} querying chain properties', url=node_interface.url)
         try:
-            properties = node_interface.properties
-        except (
-            requests.exceptions.RequestException,
-            SubstrateRequestException,
-            WebSocketException,
-        ) as e:
-            message = (
-                f'{self.chain} failed to request chain properties '
-                f'at endpoint: {node_interface.url} due to: {e!s}.'
-            )
-            log.error(message)
-            raise RemoteError(message, cause=FailureCause.NETWORK) from e
+            properties = node_interface.system_properties()
+        except SubstrateRpcError as e:
+            raise self._remote_error('chain properties', node_interface, e) from e
 
         log.debug(f'{self.chain} chain properties', properties=properties)
         try:
             chain_properties = SubstrateChainProperties(
-                ss58_format=properties['ss58Format'],
+                ss58_format=int(properties['ss58Format']),
                 token=CryptoAsset(properties['tokenSymbol']),
                 token_decimals=int(properties['tokenDecimals']),
             )
-        except (KeyError, UnknownAsset) as e:
+        except (KeyError, TypeError, ValueError, UnknownAsset) as e:
             message = f'{self.chain} failed to deserialize properties due to: {e!s}.'
             log.error(message, properties=properties)
             raise RemoteError(message, cause=FailureCause.BAD_DATA) from e
 
         return chain_properties
 
-    def _get_last_block(self, node_interface: SubstrateInterface) -> BlockNumber:
+    def _get_last_block(self, node_interface: SubstrateRpcClient) -> BlockNumber:
         """Return the chain height.
 
         May raise:
@@ -408,26 +401,9 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         """
         log.debug(f'{self.chain} querying last block', url=node_interface.url)
         try:
-            last_block = node_interface.get_block_number(
-                block_hash=node_interface.get_chain_head(),
-            )
-            if last_block is None:  # pyright: ignore[reportUnnecessaryComparison]  # Some nodes can return None.
-                raise SubstrateRequestException(
-                    f'{self.chain} node failed to request last block. Returned None',
-                )
-        except (
-                requests.exceptions.RequestException,
-                SubstrateRequestException,
-                WebSocketException,
-                ValueError,
-                AttributeError,
-        ) as e:
-            message = (
-                f'{self.chain} failed to request last block '
-                f'at endpoint: {node_interface.url} due to: {e!s}.'
-            )
-            log.error(message)
-            raise RemoteError(message, cause=FailureCause.NETWORK) from e
+            last_block = node_interface.block_number()
+        except SubstrateRpcError as e:
+            raise self._remote_error('last block', node_interface, e) from e
 
         log.debug(f'{self.chain} last block', last_block=last_block)
         return BlockNumber(last_block)
@@ -437,52 +413,19 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
             return self._format_own_rpc_endpoint(self.own_rpc_endpoint)
         return node.endpoint()
 
-    def _get_node_interface(self, endpoint: str) -> SubstrateInterface:
-        """Get an instance of SubstrateInterface, a specialized class in
-        interfacing with a Substrate node that deals with SCALE encoding/decoding,
-        metadata parsing, type registry management and versioning of types.
+    def _get_node_interface(self, endpoint: str) -> SubstrateRpcClient:
+        """Get a JSON-RPC client for the node at the endpoint. It does not connect
+        until its first request.
 
-        May raise (most common):
-        - RemoteError: from RequestException, problems requesting the url.
-        - FileNotFound: via `load_type_registry_preset()` if it doesn't exist
-        a preset file for the given `type_registry_preset` argument.
-        - ValueError and TypeError: invalid constructor arguments.
+        May raise:
+        - RemoteError: the endpoint is not an http(s) or ws(s) url.
         """
         try:
-            with substrate_codec_access(chain=self.chain, endpoint=endpoint):
-                node_interface = SubstrateInterface(
-                    url=endpoint,
-                    type_registry_preset=self.chain.name.lower(),
-                    use_remote_preset=True,
-                    # applies to ws(s) endpoints: connect and recv timeout of the websocket
-                    ws_options={'timeout': SUBSTRATE_NODE_CONNECTION_TIMEOUT},
-                )
-            if isinstance(node_interface.transport, HttpTransport):
-                # http(s) endpoints use a requests session with no timeout support in
-                # the library, so give its request method a default timeout instead
-                node_interface.transport.session.request = partial(
-                    node_interface.transport.session.request,
-                    timeout=SUBSTRATE_NODE_CONNECTION_TIMEOUT,
-                )
-        except (requests.exceptions.RequestException, WebSocketException, SubstrateRequestException) as e:  # noqa: E501
-            message = (
-                f'{self.chain} could not connect to node at endpoint: {endpoint}. '
-                f'Connection error: {e!s}.'
-            )
+            return SubstrateRpcClient(url=endpoint, timeout=SUBSTRATE_NODE_CONNECTION_TIMEOUT)
+        except ValueError as e:
+            message = f'{self.chain} can not connect to node at endpoint {endpoint}: {e!s}'
             log.error(message)
-            raise RemoteError(message, cause=FailureCause.NETWORK) from e
-        except (FileNotFoundError, ValueError, TypeError) as e:
-            message = (
-                f'{self.chain} could not connect to node at endpoint: {endpoint}. '
-                f'Unexpected error during SubstrateInterface instantiation: {e!s}.'
-            )
-            log.error(message)
-            raise RemoteError(
-                'Invalid SubstrateInterface instantiation',
-                cause=FailureCause.INTERNAL,
-            ) from e
-
-        return node_interface
+            raise RemoteError(message, cause=FailureCause.INVALID_INPUT) from e
 
     def _set_available_nodes_call_order(self) -> None:
         """Set `available_nodes_call_order` with a list of items (tuple of node
@@ -506,7 +449,7 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
 
         self.available_nodes_call_order = available_nodes_call_order
 
-    def _set_chain_properties(self, node_interface: SubstrateInterface) -> None:
+    def _set_chain_properties(self, node_interface: SubstrateRpcClient) -> None:
         """Return the properties of the chain connected to (e.g. native token,
         addresses format).
 
@@ -538,34 +481,47 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
                 endpoint=self._get_node_endpoint(node),
             )
 
-    @request_available_nodes
-    def get_account_balance(
-            self,
-            account: SubstrateAddress,
-            node_interface: SubstrateInterface | None = None,
-    ) -> FVal:
+    def get_account_balance(self, account: SubstrateAddress) -> FVal:
         """Given an account get its amount of chain native token.
 
         May raise:
-        - RemoteError: `request_available_nodes()` fails to request after
-        trying with all the available nodes.
+        - RemoteError: the account is not an account address of this chain, or
+        `request_available_nodes()` fails to request after trying with all the
+        available nodes.
         """
-        return self._get_account_balance(account=account, node_interface=node_interface)
+        if (balance := self.get_accounts_balance([account]).get(account)) is None:
+            raise RemoteError(
+                f'{self.chain} can not query the balance of {account}, which is not '
+                f'a {self.chain} account address',
+                cause=FailureCause.INVALID_INPUT,
+            )
+
+        return balance
 
     def get_accounts_balance(
             self,
             accounts: Sequence[SubstrateAddress],
     ) -> dict[SubstrateAddress, FVal]:
-        """Given a list of accounts get their amount of chain native token.
-
-        This method is not decorated with `request_available_nodes` on purpose,
-        so each request can use all available nodes.
+        """Given a list of accounts get their amount of chain native token, all read
+        from one node at the same block. Accounts that are not an account address of
+        this chain are left out, with a warning.
 
         May raise:
         - RemoteError: `request_available_nodes()` fails to request after
         trying with all the available nodes.
         """
-        return {account: self.get_account_balance(account) for account in accounts}
+        if len(account_keys := self._account_storage_keys(accounts)) == 0:
+            return {}
+
+        return self._request_accounts_balance(account_keys=account_keys)
+
+    @request_available_nodes
+    def _request_accounts_balance(
+            self,
+            account_keys: dict[SubstrateAddress, str],
+            node_interface: SubstrateRpcClient | None = None,
+    ) -> dict[SubstrateAddress, FVal]:
+        return self._get_accounts_balance(account_keys=account_keys, node_interface=node_interface)  # type: ignore[arg-type]  # set by request_available_nodes
 
     def query_balances(
             self,
@@ -594,38 +550,38 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
     @request_available_nodes
     def get_chain_id(
             self,
-            node_interface: SubstrateInterface | None = None,
+            node_interface: SubstrateRpcClient | None = None,
     ) -> str:
         """
         May raise:
         - RemoteError: `request_available_nodes()` fails to request after
         trying with all the available nodes.
         """
-        return self._get_chain_id(node_interface)
+        return self._get_chain_id(node_interface)  # type: ignore[arg-type]  # set by request_available_nodes
 
     @request_available_nodes
     def get_chain_properties(
             self,
-            node_interface: SubstrateInterface | None = None,
+            node_interface: SubstrateRpcClient | None = None,
     ) -> SubstrateChainProperties:
         """
         May raise:
         - RemoteError: `request_available_nodes()` fails to request after
         trying with all the available nodes.
         """
-        return self._get_chain_properties(node_interface)
+        return self._get_chain_properties(node_interface)  # type: ignore[arg-type]  # set by request_available_nodes
 
     @request_available_nodes
     def get_last_block(
             self,
-            node_interface: SubstrateInterface | None = None,
+            node_interface: SubstrateRpcClient | None = None,
     ) -> BlockNumber:
         """
         May raise:
         - RemoteError: `request_available_nodes()` fails to request after
         trying with all the available nodes.
         """
-        return self._get_last_block(node_interface)
+        return self._get_last_block(node_interface)  # type: ignore[arg-type]  # set by request_available_nodes
 
     def set_rpc_endpoint(self, endpoint: str) -> None:
         """Attempt to set the RPC endpoint for the user's own node.
@@ -641,7 +597,8 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
             own_node = PolkadotNodeName.OWN
         if endpoint == '':
             log.debug(f'{self.chain} removing own node at endpoint: {self.own_rpc_endpoint}')
-            self.available_node_attributes_map.pop(own_node, None)
+            if (removed := self.available_node_attributes_map.pop(own_node, None)) is not None:
+                removed.node_interface.close()
             self._set_available_nodes_call_order()
             self.own_rpc_endpoint = ''
             return

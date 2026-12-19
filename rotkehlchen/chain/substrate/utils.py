@@ -1,11 +1,12 @@
-from typing import get_args
-
-from substrateinterface import Keypair
-from substrateinterface.utils.ss58 import is_valid_ss58_address
+from typing import Final
 
 from rotkehlchen.types import SUPPORTED_SUBSTRATE_CHAINS_TYPE, SupportedBlockchain
 
+from .ss58 import is_valid_ss58_address, ss58_encode
 from .types import KusamaNodeName, PolkadotNodeName, SubstrateAddress, SubstratePublicKey
+
+POLKADOT_SS58_FORMAT: Final = 0
+KUSAMA_SS58_FORMAT: Final = 2
 
 KUSAMA_NODES_TO_CONNECT_AT_START = (
     KusamaNodeName.OWN,
@@ -27,11 +28,12 @@ POLKADOT_NODES_TO_CONNECT_AT_START = (
 SUBSTRATE_NODE_CONNECTION_TIMEOUT = 60
 
 
+def get_ss58_format(chain: SUPPORTED_SUBSTRATE_CHAINS_TYPE) -> int:
+    return KUSAMA_SS58_FORMAT if chain == SupportedBlockchain.KUSAMA else POLKADOT_SS58_FORMAT
+
+
 def is_valid_substrate_address(chain: SUPPORTED_SUBSTRATE_CHAINS_TYPE, value: str) -> bool:
-    return is_valid_ss58_address(
-        value=value,
-        valid_ss58_format=2 if chain == SupportedBlockchain.KUSAMA else 0,
-    )
+    return is_valid_ss58_address(value=value, ss58_format=get_ss58_format(chain))
 
 
 def get_substrate_address_from_public_key(
@@ -40,22 +42,12 @@ def get_substrate_address_from_public_key(
 ) -> SubstrateAddress:
     """Return a valid address for the given Substrate chain and public key.
 
-    Public key: 32 len str, leading '0x' is optional.
+    Public key: 32 byte hex string, leading '0x' is optional.
 
     May raise:
-    - AttributeError: if public key is not a string.
-    - TypeError: if ss58_format is not an int.
-    - ValueError: if public key is not 32 bytes long or the ss58_format is not
-    a valid int.
+    - ValueError: if public key is not a 32 byte hex string.
     """
-    assert chain in get_args(SUPPORTED_SUBSTRATE_CHAINS_TYPE)
-    if chain == SupportedBlockchain.KUSAMA:
-        ss58_format = 2
-    else:  # polkadot
-        ss58_format = 0
-
-    keypair = Keypair(
-        public_key=public_key,
-        ss58_format=ss58_format,
-    )
-    return SubstrateAddress(keypair.ss58_address)
+    return SubstrateAddress(ss58_encode(
+        account_id=bytes.fromhex(public_key.removeprefix('0x')),
+        ss58_format=get_ss58_format(chain),
+    ))

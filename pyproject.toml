@@ -27,8 +27,8 @@ dependencies = [
     "requests==2.34.2",
     "bech32==1.2.0",
     "gql[requests]==4.4.0",
-    "scalecodec==1.2.12",
-    "substrate-interface @ git+https://github.com/rotki/py-polkadot-sdk@8368cea674b1234dadee0c9575f19b220a7c8b9c",
+    "base58==2.1.1",  # Solana addresses and signatures
+    "xxhash==4.0.2",  # Twox128 for Substrate storage keys
     "beautifulsoup4==4.15.0",
     # Newer releases dropped x86_64 macOS wheels, causing source builds whose OpenSSL
     # dependency conflicts with the libssl bundled by PyInstaller.
@@ -101,6 +101,7 @@ dev = [
     "google-auth-oauthlib==1.5.0",
     "protobuf==6.33.6",  # enforced due to dependabot reports; only reached via google-api-core
     "pytest-benchmark==5.3.1",
+    "websocket-client==1.9.2",  # websocket clients of the API in tests
 ]
 
 lint = [

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
 
 
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.vcr(match_on=['etherscan_matcher', 'rpc_body_matcher'], filter_query_parameters=['apikey'])  # noqa: E501
 @pytest.mark.freeze_time('2025-11-09 17:00:00 GMT')
 def test_set_unset_own_rpc_endpoint(rotkehlchen_api_server: APIServer) -> None:
     """Test that successfully setting/unsetting an own node (via `ksm_rpc_endpoint` setting)
