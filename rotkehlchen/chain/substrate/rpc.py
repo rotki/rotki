@@ -10,6 +10,7 @@ import json
 import re
 from itertools import count
 from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import requests
@@ -110,8 +111,11 @@ class _WebSocketTransport:
             try:
                 connection = self._connect()
                 connection.send(json.dumps(payload))
+                deadline = monotonic() + self.timeout
                 while True:
-                    message = json.loads(connection.recv(timeout=self.timeout))
+                    if (remaining := deadline - monotonic()) <= 0:
+                        raise TimeoutError('WebSocket response timed out')
+                    message = json.loads(connection.recv(timeout=remaining))
                     # skip anything that is not the answer to this request, such as
                     # a late answer to a request that timed out earlier
                     if isinstance(message, dict) and message.get('id') == payload['id']:
@@ -119,7 +123,7 @@ class _WebSocketTransport:
             except (WebSocketException, OSError, TimeoutError) as e:
                 self._drop_connection()
                 raise SubstrateRpcError(str(e) or type(e).__name__, cause=FailureCause.NETWORK) from e  # noqa: E501
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
                 self._drop_connection()
                 raise SubstrateRpcError(
                     f'response is not JSON: {e!s}',
@@ -159,6 +163,12 @@ class SubstrateRpcClient:
         if not isinstance(response, dict):
             raise SubstrateRpcError(
                 f'{method} response is not a JSON object: {response!r}',
+                cause=FailureCause.BAD_DATA,
+            )
+
+        if type(response.get('id')) is not int or response['id'] != payload['id']:
+            raise SubstrateRpcError(
+                f'{method} returned an unexpected response id: {response.get("id")!r}',
                 cause=FailureCause.BAD_DATA,
             )
 
@@ -251,14 +261,16 @@ class SubstrateRpcClient:
         values: dict[str, str | None] = {}
         for start in range(0, len(keys), STORAGE_QUERY_BATCH_SIZE):
             batch = list(keys[start:start + STORAGE_QUERY_BATCH_SIZE])
+            pending = set(batch)
             result = self.request('state_queryStorageAt', [batch, block_hash])
             try:
                 for change_set in result:
                     if change_set['block'] != block_hash:
                         raise self._bad_data('state_queryStorageAt', result)
                     for key, value in change_set['changes']:
-                        if not (value is None or isinstance(value, str)):
+                        if key not in pending or not (value is None or isinstance(value, str)):
                             raise self._bad_data('state_queryStorageAt', result)
+                        pending.remove(key)
                         values[key] = value
             except (TypeError, KeyError, ValueError) as e:
                 raise self._bad_data('state_queryStorageAt', result) from e

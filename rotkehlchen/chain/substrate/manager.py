@@ -95,11 +95,14 @@ def request_available_nodes(func: Callable) -> Callable:
         args_ = args[1:]
         kwargs_ = kwargs.copy()
         requested_nodes = []
+        unsupported: RemoteError | None = None
         for node, node_attributes in manager.available_nodes_call_order:
             kwargs_.update({'node_interface': node_attributes.node_interface})
             try:
                 result = func(manager, *args_, **kwargs_)
             except RemoteError as e:
+                if e.cause == FailureCause.UNSUPPORTED:
+                    unsupported = e
                 requested_nodes.append(str(node))
                 endpoint = node_attributes.node_interface.url
                 log.warning(
@@ -112,11 +115,18 @@ def request_available_nodes(func: Callable) -> Callable:
 
             return result
 
-        raise RemoteError(
+        message = (
             f'{manager.chain} request failed after trying the following nodes: '
-            f'{", ".join(requested_nodes)}',
-            cause=FailureCause.NETWORK,
+            f'{", ".join(requested_nodes)}'
         )
+        if unsupported is not None:
+            raise RemoteError(
+                f'{message}. {unsupported!s}',
+                cause=FailureCause.UNSUPPORTED,
+            ) from unsupported
+
+        raise RemoteError(message, cause=FailureCause.NETWORK)
+
     return wrapper
 
 

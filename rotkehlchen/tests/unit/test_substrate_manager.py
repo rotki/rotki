@@ -28,7 +28,6 @@ from rotkehlchen.tests.utils.substrate import (
     SUBSTRATE_ACC1_DOT_ADDR,
     SUBSTRATE_ACC1_KSM_ADDR,
     SUBSTRATE_ACC2_KSM_ADDR,
-    attempt_connect_test_nodes,
 )
 from rotkehlchen.types import SupportedBlockchain
 
@@ -124,17 +123,39 @@ def _make_manager(
     return manager
 
 
-@pytest.fixture(scope='module', name='kusama_available_node_attributes_map')
-def fixture_kusama_available_node_attributes_map():
-    """Attempt to connect to Kusama nodes and return the available nodes map.
-    The connection will persist along the session.
-    """
-    return attempt_connect_test_nodes(SupportedBlockchain.KUSAMA)
+@pytest.fixture(name='kusama_available_node_attributes_map')
+def fixture_kusama_available_node_attributes_map() -> dict[KusamaNodeName, NodeNameAttributes]:
+    """Exercise the RPC parser without depending on public nodes or changing balances."""
+    client = SubstrateRpcClient(url='https://node.example', timeout=1)
+
+    def respond(payload: dict) -> dict:
+        result: object
+        results = {
+            'system_chain': 'Kusama Asset Hub',
+            'system_properties': {'ss58Format': 2, 'tokenSymbol': 'KSM', 'tokenDecimals': 12},
+            'chain_getHeader': {'number': '0x600000'},
+            'chain_getFinalizedHead': BLOCK_HASH,
+            'state_getRuntimeVersion': {'specVersion': SPEC_VERSION},
+        }
+        if payload['method'] == 'state_queryStorageAt':
+            keys, block = payload['params']
+            assert block == BLOCK_HASH
+            values = {ACC1_KSM_KEY: ACC1_KUSAMA_ACCOUNT_INFO, ACC2_KSM_KEY: None}
+            result = [{'block': block, 'changes': [[key, values[key]] for key in keys]}]
+        else:
+            result = results[payload['method']]
+        return {'jsonrpc': '2.0', 'id': payload['id'], 'result': result}
+
+    client.transport = MagicMock(send=MagicMock(side_effect=respond))
+    return {KusamaNodeName.DWELLIR: NodeNameAttributes(
+        node_interface=client,
+        weight_block=BlockNumber(100),
+    )}
 
 
 def test_get_account_balance(kusama_manager):
     balance = kusama_manager.get_account_balance(SUBSTRATE_ACC1_KSM_ADDR)
-    assert balance >= ZERO
+    assert balance == ACC1_KSM_AMOUNT
 
 
 def test_get_accounts_balance_unreadable_account(polkadot_manager: SubstrateManager) -> None:
@@ -168,8 +189,8 @@ def test_get_accounts_balance(kusama_manager):
         SUBSTRATE_ACC1_KSM_ADDR,
         SUBSTRATE_ACC2_KSM_ADDR,
     ])
-    assert account_balance[SUBSTRATE_ACC1_KSM_ADDR] > ZERO
-    assert account_balance[SUBSTRATE_ACC2_KSM_ADDR] > ZERO
+    assert account_balance[SUBSTRATE_ACC1_KSM_ADDR] == ACC1_KSM_AMOUNT
+    assert account_balance[SUBSTRATE_ACC2_KSM_ADDR] == ZERO
 
 
 def test_get_chain_id(kusama_manager):
@@ -186,7 +207,7 @@ def test_get_chain_properties(kusama_manager):
 
 def test_get_last_block(kusama_manager):
     last_block = kusama_manager.get_last_block()
-    assert last_block > BlockNumber(5740274)
+    assert last_block == BlockNumber(0x600000)
 
 
 def test_accounts_balance_read_at_one_block(polkadot_manager: SubstrateManager) -> None:
@@ -230,14 +251,11 @@ def test_unknown_account_layout_error(polkadot_manager: SubstrateManager) -> Non
     client = FakeRpcClient(values={ACC1_KSM_KEY: '0x' + '00' * 72})
     manager = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, [client])
     with pytest.raises(RemoteError) as e:
-        manager._get_accounts_balance(
-            account_keys={SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR): ACC1_KSM_KEY},
-            node_interface=client,  # type: ignore[arg-type]  # duck-typed client
-        )
+        manager.get_accounts_balance([SubstrateAddress(SUBSTRATE_ACC1_KSM_ADDR)])
 
     assert e.value.cause == FailureCause.UNSUPPORTED
     message = str(e.value)
-    assert message.startswith('kusama could not read the account data returned by node at endpoint https://fake.node')
+    assert 'node at endpoint https://fake.node' in message
     assert f'specVersion {SPEC_VERSION} at block {BLOCK_HASH}' in message
     assert '72 bytes long' in message
 
@@ -349,7 +367,8 @@ def test_format_own_rpc_endpoint(endpoint, formatted_endpoint):
     assert formatted_endpoint == SubstrateManager._format_own_rpc_endpoint(endpoint)
 
 
-def test_connect_to_own_node(polkadot_manager: SubstrateManager):
+def test_connect_to_own_node(polkadot_manager: SubstrateManager, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(polkadot_manager, '_connect_node', MagicMock())
     polkadot_manager.connect_at_start = [PolkadotNodeName.OWN, PolkadotNodeName.DWELLIR]
     polkadot_manager.own_rpc_endpoint = ''
     polkadot_manager.attempt_connections()

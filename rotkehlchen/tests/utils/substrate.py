@@ -2,17 +2,11 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
-from rotkehlchen.chain.substrate.rpc import SubstrateRpcClient, SubstrateRpcError
 from rotkehlchen.chain.substrate.types import (
-    BlockNumber,
-    DictNodeNameNodeAttributes,
     KusamaNodeName,
     NodeName,
-    NodeNameAttributes,
 )
-from rotkehlchen.concurrency import spawn, wait
 from rotkehlchen.logging import RotkehlchenLogsAdapter
-from rotkehlchen.types import SupportedBlockchain
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -45,79 +39,6 @@ POLKADOT_SS58_FORMAT = 2
 KUSAMA_MAIN_ASSET_DECIMALS = 12
 KUSAMA_DEFAULT_OWN_RPC_ENDPOINT = 'http://localhost:9933'
 KUSAMA_TEST_RPC_ENDPOINT = 'https://assethub-kusama.api.onfinality.io/rpc?apikey=4f8b5736-9951-4a54-b789-0a384c50c4ed'  # made byq lef for testing # noqa: E501
-
-
-def attempt_connect_test_nodes(
-        chain: SupportedBlockchain,
-        timeout: int = NODE_CONNECTION_TIMEOUT,
-        node_names: Sequence[NodeName] | None = None,
-        retries: int = 3,
-) -> DictNodeNameNodeAttributes:
-    """Attempt to connect to either a default sequence of reliable nodes for
-    testing (e.g. Parity ones) or to a custom ones (via `node_names` param).
-    Finally return the available node attributes map.
-
-    NB: prioritising nodes by block_number is disabled.
-    """
-    def attempt_connect_node(node: NodeName) -> tuple[NodeName, NodeNameAttributes | None]:
-        endpoints = [node.endpoint()]
-        if chain == SupportedBlockchain.KUSAMA and node == KusamaNodeName.ONFINALITY:
-            endpoints.append(KUSAMA_TEST_RPC_ENDPOINT)
-
-        for endpoint in endpoints:
-            node_interface = SubstrateRpcClient(url=endpoint, timeout=timeout)
-            try:
-                node_interface.system_chain()  # check that the node answers
-            except SubstrateRpcError as e:
-                node_interface.close()
-                message = (
-                    f'Substrate tests failed to connect to {node} node at '
-                    f'endpoint: {endpoint}. Connection error: {e!s}.'
-                )
-                log.error(message)
-                continue
-
-            log.info(f'Substrate tests connected to {node} node at endpoint: {node_interface.url}.')  # noqa: E501
-            node_attributes = NodeNameAttributes(
-                node_interface=node_interface,
-                weight_block=BlockNumber(0),
-            )
-            return node, node_attributes
-
-        return node, None
-
-    if chain == SupportedBlockchain.KUSAMA:
-        node_names = node_names or KUSAMA_TEST_NODES
-    else:
-        raise AssertionError(f'Unexpected substrate chain type: {chain} at test')
-
-    for attempt in range(retries):
-        tasks = [spawn(attempt_connect_node, node) for node in node_names]
-        wait(tasks, timeout=timeout)
-
-        # Populate available node attributes map
-        available_node_attributes_map: DictNodeNameNodeAttributes = {}
-        for task in tasks:
-            if task.dead is False or task.exception is not None:
-                continue  # skip tasks that timed out or died with an exception
-
-            node, node_attributes = task.get()
-            if node_attributes:
-                available_node_attributes_map[node] = node_attributes
-
-        if available_node_attributes_map:
-            return available_node_attributes_map
-
-        not_connected_nodes = set(node_names)
-        log.info(
-            f'Substrate {chain} tests failed to connect to nodes: '
-            f'{",".join([str(node) for node in not_connected_nodes])}. '
-            f'Attempt {attempt + 1}/{retries}',
-        )
-        if attempt != retries - 1:
-            time.sleep(1)
-
-    return {}
 
 
 def wait_until_all_substrate_nodes_connected(
