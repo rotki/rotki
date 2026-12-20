@@ -107,12 +107,14 @@ class EtherscanLikeApi(ABC):
     # unrecognized tags and executes at the latest block, while routescan rejects the
     # parameter, so only enable after verifying the indexer returns historical state.
     supports_historical_eth_call: bool = False
+    # Strict adapters must fail the range on bad data and only checkpoint whole blocks.
+    strict_account_pages: bool = False
 
     def __init__(
             self,
             database: DBHandler,
             msg_aggregator: MessagesAggregator,
-            name: Literal['Etherscan', 'Blockscout', 'Routescan'],
+            name: Literal['Etherscan', 'Blockscout', 'Routescan', 'FusionScan'],
             pagination_limit: int,
             default_api_key: ApiKey,
             rate_limiter: TokenBucket,
@@ -626,6 +628,24 @@ class EtherscanLikeApi(ABC):
         options['startblock'] = last_block
         return options
 
+    def _account_pages(
+            self,
+            chain_id: SUPPORTED_CHAIN_IDS,
+            action: Literal['txlist', 'txlistinternal'] | TokenTransferAction,
+            options: dict[str, Any],
+    ) -> Iterator[list[dict[str, Any]]]:
+        """Advance using raw page sizes, before filtering individual entries."""
+        while len(result := self._query(
+                chain_id=chain_id,
+                module='account',
+                action=action,
+                options=options,
+        )) != 0:
+            yield result
+            if (new_options := self._maybe_paginate(result=result, options=options)) is None:
+                return
+            options = new_options
+
     @overload
     def get_transactions(
             self,
@@ -690,19 +710,7 @@ class EtherscanLikeApi(ABC):
         transactions: list[EvmTransaction] | list[EvmInternalTransaction] = []
         is_internal = action == 'txlistinternal'
 
-        while True:
-            if len(result := self._query(
-                chain_id=chain_id,
-                module='account',
-                action=action,
-                options=options,
-            )) == 0:
-                log.debug(
-                    f'Length of account {action} result on {chain_id.name} '
-                    f'from {self.name} is 0. Breaking out of the query',
-                )
-                break
-
+        for result in self._account_pages(chain_id, action, options):
             last_ts = deserialize_timestamp(result[0]['timeStamp'])
             for entry in result:
                 try:  # Handle normal transactions. Internal dict does not contain a hash sometimes
@@ -756,6 +764,8 @@ class EtherscanLikeApi(ABC):
                                 (GENESIS_HASH, chain_id.serialize_for_db(), TX_DECODED),
                             )
                 except DeserializationError as e:
+                    if self.strict_account_pages:
+                        raise RemoteError(str(e), cause=FailureCause.BAD_DATA) from e
                     tx_hash = (
                         parent_tx_hash if parent_tx_hash is not None
                         else entry.get('hash') or entry.get('transactionHash')
@@ -772,11 +782,9 @@ class EtherscanLikeApi(ABC):
                     yield transactions
                     last_ts = timestamp
                     transactions = []
+                if self.strict_account_pages:
+                    last_ts = timestamp
                 transactions.append(tx)
-
-            if (new_options := self._maybe_paginate(result=result, options=options)) is None:
-                break  # no need to paginate further
-            options = new_options
 
         yield transactions
 
@@ -829,14 +837,8 @@ class EtherscanLikeApi(ABC):
 
         tx_data: set[tuple[EVMTxHash, Timestamp, int]] = set()
         skipped_spam = 0
-        while True:
-            result = self._query(
-                chain_id=chain_id,
-                module='account',
-                action=action,
-                options=options,
-            )
-            last_ts = deserialize_timestamp(result[0]['timeStamp']) if (result and len(result) != 0) else None  # noqa: E501
+        for result in self._account_pages(chain_id, action, options):
+            last_ts = deserialize_timestamp(result[0]['timeStamp'])
             for entry in result:
                 if is_spam_transfer is not None and is_spam_transfer(entry):
                     skipped_spam += 1
@@ -845,17 +847,21 @@ class EtherscanLikeApi(ABC):
                 try:
                     timestamp = deserialize_timestamp(entry['timeStamp'])
                 except DeserializationError as e:
+                    if self.strict_account_pages:
+                        raise RemoteError(str(e), cause=FailureCause.BAD_DATA) from e
                     log.error(
                         f"Failed to read transaction timestamp {entry['hash']} from {chain_id} "
                         f'{self.name} for {account} in the range {from_block} to {to_block}. {e!s}',  # noqa: E501
                     )
                     continue
 
-                if timestamp > last_ts and len(tx_data) >= TRANSACTIONS_BATCH_NUM:  # type: ignore
+                if timestamp > last_ts and len(tx_data) >= TRANSACTIONS_BATCH_NUM:
                     # Keep deterministic chronological order after set deduplication.
                     # item 1 is timestamp in (tx_hash, timestamp, block_number).
                     yield sorted(tx_data, key=operator.itemgetter(1))
                     tx_data = set()
+                    last_ts = timestamp
+                if self.strict_account_pages:
                     last_ts = timestamp
                 try:
                     tx_data.add((
@@ -864,16 +870,14 @@ class EtherscanLikeApi(ABC):
                         convert_to_int(entry['blockNumber']),
                     ))
                 except DeserializationError as e:
+                    if self.strict_account_pages:
+                        raise RemoteError(str(e), cause=FailureCause.BAD_DATA) from e
                     log.error(
                         f"Failed to read transaction hash or block number for {entry['hash']} "
                         f'from {chain_id} {self.name} for {account} in the range '
                         f'{from_block} to {to_block}. {e!s}',
                     )
                     continue
-
-            if (new_options := self._maybe_paginate(result=result, options=options)) is None:
-                break  # no need to paginate further
-            options = new_options
 
         if skipped_spam != 0:
             log.debug('Skipped %s spam %s transfers of %s in %s', skipped_spam, action, account, chain_id)  # noqa: E501
