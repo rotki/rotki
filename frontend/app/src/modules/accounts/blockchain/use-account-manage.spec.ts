@@ -116,7 +116,7 @@ describe('composables/accounts/blockchain/use-account-manage', () => {
 
     it('should translate the missing api key error to a friendly message', async () => {
       mockAddEth2Validator.mockResolvedValue({
-        message: 'Querying https://beaconcha.in/api/v1/validator failed due to missing API key',
+        message: 'Querying https://beaconcha.in/api/v2/ethereum/validators failed due to missing API key',
         success: false,
       });
 
