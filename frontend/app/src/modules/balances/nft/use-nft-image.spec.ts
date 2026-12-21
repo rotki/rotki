@@ -37,6 +37,7 @@ describe('useNftImage', () => {
 
   it('should move on to the next gateway when one fails, and stay on the last', async () => {
     const { onMediaError, renderedMedia } = scope.run(() => useNftImage(`ipfs://${CID}`))!;
+    await flushPromises();
     expect(get(renderedMedia)).toBe(`https://ipfs.filebase.io/ipfs/${CID}`);
 
     onMediaError();
@@ -47,6 +48,17 @@ describe('useNftImage', () => {
     onMediaError();
     await flushPromises();
     expect(get(renderedMedia)).toBe(`https://ipfs.4everland.io/ipfs/${CID}`);
+  });
+
+  it('should show a video that is allowed from the start as one, and not as an image before that', async () => {
+    raw.mockResolvedValue({ headers: new Headers({ 'content-type': 'video/mp4' }) });
+    set(settings.nftMediaWhitelist, ['example.com']);
+    const { isVideo, renderedMedia } = scope.run(() => useNftImage('https://cdn.example.com/1.mp4'))!;
+    expect(get(renderedMedia)).toContain('image.svg');
+
+    await flushPromises();
+    expect(get(isVideo)).toBe(true);
+    expect(get(renderedMedia)).toBe('https://cdn.example.com/1.mp4');
   });
 
   it('should request nothing until the server is allowed', async () => {

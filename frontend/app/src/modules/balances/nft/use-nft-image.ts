@@ -12,12 +12,15 @@ interface UseNftImageReturnType {
   onMediaError: () => void;
 }
 
+/** The media stays hidden during the check, so a server that never answers can't hold it back. */
+const TYPE_CHECK_TIMEOUT = 10_000;
+
 export function useNftImage(mediaUrl: MaybeRefOrGetter<string | null>): UseNftImageReturnType {
   const { onMediaError, source } = useNftMediaSource(mediaUrl);
 
   const isMediaVideo = async (url: string): Promise<boolean> => {
     try {
-      const response = await ofetch.raw(url, { method: 'HEAD' });
+      const response = await ofetch.raw(url, { method: 'HEAD', retry: 0, timeout: TYPE_CHECK_TIMEOUT });
       const contentType = response.headers.get('content-type');
       return contentType?.startsWith('video') ?? false;
     }
@@ -48,7 +51,7 @@ export function useNftImage(mediaUrl: MaybeRefOrGetter<string | null>): UseNftIm
 
     set(isVideo, video);
     set(checkingType, false);
-  });
+  }, { immediate: true });
 
   const renderedMedia = computed<string>(() => {
     const media = get(source);

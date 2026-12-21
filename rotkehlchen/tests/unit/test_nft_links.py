@@ -7,6 +7,7 @@ import pytest
 from rotkehlchen.chain.evm.nft_links import (
     fetch_nft_metadata,
     is_https_link_allowed,
+    is_missing_metadata_error,
     normalize_nft_link,
 )
 from rotkehlchen.db.settings import CachedSettings
@@ -59,13 +60,21 @@ def test_normalize_nft_link(link, expected):
     ('https://opensea.io.evil.example/1', False, True),
     ('https://evil.example/x@opensea.io', False, True),
     ('https://opensea.io@evil.example/', False, True),
-    ('http://opensea.io/1', False, False),
 ])
 @pytest.mark.usefixtures('whitelist')
 def test_is_https_link_allowed(url, whitelisted, any_domain):
     assert is_https_link_allowed(url) is whitelisted
     CachedSettings().update_entry('nft_media_policy', 'all')
     assert is_https_link_allowed(url) is any_domain
+
+
+@pytest.mark.parametrize('url', ['http://opensea.io/1', 'ftp://opensea.io/1'])
+def test_unsupported_link_is_not_one_to_allow(url):
+    """Test that it is an error that the user can't fix, other than a domain to allow. It is also
+    checked for each redirect."""
+    with pytest.raises(RemoteError) as e:
+        is_https_link_allowed(url)
+    assert is_missing_metadata_error(e.value)
 
 
 @pytest.mark.parametrize('link', [

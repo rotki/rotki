@@ -23,6 +23,7 @@ from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
 from rotkehlchen.db.filtering import NFTFilterQuery
+from rotkehlchen.db.queried_addresses import QueriedAddresses
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import APIKeyNotAvailable, ContractReverted, RemoteError
@@ -213,6 +214,26 @@ def test_blocked_domain(database: DBHandler, files: dict[str, Any], tmp_path: Pa
     assert result[token][:4] == (NftMetadataStatus.FETCHED, 'Ape', 'https://i.example/1', None)
 
 
+def test_unsupported_scheme(database: DBHandler, files: dict[str, Any], tmp_path: Path) -> None:
+    """Test that a link that is never followed does not wait for its domain to be allowed, since
+    then it would take the place of others in each run. A https link can still be allowed."""
+    files['https://apes.example/2'] = LinkNotAllowedError('https://other.example/2')
+    links = {
+        (http := _create_token(database)): 'http://apes.example/1',
+        (redirected := _create_token(database)): 'https://apes.example/2',
+    }
+    for policy in ('whitelisted', 'all'):
+        CachedSettings().update_entry('nft_media_policy', policy)
+        result = _update(links, tmp_path)
+        assert result[http][:4] == (NftMetadataStatus.MISSING, None, None, None)
+
+    assert result[redirected].blocked_host == 'other.example', 'https ones can be allowed'
+    chain = FakeChain({http: links[http]})
+    update_nft_metadata(chain, [http], tmp_path, limit=50)  # type: ignore[arg-type]
+    assert chain.calls == 0, 'it is not due again'
+    CachedSettings().update_entry('nft_media_policy', 'whitelisted')
+
+
 def test_when_metadata_is_updated(
         database: DBHandler,
         files: dict[str, Any],
@@ -360,6 +381,42 @@ def test_nfts_without_opensea(
             result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
         assert sum(len(x) for x in result.addresses.values()) == 2
         assert (result.entries_found, result.entries_limit) == (4, 2)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_accounts_left_out_of_the_module(
+        blockchain: ChainsAggregator,
+        files: dict[str, Any],
+) -> None:
+    """Test that nothing is fetched for the NFTs of accounts that the module does not query, also
+    if they were saved before the user left the account out"""
+    database = blockchain.database
+    kept, left_out = _create_token(database, '7'), _create_token(database, '8')
+    shared = _create_token(database, '3', TokenKind.ERC1155)
+    left_out_erc1155 = _create_token(database, '4', TokenKind.ERC1155)
+    hold_nfts_on_chain(database, {
+        _nft_id(kept): TEST_ACC1,
+        _nft_id(left_out): TEST_ACC2,
+        _nft_id(shared, TEST_ACC1): TEST_ACC1,
+        _nft_id(shared, TEST_ACC2): TEST_ACC2,
+        _nft_id(left_out_erc1155, TEST_ACC2): TEST_ACC2,
+    })
+    links = {
+        token: f'ipfs://{CID}/{tokenid_to_collectible_id(token.identifier)}'
+        for token in (kept, left_out, shared, left_out_erc1155)
+    }
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    assert nfts.get_db_nft_balances(NFTFilterQuery.make())['entries_total'] == 5  # saves them all
+    QueriedAddresses(database).add_queried_address_for_module('nfts', TEST_ACC1)
+    chain = FakeChain(links)
+    with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
+        nfts.update_metadata()
+
+    assert chain.calls == 2
+    assert {x.rsplit('/', maxsplit=1)[1] for x in files['requested']} == {'7', '3'}
+    assert set(get_nft_metadata([x.identifier for x in links])) == {kept.identifier, shared.identifier}  # noqa: E501
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])

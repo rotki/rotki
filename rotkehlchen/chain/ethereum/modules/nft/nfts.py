@@ -236,6 +236,14 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
         return {key: amount for key, amount in amounts.items() if amount != ZERO}
 
+    def _get_queried_addresses(self, cursor: DBCursor) -> set[ChecksumEvmAddress]:
+        """The tracked accounts, or only those of them that the user has set for the module"""
+        addresses = set(self.db.get_blockchain_accounts(cursor=cursor).eth)
+        if (queried := QueriedAddresses(self.db).get_queried_addresses_for_module(cursor, 'nfts')) is not None:  # noqa: E501
+            addresses &= set(queried)
+
+        return addresses
+
     def _save_held_nfts(self) -> None:
         """Keeps the nfts table in line with the NFTs that are held on chain and their metadata.
 
@@ -245,10 +253,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         """
         with self.db.conn.read_ctx() as cursor:
             balances = self._get_held_balances(cursor)
-            addresses = set(self.db.get_blockchain_accounts(cursor=cursor).eth)
-            if (queried := QueriedAddresses(self.db).get_queried_addresses_for_module(cursor, 'nfts')) is not None:  # noqa: E501
-                addresses &= set(queried)
-
+            addresses = self._get_queried_addresses(cursor)
             owners: defaultdict[tuple[str, str | None], list[str]] = defaultdict(list)
             for address, token_id in balances:
                 if address in addresses and not token_id.startswith(UNISWAP_V3_POSITION_PREFIX):
@@ -317,11 +322,12 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
     ) -> None:
         """Fetch the metadata of the held NFTs that have none or whose metadata is old, a limited
         number of them each time. Nothing is ever fetched for the ones that are spam or that the
-        user ignored, since the server would learn that somebody looks at them.
+        user ignored, since the server would learn that somebody looks at them, nor for those of
+        accounts that the user left out of the module, which can be saved from before that.
         """
         self._save_held_nfts()
         with self.db.conn.read_ctx() as cursor:
-            held_nfts = self._get_held_nfts(cursor)
+            held_nfts = self._get_held_nfts(cursor, holders=self._get_queried_addresses(cursor))
             ignored_ids = self.db.get_ignored_asset_ids(cursor)
 
         # a token that several accounts hold is only left out if it is ignored for all of them
@@ -414,15 +420,23 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             entries_limit=FREE_NFT_LIMIT,
         )
 
-    def _get_held_nfts(self, cursor: DBCursor) -> dict[str, HeldNft]:
+    def _get_held_nfts(
+            self,
+            cursor: DBCursor,
+            holders: Collection[ChecksumEvmAddress] | None = None,
+    ) -> dict[str, HeldNft]:
         """Returns the identifiers of the NFTs in the nfts table that their owner held on chain
         in the last balance query, with their token and the amount held.
 
         An NFT that was sold is still in the table, and an ERC721 one can be held by another
-        tracked account than the one in the table.
+        tracked account than the one in the table. With `holders` only the ones that these accounts
+        hold are returned.
         """
         amounts: dict[tuple[str, str | None], FVal] = {}
         for (address, held_id), balance in self._get_held_balances(cursor).items():
+            if holders is not None and address not in holders:
+                continue
+
             # Of an ERC721 token there is only one. After it moves between tracked accounts it is
             # in the cache of both, until each is queried.
             id_owner = _owner_in_id(held_id, address)

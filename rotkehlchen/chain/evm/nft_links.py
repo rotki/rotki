@@ -99,9 +99,13 @@ def is_domain_allowed(host: str) -> bool:
 
 def is_https_link_allowed(url: str) -> bool:
     """Whether the server of the link can be contacted. Everybody can store files in Arweave, and
-    its gateway is not of the creator of the NFT, so it always can."""
+    its gateway is not of the creator of the NFT, so it always can.
+
+    May raise RemoteError if it is not a https link. Those are never followed, so unlike for a
+    domain that is not allowed there is nothing that the user could allow.
+    """
     if not url.lower().startswith('https://'):
-        return False
+        raise RemoteError('Only https links are supported', cause=FailureCause.BAD_DATA)
 
     host = link_host(url)
     return host == ARWEAVE_HOST or host.endswith(f'.{ARWEAVE_HOST}') or is_domain_allowed(host)
@@ -149,8 +153,8 @@ def fetch_nft_metadata(
     May raise:
     - LinkNotAllowedError if the user doesn't allow the server of the link, or one to which it
     redirects. Nothing is sent to it.
-    - RemoteError if there is a problem with the request. For metadata that is missing or not
-    valid its cause is NOT_FOUND or BAD_DATA.
+    - RemoteError if there is a problem with the request. For metadata that is missing, not
+    valid or in a link that is not supported its cause is NOT_FOUND or BAD_DATA.
     """
     try:
         if link[:len(DATA_PREFIX)].lower() == DATA_PREFIX:
