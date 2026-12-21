@@ -153,6 +153,7 @@ from rotkehlchen.errors.misc import (
 )
 from rotkehlchen.errors.price import PriceQueryUnsupportedAsset
 from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.externalapis.ecb import ECBRates
 from rotkehlchen.externalapis.frankfurter import (
     get_current_frankfurter_exchange_rates,
     get_historical_frankfurter_exchange_rates,
@@ -444,7 +445,7 @@ class CurrentOracleState(NamedTuple):
 
 class Inquirer:
     __instance: Inquirer | None = None
-    _cached_forex_data: dict
+    _ecb: ECBRates
     _cached_current_price: LRUCacheWithRemove[tuple[Asset, Asset], CachedPriceEntry]
     _inflight_prices: dict[tuple[Asset, Asset, bool], InflightPrice]
     _inflight_prices_lock: Lock
@@ -504,6 +505,7 @@ class Inquirer:
         Inquirer.__instance = object.__new__(cls)
 
         Inquirer.__instance._data_directory = data_dir
+        Inquirer.__instance._ecb = ECBRates(data_dir)
         Inquirer._cryptocompare = cryptocompare
         Inquirer._coingecko = coingecko
         Inquirer._defillama = defillama
@@ -1867,6 +1869,13 @@ class Inquirer:
         )
         if price_cache_entry:
             return price_cache_entry.price
+
+        if (rate := Inquirer()._ecb.query(
+            base=from_fiat_currency.identifier,
+            quote=to_fiat_currency.identifier,
+            timestamp=timestamp,
+        )) is not None:
+            return rate
 
         if (rate := Inquirer._query_fiat_rates_sources(
             queries=(
