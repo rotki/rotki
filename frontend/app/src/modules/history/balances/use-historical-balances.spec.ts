@@ -2,11 +2,13 @@ import { get } from '@vueuse/shared';
 import { createPinia, setActivePinia } from 'pinia';
 import { err, ok, type Result } from 'plainfp/result';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beginSession } from '@/modules/core/session/session-lifecycle';
 import { Cancelled, type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
 import {
   costBasisReprocessingActivity,
   historicalBalancesActivity,
 } from '@/modules/history/balances/historical-balances.activity';
+import { useHistoricalBalanceProcessingStore } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useHistoricalBalances } from '@/modules/history/balances/use-historical-balances';
 import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
 
@@ -41,6 +43,7 @@ describe('useHistoricalBalances', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.clearAllMocks();
+    runTaskMock.mockReset();
     vi.stubEnv('VITE_ACCOUNTING_UPDATE', 'true');
     ({
       triggerCostBasisReprocessing: triggerCostBasis,
@@ -64,6 +67,47 @@ describe('useHistoricalBalances', () => {
     runTaskMock.mockResolvedValue(ok(false));
 
     await expect(trigger()).resolves.toBe(false);
+  });
+
+  async function completeBeforePoll(): Promise<{
+    acknowledge: (value: Result<boolean, TaskError>) => void;
+    first: Promise<boolean>;
+    samePass: Promise<boolean>;
+  }> {
+    let acknowledge!: (value: Result<boolean, TaskError>) => void;
+    runTaskMock.mockImplementationOnce(async () => new Promise<Result<boolean, TaskError>>((resolve) => {
+      acknowledge = resolve;
+    }));
+
+    const first = trigger();
+    const samePass = trigger();
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledOnce());
+
+    useHistoricalBalanceProcessingStore().notifyHistoricalBalanceProcessingCompleted();
+    return { acknowledge, first, samePass };
+  }
+
+  it('should only share a trigger with requests made before its processing pass completed', async () => {
+    const { acknowledge, first, samePass } = await completeBeforePoll();
+    runTaskMock.mockResolvedValueOnce(ok(false));
+    const afterRuleSave = useHistoricalBalances().triggerHistoricalBalancesProcessing();
+    const afterAnotherSave = trigger();
+    acknowledge(ok(true));
+
+    await expect(Promise.all([first, samePass, afterRuleSave, afterAnotherSave])).resolves.toEqual([true, true, false, false]);
+    expect(processHistoricalBalancesMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('should never issue a follow-up in a different session', async () => {
+    const { acknowledge, first, samePass } = await completeBeforePoll();
+    runTaskMock.mockResolvedValue(ok(true));
+    const afterRuleSave = trigger();
+    beginSession();
+    acknowledge(ok(true));
+
+    const results = await Promise.all([first, samePass, afterRuleSave]);
+    expect(processHistoricalBalancesMock).toHaveBeenCalledOnce();
+    expect(results).toEqual([false, false, false]);
   });
 
   it('should do nothing when the accounting update flag is off', async () => {
