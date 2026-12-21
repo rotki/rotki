@@ -975,12 +975,14 @@ class _CostBasisPass:
             return []
         period = self.settings.taxfree_after_period
         timestamp = ts_ms_to_sec(anchor.timestamp)
+        released_amounts = allocate_proportional_total(fraction, [
+            ((lot.lot.lot_id, index), lot.amount) for index, lot in enumerate(moved)
+        ])
         removed = []
-        for lot in moved:
+        for lot, released_amount in zip(moved, released_amounts, strict=True):
             # Every acquisition contributes the same fraction. The remaining
             # holdings still represent one indivisible NFT.
             original = lot.amount * lot.basis_per_unit
-            released_amount = lot.amount * fraction
             released_basis = original * fraction
             is_taxable_lot = not (period is not None and lot.lot.timestamp + period < timestamp)
             removed.append(lot._replace(
@@ -1054,7 +1056,7 @@ class _CostBasisPass:
             if carry or taxable:
                 self._suppressed_profit_exits.update(map(_leg_id, legs))
 
-        if not is_stale and not carry:
+        if not is_stale and (not carry or (not joining and position.fraction == ZERO)):
             if joining:
                 weights = []
                 for i, leg in enumerate(legs):

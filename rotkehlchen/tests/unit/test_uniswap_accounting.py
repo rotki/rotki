@@ -8,6 +8,7 @@ import pytest
 from rotkehlchen.accounting.cost_basis.export import export_pnl_report
 from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
 from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
+from rotkehlchen.accounting.cost_basis.uniswap import _nft_transfers
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.uniswap.constants import (
@@ -777,3 +778,154 @@ def test_swap_exit_missing_price_suppresses_token_lp_profit(database, historian,
             (result.generated_events[0].identifier, result.generated_events[1].identifier),
         ).fetchall()
     assert reward_rows == []
+
+
+@pytest.mark.parametrize(
+    'treatment',
+    [TxAccountingTreatment.BASIS_TRANSFER, TxAccountingTreatment.LIQUIDITY_POOL],
+)
+def test_v3_fee_only_collect_incremental_replay_carry(database, treatment):
+    """Non-stale replay restores fee-only collected token lots under carry treatments."""
+    join, _ = _legs(database, CPT_UNISWAP_V3)
+    for etype, subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database, etype, subtype, CPT_UNISWAP_V3, taxable=False,
+            accounting_treatment=treatment,
+        )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+
+    seeds = []
+    for idx, asset in enumerate((A_DAI, A_USDC)):
+        seed = _share_transfer(HistoryEventType.RECEIVE, '50')
+        seed.timestamp = TimestampMS(DECEMBER - 1000 - idx)
+        seed.asset = asset
+        seeds.append(seed)
+
+    collect = _update(CPT_UNISWAP_V3, JANUARY, '10', deposit=False)
+    sale_dai = _share_transfer(HistoryEventType.SPEND, '10')
+    sale_dai.timestamp = TimestampMS(APRIL)
+    sale_dai.asset = A_DAI
+
+    _record_change(database, CPT_UNISWAP_V3, join[0], 1, 1000)
+    _record_change(database, CPT_UNISWAP_V3, collect[0], 2, 0)
+
+    prices = {
+        (A_DAI, Timestamp((DECEMBER - 1000) // 1000)): 1,
+        (A_USDC, Timestamp((DECEMBER - 1001) // 1000)): 1,
+        (A_DAI, Timestamp(DECEMBER // 1000)): 1,
+        (A_USDC, Timestamp(DECEMBER // 1000)): 1,
+        (A_DAI, Timestamp(JANUARY // 1000)): 1,
+        (A_USDC, Timestamp(JANUARY // 1000)): 1,
+        (A_DAI, Timestamp(APRIL // 1000)): 2,
+    }
+    ids = run_cost_basis(
+        database, [*seeds, *join, *collect, sale_dai],
+        price_map=prices, main_currency=A_EUR, taxfree_after_period=-1,
+    )
+    sale_id = ids[-1]
+    with database.conn.read_ctx() as cursor:
+        cold_row = cursor.execute(
+            'SELECT proceeds, realized_pnl, basis_removed '
+            'FROM event_cost_basis WHERE event_identifier=?',
+            (sale_id,),
+        ).fetchone()
+        cold_issues = cursor.execute(
+            "SELECT kind, asset FROM data_issues WHERE kind='missing_cost_basis'",
+        ).fetchall()
+
+    assert cold_row == ('20', '10', '10')
+    assert cold_issues == []
+
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, from_ts=APRIL, include_balances=False)
+    run_cost_basis(database, price_map=prices, main_currency=A_EUR, taxfree_after_period=-1)
+    with database.conn.read_ctx() as cursor:
+        inc_row = cursor.execute(
+            'SELECT proceeds, realized_pnl, basis_removed '
+            'FROM event_cost_basis WHERE event_identifier=?',
+            (sale_id,),
+        ).fetchone()
+        inc_issues = cursor.execute(
+            "SELECT kind, asset FROM data_issues WHERE kind='missing_cost_basis'",
+        ).fetchall()
+
+    assert inc_row == cold_row
+    assert inc_issues == []
+
+
+def test_v3_multilot_repeating_fraction_carry_no_spurious_zero_cost_lot(database):
+    """A fully covered multi-lot V3 partial withdrawal with a repeating fraction creates no ZERO_COST lot."""  # noqa: E501
+    join, _ = _legs(database, CPT_UNISWAP_V3)
+    for etype, subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database, etype, subtype, CPT_UNISWAP_V3, taxable=False,
+            accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+        )
+    seeds = []
+    for idx, asset in enumerate((A_DAI, A_USDC)):
+        seed = _share_transfer(HistoryEventType.RECEIVE, '500')
+        seed.timestamp = TimestampMS(DECEMBER - 1000 - idx)
+        seed.asset = asset
+        seeds.append(seed)
+
+    inc1 = _update(CPT_UNISWAP_V3, TimestampMS(JANUARY), '50', deposit=True)
+    inc2 = _update(CPT_UNISWAP_V3, TimestampMS(JANUARY + 1000), '50', deposit=True)
+    partial = _update(CPT_UNISWAP_V3, TimestampMS(APRIL), '20', deposit=False)
+
+    _record_change(database, CPT_UNISWAP_V3, join[0], 1, 700)
+    _record_change(database, CPT_UNISWAP_V3, inc1[0], 2, 700)
+    _record_change(database, CPT_UNISWAP_V3, inc2[0], 3, 700)
+    _record_change(database, CPT_UNISWAP_V3, partial[0], 4, -300)
+
+    prices = {
+        (a, Timestamp(t // 1000)): 1
+        for a in (A_DAI, A_USDC)
+        for t in (DECEMBER - 1001, DECEMBER - 1000, DECEMBER, JANUARY, JANUARY + 1000, APRIL)
+    }
+    ids = run_cost_basis(
+        database, [*seeds, *join, *inc1, *inc2, *partial],
+        price_map=prices, main_currency=A_EUR, taxfree_after_period=-1,
+    )
+    partial_ids = ids[-2:]
+    with database.conn.read_ctx() as cursor:
+        rows = cursor.execute(
+            'SELECT event_identifier, lot_created_id '
+            "FROM event_cost_basis WHERE direction='receive' AND event_identifier IN (?, ?)",
+            tuple(partial_ids),
+        ).fetchall()
+
+    assert len(rows) == 2
+    for event_id, lot_created_id in rows:
+        lot_ids = (lot_created_id or '').split(',')
+        assert str(event_id) not in lot_ids
+
+
+def test_nft_transfers_query_plan_uses_asset_index(database):
+    """_nft_transfers uses idx_history_events_asset rather than scanning idx_history_events_ignored."""  # noqa: E501
+    plans: list[str] = []
+
+    class _ExplainCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql: str, params=()):
+            if 'FROM history_events he' in sql:
+                plans.extend(
+                    str(row) for row in self._inner.execute('EXPLAIN QUERY PLAN ' + sql, params)
+                )
+            return self._inner.execute(sql, params)
+
+    with database.conn.read_ctx() as cursor:
+        _nft_transfers(
+            _ExplainCursor(cursor),  # type: ignore[arg-type]
+            {f'eip155:1/erc721:{POOL}/123', f'eip155:1/erc721:{POOL}/456'},
+        )
+
+    assert any('idx_history_events_asset' in line for line in plans), plans
+    assert not any('idx_history_events_ignored' in line for line in plans), plans

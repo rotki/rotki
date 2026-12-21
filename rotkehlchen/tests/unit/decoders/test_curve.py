@@ -31,6 +31,7 @@ from rotkehlchen.chain.evm.decoding.curve.constants import (
     DEPOSIT_AND_STAKE_ZAP,
     REMOVE_LIQUIDITY_3_ASSETS,
     REMOVE_LIQUIDITY_EVENTS,
+    REMOVE_LIQUIDITY_IMBALANCE,
 )
 from rotkehlchen.chain.evm.decoding.structures import DecoderContext
 from rotkehlchen.chain.evm.node_inquirer import WeightedNode
@@ -4195,3 +4196,63 @@ def test_curve_zap_payouts_survive_virtual_gauge(ethereum_transaction_decoder) -
             all_logs=[removal, gauge], decoded_events=events,
         ))
     assert [event.serialize() for event in events] == before
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+def test_curve_lending_zap_imbalance_removal_sets_payout_count(ethereum_transaction_decoder) -> None:  # noqa: E501
+    """Multi-payout lending zap RemoveLiquidityImbalance tags payout_count so a missed transform is incomplete."""  # noqa: E501
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    decoder.reload_data()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    zap = string_to_evm_address('0xA79828DF1850E8a3A3064576f380D90aECDD3359')
+    pool = string_to_evm_address('0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7')
+    topic_imbalance_3 = next(topic for topic, count in REMOVE_LIQUIDITY_IMBALANCE.items() if count == 3)  # noqa: E501
+    unit = (10**18).to_bytes(32)
+    zap_topic = bytes.fromhex(zap[2:]).rjust(32, bytes(1))
+    owner_topic = bytes.fromhex(tx.from_address[2:]).rjust(32, bytes(1))
+    removal = EvmTxReceiptLog(
+        log_index=4,
+        address=pool,
+        data=unit + unit + bytes(32) + bytes(32) * 3 + unit,
+        topics=[topic_imbalance_3, zap_topic],
+    )
+    transfer_dai = EvmTxReceiptLog(
+        log_index=5,
+        address=A_DAI.resolve_to_evm_token().evm_address,
+        data=(2 * 10**18).to_bytes(32),
+        topics=[ERC20_OR_ERC721_TRANSFER, zap_topic, owner_topic],
+    )
+    transfer_usdc = EvmTxReceiptLog(
+        log_index=6,
+        address=A_USDC.resolve_to_evm_token().evm_address,
+        data=(2 * 10**6).to_bytes(32),
+        topics=[ERC20_OR_ERC721_TRANSFER, zap_topic, owner_topic],
+    )
+    burn = make_ethereum_event(
+        index=0, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_CRV_3CRV,
+        event_type=HistoryEventType.SPEND, address=zap,
+    )
+    output = decoder._decode_curve_remove_events(
+        transaction=tx,
+        tx_log=removal,
+        all_logs=[removal, transfer_dai, transfer_usdc],
+        decoded_events=[burn],
+        user_or_contract_address=zap,
+    )
+    assert len(output.action_items) == 2
+    assert burn.extra_data is not None
+    assert burn.extra_data['lp_operation']['payout_count'] == 2
+
+    # If only one of the two scheduled payout transforms produces a wallet event,
+    # shared grouping must reject the partial exit as incomplete.
+    single_payout = make_ethereum_event(
+        index=1, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_DAI,
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        address=zap,
+        counterparty=CPT_CURVE,
+    )
+    single_payout.extra_data = burn.extra_data.copy()
+    grouped = group_liquidity_pool_operations([burn, single_payout], set())
+    assert grouped[0].is_complete is False
+    assert grouped[0].missing_reason == 'missing_counterpart_leg'

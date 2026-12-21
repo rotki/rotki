@@ -558,7 +558,7 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
             operation['incomplete'] = True
         if action_items:
             # A matching log schedules a transform. It can still fail to produce a wallet leg.
-            if payouts is not None and payout_count > 1:
+            if (payouts is not None or converted_payouts > 0) and payout_count > 1:
                 operation['payout_count'] = payout_count
             action_items[0].paired_events_data = ((return_event,), True)
             return EvmDecodingOutput(action_items=action_items)

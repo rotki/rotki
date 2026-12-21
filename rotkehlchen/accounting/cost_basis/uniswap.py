@@ -270,7 +270,7 @@ def _nft_transfers(
             'he.sequence_index, he.type, he.asset, cei.tx_ref, cei.address '
             'FROM history_events he '
             'JOIN chain_events_info cei ON cei.identifier = he.identifier '
-            f'WHERE he.asset IN ({placeholders}) AND he.ignored = 0 '
+            f'WHERE he.asset IN ({placeholders}) AND +he.ignored = 0 '
             'AND ((he.type=? AND he.subtype=?) OR (he.type=? AND he.subtype=?) '
             'OR (he.type=? AND he.subtype=?) OR (he.type=? AND he.subtype=?)) '
             'AND NOT EXISTS (SELECT 1 FROM ignored_actions ia WHERE ia.identifier=he.group_identifier)',  # noqa: E501
