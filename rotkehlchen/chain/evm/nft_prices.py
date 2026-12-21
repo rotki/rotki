@@ -75,7 +75,8 @@ def find_nft_token_prices(
     The entries of the module are per owner for ERC1155, while a token has a single price. The
     manual prices are preferred and from those that are left the lowest one is used, so that the
     value of the token is not overstated. Without the module only its manual prices are used.
-    Ignored NFTs and those excluded from the valuation provide no price.
+    NFTs that are ignored or excluded from the valuation provide no price, whether the user chose
+    the NFT or its token.
 
     A token that has a manual price of its own is skipped, since that price is what the user chose
     even if it is zero. Callers only see a zero price, which is also what a missing price looks
@@ -97,18 +98,18 @@ def find_nft_token_prices(
     if len(wanted_ids) == 0:
         return {}
 
-    query = (
-        'SELECT identifier, last_price, last_price_asset, manual_price FROM nfts '
-        "WHERE identifier NOT IN (SELECT value FROM multisettings WHERE name='ignored_asset')"
-    )
+    query = 'SELECT identifier, last_price, last_price_asset, manual_price FROM nfts'
     if 'nfts' not in CachedSettings().get_settings().active_modules:
-        query += ' AND manual_price=1'
+        query += ' WHERE manual_price=1'
 
     quotes: defaultdict[str, list[tuple[FVal, Asset, bool]]] = defaultdict(list)
     with db.conn.read_ctx() as cursor:
+        ignored_ids = db.get_ignored_asset_ids(cursor)
+        wanted_ids -= ignored_ids
         for identifier, last_price, last_price_asset, manual_price in cursor.execute(query):
             if (
                 identifier not in excluded_ids and
+                identifier not in ignored_ids and
                 (token_id := Nft(identifier).to_token_identifier()) in wanted_ids and
                 ((price := FVal(last_price)) != ZERO or manual_price == 1)
             ):
@@ -147,17 +148,23 @@ def find_nft_token_prices(
     }
 
 
+class HeldNftPrice(NamedTuple):
+    price: Price  # of a single unit
+    is_manual: bool
+    quote: tuple[Price, Asset] | None = None  # the manual price of the token, as the user set it
+
+
 def find_held_nft_prices(
         db: DBHandler,
         token_ids: Collection[str],
         to_asset: Asset,
-) -> dict[str, Price]:
+) -> dict[str, HeldNftPrice]:
     """Find the prices that the balances use for the given tokens of NFTs.
 
     A token's own price comes first. Only its manual price and the price that the last balance
     query found are used, so that showing the NFTs does not ask the oracles for each of them.
     """
-    prices: dict[str, Price] = {}
+    prices: dict[str, HeldNftPrice] = {}
     for asset, (price_asset, price) in GlobalDBHandler.get_manual_current_prices(
         assets=[Asset(token_id) for token_id in token_ids],
     ).items():
@@ -165,7 +172,11 @@ def find_held_nft_prices(
             ONE if price == ZERO or price_asset == to_asset
             else Inquirer.find_price(from_asset=price_asset, to_asset=to_asset)
         )
-        prices[asset.identifier] = Price(price * rate)
+        prices[asset.identifier] = HeldNftPrice(
+            price=Price(price * rate),
+            is_manual=True,
+            quote=(price, price_asset),
+        )
 
     for token_id in token_ids:
         if (
@@ -173,10 +184,10 @@ def find_held_nft_prices(
             (entry := Inquirer.get_cached_current_price_entry((Asset(token_id), to_asset))) is not None and  # noqa: E501
             entry.price != ZERO
         ):
-            prices[token_id] = entry.price
+            prices[token_id] = HeldNftPrice(price=entry.price, is_manual=False)
 
     prices.update({
-        token_id: nft_price.price
+        token_id: HeldNftPrice(price=nft_price.price, is_manual=nft_price.is_manual)
         for token_id, nft_price in find_nft_token_prices(
             db=db,
             token_ids=[token_id for token_id in token_ids if token_id not in prices],

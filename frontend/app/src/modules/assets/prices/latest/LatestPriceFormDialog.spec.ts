@@ -80,6 +80,8 @@ describe('latestPriceFormDialog', () => {
 
   it.each([
     { calls: 1, fromAsset: '_nft_0x524cAB2ec69124574082676e6F654a18df49A048_1' },
+    { calls: 1, fromAsset: 'eip155:1/erc721:0x524cAB2ec69124574082676e6F654a18df49A048/1' },
+    { calls: 1, fromAsset: 'eip155:1/erc1155:0x495f947276749Ce646f68AC8c248420045cb7b5e/1' },
     { calls: 0, fromAsset: 'ETH' },
   ])('should value the held NFTs again $calls times after pricing $fromAsset', async ({ calls, fromAsset }) => {
     save.mockResolvedValue(ok(true));

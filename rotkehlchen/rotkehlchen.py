@@ -1235,6 +1235,11 @@ class Rotkehlchen:
             )
             self.data.db.remove_single_blockchain_accounts(write_cursor, blockchain, accounts)
 
+        if blockchain == SupportedBlockchain.ETHEREUM:
+            # the NFTs of the accounts are gone too, and which token an excluded NFT excludes
+            # depends on the owners that are left
+            self.data.load_valuation_excluded_assets()
+
     def get_history_query_status(self) -> dict[str, str]:
         if not self.pnl_report_lock.locked():
             return {'processing_state': '', 'total_progress': '0'}

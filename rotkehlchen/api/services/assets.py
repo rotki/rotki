@@ -938,7 +938,10 @@ class AssetsService:
                 method='query_balances',
                 query_specific_balances_before=None,
                 addresses=addresses,
-            ), OkResult):  # the balances only have the new ones once their tokens are saved
+            ), OkResult):
+                # which token an excluded NFT excludes depends on the owners that the module has
+                self.rotkehlchen.data.load_valuation_excluded_assets()
+                # the balances only have the new ones once their tokens are saved
                 with chains_aggregator.balance_operation_locks[SupportedBlockchain.ETHEREUM]:
                     chains_aggregator.ethereum.tokens.save_held_nft_module_tokens(addresses)
 
@@ -1008,6 +1011,8 @@ class AssetsService:
             )
         except InputError as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
+        # it replaces the one that the user had set for the NFT of the token
+        delete_nft_token_manual_price(self.rotkehlchen.data.db, from_asset.identifier)
         Inquirer.remove_cache_prices_for_asset(assets_to_invalidate)
         self._invalidate_cost_basis_for_historical_price()
 
@@ -1021,11 +1026,16 @@ class AssetsService:
                 query_specific_balances_before=None,
                 asset=asset,
             )
+
+        # the price of an NFT's token can be the one that the user set for the NFT
+        deleted_nft_price = delete_nft_token_manual_price(
+            db=self.rotkehlchen.data.db,
+            token_id=asset.identifier,
+        )
         try:
             assets_to_invalidate = GlobalDBHandler.delete_manual_latest_price(asset=asset)
         except InputError as e:
-            # the price of an NFT's token can be the one that the user set for the NFT
-            if delete_nft_token_manual_price(self.rotkehlchen.data.db, asset.identifier):
+            if deleted_nft_price:
                 return OkResult(True)
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
         Inquirer.remove_cache_prices_for_asset(assets_to_invalidate)

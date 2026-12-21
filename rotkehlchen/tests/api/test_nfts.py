@@ -10,10 +10,11 @@ from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.ethereum.modules.nft.constants import FREE_NFT_LIMIT
 from rotkehlchen.chain.evm.types import ChecksumEvmAddress, string_to_evm_address
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.assets import A_ETH, A_USD
 from rotkehlchen.db.queried_addresses import QueriedAddresses
 from rotkehlchen.externalapis.opensea import NFT, Collection
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.tests.conftest import TestEnvironment, requires_env
 from rotkehlchen.tests.utils.api import (
@@ -26,7 +27,7 @@ from rotkehlchen.tests.utils.api import (
 )
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
-from rotkehlchen.types import ChainID, TokenKind
+from rotkehlchen.types import ChainID, SupportedBlockchain, TokenKind
 
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
@@ -763,3 +764,85 @@ def test_nft_choices_apply_to_its_token(rotkehlchen_api_server: APIServer) -> No
         Inquirer.valuation_excluded_ids = frozenset()
         rotkehlchen_api_server.rest_api.rotkehlchen.data.load_valuation_excluded_assets()
         assert Inquirer.valuation_excluded_ids == expected
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC4]])
+def test_token_price_replaces_the_one_of_its_nft(rotkehlchen_api_server: APIServer) -> None:
+    """A manual price set for the token of an NFT replaces the one of the NFT, so that deleting it
+    leaves none. One that an earlier version left in both is also deleted from both."""
+    db = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    _, _, address, collectible_id = NFT_ID_FOR_TEST_ACC4.split('_')
+    token = get_or_create_evm_token(
+        userdb=db,
+        evm_address=string_to_evm_address(address),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721,
+        collectible_id=collectible_id,
+    )
+    with db.user_write() as write_cursor:
+        write_cursor.execute('INSERT INTO assets(identifier) VALUES(?)', (NFT_ID_FOR_TEST_ACC4,))
+        write_cursor.execute(
+            'INSERT INTO nfts(identifier, name, last_price, last_price_asset, manual_price, '
+            'owner_address, is_lp) VALUES(?, ?, ?, ?, ?, ?, ?)',
+            (NFT_ID_FOR_TEST_ACC4, 'yabir.eth', '100', A_USD.identifier, 1, TEST_ACC4, 0),
+        )
+
+    def get_nft_price() -> tuple[str, int]:
+        with db.conn.read_ctx() as cursor:
+            return cursor.execute('SELECT last_price, manual_price FROM nfts').fetchone()
+
+    url = api_url_for(rotkehlchen_api_server, 'latestassetspriceresource')
+    assert_proper_response(requests.put(
+        url,
+        json={'from_asset': token.identifier, 'to_asset': A_USD.identifier, 'price': '50'},
+    ))
+    assert get_nft_price() == ('0', 0)
+    assert GlobalDBHandler.get_all_manual_latest_prices() == [(token.identifier, A_USD.identifier, '50')]  # noqa: E501
+
+    with db.user_write() as write_cursor:
+        write_cursor.execute("UPDATE nfts SET last_price='100', manual_price=1")
+    assert_proper_response(requests.delete(url, json={'asset': token.identifier}))
+    assert get_nft_price() == ('0', 0)
+    assert GlobalDBHandler.get_all_manual_latest_prices() == []
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC4, TEST_ACC5]])
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_excluded_token_follows_the_owners_of_its_nft(rotkehlchen_api_server: APIServer) -> None:
+    """Excluding an ERC1155 NFT from the valuation excludes its token only while no other account
+    has it, which changes with a refresh of the NFTs and with the removal of an account."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    contract = '0x495f947276749Ce646f68AC8c248420045cb7b5e'
+    first_id, second_id = (f'_nft_{contract}_1_{x}' for x in (TEST_ACC4, TEST_ACC5))
+    first_nft = TEST_NFT_YABIR_ETH._replace(token_identifier=first_id)
+    second_nft = TEST_NFT_YABIR_ETH._replace(token_identifier=second_id)
+
+    def refresh_nfts(nfts: dict[ChecksumEvmAddress, list[NFT]]) -> None:
+        with (
+            patch(
+                'rotkehlchen.chain.ethereum.modules.nft.nfts.Nfts._get_all_nft_data',
+                return_value=(nfts, len(nfts)),
+            ),
+            patch.object(rotki.chains_aggregator.ethereum.tokens, 'save_held_nft_module_tokens'),
+        ):
+            assert_proper_response(requests.get(
+                api_url_for(rotkehlchen_api_server, 'nftsbalanceresource'),
+                json={'async_query': False, 'ignore_cache': True},
+            ))
+
+    refresh_nfts({TEST_ACC4: [first_nft]})
+    rotki.data.modify_valuation_excluded_assets([first_id], exclude=True)
+    with_token = {first_id, f'eip155:1/erc1155:{contract}/1'}
+    assert Inquirer.valuation_excluded_ids == with_token
+
+    both = {TEST_ACC4: [first_nft], TEST_ACC5: [second_nft]}
+    refresh_nfts(both)
+    assert Inquirer.valuation_excluded_ids == {first_id}
+    refresh_nfts({TEST_ACC4: [first_nft]})
+    assert Inquirer.valuation_excluded_ids == with_token
+
+    refresh_nfts(both)
+    assert Inquirer.valuation_excluded_ids == {first_id}
+    rotki.remove_single_blockchain_accounts(SupportedBlockchain.ETHEREUM, [TEST_ACC5])
+    assert Inquirer.valuation_excluded_ids == with_token

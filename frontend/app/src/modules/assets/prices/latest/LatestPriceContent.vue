@@ -5,7 +5,7 @@ import { set } from '@vueuse/shared';
 import { omit } from 'es-toolkit';
 import { onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { isNft } from '@/modules/assets/nft-utils';
+import { isEvmNft, isNft } from '@/modules/assets/nft-utils';
 import LatestPriceFormDialog from '@/modules/assets/prices/latest/LatestPriceFormDialog.vue';
 import LatestPriceTable from '@/modules/assets/prices/latest/LatestPriceTable.vue';
 import { useLatestPrices } from '@/modules/assets/prices/use-latest-price-manager';
@@ -45,7 +45,7 @@ function edit(item: ManualPriceWithUsd) {
 
 async function remove(item: ManualPriceWithUsd) {
   await deletePrice(item);
-  if (isNft(item.fromAsset))
+  if (isNft(item.fromAsset) || isEvmNft(item.fromAsset))
     await refreshNftTokenValues();
 }
 

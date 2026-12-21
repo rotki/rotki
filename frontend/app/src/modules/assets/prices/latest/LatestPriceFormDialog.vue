@@ -6,7 +6,7 @@ import { get, set } from '@vueuse/shared';
 import { isErr } from 'plainfp/result';
 import { computed, ref, shallowRef, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { isNft } from '@/modules/assets/nft-utils';
+import { isEvmNft, isNft } from '@/modules/assets/nft-utils';
 import LatestPriceForm from '@/modules/assets/prices/latest/LatestPriceForm.vue';
 import { useLatestPrices } from '@/modules/assets/prices/use-latest-price-manager';
 import { useNftTokenValues } from '@/modules/balances/nft/use-nft-token-values';
@@ -69,7 +69,7 @@ async function save() {
     return false;
   }
   if (outcome.value) {
-    if (isNft(price.fromAsset))
+    if (isNft(price.fromAsset) || isEvmNft(price.fromAsset))
       startPromise(refreshNftTokenValues());
     set(modelValue, undefined);
     emit('refresh');

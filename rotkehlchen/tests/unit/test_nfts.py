@@ -5,6 +5,7 @@ import pytest
 
 from rotkehlchen.accounting.structures.balance import Balance
 from rotkehlchen.assets.asset import Asset, EvmToken, Nft
+from rotkehlchen.assets.ignored_assets_handling import IgnoredAssetsHandling
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.balances import BlockchainBalancesUpdate
 from rotkehlchen.chain.evm.constants import CRYPTOPUNKS_ADDRESS
@@ -23,6 +24,7 @@ from rotkehlchen.constants.assets import A_ETH, A_EUR, A_USD, A_USDC
 from rotkehlchen.db.cache import DBCacheDynamic
 from rotkehlchen.db.filtering import NFTFilterQuery
 from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.errors.misc import InputError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.inquirer import Inquirer
@@ -250,7 +252,7 @@ def test_duplicate_balances(
     assert nft_module is not None
     nft_module.query_balances(addresses=ethereum_accounts)
     with (
-        patch.object(blockchain.ethereum.tokens, 'save_held_nft_module_tokens'),
+        patch.object(blockchain.ethereum.tokens, '_get_nft_module_candidates', return_value={}),
         patch.object(
             blockchain.ethereum.tokens,
             '_get_multicall_token_balances',
@@ -477,6 +479,8 @@ def test_only_held_nfts_are_in_nft_balances(
         moved_erc721: other_address,
         moved_erc1155: other_address,
     })
+    # the account that it moved from has not been queried since, so it is in the cache of both
+    hold_nfts_on_chain(blockchain.database, {moved_erc721: address})
     hold_nfts_on_chain(blockchain.database, {held_erc1155: address}, amount=FVal(5))
     assert (nft_module := blockchain.get_module('nfts')) is not None
     result = nft_module.get_db_nft_balances(filter_query=NFTFilterQuery.make())
@@ -568,6 +572,90 @@ def test_nft_balances_have_the_price_of_the_token(
     assert prices[own_price] == prices[first_store] == prices[second_store] == ZERO
     assert prices[ignored] == FVal(4)
     assert delete_nft_token_manual_price(db, A_USDC.identifier) is False
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{(A_ETH, A_USD): FVal(3), (A_USD, A_USD): ONE}])
+def test_manual_price_of_the_token_is_the_one_of_its_nft(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """A manual price of the token is shown as the manual price of the NFT, in the asset it was set
+    in, and can be deleted through the NFT. That leaves the price of OpenSea as it was."""
+    db, address, nft_id = blockchain.database, ethereum_accounts[0], '_nft_0x524cAB2ec69124574082676e6F654a18df49A048_7535'  # noqa: E501
+    with db.user_write() as write_cursor:
+        _add_nft_module_entry(write_cursor, nft_id, address, '6')
+        db.set_settings(write_cursor, ModifiableDBSettings(main_currency=A_USD.resolve_to_asset_with_oracles()))  # noqa: E501
+    get_or_create_evm_token(
+        userdb=db,
+        evm_address=string_to_evm_address('0x524cAB2ec69124574082676e6F654a18df49A048'),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=TokenKind.ERC721,
+        collectible_id='7535',
+    )
+    hold_nfts_on_chain(db, {nft_id: address})
+    assert (nft_module := blockchain.get_module('nfts')) is not None
+
+    def get_price() -> tuple[FVal, Asset, FVal, bool]:
+        entry = nft_module.get_db_nft_balances(filter_query=NFTFilterQuery.make())['entries'][0]
+        return entry['price_in_asset'], entry['price_asset'], entry['price'], entry['manually_input']  # noqa: E501
+
+    assert get_price() == (FVal(6), A_USD, FVal(6), False)
+    for price, value in ((FVal(5), FVal(15)), (FVal(2), FVal(6))):  # the last as in OpenSea
+        GlobalDBHandler.add_manual_latest_price(PENGUIN_7535, A_ETH, Price(price))
+        assert get_price() == (price, A_ETH, value, True)
+
+    assert nft_module.delete_price_for_nft(Asset(nft_id)) is True
+    assert GlobalDBHandler.get_manual_current_price(PENGUIN_7535) is None
+    assert get_price() == (FVal(6), A_USD, FVal(6), False)
+    with pytest.raises(InputError):
+        nft_module.delete_price_for_nft(Asset(nft_id))
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{(A_USD, A_USD): ONE}])
+def test_hiding_the_token_hides_its_nft(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Ignoring the token of an NFT or excluding it from the valuation does the same to the NFT"""
+    db, address = blockchain.database, ethereum_accounts[0]
+    penguins = '0x524cAB2ec69124574082676e6F654a18df49A048'
+    nft_id, other_id = (f'_nft_{penguins}_{x}' for x in (1, 2))
+    token_id = f'eip155:1/erc721:{penguins}/1'
+    with db.user_write() as write_cursor:
+        for identifier, price in ((nft_id, '25'), (other_id, '3')):
+            _add_nft_module_entry(write_cursor, identifier, address, price)
+        db.set_settings(write_cursor, ModifiableDBSettings(main_currency=A_USD.resolve_to_asset_with_oracles()))  # noqa: E501
+    hold_nfts_on_chain(db, {nft_id: address, other_id: address})
+    assert (nft_module := blockchain.get_module('nfts')) is not None
+
+    def get_shown(handling: IgnoredAssetsHandling) -> tuple[set[str], FVal]:
+        result = nft_module.get_db_nft_balances(
+            filter_query=NFTFilterQuery.make(ignored_assets_handling=handling),
+        )
+        assert result['entries_found'] == len(result['entries'])
+        assert result['entries_total'] == 2
+        return {x['id'] for x in result['entries']}, result['total_value']
+
+    assert get_shown(IgnoredAssetsHandling.EXCLUDE) == ({nft_id, other_id}, FVal(28))
+    with db.user_write() as write_cursor:
+        db.add_valuation_excluded_assets(write_cursor, [token_id])
+    for handling in (IgnoredAssetsHandling.EXCLUDE, IgnoredAssetsHandling.NONE):
+        assert get_shown(handling) == ({other_id}, FVal(3))
+
+    with db.user_write() as write_cursor:
+        db.remove_valuation_excluded_assets(write_cursor, [token_id])
+    assert find_nft_token_prices(db, [token_id], to_asset=A_USD) == {token_id: (FVal(25), False)}
+    with db.user_write() as write_cursor:
+        db.add_to_ignored_assets(write_cursor, Asset(token_id))
+
+    assert get_shown(IgnoredAssetsHandling.EXCLUDE) == ({other_id}, FVal(3))
+    assert get_shown(IgnoredAssetsHandling.SHOW_ONLY) == ({nft_id}, FVal(25))
+    assert get_shown(IgnoredAssetsHandling.NONE) == ({nft_id, other_id}, FVal(28))
+    assert find_nft_token_prices(db, [token_id], to_asset=A_USD) == {}
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
@@ -822,11 +910,12 @@ def test_new_nfts_of_the_module_are_saved(
         blockchain: ChainsAggregator,
         ethereum_accounts: list[ChecksumEvmAddress],
 ) -> None:
-    """The NFTs of the module that no token detection has found are saved if they are held, keeping
-    the tokens that the address already has. Those are not checked again."""
+    """The NFTs of the module that are not in the cached balances are saved if they are held,
+    keeping the tokens that the address already has. One that is only in the detected tokens was
+    sold and is checked, since it can have been bought back."""
     db, address, tokens = blockchain.database, ethereum_accounts[0], blockchain.ethereum.tokens
     contract = string_to_evm_address('0x524cAB2ec69124574082676e6F654a18df49A048')
-    known, held, sold, held_store = (get_or_create_evm_token(
+    known, held, sold, held_store, bought_back = (get_or_create_evm_token(
         userdb=db,
         evm_address=evm_address,
         chain_id=ChainID.ETHEREUM,
@@ -839,20 +928,27 @@ def test_new_nfts_of_the_module_are_saved(
         (contract, TokenKind.ERC721, '2'),
         (contract, TokenKind.ERC721, '3'),
         (OPENSEA_STOREFRONT, TokenKind.ERC1155, '1'),
+        (contract, TokenKind.ERC721, '4'),
     ]))
     with db.user_write() as write_cursor:
         for nft_id in (
-                *(f'_nft_{contract}_{x}' for x in (1, 2, 3)),
+                *(f'_nft_{contract}_{x}' for x in (1, 2, 3, 4)),
                 f'_nft_{OPENSEA_STOREFRONT}_1_{address}',
         ):
             _add_nft_module_entry(write_cursor, nft_id, address, '3')
-        db.save_tokens_for_address(write_cursor, address, SupportedBlockchain.ETHEREUM, [known])
+        db.save_tokens_for_address(
+            write_cursor=write_cursor,
+            address=address,
+            blockchain=SupportedBlockchain.ETHEREUM,
+            tokens=[known, bought_back],
+        )
 
+    hold_nfts_on_chain(db, {f'_nft_{contract}_1': address})
     with (
         patch(
             'rotkehlchen.chain.evm.tokens.query_owned_erc721_tokens',
             return_value=ERC721OwnershipResult(
-                owned={(address, held)}, failed=set(), reverted=set(),
+                owned={(address, held), (address, bought_back)}, failed=set(), reverted=set(),
             ),
         ) as ownership_mock,
         patch(
@@ -865,7 +961,9 @@ def test_new_nfts_of_the_module_are_saved(
     ):
         tokens.save_held_nft_module_tokens([address])
 
-    assert ownership_mock.call_args.kwargs['candidates'] == [(address, held), (address, sold)]
+    assert ownership_mock.call_args.kwargs['candidates'] == [
+        (address, held), (address, sold), (address, bought_back),
+    ]
     with db.conn.read_ctx() as cursor:
         detected, _ = db.get_tokens_for_address(
             cursor=cursor,
@@ -873,10 +971,96 @@ def test_new_nfts_of_the_module_are_saved(
             blockchain=SupportedBlockchain.ETHEREUM,
             token_exceptions=set(),
         )
-        assert set(detected or []) == {known, held, held_store}
+        assert set(detected or []) == {known, held, held_store, bought_back}
         assert dict(cursor.execute(
             'SELECT asset, amount FROM blockchain_balances_cache WHERE address=?', (address,),
-        ).fetchall()) == {held.identifier: '1', held_store.identifier: '5'}
+        ).fetchall()) == {
+            known.identifier: '1',
+            held.identifier: '1',
+            held_store.identifier: '5',
+            bought_back.identifier: '1',
+        }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_balance_query_checks_nfts_of_the_module_once(
+        blockchain: ChainsAggregator,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """The balance query checks the NFTs of the module that are not detected yet along with the
+    detected ones, in a single query for each kind, and saves those that are held. If the chain is
+    not reached for one of them the balances of the rest are still returned."""
+    db, (address, no_tokens_address) = blockchain.database, ethereum_accounts
+    contract = string_to_evm_address('0x524cAB2ec69124574082676e6F654a18df49A048')
+    detected, held, sold, unreached, store, unreached_store, other_held = (get_or_create_evm_token(
+        userdb=db,
+        evm_address=evm_address,
+        chain_id=ChainID.ETHEREUM,
+        token_kind=token_kind,
+        collectible_id=collectible_id,
+        name='Collection',
+        decimals=0,
+    ) for evm_address, token_kind, collectible_id in cast('list[tuple[ChecksumEvmAddress, EVM_TOKEN_KINDS_TYPE, str]]', [  # noqa: E501
+        *((contract, TokenKind.ERC721, x) for x in ('1', '2', '3', '4')),
+        *((OPENSEA_STOREFRONT, TokenKind.ERC1155, x) for x in ('1', '2')),
+        (contract, TokenKind.ERC721, '5'),
+    ]))
+    with db.user_write() as write_cursor:
+        for nft_id, owner in (
+                *((f'_nft_{contract}_{x}', address) for x in (1, 2, 3, 4)),
+                *((f'_nft_{OPENSEA_STOREFRONT}_{x}_{address}', address) for x in (1, 2)),
+                (f'_nft_{contract}_5', no_tokens_address),
+        ):
+            _add_nft_module_entry(write_cursor, nft_id, owner, '3')
+        db.save_tokens_for_address(write_cursor, address, SupportedBlockchain.ETHEREUM, [detected])
+
+    with (
+        patch('rotkehlchen.chain.evm.tokens.generate_multicall_chunks', return_value=[]),
+        patch(
+            'rotkehlchen.chain.evm.tokens.query_owned_erc721_tokens',
+            return_value=ERC721OwnershipResult(
+                owned={(address, detected), (address, held), (no_tokens_address, other_held)},
+                failed={(address, unreached)},
+                reverted=set(),
+            ),
+        ) as ownership_mock,
+        patch(
+            'rotkehlchen.chain.evm.tokens.query_erc1155_balances',
+            return_value=NftBalancesResult(
+                balances={(address, store): FVal(5)},
+                unknown={(address, unreached_store)},
+            ),
+        ) as balances_mock,
+        patch.object(Inquirer, 'find_holding_prices', return_value={}),
+    ):
+        balances, _ = blockchain.ethereum.tokens.query_tokens_for_addresses(ethereum_accounts)
+
+    ownership_mock.assert_called_once()
+    assert ownership_mock.call_args.kwargs['candidates'] == [
+        *((address, x) for x in (detected, held, sold, unreached)),
+        (no_tokens_address, other_held),
+    ]
+    balances_mock.assert_called_once()
+    assert balances_mock.call_args.kwargs['candidates'] == [
+        (address, store), (address, unreached_store),
+    ]
+    assert balances == {
+        address: {detected: ONE, held: ONE, store: FVal(5)},
+        no_tokens_address: {other_held: ONE},
+    }
+    with db.conn.read_ctx() as cursor:
+        for account, expected in (
+            (address, {detected, held, store}),
+            (no_tokens_address, {other_held}),
+        ):
+            saved, _ = db.get_tokens_for_address(
+                cursor=cursor,
+                address=account,
+                blockchain=SupportedBlockchain.ETHEREUM,
+                token_exceptions=set(),
+            )
+            assert set(saved or []) == expected
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])

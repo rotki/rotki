@@ -915,20 +915,25 @@ class EvmTokens(ABC):  # noqa: B024
         return candidates
 
     def save_held_nft_module_tokens(self, addresses: Sequence[ChecksumEvmAddress]) -> None:
-        """Checks on chain the NFTs of the NFT module that are in no detected tokens yet, and saves
-        those that are held, so that they don't have to wait for a token detection."""
-        candidates: list[tuple[ChecksumEvmAddress, EvmToken]] = []
-        for address, tokens in self._get_nft_module_candidates(addresses).items():
-            with self.db.conn.read_ctx() as cursor:
-                known_ids = self.db.get_cached_token_ids(
-                    cursor=cursor,
-                    address=address,
-                    chain_id=self.evm_inquirer.chain_id,
-                    token_ids=[token.identifier for token in tokens],
-                )
-            candidates.extend((address, x) for x in tokens if x.identifier not in known_ids)
+        """Checks on chain the NFTs of the NFT module that are not in the cached balances, and
+        saves those that are held, so that they don't have to wait for a balance query.
 
-        if len(candidates) == 0:
+        The detected tokens can't tell which ones to check. An NFT that was sold stays in them
+        until the next token detection, so one that was bought back would be missed."""
+        if len(module_tokens := self._get_nft_module_candidates(addresses)) == 0:
+            return
+
+        with self.db.conn.read_ctx() as cursor:
+            cached = set(cursor.execute(
+                'SELECT address, asset FROM blockchain_balances_cache WHERE blockchain=? '
+                'AND category=?',
+                (self.evm_inquirer.blockchain.serialize(), BalanceType.ASSET.serialize_for_db()),
+            ))
+
+        if len(candidates := [
+            (address, token) for address, tokens in module_tokens.items() for token in tokens
+            if (address, token.identifier) not in cached
+        ]) == 0:
             return
 
         held: defaultdict[ChecksumEvmAddress, dict[EvmToken, FVal]] = defaultdict(dict)
@@ -1083,9 +1088,12 @@ class EvmTokens(ABC):  # noqa: B024
         - BadFunctionCallOutput if a local node is used and the contract for the
           token has no code. That means the chain is not synced
         """
-        if 'nfts' in CachedSettings().get_settings().active_modules:
-            self.save_held_nft_module_tokens(addresses)
-
+        # Those that are not detected yet are checked along with the detected ones
+        module_tokens = (
+            self._get_nft_module_candidates(addresses)
+            if 'nfts' in CachedSettings().get_settings().active_modules else {}
+        )
+        undetected_nfts: set[tuple[ChecksumEvmAddress, EvmToken]] = set()
         observed_at = ts_now()  # before the queries, so the observation never postdates them
         addresses_to_balances: dict[ChecksumEvmAddress, dict[EvmToken, FVal]] = defaultdict(dict)
         all_tokens: set[EvmToken] = set()
@@ -1103,11 +1111,14 @@ class EvmTokens(ABC):  # noqa: B024
                     blockchain=self.evm_inquirer.blockchain,
                     token_exceptions=token_exceptions,
                 )
-                if saved_list is None:
+                detected = dict.fromkeys(saved_list or ())  # a dict to keep the order
+                undetected = [x for x in module_tokens.get(address, ()) if x not in detected]
+                if saved_list is None and len(undetected) == 0:
                     continue  # Do not query if we know the address has no tokens
 
+                undetected_nfts.update((address, token) for token in undetected)
                 token_list = []
-                for token in saved_list:
+                for token in (*detected, *undetected):
                     if token.token_kind == TokenKind.ERC1155:
                         erc1155_candidates.append((address, token))
                     elif tokenid_to_collectible_id(token.identifier) is not None:
@@ -1126,9 +1137,10 @@ class EvmTokens(ABC):  # noqa: B024
             candidates=erc721_candidates,
             call_order=call_order,
         )
-        if len(unknown := ownership.failed - ownership.reverted) != 0:
+        if len(unknown := ownership.failed - ownership.reverted - undetected_nfts) != 0:
             # a reverted ownerOf means the token id has no valid owner, but for the rest the
-            # chain wasn't reached, as when the balances multicall below raises
+            # chain wasn't reached, as when the balances multicall below raises. NFTs that are
+            # not detected yet are in no balances, so those are just left for the next query.
             raise RemoteError(
                 f'Could not check the ownership of {len(unknown)} erc721 tokens '
                 f'in {self.evm_inquirer.chain_name}',
@@ -1140,9 +1152,9 @@ class EvmTokens(ABC):  # noqa: B024
             candidates=erc1155_candidates,
             call_order=call_order,
         )
-        if len(erc1155_result.unknown) != 0:
+        if len(unknown := erc1155_result.unknown - undetected_nfts) != 0:
             raise RemoteError(
-                f'Could not query the balance of {len(erc1155_result.unknown)} erc1155 tokens '
+                f'Could not query the balance of {len(unknown)} erc1155 tokens '
                 f'in {self.evm_inquirer.chain_name}',
                 cause=FailureCause.NETWORK,
             )
@@ -1158,6 +1170,21 @@ class EvmTokens(ABC):  # noqa: B024
             tokens_with_balance.add(token)
             addresses_to_balances[address][token] = ONE
             owned_token_ids[address, token.evm_address] += 1
+
+        newly_detected: defaultdict[ChecksumEvmAddress, list[EvmToken]] = defaultdict(list)
+        for address, token in undetected_nfts:
+            if token in addresses_to_balances.get(address, {}):
+                newly_detected[address].append(token)
+
+        if len(newly_detected) != 0:
+            with self.db.user_write() as write_cursor:
+                for address, tokens in newly_detected.items():
+                    self.db.add_tokens_for_address(
+                        write_cursor=write_cursor,
+                        address=address,
+                        blockchain=self.evm_inquirer.blockchain,
+                        tokens=tokens,
+                    )
 
         multicall_chunks = generate_multicall_chunks(
             addresses_to_tokens=addresses_to_tokens,
