@@ -13749,7 +13749,7 @@ Handling snapshot manipulation
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-   :reqquery str path: The directory in which to write the exported CSV files.
+   :reqquery str path: An existing absolute directory without ``..`` components for the exported CSV files.
    :reqquery str action: The action to be performed by the endpoint. Can be one of ``'export'``, ``'download'``.
 
    **Example Response**:

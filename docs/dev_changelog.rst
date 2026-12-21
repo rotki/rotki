@@ -18,6 +18,7 @@ Liquidity Pool Accounting
 File exports
 ------------
 
+* Snapshot CSV exports require an absolute directory path without ``..`` components. Invalid paths return ``400``.
 * Asset ZIPs, accounting rules, history debug JSON and CSV exports now replace each file only after writing it successfully.
 * ``PUT /api/(version)/history/skipped_external_events`` now replaces a previous export with an empty file when there are no skipped events.
 
