@@ -41,6 +41,7 @@ DELAYED_INBOX: Final = string_to_evm_address('0x4Dbd4fc535Ac27206064B68FfCf827b0
 ERC20_DEPOSIT_INITIATED: Final = b'\xb8\x91\x0b\x99`\xc4C\xaa\xc3$\x0b\x98XS\x84\xe3\xa6\xf1\t\xfb\xf6\x96\x9e&L?\x18=i\xab\xa7\xe1'  # noqa: E501
 ERC20_WITHDRAWAL_FINALIZED: Final = b'\x89\x1a\xfe\x02\x9cu\xc4\xf8\xc5\x85_\xc3H\x05\x98\xbcZSs\x93D\xf6\xaeW[\xdb~\xa2\xa7\x9fV\xb3'  # noqa: E501
 MESSAGE_DELIVERED: Final = b'^<\x13\x11\xeaD&d\xe8\xb1a\x1b\xfa\xbe\xf6Y\x12\x0e\xa7\xa0\xa2\xcf\xc0fw\x00\xbe\xbci\xcb\xff\xe1'  # noqa: E501
+CLASSIC_DEPOSIT_ETH: Final = b'\x0fM\x14\xe9'  # depositEth(uint256)
 INBOX_MESSAGE_DELIVERED: Final = b'\xffd\x90_s\xa6\x7f\xb5\x94\xe0\xf9@\xa8\x07Z\x86\r\xb4\x89\xad\x99\x1e\x03/H\xc8\x11#\xebR\xd6\x0b'  # noqa: E501
 BRIDGE_CALL_TRIGGERED: Final = b'-\x9d\x11^\xf3\xe4\xa6\x06\xd6\x98\x91;\x1e\xae\x83\x1a<\xdf\xe2\r\x9a\x83\xd4\x80\x07\xb0RgI\xc3\xd4f'  # noqa: E501
 OUTBOX_TRANSACTION_EXECUTED: Final = b' \xaf\x7f;\xbf\xe3\x812\xb8\x90\n\xe2\x95\xcd\x9c\x8d\x19\x14\xbepR\xd0a\xa5\x11\xf3\xf7(\xda\xb1\x89d'  # 0x20af7f3bbfe38132b8900ae295cd9c8d1914be7052d061a511f3f728dab18964  # noqa: E501
@@ -63,17 +64,22 @@ class ArbitrumOneBridgeDecoder(EvmDecoderInterface):
     def _decode_eth_deposit_withdraw(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decodes ETH deposit and withdraw events. (Bridging ETH from and to ethereum)"""
         if context.tx_log.topics[0] == INBOX_MESSAGE_DELIVERED:  # ETH_DEPOSIT_INITIATED
-            # data here is abi.encodePacked(dest, msg.value).
-            # couldn't find a proper way to decode abi packed, so reverse engineered
-            # this one. TODO: We may need it in other places so if we find a proper
-            # library replace the shit below.
-            #
-            # It has 2 int as 32-bytes packed first, which are the offsets for the other two
-            # and then has two more 32-bytes which are the address and the msg.value
-            value_offset = int.from_bytes(context.tx_log.data[:32])
-            address_offset = int.from_bytes(context.tx_log.data[32:64])
-            user_address = bytes_to_address(context.tx_log.data[address_offset:address_offset + 32])  # noqa: E501
-            raw_amount = int.from_bytes(context.tx_log.data[address_offset + value_offset:address_offset + value_offset + 32])  # noqa: E501
+            data = context.tx_log.data
+            if (
+                    context.transaction.to_address == DELAYED_INBOX and
+                    context.transaction.input_data[:4] == CLASSIC_DEPOSIT_ETH and
+                    len(data) == 64 + 9 * 32
+            ):
+                # Classic encodes a retryable (destination, call value, L1 value, ...).
+                user_address = bytes_to_address(data[64:96])
+                raw_amount = int.from_bytes(data[128:160])
+            else:
+                # The current Inbox packs the destination and value after the ABI header.
+                value_offset = int.from_bytes(data[:32])
+                address_offset = int.from_bytes(data[32:64])
+                user_address = bytes_to_address(data[address_offset:address_offset + 32])
+                start = address_offset + value_offset
+                raw_amount = int.from_bytes(data[start:start + 32])
 
             amount = from_wei(FVal(raw_amount))
             expected_event_type = HistoryEventType.SPEND

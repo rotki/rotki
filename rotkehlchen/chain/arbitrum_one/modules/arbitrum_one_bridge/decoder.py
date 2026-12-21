@@ -1,9 +1,11 @@
 import logging
 from typing import TYPE_CHECKING, Any, Final
 
+from rotkehlchen.api.websockets.typedefs import UserMessageRecord
 from rotkehlchen.assets.utils import asset_normalized_value, get_or_create_evm_token
 from rotkehlchen.chain.arbitrum_one.constants import ARBITRUM_ONE_CPT_DETAILS, CPT_ARBITRUM_ONE
 from rotkehlchen.chain.arbitrum_one.decoding.interfaces import ArbitrumDecoderInterface
+from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.structures import (
     DEFAULT_EVM_DECODING_OUTPUT,
@@ -18,13 +20,16 @@ from rotkehlchen.chain.evm.decoding.utils import (
 )
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.misc import ZERO
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
 from rotkehlchen.types import ChainID, ChecksumEvmAddress
-from rotkehlchen.utils.misc import bytes_to_address, from_wei
+from rotkehlchen.user_messages import NetworkFailure
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address, from_wei
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,6 +52,17 @@ L2_GATEWAY_ROUTER: Final = string_to_evm_address('0x5288c571Fd7aD117beA99bF60FE0
 TRANSFER_ROUTED: Final = b'\x85)\x1d\xff!a\xa9</\x12\xc8\x19\xd3\x18\x89\xc9lc\x04!\x16\xf5\xbcZ Z\xa7\x01\xc2\xc4)\xf5'  # noqa: E501
 TOKEN_WITHDRAWAL_INITIATED: Final = b'0s\xa7N\xcbr\x8d\x10\xbew\x9f\xe1\x9at\xa1B\x8e F\x8f[M\x16{\xf9\xc7=\x90g\x84}s'  # noqa: E501
 L2_TO_L1_TX: Final = b'>z\xaf\xa7}\xbf\x18k\x7f\xd4\x88\x00k\xef\xf8\x93tL\xaa<Oo)\x9e\x8ap\x9f\xa2\x08st\xfc'  # https://github.com/OffchainLabs/bold/blob/4c45c226da2662f357450fcce9270bb00324eb57/contracts/src/precompiles/ArbSys.sol#L113  # noqa: E501
+CLASSIC_RETRYABLE_TX_TYPE: Final = 120
+ARB_RETRYABLE_TX: Final = string_to_evm_address('0x000000000000000000000000000000000000006E')
+CREATE_RETRYABLE_TICKET: Final = b'g\x9bm\xed'
+TICKET_CREATED: Final = b'|y<\xce\xd5t=\xc5\xf51\xbb\xe2\xbf\xb5\xa9\xfa?@\xad\xef)#\x1ej\xb1e\xc0\x8a)\xe3\xdd\x89'  # noqa: E501
+SUBMISSION_PRICE_ABI: Final[ABI] = [{
+    'type': 'function',
+    'name': 'getSubmissionPrice',
+    'stateMutability': 'view',
+    'inputs': [{'name': 'calldataSize', 'type': 'uint256'}],
+    'outputs': [{'type': 'uint256'}, {'type': 'uint256'}],
+}]
 DEPOSIT_TX_TYPE: Final = 100  # A deposit of ETH from L1 to L2 via the Arbitrum bridge.
 ERC20_DEPOSIT_FINALIZED: Final = b'\xc7\xf2\xe9\xc5\\@\xa5\x0f\xbc!}\xfcp\xcd9\xa2"\x94\r\xfab\x14Z\xa0\xcaI\xeb\x955\xd4\xfc\xb2'  # noqa: E501
 WITHDRAW_ETH_METHOD: Final = b'%\xe1`c'
@@ -230,6 +246,89 @@ class ArbitrumOneBridgeDecoder(ArbitrumDecoderInterface):
 
         return DEFAULT_EVM_DECODING_OUTPUT
 
+    def _decode_classic_eth_deposit(
+            self,
+            transaction: ArbitrumOneTransaction,
+            decoded_events: list[EvmEvent],
+            all_logs: list[EvmTxReceiptLog],
+    ) -> list[EvmEvent]:
+        """Classic represents the L1 deposit as a synthetic call to ArbRetryableTx."""
+        data = transaction.input_data
+        sender = transaction.from_address
+        # depositEth targets the sender, refunds both kinds of excess to the sender,
+        # and sets call value, gas limit, gas bid and calldata length to zero.
+        address_word = address_to_bytes32(sender)
+        if (
+                transaction.to_address != ARB_RETRYABLE_TX or
+                transaction.value == 0 or int.from_bytes(data[68:100]) > transaction.value or
+                len(all_logs) != 1 or all_logs[0].address != ARB_RETRYABLE_TX or
+                all_logs[0].topics[:1] != [TICKET_CREATED] or
+                data[:4] != CREATE_RETRYABLE_TICKET or
+                data[4:36] != address_word or data[36:68] != bytes(32) or
+                data[100:164] != address_word * 2 or
+                data[164:] != bytes(64) + (256).to_bytes(32) + bytes(32)
+        ):
+            return decoded_events
+
+        # Only replace the synthetic zero gas fee and value spend. An internal credit
+        # or any other decoded movement would make this reconstruction ambiguous.
+        amount = from_wei(transaction.value)
+        if len(decoded_events) != 2:
+            return decoded_events
+
+        gas, spend = decoded_events
+        if (
+                gas.counterparty != CPT_GAS or gas.amount != ZERO or
+                spend.event_type != HistoryEventType.SPEND or
+                spend.event_subtype != HistoryEventSubType.NONE or
+                spend.asset != A_ETH or spend.amount != amount or
+                spend.location_label != sender or spend.address != ARB_RETRYABLE_TX
+        ):
+            return decoded_events
+
+        spend.event_type = HistoryEventType.WITHDRAWAL
+        spend.event_subtype = HistoryEventSubType.BRIDGE
+        spend.counterparty = CPT_ARBITRUM_ONE
+        spend.notes = f'Bridge {amount} ETH from Ethereum to Arbitrum One via Arbitrum One bridge'
+        set_bridge_extra_data(
+            event=spend,
+            from_chain=ChainID.ETHEREUM,
+            to_chain=ChainID.ARBITRUM_ONE,
+            from_address=sender,
+            to_address=sender,
+        )
+        spend.sequence_index, gas.sequence_index = gas.sequence_index, spend.sequence_index
+        # ArbOS refunds the unused part of maxSubmissionCost to the credit-back address.
+        # https://github.com/OffchainLabs/arb-os/blob/234cf670016d675095110cd944cb82fde9c460b8/arb_os/retrybuffer.mini#L329-L348
+        try:
+            price, _ = self.node_inquirer.call_contract(
+                contract_address=ARB_RETRYABLE_TX,
+                abi=SUBMISSION_PRICE_ABI,
+                method_name='getSubmissionPrice',
+                arguments=[0],
+                block_identifier=transaction.block_number,
+                call_order=self.node_inquirer.get_archive_call_order(),
+            )
+            if price > int.from_bytes(data[68:100]):
+                raise RemoteError(
+                    'Submission price exceeds the successful ticket fee cap',
+                    cause=FailureCause.BAD_DATA,
+                )
+        except RemoteError as e:
+            self.msg_aggregator.add_warning(
+                f'Could not query the submission fee for {transaction.tx_hash!s}. '
+                'Re-decode with an Arbitrum Classic archive node to include it.',
+                classification=NetworkFailure(record=UserMessageRecord.TRANSACTION, error=str(e)),
+                subject=spend.location,
+            )
+            return [spend]
+
+        if price == 0:
+            return [spend]
+
+        gas.amount = from_wei(price)
+        return [spend, gas]
+
     def _decode_eth_deposit_event(
             self,
             transaction: ArbitrumOneTransaction,
@@ -341,6 +440,7 @@ class ArbitrumOneBridgeDecoder(ArbitrumDecoderInterface):
     # -- ArbitrumDecoderInterface methods
     def decoding_by_tx_type(self) -> dict[int, list[tuple[int, Callable]]]:
         return {
+            CLASSIC_RETRYABLE_TX_TYPE: [(0, self._decode_classic_eth_deposit)],
             DEPOSIT_TX_TYPE: [
                 (0, self._decode_eth_deposit_event),  # We need this rule because these transactions contain no logs and consequently we can only run a decoder as a post decoding rule  # noqa: E501
             ],
