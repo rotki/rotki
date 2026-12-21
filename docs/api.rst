@@ -6016,6 +6016,7 @@ Uploading custom asset icons
 
    :resjson string identifier: The identifier of the asset for which the icon was uploaded.
    :statuscode 200: Icon successfully uploaded
+   :statuscode 400: The icon file is empty or the request is invalid.
    :statuscode 401: No user is logged in.
    :statuscode 500: Internal rotki error
 

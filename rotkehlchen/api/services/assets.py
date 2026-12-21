@@ -433,7 +433,11 @@ class AssetsService:
         return OkResult(True)
 
     def upload_asset_icon(self, asset: Asset, filepath: Path) -> ApiResult:
-        self.rotkehlchen.icon_manager.add_icon(asset=asset, icon_path=filepath)
+        try:
+            self.rotkehlchen.icon_manager.add_icon(asset=asset, icon_path=filepath)
+        except InputError as e:
+            return FailResult(str(e), HTTPStatus.BAD_REQUEST, FailureCause.INVALID_INPUT)
+
         return OkResult({'identifier': asset.identifier})
 
     def refresh_asset_icon(self, asset: AssetWithOracles) -> ApiResult:

@@ -19,6 +19,7 @@ Asset icons
 -----------
 
 * ``POST``, ``PUT`` and ``PATCH`` on ``/api/(version)/assets/icon/modify`` now require a logged-in user and return ``401`` otherwise.
+* ``POST`` and ``PUT`` on ``/api/(version)/assets/icon/modify`` now reject empty files with ``400`` and preserve the previous icon.
 
 Google Calendar
 ---------------
