@@ -16003,7 +16003,7 @@ Managing custom accounting rules
   Doing a PUT request on this endpoint will allow to create a new accounting rule.
 
   .. note::
-     If ``event_ids`` id provided, those event IDs are first removed from any existing rules. They are then either added to an existing event-specific rule with matching settings or a new event-specific rule is created.
+     When you provide ``event_ids``, rotki first removes those events from any existing rules. It reuses an event-specific rule only if the type, subtype, counterparty, rule properties and linked settings match. Otherwise, it creates a new rule.
 
   **Example Request**
 
