@@ -16,6 +16,7 @@ from rotkehlchen.chain.evm.decoding.hop.constants import CPT_HOP
 from rotkehlchen.chain.evm.decoding.quickswap.constants import CPT_QUICKSWAP_V3, CPT_QUICKSWAP_V4
 from rotkehlchen.chain.evm.decoding.uniswap.constants import (
     CPT_UNISWAP_V1,
+    CPT_UNISWAP_V2,
     CPT_UNISWAP_V3,
     CPT_UNISWAP_V4,
 )
@@ -279,6 +280,19 @@ def group_liquidity_pool_operations(
                     data.setdefault(name, value) != value
                 ):
                     conflicting.add(key)
+        elif wrapped is not None and protocol == CPT_UNISWAP_V2 and isinstance(event, EvmEvent):
+            # V2 sends native payouts through a router. The decoded pair address is
+            # authoritative on the underlying legs, and the share asset IS the pair.
+            if event.event_subtype in (
+                HistoryEventSubType.RECEIVE_WRAPPED, HistoryEventSubType.RETURN_WRAPPED,
+            ):
+                pair = event.asset.identifier
+            elif isinstance(address := extra.get('pool_address'), str):
+                pair = f'eip155:{location_to_chain_id(event.location)}/erc20:{address}'
+            else:
+                pair = ''
+            key = (owner, 'wrapped', f'{wrapped}:{pair}')
+            metadata[key] = {'lp_token': pair, 'pool_id': pair}
         elif wrapped is not None and protocol in _LP_PROTOCOLS:
             key = (owner, 'wrapped', wrapped)
         elif matched_pool is not None:
@@ -367,6 +381,10 @@ def group_liquidity_pool_operations(
         elif (
             key in incomplete or len(outgoing) == 0 or len(incoming) == 0 or
             (key in payout_counts and len(incoming) != payout_counts[key]) or
+            (owner[3] == CPT_UNISWAP_V2 and (
+                len(counterparts) != 2 or len({leg.asset for leg in counterparts}) != 2 or
+                any(leg.asset.identifier == lp_token for leg in counterparts)
+            )) or
             any(ev.amount <= ZERO for ev in (*outgoing, *incoming))
         ):
             reason = 'missing_counterpart_leg'
