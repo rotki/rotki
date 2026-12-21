@@ -399,7 +399,10 @@ def group_liquidity_pool_operations(
         if ignored:
             reason = 'ignored_asset'
         elif position is not None:
-            if key in incomplete or len(counterparts) == 0 or any(ev.amount <= ZERO for ev in counterparts):  # noqa: E501
+            if position.empty_burn:
+                if key in incomplete or len(shares) != 1 or shares[0].amount <= ZERO:
+                    reason = 'missing_counterpart_leg'
+            elif key in incomplete or len(counterparts) == 0 or any(ev.amount <= ZERO for ev in counterparts):  # noqa: E501
                 reason = 'missing_counterpart_leg'
         elif (
             key in incomplete or len(outgoing) == 0 or len(incoming) == 0 or

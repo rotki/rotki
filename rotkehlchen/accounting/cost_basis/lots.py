@@ -64,6 +64,10 @@ ETH2_CLEANUP_BASIS: Final = 'eth2_cleanup_basis'
 ETH2_CLEANUP_LOT_IDS: Final = 'eth2_cleanup_lot_ids'
 ETH2_REWARD_AMOUNT: Final = 'eth2_reward_amount'
 ETH2_REWARD_BASIS_PER_UNIT: Final = 'eth2_reward_basis_per_unit'
+# Stored on the first spend-list entry for a Uniswap V3/V4 position release (partial withdrawal)
+# where `history_events.amount` is one withdrawn token leg rather than the disposed NFT fraction.
+POSITION_DISPOSAL_AMOUNT: Final = 'position_disposal_amount'
+POOL_FEES: Final = 'pool_fees'
 SPEND_METADATA_KEYS: Final = frozenset({
     SWAP_OUT_EVENT_ID,
     BASIS_DEPENDENCY_EVENT_IDS,
@@ -71,6 +75,8 @@ SPEND_METADATA_KEYS: Final = frozenset({
     COUNTS_ENTIRE_AMOUNT_SPEND,
     BASIS_TRANSFER_IN_EVENT_ID,
     UNCOVERED_TAXABLE,
+    POSITION_DISPOSAL_AMOUNT,
+    POOL_FEES,
     ETH2_PRINCIPAL_AMOUNT,
     ETH2_PRINCIPAL_BASIS,
     ETH2_PRINCIPAL_LOT_IDS,

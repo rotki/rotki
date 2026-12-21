@@ -1,9 +1,11 @@
 """Uniswap position accounting with deterministic EUR prices."""
+import csv
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.export import export_pnl_report
 from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
 from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
 from rotkehlchen.assets.utils import get_or_create_evm_token
@@ -28,6 +30,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tasks.cost_basis import process_cost_basis
 from rotkehlchen.tasks.liquidity_pool_profit import process_liquidity_pool_profits
@@ -45,7 +48,7 @@ from rotkehlchen.tests.unit.test_liquidity_pool_profit import (
 from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_ethereum_transaction
-from rotkehlchen.types import ChainID, Timestamp, TokenKind
+from rotkehlchen.types import ChainID, SupportedBlockchain, Timestamp, TimestampMS, TokenKind
 
 pytestmark = pytest.mark.accounting_update
 
@@ -356,9 +359,10 @@ def test_position_basis_after_checkpoint(database, historian, protocol, treatmen
     assert replayed['totals'] == summary['totals']
     with database.conn.read_ctx() as cursor:
         assert cursor.execute(
-            "SELECT basis_removed FROM event_cost_basis WHERE asset=? AND direction='spend'",
+            "SELECT basis_removed FROM event_cost_basis WHERE asset=? AND direction='spend' "
+            'ORDER BY timestamp',
             (join[-1].asset.identifier,),
-        ).fetchone() == ('105',)
+        ).fetchall() == [('35',), ('105',)]
 
 
 def test_manual_refresh_scope_and_oracle_recovery(database, historian):
@@ -462,3 +466,314 @@ def test_unpriced_partial_exit_consumes_basis(database):
             'SELECT basis_removed FROM event_cost_basis WHERE event_identifier=?',
             (ids[-3],),
         ).fetchone() == ('75',)
+
+
+@pytest.mark.parametrize('protocol', [CPT_UNISWAP_V3, CPT_UNISWAP_V4])
+@pytest.mark.parametrize(('withdraw_amt', 'taxfree_period', 'expected_taxable', 'expected_taxfree', 'expected_status'), [  # noqa: E501
+    ('30', -1, '10', '0', 'taxable'),
+    ('20', -1, '-10', '0', 'taxable'),
+    ('30', 3600, '0', '10', 'tax_free'),
+])
+def test_partial_swap_withdrawal_pnl_summary_and_export(
+        database,
+        tmp_path,
+        protocol,
+        withdraw_amt,
+        taxfree_period,
+        expected_taxable,
+        expected_taxfree,
+        expected_status,
+):
+    """Taxable V3/V4 partial withdrawals report as disposals in PnL summary and CSV export."""
+    join, _burn = _legs(database, protocol)
+    partial = _update(protocol, JANUARY, withdraw_amt)
+    _record_change(database, protocol, join[0], 1, 100)
+    _record_change(database, protocol, partial[0], 2, -50)
+
+    for etype, subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database, etype, subtype, protocol,
+            taxable=True, accounting_treatment=TxAccountingTreatment.SWAP,
+        )
+    seeds = []
+    for idx, asset in enumerate((A_DAI, A_USDC)):
+        seed = _share_transfer(HistoryEventType.RECEIVE, '50')
+        seed.timestamp = DECEMBER - 1000 - idx
+        seed.asset = asset
+        seeds.append(seed)
+
+    prices = {
+        (a, Timestamp(t // 1000)): 1
+        for a in (A_DAI, A_USDC)
+        for t in (DECEMBER - 1001, DECEMBER - 1000, DECEMBER, JANUARY)
+    }
+    run_cost_basis(
+        database, [*seeds, *join, *partial], price_map=prices,
+        main_currency=A_EUR, include_crypto2crypto=True,
+        taxfree_after_period=taxfree_period,
+    )
+    expected_proceeds = str(FVal(withdraw_amt) * 2)
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['totals']['income_taxable_pnl'] == '0'
+    assert summary['totals']['disposals_taxable_pnl'] == expected_taxable
+    assert summary['totals']['taxfree_pnl'] == expected_taxfree
+    assert summary['totals']['proceeds'] == str(FVal(100) + FVal(expected_proceeds))
+    assert summary['totals']['basis_removed'] == '150'
+    assert [row['key'] for row in summary['breakdowns']['by_category']] == ['disposal']
+
+    export_res = export_pnl_report(
+        database=database,
+        directory_path=tmp_path,
+        filter_query=HistoryEventFilterQuery.make(),
+    )
+    events_path = next(p for p in export_res.paths if 'events' in p.name)
+    disposals_path = next(p for p in export_res.paths if 'disposal' in p.name)
+    with events_path.open(newline='', encoding='utf-8') as f:
+        event_rows = list(csv.DictReader(f))
+    with disposals_path.open(newline='', encoding='utf-8') as f:
+        disposal_rows = list(csv.DictReader(f))
+
+    nft_id = join[-1].asset.identifier
+    nft_events = [row for row in event_rows if row['asset_id'] == nft_id]
+    assert len(nft_events) == 1
+    assert nft_events[0]['category'] == 'disposal'
+    assert nft_events[0]['direction'] == 'spend'
+    assert nft_events[0]['amount'] == '0.5'
+    assert nft_events[0]['proceeds_eur'] == expected_proceeds
+    assert nft_events[0]['cost_basis_eur'] == '50'
+    assert nft_events[0]['taxable_pnl_eur'] == expected_taxable
+    assert nft_events[0]['taxfree_pnl_eur'] == expected_taxfree
+    assert nft_events[0]['tax_status'] == expected_status
+    assert nft_events[0]['rule_applied'] == f'spend/return wrapped ({protocol})'
+
+    nft_disposals = [row for row in disposal_rows if row['asset_id'] == nft_id]
+    assert len(nft_disposals) == 1
+    assert nft_disposals[0]['amount_disposed'] == '0.5'
+    assert nft_disposals[0]['cost_basis_eur'] == '50'
+    assert nft_disposals[0]['proceeds_eur'] == expected_proceeds
+
+
+def test_incremental_replay_non_stale_swap_increase(database):
+    """Non-stale V3 SWAP increases restore persisted proceeds without live price queries."""
+    join, burn = _legs(database, CPT_UNISWAP_V3)
+    increase = _update(CPT_UNISWAP_V3, JANUARY, '20', deposit=True)
+    _record_change(database, CPT_UNISWAP_V3, join[0], 1, 70)
+    _record_change(database, CPT_UNISWAP_V3, increase[0], 2, 30)
+    _record_change(database, CPT_UNISWAP_V3, burn[0], 3, -100)
+
+    for etype, subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database, etype, subtype, CPT_UNISWAP_V3,
+            taxable=True, accounting_treatment=TxAccountingTreatment.SWAP,
+        )
+    seeds = []
+    for idx, asset in enumerate((A_DAI, A_USDC)):
+        seed = _share_transfer(HistoryEventType.RECEIVE, '70')
+        seed.timestamp = DECEMBER - 1000 - idx
+        seed.asset = asset
+        seeds.append(seed)
+
+    prices_full = {
+        (a, Timestamp(t // 1000)): 1
+        for a in (A_DAI, A_USDC)
+        for t in (DECEMBER - 1001, DECEMBER - 1000, DECEMBER, JANUARY, APRIL)
+    }
+    run_cost_basis(
+        database, [*seeds, *join, *increase, *burn], price_map=prices_full,
+        main_currency=A_EUR, include_crypto2crypto=True, taxfree_after_period=-1,
+    )
+    with database.conn.read_ctx() as cursor:
+        cold_burn = cursor.execute(
+            "SELECT basis_removed, realized_pnl FROM event_cost_basis WHERE asset=? AND direction='spend'",  # noqa: E501
+            (join[-1].asset.identifier,),
+        ).fetchone()
+    assert cold_burn == ('140', '-30')
+
+    # Force incremental replay starting from 0 with from_ts=APRIL (JANUARY is non-stale).
+    with database.user_write() as cursor:
+        cursor.execute('DELETE FROM cost_basis_checkpoints')
+        mark_stale_from_ts(cursor, from_ts=TimestampMS(APRIL), include_balances=False)
+
+    prices_without_jan = {
+        k: v for k, v in prices_full.items() if k[1] != Timestamp(JANUARY // 1000)
+    }
+    run_cost_basis(
+        database, [], price_map=prices_without_jan,
+        main_currency=A_EUR, include_crypto2crypto=True, taxfree_after_period=-1,
+    )
+    with database.conn.read_ctx() as cursor:
+        inc_burn = cursor.execute(
+            "SELECT basis_removed, realized_pnl FROM event_cost_basis WHERE asset=? AND direction='spend'",  # noqa: E501
+            (join[-1].asset.identifier,),
+        ).fetchone()
+        issues = cursor.execute('SELECT kind, ts_start FROM data_issues').fetchall()
+    assert inc_burn == cold_burn
+    assert issues == []
+
+
+@pytest.mark.parametrize('interleave_increase', [False, True])
+def test_v3_decrease_then_increase_before_collect(database, interleave_increase):
+    """Interleaving IncreaseLiquidity between DecreaseLiquidity and Collect flags incomplete."""
+    _method(database, 'value')
+    join, _burn = _legs(database, CPT_UNISWAP_V3)
+    _record_change(database, CPT_UNISWAP_V3, join[0], 1, 100)
+
+    dec_tx = _share_transfer(HistoryEventType.SPEND, '1')
+    dec_tx.timestamp = JANUARY
+    _record_change(database, CPT_UNISWAP_V3, dec_tx, 2, -50, deferred=True)
+
+    if not interleave_increase:
+        collect = _update(CPT_UNISWAP_V3, JANUARY + 1000, '25')
+        _record_change(database, CPT_UNISWAP_V3, collect[0], 3, 0)
+        inc = _update(CPT_UNISWAP_V3, JANUARY + 2000, '50', deposit=True)
+        _record_change(database, CPT_UNISWAP_V3, inc[0], 4, 50)
+        _store(database, [*join, *collect, *inc])
+    else:
+        inc = _update(CPT_UNISWAP_V3, JANUARY + 1000, '50', deposit=True)
+        _record_change(database, CPT_UNISWAP_V3, inc[0], 3, 50)
+        collect = _update(CPT_UNISWAP_V3, JANUARY + 2000, '25')
+        _record_change(database, CPT_UNISWAP_V3, collect[0], 4, 0)
+        _store(database, [*join, *inc, *collect])
+
+    historian = Mock()
+    historian.query_historical_price.side_effect = (
+        lambda from_asset, to_asset, timestamp: (
+            ONE if timestamp == Timestamp(DECEMBER // 1000) else FVal(2)
+        )
+    )
+    result = process_liquidity_pool_profits(database, historian, protocol=CPT_UNISWAP_V3)
+    if not interleave_increase:
+        assert result.gaps == []
+        assert [event.amount for event in result.generated_events] == [FVal(50)]
+    else:
+        assert result.generated_events == []
+        assert {gap.group_identifier for gap in result.gaps} == {
+            inc[0].group_identifier, collect[0].group_identifier,
+        }
+        assert all(gap.reason == 'incomplete_operation' for gap in result.gaps)
+
+
+@pytest.mark.parametrize('internal', [True, False])
+def test_v3_nft_transfer_updates_position_ownership(database, historian, internal):
+    """Internal NFT transfer carries V3 position history to the recipient; external spend retires it."""  # noqa: E501
+    _method(database, 'value')
+    with database.user_write() as cursor:
+        cursor.execute(
+            'INSERT INTO blockchain_accounts(blockchain, account) VALUES (?, ?)',
+            (SupportedBlockchain.GNOSIS.value, TEST_ADDR1),
+        )
+        if internal:
+            cursor.execute(
+                'INSERT INTO blockchain_accounts(blockchain, account) VALUES (?, ?)',
+                (SupportedBlockchain.GNOSIS.value, TEST_ADDR2),
+            )
+    join, _burn = _legs(database, CPT_UNISWAP_V3)
+    nft_asset = join[-1].asset
+    xfer = EvmEvent(
+        tx_ref=b'\x77' * 32,
+        group_identifier='1000x' + '77' * 32,
+        sequence_index=0,
+        location='gnosis',
+        location_label=TEST_ADDR1,
+        timestamp=TimestampMS(JANUARY),
+        event_type=HistoryEventType.TRANSFER if internal else HistoryEventType.SPEND,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=nft_asset,
+        amount=ONE,
+        address=TEST_ADDR2,
+    )
+    partial = _update(CPT_UNISWAP_V3, JANUARY + 2000, '30')
+    for event in partial:
+        event.location_label = TEST_ADDR2 if internal else TEST_ADDR1
+    _record_change(database, CPT_UNISWAP_V3, join[0], 1, 100)
+    _record_change(database, CPT_UNISWAP_V3, partial[0], 2, -50)
+    _store(database, [*join, xfer, *partial])
+
+    result = process_liquidity_pool_profits(database, historian, protocol=CPT_UNISWAP_V3)
+    if internal:
+        assert result.gaps == []
+        assert [event.amount for event in result.generated_events] == [FVal(10)]
+    else:
+        assert result.generated_events == []
+        assert [gap.reason for gap in result.gaps] == ['incomplete_operation']
+
+
+@pytest.mark.parametrize('full_decrease_first', [True, False])
+def test_v3_empty_nft_burn_after_full_decrease(database, historian, full_decrease_first):
+    """Burning an empty NFT after 100% liquidity removal is valid; burning with remaining liquidity flags incomplete."""  # noqa: E501
+    _method(database, 'value')
+    join, burn = _legs(database, CPT_UNISWAP_V3)
+    empty_burn = [burn[0]]
+    _record_change(database, CPT_UNISWAP_V3, join[0], 1, 100)
+    events = [*join]
+    if full_decrease_first:
+        full_dec = _update(CPT_UNISWAP_V3, JANUARY, '55')
+        _record_change(database, CPT_UNISWAP_V3, full_dec[0], 2, -100)
+        events.extend(full_dec)
+    events.extend(empty_burn)
+    _store(database, events)
+
+    result = process_liquidity_pool_profits(database, historian, protocol=CPT_UNISWAP_V3)
+    prices = {
+        (a, Timestamp(t // 1000)): 1
+        for a in (A_DAI, A_USDC)
+        for t in (DECEMBER, JANUARY, APRIL)
+    }
+    run_cost_basis(database, [], price_map=prices, main_currency=A_EUR)
+    with database.conn.read_ctx() as cursor:
+        incomplete_issues = cursor.execute(
+            "SELECT kind FROM data_issues WHERE kind='incomplete_swap'",
+        ).fetchall()
+
+    if full_decrease_first:
+        assert result.gaps == []
+        assert [event.amount for event in result.generated_events] == [FVal(10)]
+        assert incomplete_issues == []
+    else:
+        assert result.generated_events == []
+        assert [gap.reason for gap in result.gaps] == ['incomplete_operation']
+        assert incomplete_issues == [('incomplete_swap',)]
+
+
+@pytest.mark.parametrize('price_usdc', [True, False])
+def test_swap_exit_missing_price_suppresses_token_lp_profit(database, historian, price_usdc):
+    """A taxable SWAP exit with a missing payout price still suppresses token-mode LP rewards."""
+    _method(database, 'token')
+    join, burn = _legs(database)
+    add_accounting_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
+        taxable=True, accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        taxable=True, accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    add_accounting_rule(database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD)
+    _store(database, [*join, *burn])
+
+    result = process_liquidity_pool_profits(database, historian)
+    assert len(result.generated_events) == 2
+    prices = {
+        (A_DAI, Timestamp(DECEMBER // 1000)): 1,
+        (A_USDC, Timestamp(DECEMBER // 1000)): 1,
+        (A_DAI, Timestamp(APRIL // 1000)): 1,
+    }
+    if price_usdc:
+        prices[A_USDC, Timestamp(APRIL // 1000)] = 1
+    run_cost_basis(
+        database, [], price_map=prices, main_currency=A_EUR,
+        include_crypto2crypto=True, taxfree_after_period=-1,
+    )
+    with database.conn.read_ctx() as cursor:
+        reward_rows = cursor.execute(
+            'SELECT event_identifier, is_taxable, realized_pnl '
+            'FROM event_cost_basis WHERE event_identifier IN (?, ?)',
+            (result.generated_events[0].identifier, result.generated_events[1].identifier),
+        ).fetchall()
+    assert reward_rows == []

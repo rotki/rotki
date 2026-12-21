@@ -146,7 +146,12 @@ class _Operation:
     @property
     def anchor(self) -> EvmEvent:
         """A position update has real token legs but no NFT movement."""
-        return self.shares[0] if self.shares else self.tokens[0]
+        if self.shares:
+            return self.shares[0]
+        return min(
+            self.tokens,
+            key=lambda leg: (leg.asset.identifier, leg.amount, leg.sequence_index),
+        )
 
     @property
     def share_asset(self) -> Asset:
@@ -457,6 +462,10 @@ def _process_operation(
 
     currency = settings.main_currency
     method = settings.lp_profit_calculation_method
+    if op.position is not None and op.position.empty_burn:
+        if position.total_shares > ZERO:
+            position.take(shares)
+        return
     if op.position is not None and position.total_shares == ZERO:
         result.gaps.append(LPProfitGap(
             event.group_identifier, 'unmatched_shares', op.operation_id,
