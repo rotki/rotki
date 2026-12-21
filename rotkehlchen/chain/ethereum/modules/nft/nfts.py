@@ -1,23 +1,35 @@
 import logging
+from collections import defaultdict
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
-from rotkehlchen.assets.asset import Asset
+from rotkehlchen.accounting.structures.balance import BalanceType
+from rotkehlchen.assets.asset import Asset, Nft
+from rotkehlchen.chain.evm.nft_prices import (
+    NFT_TOKEN_PREFIXES,
+    find_held_nft_prices,
+    nft_rows_of_token,
+)
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_USD
-from rotkehlchen.db.constants import VALUATION_EXCLUDED_ASSET_SETTING
-from rotkehlchen.db.filtering import DBSubtableSelectFilter, NFTFilterQuery
+from rotkehlchen.db.filtering import (
+    DBFilter,
+    DBIgnoredAssetsFilter,
+    DBMultiStringFilter,
+    NFTFilterQuery,
+)
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.externalapis.opensea import NFT, Opensea
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_fval_or_zero
-from rotkehlchen.types import ChecksumEvmAddress, Price
+from rotkehlchen.types import ChecksumEvmAddress, Price, SupportedBlockchain
 from rotkehlchen.utils.interfaces import EthereumModule
 from rotkehlchen.utils.mixins.cacheable import CacheableMixIn, cache_response_timewise_immutable
 from rotkehlchen.utils.mixins.lockable import LockableQueryMixIn, protect_with_lock
@@ -30,6 +42,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.premium.premium import Premium
     from rotkehlchen.user_messages import MessagesAggregator
 
@@ -59,34 +72,37 @@ NFT_DB_READ_TUPLE = tuple[
 ]
 
 
-def _deserialize_nft_price(last_price: str, last_price_asset: str) -> tuple[FVal, Asset, FVal]:
-    """Deserialize last price and last price asset from a DB entry
-    """
-    price_in_asset = deserialize_fval_or_zero(value=last_price, name='price_in_asset', location='nft_tuple')  # noqa: E501
-    # find_usd_price should be fast here since in most cases price should be cached
-    usd_price = price_in_asset * Inquirer.find_usd_price(price_asset := Asset(last_price_asset))
-    return price_in_asset, price_asset, usd_price
+class HeldNft(NamedTuple):
+    token_id: str
+    amount: FVal
+
+
+class NftRowPrice(NamedTuple):
+    price_in_asset: FVal
+    price_asset: Asset
+    price: FVal  # in the main currency
+    is_manual: bool
 
 
 def _deserialize_nft_from_db(
         entry: NFT_DB_READ_TUPLE,
-        price_tuple: tuple[FVal, Asset, FVal],
+        row_price: NftRowPrice,
+        amount: FVal,
 ) -> dict[str, Any]:
     """From a db tuple extract the information required by the API for an NFT.
-    It requires a tuple with the price in the asset used to value the nft,
-    the asset used to value the nft and the usd price of the nft.
+    The given prices are for a single unit, of which the owner has `amount`.
     """
-    price_in_asset, price_asset, usd_price = price_tuple
     return {
         'id': entry[0],
         'name': entry[1],
-        'price_in_asset': price_in_asset,
-        'price_asset': price_asset,
-        'manually_input': bool(entry[4]),
+        'price_in_asset': row_price.price_in_asset,
+        'price_asset': row_price.price_asset,
+        'manually_input': row_price.is_manual,
         'is_lp': bool(entry[5]),
         'image_url': entry[6],
-        'usd_price': usd_price,
+        'price': row_price.price,
         'collection_name': entry[7],
+        'amount': amount,
     }
 
 
@@ -170,41 +186,135 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             entries_limit=FREE_NFT_LIMIT,
         )
 
-    def get_db_nft_balances(self, filter_query: NFTFilterQuery) -> dict[str, Any]:
-        """Filters (with `filter_query`) and returns cached nft balances in the nfts table"""
-        valuation_filter = DBSubtableSelectFilter(
-            and_op=True,
-            asset_key='identifier',
-            operator='NOT IN',
-            select_value='value',
-            select_table='multisettings',
-            select_condition=f"name='{VALUATION_EXCLUDED_ASSET_SETTING}'",
-        )
-        filter_query = replace(filter_query, filters=[*filter_query.filters, valuation_filter])
-        total_usd_value = ZERO
-        query, bindings = filter_query.prepare(with_pagination=False)
-        usd_to_main_currency_rate = ONE if CachedSettings().main_currency == A_USD else Inquirer.find_main_currency_price(A_USD)  # noqa: E501
-        with self.db.conn.read_ctx() as cursor:
-            entries_total = cursor.execute('SELECT COUNT(*) FROM nfts').fetchone()[0]
-            entries_found = 0
-            usd_price_tuples = {}  # store the queried prices and calculated usd price
-            cursor.execute(
-                'SELECT last_price, last_price_asset, identifier FROM nfts ' + query,
-                bindings,
-            )
-            for db_entry in cursor:  # we do this query because the previous one is limited to the page and we need to query the total usd price  # noqa: E501
-                price_in_asset, price_asset, usd_price = _deserialize_nft_price(
-                    last_price=db_entry[0],
-                    last_price_asset=db_entry[1],
-                )
-                usd_price_tuples[db_entry[2]] = (price_in_asset, price_asset, usd_price)  # save all the prices to reuse them when creating the response  # noqa: E501
-                total_usd_value += usd_price
-                entries_found += 1
+    def _get_held_nfts(self, cursor: DBCursor) -> dict[str, HeldNft]:
+        """Returns the identifiers of the NFTs in the nfts table that their owner held on chain
+        in the last balance query, with their token and the amount held.
 
+        The table is only as fresh as the last OpenSea query, so an NFT sold since then is
+        still in it. For the same reason an ERC721 NFT can be held by another tracked account than
+        the one in the table.
+        """
+        amounts: defaultdict[tuple[str | None, str], FVal] = defaultdict(FVal)
+        for address, asset, amount in cursor.execute(
+            'SELECT address, asset, amount FROM blockchain_balances_cache WHERE blockchain=? '
+            'AND category=? AND (asset GLOB ? OR asset GLOB ?)',
+            (
+                SupportedBlockchain.ETHEREUM.serialize(),
+                BalanceType.ASSET.serialize_for_db(),
+                *(f'{prefix}*' for prefix in NFT_TOKEN_PREFIXES),
+            ),
+        ):
+            if not asset.startswith(NFT_TOKEN_PREFIXES[0]):
+                amounts[address, asset] += FVal(amount)
+            elif FVal(amount) != ZERO:
+                # There is only one, so it has None as its owner and is not summed. After it moves
+                # between tracked accounts it is in the cache of both, until each is queried.
+                amounts[None, asset] = ONE
+
+        return {
+            identifier: HeldNft(token_id=token_id, amount=amount)
+            for identifier, owner_address in cursor.execute(
+                'SELECT identifier, owner_address FROM nfts',
+            )
+            if (
+                (token_id := Nft(identifier).to_token_identifier()) is not None and
+                (amount := amounts.get((
+                    None if token_id.startswith(NFT_TOKEN_PREFIXES[0]) else owner_address,
+                    token_id,
+                ), ZERO)) != ZERO
+            )
+        }
+
+    @staticmethod
+    def _get_row_prices(
+            db: DBHandler,
+            rows: list[tuple[str, str, str, int]],
+            held_nfts: dict[str, HeldNft],
+            main_currency: Asset,
+    ) -> dict[str, NftRowPrice]:
+        """Returns the price of each of the given rows (identifier, last price, its asset and
+        whether it is manual) of the nfts table.
+
+        It is the price that the balances use for the token of the NFT, so that both show the same
+        value, and it is manual if the user set it for either of the two. The price of the row is
+        only used if there is none, as for an ignored NFT.
+        """
+        token_prices = find_held_nft_prices(
+            db=db,
+            token_ids={held_nfts[identifier].token_id for identifier, _, _, _ in rows},
+            to_asset=main_currency,
+        )
+        rates = Inquirer.find_prices(
+            from_assets=list({Asset(price_asset) for _, _, price_asset, _ in rows}),
+            to_asset=main_currency,
+        ) if len(rows) != 0 else {}
+        result = {}
+        for identifier, last_price, last_price_asset, manual_price in rows:
+            price_in_asset = deserialize_fval_or_zero(value=last_price, name='price_in_asset', location='nft_tuple')  # noqa: E501
+            price_asset = Asset(last_price_asset)
+            row_price = price_in_asset * rates.get(price_asset, ZERO)
+            token_price = token_prices.get(held_nfts[identifier].token_id)
+            is_manual = bool(manual_price) or (token_price is not None and token_price.is_manual)
+            if token_price is None or (token_price.quote is None and token_price.price == row_price):  # noqa: E501
+                result[identifier] = NftRowPrice(price_in_asset, price_asset, row_price, is_manual)
+            else:
+                quote = token_price.quote or (token_price.price, main_currency)
+                result[identifier] = NftRowPrice(*quote, token_price.price, is_manual)
+
+        return result
+
+    def get_db_nft_balances(self, filter_query: NFTFilterQuery) -> dict[str, Any]:
+        """Filters (with `filter_query`) and returns the cached nft balances in the nfts table.
+        Only has the NFTs that are held on chain. See _get_held_nfts.
+
+        The user can ignore an NFT or exclude it from the valuation both by its own identifier and
+        by the one of its token. The table only has the former, so this is not left to the query.
+        """
+        with self.db.conn.read_ctx() as cursor:
+            held_nfts = self._get_held_nfts(cursor)
+            ignored_ids = self.db.get_ignored_asset_ids(cursor)
+            excluded_ids = self.db.get_valuation_excluded_asset_ids(cursor)
+
+        shown_ids = [
+            identifier for identifier, nft in held_nfts.items()
+            if identifier not in excluded_ids and nft.token_id not in excluded_ids
+        ]
+        filters: list[DBFilter] = []
+        for db_filter in filter_query.filters:
+            if not isinstance(db_filter, DBIgnoredAssetsFilter):
+                filters.append(db_filter)
+                continue
+
+            only_ignored = db_filter.operator == 'IN'
+            shown_ids = [
+                x for x in shown_ids
+                if (x in ignored_ids or held_nfts[x].token_id in ignored_ids) is only_ignored
+            ]
+
+        filters.append(DBMultiStringFilter(and_op=True, column='identifier', values=shown_ids))
+        filter_query = replace(filter_query, filters=filters)
+        # the page is limited but the total value is of all the entries, so price all of them
+        query, bindings = filter_query.prepare(with_pagination=False)
+        with self.db.conn.read_ctx() as cursor:
+            rows = cursor.execute(
+                'SELECT identifier, last_price, last_price_asset, manual_price FROM nfts ' + query,
+                bindings,
+            ).fetchall()
+
+        prices = self._get_row_prices(
+            db=self.db,
+            rows=rows,
+            held_nfts=held_nfts,
+            main_currency=(main_currency := CachedSettings().main_currency),
+        )
+        usd_rate = ONE if main_currency == A_USD else Inquirer.find_main_currency_price(A_USD)
         with self.db.user_write() as write_ctx:
             write_ctx.executemany(
                 'UPDATE nfts SET usd_price=? WHERE identifier=?',
-                [(float(price_tuple[2]), ident) for ident, price_tuple in usd_price_tuples.items()],  # noqa: E501
+                [(
+                    float(x.price / usd_rate if usd_rate != ZERO else x.price),
+                    identifier,
+                ) for identifier, x in prices.items()],
             )  # update the usd price since the consumer of the api always sorts by usd price
 
         query, bindings = filter_query.prepare()
@@ -214,18 +324,19 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 'image_url, collection_name FROM nfts ' + query,
                 bindings,
             )
-            entries = []
-            for x in cursor:
-                if (price_tuple := usd_price_tuples.get(x[0])) is not None:
-                    entry_dict = _deserialize_nft_from_db(entry=x, price_tuple=price_tuple)
-                    entry_dict['price'] = entry_dict.pop('usd_price') * usd_to_main_currency_rate
-                    entries.append(entry_dict)
+            entries = [
+                _deserialize_nft_from_db(
+                    entry=x,
+                    row_price=row_price,
+                    amount=held_nfts[x[0]].amount,
+                ) for x in cursor if (row_price := prices.get(x[0])) is not None
+            ]
 
         return {
             'entries': entries,
-            'entries_found': entries_found,
-            'entries_total': entries_total,
-            'total_value': total_usd_value * usd_to_main_currency_rate,
+            'entries_found': len(rows),
+            'entries_total': len(held_nfts),
+            'total_value': sum((prices[x[0]].price * held_nfts[x[0]].amount for x in rows), ZERO),
         }
 
     def query_balances(
@@ -365,6 +476,17 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
         return result
 
+    @staticmethod
+    def _rows_with_price_of(nft: Asset) -> tuple[str, str]:
+        """The SQL condition and its binding for the rows that share the price of the given NFT"""
+        if (
+            (token_id := Nft(nft.identifier).to_token_identifier()) is not None and
+            (condition := nft_rows_of_token(token_id)) is not None
+        ):
+            return condition
+
+        return 'identifier=?', nft.identifier
+
     def add_nft_with_price(
             self,
             from_asset: Asset,
@@ -373,37 +495,67 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
     ) -> bool:
         """
         Only used by rest API add_manual_latest_price
+
+        A token has a single price, so for an ERC1155 token it is set for all of its owners. It
+        also replaces a manual price that the user had set for the token itself, which would
+        otherwise still be the one in use.
+
         May raise:
          - InputError
         """
+        condition, binding = self._rows_with_price_of(from_asset)
         with self.db.user_write() as cursor:
             try:
                 cursor.execute(
                     'UPDATE nfts SET last_price=?, last_price_asset=?, manual_price=? '
-                    'WHERE identifier=?',
-                    (str(price), to_asset.identifier, 1, from_asset.identifier),
+                    f'WHERE {condition}',
+                    (str(price), to_asset.identifier, 1, binding),
                 )
             except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
                 raise InputError(f'Failed to write price for {from_asset.identifier} due to {e!s}') from e  # noqa: E501
 
-            if cursor.rowcount != 1:
+            if cursor.rowcount == 0:
                 raise InputError(f'Failed to write price for {from_asset.identifier}')
 
+        self._delete_own_price_of_token(from_asset)
+        return True
+
+    @staticmethod
+    def _delete_own_price_of_token(nft: Asset) -> bool:
+        """Deletes the manual price that the user set for the token of the given NFT.
+        Returns False if there is none."""
+        if (
+            (token_id := Nft(nft.identifier).to_token_identifier()) is None or
+            GlobalDBHandler.get_manual_current_price(token := Asset(token_id)) is None
+        ):
+            return False
+
+        Inquirer.remove_cache_prices_for_asset(GlobalDBHandler.delete_manual_latest_price(token))
         return True
 
     def delete_price_for_nft(self, asset: Asset) -> bool:
-        """This is only used by rest API delete_manual_latest_price"""
+        """This is only used by rest API delete_manual_latest_price. For an ERC1155 token the price
+        of all of its owners is deleted, as add_nft_with_price sets it for all of them.
+
+        The manual price can also be one that was set for the token itself, so that is deleted too.
+
+        May raise:
+        - InputError if there is no manual price
+        """
+        condition, binding = self._rows_with_price_of(asset)
         with self.db.user_write() as cursor:
             try:
                 cursor.execute(
                     'UPDATE nfts SET last_price=?, last_price_asset=?, manual_price=? '
-                    'WHERE identifier=?',
-                    ('0', 'ETH', 0, asset.identifier),
+                    f'WHERE manual_price=1 AND {condition}',
+                    ('0', 'ETH', 0, binding),
                 )
             except sqlcipher.DatabaseError as e:  # pylint: disable=no-member
                 raise InputError(f'Failed to delete price for {asset.identifier} due to {e!s}') from e  # noqa: E501
-            if cursor.rowcount != 1:
-                raise InputError(f'Failed to delete price for unknown asset {asset.identifier}')
+            deleted_from_module = cursor.rowcount > 0
+
+        if not self._delete_own_price_of_token(asset) and not deleted_from_module:
+            raise InputError(f'Not found manual current price to delete for asset {asset.identifier}')  # noqa: E501
 
         return True
 

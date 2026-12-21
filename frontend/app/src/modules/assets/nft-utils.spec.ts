@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isEvmNft, isNft, isNonFungible, isTokenNft, withNftId } from '@/modules/assets/nft-utils';
+import { isEvmNft, isNft, isNonFungible, isTokenNft, toNftModuleId, withNftId } from '@/modules/assets/nft-utils';
 
 describe('nFT identifier utilities', () => {
   it.each([
@@ -31,6 +31,19 @@ describe('nFT identifier utilities', () => {
     expect(isEvmNft('eip155:1/erc721:0x123/1')).toBe(true);
     expect(isEvmNft('eip155:1/erc1155:0x123/1')).toBe(true);
     expect(isEvmNft('solana/nft:Mint111')).toBe(false);
+  });
+});
+
+describe('toNftModuleId', () => {
+  it.each([
+    ['eip155:1/erc721:0x123/7', '_nft_0x123_7'],
+    ['eip155:1/erc1155:0x123/7', '_nft_0x123_7_0xA'],
+    ['eip155:10/erc721:0x123/7', undefined],
+    ['eip155:1/erc721:0x123', undefined],
+    ['eip155:1/erc20:0x123', undefined],
+    ['ETH', undefined],
+  ])('should map %s to %s', (identifier, expected) => {
+    expect(toNftModuleId(identifier, '0xA')).toBe(expected);
   });
 });
 

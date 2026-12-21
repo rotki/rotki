@@ -123,6 +123,7 @@ watch(sectionLoading, async (isLoading, wasLoading) => {
       <template #item.name="{ row }">
         <NftDetails
           :identifier="row.id"
+          :amount="row.amount"
           size="32px"
         />
       </template>
@@ -142,13 +143,13 @@ watch(sectionLoading, async (isLoading, wasLoading) => {
       </template>
       <template #item.percentageOfTotalNetValue="{ row }">
         <PercentageDisplay
-          :value="percentageOfTotalNetValue(row.price)"
+          :value="percentageOfTotalNetValue(row.price.multipliedBy(row.amount))"
           :asset-padding="0.1"
         />
       </template>
       <template #item.percentageOfTotalCurrentGroup="{ row }">
         <PercentageDisplay
-          :value="percentageOfCurrentGroup(row.price)"
+          :value="percentageOfCurrentGroup(row.price.multipliedBy(row.amount))"
           :asset-padding="0.1"
         />
       </template>

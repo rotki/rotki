@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import type { ManualPriceFormPayload } from '@/modules/assets/prices/price-types';
+import { startPromise } from '@shared/utils';
 import { isDefined, watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { isErr } from 'plainfp/result';
 import { computed, ref, shallowRef, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { isEvmNft, isNft } from '@/modules/assets/nft-utils';
 import LatestPriceForm from '@/modules/assets/prices/latest/LatestPriceForm.vue';
 import { useLatestPrices } from '@/modules/assets/prices/use-latest-price-manager';
+import { useNftTokenValues } from '@/modules/balances/nft/use-nft-token-values';
 import BigDialog from '@/modules/shell/components/dialogs/BigDialog.vue';
 import FailureStrip from '@/modules/shell/components/FailureStrip.vue';
 
@@ -44,6 +47,7 @@ const emptyPrice: () => ManualPriceFormPayload = () => ({
 });
 
 const { save: saveAction } = useLatestPrices();
+const { refreshNftTokenValues } = useNftTokenValues();
 
 async function save() {
   if (!isDefined(modelValue))
@@ -56,7 +60,8 @@ async function save() {
 
   set(loading, true);
   set(saveError, undefined);
-  const outcome = await saveAction(get(modelValue));
+  const price = get(modelValue);
+  const outcome = await saveAction(price);
   set(loading, false);
 
   if (isErr(outcome)) {
@@ -64,6 +69,8 @@ async function save() {
     return false;
   }
   if (outcome.value) {
+    if (isNft(price.fromAsset) || isEvmNft(price.fromAsset))
+      startPromise(refreshNftTokenValues());
     set(modelValue, undefined);
     emit('refresh');
   }

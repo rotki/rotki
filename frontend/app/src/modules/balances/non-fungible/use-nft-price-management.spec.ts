@@ -9,6 +9,7 @@ const { spies } = vi.hoisted(() => ({
   spies: {
     notifyError: vi.fn(),
     deleteLatestPrice: vi.fn(),
+    refreshNftTokenValues: vi.fn(),
   },
 }));
 
@@ -17,6 +18,9 @@ vi.mock('@/modules/core/notifications/use-notifications', () => ({
 }));
 vi.mock('@/modules/assets/api/use-asset-prices-api', () => ({
   useAssetPricesApi: (): object => ({ deleteLatestPrice: spies.deleteLatestPrice }),
+}));
+vi.mock('@/modules/balances/nft/use-nft-token-values', () => ({
+  useNftTokenValues: (): object => ({ refreshNftTokenValues: spies.refreshNftTokenValues }),
 }));
 
 function nftBalance(): NonFungibleBalance {
@@ -38,6 +42,7 @@ describe('useNftPriceManagement', () => {
     await useNftPriceManagement(fetchData).deletePrice(nftBalance());
     expect(spies.deleteLatestPrice).toHaveBeenCalledWith('nft-1');
     expect(fetchData).toHaveBeenCalledOnce();
+    expect(spies.refreshNftTokenValues).toHaveBeenCalledOnce();
   });
 
   it('should notify when deletion fails', async () => {

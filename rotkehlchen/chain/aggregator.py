@@ -68,6 +68,7 @@ from rotkehlchen.chain.evm.decoding.frankencoin.savings.balances import (
 from rotkehlchen.chain.evm.decoding.hop.balances import HopBalances
 from rotkehlchen.chain.evm.decoding.morpho_blue.balances import MorphoBlueBalances
 from rotkehlchen.chain.evm.decoding.woo_fi.balances import WoofiBalances
+from rotkehlchen.chain.evm.nft_prices import find_nft_token_prices
 from rotkehlchen.chain.evm.types import EvmIndexer
 from rotkehlchen.chain.gnosis.modules.giveth.balances import GivethBalances as GivethGnosisBalances
 from rotkehlchen.chain.hyperliquid.modules.kinetiq.balances import KinetiqBalances
@@ -727,6 +728,16 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
             for from_asset, to_asset, price in GlobalDBHandler.get_all_manual_latest_prices()
         }
 
+        nft_prices = find_nft_token_prices(
+            db=self.database,
+            token_ids={
+                asset.identifier
+                for account_balances in balances.eth.values() for asset in account_balances.assets
+            },
+            to_asset=main_currency,
+            only_cache=only_cache,
+        )
+
         for chain, chain_balances in balances.chains_with_tokens():
             if (query_ts := last_query_ts.get(chain.serialize())) is None:
                 continue
@@ -742,6 +753,8 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
                             manual_current_prices=manual_current_prices,
                             only_cache=only_cache,
                         )
+                        if price == ZERO and (nft_price := nft_prices.get(asset.identifier)) is not None:  # noqa: E501
+                            price = nft_price.price
                         for balance in labeled_balances.values():
                             balance.value = balance.amount * price
 

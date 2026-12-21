@@ -39,6 +39,9 @@ export const useAssetsStore = defineStore('assets', () => {
     return previous?.length === nfts.length && nfts.every((asset, index) => previous[index] === asset) ? previous : nfts;
   });
 
+  /** The NFT module's identifiers of the NFTs that the user ignored or excluded from valuation. */
+  const hiddenNfts = computed<Set<string>>(() => new Set([...get(ignoredAssets).filter(isNft), ...get(valuationExcludedNfts)]));
+
   function isAssetIgnored(asset: string): boolean {
     return get(ignoredAssetSet).has(asset);
   }
@@ -99,6 +102,7 @@ export const useAssetsStore = defineStore('assets', () => {
     assetExistsCache,
     clearIconCache,
     getAssetIconUrl,
+    hiddenNfts,
     ignoredAssets,
     isAssetExcludedFromValuation,
     isAssetHiddenFromBalances,

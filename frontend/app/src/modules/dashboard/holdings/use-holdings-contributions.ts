@@ -35,7 +35,7 @@ export interface HoldingsInputs {
  *
  * @remarks
  * Each value leaves ignored assets out, as net worth does, so the sources minus liabilities add up
- * to the headline.
+ * to the headline. NFTs are a source of their own, so the chains and manual balances leave them out.
  */
 export function useHoldingsContributions(): HoldingsInputs {
   const { manualBalances, visibleBalances: balances } = storeToRefs(useBalancesStore());
@@ -65,8 +65,8 @@ export function useHoldingsContributions(): HoldingsInputs {
       .some(asset => !isAssetHiddenFromBalances(asset) && isPricePending(asset)));
   }
 
-  function isEffectivelyIgnored(asset: string): boolean {
-    return isAssetHiddenFromBalances(asset) || (!get(nftsInNetValue) && isTokenNft(asset));
+  function isLeftOut(asset: string): boolean {
+    return isAssetHiddenFromBalances(asset) || isTokenNft(asset);
   }
 
   function chainContribution(chain: string, accounts: Balances[string]): SourceContribution {
@@ -74,7 +74,7 @@ export function useHoldingsContributions(): HoldingsInputs {
       chain,
       kind: SourceKind.BLOCKCHAIN,
       loading: isChainPricePending(accounts),
-      value: blockchainValue({ [chain]: accounts }, isEffectivelyIgnored),
+      value: blockchainValue({ [chain]: accounts }, isLeftOut),
     };
   }
 
@@ -85,7 +85,7 @@ export function useHoldingsContributions(): HoldingsInputs {
       ? []
       : [{ kind: SourceKind.BANK, loading: false, location: 'banks', value: get(bankTotal) } satisfies SourceContribution]),
     ...get(manualBalances)
-      .filter(({ asset }) => !isAssetHiddenFromBalances(asset))
+      .filter(({ asset }) => !isLeftOut(asset))
       .map(({ location, value }): SourceContribution => ({ kind: SourceKind.MANUAL, loading: false, location, value })),
   ]);
 

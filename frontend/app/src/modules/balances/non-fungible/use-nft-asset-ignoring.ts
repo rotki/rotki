@@ -6,6 +6,7 @@ import { type MaybeRefOrGetter, type Ref, ref, toValue } from 'vue';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { useIgnoredAssetOperations } from '@/modules/assets/use-ignored-asset-operations';
 import { useSelectedAssetIgnoring } from '@/modules/assets/use-selected-asset-actions';
+import { useNftTokenValues } from '@/modules/balances/nft/use-nft-token-values';
 
 interface UseNftAssetIgnoringReturn {
   modelSelected: Ref<string[]>;
@@ -21,6 +22,7 @@ export function useNftAssetIgnoring(
   const { ignoreAsset, unignoreAsset } = useIgnoredAssetOperations();
   const { ignoreSelected } = useSelectedAssetIgnoring();
   const { isAssetIgnored } = useAssetsStore();
+  const { refreshNftTokenValues } = useNftTokenValues();
 
   const modelSelected = ref<string[]>([]);
 
@@ -33,8 +35,10 @@ export function useNftAssetIgnoring(
   async function toggleIgnoreAsset(balance: NonFungibleBalance): Promise<void> {
     const { id } = balance;
     const response = isAssetIgnored(id) ? await unignoreAsset(id) : await ignoreAsset(id);
-    if (response.success)
+    if (response.success) {
       refreshCallback();
+      await refreshNftTokenValues();
+    }
   }
 
   async function massIgnore(ignored: boolean): Promise<void> {
@@ -42,6 +46,7 @@ export function useNftAssetIgnoring(
       set(modelSelected, []);
       if (toValue(ignoredAssetsHandling) !== 'none')
         await fetchData();
+      await refreshNftTokenValues();
     }
   }
 

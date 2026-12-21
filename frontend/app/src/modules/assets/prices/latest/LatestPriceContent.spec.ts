@@ -14,16 +14,18 @@ import RowActions from '@/modules/shell/components/RowActions.vue';
 
 interface Held {
   filter?: Ref<string | undefined>;
+  fromAsset: string;
   query: Record<string, string>;
 }
 
 const { held, spies } = vi.hoisted(() => {
-  const held: Held = { query: {} };
+  const held: Held = { fromAsset: 'ETH', query: {} };
   return {
     held,
     spies: {
       deletePrice: vi.fn<(item: { fromAsset: string }) => Promise<void>>(),
       refreshCurrentPrices: vi.fn<() => Promise<void>>(),
+      refreshNftTokenValues: vi.fn<() => Promise<void>>(),
       replace: vi.fn<() => Promise<void>>(),
     },
   };
@@ -48,12 +50,16 @@ vi.mock('@/modules/assets/prices/use-latest-price-manager', () => ({
     return {
       deletePrice: spies.deletePrice,
       emptyState: computed<TableEmptyState>(() => ({ description: 'data_table.no_data' })),
-      items: computed<ManualPriceWithUsd[]>(() => [PRICE]),
+      items: computed<ManualPriceWithUsd[]>(() => [{ ...PRICE, fromAsset: held.fromAsset }]),
       loading: ref<boolean>(false),
       refreshCurrentPrices: spies.refreshCurrentPrices,
       refreshing: ref<boolean>(false),
     };
   },
+}));
+
+vi.mock('@/modules/balances/nft/use-nft-token-values', () => ({
+  useNftTokenValues: (): object => ({ refreshNftTokenValues: spies.refreshNftTokenValues }),
 }));
 
 describe('latestPriceContent', () => {
@@ -86,9 +92,11 @@ describe('latestPriceContent', () => {
     vi.clearAllMocks();
     pinia = createCustomPinia();
     setActivePinia(pinia);
+    held.fromAsset = 'ETH';
     held.query = {};
     spies.deletePrice.mockResolvedValue(undefined);
     spies.refreshCurrentPrices.mockResolvedValue(undefined);
+    spies.refreshNftTokenValues.mockResolvedValue(undefined);
     spies.replace.mockResolvedValue(undefined);
   });
 
@@ -155,6 +163,22 @@ describe('latestPriceContent', () => {
     await nextTick();
 
     expect(spies.deletePrice).toHaveBeenCalledExactlyOnceWith(PRICE);
+  });
+
+  it.each([
+    { calls: 1, fromAsset: '_nft_0x524cAB2ec69124574082676e6F654a18df49A048_1' },
+    { calls: 1, fromAsset: 'eip155:1/erc721:0x524cAB2ec69124574082676e6F654a18df49A048/1' },
+    { calls: 1, fromAsset: 'eip155:1/erc1155:0x495f947276749Ce646f68AC8c248420045cb7b5e/1' },
+    { calls: 0, fromAsset: 'ETH' },
+  ])('should value the held NFTs again $calls times after deleting the price of $fromAsset', async ({ calls, fromAsset }) => {
+    held.fromAsset = fromAsset;
+    wrapper = createWrapper();
+    await flushPromises();
+
+    wrapper.findComponent(RowActions).vm.$emit('delete-click');
+    await flushPromises();
+
+    expect(spies.refreshNftTokenValues).toHaveBeenCalledTimes(calls);
   });
 
   it('should narrow the prices to the asset picked in the filter', async () => {

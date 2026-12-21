@@ -10,6 +10,7 @@ const { spies } = vi.hoisted(() => ({
     ignoreAsset: vi.fn(),
     unignoreAsset: vi.fn(),
     isAssetIgnored: vi.fn(),
+    refreshNftTokenValues: vi.fn(),
   },
 }));
 
@@ -21,6 +22,9 @@ vi.mock('@/modules/assets/use-ignored-asset-operations', () => ({
 }));
 vi.mock('@/modules/assets/use-assets-store', () => ({
   useAssetsStore: (): object => ({ isAssetIgnored: spies.isAssetIgnored }),
+}));
+vi.mock('@/modules/balances/nft/use-nft-token-values', () => ({
+  useNftTokenValues: (): object => ({ refreshNftTokenValues: spies.refreshNftTokenValues }),
 }));
 
 function balance(id: string): NonFungibleBalance {
@@ -59,12 +63,14 @@ describe('useNftAssetIgnoring', () => {
     await useNftAssetIgnoring(fetchData, 'show_only').toggleIgnoreAsset(balance('nft-2'));
     expect(spies.ignoreAsset).toHaveBeenCalledWith('nft-2');
     expect(fetchData).toHaveBeenCalledOnce();
+    expect(spies.refreshNftTokenValues).toHaveBeenCalledOnce();
   });
 
   it('should not refresh when the ignore fails', async () => {
     spies.ignoreAsset.mockResolvedValue({ message: 'boom', success: false });
     await useNftAssetIgnoring(fetchData, 'show_only').toggleIgnoreAsset(balance('nft-2'));
     expect(fetchData).not.toHaveBeenCalled();
+    expect(spies.refreshNftTokenValues).not.toHaveBeenCalled();
   });
 
   it('should mass-ignore the not-yet-ignored selection and clear it', async () => {
@@ -74,6 +80,7 @@ describe('useNftAssetIgnoring', () => {
     expect(spies.ignoreAsset).toHaveBeenCalledWith(['a', 'b']);
     expect(get(modelSelected)).toEqual([]);
     expect(fetchData).toHaveBeenCalledOnce();
+    expect(spies.refreshNftTokenValues).toHaveBeenCalledOnce();
   });
 
   it('should warn when there is nothing to mass-ignore', async () => {

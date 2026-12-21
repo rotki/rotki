@@ -51,7 +51,7 @@ interface UseNftDataReturn {
 export function useNftData(options: UseNftDataOptions = {}): UseNftDataReturn {
   const { dashboard = false } = options;
 
-  const { fetchNonFungibleBalances, refreshNonFungibleBalances } = useNftBalances();
+  const { fetchNonFungibleBalances, heldNftsKey, refreshNftTokenValues, refreshNonFungibleBalances } = useNftBalances();
   const { valuationExcludedNfts } = storeToRefs(useAssetsStore());
   const currencySymbol = useSetting('currencySymbol');
 
@@ -108,7 +108,13 @@ export function useNftData(options: UseNftDataOptions = {}): UseNftDataReturn {
 
   const cols = useNftColumns(dashboard);
 
-  watch(valuationExcludedNfts, fetchData);
+  watch(valuationExcludedNfts, async () => {
+    await fetchData();
+    await refreshNftTokenValues();
+  });
+
+  // The backend only lists held NFTs, so a balance query or token detection can change the list
+  watch(heldNftsKey, async () => fetchData());
 
   useRememberTableSorting<NonFungibleBalance>(TableId.NON_FUNGIBLE_BALANCES, sort, cols);
 

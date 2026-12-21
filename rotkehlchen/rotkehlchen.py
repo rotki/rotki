@@ -19,7 +19,7 @@ from rotkehlchen.api.websockets.typedefs import (
     UserMessageEntry,
     WSMessageType,
 )
-from rotkehlchen.assets.asset import Asset, AssetWithOracles, Nft
+from rotkehlchen.assets.asset import Asset, AssetWithOracles
 from rotkehlchen.balances.manual import (
     account_for_manually_tracked_asset_balances,
     get_manually_tracked_balances,
@@ -80,7 +80,6 @@ from rotkehlchen.data_import.manager import CSVDataImporter
 from rotkehlchen.data_migrations.manager import DataMigrationManager
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.filtering import NFTFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings, DBSettings, ModifiableDBSettings
 from rotkehlchen.db.updates import RotkiDataUpdater
@@ -123,8 +122,8 @@ from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
 from rotkehlchen.icons import IconManager
 from rotkehlchen.indexer_stats import IndexerStats
 from rotkehlchen.inquirer import Inquirer
-from rotkehlchen.locations.chains import EVM_CHAIN_ID_TO_LOCATION, location_of_chain_balances
-from rotkehlchen.locations.constants import LOCATION_COINBASE, LOCATION_EVM_CHAINS
+from rotkehlchen.locations.chains import location_of_chain_balances
+from rotkehlchen.locations.constants import LOCATION_COINBASE
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.oracles.structures import CurrentPriceOracle
 from rotkehlchen.premium.premium import (
@@ -155,7 +154,6 @@ from rotkehlchen.types import (
     SubstrateAddress,
     SupportedBlockchain,
     Timestamp,
-    TokenKind,
 )
 from rotkehlchen.usage_analytics import maybe_submit_usage_analytics
 from rotkehlchen.user_messages import (
@@ -1237,6 +1235,11 @@ class Rotkehlchen:
             )
             self.data.db.remove_single_blockchain_accounts(write_cursor, blockchain, accounts)
 
+        if blockchain == SupportedBlockchain.ETHEREUM:
+            # the NFTs of the accounts are gone too, and which token an excluded NFT excludes
+            # depends on the owners that are left
+            self.data.load_valuation_excluded_assets()
+
     def get_history_query_status(self) -> dict[str, str]:
         if not self.pnl_report_lock.locked():
             return {'processing_state': '', 'total_progress': '0'}
@@ -1388,8 +1391,6 @@ class Rotkehlchen:
         liabilities: dict[Asset, Balance]
         excluded_ids = Inquirer.valuation_excluded_ids
         liabilities_value_per_location: defaultdict[str, FVal] = defaultdict(FVal)
-        # (chain, account, token) -> balance, for the ERC1155 tokens in the chain balances
-        erc1155_balances: dict[tuple[SupportedBlockchain, str, Asset], Balance] = {}
         try:
             # copies below since if cache is used we end up modifying the balance sheet object
             blockchain_result = result_of(blockchain_task)
@@ -1414,14 +1415,6 @@ class Rotkehlchen:
                         liabilities_value_per_location[chain_location] += sum(
                             (balance.value for balance in asset_balances.values()), start=ZERO,
                         )
-
-            for chain, chain_accounts in blockchain_result.per_account.chains_with_tokens():
-                for account, sheet in chain_accounts.items():
-                    erc1155_balances.update({
-                        (chain, account, asset): sum(asset_balances.values(), start=Balance())
-                        for asset, asset_balances in sheet.assets.items()
-                        if '/erc1155:' in asset.identifier
-                    })
 
             liabilities = {}
             for asset, asset_balances in blockchain_result.totals.liabilities.items():
@@ -1451,56 +1444,6 @@ class Rotkehlchen:
                 liabilities_value_per_location[str(manual_liability.location)] += manual_liability.value.value  # noqa: E501
 
         liabilities = combine_dicts(liabilities, manual_liabilities_as_dict)
-        # retrieve nft balances if module is activated
-        nfts = self.chains_aggregator.get_module('nfts')
-        if nfts is not None:
-            try:
-                nft_balances = nfts.get_db_nft_balances(filter_query=NFTFilterQuery.make())['entries']  # noqa: E501
-            except RemoteError as e:
-                log.error(
-                    f'At balance snapshot NFT balances query failed due to {e!s}. Error '
-                    f'is ignored and balance snapshot will still be saved.',
-                )
-            else:
-                if len(nft_balances) != 0:
-                    for balance_entry in nft_balances:
-                        if balance_entry['price'] == ZERO:
-                            continue
-
-                        # It can happen that the asset was manually added
-                        # as a token and we don't want to ignore NFTs from the token query since
-                        # they might not be tracked by Opensea. In case of them being already
-                        # in the chain balances we update the price and continue
-                        nft = Nft(balance_entry['id'])
-                        blockchain_balances = balances.setdefault(
-                            str(EVM_CHAIN_ID_TO_LOCATION.get(nft.chain_id, LOCATION_EVM_CHAINS)),
-                            {},
-                        )
-                        if (  # we need the eip155 identifier instead of the _nft_ one.
-                            (nft_token_id := nft.to_token_identifier()) is not None and
-                            (nft_as_token := Asset(nft_token_id)) in blockchain_balances
-                        ):
-                            if nft_as_token.resolve_to_evm_token().token_kind == TokenKind.ERC721:
-                                blockchain_balances[nft_as_token].value = balance_entry['price']
-                                continue
-
-                            # An ERC1155 token can also be held by other accounts. The units of
-                            # the owner of this NFT are only there if they were queried before
-                            # the module had a price for it. The entry of the module replaces them.
-                            if (owner_balance := erc1155_balances.get((
-                                nft.chain_id.to_blockchain(),
-                                nft.identifier.rsplit('_', maxsplit=1)[-1],
-                                nft_as_token,
-                            ))) is not None:
-                                blockchain_balances[nft_as_token] -= owner_balance
-                                if blockchain_balances[nft_as_token].amount == ZERO:
-                                    del blockchain_balances[nft_as_token]
-
-                        blockchain_balances[nft] = Balance(
-                            amount=ONE,
-                            value=balance_entry['price'],
-                        )
-
         balances = account_for_manually_tracked_asset_balances(db=self.data.db, balances=balances)
         if excluded_ids:
             # Some sources supply cached or exchange-reported values. Keep the amounts for

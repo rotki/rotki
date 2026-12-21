@@ -51,6 +51,9 @@ ERC20_PROPERTIES: Final = ('decimals', 'symbol', 'name')
 ERC20_PROPERTIES_NUM: Final = len(ERC20_PROPERTIES)
 ERC721_PROPERTIES: Final = ('symbol', 'name')
 ERC1155_ABI: Final[ABI] = [{'inputs': [{'name': 'account', 'type': 'address'}, {'name': 'id', 'type': 'uint256'}], 'name': 'balanceOf', 'outputs': [{'name': '', 'type': 'uint256'}], 'stateMutability': 'view', 'type': 'function'}]  # noqa: E501
+# CryptoPunks predates ERC721, so it has no ownerOf
+CRYPTOPUNKS_ADDRESS: Final = string_to_evm_address('0xb47e3cd837dDF8e4c57F05d70Ab865de6e193BBB')
+CRYPTOPUNKS_ABI: Final[ABI] = [{'inputs': [{'name': '', 'type': 'uint256'}], 'name': 'punkIndexToAddress', 'outputs': [{'name': '', 'type': 'address'}], 'stateMutability': 'view', 'type': 'function'}]  # noqa: E501
 
 # uniswap like merkle distributor claimed signature
 MERKLE_CLAIM: Final = b'N\xc9\x0e\x96U\x19\xd9&\x81&tg\xf7u\xad\xa5\xbd!J\xa9,\r\xc9=\x90\xa5\xe8\x80\xce\x9e\xd0&'  # noqa: E501

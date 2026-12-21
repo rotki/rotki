@@ -19,7 +19,7 @@ from rotkehlchen.accounting.structures.balance import (
     ClaimEntry,
 )
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry
-from rotkehlchen.assets.asset import Asset, EvmToken
+from rotkehlchen.assets.asset import Asset, EvmToken, Nft
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetType
 from rotkehlchen.balances.manual import ManuallyTrackedBalance
@@ -2285,6 +2285,32 @@ class DBHandler:
         return set(result)
 
     @staticmethod
+    def get_tokens_of_nfts(cursor: DBCursor, nft_ids: Collection[str]) -> set[str]:
+        """Returns the tokens of the NFTs (identifiers of the NFT module) in the given ids. The
+        balances have the token, so what the user asked for the NFT has to apply to it too.
+
+        An ERC1155 token that the module also has for an owner whose NFT is not given is left
+        out, since the NFT of that owner was not meant.
+        """
+        def get_token(nft_id: str) -> str | None:
+            try:  # this runs at login, so an identifier without a valid address can't stop it
+                return Nft(nft_id).to_token_identifier()
+            except ValueError:
+                return None
+
+        tokens = {
+            token_id for nft_id in nft_ids
+            if nft_id.startswith(NFT_DIRECTIVE) and (token_id := get_token(nft_id)) is not None
+        }
+        if len(tokens) == 0:
+            return tokens
+
+        return tokens - {
+            token_id for (nft_id,) in cursor.execute('SELECT identifier FROM nfts').fetchall()
+            if nft_id not in nft_ids and (token_id := get_token(nft_id)) is not None
+        }
+
+    @staticmethod
     def get_valuation_excluded_asset_ids(cursor: DBCursor) -> set[str]:
         """Gets the ids of the assets the user excluded from current valuation"""
         return {row[0] for row in cursor.execute(
@@ -3930,13 +3956,19 @@ class DBHandler:
         with self.conn.read_ctx() as cursor:
             excluded_values: defaultdict[Timestamp, FVal] = defaultdict(FVal)
             if include_nfts:
+                # a snapshot has the token of an NFT and not the identifier that was ignored
+                nft_tokens = self.get_tokens_of_nfts(
+                    cursor=cursor,
+                    nft_ids=self.get_ignored_asset_ids(cursor, only_nfts=True),
+                )
                 query = (
                     'SELECT timestamp, category, SUM(usd_value) FROM timed_balances '
                     'WHERE timestamp >= ? AND currency IN '
-                    "(SELECT value FROM multisettings WHERE name='ignored_asset') "
+                    "(SELECT value FROM multisettings WHERE name='ignored_asset' "
+                    'UNION SELECT value FROM json_each(?)) '
                     'GROUP BY timestamp, category'
                 )
-                bindings: tuple[Timestamp | str, ...] = (from_ts,)
+                bindings: tuple[Timestamp | str, ...] = (from_ts, json.dumps(list(nft_tokens)))
             else:
                 # Keep ignored assets and NFTs in separate indexable scans. An ignored NFT is
                 # excluded from the second arm so it cannot be subtracted twice.

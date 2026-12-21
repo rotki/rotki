@@ -12755,7 +12755,7 @@ Show NFT Balances
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
 
-   Doing a GET on the NFTs balances endpoint will query all NFTs for all user tracked addresses and return those whose price can be detected.
+   Doing a GET on the NFTs balances endpoint will query all NFTs for all user tracked addresses and return those that were held on chain in the last balance query. With ``ignore_cache`` the NFTs that are new are also checked on chain. The price of each NFT is the one that the balances use for its token.
 
    **Example Request**:
 
@@ -12792,6 +12792,7 @@ Show NFT Balances
                 "entries": [
                   {
                     "id": "unique id",
+                    "amount": "1",
                     "name": "a name",
                     "collection_name": "A collection name",
                     "manually_input": true,
@@ -12802,6 +12803,7 @@ Show NFT Balances
                     "is_lp": false
                   }, {
                     "id": "unique id 2",
+                    "amount": "2",
                     "name": null,
                     "collection_name": "A collection name",
                     "manually_input": false,
@@ -12814,16 +12816,16 @@ Show NFT Balances
                 ],
                 "entries_found": 2,
                 "entries_total": 10,
-                "total_value": "2651.70"
+                "total_value": "2802.25"
             },
             "message": ""
         }
 
 
-   :resjson object entries: A list of nfts balances. ``name`` can also be null. ``collection_name`` can be null if nft does not have a collection.
+   :resjson object entries: A list of nfts balances. ``amount`` is the number of units held, which can only be more than one for an ERC1155 token, and the prices are for a single unit. ``name`` can also be null. ``collection_name`` can be null if nft does not have a collection.
    :resjson int entries_found: The number of entries found for the current filter. Ignores pagination.
    :resjson int entries_total: The number of total entries ignoring all filters.
-   :resjson int total_value: Total value (in user's preferred currency) of the nfts in the filter.
+   :resjson int total_value: Total value (in user's preferred currency) of the nfts in the filter, counting all units of each.
    :statuscode 200: NFT balances successfully queried
    :statuscode 400: Provided JSON is in some way malformed
    :statuscode 401: User is not logged in.

@@ -3,6 +3,7 @@ import { type BigNumber, Zero } from '@rotki/common';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef } from 'vue';
+import { isTokenNft } from '@/modules/assets/nft-utils';
 import { isListedAsset } from '@/modules/balances/aggregation/core/merge';
 import { useAggregationContext } from '@/modules/balances/aggregation/use-aggregation-context';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
@@ -17,7 +18,7 @@ import { type SourceContribution, SourceKind } from '@/modules/dashboard/holding
 import { mergeLocations } from '@/modules/dashboard/holdings/core/location-holdings';
 import { type HoldingsInputs, useHoldingsContributions } from '@/modules/dashboard/holdings/use-holdings-contributions';
 
-/** Chain and exchange contributions from the visible history buckets, one per chain or exchange location. */
+/** Chain and exchange contributions from the visible history buckets, one per chain or exchange location, without NFTs. */
 function useDerivedContributions(): ComputedRef<SourceContribution[]> {
   const context = useAggregationContext();
   const { visibleEntries: entries } = useHistoricalBalanceSource(context);
@@ -32,7 +33,7 @@ function useDerivedContributions(): ComputedRef<SourceContribution[]> {
     const byChain = new Map<string, BigNumber>();
     const byLocation = new Map<string, BigNumber>();
     for (const entry of get(entries)) {
-      if (!isListedAsset(entry.asset, context))
+      if (!isListedAsset(entry.asset, context) || isTokenNft(entry.asset))
         continue;
 
       const chain = matchChain(entry.location) ?? (entry.location === TRADE_LOCATION_BLOCKCHAIN ? TRADE_LOCATION_BLOCKCHAIN : undefined);

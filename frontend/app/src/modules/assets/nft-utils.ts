@@ -16,6 +16,21 @@ export function isEvmNft(identifier?: string): boolean {
   return identifier.startsWith('eip155:') && (identifier.includes('/erc721:') || identifier.includes('/erc1155:'));
 }
 
+const ETHEREUM_NFT = /^eip155:1\/(erc721|erc1155):([^/]+)\/(.+)$/;
+
+/**
+ * The identifier that the NFT module gives to an Ethereum NFT token that `owner` holds, as
+ * `_nft_<contract>_<id>`, followed by the owner for ERC1155. Undefined for any other asset.
+ */
+export function toNftModuleId(identifier: string, owner: string): string | undefined {
+  const match = ETHEREUM_NFT.exec(identifier);
+  if (!match)
+    return undefined;
+
+  const [, kind, contract, id] = match;
+  return kind === 'erc721' ? `_nft_${contract}_${id}` : `_nft_${contract}_${id}_${owner}`;
+}
+
 /** Whether an identifier belongs to an ERC721 or ERC1155 token or a Solana SPL NFT. */
 export function isTokenNft(identifier?: string): boolean {
   if (!identifier)

@@ -6,12 +6,14 @@ import { get, set } from '@vueuse/shared';
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { AssetAmountDisplay, AssetValueDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
+import { isEvmNft } from '@/modules/assets/nft-utils';
 import LatestPriceFormDialog from '@/modules/assets/prices/latest/LatestPriceFormDialog.vue';
 import { useLatestPrices } from '@/modules/assets/prices/use-latest-price-manager';
 import { usePriceRefresh } from '@/modules/assets/prices/use-price-refresh';
 import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import AssetViewComparison from '@/modules/balances/components/AssetViewComparison.vue';
+import { useNftTokenValues } from '@/modules/balances/nft/use-nft-token-values';
 import { useBalanceViewData } from '@/modules/balances/view/use-balance-view-data';
 import { useSetting } from '@/modules/settings/use-setting';
 import RowActions from '@/modules/shell/components/RowActions.vue';
@@ -29,6 +31,7 @@ const currencySymbol = useSetting('currencySymbol');
 const { deletePrice, refreshCurrentPrices, refreshing } = useLatestPrices();
 const { getAssetPriceInfo } = useBalanceViewData();
 const { useAssetPrice, useIsManualAssetPrice } = usePriceUtils();
+const { refreshNftTokenValues } = useNftTokenValues();
 const { getAssetField } = useAssetInfoRetrieval();
 const { refreshing: refreshingPrices, refreshPrice } = usePriceRefresh();
 
@@ -60,6 +63,8 @@ function setPriceForm() {
 
 async function deleteCustomPrice(): Promise<void> {
   await deletePrice({ fromAsset: identifier });
+  if (isEvmNft(identifier))
+    await refreshNftTokenValues();
 }
 </script>
 
