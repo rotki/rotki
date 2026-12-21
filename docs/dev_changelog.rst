@@ -15,6 +15,12 @@ Liquidity Pool Accounting
 * **Changed endpoint**: ``POST /api/(version)/tasks/trigger`` accepts ``liquidity_pool_profit_processing`` for all pools, a ``protocol`` or a ``chain_id`` and ``pool_address`` pair. Generated events carry ``extra_data.lp_profit`` and do not affect historical wallet balances.
 * **Uniswap**: LP processing separates V2 pairs and tracks changes to V3 and V4 position NFTs. For collections without an NFT burn, ``extra_data.lp_profit.exit_event_id`` references a withdrawal event. Cost basis recalculation refreshes uncustomized adjustments for affected exits.
 
+File exports
+------------
+
+* Asset ZIPs, accounting rules, history debug JSON and CSV exports now replace each file only after writing it successfully.
+* ``PUT /api/(version)/history/skipped_external_events`` now replaces a previous export with an empty file when there are no skipped events.
+
 Asset icons
 -----------
 

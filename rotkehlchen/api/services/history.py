@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import tempfile
 from collections import Counter, defaultdict
 from http import HTTPStatus
 from pathlib import Path
@@ -81,6 +80,7 @@ from rotkehlchen.types import (
     HistoryEventQueryType,
     Timestamp,
 )
+from rotkehlchen.utils.atomic_export import atomic_text_export, export_path
 from rotkehlchen.utils.misc import get_chunks, ts_ms_to_sec, ts_now
 
 if TYPE_CHECKING:
@@ -250,7 +250,7 @@ class HistoryService:
             },
         }
         if directory_path is not None:
-            with open(f'{directory_path}/pnl_debug.json', mode='w', encoding='utf-8') as f:
+            with atomic_text_export(directory_path / 'pnl_debug.json') as f:
                 json.dump(debug_info, f, indent=2)
             return OkResult(True)
         return OkResult(debug_info)
@@ -664,25 +664,20 @@ class HistoryService:
                 filter_query=filter_query,
                 use_localtime=settings.display_date_in_localtime,
             )
-            if directory_path is None:
-                file_path = Path(tempfile.mkdtemp()) / filename
+            if directory_path is not None:
+                directory_path.mkdir(parents=True, exist_ok=True)
+
+            with export_path(directory_path, filename) as file_path:
                 dict_to_csv_file(
                     path=file_path,
                     dictionary_list=serialized_history_events,
                     csv_delimiter=settings.csv_export_delimiter,
                     headers=headers.keys(),
                 )
+
+            if directory_path is None:
                 register_pending_download(file_path, session=download_session)
                 return OkResult({'file_path': str(file_path)})
-
-            directory_path.mkdir(parents=True, exist_ok=True)
-            file_path = directory_path / filename
-            dict_to_csv_file(
-                path=file_path,
-                dictionary_list=serialized_history_events,
-                csv_delimiter=settings.csv_export_delimiter,
-                headers=headers.keys(),
-            )
         except (CSVWriteError, PermissionError) as e:
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.LOCAL_DB)
 

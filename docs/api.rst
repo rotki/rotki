@@ -15768,8 +15768,8 @@ Dealing with skipped external events
 .. http:put:: /api/(version)/history/skipped_external_events
 .. http:patch:: /api/(version)/history/skipped_external_events
 
-   Doing a PUT on this endpoint with a filepath path as argument will export all skipped external events in a csv to that directory.
-   Doing a PATCH on this endpoint will download all skipped external events in a csv file.
+   PUT writes ``skipped_external_events.csv`` to the specified directory. PATCH downloads the CSV.
+   When there are no skipped events, the CSV is empty and PUT replaces any previous export.
 
    **Example Request**:
 

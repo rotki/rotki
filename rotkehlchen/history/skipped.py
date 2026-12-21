@@ -1,8 +1,6 @@
 import json
 import logging
-import tempfile
 from collections import defaultdict
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from rotkehlchen.accounting.export.csv import (
@@ -16,8 +14,11 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
+from rotkehlchen.utils.atomic_export import atomic_export, export_path
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from rotkehlchen.exchanges.kraken import Kraken
     from rotkehlchen.rotkehlchen import Rotkehlchen
 
@@ -57,20 +58,17 @@ def export_skipped_external_events(rotki: Rotkehlchen, directory: Path | None) -
         cursor.execute('SELECT location, data, extra_data FROM skipped_external_events')
         data = [{'location': LocationIdentifier(x), 'data': y, 'extra_data': z} for x, y, z in cursor]  # noqa: E501
 
-    if directory is None:
-        _, newfilename = tempfile.mkstemp()
-        newfilepath = Path(newfilename)
-    else:
-        filepath = directory / FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV
-        filepath.touch(exist_ok=True)
-        newfilepath = filepath
-
-    dict_to_csv_file(
-        path=newfilepath,
-        dictionary_list=data,
-        csv_delimiter=CachedSettings().get_settings().csv_export_delimiter,
-    )
-    return Path(newfilepath)
+    with export_path(directory, FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV) as filepath:
+        if not data:
+            with atomic_export(filepath):
+                pass
+        else:
+            dict_to_csv_file(
+                path=filepath,
+                dictionary_list=data,
+                csv_delimiter=CachedSettings().get_settings().csv_export_delimiter,
+            )
+    return filepath
 
 
 def reprocess_skipped_external_events(rotki: Rotkehlchen) -> tuple[int, int]:

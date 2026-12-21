@@ -1,6 +1,5 @@
 import json
 import logging
-import tempfile
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final
@@ -16,6 +15,7 @@ from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.schemas import ExportedAssetsSchema
 from rotkehlchen.types import EVM_NFT_KINDS
 from rotkehlchen.user_messages import LocalDbProblem
+from rotkehlchen.utils.atomic_export import atomic_export, export_path
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -116,10 +116,6 @@ def export_assets_from_file(
     May raise:
     - PermissionError if the temp file can't be created
     """
-    if dirpath is None:
-        dirpath = Path(tempfile.TemporaryDirectory().name)
-        dirpath.mkdir(parents=True, exist_ok=True)
-
     export_start = perf_counter()
     globaldb = GlobalDBHandler()
 
@@ -161,9 +157,12 @@ def export_assets_from_file(
     json_data = json.dumps(data)
     log.debug(f'JSON serialization took {perf_counter() - json_start:.3f}s')
 
-    zip_path = dirpath / 'assets.zip'
     zip_write_start = perf_counter()
-    with ZipFile(file=zip_path, mode='w', compression=ZIP_DEFLATED) as assets_zip:
+    with (
+        export_path(dirpath, 'assets.zip') as zip_path,
+        atomic_export(zip_path) as stream,
+        ZipFile(file=stream, mode='w', compression=ZIP_DEFLATED) as assets_zip,
+    ):
         assets_zip.writestr('assets.json', data=json_data)
     log.debug(f'ZIP write took {perf_counter() - zip_write_start:.3f}s')
     log.debug('Asset export completed with %s assets in %.3fs. Output: %s', len(serialized), perf_counter() - export_start, zip_path)  # noqa: E501

@@ -1,3 +1,4 @@
+import json
 import random
 import time
 from contextlib import ExitStack
@@ -526,7 +527,7 @@ def test_query_pnl_report_events_pagination_filtering(
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('have_decoders', [[True]])
-def test_history_debug_export(rotkehlchen_api_server: APIServer) -> None:
+def test_history_debug_export(rotkehlchen_api_server: APIServer, tmp_path: Path) -> None:
     """Check that the format of the data exported matches the expected type, and that the
     access token in the IPFS gateway's query is not exported."""
     tx_id = '10' + str(make_evm_tx_hash())  # add a random tx id to the ignore list to ensure that at least one kind of event is ignored and is not empty  # noqa: E501
@@ -558,6 +559,16 @@ def test_history_debug_export(rotkehlchen_api_server: APIServer) -> None:
     assert result['pnl_settings'] == {'from_timestamp': Timestamp(0), 'to_timestamp': now}
     assert result['ignored_events_ids'] == [tx_id]
     assert result['settings']['ipfs_gateway'] == 'https://my.node/ipfs'
+
+    path = tmp_path / 'pnl_debug.json'
+    path.write_text('previous', encoding='utf-8')
+    assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'historyprocessingdebugresource'),
+        json={'from_timestamp': 0, 'to_timestamp': now, 'directory_path': str(tmp_path)},
+    ))
+    exported = json.loads(path.read_text(encoding='utf-8'))
+    assert exported['settings']['ipfs_gateway'] == 'https://my.node/ipfs'
+    assert exported['ignored_events_ids'] == [tx_id]
 
 
 @pytest.mark.parametrize('mocked_price_queries', [prices])

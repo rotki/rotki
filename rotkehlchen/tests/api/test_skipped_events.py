@@ -36,6 +36,19 @@ if TYPE_CHECKING:
     from rotkehlchen.globaldb.handler import GlobalDBHandler
 
 
+def test_empty_skipped_export_replaces_stale_data(
+        rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
+) -> None:
+    path = tmp_path / FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV
+    path.write_bytes(b'previous')
+    assert_simple_ok_response(requests.put(
+        api_url_for(rotkehlchen_api_server, 'historyskippedexternaleventresource'),
+        json={'directory_path': str(tmp_path)},
+    ))
+    assert path.read_bytes() == b''
+
+
 @pytest.mark.parametrize('added_exchanges', [(LOCATION_KRAKEN,)])
 def test_reprocess_skipped_kraken_futures_event(
         rotkehlchen_api_server_with_exchanges: APIServer,

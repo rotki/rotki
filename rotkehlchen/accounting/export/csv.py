@@ -1,5 +1,4 @@
 import logging
-import os
 from csv import DictWriter
 from pathlib import Path
 from tempfile import mkdtemp
@@ -16,6 +15,7 @@ from rotkehlchen.types import (
     CostBasisMethod,
     Timestamp,
 )
+from rotkehlchen.utils.atomic_export import atomic_text_export
 from rotkehlchen.utils.mixins.customizable_date import CustomizableDateMixin
 from rotkehlchen.utils.version_check import get_current_version
 
@@ -66,7 +66,7 @@ def dict_to_csv_file(
         log.debug(f'Skipping writing empty CSV for {path}')
         return
 
-    with open(path, 'w', newline='', encoding='utf-8') as f:
+    with atomic_text_export(path, newline='') as f:
         w = DictWriter(f, fieldnames=dictionary_list[0].keys() if headers is None else headers, delimiter=csv_delimiter)  # noqa: E501
         w.writeheader()
         try:
@@ -74,8 +74,6 @@ def dict_to_csv_file(
                 w.writerow(dic)
         except ValueError as e:
             raise CSVWriteError(f'Failed to write {path} CSV due to {e!s}') from e
-
-    os.utime(path)
 
 
 class CSVExporter(CustomizableDateMixin):
