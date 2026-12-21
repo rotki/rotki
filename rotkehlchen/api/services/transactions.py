@@ -17,6 +17,7 @@ from rotkehlchen.chain.zksync_lite.constants import ZKL_IDENTIFIER
 from rotkehlchen.concurrency import exception_of, spawn, wait
 from rotkehlchen.db.bitcointx import DBBitcoinTx
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
+from rotkehlchen.db.constants import TX_DECODED
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
@@ -942,47 +943,58 @@ class TransactionsService:
                     if (blockchain := SupportedBlockchain.deserialize(row[0])) in CHAINS_WITH_TRANSACTION_DECODERS  # noqa: E501
                 ])
 
-        new_transactions: set[tuple[str, str]] = set()
-        new_history_events_count = 0
-        for query_chain in chains_to_query:
-            if query_chain == SupportedBlockchain.SOLANA:
-                new_transactions |= self._query_txs_for_range(
-                    from_timestamp=from_timestamp,
-                    to_timestamp=to_timestamp,
-                    address=address,
-                    blockchain=SupportedBlockchain.SOLANA,
-                    query_for_range_fn=lambda addr, start_ts, end_ts: (
-                        self.rotkehlchen.chains_aggregator.solana.transactions.query_transactions_in_range(
-                            address=addr,
-                            start_ts=start_ts,
-                            end_ts=end_ts,
-                            return_queried_hashes=True,
-                        ) or []
-                    ),
-                )
-            else:
-                new_transactions |= self._query_txs_for_range(
-                    from_timestamp=from_timestamp,
-                    to_timestamp=to_timestamp,
-                    address=address,
-                    blockchain=query_chain,
-                    query_for_range_fn=lambda addr, start_ts, end_ts, qc=query_chain: (
-                        self.rotkehlchen.chains_aggregator.get_evm_manager(
-                            chain_id=qc.to_chain_id(),
-                        ).transactions.refetch_transactions_for_address(
-                            address=addr,
-                            start_ts=start_ts,
-                            end_ts=end_ts,
-                            return_queried_hashes=True,
-                        ) or []
-                    ),
-                )
-                if query_chain == SupportedBlockchain.HYPERLIQUID:
-                    new_history_events_count += self._refetch_hyperliquid_core_history(
+        targeted = chain is not None and address is not None
+        try:
+            new_transactions: set[tuple[str, str]] = set()
+            new_history_events_count = 0
+            for query_chain in chains_to_query:
+                if query_chain == SupportedBlockchain.SOLANA:
+                    new_transactions |= self._query_txs_for_range(
                         from_timestamp=from_timestamp,
                         to_timestamp=to_timestamp,
                         address=address,
+                        blockchain=SupportedBlockchain.SOLANA,
+                        targeted=targeted,
+                        query_for_range_fn=lambda addr, start_ts, end_ts: (
+                            self.rotkehlchen.chains_aggregator.solana.transactions.query_transactions_in_range(
+                                address=addr,
+                                start_ts=start_ts,
+                                end_ts=end_ts,
+                                return_queried_hashes=True,
+                            ) or []
+                        ),
                     )
+                else:
+                    new_transactions |= self._query_txs_for_range(
+                        from_timestamp=from_timestamp,
+                        to_timestamp=to_timestamp,
+                        address=address,
+                        blockchain=query_chain,
+                        targeted=targeted,
+                        query_for_range_fn=lambda addr, start_ts, end_ts, qc=query_chain: (
+                            self.rotkehlchen.chains_aggregator.get_evm_manager(
+                                chain_id=qc.to_chain_id(),
+                            ).transactions.refetch_transactions_for_address(
+                                address=addr,
+                                start_ts=start_ts,
+                                end_ts=end_ts,
+                                return_queried_hashes=True,
+                            ) or []
+                        ),
+                    )
+                    if query_chain == SupportedBlockchain.HYPERLIQUID:
+                        new_history_events_count += self._refetch_hyperliquid_core_history(
+                            from_timestamp=from_timestamp,
+                            to_timestamp=to_timestamp,
+                            address=address,
+                            targeted=targeted,
+                        )
+        except RemoteError as e:
+            return FailResult(str(e), HTTPStatus.BAD_GATEWAY, e.cause)
+        except DeserializationError as e:
+            return FailResult(str(e), HTTPStatus.BAD_GATEWAY, FailureCause.BAD_DATA)
+        except (sqlcipher.OperationalError, sqlcipher.IntegrityError) as e:  # pylint: disable=no-member
+            return FailResult(str(e), HTTPStatus.INTERNAL_SERVER_ERROR, FailureCause.LOCAL_DB)
 
         formatted_new_transactions: defaultdict[str, list[str]] = defaultdict(list)
         for chain_key, tx_hash in new_transactions:
@@ -990,16 +1002,36 @@ class TransactionsService:
         new_transactions_count = sum(
             len(tx_hashes) for tx_hashes in formatted_new_transactions.values()
         )
-        return OkResult({
+        result: dict[str, Any] = {
             'new_transactions': formatted_new_transactions,
             'new_transactions_count': new_transactions_count,
             'new_history_events_count': new_history_events_count,
-        })
+        }
+        if (
+            new_transactions_count == 0 and chain is not None and
+            chain != SupportedBlockchain.SOLANA and address is not None
+        ):
+            # A new address mapping can invalidate an existing decode. A failed earlier
+            # attempt may also have saved the transaction without fetching its receipt.
+            with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+                if cursor.execute(
+                    'SELECT 1 FROM evm_transactions t '
+                    'JOIN evmtx_address_mappings m ON m.tx_id=t.identifier '
+                    'WHERE t.chain_id=? AND m.address=? AND t.timestamp BETWEEN ? AND ? '
+                    'AND NOT EXISTS (SELECT 1 FROM evm_tx_mappings d '
+                    'WHERE d.tx_id=t.identifier AND d.value=?) LIMIT 1',
+                    (chain.to_chain_id().serialize_for_db(), address, from_timestamp,
+                     to_timestamp, TX_DECODED),
+                ).fetchone() is not None:
+                    result['needs_decoding'] = True
+
+        return OkResult(result)
 
     def _refetch_hyperliquid_core_history(
             self,
             from_timestamp: Timestamp,
             to_timestamp: Timestamp,
+            targeted: bool,
             address: ChecksumEvmAddress | SolanaAddress | None,
     ) -> int:
         if not (addresses_to_query := self._get_addresses_to_query(
@@ -1023,6 +1055,8 @@ class TransactionsService:
                     end_ts=to_timestamp,
                 )
             except (sqlcipher.IntegrityError, RemoteError, DeserializationError) as e:  # pylint: disable=no-member
+                if targeted:
+                    raise
                 log.debug(
                     'Skipping Hyperliquid core history refetching for %s due to: %s',
                     addr,
@@ -1051,6 +1085,7 @@ class TransactionsService:
             self,
             from_timestamp: Timestamp,
             to_timestamp: Timestamp,
+            targeted: bool,
             address: ChecksumEvmAddress | SolanaAddress | None,
             blockchain: CHAINS_WITH_TRANSACTION_DECODERS_TYPE,
             query_for_range_fn: (
@@ -1070,6 +1105,8 @@ class TransactionsService:
             try:
                 new_hashes = query_for_range_fn(addr, from_timestamp, to_timestamp)  # type: ignore[arg-type]
             except (sqlcipher.OperationalError, RemoteError, DeserializationError) as e:  # pylint: disable=no-member
+                if targeted:
+                    raise
                 log.debug(
                     f'Skipping transaction refetching for {addr} on {blockchain.name.lower()} '
                     f'due to: {e!s}',

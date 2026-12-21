@@ -5,6 +5,8 @@ import { defineStore } from 'pinia';
 import { shallowRef } from 'vue';
 import { costBasisDivergenceTimestamp } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
 
+export type RepullState = 'repulling' | 'empty' | 'updated' | 'failed';
+
 /**
  * Divergence searches started from a data issue, keyed by {@link dataIssueDivergenceKey}.
  *
@@ -14,9 +16,19 @@ import { costBasisDivergenceTimestamp } from '@/modules/history/data-issues/use-
  * the same search rather than starting over.
  */
 export const useDataIssueDivergenceStore = defineStore('history/data-issue-divergence', () => {
+  const repulls = shallowRef<Map<string, RepullState>>(new Map());
   const results = shallowRef<Map<string, HistoricalBalanceDivergenceResponse>>(new Map());
   const errors = shallowRef<Map<string, string>>(new Map());
   const running = shallowRef<Set<string>>(new Set());
+
+  function setRepull(key: string, action?: RepullState): void {
+    const next = new Map(get(repulls));
+    if (action)
+      next.set(key, action);
+    else
+      next.delete(key);
+    set(repulls, next);
+  }
 
   function setResult(key: string, result: HistoricalBalanceDivergenceResponse | undefined): void {
     const next = new Map(get(results));
@@ -45,7 +57,7 @@ export const useDataIssueDivergenceStore = defineStore('history/data-issue-diver
     set(errors, next);
   }
 
-  return { errors, results, running, setError, setResult, setRunning };
+  return { errors, repulls, results, running, setError, setRepull, setResult, setRunning };
 });
 
 /**

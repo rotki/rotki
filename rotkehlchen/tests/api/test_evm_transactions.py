@@ -16,10 +16,12 @@ from rotkehlchen.constants import DAY_IN_SECONDS
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.constants.misc import ZERO
 from rotkehlchen.db.connections import DBConnections
-from rotkehlchen.db.constants import CHAIN_EVENT_FIELDS, TX_INTERNALS_QUERIED
+from rotkehlchen.db.constants import CHAIN_EVENT_FIELDS, TX_DECODED, TX_INTERNALS_QUERIED
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EVENTS_WITH_COUNTERPARTY_JOIN, EvmTransactionsFilterQuery
 from rotkehlchen.db.history_events import HISTORY_BASE_ENTRY_FIELDS
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -44,7 +46,11 @@ from rotkehlchen.tests.utils.ethereum import (
     TEST_ADDR2,
     setup_ethereum_transactions_test,
 )
-from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+)
 from rotkehlchen.types import (
     CHAINS_WITH_TRANSACTIONS,
     ApiKey,
@@ -686,3 +692,82 @@ def test_force_redecode_repairs_unresolved_l1_fee(
         assert cursor.execute(
             'SELECT l1_fee FROM optimism_transactions WHERE tx_id=?', (tx_id,),
         ).fetchone() == ('321',)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1, TEST_ADDR2]])
+def test_targeted_refetch(rotkehlchen_api_server: APIServer) -> None:
+    """Retrying an interrupted refetch must pick up unprocessed hashes, even without receipts."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    url = api_url_for(rotkehlchen_api_server, 'refetchtransactionsresource')
+    payload = {
+        'chain': SupportedBlockchain.ETHEREUM.serialize(),
+        'address': TEST_ADDR1,
+        'from_timestamp': 100,
+        'to_timestamp': 200,
+        'async_query': False,
+    }
+    with database.user_write() as cursor:
+        DBEvmTx(database).add_transactions(
+            write_cursor=cursor,
+            evm_transactions=[tx := make_ethereum_transaction(timestamp=Timestamp(200))],
+            relevant_address=TEST_ADDR1,
+        )
+
+    with patch(
+        'rotkehlchen.chain.evm.transactions.EvmTransactions.refetch_transactions_for_address',
+        return_value=[],
+    ):
+        result = assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert result['new_transactions_count'] == 0
+        assert result['needs_decoding'] is True
+        outside = assert_proper_sync_response_with_result(requests.post(
+            url, json={**payload, 'to_timestamp': 199},
+        ))
+        assert not outside.get('needs_decoding')
+        second_address = {**payload, 'address': TEST_ADDR2}
+        unrelated = assert_proper_sync_response_with_result(requests.post(
+            url, json=second_address,
+        ))
+        assert not unrelated.get('needs_decoding')
+
+        with database.user_write() as cursor:
+            cursor.execute(
+                'INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, ?)',
+                (tx.get_or_query_db_id(cursor), TX_DECODED),
+            )
+        decoded = assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert not decoded.get('needs_decoding')
+
+        # Rediscovering this hash for another account invalidates its previous decode.
+        with database.user_write() as cursor:
+            assert DBEvmTx(database).add_transactions(
+                write_cursor=cursor,
+                evm_transactions=[tx],
+                relevant_address=TEST_ADDR2,
+            ) == []
+        shared = assert_proper_sync_response_with_result(requests.post(url, json=second_address))
+        assert shared['new_transactions_count'] == 0
+        assert shared['needs_decoding'] is True
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1, TEST_ADDR2]])
+def test_refetch_indexer_failure(rotkehlchen_api_server: APIServer) -> None:
+    """A failed targeted query is an error. Bulk queries still retain successful addresses."""
+    url = api_url_for(rotkehlchen_api_server, 'refetchtransactionsresource')
+    payload = {
+        'chain': SupportedBlockchain.ETHEREUM.serialize(),
+        'from_timestamp': 100,
+        'to_timestamp': 200,
+        'async_query': False,
+    }
+    error = RemoteError('indexer timed out', cause=FailureCause.NETWORK)
+    with patch(
+        'rotkehlchen.chain.evm.transactions.EvmTransactions.refetch_transactions_for_address',
+        side_effect=[error, error, [tx_hash := make_evm_tx_hash()]],
+    ):
+        response = requests.post(url, json={**payload, 'address': TEST_ADDR1})
+        assert_error_response(response, 'indexer timed out', status_code=HTTPStatus.BAD_GATEWAY)
+        assert response.json()['cause'] == 'network'
+
+        bulk = assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert bulk['new_transactions'] == {payload['chain']: [str(tx_hash)]}

@@ -1,0 +1,134 @@
+import type { DataIssue } from '@/modules/history/data-issues/schemas';
+import type { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-history-transaction-decoding';
+import type { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
+import { createMock } from '@test/utils/create-mock';
+import { flushPromises, mount } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
+import { err, ok } from 'plainfp/result';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { TaskFailed } from '@/modules/core/tasks/task-result';
+import { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
+import { dataIssueDivergenceKey, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
+import DataIssueDivergenceRepull from './DataIssueDivergenceRepull.vue';
+
+const { decode, repull } = vi.hoisted(() => ({
+  decode: vi.fn<ReturnType<typeof useHistoryTransactionDecoding>['decodeTransactionsTask']>(),
+  repull: vi.fn<ReturnType<typeof useHistoryTransactions>['repullingTransactions']>(),
+}));
+
+vi.mock('@/modules/history/events/tx/use-history-transactions', () => ({
+  useHistoryTransactions: (): object => ({ repullingTransactions: repull }),
+}));
+vi.mock('@/modules/history/events/tx/use-history-transaction-decoding', () => ({
+  useHistoryTransactionDecoding: (): object => ({ decodeTransactionsTask: decode }),
+}));
+
+const address = '0x0000000000000000000000000000000000000001';
+const empty = { newHistoryEventsCount: 0, newTransactions: {}, newTransactionsCount: 0 };
+const submit = '[data-testid="divergence-repull"]';
+const adjust = '[data-testid="divergence-adjust-range"]';
+
+function mountRepull(start?: number, busy = false): ReturnType<typeof mount> {
+  const chain = start === undefined ? 'arbitrum_one' : 'optimism';
+  const issue = createMock<DataIssue>({ asset: 'ETH', kind: 'negative_balance', location: chain, locationLabel: address, tsEnd: 1800000000000 });
+  const event = { blockNumber: 42, difference: '1', eventIdentifier: 1, groupIdentifier: null, onchainBalance: '1', timestamp: 1700000000, trackedBalance: '0', txHash: null };
+  useDataIssueDivergenceStore().setResult(dataIssueDivergenceKey(issue), HistoricalBalanceDivergenceResponse.parse({
+    address,
+    asset: 'ETH',
+    firstDiverged: event,
+    lastMatching: start === undefined ? null : { ...event, timestamp: start },
+    location: chain,
+    probes: [],
+    status: start === undefined ? 'diverged_from_start' : 'diverged',
+    tolerance: '0',
+    totalEvents: 2,
+  }));
+  return mount(DataIssueDivergenceRepull, {
+    global: {
+      stubs: {
+        DateTimeRangePicker: { emits: ['update:start', 'update:end'], template: '<button data-testid="edit-start" @click="$emit(\'update:start\', 1699900000)" />' },
+        RuiAlert: { props: ['description'], template: '<div>{{ description }}</div>' },
+        RuiButton: { props: ['disabled', 'loading'], template: '<button :disabled="disabled"><slot /></button>' },
+      },
+    },
+    props: { busy, chain, chainName: chain, issue },
+  });
+}
+
+describe('divergence transaction re-pull', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.resetAllMocks();
+    repull.mockResolvedValue(empty);
+    decode.mockResolvedValue(ok(undefined));
+  });
+
+  it.each([
+    [undefined, 'arbitrum_one', 0],
+    [1699999954, 'optimism', 1699999954],
+    [1700000000, 'optimism', 1699999999],
+  ] as const)('should use the account and inclusive interval starting at %s', async (start, chain, fromTimestamp) => {
+    const wrapper = mountRepull(start);
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(repull).toHaveBeenCalledWith({ address, chain, fromTimestamp, toTimestamp: 1700000000 });
+    expect(decode).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.empty');
+  });
+
+  it('should apply an edited start and restore the suggested window on reset', async () => {
+    const wrapper = mountRepull(1699999954);
+    await wrapper.get(adjust).trigger('click');
+    await wrapper.get('[data-testid="edit-start"]').trigger('click');
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(repull).toHaveBeenLastCalledWith({ address, chain: 'optimism', fromTimestamp: 1699900000, toTimestamp: 1700000000 });
+    await wrapper.get(adjust).trigger('click');
+    await wrapper.get(submit).trigger('click');
+    expect(repull).toHaveBeenLastCalledWith({ address, chain: 'optimism', fromTimestamp: 1699999954, toTimestamp: 1700000000 });
+  });
+
+  it('should process pending transactions on the selected chain and invalidate the old comparison', async () => {
+    repull.mockResolvedValue({ ...empty, newTransactions: { optimism: ['0x123'] }, newTransactionsCount: 1 });
+    const wrapper = mountRepull(1699999954);
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(decode).toHaveBeenCalledWith('optimism');
+    expect(wrapper.find(submit).exists()).toBe(false);
+    expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.updated');
+  });
+
+  it('should retry decoding pending transactions even when the retry inserts no hashes', async () => {
+    repull.mockResolvedValueOnce({ ...empty, newTransactionsCount: 1 })
+      .mockResolvedValueOnce({ ...empty, needsDecoding: true });
+    decode.mockResolvedValueOnce(err(TaskFailed({ message: 'interrupted' })));
+    const wrapper = mountRepull(1699999954);
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.failed');
+    await wrapper.get(submit).trigger('click');
+    await flushPromises();
+    expect(decode).toHaveBeenNthCalledWith(2, 'optimism');
+    expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.updated');
+    expect(wrapper.find(submit).exists()).toBe(false);
+  });
+
+  it('should prevent overlapping submissions and keep a failed range available for retry', async () => {
+    let finish!: () => void;
+    repull.mockReturnValue(new Promise<undefined>((resolve) => {
+      finish = (): void => resolve(undefined);
+    }));
+    const wrapper = mountRepull();
+    await wrapper.get(submit).trigger('click');
+    expect(wrapper.get(submit).attributes('disabled')).toBeDefined();
+    expect(wrapper.get(adjust).attributes('disabled')).toBeDefined();
+    finish();
+    await flushPromises();
+    expect(wrapper.text()).toContain('data_issues.detail.divergence_repull.failed');
+    expect(wrapper.get(submit).attributes('disabled')).toBeUndefined();
+  });
+
+  it('should disable the re-pull during an issue action', () => {
+    expect(mountRepull(undefined, true).get(submit).attributes('disabled')).toBeDefined();
+  });
+});

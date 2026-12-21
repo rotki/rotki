@@ -28,11 +28,7 @@ import { useRefreshTransactions } from '@/modules/history/events/tx/use-refresh-
 import { useSetting } from '@/modules/settings/use-setting';
 import { useNativeTask } from '@/modules/task-center/use-native-task';
 
-export interface RepullingTransactionResult {
-  newHistoryEventsCount: number;
-  newTransactionsCount: number;
-  newTransactions: Record<string, string[]>;
-}
+export type RepullingTransactionResult = RepullingTransactionResponse;
 
 export const useHistoryTransactions = createSharedComposable(() => {
   const { t } = useI18n({ useScope: 'global' });

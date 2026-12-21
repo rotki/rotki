@@ -29,6 +29,11 @@ Asset icons
 * ``POST``, ``PUT`` and ``PATCH`` on ``/api/(version)/assets/icon/modify`` now require a logged-in user and return ``401`` otherwise.
 * ``POST`` and ``PUT`` on ``/api/(version)/assets/icon/modify`` now reject empty files with ``400`` and preserve the previous icon.
 
+Transaction refetch
+-------------------
+
+* **Changed Endpoint**: ``POST /api/(version)/blockchains/transactions/refetch`` reports indexer failures for a specific chain and address. The optional ``needs_decoding`` flag signals pending EVM transactions in that window even when no new hashes were inserted.
+
 Google Calendar
 ---------------
 
