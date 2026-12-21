@@ -20,8 +20,8 @@ describe('nft-media', () => {
     `https://somebody.example/ipfs/${CID}/1.png`,
   ])('should read %s only through the gateways of rotki', (url) => {
     expect(sources(url)).toEqual([
-      `https://gateway.pinata.cloud/ipfs/${CID}/1.png`,
       `https://ipfs.filebase.io/ipfs/${CID}/1.png`,
+      `https://gateway.pinata.cloud/ipfs/${CID}/1.png`,
       `https://ipfs.4everland.io/ipfs/${CID}/1.png`,
     ]);
   });

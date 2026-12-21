@@ -37,11 +37,11 @@ describe('useNftImage', () => {
 
   it('should move on to the next gateway when one fails, and stay on the last', async () => {
     const { onMediaError, renderedMedia } = scope.run(() => useNftImage(`ipfs://${CID}`))!;
-    expect(get(renderedMedia)).toBe(`https://gateway.pinata.cloud/ipfs/${CID}`);
+    expect(get(renderedMedia)).toBe(`https://ipfs.filebase.io/ipfs/${CID}`);
 
     onMediaError();
     await flushPromises();
-    expect(get(renderedMedia)).toBe(`https://ipfs.filebase.io/ipfs/${CID}`);
+    expect(get(renderedMedia)).toBe(`https://gateway.pinata.cloud/ipfs/${CID}`);
 
     onMediaError();
     onMediaError();

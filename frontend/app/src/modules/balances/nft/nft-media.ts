@@ -5,8 +5,8 @@ import { NftMediaPolicy } from '@/modules/settings/types/nft-media';
  * The public gateways of `DEFAULT_IPFS_GATEWAYS` in the backend, in the same order.
  */
 const DEFAULT_IPFS_GATEWAYS = [
-  'https://gateway.pinata.cloud/ipfs/',
   'https://ipfs.filebase.io/ipfs/',
+  'https://gateway.pinata.cloud/ipfs/',
   'https://ipfs.4everland.io/ipfs/',
 ];
 
