@@ -30,6 +30,17 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.parametrize('start_with_logged_in_user', [False])
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('method', ['POST', 'PUT', 'PATCH'])
+def test_icon_mutations_require_login(rotkehlchen_api_server: APIServer, method: str) -> None:
+    """Reject logged-out requests before parsing files or validating local paths."""
+    assert_error_response(
+        requests.request(method, api_url_for(rotkehlchen_api_server, 'asseticonsresource')),
+        contained_in_msg='No user is currently logged in',
+        status_code=HTTPStatus.UNAUTHORIZED,
+    )
+
+
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('file_upload', [True, False])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -69,7 +80,6 @@ def test_upload_custom_icon(
     assert filecmp.cmp(uploaded_icon, filepath)
 
 
-@pytest.mark.parametrize('start_with_logged_in_user', [False])
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('file_upload', [True, False])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
@@ -89,7 +99,7 @@ def test_upload_custom_icon_errors(rotkehlchen_api_server: APIServer, file_uploa
                         rotkehlchen_api_server,
                         'asseticonsresource',
                     ),
-                    json={'asset': urllib.parse.quote_plus(A_GNO.identifier)},
+                    data={'asset': urllib.parse.quote_plus(A_GNO.identifier)},
                     files={'file': infile},
                 )
         else:

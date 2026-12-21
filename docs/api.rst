@@ -6004,6 +6004,7 @@ Uploading custom asset icons
 
    :resjson string identifier: The identifier of the asset for which the icon was uploaded.
    :statuscode 200: Icon successfully uploaded
+   :statuscode 401: No user is logged in.
    :statuscode 500: Internal rotki error
 
 
@@ -6039,6 +6040,7 @@ Refreshing asset icons
 
    :statuscode 200: Icon successfully deleted and re-queried.
    :statuscode 400: Provided JSON is in some way malformed.
+   :statuscode 401: No user is logged in.
    :statuscode 404: Unable to refresh icon at the moment.
    :statuscode 500: Internal rotki error
 
