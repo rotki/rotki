@@ -727,7 +727,11 @@ class EvmTokens(ABC):  # noqa: B024
                         ),
                     )
                 except (NotFoundError, DeserializationError) as e:
-                    log.error(f'Failed to get erc721 token balances for {address} due to {e}. Skipping.')  # noqa: E501
+                    log.error(
+                        'Failed to get erc721 token balances for %s due to %s. Skipping.',
+                        address,
+                        e,
+                    )
 
             if len(candidates) == 0:
                 continue
