@@ -92,7 +92,11 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH2, A_KFEE
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
-from rotkehlchen.db.constants import LP_PROFIT_EXTRA_DATA_KEY, HistoryMappingState
+from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
+    LP_PROFIT_EXTRA_DATA_KEY,
+    HistoryMappingState,
+)
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
@@ -148,6 +152,11 @@ from rotkehlchen.tasks.historical_balances import (
     process_historical_balances,
     resolve_bucket_asset_ids,
     write_event_rows,
+)
+from rotkehlchen.tasks.liquidity_pool_profit import (
+    lp_profit_processing_due,
+    lp_profit_revision,
+    process_liquidity_pool_profits,
 )
 from rotkehlchen.types import (
     CHAINID_TO_SUPPORTED_BLOCKCHAIN,
@@ -3274,6 +3283,12 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         collections_changed = stored_collections_revision != collections_revision
         if unprocessed_from_ts is None and not collections_changed:
             return True  # nothing changed since the last pass
+        revision = lp_profit_revision(cursor)
+        refresh_profits = lp_profit_processing_due(cursor) and cursor.execute(
+            'SELECT 1 FROM history_events_mappings WHERE name=? AND value=? LIMIT 1',
+            (HISTORY_MAPPING_KEY_STATE,
+             HistoryMappingState.LP_PROFIT_ADJUSTMENT.serialize_for_db()),
+        ).fetchone() is not None
 
     if unprocessed_from_ts is None:
         # Global asset collections changed while nothing in the user DB was stale, and no
@@ -3286,7 +3301,23 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             )
         return True
 
+    if refresh_profits:
+        refreshed = process_liquidity_pool_profits(
+            database, PriceHistorian(), refresh_from_ts=unprocessed_from_ts,
+            msg_aggregator=msg_aggregator,
+        )
+        if refreshed.transient_failure_cause is not None:
+            _finalize_processing(database, None, _CostBasisInterruption(
+                at=unprocessed_from_ts, reason=refreshed.transient_failure_cause,
+            ))
+            return False
+        if refreshed.processed_revision is None:
+            return False
+        revision = refreshed.processed_revision
+
     with database.conn.read_ctx() as cursor:
+        if lp_profit_revision(cursor) != revision:
+            return False
         # Capture before reading settings, rules, checkpoints, or events so any concurrent change
         # during startup bumps the marker past this value and keeps the stale marker at completion.
         modification_ts_at_start = database.get_static_cache(

@@ -88,6 +88,7 @@ class LPProfitProcessingResult:
     gaps: list[LPProfitGap] = field(default_factory=list)
     unmatched_exposures: dict[int, dict[str, FVal]] = field(default_factory=dict)
     transient_failure_cause: FailureCause | None = None
+    processed_revision: str | None = None
 
 
 @dataclass(slots=True)
@@ -553,6 +554,7 @@ def _replace_adjustments(
         history: DBHistoryEvents,
         result: LPProfitProcessingResult,
         protocol: str | None,
+        exit_ids: set[int] | None,
 ) -> None:
     """Diff by exit and asset. Preserve unchanged IDs even when another exit changes."""
     existing = history.get_history_events_internal(
@@ -577,6 +579,8 @@ def _replace_adjustments(
         assert event.identifier is not None
         if not isinstance(exit_id := data.get('exit_event_id'), int):
             continue
+        if exit_ids is not None and exit_id not in exit_ids:
+            continue
         if HistoryMappingState.CUSTOMIZED in states[event.identifier]:
             protected[exit_id].append((event.asset.identifier, data.get('resolved_mode')))
         else:
@@ -590,6 +594,8 @@ def _replace_adjustments(
         assert event.extra_data is not None
         data = event.extra_data[LP_PROFIT_EXTRA_DATA_KEY]
         exit_id = data['exit_event_id']
+        if exit_ids is not None and exit_id not in exit_ids:
+            continue
         # A customized token leg supersedes that asset only. A different mode would
         # count the same exit again, so in that case preserve the override alone.
         if any(
@@ -667,6 +673,7 @@ def process_liquidity_pool_profits(
         chain_id: ChainID | None = None,
         pool_address: ChecksumEvmAddress | None = None,
         msg_aggregator: MessagesAggregator | None = None,
+        refresh_from_ts: int | None = None,
 ) -> LPProfitProcessingResult:
     """Replay all years for the requested scope. Never hold a DB lock during pricing."""
     if (chain_id is None) != (pool_address is None):
@@ -679,6 +686,26 @@ def process_liquidity_pool_profits(
     history = DBHistoryEvents(database)
     with database.conn.read_ctx() as cursor:
         revision, _ = _revision(cursor)
+        exit_ids = None
+        if refresh_from_ts is not None:
+            # Cost basis can refresh a manually generated adjustment but may not opt
+            # the user into generating rewards for other exits or protocols.
+            exit_ids = {row[0] for row in cursor.execute(
+                'SELECT json_extract(h.extra_data, ?) FROM history_events_mappings m '
+                'JOIN history_events h ON h.identifier=m.parent_identifier '
+                'WHERE m.name=? AND m.value=? AND h.timestamp>=? AND json_valid(h.extra_data) '
+                'AND NOT EXISTS (SELECT 1 FROM history_events_mappings c WHERE '
+                'c.parent_identifier=h.identifier AND c.name=m.name AND c.value=?)',
+                (
+                    f'$.{LP_PROFIT_EXTRA_DATA_KEY}.exit_event_id', HISTORY_MAPPING_KEY_STATE,
+                    HistoryMappingState.LP_PROFIT_ADJUSTMENT.serialize_for_db(), refresh_from_ts,
+                    HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                ),
+            ) if isinstance(row[0], int)}
+            if len(exit_ids) == 0:
+                result.processed_revision = revision
+                return result
+
         settings = database.get_settings(cursor)
         ignored_assets = database.get_ignored_asset_ids(cursor)
         pools: dict[tuple[int, ChecksumEvmAddress], ChecksumEvmAddress] = {}
@@ -710,6 +737,19 @@ def process_liquidity_pool_profits(
             events.extend(history.get_history_events_internal(cursor=cursor, filter_query=plain))
 
         operations = _operations(events, pools, ignored_assets, protocol, result)
+        if exit_ids is not None:
+            # Earlier exits and share transfers determine the remaining entry inventory.
+            # Only quote histories that feed one of the affected exits.
+            last_exit: dict[tuple[str, Asset], int] = {}
+            for operation in operations:
+                if operation.shares[0].identifier in exit_ids:
+                    key = (operation.shares[0].location, operation.shares[0].asset)
+                    last_exit[key] = max(last_exit.get(key, 0), operation.shares[0].timestamp)
+            operations = [
+                op for op in operations if op.shares[0].timestamp <= last_exit.get(
+                    (op.shares[0].location, op.shares[0].asset), -1,
+                )
+            ]
         transfers = _share_transfers(cursor, history, operations)
         accounts: set[tuple[str, str]] = set()
         if transfers:
@@ -772,15 +812,15 @@ def process_liquidity_pool_profits(
             result.gaps.append(LPProfitGap('', 'concurrent_invalidation', ''))
             result.generated_events.clear()
             return result
-        _replace_adjustments(cursor, history, result, protocol)
-        if protocol is None:
-            # Adjustments themselves advance the cost basis marker.
-            post_revision, _ = _revision(cursor)
-            if processed != post_revision:
-                cursor.execute(
-                    'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
-                    (_PROCESSED, post_revision),
-                )
+        _replace_adjustments(cursor, history, result, protocol, exit_ids)
+        # Adjustments themselves advance the cost basis marker.
+        post_revision, _ = _revision(cursor)
+        result.processed_revision = post_revision
+        if protocol is None and exit_ids is None and processed != post_revision:
+            cursor.execute(
+                'INSERT OR REPLACE INTO key_value_cache(name, value) VALUES (?, ?)',
+                (_PROCESSED, post_revision),
+            )
 
     if msg_aggregator is not None and (result.gaps or result.unmatched_exposures):
         details = ''.join(
