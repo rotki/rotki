@@ -10,8 +10,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.fixture
-def icon_manager(tmp_path: Path) -> IconManager:
+@pytest.fixture(name='icon_manager')
+def fixture_icon_manager(tmp_path: Path) -> IconManager:
     return IconManager(data_dir=tmp_path, coingecko=Mock(), task_supervisor=Mock())
 
 
