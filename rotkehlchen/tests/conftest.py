@@ -36,6 +36,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.coingecko import Coingecko
 from rotkehlchen.externalapis.cryptocompare import Cryptocompare
 from rotkehlchen.externalapis.defillama import Defillama
+from rotkehlchen.externalapis.ipfs import DEFAULT_IPFS_GATEWAYS
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.logging import TRACE, RotkehlchenLogsAdapter, add_logging_level, configure_logging
 from rotkehlchen.tests.fixtures.messages import MockRotkiNotifier
@@ -543,6 +544,10 @@ def vcr_fixture(vcr: VCR) -> VCR:
 
     def before_record_request(request: Any) -> Any:
         last_request_uri[0] = request.uri
+        for gateway in DEFAULT_IPFS_GATEWAYS[1:]:
+            if request.uri.startswith(gateway):
+                # they serve the same files, so a recording doesn't depend on which one goes first
+                request.uri = f'{DEFAULT_IPFS_GATEWAYS[0]}{request.uri.removeprefix(gateway)}'
         return request
 
     def before_record_response(response: dict[str, Any]) -> dict[str, Any] | None:
