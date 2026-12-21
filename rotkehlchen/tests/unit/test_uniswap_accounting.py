@@ -1,6 +1,7 @@
 """Uniswap position accounting with deterministic EUR prices."""
 import csv
 from dataclasses import replace
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -923,7 +924,7 @@ def test_nft_transfers_query_plan_uses_asset_index(database):
 
     with database.conn.read_ctx() as cursor:
         _nft_transfers(
-            _ExplainCursor(cursor),  # type: ignore[arg-type]
+            cast('Any', _ExplainCursor(cursor)),
             {f'eip155:1/erc721:{POOL}/123', f'eip155:1/erc721:{POOL}/456'},
         )
 

@@ -2161,7 +2161,7 @@ class DBHistoryEvents:
                         customized_state,
                     ),
                 ))
-            if not rows:
+            if len(rows) == 0:
                 return
 
             to_delete: list[int] = []
