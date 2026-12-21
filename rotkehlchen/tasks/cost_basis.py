@@ -29,6 +29,7 @@ from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     allocate_proportional_total,
     group_liquidity_pool_operations,
     is_generated_lp_profit_event,
+    order_pool_cost_basis_events,
 )
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_POOL_DEPLETED,
@@ -72,6 +73,7 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
+    UserMessageEntry,
     WSMessageType,
 )
 from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
@@ -154,6 +156,7 @@ from rotkehlchen.types import (
     Timestamp,
     TimestampMS,
 )
+from rotkehlchen.user_messages import LocalDbProblem
 from rotkehlchen.utils.misc import ts_ms_to_sec, ts_now, ts_sec_to_ms
 from rotkehlchen.utils.mixins.lockable import skip_if_running
 
@@ -3662,6 +3665,18 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                 (isinstance(expected_op_id, str) and exit_op.operation_id != expected_op_id)
             ):
                 cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
+
+    if cost_basis_pass.pool_operations:
+        with database.conn.read_ctx() as cursor:
+            ambiguous = order_pool_cost_basis_events(
+                cursor, events, cost_basis_pass.pool_operations.values(),
+            )
+        if ambiguous:
+            msg_aggregator.add_warning(
+                'Could not verify the transaction order for simultaneous liquidity pool events. '
+                'Check the cost basis for transactions ' + ', '.join(sorted(ambiguous)),
+                classification=LocalDbProblem(entry=UserMessageEntry.HISTORY_EVENT),
+            )
 
     cost_basis_pass.matched_transfers.index_events(events)
 

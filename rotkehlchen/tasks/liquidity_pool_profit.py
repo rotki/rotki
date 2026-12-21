@@ -5,7 +5,10 @@ from typing import TYPE_CHECKING, Final
 
 from eth_utils import to_checksum_address
 
-from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
+from rotkehlchen.accounting.cost_basis.liquidity_pools import (
+    group_liquidity_pool_operations,
+    lp_transaction_order,
+)
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
@@ -256,9 +259,52 @@ def _operations(
     return operations
 
 
-def _replay_order(item: _Operation | EvmEvent) -> tuple[int, str, int]:
-    event = item if isinstance(item, EvmEvent) else item.shares[0]
-    return event.timestamp, event.group_identifier, event.sequence_index
+type _Movement = _Operation | EvmEvent
+
+
+def _share_event(item: _Movement) -> EvmEvent:
+    return item if isinstance(item, EvmEvent) else item.shares[0]
+
+
+def _replay_order(
+        cursor: DBCursor,
+        timeline: list[_Movement],
+) -> set[int]:
+    """Resolve ties only within a chain and share token, keeping transaction legs together."""
+    batches: defaultdict[tuple, list[_Movement]] = defaultdict(list)
+    for item in timeline:
+        event = _share_event(item)
+        batches[event.timestamp, event.location, event.asset.identifier].append(item)
+
+    ambiguous: set[int] = set()
+    timeline.clear()
+    for key in sorted(batches):
+        batch = batches[key]
+        if len(batch) == 1:
+            timeline.extend(batch)
+            continue
+
+        order = lp_transaction_order(cursor, [_share_event(item) for item in batch])
+        if order is None:
+            # Distinct protocols and owners have independent positions unless a transfer
+            # moves inventory between them. Never invent an order for competing debits.
+            positions: defaultdict[tuple, list[_Movement]] = defaultdict(list)
+            for item in batch:
+                if isinstance(item, EvmEvent):
+                    positions = defaultdict(list, {(): batch})
+                    break
+                positions[item.shares[0].location_label, item.protocol, item.pool_id].append(item)
+            for movements in positions.values():
+                if len({_share_event(item).group_identifier for item in movements}) > 1:
+                    ambiguous.update(map(id, movements))
+            batch.sort(key=lambda item: _share_event(item).sequence_index)
+        else:
+            batch.sort(key=lambda item: (
+                order[_share_event(item).group_identifier], _share_event(item).sequence_index,
+            ))
+        timeline.extend(batch)
+
+    return ambiguous
 
 
 def _share_transfers(
@@ -273,10 +319,12 @@ def _share_transfers(
         cursor=cursor,
         filter_query=EvmEventFilterQuery.make(
             assets=tuple({op.shares[0].asset for op in operations}),
-            event_types=[
-                HistoryEventType.SPEND, HistoryEventType.RECEIVE, HistoryEventType.TRANSFER,
+            type_and_subtype_combinations=[
+                (HistoryEventType.SPEND, HistoryEventSubType.NONE),
+                (HistoryEventType.TRANSFER, HistoryEventSubType.NONE),
+                (HistoryEventType.TRADE, HistoryEventSubType.SPEND),
+                (HistoryEventType.MULTI_TRADE, HistoryEventSubType.SPEND),
             ],
-            event_subtypes=[HistoryEventSubType.NONE],
             exclude_ignored_actions=True,
         ),
     )
@@ -303,9 +351,9 @@ def _transfer_shares(
 ) -> None:
     # The outgoing leg carries the entry history. A matching receive must not add it again,
     # and a standalone receive has no known entry to attribute to a later exit.
-    if (
-        event.event_type == HistoryEventType.RECEIVE or event.amount <= ZERO or
-        (event.address is not None and event.address == event.location_label)
+    is_trade = event.event_type in (HistoryEventType.TRADE, HistoryEventType.MULTI_TRADE)
+    if event.amount <= ZERO or (
+        not is_trade and event.address is not None and event.address == event.location_label
     ):
         return
 
@@ -314,7 +362,7 @@ def _transfer_shares(
     if not sender or (total := sum((p.total_shares for p in sender.values()), ZERO)) == ZERO:
         return
 
-    internal = event.address is not None and (
+    internal = not is_trade and event.address is not None and (
         event.event_type == HistoryEventType.TRANSFER or
         (location_to_chain(event.location).value, event.address) in accounts
     )
@@ -667,12 +715,22 @@ def process_liquidity_pool_profits(
         if transfers:
             accounts = set(cursor.execute('SELECT blockchain, account FROM blockchain_accounts'))
 
+        timeline: list[_Movement] = [*operations, *transfers]
+        ambiguous = _replay_order(cursor, timeline)
+
     rebasing = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
     positions: _Positions = defaultdict(lambda: defaultdict(_Position))
-    timeline: list[_Operation | EvmEvent] = [*operations, *transfers]
-    timeline.sort(key=_replay_order)
     for op in timeline:
         checkpoint()
+        if id(op) in ambiguous:
+            share = _share_event(op)
+            # A skipped burn or transfer must not leave the old shares available again.
+            positions.pop((share.location, share.location_label, share.asset.identifier), None)
+            result.gaps.append(LPProfitGap(
+                share.group_identifier, 'ambiguous_transaction_order',
+                'transfer' if isinstance(op, EvmEvent) else op.operation_id,
+            ))
+            continue
         if isinstance(op, EvmEvent):
             _transfer_shares(op, positions, accounts)
             continue

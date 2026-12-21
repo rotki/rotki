@@ -3,6 +3,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal, getcontext
+from operator import itemgetter
 from typing import TYPE_CHECKING, Final, Literal
 
 from rotkehlchen.chain.decoding.constants import CPT_GAS
@@ -32,8 +33,9 @@ from rotkehlchen.history.events.structures.types import (
 from rotkehlchen.locations.chains import location_to_chain_id
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence, Set as AbstractSet
+    from collections.abc import Iterable, Sequence, Set as AbstractSet
 
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.locations.types import LocationIdentifier
     from rotkehlchen.types import ChecksumEvmAddress
@@ -84,6 +86,88 @@ class LiquidityPoolOperation:
     @property
     def legs(self) -> tuple[HistoryBaseEntry, ...]:
         return self.out_events + self.in_events + self.fee_events
+
+
+def lp_transaction_order(
+        cursor: DBCursor,
+        events: Sequence[EvmEvent],
+) -> dict[str, int] | None:
+    """Rank tied transactions on one chain. A hash or DB insertion ID has no time meaning.
+
+    Receipt log indexes are block-wide. Without logs, nonces are comparable only
+    for transactions sent by the same account.
+    """
+    groups = {event.tx_ref: event.group_identifier for event in events}
+    if len(groups) != len({event.group_identifier for event in events}):
+        return None
+    if len(groups) < 2:
+        return dict.fromkeys(groups.values(), 0)
+
+    blocks: defaultdict[int, list[tuple[str, int | None, str, int]]] = defaultdict(list)
+    for tx_hash, block, first_log, sender, nonce in cursor.execute(
+        'SELECT tx_hash, block_number, (SELECT MIN(log_index) FROM evmtx_receipt_logs '
+        'WHERE tx_id=tx.identifier), from_address, nonce FROM evm_transactions AS tx '
+        f'WHERE chain_id=? AND tx_hash IN ({",".join("?" * len(groups))})',
+        (location_to_chain_id(events[0].location), *groups),
+    ):
+        blocks[block].append((groups[tx_hash], first_log, sender, nonce))
+
+    order: dict[str, int] = {}
+    for block in sorted(blocks):
+        rows = blocks[block]
+        logs = {row[1] for row in rows}
+        if len(rows) == 1 or (None not in logs and len(logs) == len(rows)):
+            rows.sort(key=lambda row: row[1] or 0)
+        elif len({row[2] for row in rows}) == 1 and len({row[3] for row in rows}) == len(rows):
+            rows.sort(key=itemgetter(3))
+        else:
+            return None
+        for group, _, _, _ in rows:
+            order[group] = len(order)
+
+    return order if len(order) == len(groups) else None
+
+
+def order_pool_cost_basis_events(
+        cursor: DBCursor,
+        events: list[HistoryBaseEntry],
+        operations: Iterable[LiquidityPoolOperation],
+) -> set[str]:
+    """Move whole transaction groups, preserving the sequence of legs inside each one."""
+    assets: defaultdict[tuple, set[str]] = defaultdict(set)
+    for op in operations:
+        for leg in op.legs:
+            if isinstance(leg, EvmEvent):
+                assets[leg.timestamp, leg.location].add(leg.asset.identifier)
+
+    if len(assets) == 0:
+        return set()
+
+    batches: defaultdict[tuple, dict[str, EvmEvent]] = defaultdict(dict)
+    for event in events:
+        if (
+            isinstance(event, EvmEvent) and
+            event.asset.identifier in assets.get(key := (event.timestamp, event.location), ())
+        ):
+            batches[key][event.group_identifier] = event
+
+    ambiguous: set[str] = set()
+    ranks: dict[str, str] = {}
+    for batch in batches.values():
+        if len(batch) < 2:
+            continue
+        if (order := lp_transaction_order(cursor, list(batch.values()))) is None:
+            ambiguous.update(batch)
+            continue
+        # Reuse the tied groups' existing sort positions so unrelated events stay in place.
+        ranks.update(zip(order, sorted(order), strict=True))
+
+    if ranks:
+        events.sort(key=lambda ev: (
+            ev.timestamp, ranks.get(ev.group_identifier, ev.group_identifier),
+        ))
+
+    return ambiguous
 
 
 def allocate_proportional_total(

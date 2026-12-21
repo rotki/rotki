@@ -1076,3 +1076,99 @@ def test_user_pool_with_separate_share_contract(
     assert event.amount == FVal(10)
     assert event.extra_data is not None
     assert event.extra_data['lp_profit']['protocol'] == f'user_pool:100:{POOL}'
+
+
+@pytest.mark.parametrize('multi', [False, True])
+@pytest.mark.parametrize('sold', [4, 10])
+def test_sold_and_repurchased_shares(
+        database: DBHandler, historian: Mock, multi: bool, sold: int,
+) -> None:
+    """Buying shares back does not restore the entry history of a previous deposit."""
+    from rotkehlchen.history.events.structures.evm_swap import EvmSwapEvent
+
+    _method(database, 'token')
+    _store(database, [
+        *_round_trip(),
+        *[EvmSwapEvent(
+            tx_ref=make_evm_tx_hash(), sequence_index=0, timestamp=TimestampMS(JANUARY + index),
+            location=LOCATION_GNOSIS, location_label=TEST_ADDR1, address=TEST_ADDR2,
+            asset=A_WETH, amount=FVal(sold),
+            event_type=HistoryEventType.MULTI_TRADE if multi else HistoryEventType.TRADE,
+            event_subtype=HistoryEventSubType.RECEIVE if index else HistoryEventSubType.SPEND,
+        ) for index in (0, 1)],
+    ])
+    result = process_liquidity_pool_profits(database, historian)
+    assert [(gap.reason, gap.unmatched_shares) for gap in result.gaps] == [
+        ('unmatched_shares', FVal(sold)),
+    ]
+    assert [(event.asset, event.amount) for event in _generated(database)] == (
+        [] if sold == 10 else [(A_DAI, FVal(6))]
+    )
+
+
+@pytest.mark.parametrize('reverse_hashes', [False, True])
+@pytest.mark.parametrize('ordering', ['blocks', 'logs', 'nonce', 'unknown'])
+def test_same_block_lp_order(
+        database: DBHandler, historian: Mock, reverse_hashes: bool, ordering: str,
+) -> None:
+    """The burn consumes the minted lot even when its hash sorts first."""
+    from dataclasses import replace
+
+    from rotkehlchen.db.evmtx import DBEvmTx
+    from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
+    from rotkehlchen.tests.utils.factories import make_ethereum_transaction
+
+    _method(database, 'token')
+    low, high = '0x' + '11' * 32, '0x' + 'ff' * 32
+    join_tx, exit_tx = (high, low) if reverse_hashes else (low, high)
+    join = _operation(JANUARY, [(A_DAI, '100')], '10', tx=join_tx)
+    exit_legs = _operation(JANUARY, [(A_DAI, '110')], '10', tx=exit_tx, exit_pool=True)
+    seed = _share_transfer(HistoryEventType.RECEIVE, '100')
+    seed.asset = A_DAI
+    _store(database, [seed, *exit_legs, *join])
+    if ordering != 'unknown':
+        evmtx = DBEvmTx(database)
+        with database.user_write() as cursor:
+            for index, event in enumerate((join[0], exit_legs[0])):
+                tx = replace(
+                    make_ethereum_transaction(event.tx_ref, Timestamp(JANUARY // 1000)),
+                    chain_id=ChainID.GNOSIS,
+                    block_number=123 + (index if ordering == 'blocks' else 0),
+                    from_address=TEST_ADDR1 if ordering == 'nonce' or index == 0 else TEST_ADDR2,
+                    nonce=index if ordering == 'nonce' else 0,
+                )
+                evmtx.add_transactions(cursor, [tx], relevant_address=TEST_ADDR1)
+                if ordering == 'logs':
+                    evmtx.add_or_ignore_receipt_data(cursor, ChainID.GNOSIS, {
+                        'transactionHash': str(tx.tx_hash), 'contractAddress': None,
+                        'logs': [{
+                            'logIndex': index * 5, 'data': '0x', 'topics': [], 'address': POOL,
+                        }],
+                    })
+
+    result = process_liquidity_pool_profits(database, historian)
+    if ordering == 'unknown':
+        assert {gap.reason for gap in result.gaps} == {'ambiguous_transaction_order'}
+        assert _generated(database) == []
+        with patch.object(database.msg_aggregator, 'add_warning') as warn:
+            run_cost_basis(database, price_map={(A_DAI, Timestamp(seed.timestamp // 1000)): 1})
+        assert 'Could not verify the transaction order' in warn.call_args.args[0]
+        assert join_tx in warn.call_args.args[0] and exit_tx in warn.call_args.args[0]
+        return
+
+    assert not result.gaps
+    assert [(event.asset, event.amount) for event in _generated(database)] == [(A_DAI, FVal(10))]
+    for etype, subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database=database, event_type=etype, event_subtype=subtype, counterparty=CPT_CURVE,
+            taxable=False, accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+        )
+    run_cost_basis(database, price_map={(A_DAI, Timestamp(seed.timestamp // 1000)): 1})
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            "SELECT basis_removed FROM event_cost_basis WHERE asset=? AND direction='spend'",
+            (A_WETH.identifier,),
+        ).fetchone() == ('100',)
