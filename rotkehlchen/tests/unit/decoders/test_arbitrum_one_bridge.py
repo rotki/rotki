@@ -1,16 +1,20 @@
+from unittest.mock import patch
+
 import pytest
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.arbitrum_one.constants import CPT_ARBITRUM_ONE
 from rotkehlchen.chain.arbitrum_one.modules.arbitrum_one_bridge.decoder import BRIDGE_ADDRESS
+from rotkehlchen.chain.arbitrum_one.types import ArbitrumOneTransaction
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.modules.arbitrum_one_bridge.decoder import (
     BRIDGE_ADDRESS_MAINNET,
     L1_GATEWAY_ROUTER,
 )
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
-from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.chain.evm.types import NodeName, WeightedNode, string_to_evm_address
 from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.misc import ONE
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -19,7 +23,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
 )
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.types import TimestampMS, deserialize_evm_tx_hash
+from rotkehlchen.types import SupportedBlockchain, TimestampMS, deserialize_evm_tx_hash
 
 
 @pytest.mark.vcr
@@ -457,3 +461,118 @@ def test_receive_erc20_on_ethereum_old_bridge(ethereum_inquirer, ethereum_accoun
             }},
         ),
     ]
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('arbitrum_one_manager_connect_at_start', [(
+    WeightedNode(
+        node_info=NodeName(
+            name='arbitrum-archive',
+            endpoint='https://arbitrum-one.public.blastapi.io',
+            owned=False,
+            blockchain=SupportedBlockchain.ARBITRUM_ONE,
+        ),
+        active=True,
+        weight=ONE,
+    ),
+)])
+@pytest.mark.parametrize('arbitrum_one_accounts', [['0xF5d90Ac6747CB3352F05BF61f48b991ACeaE28eB']])
+def test_classic_eth_deposit(arbitrum_one_inquirer, arbitrum_one_accounts):
+    """The Classic Inbox funded this ticket on L1. Only the submission price was charged on L2."""
+    events, decoder = get_decoded_events_of_transaction(
+        evm_inquirer=arbitrum_one_inquirer,
+        tx_hash=(tx_hash := deserialize_evm_tx_hash('0x2e4ee96200498759d7d6d08c6133720ca1d9931d81b850be4a98ce4a6271402b')),  # noqa: E501
+    )
+    user = arbitrum_one_accounts[0]
+    assert events == [
+        EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=0,
+            timestamp=TimestampMS(1630491924000),
+            location=LOCATION_ARBITRUM_ONE,
+            event_type=HistoryEventType.WITHDRAWAL,
+            event_subtype=HistoryEventSubType.BRIDGE,
+            asset=A_ETH,
+            amount=FVal('0.02'),
+            location_label=user,
+            notes='Bridge 0.02 ETH from Ethereum to Arbitrum One via Arbitrum One bridge',
+            counterparty=CPT_ARBITRUM_ONE,
+            address=string_to_evm_address('0x000000000000000000000000000000000000006E'),
+            extra_data={'bridge': {
+                'from_chain': 1,
+                'to_chain': 42161,
+                'from_address': user,
+                'to_address': user,
+            }},
+        ), EvmEvent(
+            tx_ref=tx_hash,
+            sequence_index=1,
+            timestamp=TimestampMS(1630491924000),
+            location=LOCATION_ARBITRUM_ONE,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.FEE,
+            asset=A_ETH,
+            amount=FVal('0.000000114987493188'),
+            location_label=user,
+            counterparty=CPT_GAS,
+        ),
+    ]
+
+    with arbitrum_one_inquirer.database.conn.read_ctx() as cursor:
+        transaction, receipt = decoder.transactions.get_or_create_transaction(
+            cursor=cursor,
+            tx_hash=tx_hash,
+            relevant_address=user,
+        )
+
+    with (
+        patch.object(arbitrum_one_inquirer, 'get_archive_call_order', return_value=[]),
+        patch.object(decoder.msg_aggregator, 'add_warning') as warning,
+    ):
+        assert decoder.decode_transaction_without_persistence(
+            transaction=transaction,
+            tx_receipt=receipt,
+            reload=False,
+        ) == events[:1]
+        assert 'Could not query the submission fee' in warning.call_args.args[0]
+
+    # A retryable with nonzero call value funds the destination on redemption.
+    data = transaction.input_data
+    transaction = ArbitrumOneTransaction(**{
+        **vars(transaction),
+        'input_data': data[:36] + (1).to_bytes(32) + data[68:],
+    })
+    unrelated = decoder.decode_transaction_without_persistence(
+        transaction=transaction,
+        tx_receipt=receipt,
+        reload=False,
+    )
+    assert [(event.event_type, event.event_subtype) for event in unrelated] == [
+        (HistoryEventType.SPEND, HistoryEventSubType.FEE),
+        (HistoryEventType.SPEND, HistoryEventSubType.NONE),
+    ]
+
+
+@pytest.mark.vcr
+@pytest.mark.parametrize('ethereum_accounts', [['0xF5d90Ac6747CB3352F05BF61f48b991ACeaE28eB']])
+def test_classic_inbox_deposit(ethereum_inquirer, ethereum_accounts):
+    """The Classic Inbox encoded a retryable payload instead of a packed ETH transfer."""
+    events, _ = get_decoded_events_of_transaction(
+        evm_inquirer=ethereum_inquirer,
+        tx_hash=deserialize_evm_tx_hash('0x7de8852b148ae1a20e0c5bbc5ac1d855dc431b835e6bdfbe143a5d988e478174'),
+    )
+    gas, deposit = events
+    assert gas.counterparty == CPT_GAS
+    assert deposit.event_type == HistoryEventType.DEPOSIT
+    assert deposit.event_subtype == HistoryEventSubType.BRIDGE
+    assert deposit.counterparty == CPT_ARBITRUM_ONE
+    assert deposit.asset == A_ETH
+    assert deposit.amount == FVal('0.02')
+    assert deposit.location_label == ethereum_accounts[0]
+    assert deposit.extra_data == {'bridge': {
+        'from_chain': 1,
+        'to_chain': 42161,
+        'from_address': ethereum_accounts[0],
+        'to_address': ethereum_accounts[0],
+        'transfer_id': '3378',
+    }}

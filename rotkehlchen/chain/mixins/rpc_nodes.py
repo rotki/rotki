@@ -533,7 +533,10 @@ class EVMRPCMixin(RPCManagerMixin['Web3']):
             )
             if node.endpoint.endswith('llamarpc.com'):  # temporary. Seems to sometimes switch
                 is_pruned, is_archive = True, False  # between pruned and non-pruned nodes
-            elif node.endpoint.endswith('blastapi.io'):  # temporary
+            elif (
+                    node.endpoint.endswith('blastapi.io') and
+                    self.blockchain != SupportedBlockchain.ARBITRUM_ONE
+            ):  # temporary
                 # After the bedrock update blastapi.io switches from archive to non archive nodes
                 # It has never reported pruned nodes.
                 is_archive, is_pruned = False, False
