@@ -2,9 +2,10 @@ import type { GalleryNft, Nft, Nfts } from '@/modules/assets/nfts';
 import type { NftPrice } from '@/modules/assets/prices/price-types';
 import { get, set } from '@vueuse/shared';
 import { keyBy } from 'es-toolkit';
-import { computed, type ComputedRef, type DeepReadonly, readonly, type Ref, ref, shallowReadonly, shallowRef } from 'vue';
+import { computed, type ComputedRef, type DeepReadonly, readonly, type Ref, ref, shallowReadonly, shallowRef, watch } from 'vue';
 import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
 import { useNfts } from '@/modules/assets/use-asset-nft';
+import { useSetting } from '@/modules/settings/use-setting';
 
 interface UseNftGalleryDataReturn {
   error: Readonly<Ref<string>>;
@@ -12,7 +13,6 @@ interface UseNftGalleryDataReturn {
   fetchPrices: () => Promise<void>;
   limit: Readonly<Ref<number>>;
   loading: Readonly<Ref<boolean>>;
-  nftLimited: ComputedRef<boolean>;
   nfts: ComputedRef<GalleryNft[]>;
   perAccount: Readonly<Ref<Nfts | null>>;
   priceError: Readonly<Ref<string>>;
@@ -28,6 +28,9 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
   const error = shallowRef<string>('');
   const loading = shallowRef<boolean>(true);
   const perAccount = shallowRef<Nfts | null>(null);
+
+  /** Whether the user changed what may load during a fetch, which may have missed the change. */
+  let changedWhileLoading = false;
 
   const { fetchNfts: nftFetch } = useNfts();
   const { fetchNftsPrices } = useAssetPricesApi();
@@ -56,19 +59,23 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
     return allNfts;
   });
 
-  const nftLimited = computed<boolean>(() => get(error).includes('limit'));
-
   async function fetchNfts(ignoreCache = false): Promise<void> {
     set(loading, true);
+    changedWhileLoading = false;
     const { message, result } = await nftFetch(ignoreCache);
     if (result) {
       set(total, result.entriesFound);
       set(limit, result.entriesLimit);
       set(perAccount, result.addresses);
+      set(error, '');
     }
     else {
       set(error, message);
     }
+
+    if (changedWhileLoading && hasBlockedNfts())
+      return fetchNfts();
+
     set(loading, false);
   }
 
@@ -82,13 +89,23 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
     }
   }
 
+  function hasBlockedNfts(): boolean {
+    return get(nfts).some(({ blockedDomain }) => !!blockedDomain);
+  }
+
+  watch([useSetting('nftMediaPolicy'), useSetting('nftMediaWhitelist')], async () => {
+    if (get(loading))
+      changedWhileLoading = true;
+    else if (hasBlockedNfts())
+      await fetchNfts();
+  });
+
   return {
     error: readonly(error),
     fetchNfts,
     fetchPrices,
     limit: readonly(limit),
     loading: readonly(loading),
-    nftLimited,
     nfts,
     perAccount: shallowReadonly(perAccount),
     priceError: readonly(priceError),

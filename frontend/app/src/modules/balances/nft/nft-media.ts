@@ -1,3 +1,4 @@
+import { api } from '@/modules/core/api/rotki-api';
 import { getHost } from '@/modules/core/common/helpers/url';
 import { NftMediaPolicy } from '@/modules/settings/types/nft-media';
 
@@ -16,6 +17,9 @@ const IPFS_LINK = /^ipfs:\/\/(?:ipfs\/)?(.+)$/i;
 
 /** An `https` link to somebody's IPFS gateway, whose file any other gateway also serves. */
 const IPFS_GATEWAY_PATH = /^\/ipfs\/((?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[2-7a-z]{58,})(?:\/.*)?)$/;
+
+/** An image that was in the metadata itself, which the backend saved. In step with `STORED_IMAGE_RE` there. */
+const STORED_IMAGE = /^stored:([\da-f]{64}\.[a-z]+)$/;
 
 export interface NftMediaSettings {
   readonly ipfsGateway: string;
@@ -66,6 +70,15 @@ function isServerAllowed(url: string, { policy, whitelist }: NftMediaSettings): 
   return whitelist.some(domain => host === domain || host.endsWith(`.${domain}`));
 }
 
+/** The address of an image that is on chain: the link itself, or the file the backend saved it in. */
+function onChainSource(url: string): string | undefined {
+  if (/^data:(?:image|video)\//i.test(url))
+    return url;
+
+  const file = STORED_IMAGE.exec(url)?.[1];
+  return file ? api.buildUrl(`nfts/images/${file}`) : undefined;
+}
+
 /**
  * The addresses an NFT's image or video can be loaded from, best first.
  *
@@ -79,8 +92,9 @@ function isServerAllowed(url: string, { policy, whitelist }: NftMediaSettings): 
  * @returns nothing if the user did not allow the server of the link
  */
 export function getNftMediaSources(url: string, settings: NftMediaSettings): string[] {
-  if (/^data:(?:image|video)\//i.test(url))
-    return [url];
+  const onChain = onChainSource(url);
+  if (onChain)
+    return [onChain];
 
   const file = ipfsFile(url);
   if (file) {

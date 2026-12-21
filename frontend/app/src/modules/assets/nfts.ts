@@ -20,6 +20,8 @@ const NftCollectionInfo = z.object({
 
 const Nft = z.object({
   backgroundColor: z.string().nullable(),
+  /** The server that has the name and the image, while the user does not allow to contact it. */
+  blockedDomain: z.string().nullable(),
   // The backend sends null for an NFT that belongs to no collection.
   collection: NftCollectionInfo.nullable(),
   externalLink: z

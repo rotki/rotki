@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
 import { useNftDomainWhitelist } from '@/modules/balances/nft/use-nft-domain-whitelist';
 import { useNftImage } from '@/modules/balances/nft/use-nft-image';
+import { useNftMediaSource } from '@/modules/balances/nft/use-nft-media';
 import AppImage from '@/modules/shell/components/AppImage.vue';
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 import ExternalLink from '@/modules/shell/components/ExternalLink.vue';
@@ -19,7 +20,17 @@ const { item } = defineProps<{
 const imageUrlSource = computed<string | null>(() => item.imageUrl);
 
 const { isVideo, onMediaError, renderedMedia, shouldRender } = useNftImage(imageUrlSource);
-const { allowDomain, domain, question } = useNftDomainWhitelist(imageUrlSource);
+
+/** The server of the metadata, which has to be allowed before the image is even known. */
+const metadataServer = computed<string | null>(() => (item.blockedDomain ? `https://${item.blockedDomain}` : null));
+const { source: allowedMetadataServer } = useNftMediaSource(metadataServer);
+
+const isMetadataBlocked = computed<boolean>(() => !!get(metadataServer) && !get(allowedMetadataServer));
+const isBlocked = computed<boolean>(() => get(isMetadataBlocked) || !get(shouldRender));
+
+const { allowDomain, domain, question } = useNftDomainWhitelist(
+  () => (get(isMetadataBlocked) ? get(metadataServer) : get(imageUrlSource)),
+);
 
 const name = computed(() => (item.name ? item.name : item.collection?.name));
 
@@ -42,7 +53,7 @@ const mediaStyle = computed<StyleValue>(() => {
     <div class="relative flex">
       <RuiTooltip
         :options="{ placement: 'top' }"
-        :disabled="shouldRender"
+        :disabled="!isBlocked"
         :open-delay="400"
         class="w-full"
         :class-names="{ tooltip: 'max-w-40' }"
@@ -78,7 +89,7 @@ const mediaStyle = computed<StyleValue>(() => {
       </RuiTooltip>
 
       <ConfirmPopover
-        v-if="!shouldRender"
+        v-if="isBlocked"
         class="absolute right-2 bottom-2"
         :question="question"
         @confirm="allowDomain()"

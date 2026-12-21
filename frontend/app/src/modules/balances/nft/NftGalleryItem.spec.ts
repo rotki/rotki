@@ -1,8 +1,9 @@
 import type { GalleryNft } from '@/modules/assets/nfts';
 import { bigNumberify } from '@rotki/common';
 import { mount, type VueWrapper } from '@vue/test-utils';
+import { set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { defineComponent } from 'vue';
+import { defineComponent, nextTick, ref } from 'vue';
 import NftGalleryItem from '@/modules/balances/nft/NftGalleryItem.vue';
 
 const { write, whitelisted } = await vi.hoisted(async () => {
@@ -25,7 +26,7 @@ vi.mock('@/modules/balances/nft/use-nft-image', async () => {
 });
 
 vi.mock('@/modules/settings/use-setting', () => ({
-  useSetting: (): object => whitelisted,
+  useSetting: (key: string): object => (key === 'nftMediaWhitelist' ? whitelisted : ref<string>('')),
 }));
 
 vi.mock('@/modules/settings/settings-writer', () => ({
@@ -42,7 +43,7 @@ const RuiMenu = defineComponent({
   </div>`,
 });
 
-function createWrapper(): VueWrapper {
+function createWrapper(blockedDomain: string | null = null): VueWrapper {
   return mount(NftGalleryItem, {
     global: {
       stubs: {
@@ -58,6 +59,7 @@ function createWrapper(): VueWrapper {
       item: {
         address: '0x0000000000000000000000000000000000000001',
         backgroundColor: null,
+        blockedDomain,
         collection: null,
         externalLink: undefined,
         imageUrl: 'https://cdn.example.com/nft/1.png',
@@ -75,6 +77,7 @@ function createWrapper(): VueWrapper {
 describe('modules/balances/nft/NftGalleryItem', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    set(whitelisted, []);
   });
 
   it('should ask beside the unlock button before allowing the media domain', async () => {
@@ -93,6 +96,20 @@ describe('modules/balances/nft/NftGalleryItem', () => {
     await wrapper.find('[data-testid=inline-confirm-accept]').trigger('click');
 
     expect(write).toHaveBeenCalledExactlyOnceWith('nftMediaWhitelist', ['example.com']);
+  });
+
+  it('should ask for the server of the metadata before the one of the image', async () => {
+    const wrapper = createWrapper('api.apes.example');
+
+    await wrapper.find('[data-testid=nft-allow-domain]').trigger('click');
+    await wrapper.find('[data-testid=inline-confirm-accept]').trigger('click');
+    expect(write).toHaveBeenCalledExactlyOnceWith('nftMediaWhitelist', ['apes.example']);
+
+    set(whitelisted, ['apes.example']);
+    await nextTick();
+    await wrapper.find('[data-testid=nft-allow-domain]').trigger('click');
+    await wrapper.find('[data-testid=inline-confirm-accept]').trigger('click');
+    expect(write).toHaveBeenLastCalledWith('nftMediaWhitelist', ['apes.example', 'example.com']);
   });
 
   it('should leave the whitelist alone when the question is cancelled', async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { getNftMediaSources, type NftMediaSettings } from '@/modules/balances/nft/nft-media';
+import { api } from '@/modules/core/api/rotki-api';
 import { NftMediaPolicy } from '@/modules/settings/types/nft-media';
 
 const CID = 'QmPbxeGcXhYQQNgsC6a36dDyYUcHgMLnGKnF8pVFmGsvqi';
@@ -32,6 +33,12 @@ describe('nft-media', () => {
     ['https://my.node/ipfs?token=secret', `https://my.node/ipfs/${CID}?token=secret`],
   ])('should try the gateway %s of the user first', (ipfsGateway, expected) => {
     expect(sources(`ipfs://${CID}`, { ipfsGateway })[0]).toBe(expected);
+  });
+
+  it('should read an image that is stored on chain from the backend, and no other file', () => {
+    const file = `${'ab'.repeat(32)}.svg`;
+    expect(sources(`stored:${file}`)).toEqual([api.buildUrl(`nfts/images/${file}`)]);
+    expect(sources('stored:../../global.db')).toEqual([]);
   });
 
   it.each([

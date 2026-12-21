@@ -606,8 +606,8 @@
           "description_blockscout_rejected": "The saved {service} key was refused for {location}: it may be invalid, expired, out of quota, or on a plan that does not cover it. Update the key, or put another indexer first.",
           "description_etherscan": "{service} runs without a key of your own, which may slow down queries. Add a key, or put another indexer first.",
           "description_helius": "Solana transaction queries are slow without a {service} key.",
-          "description_opensea": "NFT prices, images and collection details come from {service} and are not updated without a key. NFTs found in your transactions still show, without a price. Add a key, or choose not to be asked again.",
-          "description_opensea_rejected": "The saved {service} key was refused, maybe because it expired, so NFT prices, images and collection details are not updated. Update the key, or choose not to be asked again.",
+          "description_opensea": "NFT prices come from {service} and are not updated without a key. Your NFTs still show, with the names and images that their contracts link to. Add a key, or choose not to be asked again.",
+          "description_opensea_rejected": "The saved {service} key was refused, maybe because it expired, so NFT prices are not updated. Update the key, or choose not to be asked again.",
           "description_sochain_rejected": "The saved {service} key was refused, so {location} balances are queried from Dogechain. It may be invalid or expired. Update the key, or delete it to use {service} without one.",
           "description_thegraph": "{location} data cannot be queried without a {service} key authorized for it.",
           "do_not_show_again": "Do not show again",
@@ -4302,7 +4302,7 @@
     "need_tier": "Requires {tier} tier or higher.",
     "no_services_found": "No services found",
     "opensea": {
-      "description": "Used to query NFT information and balances from OpenSea.",
+      "description": "Used to query NFT prices from OpenSea, and the names and images of NFTs that rotki can't find on chain.",
       "hint": "Enter your OpenSea API key",
       "title": "Opensea"
     },
@@ -6295,17 +6295,12 @@
     "token_id": "Token ID"
   },
   "nft_gallery": {
-    "allow_domain": "Click this button to trust images from domain: ",
-    "api_key_required_message": "To view your NFTs, please configure your {link}.",
-    "api_key_required_title": "OpenSea API Key Required",
+    "allow_domain": "Click this button to trust images and details from domain: ",
     "empty_filter": "No NFTs matching the filter parameters",
     "empty_subtitle": "No NFTs have been detected",
     "empty_title": "No NFTs detected",
     "error_title": "Error while loading NFTs",
-    "fill_api_key": "Your NFTs data are being rate limited. Use your own {link} to fix it.",
     "loading": "Loading NFTs",
-    "open_sea": "OpenSea Api Key",
-    "opensea_settings_link": "OpenSea API Key",
     "refresh_tooltip": "Reload NFTs",
     "select_account": "Select account",
     "select_collection": "Select collection",
