@@ -72,7 +72,7 @@ const {
   modelSubModalOpen,
   navigateTo,
   openRelatedIssue,
-  previousIssue,
+  previousIssueId,
   onDismiss,
   onReopen,
   onResolveConfirm,
@@ -119,7 +119,7 @@ const expandCostBasisGroupsByDefault = computed<boolean>(() => {
   const summary = get(costBasisSummary);
   if (!get(pnlScope) || !summary)
     return false;
-  return summary.groups.some(group => group.matchingIssuesCount > 1 || group.balanceStop !== null);
+  return summary.groups.some(group => group.matchingIssuesCount > 1 || group.balanceStop?.appliesToFirstShortfall);
 });
 
 const emptyDescription = computed<string>(() =>
@@ -379,7 +379,7 @@ onMounted(async () => {
       :busy="drawerBusy"
       :modal-open="remediationModalOpen || modelResolveOpen"
       :failure="drawerFailure"
-      :review-context="{ previousIssue, reportFromTimestamp: pnlScope?.fromTimestamp }"
+      :review-context="{ previousIssueId, reportFromTimestamp: pnlScope?.fromTimestamp }"
       @dismiss="onDismiss($event)"
       @open-issue="openRelatedIssue($event)"
       @remediate="runRemediation($event)"

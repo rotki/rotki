@@ -40,10 +40,10 @@ export interface UseDataIssueSurfaceActionsReturn {
   /** Opens another issue (such as an upstream negative balance or first shortfall) in the drawer. */
   openRelatedIssue: (issueId: number) => Promise<void>;
   /** The downstream issue the user navigated from inside the drawer, if any. */
-  previousIssue: ComputedRef<DataIssue | undefined>;
+  previousIssueId: ComputedRef<number | undefined>;
   remediationModalOpen: ComputedRef<boolean>;
   resolveFailure: Readonly<Ref<DataIssueError | undefined>>;
-  returnToPreviousIssue: () => void;
+  returnToPreviousIssue: () => Promise<void>;
   runRemediation: (request: RemediationRequest) => Promise<void>;
   /** Which inline remediation action last succeeded on the open selected issue. */
   succeededRemediationAction: ComputedRef<InlineRemediationAction | undefined>;
@@ -78,50 +78,72 @@ export function useDataIssueSurfaceActions(
     selectedIssueFailure,
   } = useDataIssueDetailActions(reload, issues);
 
-  const previousIssue = shallowRef<DataIssue>();
+  const history = shallowRef<number[]>([]);
+  const previousIssueId = computed<number | undefined>(() => get(history).at(-1));
   const openingRelated = shallowRef<boolean>(false);
+  let generation = 0;
+
+  function resetNavigation(): void {
+    generation++;
+    set(openingRelated, false);
+    set(history, []);
+  }
+
+  watch(modelDrawerOpen, (open) => {
+    if (!open)
+      resetNavigation();
+  }, { flush: 'sync' });
 
   function closeDetail(): void {
     set(modelDrawerOpen, false);
     set(modelSelectedIssue, undefined);
-    set(previousIssue, undefined);
   }
 
   function openDetailFresh(issue: DataIssue): void {
-    set(previousIssue, undefined);
+    resetNavigation();
     openDetail(issue);
   }
 
-  async function openRelatedIssue(issueId: number): Promise<void> {
+  async function fetchTarget(issueId: number, source: DataIssue | undefined, back: boolean, request: number): Promise<DataIssue | undefined> {
+    set(openingRelated, true);
+    const result = await getIssue(issueId);
+    if (request !== generation)
+      return undefined;
+
+    set(openingRelated, false);
+    if (result.ok)
+      return toValue(issues).find(item => item.id === issueId) ?? result.value;
+
+    if (back && result.error.type === 'not-found')
+      set(history, get(history).slice(0, -1));
+    if (!isRequestCancellation(result.error.cause))
+      failureSlot.report(source?.id ?? issueId, t('data_issues.detail.refresh_error'), result.error);
+    return undefined;
+  }
+
+  async function navigateIssue(issueId: number, back: boolean): Promise<void> {
     const current = get(modelDrawerOpen) ? get(modelSelectedIssue) : undefined;
+    const request = ++generation;
+    set(openingRelated, false);
     if (current?.id === issueId)
       return;
 
-    const existing = toValue(issues).find(item => item.id === issueId);
-    if (existing) {
-      set(previousIssue, current);
-      openDetail(existing);
+    const target = toValue(issues).find(item => item.id === issueId)
+      ?? await fetchTarget(issueId, current, back, request);
+    if (!target || request !== generation)
       return;
-    }
 
-    set(openingRelated, true);
-    const result = await getIssue(issueId);
-    set(openingRelated, false);
-    if (!result.ok) {
-      if (!isRequestCancellation(result.error.cause))
-        failureSlot.report(current?.id ?? issueId, t('data_issues.detail.refresh_error'), result.error);
-      return;
-    }
-    set(previousIssue, current);
-    openDetail(result.value);
+    if (back)
+      set(history, get(history).slice(0, -1));
+    else if (current)
+      set(history, [...get(history), current.id]);
+    openDetail(target);
   }
 
-  function returnToPreviousIssue(): void {
-    const target = get(previousIssue);
-    if (!target)
-      return;
-    set(previousIssue, undefined);
-    openDetail(target);
+  async function returnToPreviousIssue(): Promise<void> {
+    const id = get(previousIssueId);
+    if (id !== undefined)
+      await navigateIssue(id, true);
   }
 
   /**
@@ -219,8 +241,6 @@ export function useDataIssueSurfaceActions(
         failureSlot.clear();
         clearSucceeded();
       }
-      if (wasOpen && !open)
-        set(previousIssue, undefined);
     },
   );
 
@@ -243,8 +263,8 @@ export function useDataIssueSurfaceActions(
     onResolveRequest,
     onRetry,
     openDetail: openDetailFresh,
-    openRelatedIssue,
-    previousIssue: computed<DataIssue | undefined>(() => get(previousIssue)),
+    openRelatedIssue: async issueId => navigateIssue(issueId, false),
+    previousIssueId,
     remediationModalOpen,
     resolveFailure,
     returnToPreviousIssue,

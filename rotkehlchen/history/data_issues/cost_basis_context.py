@@ -12,8 +12,7 @@ correlates active ``missing_cost_basis`` issues per canonical bucket key
   (and its active ``negative_balance`` issue ID when one exists).
 - Any active ``current_balance_mismatch`` issue on that bucket.
 
-All queries are bounded and set-based so enriching a page or summarizing hundreds of issues
-never scales with the number of issues.
+Drive each lookup from the target buckets. Reversing the join scans json_each once per issue.
 """
 import json
 from typing import TYPE_CHECKING, Any, Final
@@ -92,6 +91,7 @@ def get_missing_cost_basis_contexts(
 
     buckets_json = json.dumps([list(key) for key in unique_keys], separators=(',', ':'))
 
+    first_positions: dict[BucketKey, tuple[str, int, int]] = {}
     shortfalls: dict[BucketKey, tuple[CostBasisShortfallSummary, int]] = {}
     for (
         location,
@@ -103,12 +103,15 @@ def get_missing_cost_basis_contexts(
         ts_start,
         payload_json,
         open_count,
+        group_identifier,
+        sequence_index,
     ) in cursor.execute(
         f'{_TARGET_BUCKETS_CTE}, '
         'ranked AS ('
         '    SELECT '
         '        d.location, d.location_label, d.protocol, d.asset, '
         '        d.id, d.event_identifier, d.ts_start, d.payload_json, '
+        '        he.group_identifier, he.sequence_index, '
         '        ROW_NUMBER() OVER ('
         '            PARTITION BY d.location, d.location_label, d.protocol, d.asset '
         '            ORDER BY d.ts_start, he.group_identifier, he.sequence_index, '
@@ -117,8 +120,8 @@ def get_missing_cost_basis_contexts(
         '        COUNT(*) OVER ('
         '            PARTITION BY d.location, d.location_label, d.protocol, d.asset'
         '        ) AS open_count '
-        '    FROM data_issues d '
-        '    INNER JOIN target_buckets tb '
+        '    FROM target_buckets tb '
+        '    CROSS JOIN data_issues d INDEXED BY idx_data_issues_location_label_asset '
         '        ON d.location = tb.location '
         '        AND d.location_label = tb.location_label '
         '        AND d.protocol = tb.protocol '
@@ -127,11 +130,14 @@ def get_missing_cost_basis_contexts(
         f'    WHERE d.kind = ? AND d.state IN ({_OPEN_STATE_PLACEHOLDERS})'
         ') '
         'SELECT location, location_label, protocol, asset, '
-        'id, event_identifier, ts_start, payload_json, open_count '
+        'id, event_identifier, ts_start, payload_json, open_count, '
+        'group_identifier, sequence_index '
         'FROM ranked WHERE rn = 1',
         (buckets_json, IssueKind.MISSING_COST_BASIS.value, *_OPEN_STATE_VALUES),
     ):
         key = make_bucket_key(location, location_label, protocol, asset)
+        if group_identifier is not None:
+            first_positions[key] = (group_identifier, sequence_index, event_identifier)
         shortfalls[key] = (
             CostBasisShortfallSummary(
                 issue_id=issue_id,
@@ -157,13 +163,14 @@ def get_missing_cost_basis_contexts(
         event_timestamp,
         negative_amount,
         group_identifier,
+        sequence_index,
         stop_issue_id,
     ) in cursor.execute(
         f'{_TARGET_BUCKETS_CTE} '
         'SELECT '
         '    s.location, s.location_label, s.protocol, s.asset, '
         '    s.event_identifier, s.event_timestamp, s.negative_amount, '
-        '    he.group_identifier, '
+        '    he.group_identifier, he.sequence_index, '
         '    ('
         '        SELECT d.id FROM data_issues d '
         '        WHERE d.kind = ? '
@@ -175,8 +182,8 @@ def get_missing_cost_basis_contexts(
         '        AND d.event_identifier = s.event_identifier '
         '        ORDER BY d.id DESC LIMIT 1'
         '    ) AS stop_issue_id '
-        'FROM bucket_processing_stops s '
-        'INNER JOIN target_buckets tb '
+        'FROM target_buckets tb '
+        'CROSS JOIN bucket_processing_stops s '
         '    ON s.location = tb.location '
         '    AND s.location_label = tb.location_label '
         '    AND s.protocol = tb.protocol '
@@ -191,7 +198,19 @@ def get_missing_cost_basis_contexts(
         ),
     ):
         key = make_bucket_key(location, location_label, protocol, asset)
+        first = shortfalls[key][0]
+        # A deleted stop event has no position. A timestamp tie alone cannot prove causality.
+        applies = event_timestamp < first['timestamp'] or (
+            event_timestamp == first['timestamp'] and (
+                event_identifier == first['event_identifier'] or (
+                    group_identifier is not None and
+                    (position := first_positions.get(key)) is not None and
+                    (group_identifier, sequence_index, event_identifier) <= position
+                )
+            )
+        )
         stops[key] = CostBasisBalanceStop(
+            applies_to_first_shortfall=applies,
             issue_id=stop_issue_id,
             event_identifier=event_identifier,
             group_identifier=group_identifier,
@@ -218,8 +237,8 @@ def get_missing_cost_basis_contexts(
         '            PARTITION BY d.location, d.location_label, d.protocol, d.asset '
         '            ORDER BY d.ts_end DESC, d.id DESC'
         '        ) AS rn '
-        '    FROM data_issues d '
-        '    INNER JOIN target_buckets tb '
+        '    FROM target_buckets tb '
+        '    CROSS JOIN data_issues d INDEXED BY idx_data_issues_location_label_asset '
         '        ON d.location = tb.location '
         '        AND d.location_label = tb.location_label '
         '        AND d.protocol = tb.protocol '

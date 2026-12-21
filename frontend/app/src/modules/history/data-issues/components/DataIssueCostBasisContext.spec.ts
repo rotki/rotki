@@ -47,6 +47,7 @@ describe('dataIssueCostBasisContext', () => {
       missingCostBasisContext: {
         balanceMismatch: null,
         balanceStop: {
+          appliesToFirstShortfall: true,
           eventIdentifier: 260543,
           groupIdentifier: '1000xstop',
           issueId: 400,

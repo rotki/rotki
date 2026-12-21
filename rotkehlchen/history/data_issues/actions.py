@@ -83,7 +83,7 @@ def build_suggested_actions(
             if (
                 balance_stop is not None and
                 balance_stop['issue_id'] is not None and
-                balance_stop['timestamp'] <= first_shortfall['timestamp']
+                balance_stop['applies_to_first_shortfall']
             ):
                 basis_actions.append(_make_action(
                     action='review_negative_balance',

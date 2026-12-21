@@ -1707,6 +1707,7 @@ def test_missing_cost_basis_context_and_summary(rotkehlchen_api_server: APIServe
         'uncovered_amount': '1.47',
     }
     assert xdai_group['balance_stop'] == {
+        'applies_to_first_shortfall': True,
         'issue_id': neg_issue_id,
         'event_identifier': xdai_stop_event,
         'group_identifier': '1000xstop',
@@ -1738,6 +1739,7 @@ def test_missing_cost_basis_context_and_summary(rotkehlchen_api_server: APIServe
         api_url_for(server, 'dataissueresource', issue_id=xdai_latest_id),
     ))
     assert single['missing_cost_basis_context']['balance_stop'] == {
+        'applies_to_first_shortfall': True,
         'issue_id': None,
         'event_identifier': xdai_stop_event,
         'group_identifier': '1000xstop',
@@ -1802,3 +1804,49 @@ def test_same_timestamp_shortfall_order(rotkehlchen_api_server: APIServer) -> No
     ))
     assert issue['missing_cost_basis_context']['first_shortfall']['issue_id'] == first
     assert issue['suggested_actions'][0]['params'] == {'issue_id': first}
+
+
+def test_cost_basis_stop_event_order(rotkehlchen_api_server: APIServer) -> None:
+    """A later event in the same millisecond cannot explain the first shortfall."""
+    server = rotkehlchen_api_server
+    database = server.rest_api.rotkehlchen.data.db
+    manager = DataIssuesManager(database)
+    ts = TimestampMS(1_000_000)
+    first = _add_history_event(server, 'order', location_label=TEST_ADDR1, sequence_index=1)
+    issue_id = manager.write_issue(
+        IssueKind.MISSING_COST_BASIS, location=LOCATION_ETHEREUM, location_label=TEST_ADDR1,
+        protocol=None, asset='ETH', ts_start=ts, ts_end=ts,
+        payload={'event_identifier': first, 'group_identifier': 'order', 'requested_amount': '1',
+                 'covered_amount': '0', 'uncovered_amount': '1', 'fallback_basis': '0'},
+    )
+    for group, sequence, applies in (
+        ('order', 0, True), ('order', 1, True), ('order', 2, False),
+        ('before', 2, True), ('past', 0, False),
+    ):
+        event = first if sequence == 1 else _add_history_event(
+            server, group, location_label=TEST_ADDR1, sequence_index=sequence,
+        )
+        manager.write_issue(
+            IssueKind.NEGATIVE_BALANCE, location=LOCATION_ETHEREUM, location_label=TEST_ADDR1,
+            protocol=None, asset='ETH', ts_start=ts, ts_end=ts,
+            payload={'event_identifier': event, 'in_memory_negative_amount': '-1',
+                     'derived_balance_before_event': '0'},
+        )
+        with database.user_write() as cursor:
+            replace_bucket_stops(
+                write_cursor=cursor,
+                stops={make_bucket_key(LOCATION_ETHEREUM, TEST_ADDR1, '', 'ETH'): BucketStop(
+                    event_identifier=event, event_timestamp=ts,
+                    derived_balance_before_event=FVal(0),
+                    negative_amount=FVal(-1), group_identifier=group,
+                    issue_kind=IssueKind.NEGATIVE_BALANCE,
+                )},
+                from_ts=None,
+            )
+        entry = assert_proper_sync_response_with_result(requests.get(
+            api_url_for(server, 'dataissueresource', issue_id=issue_id),
+        ))
+        assert entry['suggested_actions'][0]['action'] == (
+            'review_negative_balance' if applies else 'add_acquisition'
+        )
+        assert entry['missing_cost_basis_context']['balance_stop']['applies_to_first_shortfall'] is applies  # noqa: E501

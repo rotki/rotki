@@ -16,7 +16,7 @@ type ContextEvidence = Pick<MissingCostBasisContext, 'balanceMismatch' | 'balanc
  */
 export function effectiveBalanceStop(context: ContextEvidence): CostBasisBalanceStop | undefined {
   const stop = context.balanceStop;
-  if (!stop || stop.timestamp > context.firstShortfall.timestamp)
+  if (!stop?.appliesToFirstShortfall)
     return undefined;
   return stop;
 }

@@ -76,7 +76,7 @@ const {
   openDetail,
   openRelatedIssue,
   panelFields,
-  previousIssue,
+  previousIssueId,
   processingStatus,
   processNow,
   refreshList,
@@ -367,7 +367,7 @@ onMounted(() => {
         :spam-assessment="selectedSpamAssessment"
         :busy="detailBusy"
         :failure="detailFailure"
-        :review-context="{ previousIssue }"
+        :review-context="{ previousIssueId }"
         @close="modelDrawerOpen = false"
         @dismiss="onDismiss($event)"
         @open-issue="openRelatedIssue($event)"

@@ -129,6 +129,7 @@ class CostBasisBalanceStop(TypedDict):
     group_identifier: str | None
     timestamp: int
     negative_amount: str
+    applies_to_first_shortfall: bool
 
 
 class CostBasisBalanceMismatch(TypedDict):

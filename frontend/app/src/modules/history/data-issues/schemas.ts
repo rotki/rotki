@@ -82,6 +82,7 @@ const CostBasisShortfallSummary = z.object({
 });
 
 export const CostBasisBalanceStop = z.object({
+  appliesToFirstShortfall: z.boolean(),
   eventIdentifier: z.number(),
   groupIdentifier: z.string().nullable(),
   issueId: z.number().nullable(),

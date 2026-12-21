@@ -290,6 +290,7 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     const context = {
       balanceMismatch: null,
       balanceStop: {
+        appliesToFirstShortfall: true,
         eventIdentifier: 50,
         groupIdentifier: '10xstop',
         issueId: 40,

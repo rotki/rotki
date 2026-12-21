@@ -29,7 +29,7 @@ const { activeAction, busy = false, failure, issue, modalOpen = false, reviewCon
   /** The last failed dismiss or retry on this issue, named in its detail. */
   failure?: NamedFailure;
   /** Related-issue return target and PnL period start carried by the enclosing review surface. */
-  reviewContext?: { previousIssue?: DataIssue; reportFromTimestamp?: number };
+  reviewContext?: { previousIssueId?: number; reportFromTimestamp?: number };
   /** Local spam model estimate for the issue's ERC-20 asset. */
   spamAssessment?: SpamAssessment;
 }>();

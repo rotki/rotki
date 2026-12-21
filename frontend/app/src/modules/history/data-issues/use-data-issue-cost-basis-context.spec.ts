@@ -30,6 +30,7 @@ describe('use-data-issue-cost-basis-context', () => {
   it('should treat a balance stop at or before the first shortfall as the primary lead and divergence bound', () => {
     const context = makeContext({
       balanceStop: {
+        appliesToFirstShortfall: true,
         eventIdentifier: 99,
         groupIdentifier: '1000xstop',
         issueId: 9,
@@ -51,14 +52,15 @@ describe('use-data-issue-cost-basis-context', () => {
     expect(costBasisDivergenceTimestamp(downstreamIssue)).toBe(1_726_921_510_000);
   });
 
-  it('should ignore a balance stop that occurred after the earliest shortfall', () => {
+  it.each([1_726_921_511_000, 1_750_000_000_000])('should ignore a later stop at %s even on a timestamp tie', (timestamp) => {
     const context = makeContext({
       balanceStop: {
+        appliesToFirstShortfall: false,
         eventIdentifier: 200,
         groupIdentifier: '1000xlater',
         issueId: 20,
         negativeAmount: bigNumberify('-0.5'),
-        timestamp: 1_750_000_000_000,
+        timestamp,
       },
     });
     const downstreamIssue: Pick<DataIssue, 'id' | 'kind' | 'missingCostBasisContext' | 'tsEnd'> = {

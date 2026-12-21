@@ -59,6 +59,7 @@ describe('dataIssueCostBasisGroups', () => {
     const group = makeGroup(1, {
       asset: 'XDAI',
       balanceStop: {
+        appliesToFirstShortfall: true,
         eventIdentifier: 260543,
         groupIdentifier: '1000xstop',
         issueId: 99,
@@ -81,6 +82,7 @@ describe('dataIssueCostBasisGroups', () => {
     const group = makeGroup(1, {
       asset: 'XDAI',
       balanceStop: {
+        appliesToFirstShortfall: true,
         eventIdentifier: 260543,
         groupIdentifier: '1000xstop',
         issueId: null,

@@ -27,7 +27,7 @@ const { activeAction, issue, busy = false, failure, reviewContext, spamAssessmen
   /** The last failed dismiss or retry on the issue shown, passed on to the footer that names it. */
   failure?: InstanceType<typeof DataIssueDetailFooter>['$props']['failure'];
   /** Related-issue return target and PnL period start carried by the enclosing review surface. */
-  reviewContext?: { previousIssue?: DataIssue; reportFromTimestamp?: number };
+  reviewContext?: { previousIssueId?: number; reportFromTimestamp?: number };
   /** Local spam model estimate for the issue's ERC-20 asset, forwarded to the header subject bar. */
   spamAssessment?: InstanceType<typeof DataIssueDetailHeader>['$props']['spamAssessment'];
 }>();
@@ -61,7 +61,7 @@ const timeline = computed<RemediationTimelineItem[]>(() => (issue ? toTimelineIt
     />
 
     <div
-      v-if="reviewContext?.previousIssue"
+      v-if="reviewContext?.previousIssueId"
       class="flex items-center border-b border-rui-divider px-4 py-1.5"
       data-testid="data-issue-return-previous-bar"
     >
@@ -80,7 +80,7 @@ const timeline = computed<RemediationTimelineItem[]>(() => (issue ? toTimelineIt
             size="14"
           />
         </template>
-        {{ t('data_issues.cost_basis.back_to_issue', { id: reviewContext.previousIssue.id }) }}
+        {{ t('data_issues.cost_basis.back_to_issue', { id: reviewContext.previousIssueId }) }}
       </RuiButton>
     </div>
 
