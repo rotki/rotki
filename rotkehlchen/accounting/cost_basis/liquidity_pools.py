@@ -36,6 +36,7 @@ from rotkehlchen.locations.chains import location_to_chain_id
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence, Set as AbstractSet
 
+    from rotkehlchen.accounting.cost_basis.uniswap import PositionChange
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.locations.types import LocationIdentifier
@@ -43,7 +44,7 @@ if TYPE_CHECKING:
 
 
 type _OperationType = Literal['join', 'exit']
-type _OperationSource = Literal['log', 'contract', 'wrapped']
+type _OperationSource = Literal['log', 'contract', 'wrapped', 'position']
 type _Owner = tuple[str, LocationIdentifier, str | None, str]
 type _Group = tuple[_Owner, _OperationSource, str]
 type UserPoolsInput = (
@@ -83,6 +84,7 @@ class LiquidityPoolOperation:
     is_complete: bool
     missing_reason: str | None
     source: _OperationSource = 'log'
+    position: PositionChange | None = None
 
     @property
     def legs(self) -> tuple[HistoryBaseEntry, ...]:
@@ -209,6 +211,7 @@ def group_liquidity_pool_operations(
         events: Sequence[HistoryBaseEntry],
         ignored_asset_ids: set[str],
         user_pool_addresses: UserPoolsInput = frozenset(),
+        positions: Mapping[int, PositionChange] | None = None,
 ) -> dict[int, LiquidityPoolOperation]:
     """Map each participating input index to its operation, including excluded asset legs.
 
@@ -232,6 +235,18 @@ def group_liquidity_pool_operations(
     for idx, event in enumerate(events):
         extra = event.extra_data or {}
         protocol = getattr(event, 'counterparty', None) or ''
+        if (
+            positions is not None and event.identifier is not None and
+            (change := positions.get(event.identifier)) is not None
+        ):
+            owner = (event.group_identifier, event.location, event.location_label, protocol)
+            side = 'join' if event.event_type in (HistoryEventType.DEPOSIT, HistoryEventType.RECEIVE) else 'exit'  # noqa: E501
+            position_key: _Group = (owner, 'position', f'{side}:{change.token}')
+            groups[position_key].append(idx)
+            metadata[position_key] = {'lp_token': change.token, 'operation_type': side}
+            if not change.complete:
+                incomplete.add(position_key)
+            continue
         if (
             protocol == CPT_GAS or is_generated_lp_profit_event(event) or
             event.event_type in (
@@ -338,7 +353,7 @@ def group_liquidity_pool_operations(
             if event.event_subtype == HistoryEventSubType.FEE:
                 charges.append(event)
                 continue
-            if event.maybe_get_direction() == EventDirection.OUT:
+            if event.maybe_get_direction(for_balance_tracking=source == 'position') == EventDirection.OUT:  # noqa: E501
                 outgoing.append(event)
             else:
                 incoming.append(event)
@@ -375,9 +390,17 @@ def group_liquidity_pool_operations(
         ignored = tuple(ev for ev in (*outgoing, *incoming, *charges) if (
             ev.asset.identifier in ignored_asset_ids
         ))
+        position = None
+        if source == 'position' and positions is not None:
+            identifier = events[indices[0]].identifier
+            assert identifier is not None
+            position = positions[identifier]
         reason = None
         if ignored:
             reason = 'ignored_asset'
+        elif position is not None:
+            if key in incomplete or len(counterparts) == 0 or any(ev.amount <= ZERO for ev in counterparts):  # noqa: E501
+                reason = 'missing_counterpart_leg'
         elif (
             key in incomplete or len(outgoing) == 0 or len(incoming) == 0 or
             (key in payout_counts and len(incoming) != payout_counts[key]) or
@@ -397,7 +420,7 @@ def group_liquidity_pool_operations(
             pool_address=data.get('pool_address'), lp_token=lp_token, operation_id=operation_id,
             out_events=tuple(outgoing), in_events=tuple(incoming), fee_events=tuple(charges),
             ignored_legs=ignored, is_complete=reason is None, missing_reason=reason,
-            source=source,
+            source=source, position=position,
         )
         result.update(dict.fromkeys(sorted(indices), operation))
 

@@ -15855,6 +15855,19 @@ signed amounts outside the comparison (positive for withdrawals and negative for
 These events measure performance and have no wallet balance effect. Reruns preserve customized
 events. Virtual Curve gauge deposits and withdrawals remain separate.
 
+Uniswap V2 groups each pair separately and requires both underlying assets. Uniswap V3
+and V4 positions use the position NFT. Increases add to the existing position. Partial
+withdrawals use the liquidity removed as a fraction of the position before withdrawal.
+A fee-only collection leaves principal intact. For V3 a decrease can precede collection
+in a separate transaction. The processor uses stored receipts to link those events.
+With no receipts, a same-pair addition can be attributed to a unique open position
+for a subsequent full exit. An unresolved position or withdrawal fraction produces
+a gap and prevents profit calculation for the affected exit.
+
+Cost basis processing rechecks existing generated adjustments when their source history
+or prices change, even if automatic profit creation is off. This refresh preserves
+customized adjustments and does not create adjustments for unrelated exits.
+
 .. http:get:: /api/(version)/accounting/liquidity_pools
 
    List user-marked pools.

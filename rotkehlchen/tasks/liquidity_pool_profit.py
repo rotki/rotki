@@ -9,6 +9,12 @@ from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     group_liquidity_pool_operations,
     lp_transaction_order,
 )
+from rotkehlchen.accounting.cost_basis.uniswap import (
+    NFT_POOLS,
+    POSITION_LEGS,
+    PositionChange,
+    position_changes,
+)
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.types import AssetFlag
@@ -24,6 +30,7 @@ from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants.misc import ONE, ZERO
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import (
+    COST_BASIS_CALCULATION_VERSION,
     HISTORY_MAPPING_KEY_STATE,
     LP_PROFIT_EXTRA_DATA_KEY,
     LP_PROFIT_STALE_FLAG,
@@ -55,7 +62,7 @@ if TYPE_CHECKING:
 LP_PROFIT_TASK_ID: Final = 'liquidity_pool_profit_processing'
 _PROCESSED: Final = 'lp_profit_processed_revision'
 _PROTOCOLS: Final = {
-    *BALANCER_VERSION_MAPPING, *LP_TOKEN_AS_POOL_PROTOCOLS, CPT_CURVE, CPT_UNISWAP_V1,
+    *NFT_POOLS, *BALANCER_VERSION_MAPPING, *LP_TOKEN_AS_POOL_PROTOCOLS, CPT_CURVE, CPT_UNISWAP_V1,
     CPT_SUSHISWAP, CPT_ONEINCH_LIQUIDITY, CPT_ACROSS, CPT_HOP,
 }
 _WRAPPED: Final = {
@@ -134,6 +141,16 @@ class _Operation:
     shares: list[EvmEvent] = field(default_factory=list)
     tokens: list[EvmEvent] = field(default_factory=list)
     incomplete: bool = False
+    position: PositionChange | None = None
+
+    @property
+    def anchor(self) -> EvmEvent:
+        """A position update has real token legs but no NFT movement."""
+        return self.shares[0] if self.shares else self.tokens[0]
+
+    @property
+    def share_asset(self) -> Asset:
+        return Asset(self.position.token) if self.position is not None else self.shares[0].asset
 
 
 def is_token_mode_comparable(
@@ -164,6 +181,7 @@ def is_token_mode_comparable(
 
 
 def _operations(
+        cursor: DBCursor,
         events: list[EvmEvent],
         pools: dict[tuple[int, ChecksumEvmAddress], ChecksumEvmAddress],
         ignored_assets: set[str],
@@ -171,7 +189,9 @@ def _operations(
         result: LPProfitProcessingResult,
 ) -> list[_Operation]:
     """Identify and validate LP operations using the shared grouping rules."""
-    grouped = group_liquidity_pool_operations(events, ignored_assets, pools)
+    grouped = group_liquidity_pool_operations(
+        events, ignored_assets, pools, position_changes(cursor, events),
+    )
     unique_ops = []
     seen: set[int] = set()
     for idx in sorted(grouped):
@@ -240,10 +260,10 @@ def _operations(
             kind=grouped_op.operation_type,
             shares=shares,
             tokens=tokens,
+            position=grouped_op.position,
         )
-        share_event = shares[0]
-        if op.pool_id and op.pool_id != share_event.asset.identifier:
-            pool_ids[share_event.location, op.protocol, share_event.asset.identifier].add(
+        if op.pool_id and op.pool_id != op.share_asset.identifier:
+            pool_ids[op.anchor.location, op.protocol, op.share_asset.identifier].add(
                 op.pool_id,
             )
         operations.append(op)
@@ -251,10 +271,9 @@ def _operations(
     # Old decodes only identify the share token. Use an explicit pool ID across the
     # whole history when that mapping is unambiguous, never a shared vault address.
     for op in operations:
-        share_event = op.shares[0]
-        token = share_event.asset.identifier
+        token = op.share_asset.identifier
         if not op.pool_id or op.pool_id == token:
-            ids = pool_ids.get((share_event.location, op.protocol, token))
+            ids = pool_ids.get((op.anchor.location, op.protocol, token))
             op.pool_id = next(iter(ids)) if ids and len(ids) == 1 else token
 
     return operations
@@ -264,7 +283,7 @@ type _Movement = _Operation | EvmEvent
 
 
 def _share_event(item: _Movement) -> EvmEvent:
-    return item if isinstance(item, EvmEvent) else item.shares[0]
+    return item if isinstance(item, EvmEvent) else item.anchor
 
 
 def _replay_order(
@@ -275,7 +294,8 @@ def _replay_order(
     batches: defaultdict[tuple, list[_Movement]] = defaultdict(list)
     for item in timeline:
         event = _share_event(item)
-        batches[event.timestamp, event.location, event.asset.identifier].append(item)
+        asset = item.asset if isinstance(item, EvmEvent) else item.share_asset
+        batches[event.timestamp, event.location, asset.identifier].append(item)
 
     ambiguous: set[int] = set()
     timeline.clear()
@@ -294,7 +314,7 @@ def _replay_order(
                 if isinstance(item, EvmEvent):
                     positions = defaultdict(list, {(): batch})
                     break
-                positions[item.shares[0].location_label, item.protocol, item.pool_id].append(item)
+                positions[item.anchor.location_label, item.protocol, item.pool_id].append(item)
             for movements in positions.values():
                 if len({_share_event(item).group_identifier for item in movements}) > 1:
                     ambiguous.update(map(id, movements))
@@ -319,7 +339,7 @@ def _share_transfers(
     transfers = history.get_history_events_internal(
         cursor=cursor,
         filter_query=EvmEventFilterQuery.make(
-            assets=tuple({op.shares[0].asset for op in operations}),
+            assets=tuple({op.share_asset for op in operations}),
             type_and_subtype_combinations=[
                 (HistoryEventType.SPEND, HistoryEventSubType.NONE),
                 (HistoryEventType.TRANSFER, HistoryEventSubType.NONE),
@@ -428,7 +448,7 @@ def _process_operation(
         rebasing: frozenset[str],
         result: LPProfitProcessingResult,
 ) -> None:
-    event = op.shares[0]
+    event = op.anchor
     assert event.identifier is not None
     shares = sum((leg.amount for leg in op.shares), ZERO)
     amounts: dict[str, FVal] = defaultdict(lambda: ZERO)
@@ -437,6 +457,11 @@ def _process_operation(
 
     currency = settings.main_currency
     method = settings.lp_profit_calculation_method
+    if op.position is not None and position.total_shares == ZERO:
+        result.gaps.append(LPProfitGap(
+            event.group_identifier, 'unmatched_shares', op.operation_id,
+        ))
+        return
     if op.kind == 'join':
         value = (
             ZERO if method == LiquidityPoolProfitCalculationMethod.TOKEN
@@ -459,7 +484,14 @@ def _process_operation(
             return
         amounts = {a: q * position.total_shares / shares for a, q in amounts.items()}
 
-    taken = position.take(shares)
+    if op.position is not None:
+        assert op.position.fraction is not None
+        # The NFT stays in the wallet even when all its current liquidity is removed.
+        retained = position.total_shares
+        taken = position.take(retained * op.position.fraction)
+        position.total_shares = retained
+    else:
+        taken = position.take(shares)
     deposited = taken.deposited_tokens
     token_mode = method == LiquidityPoolProfitCalculationMethod.TOKEN or (
         method == LiquidityPoolProfitCalculationMethod.HYBRID and
@@ -467,6 +499,8 @@ def _process_operation(
     )
     unmatched = {}
     if token_mode:
+        if op.position is not None and op.position.fraction == ZERO:
+            deposited = dict.fromkeys(amounts, ZERO)
         matched = (deposited.keys() & amounts.keys()) - rebasing
         deltas = {asset: amounts[asset] - deposited[asset] for asset in sorted(matched)}
         unmatched = {
@@ -477,7 +511,7 @@ def _process_operation(
             result.unmatched_exposures[event.identifier] = unmatched
     else:
         if (
-            taken.has_missing_entry_prices or
+            (taken.has_missing_entry_prices and taken.total_shares != ZERO) or
             (value := _value(historian, currency, amounts, event)) is None
         ):
             result.gaps.append(LPProfitGap(
@@ -536,7 +570,10 @@ def _revision(cursor: DBCursor) -> tuple[str, str | None]:
         '(SELECT COUNT(*) FROM ignored_actions), (SELECT COUNT(*) FROM user_liquidity_pools)',
     ).fetchone()
     revision = ':'.join(str(values.get(name, 0)) for name in keys)
-    return f'{revision}:{currency}:{ignored}:{pools}', values.get(_PROCESSED)
+    return (
+        f'{COST_BASIS_CALCULATION_VERSION}:{revision}:{currency}:{ignored}:{pools}',
+        values.get(_PROCESSED),
+    )
 
 
 def lp_profit_revision(cursor: DBCursor) -> str:
@@ -736,18 +773,27 @@ def process_liquidity_pool_profits(
             ]))
             events.extend(history.get_history_events_internal(cursor=cursor, filter_query=plain))
 
-        operations = _operations(events, pools, ignored_assets, protocol, result)
+        if protocol is None or protocol in NFT_POOLS:
+            events.extend(history.get_history_events_internal(
+                cursor=cursor,
+                filter_query=EvmEventFilterQuery.make(
+                    type_and_subtype_combinations=POSITION_LEGS,
+                    counterparties=list(NFT_POOLS) if protocol is None else [protocol],
+                    exclude_ignored_actions=True,
+                ),
+            ))
+        operations = _operations(cursor, events, pools, ignored_assets, protocol, result)
         if exit_ids is not None:
             # Earlier exits and share transfers determine the remaining entry inventory.
             # Only quote histories that feed one of the affected exits.
             last_exit: dict[tuple[str, Asset], int] = {}
             for operation in operations:
-                if operation.shares[0].identifier in exit_ids:
-                    key = (operation.shares[0].location, operation.shares[0].asset)
-                    last_exit[key] = max(last_exit.get(key, 0), operation.shares[0].timestamp)
+                if operation.anchor.identifier in exit_ids:
+                    key = (operation.anchor.location, operation.share_asset)
+                    last_exit[key] = max(last_exit.get(key, 0), operation.anchor.timestamp)
             operations = [
-                op for op in operations if op.shares[0].timestamp <= last_exit.get(
-                    (op.shares[0].location, op.shares[0].asset), -1,
+                op for op in operations if op.anchor.timestamp <= last_exit.get(
+                    (op.anchor.location, op.share_asset), -1,
                 )
             ]
         transfers = _share_transfers(cursor, history, operations)
@@ -765,7 +811,8 @@ def process_liquidity_pool_profits(
         if id(op) in ambiguous:
             share = _share_event(op)
             # A skipped burn or transfer must not leave the old shares available again.
-            positions.pop((share.location, share.location_label, share.asset.identifier), None)
+            asset = op.asset if isinstance(op, EvmEvent) else op.share_asset
+            positions.pop((share.location, share.location_label, asset.identifier), None)
             result.gaps.append(LPProfitGap(
                 share.group_identifier, 'ambiguous_transaction_order',
                 'transfer' if isinstance(op, EvmEvent) else op.operation_id,
@@ -775,25 +822,26 @@ def process_liquidity_pool_profits(
             _transfer_shares(op, positions, accounts)
             continue
 
-        share = op.shares[0]
+        share = op.anchor
+        token = op.share_asset.identifier
         if op.incomplete:
             result.gaps.append(LPProfitGap(
                 share.group_identifier, 'incomplete_operation', op.operation_id,
             ))
-            if share.asset.identifier not in rebasing:
-                position = positions[share.location, share.location_label, share.asset.identifier][
+            if token not in rebasing:
+                position = positions[share.location, share.location_label, token][
                     op.protocol, op.pool_id,
                 ]
                 if position.total_shares > ZERO:
                     position.take(sum((leg.amount for leg in op.shares), ZERO))
             continue
 
-        if share.asset.identifier in rebasing:
+        if token in rebasing:
             result.gaps.append(LPProfitGap(
                 share.group_identifier, 'rebasing_shares', op.operation_id,
             ))
             continue
-        position = positions[share.location, share.location_label, share.asset.identifier][
+        position = positions[share.location, share.location_label, token][
             op.protocol, op.pool_id,
         ]
         try:

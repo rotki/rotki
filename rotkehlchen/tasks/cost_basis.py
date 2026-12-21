@@ -70,12 +70,19 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     pair_treatment,
     resolve_pair_lookahead,
 )
+from rotkehlchen.accounting.cost_basis.uniswap import (
+    NFT_POOLS,
+    POSITION_EVENTS,
+    PositionChange,
+    position_changes,
+)
 from rotkehlchen.api.websockets.typedefs import (
     HistoricalBalanceProcessingPhase,
     ProgressUpdateSubType,
     UserMessageEntry,
     WSMessageType,
 )
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
@@ -97,7 +104,7 @@ from rotkehlchen.db.constants import (
     LP_PROFIT_EXTRA_DATA_KEY,
     HistoryMappingState,
 )
-from rotkehlchen.db.filtering import HistoryEventFilterQuery
+from rotkehlchen.db.filtering import EvmEventFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
@@ -173,7 +180,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, Sequence
 
     from rotkehlchen.accounting.cost_basis.lots import SpendResult
-    from rotkehlchen.assets.asset import Asset, EvmToken
+    from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -237,9 +244,10 @@ def _pool_unit_basis(total: FVal, amount: FVal) -> FVal:
 class _SwapBasis(NamedTuple):
     rate: FVal
     source: BasisSource
-    out_event_id: int
+    out_event_id: int | None
     dependency_event_ids: tuple[int, ...] = ()
     pool_basis: FVal | None = None
+    position_pnl: tuple[FVal, FVal] | None = None
 
 
 class _SwapSpend(NamedTuple):
@@ -275,6 +283,21 @@ class _PoolTransfer:
     allocations: dict[int, tuple[FVal, ...]] = field(default_factory=dict)
     debits: dict[int, list[ConsumedLot]] = field(default_factory=dict)
     early_receipts: list[HistoryBaseEntry] = field(default_factory=list)
+    position: PositionChange | None = None
+
+    def allocate_debit(self, identifier: int, moved: list[ConsumedLot]) -> None:
+        """Allocate each input slice once and wait for each actual wallet receipt."""
+        self.debits[identifier] = moved
+        if len(self.outputs) <= 1 or len(moved) == 0:
+            return
+
+        allocations = [
+            allocate_proportional_total(lot.amount * lot.basis_per_unit, self.weights)
+            for lot in moved
+        ]
+        self.allocations = dict(zip(
+            map(_leg_id, self.outputs), zip(*allocations, strict=True), strict=True,
+        ))
 
 
 def _leg_id(event: HistoryBaseEntry) -> int:
@@ -727,14 +750,29 @@ class _CostBasisPass:
 
     def _pool_rule(self, operation: LiquidityPoolOperation) -> BaseEventSettings | None:
         """An override on any deposit outranks the common protocol or generic rule."""
-        for event in sorted(operation.out_events, key=_canonical_leg):
+        legs = operation.out_events or operation.in_events
+        for event in sorted(legs, key=_canonical_leg):
             if (info := self.rules.resolve_info(
                 event_identifier=event.identifier, event_type=event.event_type,
                 event_subtype=event.event_subtype,
                 counterparty=getattr(event, 'counterparty', None),
             )) is not None and info.is_event_specific:
                 return info.rule
-        return self.rules.get(operation.out_events[0])
+        rule = self.rules.get(legs[0])
+        if operation.position is None or (
+            rule is not None and rule.accounting_treatment is not None
+        ):
+            return rule
+        joining = operation.operation_type == 'join'
+        return self.rules.get_for_fields(
+            event_identifier=None,
+            event_type=HistoryEventType.DEPOSIT if joining else HistoryEventType.SPEND,
+            event_subtype=(
+                HistoryEventSubType.DEPOSIT_FOR_WRAPPED if joining else
+                HistoryEventSubType.RETURN_WRAPPED
+            ),
+            counterparty=operation.protocol,
+        ) or rule
 
     def _pool_fees(self, operation: LiquidityPoolOperation, anchor: int) -> FVal:
         total = ZERO
@@ -777,6 +815,9 @@ class _CostBasisPass:
         carry = treatment == TxAccountingTreatment.BASIS_TRANSFER or (
             treatment == TxAccountingTreatment.LIQUIDITY_POOL and not taxable
         )
+        if operation.position is not None:
+            self._start_position_change(operation, carry, taxable, is_stale)
+            return
         if not is_stale and not carry:
             self._skipped_event_ids.update(
                 _leg_id(ev) for ev in operation.in_events if _leg_id(ev) not in self.stored_basis
@@ -849,6 +890,196 @@ class _CostBasisPass:
                 anchor, dependencies, amount,
             )
 
+    def _retain_position_lots(
+            self,
+            bucket: Bucket,
+            previous: list[ConsumedLot],
+            fraction: FVal,
+    ) -> None:
+        """Rescale each lot to its new share of the NFT, conserving its total basis."""
+        if fraction == ONE:
+            return
+
+        quantities = allocate_proportional_total(ONE - fraction, [
+            ((entry.lot.lot_id, index), entry.amount) for index, entry in enumerate(previous)
+        ])
+        for entry, quantity in zip(previous, quantities, strict=True):
+            self.lots.obtain(
+                bucket, entry.lot.lot_id, quantity,
+                _pool_unit_basis(entry.amount * entry.basis_per_unit, quantity),
+                entry.lot.timestamp, entry.lot.index, entry.lot.basis_source,
+            )
+
+    def _increase_position(self, transfer: _PoolTransfer) -> None:
+        """Repartition one NFT among old and new lots without changing wallet quantity."""
+        assert transfer.position is not None
+        position = transfer.position
+        anchor = transfer.inputs[0]
+        bucket = Bucket(anchor.location, anchor.location_label, None, position.token)
+        previous = self.lots.extract(bucket, Asset(position.token), ONE, anchor)
+        if len(previous) == 0:
+            self.record_missing_cost_basis(anchor, bucket, ONE, ZERO)
+            return
+
+        additions = [
+            entry for leg in transfer.inputs for entry in transfer.debits[_leg_id(leg)]
+        ]
+        if len(additions) == 0:
+            self.lots.deposit_lots(bucket, previous)
+            return
+
+        # A legacy increase with no liquidity data can only be used on full exit.
+        # Its fractional lot sizes do not determine the cost of a partial exit.
+        weights = [
+            ((entry.lot.lot_id, index), entry.amount * entry.basis_per_unit)
+            for index, entry in enumerate(additions)
+        ]
+        if any(value == ZERO for _, value in weights):
+            weights = [(key, ONE) for key, _ in weights]
+        fraction = position.fraction
+        if fraction is None:
+            old_basis = sum((entry.amount * entry.basis_per_unit for entry in previous), ZERO)
+            new_basis = sum((entry.amount * entry.basis_per_unit for entry in additions), ZERO)
+            fraction = new_basis / (old_basis + new_basis) if min(old_basis, new_basis) > ZERO else ONE / 2  # noqa: E501
+
+        self._retain_position_lots(bucket, previous, fraction)
+        for lot, quantity, fee in zip(
+            additions, allocate_proportional_total(fraction, weights),
+            allocate_proportional_total(transfer.fees, weights), strict=True,
+        ):
+            self.lots.obtain(
+                bucket=bucket, lot_id=lot.lot.lot_id, amount=quantity,
+                basis_per_unit=_pool_unit_basis(lot.amount * lot.basis_per_unit + fee, quantity),
+                timestamp=lot.lot.timestamp, order=lot.lot.index,
+                basis_source=lot.lot.basis_source,
+            )
+
+    def _release_position_basis(
+            self,
+            bucket: Bucket,
+            anchor: HistoryBaseEntry,
+            fraction: FVal,
+    ) -> list[ConsumedLot]:
+        """Retire removed liquidity even if a missing quote prevents pricing its payout."""
+        moved = self.lots.extract(bucket, Asset(bucket.asset), ONE, anchor)
+        if len(moved) == 0:
+            self.record_missing_cost_basis(anchor, bucket, ONE, ZERO)
+            return []
+        removed = []
+        for lot in moved:
+            # Every acquisition contributes the same fraction. The remaining
+            # holdings still represent one indivisible NFT.
+            original = lot.amount * lot.basis_per_unit
+            released = original * fraction
+            removed.append(lot._replace(basis_per_unit=_pool_unit_basis(released, lot.amount)))
+            self.lots.obtain(
+                bucket, lot.lot.lot_id, lot.amount,
+                _pool_unit_basis(original - released, lot.amount),
+                lot.lot.timestamp, lot.lot.index, lot.lot.basis_source,
+            )
+        return removed
+
+    def _start_position_change(
+            self,
+            operation: LiquidityPoolOperation,
+            carry: bool,
+            taxable: bool,
+            is_stale: bool,
+    ) -> None:
+        """Account for increases and collections where no share changes hands."""
+        position = operation.position
+        assert position is not None
+        joining = operation.operation_type == 'join'
+        legs = sorted(operation.out_events if joining else operation.in_events, key=_canonical_leg)
+        anchor = legs[0]
+        identifier = _leg_id(anchor)
+        bucket = Bucket(anchor.location, anchor.location_label, None, position.token)
+        fees = self._pool_fees(operation, identifier)
+        if joining and carry:
+            transfer = _PoolTransfer(legs, [], [], fees, position=position)
+            for leg in legs:
+                self._pool_transfers[_leg_id(leg)] = transfer
+            return
+
+        removed = []
+        if not joining and position.fraction is not None and position.fraction > ZERO:
+            removed = self._release_position_basis(bucket, anchor, position.fraction)
+            if len(removed) == 0:
+                return
+            if carry or taxable:
+                self._suppressed_profit_exits.update(map(_leg_id, legs))
+
+        if not is_stale and carry and (saved := self._stored_pool_weights.get(identifier)) is not None:  # noqa: E501
+            saved_weights, fees = saved
+            weights = [
+                ((leg.asset.identifier, i), FVal(saved_weights[i])) for i, leg in enumerate(legs)
+            ]
+        elif len(legs) == 1 and carry and position.fraction != ZERO:
+            weights = [((anchor.asset.identifier, 0), ONE)]
+        elif not (weights := self._pool_market_values(legs)):
+            self._skipped_event_ids.update(map(_leg_id, operation.in_events))
+            return
+
+        if joining:
+            old = self.lots.extract(bucket, Asset(position.token), ONE, anchor)
+            if len(old) == 0:
+                self.record_missing_cost_basis(anchor, bucket, ONE, ZERO)
+                return
+            total = sum((value for _, value in weights), fees)
+            prior = sum((lot.amount * lot.basis_per_unit for lot in old), ZERO)
+            fraction = position.fraction or total / (prior + total)
+            self._retain_position_lots(bucket, old, fraction)
+            self.lots.obtain(
+                bucket, str(identifier), fraction, _pool_unit_basis(total, fraction),
+                ts_ms_to_sec(anchor.timestamp), basis_source=BasisSource.PRICE_ORACLE,
+            )
+            for leg, (_, amount) in zip(legs, weights, strict=True):
+                self._swap_proceeds[_leg_id(leg)] = _SwapSpend(
+                    amount / leg.amount, taxable, False, pool_proceeds=amount,
+                )
+            return
+
+        assert position.fraction is not None
+        if position.fraction == ZERO:
+            # Fee-only collections earn income through the reward rule. Give the
+            # received tokens market basis without reducing the NFT's principal.
+            for leg, (_, value) in zip(legs, weights, strict=True):
+                self._swap_basis[_leg_id(leg)] = _SwapBasis(
+                    value / leg.amount, BasisSource.PRICE_ORACLE, None,
+                )
+            return
+
+        if carry:
+            transfer = _PoolTransfer([anchor], legs, weights, fees, position=position)
+            transfer.allocate_debit(identifier, removed)
+            transfer.output_fees = dict(zip(
+                map(_leg_id, legs), allocate_proportional_total(fees, weights), strict=True,
+            ))
+            for leg in legs:
+                self._pool_transfers[_leg_id(leg)] = transfer
+            return
+
+        total = sum((value for _, value in weights), ZERO) - fees
+        period = self.settings.taxfree_after_period
+        timestamp = ts_ms_to_sec(anchor.timestamp)
+        # Multiply first so a repeating unit rate cannot round the final gain.
+        exempt_proceeds = taxable_basis = exempt_basis = ZERO
+        for lot in removed:
+            if period is not None and lot.lot.timestamp + period < timestamp:
+                exempt_proceeds += lot.amount * total
+                exempt_basis += lot.amount * lot.basis_per_unit
+            else:
+                taxable_basis += lot.amount * lot.basis_per_unit
+        for leg, (_, value), gain, exempt in zip(
+            legs, weights,
+            allocate_proportional_total(total - exempt_proceeds - taxable_basis, weights),
+            allocate_proportional_total(exempt_proceeds - exempt_basis, weights), strict=True,
+        ):
+            self._swap_basis[_leg_id(leg)] = _SwapBasis(
+                value / leg.amount, BasisSource.PRICE_ORACLE, None,
+                position_pnl=(gain, exempt) if taxable else None,
+            )
+
     def _apply_pool_transfer(
             self,
             transfer: _PoolTransfer,
@@ -856,20 +1087,9 @@ class _CostBasisPass:
             is_stale: bool,
     ) -> None:
         bucket = self._pool_bucket(event)
-        if event.maybe_get_direction() == EventDirection.OUT:
+        if event.maybe_get_direction(for_balance_tracking=True) == EventDirection.OUT:
             moved = self.lots.extract(bucket, event.asset, event.amount, event)
-            transfer.debits[_leg_id(event)] = moved
-            if len(transfer.outputs) > 1:
-                # Allocate each slice exactly once. Each column waits for its own receipt.
-                allocations = [
-                    allocate_proportional_total(lot.amount * lot.basis_per_unit, transfer.weights)
-                    for lot in moved
-                ]
-                if allocations:
-                    transfer.allocations = dict(zip(
-                        map(_leg_id, transfer.outputs),
-                        zip(*allocations, strict=True), strict=True,
-                    ))
+            transfer.allocate_debit(_leg_id(event), moved)
             if is_stale:
                 self.record_missing_cost_basis(
                     event, bucket, event.amount, sum((lot.amount for lot in moved), start=ZERO),
@@ -881,12 +1101,17 @@ class _CostBasisPass:
                     ),
                     lots_consumed=[lot.serialize() for lot in moved],
                     post_spend_basis_remaining=self.lots.basis_remaining(bucket),
-                    basis_transfer_in_event_id=_leg_id(transfer.outputs[0]),
+                    basis_transfer_in_event_id=(
+                        _leg_id(transfer.outputs[0]) if transfer.outputs else None
+                    ),
                 )
         else:
             transfer.early_receipts.append(event)
 
         if len(transfer.debits) == len(transfer.inputs):
+            if len(transfer.outputs) == 0:
+                self._increase_position(transfer)
+                return
             for receipt in transfer.early_receipts:
                 self._credit_pool_receipt(transfer, receipt, is_stale)
             transfer.early_receipts.clear()
@@ -932,7 +1157,8 @@ class _CostBasisPass:
         for leg, amount, fee in zip(transfer.inputs, amounts, fees, strict=True):
             moved = transfer.debits[_leg_id(leg)]
             sizes = [((lot.lot.lot_id, i), lot.amount) for i, lot in enumerate(moved)]
-            if (missing := leg.amount - sum((lot.amount for lot in moved), start=ZERO)) > ZERO:
+            input_amount = ONE if transfer.position is not None else leg.amount
+            if (missing := input_amount - sum((lot.amount for lot in moved), start=ZERO)) > ZERO:
                 sizes.append(((str(receipt.identifier), len(moved)), missing))
             quantities = allocate_proportional_total(amount, sizes)
             lot_fees = allocate_proportional_total(fee, sizes)
@@ -962,7 +1188,9 @@ class _CostBasisPass:
                 receipt, destination, CostBasisDirection.RECEIVE, lot_created_id=','.join(lot_ids),
                 basis_per_unit=_pool_unit_basis(total, receipt.amount),
                 basis_source=BasisSource.TRANSFER_IN,
-                basis_dependency_event_ids=tuple(map(_leg_id, transfer.inputs)) + transfer.fee_ids,
+                basis_dependency_event_ids=(
+                    tuple(map(_leg_id, transfer.inputs)) if transfer.position is None else ()
+                ) + transfer.fee_ids,
                 pool_fees=transfer.fees,
                 pool_basis=total,
                 pool_weights=(
@@ -1541,6 +1769,9 @@ class _CostBasisPass:
                 basis_source=basis_source,
                 is_taxable=taxable,
             )
+            if swap_basis is not None and swap_basis.position_pnl is not None:
+                taxable = True
+                realized_pnl, taxfree_pnl = swap_basis.position_pnl
             self.add_row(
                 event=event,
                 bucket=bucket,
@@ -2813,6 +3044,7 @@ def _detect_incomplete_swaps(
         cost_basis_pass: _CostBasisPass,
         *,
         user_pool_addresses: UserPoolsInput | None = None,
+        positions: Mapping[int, PositionChange] | None = None,
         swapped_asset_ids: Mapping[str, str] | None = None,
         fiat_asset_ids: Mapping[str, bool] | None = None,
         bucket_cache: EventBucketsCache | None = None,
@@ -2825,7 +3057,7 @@ def _detect_incomplete_swaps(
 
     confirmed_standalone_ids: set[int] = set()
     pool_legs = group_liquidity_pool_operations(
-        events, ignored_asset_ids, user_pool_addresses or set(),
+        events, ignored_asset_ids, user_pool_addresses or set(), positions,
     )
     for group_events in groups.values():
         if len(group_events) > 1:
@@ -3529,6 +3761,25 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
             filter_query=event_filter,
         )
 
+        # A checkpoint contains the NFT lots but liquidity is denominated in pool
+        # units. Include earlier position changes when determining withdrawal ratios.
+        positions = {}
+        if any(
+            isinstance(e, EvmEvent) and e.counterparty in NFT_POOLS and
+            (e.event_type, e.event_subtype) in POSITION_EVENTS for e in raw_events
+        ):
+            position_events: Sequence[HistoryBaseEntry] = raw_events
+            if start_ts != 0:
+                position_events = events_db.get_history_events_internal(
+                    cursor=cursor,
+                    filter_query=EvmEventFilterQuery.make(
+                        counterparties=list(NFT_POOLS),
+                        type_and_subtype_combinations=POSITION_EVENTS,
+                        exclude_ignored_actions=True,
+                    ),
+                )
+            positions = position_changes(cursor, position_events)
+
         lp_profit_events: list[HistoryBaseEntry] = []
         for ev in raw_events:
             if not ev.extra_data:
@@ -3586,7 +3837,8 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
                         exit_ev.group_identifier == ev.group_identifier and
                         exit_ev.location == ev.location and
                         exit_ev.location_label == ev.location_label and
-                        exit_ev.maybe_get_direction() == EventDirection.OUT and
+                        (exit_ev.maybe_get_direction() == EventDirection.OUT or
+                         exit_id in positions) and
                         _lp_operation_matches_profit(exit_lp_op, expected_op_id)
                     ):
                         cost_basis_pass._pending_exits.add(exit_id)
@@ -3665,6 +3917,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
     )
     cost_basis_pass._confirmed_standalone_ids = _detect_incomplete_swaps(
         user_pool_addresses=user_pool_addresses,
+        positions=positions,
         events=events,
         rules=rules,
         ignored_asset_ids=ignored_asset_ids,
@@ -3680,7 +3933,7 @@ def process_cost_basis(database: DBHandler, msg_aggregator: MessagesAggregator) 
         exit_id_to_op: dict[int, LiquidityPoolOperation] = {}
         for operation in cost_basis_pass.pool_operations.values():
             if operation.operation_type == 'exit':
-                for leg in operation.out_events:
+                for leg in operation.out_events or operation.in_events:
                     exit_id_to_op[_leg_id(leg)] = operation
         for ev in in_window_profit_events:
             ev_id = _leg_id(ev)
