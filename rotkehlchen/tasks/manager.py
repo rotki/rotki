@@ -29,6 +29,7 @@ from rotkehlchen.constants.timing import (
     DAY_IN_SECONDS,
     EVMLIKE_ACCOUNTS_DETECTION_REFRESH,
     HOUR_IN_SECONDS,
+    NFT_METADATA_UPDATE,
     OWNED_ASSETS_UPDATE,
     SPAM_ASSETS_DETECTION_REFRESH,
     TOKEN_DETAILS_RETRY,
@@ -60,6 +61,7 @@ from rotkehlchen.tasks.assets import (
     maybe_detect_new_tokens,
     retry_missing_token_details,
     update_aave_v3_underlying_assets,
+    update_nft_metadata_of_user,
     update_owned_assets,
     update_spark_underlying_assets,
 )
@@ -287,6 +289,7 @@ class TaskManager:
             self._maybe_update_aave_v3_underlying_assets,
             self._maybe_update_spark_underlying_assets,
             self._maybe_retry_missing_token_details,
+            self._maybe_update_nft_metadata,
             self._maybe_create_calendar_reminder,
             self._maybe_trigger_calendar_reminder,
             self._maybe_delete_past_calendar_events,
@@ -1451,6 +1454,24 @@ class TaskManager:
             task_name='Retry missing token details',
             exception_is_error=True,
             method=retry_missing_token_details,
+            chains_aggregator=self.chains_aggregator,
+        )]
+
+    def _maybe_update_nft_metadata(self) -> list[Task] | None:
+        """Fetch the names and images of the NFTs that the user holds. Not while history is
+        fetched, to not add to the load of the nodes."""
+        if (
+            self.chains_aggregator.get_module('nfts') is None or
+            self.history_processing_coordinator.is_history_fetching() or
+            should_run_periodic_task(self.database, DBCacheStatic.LAST_NFT_METADATA_UPDATE_TS, NFT_METADATA_UPDATE, cached_timestamps=self._scheduler_task_timestamps) is False  # noqa: E501
+        ):
+            return None
+
+        return [self.task_supervisor.spawn_and_track(
+            after_seconds=None,
+            task_name='Update NFT metadata',
+            exception_is_error=True,
+            method=update_nft_metadata_of_user,
             chains_aggregator=self.chains_aggregator,
         )]
 

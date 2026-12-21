@@ -53,6 +53,7 @@ from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.ens.utils import is_valid_ens_name
 from rotkehlchen.chain.evm.names import maybe_resolve_name
+from rotkehlchen.chain.evm.nft_metadata import STORED_IMAGE_RE
 from rotkehlchen.chain.evm.types import EvmIndexer, SerializableChainIndexerOrder
 from rotkehlchen.chain.solana.validation import is_valid_solana_address
 from rotkehlchen.chain.substrate.types import SubstrateAddress, SubstratePublicKey
@@ -4529,6 +4530,12 @@ class BinanceSavingsSchema(BaseStakingQuerySchema):
 
 class EnsAvatarsSchema(Schema):
     ens_name = NonEmptyStringField(required=True, validate=validate_predicate(is_valid_ens_name))
+
+
+class NftImagesSchema(Schema):
+    file_name = NonEmptyStringField(required=True, validate=validate_predicate(
+        lambda x: STORED_IMAGE_RE.fullmatch(x) is not None,
+    ))
 
 
 class ClearCacheSchema(Schema):

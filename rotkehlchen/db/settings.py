@@ -258,6 +258,7 @@ DBSettingsFieldTypes = (
     FVal |
     Asset |
     Sequence[ModuleName] |
+    Sequence[str] |
     Sequence[CurrentPriceOracle] |
     Sequence[HistoricalPriceOracle] |
     Mapping[ChainID, Sequence[EvmIndexer]] |

@@ -601,6 +601,19 @@ def retry_missing_token_details(chains_aggregator: ChainsAggregator) -> None:
                 )
 
 
+def update_nft_metadata_of_user(chains_aggregator: ChainsAggregator) -> None:
+    """Fetch the metadata of some of the NFTs that the user holds. See Nfts.update_metadata"""
+    with chains_aggregator.database.conn.write_ctx() as write_cursor:
+        chains_aggregator.database.set_static_cache(  # remember last task ran
+            write_cursor=write_cursor,
+            name=DBCacheStatic.LAST_NFT_METADATA_UPDATE_TS,
+            value=ts_now(),
+        )
+
+    if (nft_module := chains_aggregator.get_module('nfts')) is not None:
+        nft_module.update_metadata()
+
+
 def _update_lending_protocol_underlying_assets(
         chains_aggregator: ChainsAggregator,
         providers_info: Sequence[tuple[ChainID, ChecksumEvmAddress]],

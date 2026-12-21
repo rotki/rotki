@@ -3969,6 +3969,9 @@ class RestAPI:
     def get_ens_avatar(self, ens_name: str, match_header: str | None) -> Response:
         return self.assets_service.get_ens_avatar(ens_name=ens_name, match_header=match_header)
 
+    def get_nft_image(self, file_name: str, match_header: str | None) -> Response:
+        return self.assets_service.get_nft_image(file_name=file_name, match_header=match_header)
+
     def clear_icons_cache(self, icons: list[AssetWithNameAndType] | None) -> Response:
         response_data = self.assets_service.clear_icons_cache(icons)
         return api_response(response_data)

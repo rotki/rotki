@@ -177,6 +177,7 @@ from rotkehlchen.api.v1.schemas import (
     NewCalendarReminderListSchema,
     NewUserSchema,
     NFTFilterQuerySchema,
+    NftImagesSchema,
     NFTLpFilterSchema,
     OnchainHistoricalBalanceDivergenceSchema,
     OnchainHistoricalBalanceSchema,
@@ -3705,6 +3706,15 @@ class EnsAvatarsResource(BaseMethodView):
     @use_kwargs(get_schema, location='view_args')
     def get(self, ens_name: str) -> Response:
         return self.rest_api.get_ens_avatar(ens_name=ens_name, match_header=get_match_header())
+
+
+class NftImagesResource(BaseMethodView):
+    get_schema = NftImagesSchema()
+
+    @require_loggedin_user()
+    @use_kwargs(get_schema, location='view_args')
+    def get(self, file_name: str) -> Response:
+        return self.rest_api.get_nft_image(file_name=file_name, match_header=get_match_header())
 
 
 class ClearCacheResource(BaseMethodView):

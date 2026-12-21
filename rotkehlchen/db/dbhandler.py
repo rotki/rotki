@@ -1151,6 +1151,7 @@ class DBHandler:
                 DBCacheStatic.LAST_COST_BASIS_FAILURE_TS,
                 DBCacheStatic.COST_BASIS_STALLED_SINCE,
                 DBCacheStatic.LAST_TOKEN_DETAILS_RETRY_TS,
+                DBCacheStatic.LAST_NFT_METADATA_UPDATE_TS,
                 DBCacheStatic.PENDING_DETECTION_FROM_TS,
             ],
     ) -> Timestamp | None:
