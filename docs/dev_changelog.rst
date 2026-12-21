@@ -19,7 +19,7 @@ Asset icons
 -----------
 
 * ``POST``, ``PUT`` and ``PATCH`` on ``/api/(version)/assets/icon/modify`` now require a logged-in user and return ``401`` otherwise.
-* ``POST`` and ``PUT`` on ``/api/(version)/assets/icon/modify`` now reject empty files with ``400`` and preserve the previous icon.
+* ``POST`` and ``PUT`` on ``/api/(version)/assets/icon/modify`` validate the file contents and reject invalid icons with ``400`` while preserving the previous icon. The file limit is 2 MiB. Raster icons must be static and at most 2048 × 2048 pixels.
 
 Google Calendar
 ---------------

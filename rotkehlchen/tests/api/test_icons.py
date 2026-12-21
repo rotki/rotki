@@ -155,23 +155,32 @@ def test_upload_custom_icon_ignores_the_client_path(
     where the upload is written: only its extension is kept."""
     gno_id_quoted = urllib.parse.quote_plus(A_GNO.identifier)
     custom_icon = data_dir / IMAGESDIR_NAME / ASSETIMAGESDIR_NAME / CUSTOMASSETIMAGESDIR_NAME / f'{gno_id_quoted}.png'  # noqa: E501
+    png = (Path(__file__).parents[1] / 'data' / 'images' / 'MON_small.png').read_bytes()
     for client_name in (
             str(tmp_path / 'planted.png'),
             f'../../../../../../../../../../..{tmp_path}/planted.png',
     ):
         response = requests.post(
             api_url_for(rotkehlchen_api_server, 'asseticonsresource'),
-            files={'file': (client_name, b'\x89PNG\r\n\x1a\nicon', 'image/png')},
+            files={'file': (client_name, png, 'image/png')},
             data={'asset': gno_id_quoted},
         )
         assert_proper_sync_response_with_result(response)
         assert not (tmp_path / 'planted.png').exists()
-        assert custom_icon.read_bytes() == b'\x89PNG\r\n\x1a\nicon'
+        assert custom_icon.read_bytes() == png
 
 
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 @pytest.mark.parametrize('file_upload', [True, False])
-def test_empty_icon_preserves_previous_upload(
+@pytest.mark.parametrize(('size', 'message'), [
+    (0, 'Icon file is empty'),
+    (7, 'Invalid'),
+    (2 * 1024 * 1024 + 1, '2 MiB'),
+    (3 * 1024 * 1024, '2 MiB'),
+])
+def test_invalid_icon_preserves_previous_upload(
+        size: int,
+        message: str,
         file_upload: bool,
         rotkehlchen_api_server: APIServer,
         tmp_path: Path,
@@ -180,13 +189,28 @@ def test_empty_icon_preserves_previous_upload(
     original = icons / 'DOGE.png'
     original.write_bytes(b'original')
     url = api_url_for(rotkehlchen_api_server, 'asseticonsresource')
+    content = b'x' * size
     if file_upload:
-        response = requests.post(url, data={'asset': 'DOGE'}, files={'file': ('empty.png', b'')})
+        response = requests.post(url, data={'asset': 'DOGE'}, files={'file': ('bad.png', content)})
     else:
-        empty = tmp_path / 'empty.svg'
-        empty.touch()
-        response = requests.put(url, json={'asset': 'DOGE', 'file': str(empty)})
+        source = tmp_path / 'bad.svg'
+        source.write_bytes(content)
+        response = requests.put(url, json={'asset': 'DOGE', 'file': str(source)})
 
-    assert_error_response(response, contained_in_msg='Icon file is empty')
+    assert_error_response(response, contained_in_msg=message)
     assert original.read_bytes() == b'original'
     assert list(icons.iterdir()) == [original]
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_icon_upload_respects_lower_server_limit(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(rotkehlchen_api_server.flask_app.config, 'MAX_CONTENT_LENGTH', 1024)
+    response = requests.post(
+        api_url_for(rotkehlchen_api_server, 'asseticonsresource'),
+        data={'asset': 'DOGE'},
+        files={'file': ('icon.svg', b'<svg/>'.ljust(2048))},
+    )
+    assert_error_response(response, contained_in_msg='server upload limit')

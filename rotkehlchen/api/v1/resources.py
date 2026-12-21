@@ -12,6 +12,7 @@ from marshmallow import Schema, ValidationError, fields
 from marshmallow.utils import missing
 from webargs.flaskparser import parser, use_kwargs
 from webargs.multidictproxy import MultiDictProxy
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from rotkehlchen.api.result import (
     NOT_LOGGED_IN,
@@ -304,6 +305,7 @@ from rotkehlchen.types import (
     TimestampMS,
     UserNote,
 )
+from rotkehlchen.utils.icon_validation import ICON_SIZE_ERROR, MAX_ICON_BYTES
 
 from .types import ModuleWithBalances, ModuleWithStats, TaskName
 
@@ -423,6 +425,22 @@ def load_form_file_data(request: Request, schema: Schema) -> MultiDictProxy:
     form_data = parser.load_form(request, schema)
     file_data = parser.load_files(request, schema)
     return _combine_parser_data(form_data, file_data, schema)
+
+
+@parser.location_loader('icon_upload')
+def load_icon_upload(request: Request, schema: Schema) -> MultiDictProxy:
+    """Bound multipart parsing while allowing 64 KiB for form fields and headers."""
+    multipart_limit = MAX_ICON_BYTES + 64 * 1024
+    if request.max_content_length is None or request.max_content_length > multipart_limit:
+        request.max_content_length = multipart_limit
+
+    try:
+        return load_form_file_data(request, schema)
+    except RequestEntityTooLarge as e:
+        message = 'Request exceeds the server upload limit'
+        if request.max_content_length == multipart_limit:
+            message = ICON_SIZE_ERROR
+        raise ValidationError({'file': [message]}) from e
 
 
 @parser.location_loader('view_args_and_file')
@@ -2881,12 +2899,8 @@ class AssetIconsResource(BaseMethodView):
         return self.rest_api.upload_asset_icon(asset=asset, filepath=file)
 
     @require_loggedin_user()
-    @use_kwargs(upload_schema, location='form_and_file')
+    @use_kwargs(upload_schema, location='icon_upload')
     def post(self, asset: Asset, file: FileStorage) -> Response:
-        """
-        This endpoint uses form_and_file instead of accepting json because is not possible
-        to send multiform data and a json body in the same request.
-        """
         with TemporaryDirectory() as temp_directory:
             filepath = Path(temp_directory) / f'icon{upload_suffix(file, ".png")}'
             file.save(str(filepath))

@@ -1,7 +1,6 @@
 import hashlib
 import logging
 import os
-import shutil
 import urllib.parse
 from http import HTTPStatus
 from tempfile import NamedTemporaryFile
@@ -19,11 +18,15 @@ from rotkehlchen.constants.misc import (
 )
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnsupportedAsset
-from rotkehlchen.errors.misc import InputError, RemoteError
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.coingecko import DELISTED_ASSETS, Coingecko
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.data_structures import LRUSetCache
 from rotkehlchen.utils.hashing import file_md5
+from rotkehlchen.utils.icon_validation import (
+    MAX_ICON_BYTES,
+    validate_icon,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,7 +39,7 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
-ALLOWED_ICON_EXTENSIONS = ('.png', '.svg', '.jpeg', '.jpg', '.webp')
+ALLOWED_ICON_EXTENSIONS: Final = ('.png', '.svg', '.jpeg', '.jpg', '.webp')
 # Suffix of the empty file colibri writes when no source has an icon for an asset
 NOT_FOUND_ICON_MARKER_SUFFIX: Final = '.notfound'
 
@@ -177,12 +180,12 @@ class IconManager:
         """
         quoted_identifier = urllib.parse.quote_plus(asset.identifier)
         destination = self.custom_icons_dir / f'{quoted_identifier}{icon_path.suffix}'
-        with NamedTemporaryFile(dir=self.custom_icons_dir, delete_on_close=False) as staged:
-            with icon_path.open('rb') as source:
-                shutil.copyfileobj(source, staged)
-            if staged.tell() == 0:
-                raise InputError('Icon file is empty')
+        with icon_path.open('rb') as source:
+            data = source.read(MAX_ICON_BYTES + 1)
+        validate_icon(data, icon_path.suffix)
 
+        with NamedTemporaryFile(dir=self.custom_icons_dir, delete_on_close=False) as staged:
+            staged.write(data)
             staged.close()
             with self._custom_icon_lock:
                 os.replace(staged.name, destination)
