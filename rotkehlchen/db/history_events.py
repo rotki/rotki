@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import partial
+from itertools import batched
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -2137,29 +2138,29 @@ class DBHistoryEvents:
         with self.db.user_write() as write_cursor:
             lp_state = HistoryMappingState.LP_PROFIT_ADJUSTMENT.serialize_for_db()
             customized_state = HistoryMappingState.CUSTOMIZED.serialize_for_db()
-            placeholders = ','.join('?' * len(deleted_identifiers))
-            rows = write_cursor.execute(
-                'SELECT H.identifier, H.group_identifier, H.entry_type '
-                'FROM history_events H '
-                'WHERE H.extra_data IS NOT NULL AND json_valid(H.extra_data) '
-                f'AND json_extract(H.extra_data, ?) IN ({placeholders}) '
-                'AND EXISTS ('
-                'SELECT 1 FROM history_events_mappings M '
-                'WHERE M.parent_identifier=H.identifier AND M.name=? AND M.value=?'
-                ') '
-                'AND NOT EXISTS ('
-                'SELECT 1 FROM history_events_mappings M '
-                'WHERE M.parent_identifier=H.identifier AND M.name=? AND M.value=?'
-                ')',
-                (
-                    f'$.{LP_PROFIT_EXTRA_DATA_KEY}.exit_event_id',
-                    *deleted_identifiers,
-                    HISTORY_MAPPING_KEY_STATE,
-                    lp_state,
-                    HISTORY_MAPPING_KEY_STATE,
-                    customized_state,
-                ),
-            ).fetchall()
+            rows: list[tuple[int, str, int]] = []
+            for batch in batched(deleted_identifiers, SQL_VARIABLE_CHUNK_SIZE, strict=False):
+                placeholders = ','.join('?' * len(batch))
+                rows.extend(write_cursor.execute(
+                    'SELECT H.identifier, H.group_identifier, H.entry_type '
+                    'FROM history_events_mappings M '
+                    'JOIN history_events H ON H.identifier=M.parent_identifier '
+                    'WHERE M.name=? AND M.value=? '
+                    'AND H.extra_data IS NOT NULL AND json_valid(H.extra_data) '
+                    f'AND json_extract(H.extra_data, ?) IN ({placeholders}) '
+                    'AND NOT EXISTS ('
+                    'SELECT 1 FROM history_events_mappings C '
+                    'WHERE C.parent_identifier=H.identifier AND C.name=? AND C.value=?'
+                    ')',
+                    (
+                        HISTORY_MAPPING_KEY_STATE,
+                        lp_state,
+                        f'$.{LP_PROFIT_EXTRA_DATA_KEY}.exit_event_id',
+                        *batch,
+                        HISTORY_MAPPING_KEY_STATE,
+                        customized_state,
+                    ),
+                ))
             if not rows:
                 return
 
@@ -2185,12 +2186,13 @@ class DBHistoryEvents:
                     to_delete.extend(ev_id for ev_id, _ in group_rows)
 
             if to_delete:
-                delete_placeholders = ','.join('?' * len(to_delete))
-                self.delete_events_and_track(
-                    write_cursor=write_cursor,
-                    where_clause=f'WHERE identifier IN ({delete_placeholders})',
-                    where_bindings=tuple(to_delete),
-                )
+                for batch in batched(to_delete, SQL_VARIABLE_CHUNK_SIZE, strict=False):
+                    delete_placeholders = ','.join('?' * len(batch))
+                    self.delete_events_and_track(
+                        write_cursor=write_cursor,
+                        where_clause=f'WHERE identifier IN ({delete_placeholders})',
+                        where_bindings=tuple(batch),
+                    )
 
     def reset_eth_staking_data(
             self,

@@ -10,7 +10,12 @@ from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.accounting_rules import DBAccountingRules, query_missing_accounting_rules
 from rotkehlchen.db.cache import DBCacheStatic
-from rotkehlchen.db.constants import LP_PROFIT_STALE_FLAG, HistoryMappingState
+from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
+    LP_PROFIT_EXTRA_DATA_KEY,
+    LP_PROFIT_STALE_FLAG,
+    HistoryMappingState,
+)
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.liquidity_pools import DBLiquidityPools
 from rotkehlchen.db.settings import ModifiableDBSettings
@@ -278,3 +283,64 @@ def test_edit_preserves_lp_metadata(database: DBHandler) -> None:
         assert json.loads(cursor.execute(
             'SELECT extra_data FROM history_events WHERE identifier=?', (event.identifier,),
         ).fetchone()[0]) == metadata | {'user': 'edited'}
+
+
+def test_delete_orphaned_lp_profit_uses_mappings_index(database: DBHandler) -> None:
+    """Deleting events must look up orphaned LP adjustments via the mappings index, not a full scan."""  # noqa: E501
+    history = DBHistoryEvents(database)
+    exit_event = make_ethereum_event(index=0, address=POOL, asset=A_ETH)
+    auto_adj = make_ethereum_event(index=1, address=POOL, asset=A_ETH)
+    custom_adj = make_ethereum_event(index=2, address=POOL, asset=A_ETH)
+    with database.user_write() as cursor:
+        exit_id = history.add_history_event(cursor, exit_event)
+        assert exit_id is not None
+        auto_adj.extra_data = {LP_PROFIT_EXTRA_DATA_KEY: {'exit_event_id': exit_id, 'task_id': 't'}}  # noqa: E501
+        custom_adj.extra_data = {LP_PROFIT_EXTRA_DATA_KEY: {'exit_event_id': exit_id, 'task_id': 't'}}  # noqa: E501
+        auto_id = history.add_history_event(
+            cursor, auto_adj,
+            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.LP_PROFIT_ADJUSTMENT},
+        )
+        custom_id = history.add_history_event(
+            cursor, custom_adj,
+            mapping_values={HISTORY_MAPPING_KEY_STATE: HistoryMappingState.LP_PROFIT_ADJUSTMENT},
+        )
+        assert auto_id is not None and custom_id is not None
+        cursor.execute(
+            'INSERT INTO history_events_mappings(parent_identifier, name, value) VALUES (?, ?, ?)',
+            (
+                custom_id, HISTORY_MAPPING_KEY_STATE,
+                HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+            ),
+        )
+
+    with database.conn.read_ctx() as cursor:
+        plan = [
+            row[3] for row in cursor.execute(
+                'EXPLAIN QUERY PLAN '
+                'SELECT H.identifier, H.group_identifier, H.entry_type '
+                'FROM history_events_mappings M '
+                'JOIN history_events H ON H.identifier=M.parent_identifier '
+                'WHERE M.name=? AND M.value=? '
+                'AND H.extra_data IS NOT NULL AND json_valid(H.extra_data) '
+                'AND json_extract(H.extra_data, ?) IN (?) '
+                'AND NOT EXISTS ('
+                'SELECT 1 FROM history_events_mappings C '
+                'WHERE C.parent_identifier=H.identifier AND C.name=? AND C.value=?'
+                ')',
+                (
+                    HISTORY_MAPPING_KEY_STATE,
+                    HistoryMappingState.LP_PROFIT_ADJUSTMENT.serialize_for_db(),
+                    f'$.{LP_PROFIT_EXTRA_DATA_KEY}.exit_event_id',
+                    exit_id,
+                    HISTORY_MAPPING_KEY_STATE,
+                    HistoryMappingState.CUSTOMIZED.serialize_for_db(),
+                ),
+            )
+        ]
+    assert any('idx_history_events_mappings_name_value' in step for step in plan)
+    assert not any(step.startswith('SCAN H') for step in plan)
+
+    assert history.delete_history_events_by_identifier([exit_id], force_delete=True) is None
+    with database.conn.read_ctx() as cursor:
+        remaining = [row[0] for row in cursor.execute('SELECT identifier FROM history_events')]
+    assert remaining == [custom_id]

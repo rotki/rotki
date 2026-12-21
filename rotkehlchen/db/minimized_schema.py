@@ -101,6 +101,7 @@ MINIMIZED_USER_DB_INDEXES = {
     "idx_history_events_type": "createindexifnotexistsidx_history_events_typeonhistory_events(type)",
     "idx_history_events_subtype": "createindexifnotexistsidx_history_events_subtypeonhistory_events(subtype)",
     "idx_history_events_ignored": "createindexifnotexistsidx_history_events_ignoredonhistory_events(ignored)",
+    "idx_history_events_mappings_name_value": "createindexifnotexistsidx_history_events_mappings_name_valueonhistory_events_mappings(name,value,parent_identifier)",
     "idx_timed_balances_currency_timestamp_category_value": "createindexifnotexistsidx_timed_balances_currency_timestamp_category_valueontimed_balances(currency,timestamp,category,usd_value)",
     "idx_bitcoin_events_addresses_address": "createindexifnotexistsidx_bitcoin_events_addresses_addressonbitcoin_events_addresses(address)",
     "idx_bitcoin_tx_io_address": "createindexifnotexistsidx_bitcoin_tx_io_addressonbitcoin_tx_io(address)",
