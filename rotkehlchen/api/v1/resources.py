@@ -2872,10 +2872,12 @@ class AssetIconsResource(BaseMethodView):
     patch_schema = SingleAssetWithOraclesIdentifierSchema()
     upload_schema = AssetIconUploadSchema()
 
+    @require_loggedin_user()
     @use_kwargs(upload_schema, location='json')
     def put(self, asset: Asset, file: Path) -> Response:
         return self.rest_api.upload_asset_icon(asset=asset, filepath=file)
 
+    @require_loggedin_user()
     @use_kwargs(upload_schema, location='form_and_file')
     def post(self, asset: Asset, file: FileStorage) -> Response:
         """
@@ -2887,6 +2889,7 @@ class AssetIconsResource(BaseMethodView):
             file.save(str(filepath))
             return self.rest_api.upload_asset_icon(asset=asset, filepath=filepath)
 
+    @require_loggedin_user()
     @use_kwargs(patch_schema, location='json')
     def patch(self, asset: AssetWithOracles) -> Response:
         return self.rest_api.refresh_asset_icon(asset=asset)
