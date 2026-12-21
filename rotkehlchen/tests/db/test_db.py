@@ -151,6 +151,7 @@ from rotkehlchen.types import (
     ExternalService,
     ExternalServiceApiCredentials,
     HexColorCode,
+    LiquidityPoolProfitCalculationMethod,
     SupportedBlockchain,
     Timestamp,
     TimestampMS,
@@ -203,6 +204,7 @@ TABLES_AT_INIT = [
     'event_metrics',
     'event_cost_basis',
     'cost_basis_checkpoints',
+    'user_liquidity_pools',
     'ignored_actions',
     'nfts',
     'history_events',
@@ -602,6 +604,7 @@ def test_writing_fetching_data(data_dir, username, sql_vm_instructions_cb):
         'evmchains_to_skip_detection': DEFAULT_CHAINS_TO_SKIP_DETECTION,
         'disabled_chain_queries': DEFAULT_DISABLED_CHAIN_QUERIES,
         'cost_basis_method': CostBasisMethod.FIFO,
+        'lp_profit_calculation_method': LiquidityPoolProfitCalculationMethod.VALUE,
         'treat_eth2_as_eth': DEFAULT_TREAT_ETH2_AS_ETH,
         'eth_staking_taxable_after_withdrawal_enabled': DEFAULT_ETH_STAKING_TAXABLE_AFTER_WITHDRAWAL_ENABLED,  # noqa: E501
         'address_name_priority': DEFAULT_ADDRESS_NAME_PRIORITY,

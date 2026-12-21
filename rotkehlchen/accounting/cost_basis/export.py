@@ -72,6 +72,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     load_cost_basis_event_rows,
     parse_incomplete_swap_leg_ids,
     query_pnl_report_summary,
+    resolve_cost_basis_row_rule,
     resolve_effective_rule_label,
 )
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
@@ -527,11 +528,13 @@ class _ExportContext:
             result: tuple[RuleInformation | None, bool] = (None, True)
         else:
             result = (
-                self.rule_resolver.resolve_info(
+                resolve_cost_basis_row_rule(
+                    self.rule_resolver,
                     event_identifier=row.event_identifier,
                     event_type=row.event_type,
                     event_subtype=row.event_subtype,
                     counterparty=row.counterparty,
+                    position_disposal_amount=row.position_disposal_amount,
                 ),
                 False,
             )
@@ -656,6 +659,7 @@ def _get_disposal_lots_and_amount(row: CostBasisEventRow) -> tuple[list[dict[str
         is_taxable=row.is_taxable,
         amount=row.amount,
         lots_consumed=row.lots_consumed,
+        position_disposal_amount=row.position_disposal_amount,
     )
 
 
@@ -1369,7 +1373,11 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
         # Consolidation events store zero on `history_events.amount`, carrying the moved validator
         # principal on `row.eth2_principal`.
         effective_amount = (
-            row.eth2_principal.amount if row.eth2_principal is not None else row.amount
+            row.position_disposal_amount
+            if row.position_disposal_amount is not None
+            else row.eth2_principal.amount
+            if row.eth2_principal is not None
+            else row.amount
         )
         leading, middle, trailing = ctx.common_event_parts(row, amount=effective_amount)
         if row.direction == CostBasisDirection.RECEIVE.value:
@@ -1381,6 +1389,7 @@ def _iter_acquisitions_rows(ctx: _ExportContext) -> Iterator[tuple[str, ...]]:
                 total_basis_str = (
                     str(row.eth2_principal.basis)
                     if row.eth2_principal is not None
+                    else str(row.pool_basis) if row.pool_basis is not None
                     else str(effective_amount * basis_unit)
                 )
             basis_source = row.basis_source or ''

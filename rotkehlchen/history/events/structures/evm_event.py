@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Any, Final, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -52,6 +52,17 @@ ALL_DETAILS_KEYS = {
 }
 
 BRIDGE_EXTRA_DATA_KEY: Final = 'bridge'
+LP_OPERATION_EXTRA_DATA_KEY: Final = 'lp_operation'
+
+
+class LiquidityPoolOperationExtraData(TypedDict, total=False):
+    pool_id: str
+    pool_address: str
+    lp_token: str
+    operation_id: str
+    operation_type: Literal['join', 'exit']
+    incomplete: bool
+    payout_count: int
 
 
 class BridgeExtraData(TypedDict, total=False):

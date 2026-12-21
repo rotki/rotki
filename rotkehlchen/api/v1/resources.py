@@ -29,6 +29,7 @@ from rotkehlchen.api.v1.schemas import (
     AccountingReportsSchema,
     AccountingRuleConflictsPagination,
     AccountingRulesQuerySchema,
+    AddLiquidityPoolSchema,
     AddressbookAddressesSchema,
     AddressbookInsertSchema,
     AddressbookUpdateSchema,
@@ -146,6 +147,8 @@ from rotkehlchen.api.v1.schemas import (
     IntegerIdentifierSchema,
     InternalTxConflictsSchema,
     LidoCsmNodeOperatorSchema,
+    LiquidityPoolSchema,
+    LiquidityPoolsQuerySchema,
     LocationAliasDeleteSchema,
     LocationAliasSchema,
     LocationCreateSchema,
@@ -3816,6 +3819,38 @@ class ExportHistoryDownloadResource(BaseMethodView):
         return self.rest_api.download_history_events_csv(file_path=file_path)
 
 
+class LiquidityPoolsResource(BaseMethodView):
+    get_schema = LiquidityPoolsQuerySchema()
+    put_schema = AddLiquidityPoolSchema()
+    delete_schema = LiquidityPoolSchema()
+
+    @require_loggedin_user()
+    @use_kwargs(get_schema, location='json_and_query')
+    def get(self, chain_id: ChainID | None) -> Response:
+        return self.rest_api.get_liquidity_pools(chain_id=chain_id)
+
+    @require_loggedin_user()
+    @use_kwargs(put_schema, location='json')
+    def put(
+            self,
+            chain_id: ChainID,
+            address: ChecksumEvmAddress,
+            label: str | None,
+            lp_token_address: ChecksumEvmAddress | None,
+    ) -> Response:
+        return self.rest_api.add_liquidity_pool(
+            chain_id=chain_id,
+            address=address,
+            label=label,
+            lp_token_address=lp_token_address,
+        )
+
+    @require_loggedin_user()
+    @use_kwargs(delete_schema, location='json')
+    def delete(self, chain_id: ChainID, address: ChecksumEvmAddress) -> Response:
+        return self.rest_api.remove_liquidity_pool(chain_id=chain_id, address=address)
+
+
 class AccountingRulesResource(BaseMethodView):
 
     delete_schema = IntegerIdentifierSchema()
@@ -4521,8 +4556,21 @@ class TriggerTaskResource(BaseMethodView):
 
     @require_loggedin_user()
     @use_kwargs(post_schema, location='json')
-    def post(self, async_query: bool, task: TaskName) -> Response:
-        return self.rest_api.trigger_task(async_query=async_query, task=task)
+    def post(
+            self,
+            async_query: bool,
+            task: TaskName,
+            protocol: str | None,
+            chain_id: ChainID | None,
+            pool_address: ChecksumEvmAddress | None,
+    ) -> Response:
+        return self.rest_api.trigger_task(
+            async_query=async_query,
+            task=task,
+            protocol=protocol,
+            chain_id=chain_id,
+            pool_address=pool_address,
+        )
 
 
 class SchedulerResource(BaseMethodView):

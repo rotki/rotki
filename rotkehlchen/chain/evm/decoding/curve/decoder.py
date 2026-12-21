@@ -1,5 +1,6 @@
 import logging
-from typing import TYPE_CHECKING, Any
+from collections import Counter
+from typing import TYPE_CHECKING, Any, Literal
 
 from rotkehlchen.assets.asset import Asset, UnderlyingToken
 from rotkehlchen.assets.utils import (
@@ -30,6 +31,7 @@ from rotkehlchen.chain.evm.decoding.curve.constants import (
     MINTED_CRV,
     REMOVE_LIQUIDITY_EVENTS,
     REMOVE_LIQUIDITY_IMBALANCE,
+    REMOVE_LIQUIDITY_ONE_CLASSIC,
     REMOVE_LIQUIDITY_TOKEN_COUNTS,
     TOKEN_EXCHANGE,
     TOKEN_EXCHANGE_CRYPTO,
@@ -55,7 +57,6 @@ from rotkehlchen.chain.evm.decoding.structures import (
     EvmDecodingOutput,
     TransferEnrichmentOutput,
 )
-from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.constants.resolver import evm_address_to_identifier
@@ -63,6 +64,10 @@ from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import NotERC20Conformant, NotERC721Conformant
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.events.structures.evm_event import (
+    LP_OPERATION_EXTRA_DATA_KEY,
+    LiquidityPoolOperationExtraData,
+)
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
@@ -89,6 +94,26 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+def _removal_payouts(tx_log: EvmTxReceiptLog) -> Counter[int] | None:
+    """Parse only the raw payout amounts, excluding fees, burned shares and supply."""
+    topic = tx_log.topics[0]
+    # RemoveLiquidityOne variants put the payout in different slots. A lone burn
+    # without its receipt is already incomplete under the shared grouping rules.
+    if topic not in REMOVE_LIQUIDITY_TOKEN_COUNTS:
+        return None
+
+    start = 0
+    if (count := REMOVE_LIQUIDITY_TOKEN_COUNTS[topic]) is None:
+        offset = int.from_bytes(tx_log.data[:32])
+        start = offset + 32
+        count = int.from_bytes(tx_log.data[offset:start])
+    if count == 0 or start + count * 32 > len(tx_log.data):
+        return None
+    return Counter(
+        int.from_bytes(tx_log.data[i:i + 32]) for i in range(start, start + count * 32, 32)
+    )
 
 
 class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMixin):
@@ -166,14 +191,7 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
 
         This resolves the pool's LP token address and creates the single LP token entry if valid.
         """
-        with GlobalDBHandler().conn.read_ctx() as cursor:
-            lp_token_address = get_curve_address_from_cache(
-                cursor=cursor,
-                cache_type=CacheType.CURVE_POOL_ADDRESS,
-                chain_id=self.node_inquirer.chain_id,
-                cache_value=pool_address,
-            )
-        if lp_token_address is None:
+        if (lp_token_address := self._pool_lp_address(pool_address)) is None:
             return
 
         try:
@@ -306,6 +324,61 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         assert isinstance(pools, dict), 'CurveDecoder cache_data[0] is not a dict'
         return pools
 
+    @staticmethod
+    def _tag_liquidity_operation(
+            tx_log: EvmTxReceiptLog,
+            lp_token: Asset,
+            operation_type: Literal['join', 'exit'],
+            events: list[EvmEvent],
+    ) -> LiquidityPoolOperationExtraData:
+        operation = LiquidityPoolOperationExtraData(
+            pool_address=tx_log.address,
+            lp_token=lp_token.identifier,
+            operation_id=f'log:{tx_log.log_index}',
+            operation_type=operation_type,
+        )
+        for event in events:
+            event.extra_data = (event.extra_data or {}) | {LP_OPERATION_EXTRA_DATA_KEY: operation}
+
+        return operation
+
+    def _pool_lp_address(self, pool: ChecksumEvmAddress) -> ChecksumEvmAddress | None:
+        with GlobalDBHandler().conn.read_ctx() as cursor:
+            return get_curve_address_from_cache(
+                cursor=cursor,
+                cache_type=CacheType.CURVE_POOL_ADDRESS,
+                chain_id=self.node_inquirer.chain_id,
+                cache_value=pool,
+            )
+
+    def _deposit_pool_log(
+            self,
+            tx_log: EvmTxReceiptLog,
+            provider: ChecksumEvmAddress,
+            all_logs: list[EvmTxReceiptLog],
+    ) -> EvmTxReceiptLog:
+        """Follow a zap into a metapool only when it forwards the base pool shares there."""
+        if provider not in self.curve_deposit_contracts:
+            return tx_log
+
+        lp_address = self._pool_lp_address(tx_log.address) or tx_log.address
+        forwarded_to = None
+        for other in all_logs[all_logs.index(tx_log) + 1:]:
+            if len(other.topics) < 2:
+                continue
+            if other.topics[0] in ADD_LIQUIDITY_EVENTS or other.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE:  # noqa: E501
+                if other.address == forwarded_to and other.topics[1] == tx_log.topics[1]:
+                    return other
+                break
+
+            if (
+                other.topics[0] == ERC20_OR_ERC721_TRANSFER and len(other.topics) == 3 and
+                other.address == lp_address and bytes_to_address(other.topics[1]) == provider
+            ):
+                forwarded_to = bytes_to_address(other.topics[2])
+
+        return tx_log
+
     def _decode_curve_remove_events(
             self,
             transaction: EvmTransaction,
@@ -316,158 +389,179 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
     ) -> EvmDecodingOutput:
         """Decode information related to withdrawing assets from curve pools"""
         withdrawal_events: list[EvmEvent] = []
-        return_event: EvmEvent | None = None
+        lp_address = self._pool_lp_address(tx_log.address)
+        is_zap = user_or_contract_address in self.curve_deposit_contracts
+        owner = user_or_contract_address
+        return_addresses = {ZERO_ADDRESS, tx_log.address}
+        if is_zap or tx_log.topics[0] in REMOVE_LIQUIDITY_IMBALANCE:
+            owner = transaction.from_address
+            return_addresses.add(user_or_contract_address)
+
+        lp_token = evm_address_to_identifier(
+            lp_address, self.node_inquirer.chain_id,
+        ) if lp_address is not None else None
+        payouts = _removal_payouts(tx_log)
+        if payouts is None and tx_log.topics[0] in REMOVE_LIQUIDITY_TOKEN_COUNTS:
+            return DEFAULT_EVM_DECODING_OUTPUT
+        converted_payouts = 0
+        if (
+            payouts is not None and tx_log.topics[0] in REMOVE_LIQUIDITY_IMBALANCE and
+            owner != user_or_contract_address
+        ):
+            # Lending zaps redeem e.g. yUSDC for USDC at a different exchange rate.
+            converted_payouts = payouts.total() - payouts[0]
+            payouts = None
+
+        for return_event in decoded_events:
+            if (
+                return_event.event_type != HistoryEventType.SPEND or
+                return_event.event_subtype != HistoryEventSubType.NONE or
+                return_event.location_label != owner or
+                return_event.address not in return_addresses or
+                LP_OPERATION_EXTRA_DATA_KEY in (return_event.extra_data or {}) or
+                (lp_token is not None and return_event.asset.identifier != lp_token)
+            ):
+                continue
+
+            try:
+                lp_asset = return_event.asset.resolve_to_crypto_asset()
+            except (UnknownAsset, WrongAssetType):
+                self.notify_user(event=return_event, counterparty=CPT_CURVE)
+                continue
+
+            if (
+                lp_token is not None or tx_log.topics[0] != REMOVE_LIQUIDITY_ONE_CLASSIC or
+                asset_raw_value(return_event.amount, lp_asset) == int.from_bytes(tx_log.data[:32])
+            ):
+                break
+        else:
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        return_event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
+        return_event.counterparty = CPT_CURVE
+        return_event.notes = f'Return {return_event.amount} {lp_asset.symbol}'
+        withdrawn_assets: set[Asset] = set()
         for event in decoded_events:
+            if (
+                LP_OPERATION_EXTRA_DATA_KEY in (event.extra_data or {}) or
+                (payouts is None and event.asset in withdrawn_assets)
+            ):
+                continue
+
+            from_aave = tx_log.address in self.aave_pools and event.counterparty in (
+                CPT_AAVE_V1, CPT_AAVE_V2, CPT_AAVE_V3,
+            )
+            aave_withdrawal = (
+                from_aave and event.location_label == tx_log.address and
+                event.event_type == HistoryEventType.WITHDRAWAL and
+                event.event_subtype == HistoryEventSubType.REDEEM_WRAPPED
+            )
+            if not aave_withdrawal and not (
+                event.event_type == HistoryEventType.RECEIVE and
+                event.event_subtype == HistoryEventSubType.NONE and
+                event.location_label == owner and (
+                    event.address == tx_log.address or from_aave or
+                    (is_zap and event.address == user_or_contract_address)
+                )
+            ):
+                continue
+
             try:
                 crypto_asset = event.asset.resolve_to_crypto_asset()
             except (UnknownAsset, WrongAssetType):
                 self.notify_user(event=event, counterparty=CPT_CURVE)
                 continue
 
-            if (  # Withdraw eth
-                event.event_type == HistoryEventType.RECEIVE and
-                event.event_subtype == HistoryEventSubType.NONE and
-                event.asset == self.native_currency and
-                event.location_label == user_or_contract_address
-            ):
-                event.event_type = HistoryEventType.WITHDRAWAL
-                event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
-                event.counterparty = CPT_CURVE
-                event.notes = f'Remove {event.amount} {crypto_asset.symbol} from {tx_log.address} curve pool'  # noqa: E501
-                withdrawal_events.append(event)
-            elif (  # Withdraw send wrapped
-                event.event_type == HistoryEventType.SPEND and
-                event.event_subtype in {HistoryEventSubType.NONE, HistoryEventSubType.RETURN_WRAPPED} and  # noqa: E501
-                event.location_label == transaction.from_address and
-                (
-                    user_or_contract_address == event.location_label or
-                    user_or_contract_address in self.curve_deposit_contracts or
-                    tx_log.topics[0] in REMOVE_LIQUIDITY_IMBALANCE
-                )
-            ):
-                # Check if the amount matches an amount in the REMOVE_LIQUIDITY event data
-                # to prevent false matches with unrelated spend events (e.g. paraswap swaps)
-                if (token_count := REMOVE_LIQUIDITY_TOKEN_COUNTS.get(tx_log.topics[0])) is not None:  # noqa: E501
-                    token_amounts = [
-                        int.from_bytes(tx_log.data[i:i + 32]) for i in
-                        range(0, token_count * 32, 32)
-                    ]
-                    if asset_raw_value(amount=event.amount, asset=crypto_asset) not in token_amounts:  # noqa: E501
-                        continue  # Event is not a withdrawal event.
+            if payouts is not None:
+                raw_amount = asset_raw_value(event.amount, crypto_asset)
+                if payouts[raw_amount] == 0:
+                    continue
+                payouts[raw_amount] -= 1
+            if aave_withdrawal:
+                event.location_label = owner
+            event.event_type = HistoryEventType.WITHDRAWAL
+            event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
+            event.counterparty = CPT_CURVE
+            event.notes = f'Remove {event.amount} {crypto_asset.symbol} from {tx_log.address} curve pool'  # noqa: E501
+            withdrawal_events.append(event)
+            withdrawn_assets.add(event.asset)
 
-                event.event_type = HistoryEventType.SPEND
-                event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
-                event.counterparty = CPT_CURVE
-                event.notes = f'Return {event.amount} {crypto_asset.symbol}'
-                return_event = event
-            elif (  # Withdraw receive asset
-                tx_log.address in self.pools and
-                event.location_label is not None and (
-                    transaction.from_address == user_or_contract_address or
-                    self.base.is_tracked(string_to_evm_address(event.location_label))
-                ) and (
-                    # The removal may be done by a zap or a router on behalf of the tracked
-                    # address, but it may equally be an aggregator routing a swap through the
-                    # pool, in which case the tracked address receives from the aggregator and
-                    # never from curve. Require the funds to have come from curve, or the
-                    # transaction to target it, before claiming the receive as a withdrawal.
-                    self._is_curve_address(event.address) or
-                    self._is_curve_address(transaction.to_address)
-                )
-            ):
-                notes = f'Remove {event.amount} {crypto_asset.symbol} from {tx_log.address} curve pool'  # noqa: E501
-                if (  # Raw event
-                    event.event_type == HistoryEventType.RECEIVE and
-                    event.event_subtype == HistoryEventSubType.NONE
-                ):
-                    event.event_type = HistoryEventType.WITHDRAWAL
-                    event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED
-                    event.counterparty = CPT_CURVE
-                    event.notes = notes
-                    withdrawal_events.append(event)
-                elif (  # Is already decoded by aave
-                    tx_log.address in self.aave_pools and
-                    event.event_type == HistoryEventType.WITHDRAWAL and
-                    event.event_subtype == HistoryEventSubType.REDEEM_WRAPPED and
-                    event.location_label == tx_log.address and
-                    event.counterparty in (CPT_AAVE_V1, CPT_AAVE_V2, CPT_AAVE_V3)
-                ):
-                    event.location_label = user_or_contract_address
-                    event.notes = notes
-                    event.counterparty = CPT_CURVE
-                    withdrawal_events.append(event)
-            # Two conditions below handle withdrawals from metapools via zap contracts. In this
-            # case there are 2 RemoveLiquidity events emitted. One for withdrawing from the
-            # metapool and one for withdrawing from the underlying pool. This means that this
-            # decoding method is executed twice. Between 2 RemoveLiquidity events an extra transfer
-            # can occur, and we have to handle it together with the events that were decoded in the
-            # first run (i.e. those that already have proper event type and counterparty set) in
-            # order to have extra_data properly populated for accounting. Same happens for deposits
-            # in another method below.
-            elif (
-                event.event_type == HistoryEventType.WITHDRAWAL and
-                event.event_subtype == HistoryEventSubType.REDEEM_WRAPPED and
-                event.counterparty == CPT_CURVE
-            ):
-                withdrawal_events.append(event)
-            elif (
-                event.event_type == HistoryEventType.SPEND and
-                event.event_subtype == HistoryEventSubType.RETURN_WRAPPED and
-                event.counterparty == CPT_CURVE
-            ):
-                return_event = event
-
-        if return_event is not None:  # find withdrawn assets through the logs
-            withdrawn_assets = [event.asset for event in withdrawal_events] + [
-                withdrawn_asset
-                for i_log in all_logs[all_logs.index(tx_log) + 1:] if (
-                    (len(i_log.topics) > 0) and
-                    (i_log.topics[0] == ERC20_OR_ERC721_TRANSFER) and
-                    (bytes_to_address(i_log.topics[1]) == return_event.address) and
-                    self.base.is_tracked(bytes_to_address(i_log.topics[2])) and
-                    (withdrawn_asset := self._read_curve_asset(
-                        asset_address=i_log.address,
-                        encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
-                    )) is not None
-                )
-            ]
-
-            # Make sure that the order is the following:
-            # 1. Return pool token event
-            # 2. Withdrawal 1
-            # 3. Withdrawal 2
-            # etc.
-            if len(withdrawn_assets) > 0:
-                # for deposit zap contracts, this is handled using an action item
+        operation = self._tag_liquidity_operation(
+            tx_log, return_event.asset, 'exit', [return_event, *withdrawal_events],
+        )
+        action_items = []
+        if is_zap or not self.base.is_tracked(user_or_contract_address):
+            # A metapool zap can emit a second removal before paying out. Stop at
+            # the next user transfer to the zap, which starts a separate operation.
+            burns: dict[ChecksumEvmAddress, int] = {}
+            for other in all_logs[all_logs.index(tx_log) + 1:]:
                 if (
-                    user_or_contract_address in self.curve_deposit_contracts or
-                    self.base.is_tracked(user_or_contract_address) is False
+                    payouts is not None and len(other.topics) >= 2 and
+                    other.topics[0] in REMOVE_LIQUIDITY_EVENTS and
+                    other.topics[1] == tx_log.topics[1] and
+                    (burn := burns.pop(self._pool_lp_address(other.address) or other.address, None)) is not None and  # noqa: E501
+                    payouts[burn] > 0 and (underlying := _removal_payouts(other)) is not None
                 ):
-                    action_items = [ActionItem(
-                        action='transform',
-                        from_event_type=HistoryEventType.RECEIVE,
-                        from_event_subtype=HistoryEventSubType.NONE,
-                        asset=withdrawal_asset,
-                        to_event_type=HistoryEventType.WITHDRAWAL,
-                        to_event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
-                        to_notes=f'Remove {{amount}} {{symbol}} from {tx_log.address} curve pool',  # amount and symbol set at actionitem process  # noqa: E501
-                        to_counterparty=CPT_CURVE,
-                    ) for withdrawal_asset in withdrawn_assets]
-                    action_items[0].paired_events_data = ((return_event,), True)
-                    return EvmDecodingOutput(action_items=action_items)
+                    # The zap burned an intermediate LP payout for these underlying tokens.
+                    payouts[burn] -= 1
+                    payouts.update(underlying)
+                    continue
 
-                maybe_reshuffle_events(
-                    ordered_events=[return_event] + withdrawal_events,
-                    events_list=decoded_events,
-                )
+                if len(other.topics) != 3 or other.topics[0] != ERC20_OR_ERC721_TRANSFER:
+                    continue
 
+                sender = bytes_to_address(other.topics[1])
+                recipient = bytes_to_address(other.topics[2])
+                if sender == owner and recipient == return_event.address:
+                    break
+                if sender != return_event.address:
+                    continue
+                if recipient == ZERO_ADDRESS:
+                    burns[other.address] = int.from_bytes(other.data)
+                    continue
+                if recipient != owner or (asset := self._read_curve_asset(
+                    asset_address=other.address,
+                    encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
+                )) is None:
+                    continue
+
+                raw_amount = int.from_bytes(other.data)
+                if payouts is not None:
+                    if payouts[raw_amount] == 0:
+                        continue
+                    payouts[raw_amount] -= 1
+
+                action_items.append(ActionItem(
+                    action='transform',
+                    from_event_type=HistoryEventType.RECEIVE,
+                    from_event_subtype=HistoryEventSubType.NONE,
+                    asset=asset,
+                    amount=asset_normalized_value(raw_amount, asset.resolve_to_crypto_asset()),
+                    location_label=owner,
+                    to_event_type=HistoryEventType.WITHDRAWAL,
+                    to_event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+                    to_notes=f'Remove {{amount}} {{symbol}} from {tx_log.address} curve pool',
+                    to_counterparty=CPT_CURVE,
+                    extra_data={LP_OPERATION_EXTRA_DATA_KEY: operation},
+                ))
         else:
-            log.error(
-                f'Expected to see a return pool token event and '
-                f'withdrawal events for a curve pool, but have not found them. '
-                f'Tx_hash: {transaction.tx_hash!s} '
-                f'User address: {user_or_contract_address}',
+            maybe_reshuffle_events(
+                ordered_events=[return_event, *withdrawal_events],
+                events_list=decoded_events,
             )
+
+        payout_count = len(withdrawal_events) + len(action_items)
+        if (
+            payout_count < converted_payouts or
+            (payouts is not None and payouts.total() > payouts[0])
+        ):
+            operation['incomplete'] = True
+        if action_items:
+            # A matching log schedules a transform. It can still fail to produce a wallet leg.
+            if (payouts is not None or converted_payouts > 0) and payout_count > 1:
+                operation['payout_count'] = payout_count
+            action_items[0].paired_events_data = ((return_event,), True)
+            return EvmDecodingOutput(action_items=action_items)
 
         return DEFAULT_EVM_DECODING_OUTPUT
 
@@ -481,37 +575,58 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
     ) -> EvmDecodingOutput:
         """Decode information related to depositing assets in curve pools"""
         is_direct_pool_interaction = transaction.to_address == tx_log.address
-        # A deposit zap is also the AddLiquidity provider when an aggregator routes a swap
-        # through a curve pool. There the transaction sender never deposits: their funds go to
-        # the aggregator, which happens to add liquidity with the exact same amount, so the
-        # amount check below can't tell the two apart. Only take the zap as evidence that the
-        # sender deposited when the transaction itself targets curve.
-        deposits_through_zap = (
-            user_or_contract_address in self.curve_deposit_contracts and
-            self._is_curve_address(transaction.to_address)
+        # An aggregator may use a zap while swapping. Match the user's transfer
+        # to the provider or the targeted Curve contract, never to the aggregator.
+        zap_addresses = set()
+        if user_or_contract_address in self.curve_deposit_contracts:
+            zap_addresses.add(user_or_contract_address)
+            if (
+                transaction.to_address is not None and
+                self._is_curve_address(transaction.to_address)
+            ):
+                zap_addresses.add(transaction.to_address)
+
+        pool_log = self._deposit_pool_log(tx_log, user_or_contract_address, all_logs)
+        display_pool_address = pool_log.address if pool_log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE else tx_log.address  # noqa: E501
+        lp_address = self._pool_lp_address(pool_log.address)
+        is_deposit_and_stake = transaction.to_address == DEPOSIT_AND_STAKE_ZAP and any(
+            log.topics and log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE for log in all_logs
         )
-        display_pool_address = tx_log.address
-        if (
-            user_or_contract_address in self.curve_deposit_contracts and
-            tx_log.topics[0] in ADD_LIQUIDITY_EVENTS
-        ):
-            # Some zap routes emit AddLiquidity for an intermediate pool first and then
-            # AddLiquidityInDepositAndStake for the terminal metapool.
-            for i_log in all_logs[all_logs.index(tx_log) + 1:]:
-                if (
-                    len(i_log.topics) == 0 or
-                    i_log.topics[0] != ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE or
-                    i_log.address not in self.pools
-                ):
-                    continue
+        offset = 0
+        if tx_log.topics[0] == ADD_LIQUIDITY_DYNAMIC_ASSETS:
+            offset = int.from_bytes(tx_log.data[:32])
+            token_count = int.from_bytes(tx_log.data[offset:offset + 32])
+            offset += 32
+        elif tx_log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE:
+            # Historical uncached pools also emit this topic without a zap.
+            token_count = len(self.pools.get(tx_log.address, [])) or sum(
+                1 for event in decoded_events if (
+                    event.event_type == HistoryEventType.SPEND and
+                    event.event_subtype == HistoryEventSubType.NONE and
+                    event.location_label == user_or_contract_address and
+                    event.address == tx_log.address
+                )
+            )
+        else:
+            token_count = ADD_LIQUIDITY_TOKEN_COUNTS.get(tx_log.topics[0], 0)
 
-                display_pool_address = i_log.address
-                break
-
+        token_amounts = {
+            int.from_bytes(tx_log.data[i:i + 32])
+            for i in range(offset, min(len(tx_log.data), offset + token_count * 32), 32)
+        }
         deposit_events: list[EvmEvent] = []
+        deposited_assets: set[Asset] = set()
         receive_event: EvmEvent | None = None
-        received_asset: Asset | None = None
+        pending_join = None
         for event in decoded_events:
+            if (operation := (event.extra_data or {}).get(LP_OPERATION_EXTRA_DATA_KEY)):
+                if operation.get('operation_id') == f'log:{pool_log.log_index}':
+                    pending_join = operation
+                continue
+
+            if event.asset in deposited_assets:
+                continue
+
             try:
                 crypto_asset = event.asset.resolve_to_crypto_asset()
             except (UnknownAsset, WrongAssetType):
@@ -522,6 +637,7 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 event.event_type == HistoryEventType.SPEND and
                 event.event_subtype == HistoryEventSubType.NONE and
                 event.asset == self.native_currency and
+                event.address == tx_log.address and
                 event.location_label == user_or_contract_address
             ):
                 event.event_type = HistoryEventType.DEPOSIT
@@ -529,10 +645,16 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 event.counterparty = CPT_CURVE
                 event.notes = f'Deposit {event.amount} {crypto_asset.symbol} in curve pool'
                 deposit_events.append(event)
+                deposited_assets.add(event.asset)
             elif (  # Deposit receive pool token
                 event.event_type == HistoryEventType.RECEIVE and
                 event.event_subtype == HistoryEventSubType.NONE and
                 event.location_label == user_or_contract_address and
+                receive_event is None and
+                event.address in (ZERO_ADDRESS, tx_log.address) and
+                (lp_address is None or event.asset.identifier == evm_address_to_identifier(
+                    lp_address, self.node_inquirer.chain_id,
+                )) and
                 (tx_log.address in self.pools or is_direct_pool_interaction)
             ):
                 event.event_type = HistoryEventType.RECEIVE
@@ -544,15 +666,6 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 event.event_type == HistoryEventType.SPEND and
                 event.event_subtype == HistoryEventSubType.NONE
             ):
-                is_deposit_and_stake = (
-                    transaction.to_address == DEPOSIT_AND_STAKE_ZAP and
-                    any(
-                        len(i_log.topics) > 0 and
-                        i_log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE
-                        for i_log in all_logs
-                    )
-                )  # check if this is a deposit-and-stake operation
-
                 if (
                     (
                         tx_log.address in self.pools or
@@ -561,52 +674,16 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                     ) and
                     is_deposit_and_stake is False and
                     (
-                        event.location_label == user_or_contract_address or
+                        (
+                            event.location_label == user_or_contract_address and
+                            event.address == tx_log.address
+                        ) or
                         (
                             event.location_label == transaction.from_address and
-                            (
-                                deposits_through_zap or
-                                event.address in self.curve_deposit_contracts
-                            )
+                            event.address in zap_addresses
                         )
                     )
                 ):
-                    # Likely the spend event for a deposit, but the matching is not very tight,
-                    # so we need to also check if the amount matches an amount in the tx_log.
-                    if tx_log.topics[0] == ADD_LIQUIDITY_DYNAMIC_ASSETS:  # Token amounts are in a dynamic array  # noqa: E501
-                        offset = int.from_bytes(tx_log.data[0:32])
-                        token_amounts_len = int.from_bytes(tx_log.data[offset:offset + 32])
-                        offset += 32  # move offset after length bytes
-                        token_amounts = [
-                            int.from_bytes(tx_log.data[offset + i * 32:offset + (i + 1) * 32])
-                            for i in range(token_amounts_len)
-                        ]
-                    elif tx_log.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE:
-                        # For some historical pools this topic is used without a zap call.
-                        # If the pool is unknown to cache, infer token count from spend events.
-                        token_count = len(self.pools.get(tx_log.address, []))
-                        if token_count == 0:
-                            token_count = len([
-                                maybe_spend
-                                for maybe_spend in decoded_events
-                                if (
-                                    maybe_spend.event_type == HistoryEventType.SPEND and
-                                    maybe_spend.event_subtype == HistoryEventSubType.NONE and
-                                    maybe_spend.location_label == user_or_contract_address and
-                                    maybe_spend.address == tx_log.address
-                                )
-                            ])
-                        token_amounts = [
-                            int.from_bytes(tx_log.data[i:i + 32]) for i in
-                            range(0, token_count * 32, 32)
-                        ]
-                    else:  # Token amounts are in a fixed size array
-                        token_count = ADD_LIQUIDITY_TOKEN_COUNTS.get(tx_log.topics[0], 0)
-                        token_amounts = [
-                            int.from_bytes(tx_log.data[i:i + 32]) for i in
-                            range(0, token_count * 32, 32)
-                        ]
-
                     raw_amount = asset_raw_value(amount=event.amount, asset=crypto_asset)
                     # Some zap paths emit AddLiquidity amounts for intermediate assets while
                     # user transfers are done with another token (e.g. wxDAI -> 3CRV).
@@ -617,10 +694,11 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                         event.location_label == transaction.from_address and
                         event.asset.is_evm_token() and
                         any(
-                            len(i_log.topics) > 0 and
+                            len(i_log.topics) == 3 and
                             i_log.topics[0] == ERC20_OR_ERC721_TRANSFER and
                             i_log.address == event.asset.resolve_to_evm_token().evm_address and
                             bytes_to_address(i_log.topics[1]) == event.address and
+                            bytes_to_address(i_log.topics[2]) == tx_log.address and
                             int.from_bytes(i_log.data) == raw_amount
                             for i_log in all_logs
                         )
@@ -632,6 +710,7 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                     event.counterparty = CPT_CURVE
                     event.notes = f'Deposit {event.amount} {crypto_asset.symbol} in curve pool {display_pool_address}'  # noqa: E501
                     deposit_events.append(event)
+                    deposited_assets.add(event.asset)
                 elif is_deposit_and_stake:
                     # when depositing in a gauge with deposit and stake
                     # we need to check if there is a transfer targeting the same contract address
@@ -649,87 +728,67 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
 
                         event.extra_data = {'address_pool_tokens_received': i_log.address}
                         break
-            elif (
-                event.event_type == HistoryEventType.DEPOSIT and
-                event.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED and
-                event.counterparty == CPT_CURVE
-            ):
-                deposit_events.append(event)
-            elif (
-                event.event_type == HistoryEventType.RECEIVE and
-                event.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED and
-                event.counterparty == CPT_CURVE
-            ):
-                receive_event = event
-                received_asset = event.asset
 
-        if received_asset is None:  # find lp_tokens through the logs
-            lp_and_gauge_token_addresses = None
-            for x_log in all_logs:
-                # first search for the pool address, because it may come after the receive event
-                if len(x_log.topics) > 0 and x_log.topics[0] in ADD_LIQUIDITY_EVENTS:
-                    lp_and_gauge_token_addresses = get_lp_and_gauge_token_addresses(
-                        pool_address=x_log.address,
-                        chain_id=self.node_inquirer.chain_id,
-                    )
-
+        if pending_join is not None:
+            # The base pool already queued the receipt. Only attach the new deposits.
+            for event in deposit_events:
+                event.extra_data = (event.extra_data or {}) | {LP_OPERATION_EXTRA_DATA_KEY: pending_join}  # noqa: E501
+        elif receive_event is not None:
+            self._tag_liquidity_operation(
+                pool_log, receive_event.asset, 'join', [*deposit_events, receive_event],
+            )
+            maybe_reshuffle_events(
+                ordered_events=[*deposit_events, receive_event],
+                events_list=decoded_events,
+            )
+        elif deposit_events and (
+            user_or_contract_address in self.curve_deposit_contracts or
+            any(event.address in self.curve_deposit_contracts for event in deposit_events)
+        ):
             deposit_addresses = {event.address for event in deposit_events} | {ZERO_ADDRESS}
-            for i_log in all_logs[all_logs.index(tx_log) + 1:]:
-                if (  # find the first log after deposit, where user receives the token from a deposit address  # noqa: E501
-                    (len(i_log.topics) > 0) and
-                    (i_log.topics[0] == ERC20_OR_ERC721_TRANSFER) and
-                    (bytes_to_address(i_log.topics[1]) in deposit_addresses) and
-                    self.base.is_tracked(bytes_to_address(i_log.topics[2])) and
-                    (
-                        lp_and_gauge_token_addresses is None or
-                        i_log.address in lp_and_gauge_token_addresses or
-                        bytes_to_address(i_log.topics[1]) in self.curve_deposit_contracts
-                    ) and
-                    (received_asset := self._read_curve_asset(
-                        asset_address=i_log.address,
-                        encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
-                    )) is not None
+            lp_tokens = get_lp_and_gauge_token_addresses(
+                pool_address=pool_log.address,
+                chain_id=self.node_inquirer.chain_id,
+            )
+            for other in all_logs[all_logs.index(tx_log) + 1:]:
+                if not other.topics:
+                    continue
+                if other is not pool_log and (
+                    other.topics[0] in ADD_LIQUIDITY_EVENTS or
+                    other.topics[0] == ADD_LIQUIDITY_IN_DEPOSIT_AND_STAKE
                 ):
                     break
 
-        # Make sure that the order is the following:
-        # 1. Receive pool token event
-        # 2. Deposit 1
-        # 3. Deposit 2
-        # etc.
-        if (
-            (
-                user_or_contract_address in self.curve_deposit_contracts or
-                any(event.address in self.curve_deposit_contracts for event in deposit_events)
-            ) and
-            len(deposit_events) > 0 and
-            received_asset is not None
-        ):  # for deposit zap contracts, this is handled using an action item
-            return EvmDecodingOutput(
-                action_items=[ActionItem(
+                if (
+                    len(other.topics) != 3 or other.topics[0] != ERC20_OR_ERC721_TRANSFER or
+                    (sender := bytes_to_address(other.topics[1])) not in deposit_addresses or
+                    bytes_to_address(other.topics[2]) != transaction.from_address or
+                    (other.address not in lp_tokens and (
+                        lp_address is not None or sender not in self.curve_deposit_contracts
+                    )) or
+                    (received_asset := self._read_curve_asset(
+                        asset_address=other.address,
+                        encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
+                    )) is None
+                ):
+                    continue
+
+                operation = self._tag_liquidity_operation(
+                    pool_log, received_asset, 'join', deposit_events,
+                )
+                return EvmDecodingOutput(action_items=[ActionItem(
                     action='transform',
                     from_event_type=HistoryEventType.RECEIVE,
                     from_event_subtype=HistoryEventSubType.NONE,
                     asset=received_asset,
+                    amount=asset_normalized_value(int.from_bytes(other.data), received_asset.resolve_to_crypto_asset()),  # noqa: E501
+                    location_label=transaction.from_address,
                     to_event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
-                    to_notes='Receive {amount} {symbol} after depositing in a curve pool',  # amount and symbol set at actionitem process  # noqa: E501
+                    to_notes='Receive {amount} {symbol} after depositing in a curve pool',
                     to_counterparty=CPT_CURVE,
+                    extra_data={LP_OPERATION_EXTRA_DATA_KEY: operation},
                     paired_events_data=(deposit_events, True),
-                )],
-            )
-
-        if receive_event is not None and len(deposit_events) > 0:
-            maybe_reshuffle_events(
-                ordered_events=deposit_events + [receive_event],
-                events_list=decoded_events,
-            )
-        else:
-            log.warning(  # can happen as part of complicated swaps
-                f'Expected to see a receive pool token event and deposit '
-                f'events for a curve pool, but have not found them. '
-                f'Tx_hash: {transaction.tx_hash!s} '
-                f'User address: {user_or_contract_address}',
-            )
+                )])
 
         return DEFAULT_EVM_DECODING_OUTPUT
 
@@ -840,7 +899,10 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         spend_event: EvmEvent | None = None
         receive_event: EvmEvent | None = None
         for event in context.decoded_events:
-            if event.address not in swapping_contracts:
+            if (
+                event.address not in swapping_contracts or
+                LP_OPERATION_EXTRA_DATA_KEY in (event.extra_data or {})
+            ):
                 continue
 
             crypto_asset = event.asset.resolve_to_crypto_asset()
@@ -1044,50 +1106,53 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
             except (WrongAssetType, UnknownAsset):
                 gauge_token = None
 
+        is_deposit = context.tx_log.topics[0] == DEPOSIT_TOPIC_V2
+        expected_type = HistoryEventType.SPEND if is_deposit else HistoryEventType.RECEIVE
         for event in context.decoded_events:
-            if (  # first check against common conditions for gauge deposits
-                event.location_label == provider and
-                (event.address == gauge_address or event.address in self.curve_deposit_contracts) and  # noqa: E501
-                event.asset.is_evm_token() and
-                (
-                    (  # case of staking using deposit_and_stake
-                        event.extra_data is not None and
-                        (
-                            (
-                                (gauge_amount := event.extra_data.get('gauge_tokens')) is not None and  # user sends tokens of the pool # noqa: E501
-                                gauge_amount == raw_amount
-                            ) or (
-                                (pool_token_address := event.extra_data.get('address_pool_tokens_received')) is not None and  # case of underlying pools like 3crv in eure-3crv. The user sends USDC but the gauge received 3crv # noqa: E501
-                                pool_token_address in pool_tokens
-                            )
-                        )
-                    ) or
-                    event.amount == asset_normalized_value(  # direct deposit in the gauge
-                        amount=raw_amount,
-                        asset=(evm_asset := event.asset.resolve_to_evm_token()),
-                    )
-                )
+            extra = event.extra_data or {}
+            if (
+                LP_OPERATION_EXTRA_DATA_KEY in extra or event.location_label != provider or
+                (event.address != gauge_address and event.address not in self.curve_deposit_contracts) or  # noqa: E501
+                not event.asset.is_evm_token()
             ):
-                evm_asset = event.asset.resolve_to_evm_token()
-                event.counterparty = CPT_CURVE
-                found_event_modifying_balances = True
-                gauge_events.append(event)
-                if context.tx_log.topics[0] == DEPOSIT_TOPIC_V2:
-                    event.event_type = HistoryEventType.DEPOSIT
-                    event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED if gauge_token is not None else HistoryEventSubType.DEPOSIT_TO_PROTOCOL  # noqa: E501
-                    event.notes = f'Deposit {event.amount} {evm_asset.symbol} into {gauge_address} curve gauge'  # noqa: E501
-                    from_event_type = HistoryEventType.RECEIVE
-                    pair_subtype = HistoryEventSubType.RECEIVE_WRAPPED
-                    event.extra_data = None
-                    pair_note = 'Receive {{amount}} {symbol} after depositing in {address} curve gauge'  # noqa: E501
-                else:  # Withdraw
-                    event.event_type = HistoryEventType.WITHDRAWAL
-                    event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED if gauge_token is not None else HistoryEventSubType.WITHDRAW_FROM_PROTOCOL  # noqa: E501
-                    event.notes = f'Withdraw {event.amount} {evm_asset.symbol} from {gauge_address} curve gauge'  # noqa: E501
-                    from_event_type = HistoryEventType.SPEND
-                    pair_subtype = HistoryEventSubType.RETURN_WRAPPED
-                    event.extra_data = None
-                    pair_note = 'Return {{amount}} {symbol} to withdraw from {address} curve gauge'
+                continue
+
+            # Deposit-and-stake may have classified the outgoing transfer already.
+            # Its gauge receives LP tokens rather than the user's underlying asset.
+            deposit_and_stake = is_deposit and (
+                extra.get('gauge_tokens') == raw_amount or
+                extra.get('address_pool_tokens_received') in pool_tokens
+            )
+            if event.event_type != expected_type and not (
+                deposit_and_stake and event.event_type == HistoryEventType.DEPOSIT
+            ):
+                continue
+
+            evm_asset = event.asset.resolve_to_evm_token()
+            if not deposit_and_stake and event.amount != asset_normalized_value(
+                amount=raw_amount, asset=evm_asset,
+            ):
+                continue
+
+            event.counterparty = CPT_CURVE
+            found_event_modifying_balances = True
+            gauge_events.append(event)
+            if is_deposit:
+                event.event_type = HistoryEventType.DEPOSIT
+                event.event_subtype = HistoryEventSubType.DEPOSIT_FOR_WRAPPED if gauge_token is not None else HistoryEventSubType.DEPOSIT_TO_PROTOCOL  # noqa: E501
+                event.notes = f'Deposit {event.amount} {evm_asset.symbol} into {gauge_address} curve gauge'  # noqa: E501
+                from_event_type = HistoryEventType.RECEIVE
+                pair_subtype = HistoryEventSubType.RECEIVE_WRAPPED
+                event.extra_data = None
+                pair_note = 'Receive {{amount}} {symbol} after depositing in {address} curve gauge'
+            else:  # Withdraw
+                event.event_type = HistoryEventType.WITHDRAWAL
+                event.event_subtype = HistoryEventSubType.REDEEM_WRAPPED if gauge_token is not None else HistoryEventSubType.WITHDRAW_FROM_PROTOCOL  # noqa: E501
+                event.notes = f'Withdraw {event.amount} {evm_asset.symbol} from {gauge_address} curve gauge'  # noqa: E501
+                from_event_type = HistoryEventType.SPEND
+                pair_subtype = HistoryEventSubType.RETURN_WRAPPED
+                event.extra_data = None
+                pair_note = 'Return {{amount}} {symbol} to withdraw from {address} curve gauge'
 
         # `pair_note` is formatted twice, first below with `symbol` and `address`. `amount` is left
         # due to double {}. Then later in the action item `amount` is replaced by its value.

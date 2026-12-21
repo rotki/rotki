@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import partial
+from itertools import batched
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from sqlcipher3 import dbapi2 as sqlcipher
@@ -40,6 +41,7 @@ from rotkehlchen.db.constants import (
     HISTORY_BASE_ENTRY_FIELDS,
     HISTORY_BASE_ENTRY_LENGTH,
     HISTORY_MAPPING_KEY_STATE,
+    LP_PROFIT_EXTRA_DATA_KEY,
     SQL_VARIABLE_CHUNK_SIZE,
     TX_DECODED,
     HistoryEventLinkType,
@@ -1853,9 +1855,8 @@ class DBHistoryEvents:
         """
         Edit a history entry to the DB with information provided by the user.
         NOTE: extra_data is preserved when the given event has none, since the edit
-        schemas of some entry types provide no control over it. The system-managed
-        matched_asset_movement key is also carried over to edits that do replace
-        extra_data, as only the unlink endpoint may remove it.
+        schemas of some entry types provide no control over it. Edits replacing
+        extra_data also carry over omitted matching and liquidity pool metadata.
         Marks the event with the specified mapping state if provided.
         Only tracks modification for balance/cost-basis cache invalidation if fields
         consumed by balance or cost-basis processing change (including on-chain
@@ -1887,12 +1888,14 @@ class DBHistoryEvents:
                 # so an edit must not wipe it (e.g. events matched to asset movements).
                 event.extra_data = old_extra_data
             else:
-                for matched_key in ('matched_asset_movement', 'matched_bridge', 'liquidity_pool'):
-                    if (
-                        (matched := old_extra_data.get(matched_key)) is not None and
-                        (event.extra_data is None or matched_key not in event.extra_data)
-                    ):  # tied to the history_event_links table, which user edits don't touch
-                        event.extra_data = (event.extra_data or {}) | {matched_key: matched}
+                for key in (
+                    'matched_asset_movement', 'matched_bridge', 'liquidity_pool',
+                    'lp_operation', LP_PROFIT_EXTRA_DATA_KEY,
+                ):
+                    if key in old_extra_data and (
+                        event.extra_data is None or key not in event.extra_data
+                    ):
+                        event.extra_data = (event.extra_data or {}) | {key: old_extra_data[key]}
 
         if save_backup:
             self.save_history_event_backup(write_cursor=write_cursor, identifier=event.identifier)
@@ -1969,6 +1972,8 @@ class DBHistoryEvents:
             ) and
             old_btc_notes == new_btc_notes and
             old_extra.get('liquidity_pool') == new_extra.get('liquidity_pool') and
+            old_extra.get('lp_operation') == new_extra.get('lp_operation') and
+            old_extra.get(LP_PROFIT_EXTRA_DATA_KEY) == new_extra.get(LP_PROFIT_EXTRA_DATA_KEY) and
             old_extra.get('source_validator_index') == new_extra.get('source_validator_index') and
             old_extra.get('target_validator_index') == new_extra.get('target_validator_index') and
             old_matched_movement == new_matched_movement
@@ -2116,7 +2121,78 @@ class DBHistoryEvents:
                 ) != 1:
                     return f'Tried to remove history event with id {identifier} which does not exist'  # noqa: E501
 
+        if identifiers:
+            self._delete_orphaned_lp_profit_adjustments(
+                deleted_identifiers=identifiers,
+                force_delete=force_delete,
+            )
+
         return None
+
+    def _delete_orphaned_lp_profit_adjustments(
+            self,
+            deleted_identifiers: list[int],
+            force_delete: bool,
+    ) -> None:
+        """Remove uncustomized LP profit adjustments whose source exit event was deleted."""
+        with self.db.user_write() as write_cursor:
+            lp_state = HistoryMappingState.LP_PROFIT_ADJUSTMENT.serialize_for_db()
+            customized_state = HistoryMappingState.CUSTOMIZED.serialize_for_db()
+            rows: list[tuple[int, str, int]] = []
+            for batch in batched(deleted_identifiers, SQL_VARIABLE_CHUNK_SIZE, strict=False):
+                placeholders = ','.join('?' * len(batch))
+                rows.extend(write_cursor.execute(
+                    'SELECT H.identifier, H.group_identifier, H.entry_type '
+                    'FROM history_events_mappings M '
+                    'JOIN history_events H ON H.identifier=M.parent_identifier '
+                    'WHERE M.name=? AND M.value=? '
+                    'AND H.extra_data IS NOT NULL AND json_valid(H.extra_data) '
+                    f'AND json_extract(H.extra_data, ?) IN ({placeholders}) '
+                    'AND NOT EXISTS ('
+                    'SELECT 1 FROM history_events_mappings C '
+                    'WHERE C.parent_identifier=H.identifier AND C.name=? AND C.value=?'
+                    ')',
+                    (
+                        HISTORY_MAPPING_KEY_STATE,
+                        lp_state,
+                        f'$.{LP_PROFIT_EXTRA_DATA_KEY}.exit_event_id',
+                        *batch,
+                        HISTORY_MAPPING_KEY_STATE,
+                        customized_state,
+                    ),
+                ))
+            if len(rows) == 0:
+                return
+
+            to_delete: list[int] = []
+            if force_delete:
+                to_delete = [row[0] for row in rows]
+            else:
+                evm_btc = (
+                    HistoryBaseEntryType.EVM_EVENT.serialize_for_db(),
+                    HistoryBaseEntryType.BITCOIN_EVENT.serialize_for_db(),
+                )
+                by_group: dict[str, list[tuple[int, int]]] = {}
+                for ev_id, group_id, entry_type in rows:
+                    by_group.setdefault(group_id, []).append((ev_id, entry_type))
+                for group_id, group_rows in by_group.items():
+                    if any(entry_type in evm_btc for _, entry_type in group_rows):
+                        total_in_group = write_cursor.execute(
+                            'SELECT COUNT(*) FROM history_events WHERE group_identifier=?',
+                            (group_id,),
+                        ).fetchone()[0]
+                        if total_in_group <= len(group_rows):
+                            continue
+                    to_delete.extend(ev_id for ev_id, _ in group_rows)
+
+            if to_delete:
+                for batch in batched(to_delete, SQL_VARIABLE_CHUNK_SIZE, strict=False):
+                    delete_placeholders = ','.join('?' * len(batch))
+                    self.delete_events_and_track(
+                        write_cursor=write_cursor,
+                        where_clause=f'WHERE identifier IN ({delete_placeholders})',
+                        where_bindings=tuple(batch),
+                    )
 
     def reset_eth_staking_data(
             self,

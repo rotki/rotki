@@ -1085,6 +1085,17 @@ CREATE TABLE IF NOT EXISTS event_metrics (
 );
 """
 
+DB_CREATE_USER_LIQUIDITY_POOLS = """
+CREATE TABLE IF NOT EXISTS user_liquidity_pools (
+    chain_id INTEGER NOT NULL,
+    address TEXT NOT NULL,
+    lp_token_address TEXT,
+    label TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (chain_id, address)
+);
+"""
+
 # Cost basis annotations of history events, one row per event, bucket and direction. The lot
 # columns are set for the receive direction and the consumption columns for the spend one.
 DB_CREATE_EVENT_COST_BASIS = """
@@ -1147,6 +1158,7 @@ CREATE INDEX IF NOT EXISTS idx_history_events_asset ON history_events(asset);
 CREATE INDEX IF NOT EXISTS idx_history_events_type ON history_events(type);
 CREATE INDEX IF NOT EXISTS idx_history_events_subtype ON history_events(subtype);
 CREATE INDEX IF NOT EXISTS idx_history_events_ignored ON history_events(ignored);
+CREATE INDEX IF NOT EXISTS idx_history_events_mappings_name_value ON history_events_mappings(name, value, parent_identifier);
 CREATE INDEX IF NOT EXISTS idx_timed_balances_currency_timestamp_category_value ON timed_balances(currency, timestamp, category, usd_value);
 CREATE INDEX IF NOT EXISTS idx_bitcoin_events_addresses_address ON bitcoin_events_addresses(address);
 CREATE INDEX IF NOT EXISTS idx_bitcoin_tx_io_address ON bitcoin_tx_io(address);
@@ -1268,6 +1280,7 @@ BEGIN TRANSACTION;
 {DB_CREATE_BLOCKCHAIN_BALANCES_CACHE}
 {DB_CREATE_DATA_ISSUES}
 {DB_CREATE_EVENT_METRICS}
+{DB_CREATE_USER_LIQUIDITY_POOLS}
 {DB_CREATE_EVENT_COST_BASIS}
 {DB_CREATE_COST_BASIS_CHECKPOINTS}
 {DB_CREATE_BUCKET_PROCESSING_STOPS}

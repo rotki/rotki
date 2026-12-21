@@ -90,6 +90,7 @@ from rotkehlchen.db.constants import (
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType, DBCursor
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.db.liquidity_pools import mark_lp_profit_stale
 from rotkehlchen.db.locations import DBLocations
 from rotkehlchen.db.misc import detect_sqlcipher_version, evaluate_integrity_check_rows
 from rotkehlchen.db.pending_transactions import PendingTransactionsTracker
@@ -966,7 +967,9 @@ class DBHandler:
             )
         )
         previous_settings = (
-            self.get_settings(write_cursor) if is_accounting_update_enabled() else None
+            self.get_settings(write_cursor)
+            if is_accounting_update_enabled() or settings.lp_profit_calculation_method is not None
+            else None
         )
         settings_dict = settings.serialize()
         # Settings whose value is an empty string and which support being unset
@@ -997,6 +1000,11 @@ class DBHandler:
             mark_stale_from_ts(write_cursor=write_cursor, from_ts=0, include_cost_basis=False)
         if previous_settings is not None:
             new_settings = self.get_settings(write_cursor)
+            if (
+                previous_settings.lp_profit_calculation_method !=
+                new_settings.lp_profit_calculation_method
+            ):
+                mark_lp_profit_stale(write_cursor)
             if any(
                 getattr(previous_settings, name) != getattr(new_settings, name)
                 for name in COST_BASIS_SETTINGS

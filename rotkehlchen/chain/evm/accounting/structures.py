@@ -31,6 +31,7 @@ class EventsAccountantCallback(Protocol):
 class TxAccountingTreatment(DBCharEnumMixIn):
     SWAP = auto()
     BASIS_TRANSFER = auto()
+    LIQUIDITY_POOL = 12  # DB character L, preserving A and B for existing treatments
 
 
 ACCOUNTING_SETTING_DB_TUPLE = tuple[

@@ -1,12 +1,15 @@
 from contextlib import suppress
 from typing import TYPE_CHECKING, Final, cast
+from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.utils import TokenEncounterInfo, get_or_create_evm_token
+from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.binance_sc.modules.curve.constants import (
     CURVE_SWAP_ROUTER_NG as CURVE_SWAP_ROUTER_NG_BSC,
 )
@@ -18,15 +21,23 @@ from rotkehlchen.chain.ethereum.modules.curve.constants import (
     GAUGE_BRIBE_V2,
     VOTING_ESCROW,
 )
-from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
+from rotkehlchen.chain.evm.constants import DEPOSIT_TOPIC_V2, WITHDRAW_TOPIC_V2, ZERO_ADDRESS
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.curve.constants import (
+    ADD_LIQUIDITY_3_ASSETS,
+    ADD_LIQUIDITY_EVENTS,
     CHILD_LIQUIDITY_GAUGE_FACTORY,
     CPT_CURVE,
     DEPOSIT_AND_STAKE_ZAP,
+    REMOVE_LIQUIDITY_3_ASSETS,
+    REMOVE_LIQUIDITY_EVENTS,
+    REMOVE_LIQUIDITY_IMBALANCE,
 )
+from rotkehlchen.chain.evm.decoding.structures import DecoderContext
+from rotkehlchen.chain.evm.node_inquirer import WeightedNode
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
-from rotkehlchen.chain.evm.types import string_to_evm_address
-from rotkehlchen.constants import ZERO
+from rotkehlchen.chain.evm.types import NodeName, string_to_evm_address
+from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import (
     A_BSC_BNB,
     A_CRV,
@@ -61,12 +72,17 @@ from rotkehlchen.tests.fixtures.messages import MockedWsMessage
 from rotkehlchen.tests.unit.decoders.test_zerox import A_POLYGON_POS_USDT
 from rotkehlchen.tests.unit.test_types import LEGACY_TESTS_INDEXER_ORDER
 from rotkehlchen.tests.utils.ethereum import get_decoded_events_of_transaction
-from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_event,
+    make_ethereum_transaction,
+    make_evm_tx_hash,
+)
 from rotkehlchen.types import (
     CacheType,
     ChainID,
     EvmInternalTransaction,
     EvmTransaction,
+    SupportedBlockchain,
     Timestamp,
     TimestampMS,
     TokenKind,
@@ -212,6 +228,12 @@ def test_curve_deposit(database, ethereum_transaction_decoder):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xDeBF20617708857ebe4F679508E7b7863a8A8EeE',
+                'lp_token': 'eip155:1/erc20:0xFd2a8fA60Abd58Efe3EeE34dd494cD491dC14900',
+                'operation_id': 'log:397',
+                'operation_type': 'join',
+            }}),
             asset=A_DAI,
             amount=FVal('401746.57'),
             location_label=location_label,
@@ -225,6 +247,7 @@ def test_curve_deposit(database, ethereum_transaction_decoder):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=lp_data,
             asset=A_USDT,
             amount=FVal('25977.37'),
             location_label=location_label,
@@ -238,6 +261,7 @@ def test_curve_deposit(database, ethereum_transaction_decoder):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=EvmToken('eip155:1/erc20:0xFd2a8fA60Abd58Efe3EeE34dd494cD491dC14900'),
             amount=FVal('392698.416886553664731892'),
             location_label=location_label,
@@ -356,6 +380,12 @@ def test_curve_deposit_eth(database, ethereum_transaction_decoder):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xDC24316b9AE028F1497c275EB9192a3Ea0f67022',
+                'lp_token': 'eip155:1/erc20:0x06325440D014e39736583c165C2963BA99fAf14E',
+                'operation_id': 'log:415',
+                'operation_type': 'join',
+            }}),
             asset=A_ETH,
             amount=FVal('0.2'),
             location_label=location_label,
@@ -369,6 +399,7 @@ def test_curve_deposit_eth(database, ethereum_transaction_decoder):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=lp_data,
             asset=EvmToken('eip155:1/erc20:0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84'),
             amount=FVal('0.19993786'),
             location_label=location_label,
@@ -382,6 +413,7 @@ def test_curve_deposit_eth(database, ethereum_transaction_decoder):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=EvmToken('eip155:1/erc20:0x06325440D014e39736583c165C2963BA99fAf14E'),
             amount=FVal('0.385232873991059423'),
             location_label=location_label,
@@ -438,6 +470,12 @@ def test_curve_deposit_add_liquidity_in_deposit_and_stake_topic(
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xC26b89A667578ec7b3f11b2F98d6Fd15C07C54ba',
+                'lp_token': 'eip155:1/erc20:0x29059568bB40344487d62f7450E78b8E6C74e0e5',
+                'operation_id': 'log:508',
+                'operation_type': 'join',
+            }}),
             asset=A_ETH,
             amount=FVal('14.810410938822695976'),
             location_label=user_address,
@@ -451,6 +489,7 @@ def test_curve_deposit_add_liquidity_in_deposit_and_stake_topic(
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0x0bc529c00C6401aEF6D220BE8C6Ea1667F6Ad93e'),
             amount=FVal('7.529019141656075404'),
             location_label=user_address,
@@ -464,6 +503,7 @@ def test_curve_deposit_add_liquidity_in_deposit_and_stake_topic(
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0x29059568bB40344487d62f7450E78b8E6C74e0e5'),
             amount=FVal('10.268498108556229775'),
             location_label=user_address,
@@ -574,6 +614,12 @@ def test_curve_remove_liquidity(
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xF178C0b5Bb7e7aBF4e12A4838C7b7c5bA2C623c0',
+                'lp_token': 'eip155:1/erc20:0xcee60cFa923170e4f8204AE08B4fA6A3F5656F3a',
+                'operation_id': 'log:508',
+                'operation_type': 'exit',
+            }}),
             asset=EvmToken('eip155:1/erc20:0xcee60cFa923170e4f8204AE08B4fA6A3F5656F3a'),
             amount=FVal('3108.372467134893484707'),
             location_label=location_label,
@@ -587,6 +633,7 @@ def test_curve_remove_liquidity(
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_LINK,
             amount=FVal('3120.992481448818559504'),
             location_label=location_label,
@@ -684,6 +731,12 @@ def test_curve_remove_liquidity_with_internal(database, ethereum_transaction_dec
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xDC24316b9AE028F1497c275EB9192a3Ea0f67022',
+                'lp_token': 'eip155:1/erc20:0x06325440D014e39736583c165C2963BA99fAf14E',
+                'operation_id': 'log:192',
+                'operation_type': 'exit',
+            }}),
             asset=EvmToken('eip155:1/erc20:0x06325440D014e39736583c165C2963BA99fAf14E'),
             amount=FVal('0.991695529556581896'),
             location_label=location_label,
@@ -697,6 +750,7 @@ def test_curve_remove_liquidity_with_internal(database, ethereum_transaction_dec
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_ETH,
             amount=FVal('1.02930131799766041'),
             location_label=location_label,
@@ -838,6 +892,12 @@ def test_curve_remove_imbalanced(database, ethereum_transaction_decoder):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x45F783CCE6B7FF23B2ab2D70e416cdb7D6055f51',
+                'lp_token': 'eip155:1/erc20:0xdF5e0e81Dff6FAF3A7e52BA697820c5e32D806A8',
+                'operation_id': 'log:2189',
+                'operation_type': 'exit',
+            }}),
             asset=EvmToken('eip155:1/erc20:0xdF5e0e81Dff6FAF3A7e52BA697820c5e32D806A8'),
             amount=FVal('584.093916507047953183'),
             location_label=location_label,
@@ -851,6 +911,7 @@ def test_curve_remove_imbalanced(database, ethereum_transaction_decoder):
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_USDC,
             amount=FVal('665.267705'),
             location_label=location_label,
@@ -890,6 +951,12 @@ def test_deposit_multiple_tokens(ethereum_transaction_decoder, ethereum_accounts
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xA5407eAE9Ba41422680e2e00537571bcC53efBfD',
+                'lp_token': 'eip155:1/erc20:0xC25a3A3b969415c80451098fa907EC722572917F',
+                'operation_id': 'log:80',
+                'operation_type': 'join',
+            }}),
             asset=A_DAI,
             amount=FVal('10'),
             location_label=user_address,
@@ -903,6 +970,7 @@ def test_deposit_multiple_tokens(ethereum_transaction_decoder, ethereum_accounts
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0xC25a3A3b969415c80451098fa907EC722572917F'),
             amount=FVal('9.423568821947938716'),
             location_label=user_address,
@@ -1323,6 +1391,12 @@ def test_curve_usdn_add_liquidity(ethereum_transaction_decoder, ethereum_account
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x0f9cb53Ebe405d49A0bbdBD291A65Ff571bC83e1',
+                'lp_token': 'eip155:1/erc20:0x4f3E8F405CF5aFC05D68142F3783bDfE13811522',
+                'operation_id': 'log:83',
+                'operation_type': 'join',
+            }}),
             asset=A_USDC,
             amount=FVal('761.396655'),
             location_label=user_address,
@@ -1336,6 +1410,7 @@ def test_curve_usdn_add_liquidity(ethereum_transaction_decoder, ethereum_account
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0x4f3E8F405CF5aFC05D68142F3783bDfE13811522'),
             amount=FVal('2676.003172633078929284'),
             location_label=user_address,
@@ -1377,6 +1452,13 @@ def test_curve_usdn_remove_liquidity(ethereum_transaction_decoder, ethereum_acco
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x0f9cb53Ebe405d49A0bbdBD291A65Ff571bC83e1',
+                'lp_token': 'eip155:1/erc20:0x4f3E8F405CF5aFC05D68142F3783bDfE13811522',
+                'operation_id': 'log:227',
+                'operation_type': 'exit',
+                'payout_count': 4,
+            }}),
             asset=Asset('eip155:1/erc20:0x4f3E8F405CF5aFC05D68142F3783bDfE13811522'),
             amount=FVal('22876.332126821513165437'),
             location_label=user_address,
@@ -1390,6 +1472,7 @@ def test_curve_usdn_remove_liquidity(ethereum_transaction_decoder, ethereum_acco
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0x674C6Ad92Fd080e4004b2312b45f796a192D27a0'),
             amount=FVal('25186.906071469663867559'),
             location_label=user_address,
@@ -1403,6 +1486,7 @@ def test_curve_usdn_remove_liquidity(ethereum_transaction_decoder, ethereum_acco
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_DAI,
             amount=FVal('93.260120972251887648'),
             location_label=user_address,
@@ -1416,6 +1500,7 @@ def test_curve_usdn_remove_liquidity(ethereum_transaction_decoder, ethereum_acco
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_USDC,
             amount=FVal('96.486847'),
             location_label=user_address,
@@ -1429,6 +1514,7 @@ def test_curve_usdn_remove_liquidity(ethereum_transaction_decoder, ethereum_acco
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_USDT,
             amount=FVal('70.225535'),
             location_label=user_address,
@@ -1469,6 +1555,12 @@ def test_3pool_add_liquidity(ethereum_transaction_decoder, ethereum_accounts, lo
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xc270b3B858c335B6BA5D5b10e2Da8a09976005ad',
+                'lp_token': 'eip155:1/erc20:0xc270b3B858c335B6BA5D5b10e2Da8a09976005ad',
+                'operation_id': 'log:71',
+                'operation_type': 'join',
+            }}),
             asset=A_USDT,
             amount=FVal('200000'),
             location_label=user_address,
@@ -1482,6 +1574,7 @@ def test_3pool_add_liquidity(ethereum_transaction_decoder, ethereum_accounts, lo
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0xc270b3B858c335B6BA5D5b10e2Da8a09976005ad'),
             amount=FVal('195463.032550265720355345'),
             location_label=user_address,
@@ -1522,6 +1615,13 @@ def test_3pool_remove_liquidity(ethereum_transaction_decoder, ethereum_accounts,
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xe9123CBC5d1EA65301D417193c40A72Ac8D53501',
+                'lp_token': 'eip155:1/erc20:0xe9123CBC5d1EA65301D417193c40A72Ac8D53501',
+                'operation_id': 'log:42',
+                'operation_type': 'exit',
+                'payout_count': 4,
+            }}),
             asset=Asset('eip155:1/erc20:0xe9123CBC5d1EA65301D417193c40A72Ac8D53501'),
             amount=FVal('95093.489007941270920107'),
             location_label=user_address,
@@ -1535,6 +1635,7 @@ def test_3pool_remove_liquidity(ethereum_transaction_decoder, ethereum_accounts,
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0x94A18d9FE00bab617fAD8B49b11e9F1f64Db6b36'),
             amount=FVal('56718.010997734097866656'),
             location_label=user_address,
@@ -1548,6 +1649,7 @@ def test_3pool_remove_liquidity(ethereum_transaction_decoder, ethereum_accounts,
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_DAI,
             amount=FVal('14119.166521016875857287'),
             location_label=user_address,
@@ -1561,6 +1663,7 @@ def test_3pool_remove_liquidity(ethereum_transaction_decoder, ethereum_accounts,
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_USDC,
             amount=FVal('16072.772093'),
             location_label=user_address,
@@ -1574,6 +1677,7 @@ def test_3pool_remove_liquidity(ethereum_transaction_decoder, ethereum_accounts,
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=A_USDT,
             amount=FVal('8326.299501'),
             location_label=user_address,
@@ -1618,6 +1722,12 @@ def test_remove_from_aave_pool(ethereum_transaction_decoder, ethereum_accounts, 
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xDeBF20617708857ebe4F679508E7b7863a8A8EeE',
+                'lp_token': 'eip155:1/erc20:0xFd2a8fA60Abd58Efe3EeE34dd494cD491dC14900',
+                'operation_id': 'log:186',
+                'operation_type': 'exit',
+            }}),
             asset=Asset('eip155:1/erc20:0xFd2a8fA60Abd58Efe3EeE34dd494cD491dC14900'),
             amount=FVal('2619.297635390037009904'),
             location_label=user_address,
@@ -1631,6 +1741,7 @@ def test_remove_from_aave_pool(ethereum_transaction_decoder, ethereum_accounts, 
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F'),
             amount=FVal('2904.458947543711333839'),
             location_label=user_address,
@@ -1675,6 +1786,12 @@ def test_deposit_via_zap_in_metapool(ethereum_transaction_decoder, ethereum_acco
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0xe9123CBC5d1EA65301D417193c40A72Ac8D53501',
+                'lp_token': 'eip155:1/erc20:0xe9123CBC5d1EA65301D417193c40A72Ac8D53501',
+                'operation_id': 'log:270',
+                'operation_type': 'join',
+            }}),
             asset=Asset('eip155:1/erc20:0x6B175474E89094C44Da98b954EedeAC495271d0F'),
             amount=FVal('0.000116887772996936'),
             location_label=user_address,
@@ -1688,6 +1805,7 @@ def test_deposit_via_zap_in_metapool(ethereum_transaction_decoder, ethereum_acco
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'),
             amount=FVal('960'),
             location_label=user_address,
@@ -1701,6 +1819,7 @@ def test_deposit_via_zap_in_metapool(ethereum_transaction_decoder, ethereum_acco
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0xe9123CBC5d1EA65301D417193c40A72Ac8D53501'),
             amount=FVal('958.206985908299016385'),
             location_label=user_address,
@@ -1745,6 +1864,12 @@ def test_no_zap_event(ethereum_transaction_decoder, ethereum_accounts, load_glob
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x5a6A4D54456819380173272A5E8E9B9904BdF41B',
+                'lp_token': 'eip155:1/erc20:0x5a6A4D54456819380173272A5E8E9B9904BdF41B',
+                'operation_id': 'log:114',
+                'operation_type': 'exit',
+            }}),
             asset=Asset('eip155:1/erc20:0x5a6A4D54456819380173272A5E8E9B9904BdF41B'),
             amount=FVal('44107.783344489319243346'),
             location_label=user_address,
@@ -1758,6 +1883,7 @@ def test_no_zap_event(ethereum_transaction_decoder, ethereum_accounts, load_glob
             location=LOCATION_ETHEREUM,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:1/erc20:0x99D8a9C45b2ecA8864373A26D1459e3Dff1e17F3'),
             amount=FVal('44587.625561888235283247'),
             location_label=user_address,
@@ -1845,6 +1971,12 @@ def test_curve_deposit_polygon(polygon_pos_inquirer, polygon_pos_accounts, load_
             location=LOCATION_POLYGON_POS,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x445FE580eF8d70FF569aB36e80c647af338db351',
+                'lp_token': 'eip155:137/erc20:0xE7a24EF0C5e95Ffb0f6684b813A78F2a3AD7D171',
+                'operation_id': 'log:2491',
+                'operation_type': 'join',
+            }}),
             asset=A_POLYGON_POS_USDT,
             amount=FVal(deposit_amount := '2.12'),
             location_label=polygon_pos_accounts[0],
@@ -1858,6 +1990,7 @@ def test_curve_deposit_polygon(polygon_pos_inquirer, polygon_pos_accounts, load_
             location=LOCATION_POLYGON_POS,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=EvmToken('eip155:137/erc20:0xE7a24EF0C5e95Ffb0f6684b813A78F2a3AD7D171'),
             amount=FVal(received_amount := '1.87538744644899407'),
             location_label=polygon_pos_accounts[0],
@@ -2083,6 +2216,12 @@ def test_deposit_via_zap_arbitrum(arbitrum_one_inquirer, arbitrum_one_accounts, 
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x73aF1150F265419Ef8a5DB41908B700C32D49135',
+                'lp_token': 'eip155:42161/erc20:0x030786336Bc7833D4325404A25FE451e4fde9807',
+                'operation_id': 'log:11',
+                'operation_type': 'join',
+            }}),
             asset=arbitrum_usdt,
             amount=FVal(deposit_amount := '10000'),
             location_label=arbitrum_one_accounts[0],
@@ -2096,6 +2235,7 @@ def test_deposit_via_zap_arbitrum(arbitrum_one_inquirer, arbitrum_one_accounts, 
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:42161/erc20:0x030786336Bc7833D4325404A25FE451e4fde9807'),
             amount=FVal(receive_amount := '10003.6614101799549838'),
             location_label=arbitrum_one_accounts[0],
@@ -2494,6 +2634,12 @@ def test_liquidity_withdrawal(
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x056C6C5e684CeC248635eD86033378Cc444459B0',
+                'lp_token': 'eip155:100/erc20:0x0CA1C1eC4EBf3CC67a9f545fF90a3795b318cA4a',
+                'operation_id': 'log:6',
+                'operation_type': 'exit',
+            }}),
             asset=Asset(f'eip155:100/erc20:{pool_address}'),
             amount=FVal(returned_amount := '850'),
             location_label=gnosis_accounts[0],
@@ -2507,6 +2653,7 @@ def test_liquidity_withdrawal(
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:100/erc20:0xcB444e90D8198415266c6a2724b7900fb12FC56E'),
             amount=FVal(removed_amount := '1656.600276747801451581'),
             location_label=gnosis_accounts[0],
@@ -2555,6 +2702,12 @@ def test_monerium_eure_v2(
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x056C6C5e684CeC248635eD86033378Cc444459B0',
+                'lp_token': 'eip155:100/erc20:0x0CA1C1eC4EBf3CC67a9f545fF90a3795b318cA4a',
+                'operation_id': 'log:7',
+                'operation_type': 'exit',
+            }}),
             asset=Asset(f'eip155:100/erc20:{pool_address}'),
             amount=FVal(returned_amount := '0.01'),
             location_label=gnosis_accounts[0],
@@ -2568,6 +2721,7 @@ def test_monerium_eure_v2(
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:100/erc20:0x420CA0f9B9b604cE0fd9C18EF134C705e5Fa3430'),
             amount=FVal(removed_amount := '0.019043275513941527'),
             location_label=gnosis_accounts[0],
@@ -2613,6 +2767,12 @@ def test_deposit_wxdai_and_eure_zap_with_intermediate_provider(
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x056C6C5e684CeC248635eD86033378Cc444459B0',
+                'lp_token': 'eip155:100/erc20:0x0CA1C1eC4EBf3CC67a9f545fF90a3795b318cA4a',
+                'operation_id': 'log:3012',
+                'operation_type': 'join',
+            }}),
             asset=Asset('eip155:100/erc20:0xcB444e90D8198415266c6a2724b7900fb12FC56E'),
             amount=FVal('1.029409850972877421'),
             location_label=user_address,
@@ -2626,6 +2786,7 @@ def test_deposit_wxdai_and_eure_zap_with_intermediate_provider(
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:100/erc20:0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d'),
             amount=FVal('1'),
             location_label=user_address,
@@ -2639,6 +2800,7 @@ def test_deposit_wxdai_and_eure_zap_with_intermediate_provider(
             location=LOCATION_GNOSIS,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:100/erc20:0x0CA1C1eC4EBf3CC67a9f545fF90a3795b318cA4a'),
             amount=FVal('1.00821844186401932'),
             location_label=user_address,
@@ -2831,6 +2993,12 @@ def test_deposit_eure_arb(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x590f7e2b211Fa5Ff7840Dd3c425B543363797701',
+                'lp_token': 'eip155:42161/erc20:0x590f7e2b211Fa5Ff7840Dd3c425B543363797701',
+                'operation_id': 'log:4',
+                'operation_type': 'join',
+            }}),
             asset=Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'),
             amount=FVal(450),
             location_label=user_address,
@@ -2844,6 +3012,7 @@ def test_deposit_eure_arb(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:42161/erc20:0x0c06cCF38114ddfc35e07427B9424adcca9F44F8'),
             amount=FVal(spend_amount := '434.893196273763834514'),
             location_label=user_address,
@@ -2857,6 +3026,7 @@ def test_deposit_eure_arb(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:42161/erc20:0x590f7e2b211Fa5Ff7840Dd3c425B543363797701'),
             amount=FVal(receive_amount := '441.715909134954896803'),
             location_label=user_address,
@@ -2904,6 +3074,12 @@ def test_withdraw_eure_arb(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.SPEND,
             event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x590f7e2b211Fa5Ff7840Dd3c425B543363797701',
+                'lp_token': 'eip155:42161/erc20:0x590f7e2b211Fa5Ff7840Dd3c425B543363797701',
+                'operation_id': 'log:34',
+                'operation_type': 'exit',
+            }}),
             asset=Asset('eip155:42161/erc20:0x590f7e2b211Fa5Ff7840Dd3c425B543363797701'),
             amount=FVal(returned_amount := '0.922876226485588454'),
             location_label=user_address,
@@ -2917,6 +3093,7 @@ def test_withdraw_eure_arb(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'),
             amount=FVal(usd_amount := '0.936957'),
             location_label=user_address,
@@ -2930,6 +3107,7 @@ def test_withdraw_eure_arb(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.WITHDRAWAL,
             event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:42161/erc20:0x0c06cCF38114ddfc35e07427B9424adcca9F44F8'),
             amount=FVal(eure_amount := '0.911449082134631299'),
             location_label=user_address,
@@ -2971,6 +3149,12 @@ def test_remove_liquidity_single_token(
         location=LOCATION_ARBITRUM_ONE,
         event_type=HistoryEventType.SPEND,
         event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        extra_data=(lp_data := {'lp_operation': {
+            'pool_address': '0xec090cf6DD891D2d014beA6edAda6e05E025D93d',
+            'lp_token': 'eip155:42161/erc20:0xec090cf6DD891D2d014beA6edAda6e05E025D93d',
+            'operation_id': 'log:16',
+            'operation_type': 'exit',
+        }}),
         asset=Asset('eip155:42161/erc20:0xec090cf6DD891D2d014beA6edAda6e05E025D93d'),
         amount=FVal(returned_amount := '870.17551855514354715'),
         location_label=user_address,
@@ -2984,6 +3168,7 @@ def test_remove_liquidity_single_token(
         location=LOCATION_ARBITRUM_ONE,
         event_type=HistoryEventType.WITHDRAWAL,
         event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        extra_data=lp_data,
         asset=Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'),
         amount=FVal(withdraw_amount := '886.525625'),
         location_label=user_address,
@@ -3029,6 +3214,12 @@ def test_remove_liquidity_single_token_2(
         location=LOCATION_ARBITRUM_ONE,
         event_type=HistoryEventType.SPEND,
         event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        extra_data=(lp_data := {'lp_operation': {
+            'pool_address': '0x590f7e2b211Fa5Ff7840Dd3c425B543363797701',
+            'lp_token': 'eip155:42161/erc20:0x590f7e2b211Fa5Ff7840Dd3c425B543363797701',
+            'operation_id': 'log:47',
+            'operation_type': 'exit',
+        }}),
         asset=Asset('eip155:42161/erc20:0x590f7e2b211Fa5Ff7840Dd3c425B543363797701'),
         amount=FVal(returned_amount := '1350.969635299814283615'),
         location_label=user_address,
@@ -3042,6 +3233,7 @@ def test_remove_liquidity_single_token_2(
         location=LOCATION_ARBITRUM_ONE,
         event_type=HistoryEventType.WITHDRAWAL,
         event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        extra_data=lp_data,
         asset=Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'),
         amount=FVal(withdraw_amount := '2920.389868'),
         location_label=user_address,
@@ -3083,6 +3275,12 @@ def test_remove_liquidity_two_assets(
         location=LOCATION_ARBITRUM_ONE,
         event_type=HistoryEventType.SPEND,
         event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        extra_data=(lp_data := {'lp_operation': {
+            'pool_address': '0xec090cf6DD891D2d014beA6edAda6e05E025D93d',
+            'lp_token': 'eip155:42161/erc20:0xec090cf6DD891D2d014beA6edAda6e05E025D93d',
+            'operation_id': 'log:3',
+            'operation_type': 'exit',
+        }}),
         asset=Asset('eip155:42161/erc20:0xec090cf6DD891D2d014beA6edAda6e05E025D93d'),
         amount=FVal(returned_amount := '419.974883941064112722'),
         location_label=user_address,
@@ -3096,6 +3294,7 @@ def test_remove_liquidity_two_assets(
         location=LOCATION_ARBITRUM_ONE,
         event_type=HistoryEventType.WITHDRAWAL,
         event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        extra_data=lp_data,
         asset=Asset('eip155:42161/erc20:0x498Bf2B1e120FeD3ad3D42EA2165E9b73f99C1e5'),
         amount=FVal(crvusd_amount := '337.171267571218817998'),
         location_label=user_address,
@@ -3109,6 +3308,7 @@ def test_remove_liquidity_two_assets(
         location=LOCATION_ARBITRUM_ONE,
         event_type=HistoryEventType.WITHDRAWAL,
         event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        extra_data=lp_data,
         asset=Asset('eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'),
         amount=FVal(usdc_amount := '90.372027'),
         location_label=user_address,
@@ -3251,6 +3451,12 @@ def test_twocrypto_deposit(
         location=LOCATION_ETHEREUM,
         event_type=HistoryEventType.DEPOSIT,
         event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        extra_data=(lp_data := {'lp_operation': {
+            'pool_address': '0x027B40F5917FCd0eac57d7015e120096A5F92ca9',
+            'lp_token': 'eip155:1/erc20:0x027B40F5917FCd0eac57d7015e120096A5F92ca9',
+            'operation_id': 'log:304',
+            'operation_type': 'join',
+        }}),
         asset=zchf_asset,
         amount=FVal(deposit_amount := '953.855328974744584417'),
         location_label=user_address,
@@ -3264,6 +3470,7 @@ def test_twocrypto_deposit(
         location=LOCATION_ETHEREUM,
         event_type=HistoryEventType.RECEIVE,
         event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+        extra_data=lp_data,
         asset=Asset('eip155:1/erc20:0x027B40F5917FCd0eac57d7015e120096A5F92ca9'),
         amount=FVal(receive_amount := '533.862999780688452678'),
         location_label=user_address,
@@ -3306,6 +3513,12 @@ def test_twocrypto_removal(
         location=LOCATION_ETHEREUM,
         event_type=HistoryEventType.SPEND,
         event_subtype=HistoryEventSubType.RETURN_WRAPPED,
+        extra_data=(lp_data := {'lp_operation': {
+            'pool_address': '0x027B40F5917FCd0eac57d7015e120096A5F92ca9',
+            'lp_token': 'eip155:1/erc20:0x027B40F5917FCd0eac57d7015e120096A5F92ca9',
+            'operation_id': 'log:357',
+            'operation_type': 'exit',
+        }}),
         asset=Asset('eip155:1/erc20:0x027B40F5917FCd0eac57d7015e120096A5F92ca9'),
         amount=FVal(returned_amount := '432.539002351991550616'),
         location_label=user_address,
@@ -3319,6 +3532,7 @@ def test_twocrypto_removal(
         location=LOCATION_ETHEREUM,
         event_type=HistoryEventType.WITHDRAWAL,
         event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        extra_data=lp_data,
         asset=Asset('eip155:1/erc20:0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E'),  # crvUSD
         amount=FVal(withdraw_amount := '970.408206249179642535'),
         location_label=user_address,
@@ -3361,6 +3575,12 @@ def test_tricrypto_deposit(
         location=LOCATION_ETHEREUM,
         event_type=HistoryEventType.DEPOSIT,
         event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        extra_data=(lp_data := {'lp_operation': {
+            'pool_address': '0x7F86Bf177Dd4F3494b841a37e810A34dD56c829B',
+            'lp_token': 'eip155:1/erc20:0x7F86Bf177Dd4F3494b841a37e810A34dD56c829B',
+            'operation_id': 'log:165',
+            'operation_type': 'join',
+        }}),
         asset=Asset('eip155:1/erc20:0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599'),
         amount=FVal(deposit_amount := '0.00056854'),
         location_label=user_address,
@@ -3374,6 +3594,7 @@ def test_tricrypto_deposit(
         location=LOCATION_ETHEREUM,
         event_type=HistoryEventType.RECEIVE,
         event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+        extra_data=lp_data,
         asset=Asset('eip155:1/erc20:0x7F86Bf177Dd4F3494b841a37e810A34dD56c829B'),
         amount=FVal(receive_amount := '0.02528250834719302'),
         location_label=user_address,
@@ -3479,6 +3700,12 @@ def test_deposit_tricrypto_via_zap_arbitrum(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.DEPOSIT,
             event_subtype=HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+            extra_data=(lp_data := {'lp_operation': {
+                'pool_address': '0x960ea3e3C7FB317332d990873d354E18d7645590',
+                'lp_token': 'eip155:42161/erc20:0x8e0B8c8BB9db49a46697F3a5Bb8A308e744821D2',
+                'operation_id': 'log:4',
+                'operation_type': 'join',
+            }}),
             asset=A_ETH,
             amount=FVal(deposit_amount := '0.01'),
             location_label=user_address,
@@ -3493,6 +3720,7 @@ def test_deposit_tricrypto_via_zap_arbitrum(
             location=LOCATION_ARBITRUM_ONE,
             event_type=HistoryEventType.RECEIVE,
             event_subtype=HistoryEventSubType.RECEIVE_WRAPPED,
+            extra_data=lp_data,
             asset=Asset('eip155:42161/erc20:0x8e0B8c8BB9db49a46697F3a5Bb8A308e744821D2'),
             amount=FVal(receive_amount := '0.019159370812422884'),
             location_label=user_address,
@@ -3501,3 +3729,530 @@ def test_deposit_tricrypto_via_zap_arbitrum(
             address=zap_address,
         ),
     ]
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+def test_curve_multiple_operations(ethereum_transaction_decoder, ethereum_accounts) -> None:
+    """Repeated joins and exits share a wallet and coins, but never a share transfer."""
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    decoder.reload_data()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    owner = ethereum_accounts[0]
+    provider = bytes.fromhex(owner[2:]).rjust(32, b'\x00')
+    three_pool = string_to_evm_address('0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7')
+    aave_pool = string_to_evm_address('0xDeBF20617708857ebe4F679508E7b7863a8A8EeE')
+    aave_lp = Asset('eip155:1/erc20:0xFd2a8fA60Abd58Efe3EeE34dd494cD491dC14900')
+    events: list[EvmEvent] = []
+    logs: list[EvmTxReceiptLog] = []
+    expected = []
+    for is_exit in (False, True):
+        for pool, lp in ((three_pool, A_CRV_3CRV), (aave_pool, aave_lp), (three_pool, A_CRV_3CRV)):
+            log = EvmTxReceiptLog(
+                log_index=len(logs) * 4 + 3,
+                address=pool,
+                topics=[
+                    REMOVE_LIQUIDITY_3_ASSETS if is_exit else ADD_LIQUIDITY_3_ASSETS, provider,
+                ],
+                data=(10**18).to_bytes(32) + (10**6).to_bytes(32) + bytes(32),
+            )
+            logs.append(log)
+            coins = [make_ethereum_event(
+                index=len(events) + idx, tx_ref=tx.tx_hash, location_label=owner, asset=asset,
+                event_type=HistoryEventType.RECEIVE if is_exit else HistoryEventType.SPEND,
+                address=pool,
+            ) for idx, asset in enumerate((A_DAI, A_USDC))]
+            shares = make_ethereum_event(
+                index=len(events) + 2, tx_ref=tx.tx_hash, location_label=owner, asset=lp,
+                event_type=HistoryEventType.SPEND if is_exit else HistoryEventType.RECEIVE,
+                address=ZERO_ADDRESS,
+            )
+            shares.extra_data = {'preserved': True}
+            events.extend([*coins, shares])
+            decode = decoder._decode_curve_remove_events if is_exit else decoder._decode_curve_deposit_events  # noqa: E501
+            decode(
+                transaction=tx, tx_log=log, all_logs=logs, decoded_events=events,
+                user_or_contract_address=owner,
+            )
+            expected.append((coins, shares, {
+                'pool_address': pool,
+                'lp_token': lp.identifier,
+                'operation_id': f'log:{log.log_index}',
+                'operation_type': 'exit' if is_exit else 'join',
+            }))
+
+    for coins, shares, operation in expected:
+        assert shares.extra_data == {'preserved': True, 'lp_operation': operation}
+        assert all(event.extra_data == {'lp_operation': operation} for event in coins)
+        is_exit = operation['operation_type'] == 'exit'
+        assert shares.event_subtype == (
+            HistoryEventSubType.RETURN_WRAPPED if is_exit else HistoryEventSubType.RECEIVE_WRAPPED
+        )
+        assert [coin.event_subtype for coin in coins] == [
+            HistoryEventSubType.REDEEM_WRAPPED if is_exit else HistoryEventSubType.DEPOSIT_FOR_WRAPPED,  # noqa: E501
+        ] * 2
+        ordered = [shares, *coins] if is_exit else [*coins, shares]
+        assert [event.sequence_index for event in ordered] == list(range(
+            ordered[0].sequence_index, ordered[0].sequence_index + 3,
+        ))
+
+    gauge = string_to_evm_address('0xBFcf63294AE7fEd88C6BD1F41a9e46d88D8C8A87')
+    with patch.object(decoder, '_read_curve_asset', return_value=None):
+        for topic, event_type, subtype in (
+            (DEPOSIT_TOPIC_V2, HistoryEventType.SPEND, HistoryEventSubType.DEPOSIT_TO_PROTOCOL),
+            (WITHDRAW_TOPIC_V2, HistoryEventType.RECEIVE, HistoryEventSubType.WITHDRAW_FROM_PROTOCOL),  # noqa: E501
+        ):
+            events.append(gauge_event := make_ethereum_event(
+                index=len(events), tx_ref=tx.tx_hash, location_label=owner, asset=A_CRV_3CRV,
+                event_type=event_type, address=gauge,
+            ))
+            logs.append(EvmTxReceiptLog(
+                log_index=len(logs) * 4, address=gauge, topics=[topic, provider],
+                data=(10**18).to_bytes(32),
+            ))
+            decoder._decode_gauge_events(DecoderContext(
+                tx_log=logs[-1], transaction=tx, action_items=[],
+                all_logs=logs, decoded_events=events,
+            ))
+            assert gauge_event.event_subtype == subtype
+            assert gauge_event.extra_data is None
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+@pytest.mark.parametrize('deferred_amount', [None, 10**6, 2 * 10**6])
+def test_curve_missing_payout(ethereum_transaction_decoder, ethereum_accounts, deferred_amount):
+    """Only the declared nonzero USDC payout can complete the DAI withdrawal."""
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    decoder.reload_data()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    pool = string_to_evm_address('0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7')
+    zap = string_to_evm_address('0xA79828DF1850E8a3A3064576f380D90aECDD3359')
+    owner = ethereum_accounts[0] if deferred_amount is None else tx.from_address
+    provider = owner if deferred_amount is None else zap
+    removal = EvmTxReceiptLog(
+        log_index=3, address=pool,
+        topics=[REMOVE_LIQUIDITY_3_ASSETS, bytes.fromhex(provider[2:]).rjust(32, bytes(1))],
+        data=(10**18).to_bytes(32) + (10**6).to_bytes(32) + bytes(32),
+    )
+    logs = [removal]
+    if deferred_amount is not None:
+        logs.append(EvmTxReceiptLog(
+            log_index=4, address=A_USDC.resolve_to_evm_token().evm_address,
+            topics=[ERC20_OR_ERC721_TRANSFER, removal.topics[1], bytes.fromhex(owner[2:]).rjust(32, bytes(1))],  # noqa: E501
+            data=deferred_amount.to_bytes(32),
+        ))
+    events = [make_ethereum_event(
+        index=0, tx_ref=tx.tx_hash, location_label=owner, asset=A_CRV_3CRV,
+        event_type=HistoryEventType.SPEND,
+        address=ZERO_ADDRESS if deferred_amount is None else zap,
+    ), make_ethereum_event(
+        index=1, tx_ref=tx.tx_hash, location_label=owner, asset=A_DAI,
+        event_type=HistoryEventType.RECEIVE, address=pool,
+    )]
+    output = decoder._decode_curve_remove_events(
+        transaction=tx, tx_log=removal, all_logs=logs, decoded_events=events,
+        user_or_contract_address=provider,
+    )
+    if deferred_amount == 10**6:
+        payout, = output.action_items
+        assert payout.asset == A_USDC and payout.amount == ONE
+        assert payout.extra_data == events[0].extra_data
+        assert not group_liquidity_pool_operations(events, set())[0].is_complete
+        events.append(make_ethereum_event(
+            index=2, tx_ref=tx.tx_hash, location_label=owner, asset=A_USDC,
+            event_type=HistoryEventType.WITHDRAWAL, address=zap, counterparty=CPT_CURVE,
+            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        ))
+        events[-1].extra_data = payout.extra_data
+
+    operation = group_liquidity_pool_operations(events, set())[0]
+    assert operation.is_complete == (deferred_amount == 10**6)
+    assert operation.missing_reason == (
+        None if deferred_amount == 10**6 else 'missing_counterpart_leg'
+    )
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+def test_curve_repeated_zap_exits(ethereum_transaction_decoder) -> None:
+    """A second identical burn must not leave the first zap waiting for its payouts."""
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    decoder.reload_data()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    zap = string_to_evm_address('0xA79828DF1850E8a3A3064576f380D90aECDD3359')
+    pool = string_to_evm_address('0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7')
+    owner_topic = bytes.fromhex(tx.from_address[2:]).rjust(32, b'\x00')
+    zap_topic = bytes.fromhex(zap[2:]).rjust(32, b'\x00')
+    logs: list[EvmTxReceiptLog] = []
+    for index in (0, 3):
+        logs.extend([
+            EvmTxReceiptLog(
+                log_index=index, address=A_CRV_3CRV.resolve_to_evm_token().evm_address,
+                topics=[ERC20_OR_ERC721_TRANSFER, owner_topic, zap_topic],
+                data=(10**18).to_bytes(32),
+            ), EvmTxReceiptLog(
+                log_index=index + 1, address=pool,
+                topics=[REMOVE_LIQUIDITY_3_ASSETS, zap_topic],
+                data=(10**18).to_bytes(32) + bytes(64),
+            ), EvmTxReceiptLog(
+                log_index=index + 2, address=A_DAI.resolve_to_evm_token().evm_address,
+                topics=[ERC20_OR_ERC721_TRANSFER, zap_topic, owner_topic],
+                data=(10**18).to_bytes(32),
+            ),
+        ])
+
+    events: list[EvmEvent] = []
+    for index in (0, 3):
+        events.append(burn := make_ethereum_event(
+            index=index, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_CRV_3CRV,
+            event_type=HistoryEventType.SPEND, address=zap,
+        ))
+        output = decoder._decode_curve_remove_events(
+            transaction=tx, tx_log=logs[index + 1], all_logs=logs, decoded_events=events,
+            user_or_contract_address=zap,
+        )
+        payout, = output.action_items
+        assert payout.asset == A_DAI
+        assert payout.amount == FVal(1)
+        assert payout.location_label == tx.from_address
+        assert payout.paired_events_data == ((burn,), True)
+        assert payout.extra_data == burn.extra_data == {'lp_operation': {
+            'pool_address': pool,
+            'lp_token': A_CRV_3CRV.identifier,
+            'operation_id': f'log:{index + 1}',
+            'operation_type': 'exit',
+        }}
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+@pytest.mark.parametrize('gnosis_manager_connect_at_start', [(WeightedNode(
+    node_info=NodeName(
+        name='gnosis public node',
+        endpoint='https://gnosis.publicnode.com',
+        owned=False,
+        blockchain=SupportedBlockchain.GNOSIS,
+    ),
+    active=True,
+    weight=ONE,
+),)])
+def test_curve_three_pool_round_trip_gnosis(
+        database,
+        globaldb,
+        gnosis_inquirer,
+        gnosis_transactions,
+        load_global_caches,
+        monkeypatch,
+) -> None:
+    """Both mints, including the December deposit, are consumed by the April burn."""
+    from unittest.mock import Mock
+
+    from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
+    from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
+    from rotkehlchen.constants.assets import A_EUR
+    from rotkehlchen.db.filtering import HistoryEventFilterQuery
+    from rotkehlchen.db.settings import ModifiableDBSettings
+    from rotkehlchen.history.price import PriceHistorian
+    from rotkehlchen.tasks.historical_balances import Bucket
+    from rotkehlchen.tasks.liquidity_pool_profit import process_liquidity_pool_profits
+    from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
+    from rotkehlchen.types import CostBasisMethod, LiquidityPoolProfitCalculationMethod, Price
+
+    monkeypatch.setenv('ROTKI_ACCOUNTING_UPDATE', 'True')
+    pool = string_to_evm_address('0x14875ba4DD25d985876074C5ca6F9DcbCa20C80e')
+    lp_token = f'eip155:100/erc20:{pool}'
+    coins = (
+        '0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d',
+        '0xDDAfbb505ad214D7b80b1f830fcCc89B60fb7A83',
+        '0xaBEf652195F98A91E490f047A5006B71c85f058d',
+    )
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT OR REPLACE INTO general_cache(key, value, last_queried_ts) VALUES (?, ?, ?)',
+            [('CURVE_LP_TOKENS100', pool, now := ts_now()), *[
+                (f'CURVE_POOL_TOKENS100{pool}{idx}', coin, now) for idx, coin in enumerate(coins)
+            ]],
+        )
+        cursor.execute(
+            'INSERT OR REPLACE INTO unique_cache(key, value, last_queried_ts) VALUES (?, ?, ?)',
+            (f'CURVE_POOL_ADDRESS100{pool}', pool, now),
+        )
+
+    shares: list[FVal] = []
+    decoded_lp_legs: list[EvmEvent] = []
+    owner = None
+    first_ts: Timestamp | None = None
+    for tx_hex, amounts, lp_amount, is_exit in (
+        ('0x330dd5c21dea6dafa2a68c8762f1d1ecc3832c55bf9fa2f1fa7b31f0aaef8c22',
+         ('100', '100', '100'), '300', False),
+        ('0xdcb86f45657a270b6241f13f46d88356b2858ad03cc349bfb31791a878826d43',
+         (None, '0.026235', None), '0.026346456492463417', False),
+        ('0x1922940434f202b9eb9921ef6456d158798cbbfe6bd29ab52b9f758777b46c37',
+         ('60.465287202498825578', '59.795436', '179.965609014044623103'),
+         '300.026346456492463417', True),
+    ):
+        tx_hash = deserialize_evm_tx_hash(tx_hex)
+        with database.conn.read_ctx() as cursor:
+            tx, receipt = gnosis_transactions.get_or_create_transaction(
+                cursor=cursor, tx_hash=tx_hash, relevant_address=None,
+            )
+        if owner is None:
+            owner = tx.from_address
+            first_ts = Timestamp(tx.timestamp)
+            with database.user_write() as cursor:
+                database.add_blockchain_accounts(cursor, [
+                    BlockchainAccountData(SupportedBlockchain.GNOSIS, owner),
+                ])
+        assert tx.from_address == owner
+        with patch.object(
+            gnosis_transactions,
+            '_query_and_save_internal_transactions_for_parent_hash',
+            return_value=[],
+        ):
+            events, _ = get_decoded_events_of_transaction(
+                evm_inquirer=gnosis_inquirer, tx_hash=tx_hash, transactions=gnosis_transactions,
+                load_global_caches=load_global_caches,
+            )
+        topics = REMOVE_LIQUIDITY_EVENTS if is_exit else ADD_LIQUIDITY_EVENTS
+        pool_log, = [
+            log for log in receipt.logs if log.address == pool and log.topics[0] in topics
+        ]
+        lp_data = {'lp_operation': {
+            'pool_address': pool,
+            'lp_token': lp_token,
+            'operation_id': f'log:{pool_log.log_index}',
+            'operation_type': 'exit' if is_exit else 'join',
+        }}
+        gas, *legs = [
+            event for event in events if event.event_subtype != HistoryEventSubType.APPROVE
+        ]
+        assert all(
+            'lp_operation' not in (event.extra_data or {}) for event in events
+            if event.event_subtype == HistoryEventSubType.APPROVE
+        )
+        assert (gas.event_type, gas.event_subtype, gas.counterparty, gas.asset) == (
+            HistoryEventType.SPEND, HistoryEventSubType.FEE, CPT_GAS, A_XDAI,
+        )
+        assert gas.extra_data is None
+        assert all(
+            leg.tx_ref == tx_hash and leg.location == LOCATION_GNOSIS and
+            leg.location_label == owner and leg.counterparty == CPT_CURVE and
+            leg.extra_data == lp_data for leg in legs
+        )
+        decoded_lp_legs.extend(legs)
+        share = legs.pop(0 if is_exit else -1)
+        assert (share.asset.identifier, share.amount, share.address) == (
+            lp_token, FVal(lp_amount), ZERO_ADDRESS,
+        )
+        assert (share.event_type, share.event_subtype) == (
+            (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED) if is_exit else
+            (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED)
+        )
+        shares.append(share.amount)
+        assert [(leg.asset.identifier, leg.amount, leg.event_type, leg.event_subtype, leg.address)
+                for leg in legs] == [
+            (
+                f'eip155:100/erc20:{coin}', FVal(amount),
+                HistoryEventType.WITHDRAWAL if is_exit else HistoryEventType.DEPOSIT,
+                HistoryEventSubType.REDEEM_WRAPPED if is_exit else HistoryEventSubType.DEPOSIT_FOR_WRAPPED,  # noqa: E501
+                pool,
+            ) for coin, amount in zip(coins, amounts, strict=True) if amount is not None
+        ]
+
+    assert shares[0] + shares[1] == shares[2]
+    assert first_ts is not None and owner is not None
+
+    # Pass decoded Curve legs (already persisted by get_decoded_events_of_transaction) through
+    # LP profit processing and cost basis at fixed EUR 1/unit, excluding gas.
+    with database.user_write() as cursor:
+        cursor.execute(
+            'DELETE FROM history_events WHERE identifier IN ('
+            'SELECT identifier FROM chain_events_info WHERE counterparty=?)',
+            (CPT_GAS,),
+        )
+    for event_type, event_subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database=database,
+            event_type=event_type,
+            event_subtype=event_subtype,
+            counterparty=CPT_CURVE,
+            accounting_treatment=TxAccountingTreatment.SWAP,
+        )
+    add_accounting_rule(
+        database=database,
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.REWARD,
+        taxable=True,
+    )
+    seed_ts = Timestamp(first_ts - 60)
+    seed_events = [
+        EvmEvent(
+            tx_ref=make_evm_tx_hash(),
+            sequence_index=0,
+            timestamp=TimestampMS(seed_ts * 1000),
+            location=LOCATION_GNOSIS,
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            asset=Asset(f'eip155:100/erc20:{coin}'),
+            amount=FVal(qty),
+            location_label=owner,
+        ) for coin, qty in zip(coins, ('100', '100.026235', '100'), strict=True)
+    ]
+    coin_assets = {Asset(f'eip155:100/erc20:{coin}') for coin in coins}
+    timestamps = {seed_ts, *(Timestamp(ev.timestamp // 1000) for ev in decoded_lp_legs)}
+    price_map = {(asset, ts): FVal(1) for asset in coin_assets for ts in timestamps}
+    run_cost_basis(
+        database=database,
+        events=seed_events,
+        method=CostBasisMethod.FIFO,
+        main_currency=A_EUR,
+        include_crypto2crypto=True,
+        include_gas_costs=False,
+        taxfree_after_period=-1,
+        price_map=price_map,
+    )
+
+    historian = Mock(spec=PriceHistorian)
+    historian.query_historical_price.return_value = Price(ONE)
+    for lp_method in (
+        LiquidityPoolProfitCalculationMethod.VALUE,
+        LiquidityPoolProfitCalculationMethod.HYBRID,
+    ):
+        with database.user_write() as cursor:
+            database.set_settings(
+                cursor, ModifiableDBSettings(lp_profit_calculation_method=lp_method),
+            )
+        profit_result = process_liquidity_pool_profits(database, historian)
+        assert profit_result.gaps == []
+        profit_event, = profit_result.generated_events
+        assert (profit_event.asset, profit_event.amount) == (
+            A_EUR, FVal('0.200097216543448681'),
+        )
+        assert Bucket.from_event(profit_event) == []
+
+    # Re-run cost basis with the generated LP profit event present: must NOT double-count!
+    run_cost_basis(
+        database=database,
+        method=CostBasisMethod.FIFO,
+        main_currency=A_EUR,
+        include_crypto2crypto=True,
+        taxfree_after_period=-1,
+        price_map=price_map,
+    )
+    summary_2025 = query_pnl_report_summary(
+        database=database,
+        filter_query=HistoryEventFilterQuery.make(from_ts=Timestamp(1735689600)),
+    )
+    assert summary_2025['totals']['total_pnl'] == '0.200097216543448681'
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+def test_curve_zap_payouts_survive_virtual_gauge(ethereum_transaction_decoder) -> None:
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    decoder.reload_data()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    zap = string_to_evm_address('0xA79828DF1850E8a3A3064576f380D90aECDD3359')
+    pool = string_to_evm_address('0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7')
+    owner = bytes.fromhex(tx.from_address[2:]).rjust(32, bytes(1))
+    unit = (10**18).to_bytes(32)
+    removal = EvmTxReceiptLog(
+        log_index=4, address=pool, data=unit * 2 + bytes(32),
+        topics=[REMOVE_LIQUIDITY_3_ASSETS, bytes.fromhex(zap[2:]).rjust(32, bytes(1))],
+    )
+    burn = make_ethereum_event(
+        index=0, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_CRV_3CRV,
+        event_type=HistoryEventType.SPEND, address=zap,
+    )
+    payouts = [make_ethereum_event(
+        index=i, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_DAI,
+        event_type=HistoryEventType.RECEIVE, address=zap,
+    ) for i in (1, 2, 3)]
+    events = [burn, *payouts]
+    decoder._decode_curve_remove_events(
+        transaction=tx, tx_log=removal, all_logs=[removal], decoded_events=events,
+        user_or_contract_address=zap,
+    )
+    assert payouts[2].extra_data is None
+    assert burn.extra_data is not None and 'lp_operation' in burn.extra_data
+    for payout in payouts[:2]:
+        assert payout.extra_data == burn.extra_data
+        assert payout.event_subtype == HistoryEventSubType.REDEEM_WRAPPED
+
+    gauge = EvmTxReceiptLog(
+        log_index=5, address=pool, topics=[WITHDRAW_TOPIC_V2, owner], data=unit,
+    )
+    wrong_direction = make_ethereum_event(
+        index=6, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_DAI,
+        event_type=HistoryEventType.SPEND, address=zap,
+    )
+    tagged_receive = payouts[2]
+    tagged_receive.extra_data = burn.extra_data.copy()
+    events = [burn, *payouts, wrong_direction]
+    before = [event.serialize() for event in events]
+    with patch.object(decoder, '_read_curve_asset', return_value=None):
+        decoder._decode_gauge_events(DecoderContext(
+            tx_log=gauge, transaction=tx, action_items=[],
+            all_logs=[removal, gauge], decoded_events=events,
+        ))
+    assert [event.serialize() for event in events] == before
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+def test_curve_lending_zap_imbalance_removal_sets_payout_count(ethereum_transaction_decoder) -> None:  # noqa: E501
+    """Multi-payout lending zap RemoveLiquidityImbalance tags payout_count so a missed transform is incomplete."""  # noqa: E501
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    decoder.reload_data()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    zap = string_to_evm_address('0xA79828DF1850E8a3A3064576f380D90aECDD3359')
+    pool = string_to_evm_address('0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7')
+    topic_imbalance_3 = next(topic for topic, count in REMOVE_LIQUIDITY_IMBALANCE.items() if count == 3)  # noqa: E501
+    unit = (10**18).to_bytes(32)
+    zap_topic = bytes.fromhex(zap[2:]).rjust(32, bytes(1))
+    owner_topic = bytes.fromhex(tx.from_address[2:]).rjust(32, bytes(1))
+    removal = EvmTxReceiptLog(
+        log_index=4,
+        address=pool,
+        data=unit + unit + bytes(32) + bytes(32) * 3 + unit,
+        topics=[topic_imbalance_3, zap_topic],
+    )
+    transfer_dai = EvmTxReceiptLog(
+        log_index=5,
+        address=A_DAI.resolve_to_evm_token().evm_address,
+        data=(2 * 10**18).to_bytes(32),
+        topics=[ERC20_OR_ERC721_TRANSFER, zap_topic, owner_topic],
+    )
+    transfer_usdc = EvmTxReceiptLog(
+        log_index=6,
+        address=A_USDC.resolve_to_evm_token().evm_address,
+        data=(2 * 10**6).to_bytes(32),
+        topics=[ERC20_OR_ERC721_TRANSFER, zap_topic, owner_topic],
+    )
+    burn = make_ethereum_event(
+        index=0, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_CRV_3CRV,
+        event_type=HistoryEventType.SPEND, address=zap,
+    )
+    output = decoder._decode_curve_remove_events(
+        transaction=tx,
+        tx_log=removal,
+        all_logs=[removal, transfer_dai, transfer_usdc],
+        decoded_events=[burn],
+        user_or_contract_address=zap,
+    )
+    assert len(output.action_items) == 2
+    assert burn.extra_data is not None
+    assert burn.extra_data['lp_operation']['payout_count'] == 2
+
+    # If only one of the two scheduled payout transforms produces a wallet event,
+    # shared grouping must reject the partial exit as incomplete.
+    single_payout = make_ethereum_event(
+        index=1, tx_ref=tx.tx_hash, location_label=tx.from_address, asset=A_DAI,
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        address=zap,
+        counterparty=CPT_CURVE,
+    )
+    single_payout.extra_data = burn.extra_data.copy()
+    grouped = group_liquidity_pool_operations([burn, single_payout], set())
+    assert grouped[0].is_complete is False
+    assert grouped[0].missing_reason == 'missing_counterpart_leg'

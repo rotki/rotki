@@ -33,7 +33,11 @@ from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import A_ETH, A_ETH2
 from rotkehlchen.db.cache import DBCacheStatic, invalidate_deleted_event_caches
-from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
+from rotkehlchen.db.constants import (
+    HISTORY_MAPPING_KEY_STATE,
+    LP_PROFIT_EXTRA_DATA_KEY,
+    HistoryMappingState,
+)
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents, get_bitcoin_counterparty_addresses
 from rotkehlchen.db.settings import CachedSettings
@@ -65,7 +69,7 @@ from rotkehlchen.history.data_issues.types import (
     UnmatchedBridgeIssuePayload,
 )
 from rotkehlchen.history.events.structures.base import is_protocol_liquidation_debt_settlement
-from rotkehlchen.history.events.structures.evm_event import EvmEvent
+from rotkehlchen.history.events.structures.evm_event import LP_OPERATION_EXTRA_DATA_KEY, EvmEvent
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
@@ -258,8 +262,9 @@ class BucketEffectRule(StrEnum):
     """The branch of Bucket.effects_with_rule that decided an event's bucket effects.
 
     Diagnostics report it next to every effect so an effect can be traced to the rule that
-    produced it. The ``IGNORED_*`` rules and ``NO_BALANCE_DIRECTION`` produce no effect.
+    produced it. ``NONE``, ``IGNORED_*`` and ``NO_BALANCE_DIRECTION`` produce no effect.
     """
+    NONE = 'none'
     IGNORED_COWSWAP_ESCROW = 'ignored_cowswap_escrow'
     IGNORED_EXCHANGE_INTERNAL_STAKING = 'ignored_exchange_internal_staking'
     IGNORED_EXCHANGE_TRANSFER = 'ignored_exchange_transfer'
@@ -342,6 +347,15 @@ class Bucket(NamedTuple):
         - Everything else: tracked in wallet bucket, which for HyperCore activity is its own
           hyperliquid bucket (see _get_wallet_protocol)
         """
+        # The real join and exit legs already account for every wallet movement.
+        lp_profit = (event.extra_data or {}).get(LP_PROFIT_EXTRA_DATA_KEY)
+        if (
+            isinstance(lp_profit, dict) and
+            isinstance(lp_profit.get('task_id'), str) and
+            isinstance(lp_profit.get('exit_event_id'), int)
+        ):
+            return BucketEffectRule.NONE, []
+
         location = event.location
         location_label = event.location_label
         if (
@@ -1623,6 +1637,12 @@ def _maybe_add_profit_event(
     Profit adjustments change source history permanently. Check the revision under the writer
     lock: a deletion can invalidate the opening balance or any batch, even if IDs were reused.
     """
+    if event.extra_data and (
+        LP_OPERATION_EXTRA_DATA_KEY in event.extra_data or
+        LP_PROFIT_EXTRA_DATA_KEY in event.extra_data
+    ):
+        return None
+
     for bucket, direction in bucket_directions:
         if (current_balance := bucket_balances.get(bucket, ZERO)) < ZERO:
             continue

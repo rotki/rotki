@@ -3,6 +3,7 @@ import random
 import threading
 from collections import defaultdict, deque
 from functools import wraps
+from types import MethodType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, cast
 
 from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
@@ -50,6 +51,7 @@ from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.data_issues.detectors.current_balance import (
     run_current_balance_detection,
 )
+from rotkehlchen.history.price import PriceHistorian
 from rotkehlchen.history.types import HistoricalPriceOracle
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.premium.premium import Premium, premium_create_and_verify
@@ -78,6 +80,13 @@ from rotkehlchen.tasks.data_issues import (
 from rotkehlchen.tasks.historical_balances import retry_rebasing_token_issue
 from rotkehlchen.tasks.internal_tx_conflicts import (
     repull_internal_tx_conflicts,
+)
+from rotkehlchen.tasks.liquidity_pool_profit import (
+    LP_PROFIT_TASK_ID,
+    LPProfitProcessingResult,
+    lp_profit_processing_due,
+    lp_profit_revision,
+    process_liquidity_pool_profits,
 )
 from rotkehlchen.tasks.utils import (
     prefetch_scheduler_task_timestamps,
@@ -119,6 +128,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.aggregator import ChainsAggregator
     from rotkehlchen.concurrency import Task
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.updates import RotkiDataUpdater
     from rotkehlchen.exchanges.manager import ExchangeManager
     from rotkehlchen.externalapis.cryptocompare import Cryptocompare
@@ -168,6 +178,17 @@ def _admitting_balance_work[**P, R](
     return wrapper
 
 
+def _maybe_process_liquidity_pool_profits(manager: TaskManager) -> list[Task] | None:
+    with manager.database.conn.read_ctx() as cursor:
+        if (
+            not manager.database.get_settings(cursor).auto_create_profit_events or
+            not lp_profit_processing_due(cursor) or
+            manager._is_lp_profit_backed_off(cursor)
+        ):
+            return None
+    return manager._schedule_lp_processing()
+
+
 class CCHistoQuery(NamedTuple):
     from_asset: AssetWithOracles
     to_asset: AssetWithOracles
@@ -213,6 +234,8 @@ class TaskManager:
         # Per-tick snapshot of periodic-task last-run timestamps, set for the duration of a
         # _schedule pass so each task's should_run check reads from memory instead of the DB.
         self._scheduler_task_timestamps: Mapping[str, str] | None = None
+        self._lp_profit_backoff_until: Timestamp = Timestamp(0)
+        self._lp_profit_backoff_revision: str | None = None
         self.deactivate_premium = deactivate_premium
         self.activate_premium = activate_premium
         self.query_balances = query_balances
@@ -228,6 +251,18 @@ class TaskManager:
         self.history_processing_coordinator = history_processing_coordinator
         self._balance_work_admission = threading.Lock()  # see _admitting_balance_work
 
+        accounting_tasks: list[SchedulerTask] = []
+        if is_accounting_update_enabled():
+            self._maybe_process_liquidity_pool_profits: SchedulerTask = MethodType(
+                _maybe_process_liquidity_pool_profits, self,
+            )
+            accounting_tasks = [
+                self._maybe_process_liquidity_pool_profits,
+                self._maybe_process_historical_balances,
+                self._maybe_run_data_issue_remediation,
+                self._maybe_detect_current_balance_mismatches,
+            ]
+
         self.potential_tasks: list[SchedulerTask] = [
             self._maybe_schedule_cryptocompare_query,
             self._maybe_schedule_xpub_derivation,
@@ -239,14 +274,7 @@ class TaskManager:
             self._maybe_check_premium_status,
             self._maybe_check_data_updates,
             self._maybe_update_snapshot_balances,
-            *(
-                [
-                    self._maybe_process_historical_balances,
-                    self._maybe_run_data_issue_remediation,
-                    self._maybe_detect_current_balance_mismatches,
-                ]
-                if is_accounting_update_enabled() else []
-            ),
+            *accounting_tasks,
             self._maybe_detect_evm_accounts,
             self._maybe_retry_failed_evm_detections,
             self._maybe_update_ilk_cache,
@@ -740,6 +768,73 @@ class TaskManager:
             ts_now() - Timestamp(int(last_processing_ts)) < HISTORICAL_BALANCE_PROCESSING_REFRESH
         )
 
+    def trigger_liquidity_pool_profit_processing(
+            self,
+            protocol: str | None = None,
+            chain_id: ChainID | None = None,
+            pool_address: ChecksumEvmAddress | None = None,
+    ) -> bool:
+        """Start a scoped replay even if the last full revision is current."""
+        return self._schedule_lp_processing(protocol, chain_id, pool_address) is not None
+
+    def _is_lp_profit_backed_off(self, cursor: DBCursor) -> bool:
+        """Whether full LP profit processing is waiting out a transient price-oracle cooldown."""
+        return (
+            self._lp_profit_backoff_revision is not None and
+            ts_now() < self._lp_profit_backoff_until and
+            lp_profit_revision(cursor) == self._lp_profit_backoff_revision
+        )
+
+    def _run_liquidity_pool_profits(
+            self,
+            protocol: str | None = None,
+            chain_id: ChainID | None = None,
+            pool_address: ChecksumEvmAddress | None = None,
+    ) -> LPProfitProcessingResult:
+        result = process_liquidity_pool_profits(
+            database=self.database,
+            price_historian=PriceHistorian(),
+            msg_aggregator=self.msg_aggregator,
+            protocol=protocol,
+            chain_id=chain_id,
+            pool_address=pool_address,
+        )
+        if protocol is None and chain_id is None and pool_address is None:
+            if result.transient_failure_cause is not None:
+                delay = cost_basis_retry_delay(result.transient_failure_cause.value)
+                with self.database.conn.read_ctx() as cursor:
+                    self._lp_profit_backoff_revision = lp_profit_revision(cursor)
+                self._lp_profit_backoff_until = Timestamp(ts_now() + delay)
+            else:
+                self._lp_profit_backoff_until = Timestamp(0)
+                self._lp_profit_backoff_revision = None
+        return result
+
+    @_admitting_balance_work
+    def _schedule_lp_processing(
+            self,
+            protocol: str | None = None,
+            chain_id: ChainID | None = None,
+            pool_address: ChecksumEvmAddress | None = None,
+    ) -> list[Task] | None:
+        if (
+            not is_accounting_update_enabled() or
+            (chain_id is None) != (pool_address is None) or
+            self.history_processing_coordinator.is_history_fetching() or
+            self.task_supervisor.has_task(LP_PROFIT_TASK_ID)
+        ):
+            return None
+
+        return [self.task_supervisor.spawn_and_track(
+            after_seconds=None,
+            task_name=LP_PROFIT_TASK_ID,
+            exception_is_error=True,
+            method=self._run_liquidity_pool_profits,
+            protocol=protocol,
+            chain_id=chain_id,
+            pool_address=pool_address,
+        )]
+
     def trigger_cost_basis_reprocessing(self) -> bool:
         """Wipe materialized cost basis and trigger reprocessing.
 
@@ -853,6 +948,14 @@ class TaskManager:
             return None
 
         with self.database.conn.read_ctx() as cursor:
+            if self.database.get_settings(cursor).auto_create_profit_events and (
+                self.task_supervisor.has_task(LP_PROFIT_TASK_ID) or (
+                    lp_profit_processing_due(cursor) and
+                    not self._is_lp_profit_backed_off(cursor)
+                )
+            ):
+                return None
+
             (
                 stale_from_ts,
                 last_processing_ts,

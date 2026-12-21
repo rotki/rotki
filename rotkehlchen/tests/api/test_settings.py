@@ -43,6 +43,7 @@ from rotkehlchen.types import (
     CostBasisMethod,
     ExternalService,
     ExternalServiceApiCredentials,
+    LiquidityPoolProfitCalculationMethod,
     ModuleName,
     SupportedBlockchain,
     Timestamp,
@@ -239,6 +240,8 @@ def test_set_settings(rotkehlchen_api_server: APIServer) -> None:
             }
         elif setting == 'cost_basis_method':
             value = CostBasisMethod.LIFO.serialize()
+        elif setting == 'lp_profit_calculation_method':
+            value = LiquidityPoolProfitCalculationMethod.TOKEN.serialize()
         elif setting == 'address_name_priority':
             value = ['hardcoded_mappings', 'ethereum_tokens']
         elif setting == 'csv_export_delimiter':

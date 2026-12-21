@@ -3,6 +3,7 @@ import { server } from '@test/setup-files/server';
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CustomRuleHandling } from '@/modules/settings/accounting/rule/accounting-rule-query';
+import { AccountingTreatment } from '@/modules/settings/types/accounting';
 import { useAccountingApi } from './use-accounting-api';
 
 const backendUrl = process.env.VITE_BACKEND_URL;
@@ -57,6 +58,38 @@ describe('useAccountingApi', () => {
       expect(result.entries).toHaveLength(1);
       expect(result.entries[0].identifier).toBe(1);
       expect(result.entries[0].eventType).toBe('trade');
+    });
+
+    it('should parse an accounting rule with liquidity pool treatment', async () => {
+      server.use(
+        http.post(`${backendUrl}/api/1/accounting/rules`, () =>
+          HttpResponse.json({
+            message: '',
+            result: {
+              entries: [
+                {
+                  accounting_treatment: 'liquidity pool',
+                  count_cost_basis_pnl: { value: true },
+                  count_entire_amount_spend: { value: false },
+                  counterparty: 'curve',
+                  event_subtype: 'return wrapped',
+                  event_type: 'spend',
+                  identifier: 7,
+                  taxable: { value: false },
+                },
+              ],
+              entries_found: 1,
+              entries_limit: -1,
+              entries_total: 1,
+            },
+          })),
+      );
+
+      const { fetchAccountingRules } = useAccountingApi();
+      const result = await fetchAccountingRules({ limit: 10, offset: 0 });
+
+      expect(result.entries).toHaveLength(1);
+      expect(result.entries[0].accountingTreatment).toBe(AccountingTreatment.LIQUIDITY_POOL);
     });
 
     it('should send all optional filter parameters', async () => {
