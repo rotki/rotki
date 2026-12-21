@@ -61,6 +61,15 @@ describe('useNftImage', () => {
     expect(get(renderedMedia)).toBe('https://cdn.example.com/1.mp4');
   });
 
+  it('should never load an http link, nor ask to allow its server', async () => {
+    set(settings.nftMediaWhitelist, ['example.com']);
+    const { renderedMedia, shouldRender } = scope.run(() => useNftImage('http://cdn.example.com/1.png'))!;
+    await flushPromises();
+    expect(get(shouldRender)).toBe(true);
+    expect(get(renderedMedia)).toContain('image.svg');
+    expect(raw).not.toHaveBeenCalled();
+  });
+
   it('should request nothing until the server is allowed', async () => {
     const url = ref<string | null>(null);
     const { renderedMedia, shouldRender } = scope.run(() => useNftImage(url))!;

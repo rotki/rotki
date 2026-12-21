@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.chain.evm.nft_links import (
+    fetch_image,
     fetch_nft_metadata,
     is_https_link_allowed,
     is_missing_metadata_error,
@@ -75,6 +76,25 @@ def test_unsupported_link_is_not_one_to_allow(url):
     with pytest.raises(RemoteError) as e:
         is_https_link_allowed(url)
     assert is_missing_metadata_error(e.value)
+
+
+def test_fetch_image_only_from_https():
+    """Test that an image is read from any https server, but never from a http one, which is
+    also checked for each redirect"""
+    checks = []
+
+    def mock_get(url, is_allowed, max_size):
+        assert is_allowed(url)
+        checks.append(is_allowed)
+        return GuardedResponse(b'image', 'image/png')
+
+    with patch('rotkehlchen.chain.evm.nft_links.guarded_get', mock_get):
+        assert fetch_image('https://evil.example/1.png') == b'image'
+        with pytest.raises(RemoteError):
+            fetch_image('http://evil.example/1.png')
+
+    with pytest.raises(RemoteError):  # a redirect to http
+        checks[0]('http://evil.example/1.png')
 
 
 @pytest.mark.parametrize('link', [

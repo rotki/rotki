@@ -1,10 +1,12 @@
 import { get, set } from '@vueuse/shared';
 import { ofetch } from 'ofetch';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, shallowRef, toValue, watch } from 'vue';
+import { isHttpsLink } from '@/modules/balances/nft/nft-media';
 import { useNftMediaSource } from '@/modules/balances/nft/use-nft-media';
 import { getPublicPlaceholderImagePath } from '@/modules/core/common/file/file';
 
 interface UseNftImageReturnType {
+  /** False while the user could allow the server of the media. A link that is never loaded shows the placeholder. */
   shouldRender: ComputedRef<boolean>;
   isVideo: Readonly<Ref<boolean>>;
   renderedMedia: ComputedRef<string>;
@@ -31,7 +33,10 @@ export function useNftImage(mediaUrl: MaybeRefOrGetter<string | null>): UseNftIm
 
   const placeholder = getPublicPlaceholderImagePath('image.svg');
 
-  const shouldRender = computed<boolean>(() => !toValue(mediaUrl) || !!get(source));
+  const shouldRender = computed<boolean>(() => {
+    const url = toValue(mediaUrl);
+    return !url || !!get(source) || !isHttpsLink(url);
+  });
 
   const checkingType = shallowRef<boolean>(false);
 

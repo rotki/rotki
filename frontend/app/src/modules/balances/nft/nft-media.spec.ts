@@ -69,7 +69,12 @@ describe('nft-media', () => {
     expect(sources(url, { whitelist: ['opensea.io'] })).toEqual([]);
   });
 
-  it.each(['javascript:alert(1)', 'data:text/html,hi', 'file:///etc/passwd', '/relative.png'])('should never load %s', (url) => {
+  it.each(['javascript:alert(1)', 'data:text/html,hi', 'file:///etc/passwd', '/relative.png', 'http://opensea.io/1.png', 'http://arweave.net/1'])('should never load %s', (url) => {
     expect(sources(url, { policy: NftMediaPolicy.ALL })).toEqual([]);
+    expect(sources(url, { whitelist: ['opensea.io'] })).toEqual([]);
+  });
+
+  it('should read a file of an http gateway through the gateways of rotki', () => {
+    expect(sources(`http://somebody.example/ipfs/${CID}`)[0]).toBe(`https://ipfs.filebase.io/ipfs/${CID}`);
   });
 });

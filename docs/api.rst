@@ -1783,7 +1783,7 @@ Getting or modifying settings
    :resjson object disabled_chain_queries: Maps blockchains that should not be queried to a list of addresses. An empty list disables the whole chain.
    :resjson string mcp_privacy_mode: How much detail the MCP server exposes. One of ``"balanced"``, ``"strict"`` or ``"raw"``. Default is ``"balanced"``.
    :resjson string ipfs_gateway: URL of a custom IPFS gateway. Empty uses the default ones.
-   :resjson string nft_media_policy: From which servers the metadata and images of NFTs are loaded. One of ``"whitelisted"`` or ``"all"``. Default is ``"whitelisted"``. What is stored on chain, on IPFS or on Arweave always loads.
+   :resjson string nft_media_policy: From which servers the metadata and images of NFTs are loaded. One of ``"whitelisted"`` or ``"all"``. Default is ``"whitelisted"``. What is stored on chain, on IPFS or on Arweave always loads. Plain ``http`` links are never loaded.
    :resjson list[string] nft_media_whitelist: Domains whose NFT metadata and images are loaded if the policy is ``"whitelisted"``. Includes their subdomains.
    :resjson string address_name_priority: Defines the priority to search for address names. From first to last location in this array, the first name found will be displayed.
    :resjson bool infer_zero_timed_balances: A boolean denoting whether to infer zero timed balances for assets that have no balance at a specific time. This is useful for showing zero balance periods in graphs.
@@ -1863,7 +1863,7 @@ Getting or modifying settings
    :reqjson object[optional] disabled_chain_queries: Maps blockchains that should not be queried to a list of addresses. An empty list disables the whole chain.
    :reqjson string[optional] mcp_privacy_mode: How much detail the MCP server exposes. One of ``"balanced"``, ``"strict"`` or ``"raw"``. Default is ``"balanced"``.
    :reqjson string[optional] ipfs_gateway: URL of a custom IPFS gateway. Empty uses the default ones.
-   :reqjson string[optional] nft_media_policy: From which servers the metadata and images of NFTs are loaded. One of ``"whitelisted"`` or ``"all"``. Default is ``"whitelisted"``. What is stored on chain, on IPFS or on Arweave always loads.
+   :reqjson string[optional] nft_media_policy: From which servers the metadata and images of NFTs are loaded. One of ``"whitelisted"`` or ``"all"``. Default is ``"whitelisted"``. What is stored on chain, on IPFS or on Arweave always loads. Plain ``http`` links are never loaded.
    :reqjson list[string][optional] nft_media_whitelist: Domains whose NFT metadata and images are loaded if the policy is ``"whitelisted"``. Includes their subdomains.
    :resjson bool infer_zero_timed_balances: A boolean denoting whether to infer zero timed balances for assets that have no balance at a specific time. This is useful for showing zero balance periods in graphs.
    :resjson int query_retry_limit: The number of times to retry a query to external services before giving up. Default is 5.

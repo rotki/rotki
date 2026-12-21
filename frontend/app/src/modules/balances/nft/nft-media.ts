@@ -51,6 +51,11 @@ function ipfsFile(url: string): string | undefined {
   return IPFS_LINK.exec(url)?.[1] ?? IPFS_GATEWAY_PATH.exec(parseUrl(url)?.pathname ?? '')?.[1];
 }
 
+/** Whether the link is of the only kind that the user can allow a server for. No other kind is ever loaded from one. */
+export function isHttpsLink(url: string): boolean {
+  return parseUrl(url)?.protocol === 'https:';
+}
+
 /**
  * Whether the user allowed media from the server of a link.
  *
@@ -59,8 +64,7 @@ function ipfsFile(url: string): string | undefined {
  * applies the same setting to metadata.
  */
 function isServerAllowed(url: string, { policy, whitelist }: NftMediaSettings): boolean {
-  const parsed = parseUrl(url);
-  if (!parsed || !['http:', 'https:'].includes(parsed.protocol))
+  if (!isHttpsLink(url))
     return false;
 
   if (policy === NftMediaPolicy.ALL)

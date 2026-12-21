@@ -97,16 +97,23 @@ def is_domain_allowed(host: str) -> bool:
     )
 
 
-def is_https_link_allowed(url: str) -> bool:
-    """Whether the server of the link can be contacted. Everybody can store files in Arweave, and
-    its gateway is not of the creator of the NFT, so it always can.
-
-    May raise RemoteError if it is not a https link. Those are never followed, so unlike for a
-    domain that is not allowed there is nothing that the user could allow.
+def _is_https_link(url: str) -> bool:
+    """Returns True, or raises RemoteError if it is not a https link. Those are never followed, so
+    unlike for a domain that is not allowed there is nothing that the user could allow.
     """
     if not url.lower().startswith('https://'):
         raise RemoteError('Only https links are supported', cause=FailureCause.BAD_DATA)
 
+    return True
+
+
+def is_https_link_allowed(url: str) -> bool:
+    """Whether the server of the link can be contacted. Everybody can store files in Arweave, and
+    its gateway is not of the creator of the NFT, so it always can.
+
+    May raise RemoteError if it is not a https link.
+    """
+    _is_https_link(url)
     host = link_host(url)
     return host == ARWEAVE_HOST or host.endswith(f'.{ARWEAVE_HOST}') or is_domain_allowed(host)
 
@@ -181,8 +188,8 @@ def fetch_nft_metadata(
 
 
 def fetch_image(link: str) -> bytes:
-    """Get the image of a normalized link, from any server. Not for the NFTs that the user holds,
-    since everybody can send one, but for what the user asked to see.
+    """Get the image of a normalized link, from any https server. Not for the NFTs that the user
+    holds, since everybody can send one, but for what the user asked to see.
 
     May raise RemoteError
     """
@@ -198,7 +205,7 @@ def fetch_image(link: str) -> bytes:
     else:
         content, mime_type = guarded_get(
             url=link,
-            is_allowed=lambda _: True,
+            is_allowed=_is_https_link,  # also asked for each redirect
             max_size=MAX_IMAGE_SIZE,
         )
 
