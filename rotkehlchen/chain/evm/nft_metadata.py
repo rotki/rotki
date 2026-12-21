@@ -355,6 +355,10 @@ def _fetch(token: EvmToken, link: str | None, images_dir: Path, failures: int) -
     )
 
 
+def _count_failures(saved: dict[str, NftMetadata], token: EvmToken) -> int:
+    return entry.failures if (entry := saved.get(token.identifier)) is not None else 0
+
+
 def update_nft_metadata(
         evm_inquirer: EvmNodeInquirer,
         tokens: Collection[EvmToken],
@@ -378,10 +382,14 @@ def update_nft_metadata(
         return 0
 
     updated = 0
+    unreachable = []
     for token in (x for x in due if _is_cryptopunk(x)):
-        if (metadata := _query_cryptopunk(evm_inquirer, token, images_dir)) is not None:
-            _save_nft_metadata(token, metadata._replace(last_try=now))
-            updated += 1
+        if (metadata := _query_cryptopunk(evm_inquirer, token, images_dir)) is None:
+            unreachable.append(token)
+            continue
+
+        _save_nft_metadata(token, metadata._replace(last_try=now))
+        updated += 1
 
     links = _query_links(
         evm_inquirer=evm_inquirer,
@@ -391,6 +399,15 @@ def update_nft_metadata(
         x: f'{ENS_METADATA_URL}/{x.evm_address}/{tokenid_to_collectible_id(x.identifier)}'
         for x in due if _is_ens_name(x)
     })
+    unreachable.extend(x for x in due if not _is_cryptopunk(x) and x not in links)
+    for token in unreachable:  # they have to wait too, else the others never get their turn
+        _save_nft_metadata(token, NftMetadata(
+            status=NftMetadataStatus.FAILED,
+            failures=_count_failures(saved, token) + 1,
+            last_try=now,
+        ))
+        updated += 1
+
     failures_of_host: Counter[str] = Counter()
     deadline = time.monotonic() + MAX_RUN_SECONDS
     for token, raw_link in links.items():
@@ -409,7 +426,7 @@ def update_nft_metadata(
             token=token,
             link=link,
             images_dir=images_dir,
-            failures=entry.failures if (entry := saved.get(token.identifier)) is not None else 0,
+            failures=_count_failures(saved, token),
         )
         if metadata.status == NftMetadataStatus.FAILED:
             failures_of_host[host] += 1

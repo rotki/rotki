@@ -179,7 +179,7 @@ def test_metadata_is_read(database: DBHandler, files: dict[str, Any], tmp_path: 
     assert stored.startswith('stored:') and stored.endswith('.svg')
     assert (tmp_path / stored.removeprefix('stored:')).read_text() == svg
     assert all(result[x].status == NftMetadataStatus.MISSING for x in (no_link, not_found, local_file))  # noqa: E501
-    assert unreachable not in result, 'it was not tried, so it does not wait for the next try'
+    assert (result[unreachable].status, result[unreachable].failures) == (NftMetadataStatus.FAILED, 1)  # noqa: E501
     assert not any('some.gateway' in x for x in files['requested'])
 
 
@@ -287,6 +287,31 @@ def test_limits(database: DBHandler, files: dict[str, Any], tmp_path: Path) -> N
     assert result[working].name == 'Ape'
     assert _statuses(result).count('FAILED') == MAX_FAILURES_OF_HOST
     CachedSettings().update_entry('nft_media_policy', 'whitelisted')
+
+
+def test_chain_without_answer(
+        database: DBHandler,
+        files: dict[str, Any],
+        tmp_path: Path,
+        freezer: Any,
+) -> None:
+    """Test that NFTs whose link can't be read from the chain wait like for any other failure, so
+    that the rest have their turn"""
+    freezer.move_to('2026-01-01 00:00:00')
+    files[f'{CID}/1'] = {'name': 'Ape'}
+    down = RemoteError('down', cause=FailureCause.NETWORK)
+    links: dict[EvmToken, Any] = {_create_token(database): f'ipfs://{CID}/1' for _ in range(2)}
+    links[punk := _create_token(database, '1', evm_address=CRYPTOPUNKS_ADDRESS)] = down
+    with patch.object(FakeChain, 'multicall_2', side_effect=down):
+        seen = [set(_update(links, tmp_path, limit=1)) for _ in range(3)]
+        assert [len(x) for x in seen] == [1, 2, 3]
+        assert _statuses(result := _update(links, tmp_path)) == ['FAILED'] * 3
+        assert {x.failures for x in result.values()} == {1}, 'none is tried again before an hour'
+
+    freezer.move_to('2026-01-01 01:01:00')
+    result = _update(links, tmp_path)
+    assert result.pop(punk).failures == 2
+    assert _statuses(result) == ['FETCHED'] * 2
 
 
 def test_metadata_is_deleted_with_the_asset(database: DBHandler, tmp_path: Path) -> None:
@@ -417,6 +442,94 @@ def test_accounts_left_out_of_the_module(
     assert chain.calls == 2
     assert {x.rsplit('/', maxsplit=1)[1] for x in files['requested']} == {'7', '3'}
     assert set(get_nft_metadata([x.identifier for x in links])) == {kept.identifier, shared.identifier}  # noqa: E501
+    balances = nfts.get_db_nft_balances(NFTFilterQuery.make())
+    assert {x['id'] for x in balances['entries']} == {_nft_id(kept), _nft_id(shared, TEST_ACC1)}
+    assert (balances['entries_found'], balances['entries_total']) == (2, 2)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_removed_from_metadata(
+        blockchain: ChainsAggregator,
+        files: dict[str, Any],
+        freezer: Any,
+) -> None:
+    """Test that a name and image that the metadata no longer has are not shown for ever, while
+    those that only OpenSea has are kept"""
+    freezer.move_to('2026-01-01 00:00:00')
+    database = blockchain.database
+    renamed, emptied, of_opensea = (_create_token(database, x) for x in '789')
+    hold_nfts_on_chain(database, {_nft_id(x): TEST_ACC1 for x in (renamed, emptied, of_opensea)})
+    for idx in '78':
+        files[f'{CID}/{idx}'] = {'name': f'Ape {idx}', 'image': f'ipfs://{CID}/{idx}.png'}
+    files[f'{CID}/9'] = {}
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts._save_held_nfts()
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'UPDATE nfts SET name=?, image_url=? WHERE identifier=?',
+            ('Sea Ape', 'https://opensea.example/9.png', _nft_id(of_opensea)),
+        )
+
+    def shown() -> dict[str, tuple[str | None, str | None]]:
+        with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
+            nfts.update_metadata()
+        entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+        return {x['id']: (x['name'], x['image_url']) for x in entries}
+
+    chain = FakeChain({
+        x: f'ipfs://{CID}/{tokenid_to_collectible_id(x.identifier)}'
+        for x in (renamed, emptied, of_opensea)
+    })
+    opensea_entry = {_nft_id(of_opensea): ('Sea Ape', 'https://opensea.example/9.png')}
+    assert shown() == opensea_entry | {
+        _nft_id(renamed): ('Ape 7', f'ipfs://{CID}/7.png'),
+        _nft_id(emptied): ('Ape 8', f'ipfs://{CID}/8.png'),
+    }
+    freezer.move_to('2026-02-05 00:00:00')
+    files[f'{CID}/7'], files[f'{CID}/8'] = {'name': 'New Ape'}, {}
+    assert shown() == opensea_entry | {
+        _nft_id(renamed): ('New Ape', None),
+        _nft_id(emptied): ('Apes #8', None),
+    }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_manual_price_if_opensea_knows_some_owners(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+) -> None:
+    """Test that if OpenSea only has one of the owners of an ERC1155 token, the NFT of the other
+    one and its manual price stay"""
+    database = blockchain.database
+    shared = _create_token(database, '3', TokenKind.ERC1155)
+    first, second = _nft_id(shared, TEST_ACC1), _nft_id(shared, TEST_ACC2)
+    hold_nfts_on_chain(database, {first: TEST_ACC1})
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(from_asset=Asset(first), to_asset=A_ETH, price=Price(FVal(2)))
+
+    hold_nfts_on_chain(database, {first: TEST_ACC1, second: TEST_ACC2})
+    known_to_opensea = Mock(
+        token_identifier=second,
+        collection=None,
+        price_in_asset=ONE,
+        price_asset=A_ETH,
+        image_url=None,
+    )
+    known_to_opensea.name = 'Ape'
+    with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC2: [known_to_opensea]}, 1)):  # noqa: E501
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+
+    with database.conn.read_ctx() as cursor:
+        assert dict(cursor.execute('SELECT identifier, manual_price FROM nfts')) == {first: 1, second: 0}  # noqa: E501
+        assert cursor.execute(
+            'SELECT last_price FROM nfts WHERE identifier=?', (first,),
+        ).fetchone() == ('2',)
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])

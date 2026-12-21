@@ -10,7 +10,7 @@ from rotkehlchen.accounting.structures.balance import BalanceType
 from rotkehlchen.api.websockets.typedefs import UserMessageRecord
 from rotkehlchen.assets.asset import Asset, EvmToken, Nft
 from rotkehlchen.chain.ethereum.modules.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER
-from rotkehlchen.chain.evm.nft_metadata import get_nft_metadata, update_nft_metadata
+from rotkehlchen.chain.evm.nft_metadata import NftMetadata, get_nft_metadata, update_nft_metadata
 from rotkehlchen.chain.evm.nft_prices import (
     NFT_TOKEN_PREFIXES,
     find_held_nft_prices,
@@ -339,6 +339,7 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
             token_ids &= set(only_tokens)
 
         with self._metadata_lock:  # else two calls would fetch the same ones
+            old_metadata = get_nft_metadata(token_ids)
             update_nft_metadata(
                 evm_inquirer=self.ethereum,
                 tokens=[x for token_id in token_ids if (x := _get_shown_token(token_id)) is not None],  # noqa: E501
@@ -346,6 +347,34 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
                 limit=NFT_METADATA_BATCH_SIZE,
                 retry_now=retry_now,
             )
+            self._clear_removed_metadata(old_metadata)
+
+    def _clear_removed_metadata(self, old_metadata: dict[str, NftMetadata]) -> None:
+        """Removes from the nfts table the names and images that came from the given metadata and
+        that the current one no longer has. Those of OpenSea are other values, so they stay."""
+        metadata = get_nft_metadata(old_metadata)
+        removed: dict[str, list[tuple[str, str]]] = {'name': [], 'image_url': []}
+        for token_id, old in old_metadata.items():
+            if (new := metadata.get(token_id)) is None:
+                continue
+            if old.name is not None and new.name is None:
+                removed['name'].append((token_id, old.name))
+            if old.image_url is not None and new.image_url is None:
+                removed['image_url'].append((token_id, old.image_url))
+
+        if not any(removed.values()):
+            return
+
+        identifiers: defaultdict[str | None, list[str]] = defaultdict(list)
+        with self.db.user_write() as write_cursor:
+            for (identifier,) in write_cursor.execute('SELECT identifier FROM nfts'):
+                identifiers[Nft(identifier).to_token_identifier()].append(identifier)
+
+            for column, values in removed.items():
+                write_cursor.executemany(
+                    f'UPDATE nfts SET {column}=NULL WHERE identifier=? AND {column}=?',
+                    [(x, value) for token_id, value in values for x in identifiers[token_id]],
+                )
 
     def get_all_info(
             self,
@@ -493,14 +522,14 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
 
     def get_db_nft_balances(self, filter_query: NFTFilterQuery) -> dict[str, Any]:
         """Filters (with `filter_query`) and returns the cached nft balances in the nfts table.
-        Only has the NFTs that are held on chain. See _get_held_nfts.
+        Only has the NFTs that the accounts set for the module hold on chain. See _get_held_nfts.
 
         The user can ignore an NFT or exclude it from the valuation both by its own identifier and
         by the one of its token. The table only has the former, so this is not left to the query.
         """
         self._save_held_nfts()
         with self.db.conn.read_ctx() as cursor:
-            held_nfts = self._get_held_nfts(cursor)
+            held_nfts = self._get_held_nfts(cursor, holders=self._get_queried_addresses(cursor))
             ignored_ids = self.db.get_ignored_asset_ids(cursor)
             excluded_ids = self.db.get_valuation_excluded_asset_ids(cursor)
 
@@ -606,12 +635,21 @@ class Nfts(EthereumModule, CacheableMixIn, LockableQueryMixIn):
         # Update DB cache
         fresh_nfts_identifiers = [x[0] for x in db_data]
         # An NFT that is held stays also if OpenSea doesn't know it, but only once. Old versions
-        # could save the address of its contract in lower case.
-        fresh_tokens = {Nft(x).to_token_identifier() for x in fresh_nfts_identifiers}
+        # could save the address of its contract in lower case. OpenSea may know only some of the
+        # owners of an ERC1155 token, so each of them is another NFT.
+        fresh_nfts = {
+            (token_id, _owner_in_id(token_id, entry[5])) for entry in db_data
+            if (token_id := Nft(entry[0]).to_token_identifier()) is not None
+        }
         with self.db.conn.read_ctx() as cursor:
+            held_nfts = self._get_held_nfts(cursor)
             kept_identifiers = set(fresh_nfts_identifiers) | {
-                identifier for identifier, nft in self._get_held_nfts(cursor).items()
-                if nft.token_id not in fresh_tokens
+                identifier for identifier, owner in cursor.execute(
+                    'SELECT identifier, owner_address FROM nfts',
+                ) if (
+                    (nft := held_nfts.get(identifier)) is not None and
+                    (nft.token_id, _owner_in_id(nft.token_id, owner)) not in fresh_nfts
+                )
             }
         with self.db.user_write() as write_cursor:
             # Remove NFTs that the user no longer owns from the DB cache
