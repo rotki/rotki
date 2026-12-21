@@ -53,10 +53,6 @@ log = RotkehlchenLogsAdapter(logger)
 POOL_BALANCE_CHANGED_TOPIC = b'\xe5\xce$\x90\x87\xce\x04\xf0Z\x95q\x92CT\x00\xfd\x97\x86\x8d\xba\x0ejKL\x04\x9a\xbf\x8a\xf8\r\xaex'  # noqa: E501
 
 
-class _VaultOperation(LiquidityPoolOperationExtraData, total=False):
-    incomplete: bool
-
-
 class Balancerv2CommonDecoder(BalancerCommonDecoder):
 
     def __init__(
@@ -106,7 +102,7 @@ class Balancerv2CommonDecoder(BalancerCommonDecoder):
         lp_token = evm_address_to_identifier(pool_address, self.node_inquirer.chain_id)
         is_exit = any(delta < 0 for delta in deltas)
         operation_id = f'log:{context.tx_log.log_index}'
-        operation = _VaultOperation(
+        operation = LiquidityPoolOperationExtraData(
             pool_id=f'0x{context.tx_log.topics[1].hex()}',
             pool_address=pool_address,
             lp_token=lp_token,

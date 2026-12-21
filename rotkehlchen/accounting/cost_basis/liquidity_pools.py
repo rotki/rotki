@@ -143,6 +143,7 @@ def group_liquidity_pool_operations(
     conflicting: set[_Group] = set()
     fees: defaultdict[_Owner, list[int]] = defaultdict(list)
     incomplete: set[_Group] = set()
+    payout_counts: dict[_Group, int] = {}
     for idx, event in enumerate(events):
         extra = event.extra_data or {}
         protocol = getattr(event, 'counterparty', None) or ''
@@ -185,6 +186,8 @@ def group_liquidity_pool_operations(
                 tagged_op_type != wrapped
             ):
                 conflicting.add(key)
+            if isinstance(payout_count := tag.get('payout_count'), int):
+                payout_counts[key] = payout_count
             data = metadata.setdefault(key, {})
             for name in ('operation_type', 'pool_id', 'pool_address', 'lp_token'):
                 if (
@@ -279,6 +282,7 @@ def group_liquidity_pool_operations(
             reason = 'ignored_asset'
         elif (
             key in incomplete or len(outgoing) == 0 or len(incoming) == 0 or
+            (key in payout_counts and len(incoming) != payout_counts[key]) or
             any(ev.amount <= ZERO for ev in (*outgoing, *incoming))
         ):
             reason = 'missing_counterpart_leg'

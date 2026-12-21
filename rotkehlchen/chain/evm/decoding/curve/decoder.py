@@ -31,6 +31,7 @@ from rotkehlchen.chain.evm.decoding.curve.constants import (
     MINTED_CRV,
     REMOVE_LIQUIDITY_EVENTS,
     REMOVE_LIQUIDITY_IMBALANCE,
+    REMOVE_LIQUIDITY_ONE_CLASSIC,
     REMOVE_LIQUIDITY_TOKEN_COUNTS,
     TOKEN_EXCHANGE,
     TOKEN_EXCHANGE_CRYPTO,
@@ -93,6 +94,26 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+
+
+def _removal_payouts(tx_log: EvmTxReceiptLog) -> Counter[int] | None:
+    """Parse only the raw payout amounts, excluding fees, burned shares and supply."""
+    topic = tx_log.topics[0]
+    # RemoveLiquidityOne variants put the payout in different slots. A lone burn
+    # without its receipt is already incomplete under the shared grouping rules.
+    if topic not in REMOVE_LIQUIDITY_TOKEN_COUNTS:
+        return None
+
+    start = 0
+    if (count := REMOVE_LIQUIDITY_TOKEN_COUNTS[topic]) is None:
+        offset = int.from_bytes(tx_log.data[:32])
+        start = offset + 32
+        count = int.from_bytes(tx_log.data[offset:start])
+    if count == 0 or start + count * 32 > len(tx_log.data):
+        return None
+    return Counter(
+        int.from_bytes(tx_log.data[i:i + 32]) for i in range(start, start + count * 32, 32)
+    )
 
 
 class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMixin):
@@ -379,11 +400,17 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         lp_token = evm_address_to_identifier(
             lp_address, self.node_inquirer.chain_id,
         ) if lp_address is not None else None
-        payouts = None
-        if (count := REMOVE_LIQUIDITY_TOKEN_COUNTS.get(tx_log.topics[0])) is not None:
-            payouts = Counter(
-                int.from_bytes(tx_log.data[i:i + 32]) for i in range(0, count * 32, 32)
-            )
+        payouts = _removal_payouts(tx_log)
+        if payouts is None and tx_log.topics[0] in REMOVE_LIQUIDITY_TOKEN_COUNTS:
+            return DEFAULT_EVM_DECODING_OUTPUT
+        converted_payouts = 0
+        if (
+            payouts is not None and tx_log.topics[0] in REMOVE_LIQUIDITY_IMBALANCE and
+            owner != user_or_contract_address
+        ):
+            # Lending zaps redeem e.g. yUSDC for USDC at a different exchange rate.
+            converted_payouts = payouts.total() - payouts[0]
+            payouts = None
 
         for return_event in decoded_events:
             if (
@@ -403,8 +430,8 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 continue
 
             if (
-                lp_token is not None or payouts is None or
-                asset_raw_value(return_event.amount, lp_asset) in payouts
+                lp_token is not None or tx_log.topics[0] != REMOVE_LIQUIDITY_ONE_CLASSIC or
+                asset_raw_value(return_event.amount, lp_asset) == int.from_bytes(tx_log.data[:32])
             ):
                 break
         else:
@@ -462,11 +489,24 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
         operation = self._tag_liquidity_operation(
             tx_log, return_event.asset, 'exit', [return_event, *withdrawal_events],
         )
+        action_items = []
         if is_zap or not self.base.is_tracked(user_or_contract_address):
             # A metapool zap can emit a second removal before paying out. Stop at
             # the next user transfer to the zap, which starts a separate operation.
-            action_items = []
+            burns: dict[ChecksumEvmAddress, int] = {}
             for other in all_logs[all_logs.index(tx_log) + 1:]:
+                if (
+                    payouts is not None and len(other.topics) >= 2 and
+                    other.topics[0] in REMOVE_LIQUIDITY_EVENTS and
+                    other.topics[1] == tx_log.topics[1] and
+                    (burn := burns.pop(self._pool_lp_address(other.address) or other.address, None)) is not None and  # noqa: E501
+                    payouts[burn] > 0 and (underlying := _removal_payouts(other)) is not None
+                ):
+                    # The zap burned an intermediate LP payout for these underlying tokens.
+                    payouts[burn] -= 1
+                    payouts.update(underlying)
+                    continue
+
                 if len(other.topics) != 3 or other.topics[0] != ERC20_OR_ERC721_TRANSFER:
                     continue
 
@@ -474,18 +514,29 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                 recipient = bytes_to_address(other.topics[2])
                 if sender == owner and recipient == return_event.address:
                     break
-                if sender != return_event.address or recipient != owner or (asset := self._read_curve_asset(  # noqa: E501
+                if sender != return_event.address:
+                    continue
+                if recipient == ZERO_ADDRESS:
+                    burns[other.address] = int.from_bytes(other.data)
+                    continue
+                if recipient != owner or (asset := self._read_curve_asset(
                     asset_address=other.address,
                     encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
                 )) is None:
                     continue
+
+                raw_amount = int.from_bytes(other.data)
+                if payouts is not None:
+                    if payouts[raw_amount] == 0:
+                        continue
+                    payouts[raw_amount] -= 1
 
                 action_items.append(ActionItem(
                     action='transform',
                     from_event_type=HistoryEventType.RECEIVE,
                     from_event_subtype=HistoryEventSubType.NONE,
                     asset=asset,
-                    amount=asset_normalized_value(int.from_bytes(other.data), asset.resolve_to_crypto_asset()),  # noqa: E501
+                    amount=asset_normalized_value(raw_amount, asset.resolve_to_crypto_asset()),
                     location_label=owner,
                     to_event_type=HistoryEventType.WITHDRAWAL,
                     to_event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
@@ -493,15 +544,24 @@ class CurveCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoderMix
                     to_counterparty=CPT_CURVE,
                     extra_data={LP_OPERATION_EXTRA_DATA_KEY: operation},
                 ))
-
-            if action_items:
-                action_items[0].paired_events_data = ((return_event,), True)
-                return EvmDecodingOutput(action_items=action_items)
         else:
             maybe_reshuffle_events(
                 ordered_events=[return_event, *withdrawal_events],
                 events_list=decoded_events,
             )
+
+        payout_count = len(withdrawal_events) + len(action_items)
+        if (
+            payout_count < converted_payouts or
+            (payouts is not None and payouts.total() > payouts[0])
+        ):
+            operation['incomplete'] = True
+        if action_items:
+            # A matching log schedules a transform. It can still fail to produce a wallet leg.
+            if payouts is not None and payout_count > 1:
+                operation['payout_count'] = payout_count
+            action_items[0].paired_events_data = ((return_event,), True)
+            return EvmDecodingOutput(action_items=action_items)
 
         return DEFAULT_EVM_DECODING_OUTPUT
 

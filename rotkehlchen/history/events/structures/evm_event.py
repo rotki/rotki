@@ -61,6 +61,8 @@ class LiquidityPoolOperationExtraData(TypedDict, total=False):
     lp_token: str
     operation_id: str
     operation_type: Literal['join', 'exit']
+    incomplete: bool
+    payout_count: int
 
 
 class BridgeExtraData(TypedDict, total=False):

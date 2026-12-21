@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
@@ -1455,6 +1456,7 @@ def test_curve_usdn_remove_liquidity(ethereum_transaction_decoder, ethereum_acco
                 'lp_token': 'eip155:1/erc20:0x4f3E8F405CF5aFC05D68142F3783bDfE13811522',
                 'operation_id': 'log:227',
                 'operation_type': 'exit',
+                'payout_count': 4,
             }}),
             asset=Asset('eip155:1/erc20:0x4f3E8F405CF5aFC05D68142F3783bDfE13811522'),
             amount=FVal('22876.332126821513165437'),
@@ -1617,6 +1619,7 @@ def test_3pool_remove_liquidity(ethereum_transaction_decoder, ethereum_accounts,
                 'lp_token': 'eip155:1/erc20:0xe9123CBC5d1EA65301D417193c40A72Ac8D53501',
                 'operation_id': 'log:42',
                 'operation_type': 'exit',
+                'payout_count': 4,
             }}),
             asset=Asset('eip155:1/erc20:0xe9123CBC5d1EA65301D417193c40A72Ac8D53501'),
             amount=FVal('95093.489007941270920107'),
@@ -3811,6 +3814,60 @@ def test_curve_multiple_operations(ethereum_transaction_decoder, ethereum_accoun
             ))
             assert gauge_event.event_subtype == subtype
             assert gauge_event.extra_data is None
+
+
+@pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
+@pytest.mark.parametrize('deferred_amount', [None, 10**6, 2 * 10**6])
+def test_curve_missing_payout(ethereum_transaction_decoder, ethereum_accounts, deferred_amount):
+    """Only the declared nonzero USDC payout can complete the DAI withdrawal."""
+    decoder = ethereum_transaction_decoder.decoders['Curve']
+    decoder.reload_data()
+    tx = make_ethereum_transaction(tx_hash=make_evm_tx_hash())
+    pool = string_to_evm_address('0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7')
+    zap = string_to_evm_address('0xA79828DF1850E8a3A3064576f380D90aECDD3359')
+    owner = ethereum_accounts[0] if deferred_amount is None else tx.from_address
+    provider = owner if deferred_amount is None else zap
+    removal = EvmTxReceiptLog(
+        log_index=3, address=pool,
+        topics=[REMOVE_LIQUIDITY_3_ASSETS, bytes.fromhex(provider[2:]).rjust(32, bytes(1))],
+        data=(10**18).to_bytes(32) + (10**6).to_bytes(32) + bytes(32),
+    )
+    logs = [removal]
+    if deferred_amount is not None:
+        logs.append(EvmTxReceiptLog(
+            log_index=4, address=A_USDC.resolve_to_evm_token().evm_address,
+            topics=[ERC20_OR_ERC721_TRANSFER, removal.topics[1], bytes.fromhex(owner[2:]).rjust(32, bytes(1))],  # noqa: E501
+            data=deferred_amount.to_bytes(32),
+        ))
+    events = [make_ethereum_event(
+        index=0, tx_ref=tx.tx_hash, location_label=owner, asset=A_CRV_3CRV,
+        event_type=HistoryEventType.SPEND,
+        address=ZERO_ADDRESS if deferred_amount is None else zap,
+    ), make_ethereum_event(
+        index=1, tx_ref=tx.tx_hash, location_label=owner, asset=A_DAI,
+        event_type=HistoryEventType.RECEIVE, address=pool,
+    )]
+    output = decoder._decode_curve_remove_events(
+        transaction=tx, tx_log=removal, all_logs=logs, decoded_events=events,
+        user_or_contract_address=provider,
+    )
+    if deferred_amount == 10**6:
+        payout, = output.action_items
+        assert payout.asset == A_USDC and payout.amount == ONE
+        assert payout.extra_data == events[0].extra_data
+        assert not group_liquidity_pool_operations(events, set())[0].is_complete
+        events.append(make_ethereum_event(
+            index=2, tx_ref=tx.tx_hash, location_label=owner, asset=A_USDC,
+            event_type=HistoryEventType.WITHDRAWAL, address=zap, counterparty=CPT_CURVE,
+            event_subtype=HistoryEventSubType.REDEEM_WRAPPED,
+        ))
+        events[-1].extra_data = payout.extra_data
+
+    operation = group_liquidity_pool_operations(events, set())[0]
+    assert operation.is_complete == (deferred_amount == 10**6)
+    assert operation.missing_reason == (
+        None if deferred_amount == 10**6 else 'missing_counterpart_leg'
+    )
 
 
 @pytest.mark.parametrize('load_global_caches', [[CPT_CURVE]])
