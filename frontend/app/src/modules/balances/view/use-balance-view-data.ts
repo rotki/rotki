@@ -3,6 +3,7 @@ import { type AssetBalanceWithPriceAndChains, type BigNumber, Zero } from '@rotk
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef } from 'vue';
+import { isTokenNft } from '@/modules/assets/nft-utils';
 import { useAggregatedBalances } from '@/modules/balances/use-aggregated-balances';
 import { useHistoricalSnapshotStore } from '@/modules/balances/use-historical-snapshot-store';
 import { useIsHistoryView } from '@/modules/balances/view/balance-view';
@@ -53,8 +54,8 @@ function priceInfoOf(
  *
  * @remarks
  * Reads the view the enclosing page provided, so it is only ever history on a page that offers the
- * switch. NFTs count toward both net worths when the setting includes them: they are queried-only,
- * so including them on both sides keeps them out of the difference.
+ * switch. NFTs count toward both net worths with their queried value when the setting includes them,
+ * which keeps them out of the difference.
  *
  * @param isHistory - the view to read; a page that provides the view passes its own, since a
  * component cannot inject what it provides
@@ -84,7 +85,7 @@ export function useBalanceViewData(isHistory: ComputedRef<boolean> = useIsHistor
   /** Live and history liabilities, keeping zero rows for liabilities held only in the other view. */
   const liabilities = computed<AssetBalanceWithPriceAndChains[]>(() => viewRows(getLiabilities(), get(historyLiabilities)));
 
-  const historyNetWorth = computed<BigNumber>(() => sumValues(get(historyBalances))
+  const historyNetWorth = computed<BigNumber>(() => sumValues(get(historyBalances).filter(({ asset }) => !isTokenNft(asset)))
     .plus(get(nftsInNetValue) ? get(nftValue) : Zero)
     .minus(sumValues(get(historyLiabilities))));
 

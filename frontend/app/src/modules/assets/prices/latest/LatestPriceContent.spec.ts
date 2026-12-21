@@ -56,6 +56,10 @@ vi.mock('@/modules/assets/prices/use-latest-price-manager', () => ({
   },
 }));
 
+vi.mock('@/modules/balances/nft/use-nft-token-values', () => ({
+  useNftTokenValues: (): object => ({ refreshNftTokenValues: vi.fn() }),
+}));
+
 describe('latestPriceContent', () => {
   let pinia: Pinia;
   let wrapper: VueWrapper<InstanceType<typeof LatestPriceContent>>;

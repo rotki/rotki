@@ -8,6 +8,7 @@ import RowActions from '@/modules/shell/components/RowActions.vue';
 const { spies } = vi.hoisted(() => ({
   spies: {
     deletePrice: vi.fn<(payload: { fromAsset: string }) => Promise<void>>(),
+    refreshNftTokenValues: vi.fn<() => Promise<void>>(),
   },
 }));
 
@@ -17,6 +18,10 @@ vi.mock('@/modules/assets/prices/use-latest-price-manager', () => ({
     refreshCurrentPrices: vi.fn(),
     refreshing: ref<boolean>(false),
   }),
+}));
+
+vi.mock('@/modules/balances/nft/use-nft-token-values', () => ({
+  useNftTokenValues: (): object => ({ refreshNftTokenValues: spies.refreshNftTokenValues }),
 }));
 
 vi.mock('@/modules/balances/view/use-balance-view-data', () => ({
@@ -50,7 +55,7 @@ vi.mock('@/modules/settings/use-setting', () => ({
   useSetting: (): object => ref<string>('USD'),
 }));
 
-function createWrapper(): VueWrapper<InstanceType<typeof AssetValueRow>> {
+function createWrapper(identifier = 'ETH'): VueWrapper<InstanceType<typeof AssetValueRow>> {
   return mount(AssetValueRow, {
     global: {
       stubs: {
@@ -62,13 +67,15 @@ function createWrapper(): VueWrapper<InstanceType<typeof AssetValueRow>> {
         RowActions: true,
       },
     },
-    props: { identifier: 'ETH' },
+    props: { identifier },
   });
 }
 
 describe('assetValueRow', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     spies.deletePrice.mockResolvedValue(undefined);
+    spies.refreshNftTokenValues.mockResolvedValue(undefined);
   });
 
   it('should have the price ask, naming the asset, before its custom price is deleted', () => {
@@ -88,5 +95,16 @@ describe('assetValueRow', () => {
     await flushPromises();
 
     expect(spies.deletePrice).toHaveBeenCalledExactlyOnceWith({ fromAsset: 'ETH' });
+    expect(spies.refreshNftTokenValues).not.toHaveBeenCalled();
+  });
+
+  it('should value the held NFTs again after the price of an NFT is deleted', async () => {
+    const wrapper = createWrapper('eip155:1/erc721:0x524cAB2ec69124574082676e6F654a18df49A048/1');
+
+    wrapper.findComponent(RowActions).vm.$emit('delete-click');
+    await flushPromises();
+
+    expect(spies.deletePrice).toHaveBeenCalledBefore(spies.refreshNftTokenValues);
+    expect(spies.refreshNftTokenValues).toHaveBeenCalledOnce();
   });
 });

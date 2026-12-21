@@ -5,10 +5,12 @@ import { set } from '@vueuse/shared';
 import { omit } from 'es-toolkit';
 import { onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { isNft } from '@/modules/assets/nft-utils';
 import LatestPriceFormDialog from '@/modules/assets/prices/latest/LatestPriceFormDialog.vue';
 import LatestPriceTable from '@/modules/assets/prices/latest/LatestPriceTable.vue';
 import { useLatestPrices } from '@/modules/assets/prices/use-latest-price-manager';
 import { type PriceAddLink, usePriceAddLink } from '@/modules/assets/prices/use-price-add-link';
+import { useNftTokenValues } from '@/modules/balances/nft/use-nft-token-values';
 import { useCommonTableProps } from '@/modules/core/table/use-common-table-props';
 import HintMenuIcon from '@/modules/shell/components/HintMenuIcon.vue';
 import AssetSelect from '@/modules/shell/components/inputs/AssetSelect.vue';
@@ -20,6 +22,8 @@ const filter = ref<string>();
 const { editableItem, openDialog } = useCommonTableProps<ManualPriceFormPayload>();
 
 const { deletePrice, emptyState, items, loading, refreshCurrentPrices, refreshing } = useLatestPrices(filter);
+
+const { refreshNftTokenValues } = useNftTokenValues();
 
 const prefill = ref<ManualPriceFormPayload | null>(null);
 
@@ -37,6 +41,12 @@ function edit(item: ManualPriceWithUsd) {
     price: item.price.toFixed() ?? '',
   }, ['id', 'usdPrice']));
   set(openDialog, true);
+}
+
+async function remove(item: ManualPriceWithUsd) {
+  await deletePrice(item);
+  if (isNft(item.fromAsset))
+    await refreshNftTokenValues();
 }
 
 const { consumeAddQuery } = usePriceAddLink(add);
@@ -84,7 +94,7 @@ onMounted(async () => {
       :loading="loading || refreshing"
       :disabled="loading"
       :empty-state="emptyState"
-      @delete="deletePrice($event)"
+      @delete="remove($event)"
       @edit="edit($event)"
     >
       <template #toolbar>

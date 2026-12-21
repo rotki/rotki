@@ -186,6 +186,25 @@ describe('useStatisticsStore', () => {
     });
   });
 
+  describe('nftValue', () => {
+    it('should be the value of the held NFTs, which the net worth counts once', () => {
+      vi.mocked(useAggregatedBalances).mockReturnValueOnce(createMock<ReturnType<typeof useAggregatedBalances>>({
+        getBalances: (): AssetBalanceWithPriceAndChains[] => [
+          createBalanceWithPrice('1', 'ETH', '2000'),
+          createBalanceWithPrice('1', 'eip155:1/erc721:0x1234/1', '500'),
+          createBalanceWithPrice('5', 'eip155:1/erc1155:0x1234/1', '10'),
+        ],
+        getLiabilities: (): AssetBalanceWithPriceAndChains[] => [],
+      }));
+      useSettingsRepo().updateFrontend({ nftsInNetValue: true });
+
+      const store = useStatisticsStore();
+
+      expect(store.nftValue.toNumber()).toBe(550);
+      expect(store.totalNetWorth.toNumber()).toBe(2550);
+    });
+  });
+
   describe('getNetValue snapshotCount', () => {
     it('should return snapshotCount of 0 when there is no backend data', () => {
       const store = useStatisticsStore();

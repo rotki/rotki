@@ -4,6 +4,7 @@ import { get, set } from '@vueuse/shared';
 import { cloneDeep } from 'es-toolkit';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { useBalancePricesStore } from '@/modules/balances/use-balance-prices-store';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
@@ -16,6 +17,29 @@ describe('useBalancesStore', () => {
     const pinia = createPinia();
     setActivePinia(pinia);
     store = useBalancesStore();
+  });
+
+  it('should not show the token of an NFT that is ignored or excluded from valuation', () => {
+    const { balances, visibleBalances } = storeToRefs(store);
+    const { ignoredAssets, valuationExcludedAssets } = storeToRefs(useAssetsStore());
+    const ids = ['1', '2', '3'];
+    store.updateBalances(Blockchain.ETH, {
+      perAccount: {
+        [Blockchain.ETH]: {
+          '0xacc': {
+            assets: Object.fromEntries(ids.map(id => [`eip155:1/erc721:0xC/${id}`, { address: { amount: bigNumberify(1), value: bigNumberify(1) } }])),
+            liabilities: {},
+          },
+        },
+      },
+      totals: { assets: {}, liabilities: {} },
+    });
+
+    set(ignoredAssets, ['_nft_0xC_1']);
+    set(valuationExcludedAssets, ['_nft_0xC_2']);
+
+    expect(Object.keys(get(visibleBalances).eth['0xacc'].assets)).toEqual(['eip155:1/erc721:0xC/3']);
+    expect(Object.keys(get(balances).eth['0xacc'].assets)).toHaveLength(3);
   });
 
   it('should update the balance prices and value', () => {

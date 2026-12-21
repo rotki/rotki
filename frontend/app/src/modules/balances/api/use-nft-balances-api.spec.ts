@@ -103,6 +103,7 @@ describe('composables/api/balances/nft', () => {
               entries: [
                 {
                   id: 'nft_1',
+                  amount: '5',
                   name: 'Cool NFT',
                   collection_name: 'Cool Collection',
                   image_url: 'https://example.com/nft.png',
@@ -129,6 +130,7 @@ describe('composables/api/balances/nft', () => {
       expect(capturedParams!.get('async_query')).toBe('false');
       expect(result.entries).toHaveLength(1);
       expect(result.entries[0].id).toBe('nft_1');
+      expect(result.entries[0].amount.toFixed()).toBe('5');
       expect(result.entries[0].name).toBe('Cool NFT');
       expect(result.entries[0].collectionName).toBe('Cool Collection');
       expect(result.entriesFound).toBe(1);
@@ -142,6 +144,7 @@ describe('composables/api/balances/nft', () => {
               entries: [
                 {
                   id: 'nft_2',
+                  amount: '1',
                   name: null,
                   collection_name: null,
                   image_url: null,

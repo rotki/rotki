@@ -1,5 +1,4 @@
 import type { BankConnection } from '@/modules/banks/types';
-import { bigNumberify } from '@rotki/common';
 import { createTestBalance, createTestExchange, createTestManualBalance, createTestPriceInfo } from '@test/utils/create-data';
 import { get, set } from '@vueuse/shared';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
@@ -33,12 +32,14 @@ vi.mock('@/modules/assets/amount-display/use-number-scrambler', () => ({
   useNumberScrambler: vi.fn(({ value }) => value),
 }));
 
+const ERC1155 = 'eip155:1/erc1155:0x495f947276749Ce646f68AC8c248420045cb7b5e/1';
+
 /**
- * One account per chain holding what the fixture needs: ETH on `eth`, a validator on `eth2`, and an
- * asset the user ignores, so each part of the net worth formula is exercised.
+ * One account per chain holding what the fixture needs: ETH on `eth`, a validator on `eth2`, an
+ * asset the user ignores and an ERC1155 token, so each part of the net worth formula is exercised.
  */
 function seedStores(): void {
-  const { balances, exchangeBalances, manualBalances, manualLiabilities, nonFungibleTotalValue } = storeToRefs(useBalancesStore());
+  const { balances, exchangeBalances, manualBalances, manualLiabilities } = storeToRefs(useBalancesStore());
   const { connectedExchanges } = storeToRefs(useConnectedExchangesStore());
   const { prices } = storeToRefs(useBalancePricesStore());
   const { allLocations } = storeToRefs(useLocationStore());
@@ -63,6 +64,7 @@ function seedStores(): void {
           DAI: { address: createTestBalance(500, 500) },
           ETH: { address: createTestBalance(2, 6000) },
           SPAM: { address: createTestBalance(1000, 10000) },
+          [ERC1155]: { address: createTestBalance(5, 700) },
         },
         liabilities: {},
       },
@@ -79,7 +81,6 @@ function seedStores(): void {
     createTestManualBalance('SPAM', 5, 50, 'external', BalanceType.ASSET, 3),
   ]);
   set(manualLiabilities, [createTestManualBalance('DAI', 1000, 1000, 'external', BalanceType.LIABILITY, 4)]);
-  set(nonFungibleTotalValue, bigNumberify(700));
 }
 
 describe('useHoldingsContributions', () => {
@@ -133,8 +134,8 @@ describe('useHoldingsContributions', () => {
     expect(summary.gross.minus(summary.liabilities).toFixed()).toBe(get(storeToRefs(useStatisticsStore()).totalNetWorth).toFixed());
   });
 
-  it('should exclude chain NFTs when they do not count toward net worth', () => {
-    const { balances } = storeToRefs(useBalancesStore());
+  it('should count the NFTs of chains and manual balances once, apart from both', () => {
+    const { balances, manualBalances } = storeToRefs(useBalancesStore());
     const seeded = get(balances);
     set(balances, {
       ...seeded,
@@ -151,13 +152,20 @@ describe('useHoldingsContributions', () => {
       },
     });
 
-    useSettingsRepo().updateFrontend({ nftsInNetValue: true });
-    const withNfts = useHoldingsContributions();
-    expect(get(withNfts.contributions).find(contribution => contribution.kind === SourceKind.BLOCKCHAIN && contribution.chain === 'eth')?.value.toFixed()).toBe('7300');
+    set(manualBalances, [
+      ...get(manualBalances),
+      createTestManualBalance('eip155:1/erc721:0x0000000000000000000000000000000000000000/2', 1, 100, 'external', BalanceType.ASSET, 5),
+    ]);
 
-    useSettingsRepo().updateFrontend({ nftsInNetValue: false });
-    const withoutNfts = useHoldingsContributions();
-    expect(get(withoutNfts.contributions).find(contribution => contribution.kind === SourceKind.BLOCKCHAIN && contribution.chain === 'eth')?.value.toFixed()).toBe('6500');
+    for (const nftsInNetValue of [true, false]) {
+      useSettingsRepo().updateFrontend({ nftsInNetValue });
+      const { contributions, liabilities, nfts } = useHoldingsContributions();
+      const summary = summarizeSources(get(contributions), { liabilities: get(liabilities), nfts: get(nfts) });
+
+      expect(get(contributions).map(({ value }) => value.toFixed())).toEqual(['6500', '96000', '20000', '300', '50']);
+      expect(get(nfts)?.toFixed()).toBe(nftsInNetValue ? '1600' : undefined);
+      expect(summary.gross.minus(summary.liabilities).toFixed()).toBe(get(storeToRefs(useStatisticsStore()).totalNetWorth).toFixed());
+    }
   });
 
   it('should count every bank connection as one banks contribution that still adds up to the net worth', () => {

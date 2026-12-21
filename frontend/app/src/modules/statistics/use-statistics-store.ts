@@ -1,9 +1,9 @@
 import type { NetValueChartData } from '@/modules/dashboard/graph/types';
-import { type AssetBalanceWithPriceAndChains, type BigNumber, type NetValue, One, type ResolvedPrice, type TimeFramePeriod, timeframes, TimeUnit, Zero } from '@rotki/common';
+import { type AssetBalanceWithPriceAndChains, type BigNumber, type NetValue, type ResolvedPrice, type TimeFramePeriod, timeframes, TimeUnit, Zero } from '@rotki/common';
 import { logicNot, logicOr } from '@vueuse/math';
 import { get, set } from '@vueuse/shared';
 import dayjs from 'dayjs';
-import { acceptHMRUpdate, defineStore, storeToRefs } from 'pinia';
+import { acceptHMRUpdate, defineStore } from 'pinia';
 import { computed, type ComputedRef, type MaybeRef, ref, shallowReadonly, shallowRef } from 'vue';
 import { CURRENCY_USD, type SupportedCurrency } from '@/modules/assets/amount-display/currencies';
 import { useAmountDisplaySettings } from '@/modules/assets/amount-display/use-amount-display-settings';
@@ -11,7 +11,6 @@ import { useNumberScrambler } from '@/modules/assets/amount-display/use-number-s
 import { isTokenNft } from '@/modules/assets/nft-utils';
 import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
 import { useAggregatedBalances } from '@/modules/balances/use-aggregated-balances';
-import { useBalancesStore } from '@/modules/balances/use-balances-store';
 import { millisecondsToSeconds } from '@/modules/core/common/data/date';
 import { useSetting } from '@/modules/settings/use-setting';
 import { isFallbackQuality } from '@/modules/statistics/pricing/price-series';
@@ -62,7 +61,6 @@ export const useStatisticsStore = defineStore('statistics', () => {
     shouldShowAmount,
     valueRoundingMode,
   } = useAmountDisplaySettings();
-  const { nonFungibleTotalValue } = storeToRefs(useBalancesStore());
   const { getExchangeRate } = usePriceUtils();
 
   const { getBalances, getLiabilities } = useAggregatedBalances();
@@ -74,15 +72,14 @@ export const useStatisticsStore = defineStore('statistics', () => {
     return items.reduce((sum, item) => sum.plus(item.value), Zero);
   }
 
-  /** NFT value in the main currency; the balances store holds it in USD. */
-  const nftValue = computed<BigNumber>(() => get(nonFungibleTotalValue).multipliedBy(getExchangeRate(get(currencySymbol), One)));
+  /** The value of the NFTs held on chain, or added as manual balances, in the main currency. */
+  const nftValue = computed<BigNumber>(() => calculateSum(getBalances().filter(({ asset }) => isTokenNft(asset))));
 
   const calculateTotalValue = (includeNft: MaybeRef<boolean> = false): ComputedRef<BigNumber> => computed<BigNumber>(() => {
-    const nftTotal = get(includeNft) ? get(nftValue) : Zero;
     const balances = get(includeNft)
       ? getBalances()
       : getBalances().filter(item => !isTokenNft(item.asset));
-    return calculateSum(balances).plus(nftTotal).minus(calculateSum(getLiabilities()));
+    return calculateSum(balances).minus(calculateSum(getLiabilities()));
   });
 
   const totalNetWorth = calculateTotalValue(nftsInNetValue);

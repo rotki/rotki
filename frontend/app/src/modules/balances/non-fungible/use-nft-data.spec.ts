@@ -21,7 +21,9 @@ const {
   currencySymbol,
   dashboardTablesVisibleColumns,
   fetchNonFungibleBalances,
+  heldNftsKey,
   refetch,
+  refreshNftTokenValues,
   refreshNonFungibleBalances,
   sectionActive,
   setPage,
@@ -36,7 +38,9 @@ const {
     currencySymbol: ref<string>('USD'),
     dashboardTablesVisibleColumns: ref<Record<string, string[]>>({}),
     fetchNonFungibleBalances: vi.fn(),
+    heldNftsKey: ref<string>(''),
     refetch: vi.fn<() => Promise<void>>(),
+    refreshNftTokenValues: vi.fn(),
     refreshNonFungibleBalances: vi.fn(),
     sectionActive: ref<boolean>(false),
     setPage: vi.fn(),
@@ -53,7 +57,7 @@ function emptyCollection(): Collection<NonFungibleBalance> {
 }
 
 vi.mock('@/modules/balances/nft/use-nft-balances', () => ({
-  useNftBalances: (): Record<string, unknown> => ({ fetchNonFungibleBalances, refreshNonFungibleBalances }),
+  useNftBalances: (): Record<string, unknown> => ({ fetchNonFungibleBalances, heldNftsKey, refreshNftTokenValues, refreshNonFungibleBalances }),
 }));
 
 vi.mock('@/modules/core/table/use-server-table', async importOriginal => ({
@@ -125,6 +129,7 @@ describe('modules/balances/non-fungible/useNftData', () => {
     set(dashboardTablesVisibleColumns, { [DashboardTableType.NFT]: [] });
     set(totalNetWorth, bigNumberify(0));
     set(sectionActive, false);
+    set(heldNftsKey, '');
     serverTableOptions = undefined;
   });
 
@@ -148,6 +153,17 @@ describe('modules/balances/non-fungible/useNftData', () => {
     set(valuationExcludedAssets, ['ETH']);
     await flushPromises();
     expect(refetch).toHaveBeenCalledTimes(2);
+    expect(refreshNftTokenValues).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])('should refetch when the held NFTs change, with dashboard set to %s', async (dashboard) => {
+    mountNftData(dashboard);
+    await flushPromises();
+    expect(refetch).not.toHaveBeenCalled();
+
+    set(heldNftsKey, 'changed');
+    await flushPromises();
+    expect(refetch).toHaveBeenCalledTimes(1);
   });
 
   describe('the share of net worth', () => {

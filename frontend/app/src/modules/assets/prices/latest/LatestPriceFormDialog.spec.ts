@@ -6,10 +6,17 @@ import { defineComponent, nextTick } from 'vue';
 import LatestPriceFormDialog from '@/modules/assets/prices/latest/LatestPriceFormDialog.vue';
 import '@test/i18n';
 
-const { save } = vi.hoisted(() => ({ save: vi.fn() }));
+const { refreshNftTokenValues, save } = vi.hoisted(() => ({
+  refreshNftTokenValues: vi.fn<() => Promise<void>>(),
+  save: vi.fn(),
+}));
 
 vi.mock('@/modules/assets/prices/use-latest-price-manager', () => ({
   useLatestPrices: (): Record<string, unknown> => ({ save }),
+}));
+
+vi.mock('@/modules/balances/nft/use-nft-token-values', () => ({
+  useNftTokenValues: (): object => ({ refreshNftTokenValues }),
 }));
 
 /** Stands in for the form, passing validation so a confirm reaches the save. */
@@ -40,6 +47,8 @@ function createWrapper(props: Record<string, unknown>): VueWrapper {
 describe('latestPriceFormDialog', () => {
   beforeEach(() => {
     save.mockReset();
+    refreshNftTokenValues.mockReset();
+    refreshNftTokenValues.mockResolvedValue(undefined);
   });
 
   it('should name a failed save and keep the form open with what was typed', async () => {
@@ -67,6 +76,20 @@ describe('latestPriceFormDialog', () => {
 
     expect(wrapper.emitted('refresh')).toHaveLength(1);
     expect(wrapper.find('[data-testid=latest-price-save-error]').exists()).toBe(false);
+  });
+
+  it.each([
+    { calls: 1, fromAsset: '_nft_0x524cAB2ec69124574082676e6F654a18df49A048_1' },
+    { calls: 0, fromAsset: 'ETH' },
+  ])('should value the held NFTs again $calls times after pricing $fromAsset', async ({ calls, fromAsset }) => {
+    save.mockResolvedValue(ok(true));
+    const wrapper = createWrapper({ editableItem: { ...item, fromAsset } });
+    await nextTick();
+
+    await wrapper.find('[data-testid=confirm]').trigger('click');
+    await nextTick();
+
+    expect(refreshNftTokenValues).toHaveBeenCalledTimes(calls);
   });
 
   it('should show the edit title when an editable item is provided', async () => {

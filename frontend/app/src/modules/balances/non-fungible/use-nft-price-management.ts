@@ -5,6 +5,7 @@ import { set } from '@vueuse/shared';
 import { type DeepReadonly, readonly, type Ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAssetPricesApi } from '@/modules/assets/api/use-asset-prices-api';
+import { useNftTokenValues } from '@/modules/balances/nft/use-nft-token-values';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { useNotifications } from '@/modules/core/notifications/use-notifications';
 
@@ -26,6 +27,7 @@ export function useNftPriceManagement(
   const { t } = useI18n({ useScope: 'global' });
   const { notifyError } = useNotifications();
   const { deleteLatestPrice } = useAssetPricesApi();
+  const { refreshNftTokenValues } = useNftTokenValues();
 
   const modelOpenPriceDialog = shallowRef<boolean>(false);
   const customPrice = shallowRef<ManualPriceFormPayload | null>(null);
@@ -35,6 +37,7 @@ export function useNftPriceManagement(
     try {
       await deleteLatestPrice(toDeletePrice.id);
       await fetchData();
+      await refreshNftTokenValues();
     }
     catch (error: unknown) {
       if (isRequestCancellation(error))

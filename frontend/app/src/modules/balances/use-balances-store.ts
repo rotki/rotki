@@ -4,13 +4,15 @@ import type { BlockchainAssetBalances, BlockchainBalances } from '@/modules/bala
 import type { ExchangeData } from '@/modules/balances/types/exchanges';
 import type { ManualBalanceWithValue } from '@/modules/balances/types/manual-balances';
 import type { BankConnectionBalances } from '@/modules/banks/types';
-import { type BigNumber, bigNumberify, Zero } from '@rotki/common';
+import { bigNumberify } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
 import { camelCase } from 'es-toolkit';
-import { acceptHMRUpdate, defineStore } from 'pinia';
-import { computed, type MaybeRef, ref, shallowRef } from 'vue';
+import { acceptHMRUpdate, defineStore, storeToRefs } from 'pinia';
+import { computed, type MaybeRef, shallowRef } from 'vue';
 import { useValueThreshold } from '@/modules/assets/amount-display/use-usd-value-threshold';
 import { updateAssetValuePrices, updateBankBalancesPrices, updateBlockchainAssetBalances, updateExchangeBalancesPrices } from '@/modules/assets/prices/price-utils';
+import { useAssetsStore } from '@/modules/assets/use-assets-store';
+import { withoutHiddenNfts } from '@/modules/balances/aggregation/core/hidden-nfts';
 import { balancesAboveThreshold } from '@/modules/balances/aggregation/core/value-threshold';
 import { BalanceSource } from '@/modules/settings/types/frontend-settings';
 
@@ -24,23 +26,23 @@ export const useBalancesStore = defineStore('balances', () => {
   const exchangeFailedAccounts = shallowRef<Record<string, Record<string, string>>>({});
   /** What each bank connection holds; banks are a source of their own, never an exchange. */
   const bankBalances = shallowRef<BankConnectionBalances[]>([]);
-  const nonFungibleTotalValue = ref<BigNumber>(Zero);
 
   const blockchainBalances = shallowRef<Balances>({});
+  const { hiddenNfts } = storeToRefs(useAssetsStore());
   const valueThreshold = useValueThreshold(BalanceSource.BLOCKCHAIN);
 
   /**
-   * The blockchain balances to show, following the hide small balances setting.
+   * The blockchain balances to show, without hidden NFTs and following the hide small balances
+   * setting.
    *
    * @remarks
    * `balances` stays complete, because prices are fetched for what it holds and a balance can rise
    * above the threshold once they land. Read it to price or change balances, and this to show them.
    */
   const visibleBalances = computed<Balances>(() => {
+    const shown = withoutHiddenNfts(get(blockchainBalances), get(hiddenNfts));
     const threshold = get(valueThreshold);
-    return threshold === undefined
-      ? get(blockchainBalances)
-      : balancesAboveThreshold(get(blockchainBalances), bigNumberify(threshold));
+    return threshold === undefined ? shown : balancesAboveThreshold(shown, bigNumberify(threshold));
   });
 
   const updatePrices = (prices: MaybeRef<AssetPrices>): void => {
@@ -119,7 +121,6 @@ export const useBalancesStore = defineStore('balances', () => {
     exchangeFailedAccounts,
     manualBalances,
     manualLiabilities,
-    nonFungibleTotalValue,
     removeIgnoredAssets,
     updateBalances: updateBlockchainBalances,
     updatePrices,

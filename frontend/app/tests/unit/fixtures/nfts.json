@@ -3,6 +3,7 @@
     "entries": [
       {
         "id": "_nft_0x57f1887a8bf19b14fc0df6fd9b2acc9af147ea85_88045077199635585930173998576189366882372899073811035545363728149974713265418",
+        "amount": "1",
         "name": "hania.eth",
         "price_in_asset": "0.00001",
         "price_asset": "ETH",
@@ -14,6 +15,7 @@
       },
       {
         "id": "_nft_0x2aea4add166ebf38b63d09a75de1a7b94aa24163_12580",
+        "amount": "1",
         "name": "Tor security",
         "price_in_asset": "0.01",
         "price_asset": "ETH",
@@ -25,6 +27,7 @@
       },
       {
         "id": "_nft_0x57b1aaf3dd6eaebb4da3f4f728730cf84c12a549_50",
+        "amount": "1",
         "name": "Pictūrae Pecūniārum Novārum",
         "price_in_asset": "0",
         "price_asset": "ETH",
@@ -36,6 +39,7 @@
       },
       {
         "id": "_nft_0x22c1f6050e56d2876009903609a2cc3fef83b415_7888",
+        "amount": "1",
         "name": "NONCON 2020 - Speaker",
         "price_in_asset": "0.015",
         "price_asset": "ETH",
@@ -47,6 +51,7 @@
       },
       {
         "id": "_nft_0xc3f733ca98e0dad0386979eb96fb1722a1a05e69_129",
+        "amount": "1",
         "name": "MoonCat #129: 0x0082206dcb",
         "price_in_asset": "0.2199",
         "price_asset": "ETH",
@@ -58,6 +63,7 @@
       },
       {
         "id": "_nft_0x2aea4add166ebf38b63d09a75de1a7b94aa24163_6846",
+        "amount": "1",
         "name": "Meeseeks Bot",
         "price_in_asset": "0.01",
         "price_asset": "ETH",
@@ -69,6 +75,7 @@
       },
       {
         "id": "_nft_0x2aea4add166ebf38b63d09a75de1a7b94aa24163_6496",
+        "amount": "1",
         "name": "Limited Edition Dragon",
         "price_in_asset": "0.01",
         "price_asset": "ETH",
@@ -80,6 +87,7 @@
       },
       {
         "id": "_nft_0x495f947276749ce646f68ac8c248420045cb7b5e_84328860742051509754095428092778373154722792951717190423701539530238758748161_0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12",
+        "amount": "1",
         "name": "Indexed War Room #10",
         "price_in_asset": "0",
         "price_asset": "ETH",
@@ -91,6 +99,7 @@
       },
       {
         "id": "_nft_0x5ecb2b349d7197520dad57a6d5ce72b841462980_355_0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12",
+        "amount": "1",
         "name": "Gyaku #355",
         "price_in_asset": "0",
         "price_asset": "ETH",

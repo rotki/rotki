@@ -173,6 +173,18 @@ describe('useBalanceViewData debt token liability routing', () => {
     expect(get(data.netWorth).toFixed(2)).toBe('31000.00');
   });
 
+  it('should leave the NFTs of history out of the net worth, which counts their queried value', () => {
+    setSnapshot([
+      { amount: '2', asset: 'ETH', isLiability: false },
+      { amount: '1', asset: 'eip155:1/erc721:0x524cAB2ec69124574082676e6F654a18df49A048/1', isLiability: false },
+    ]);
+
+    const data = viewData(true);
+
+    expect(get(data.balances)).toHaveLength(2);
+    expect(get(data.netWorth).toFixed()).toBe('4000');
+  });
+
   it('should keep history-derived ETH2 visible and valued when only ETH is excluded', () => {
     setSnapshot([
       { amount: '2', asset: 'ETH', isLiability: false },

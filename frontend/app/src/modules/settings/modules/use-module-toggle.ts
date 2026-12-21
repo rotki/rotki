@@ -1,11 +1,8 @@
-import { Zero } from '@rotki/common';
-import { useTimeoutFn } from '@vueuse/core';
 import { set } from '@vueuse/shared';
-import { storeToRefs } from 'pinia';
 import { err, ok, type Result } from 'plainfp/result';
 import { type MaybeRefOrGetter, readonly, type Ref, shallowRef, toValue } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useBalancesStore } from '@/modules/balances/use-balances-store';
+import { useNftTokenValues } from '@/modules/balances/nft/use-nft-token-values';
 import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { Module, SUPPORTED_MODULES } from '@/modules/core/common/modules';
 import { type TaskError, TaskFailed } from '@/modules/core/tasks/task-result';
@@ -25,8 +22,8 @@ interface UseModuleToggleReturn {
 }
 
 /**
- * Writes module on/off changes to the settings, one at a time or in bulk, and clears the NFT
- * balances shortly after the NFT module goes off.
+ * Writes module on/off changes to the settings, one at a time or in bulk, and values the
+ * held NFTs again when the NFT module goes on or off, since it prices them.
  */
 export function useModuleToggle(activeModules: MaybeRefOrGetter<Module[]>): UseModuleToggleReturn {
   const { t } = useI18n({ useScope: 'global' });
@@ -36,12 +33,8 @@ export function useModuleToggle(activeModules: MaybeRefOrGetter<Module[]>): UseM
 
   const { update: updateSettings } = useSettingsOperations();
 
-  const { nonFungibleTotalValue } = storeToRefs(useBalancesStore());
+  const { refreshNftTokenValues } = useNftTokenValues();
   const { submitTask } = useNativeTask();
-
-  const { start: clearNfBalances } = useTimeoutFn(() => {
-    set(nonFungibleTotalValue, Zero);
-  }, 800, { immediate: false });
 
   async function update(activeModules: Module[]): Promise<void> {
     set(loading, true);
@@ -72,8 +65,8 @@ export function useModuleToggle(activeModules: MaybeRefOrGetter<Module[]>): UseM
       title: t('module_selector.tasks.toggle'),
     });
 
-    if (module === Module.NFTS && !enabled)
-      clearNfBalances();
+    if (module === Module.NFTS)
+      await refreshNftTokenValues();
   }
 
   /**
@@ -106,6 +99,9 @@ export function useModuleToggle(activeModules: MaybeRefOrGetter<Module[]>): UseM
       run: async (): Promise<Result<void, TaskError>> => written,
       title: t('module_selector.tasks.toggle'),
     })));
+
+    if (changed.includes(Module.NFTS))
+      await refreshNftTokenValues();
   }
 
   async function enableAll(): Promise<void> {
@@ -113,10 +109,7 @@ export function useModuleToggle(activeModules: MaybeRefOrGetter<Module[]>): UseM
   }
 
   async function disableAll(): Promise<void> {
-    const active = toValue(activeModules);
     await applyBulk([]);
-    if (active.includes(Module.NFTS))
-      clearNfBalances();
   }
 
   return {

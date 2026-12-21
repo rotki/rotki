@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import type { BigNumber } from '@rotki/common';
 import { RuiSkeletonLoader, RuiTooltip } from '@rotki/ui-library';
 import { createReusableTemplate } from '@vueuse/core';
 import { get } from '@vueuse/shared';
 import { computed, type StyleValue } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { ValueDisplay } from '@/modules/assets/amount-display/components';
 import { useAssetInfoCache } from '@/modules/assets/use-asset-info-cache';
 import { useAssetInfoRetrieval } from '@/modules/assets/use-asset-info-retrieval';
 import { useNftDomainWhitelist } from '@/modules/balances/nft/use-nft-domain-whitelist';
@@ -12,8 +14,10 @@ import AppImage from '@/modules/shell/components/AppImage.vue';
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 import HashLink from '@/modules/shell/components/HashLink.vue';
 
-const { identifier, size = '50px', styled } = defineProps<{
+const { amount, identifier, size = '50px', styled } = defineProps<{
   identifier: string;
+  /** The units held, shown next to the name when there is more than one. */
+  amount?: BigNumber;
   styled?: StyleValue;
   size?: string;
 }>();
@@ -32,6 +36,11 @@ const { allowDomain, domain, question } = useNftDomainWhitelist(imageUrlSource);
 /** The media, which opens the question to allow its domain only while that domain hides it. */
 const [DefineMedia, ReuseMedia] = createReusableTemplate<{ attrs: Record<string, unknown> }>();
 
+const TIMES = '×';
+
+/** The number of units, which follows the name or the token id. */
+const [DefineUnits, ReuseUnits] = createReusableTemplate();
+
 const collectionName = computed<string | null>(() => {
   const data = get(balanceData);
   if (!data || !data.collectionName)
@@ -49,6 +58,8 @@ const name = computed<string | null>(() => {
 const { isPending } = useAssetInfoCache();
 const isNftDetailLoading = isPending(() => identifier);
 
+const units = computed<BigNumber | undefined>(() => (amount?.gt(1) ? amount : undefined));
+
 const fallbackData = computed(() => {
   const data = identifier.split('_');
   return {
@@ -60,6 +71,19 @@ const fallbackData = computed(() => {
 
 <template>
   <div>
+    <DefineUnits>
+      <span
+        v-if="units"
+        class="flex shrink-0 gap-1 text-rui-text-secondary"
+        data-testid="nft-details-units"
+      >
+        {{ TIMES }}
+        <ValueDisplay
+          :value="units"
+          :format="{ integer: true }"
+        />
+      </span>
+    </DefineUnits>
     <DefineMedia #default="{ attrs }">
       <RuiTooltip
         :options="{ placement: 'top' }"
@@ -123,8 +147,9 @@ const fallbackData = computed(() => {
           v-else-if="name"
           class="flex-1 max-w-100"
         >
-          <div class="font-medium text-truncate">
-            {{ name }}
+          <div class="flex items-center gap-1 font-medium">
+            <span class="text-truncate">{{ name }}</span>
+            <ReuseUnits />
           </div>
           <div
             v-if="collectionName"
@@ -134,8 +159,9 @@ const fallbackData = computed(() => {
           </div>
         </div>
         <div v-else>
-          <div class="font-medium text-truncate">
-            {{ t('nft_balance_table.token_id') }} {{ fallbackData.tokenId }}
+          <div class="flex items-center gap-1 font-medium">
+            <span class="text-truncate">{{ t('nft_balance_table.token_id') }} {{ fallbackData.tokenId }}</span>
+            <ReuseUnits />
           </div>
           <div class="text-caption text-rui-text-secondary">
             <HashLink

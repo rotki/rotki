@@ -99,7 +99,10 @@ watch(sectionLoading, async (isLoading, wasLoading) => {
         />
       </template>
       <template #item.name="{ row }">
-        <NftDetails :identifier="row.id" />
+        <NftDetails
+          :identifier="row.id"
+          :amount="row.amount"
+        />
       </template>
       <template #item.ignored="{ row }">
         <div class="flex justify-center">
