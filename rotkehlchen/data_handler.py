@@ -277,7 +277,10 @@ class DataHandler:
     def load_valuation_excluded_assets(self) -> None:
         """Makes the Inquirer skip current prices of the assets the user excluded from valuation"""
         with self._valuation_exclusions_lock, self.db.conn.read_ctx() as cursor:
-            Inquirer.valuation_excluded_ids = frozenset(self.db.get_valuation_excluded_asset_ids(cursor))  # noqa: E501
+            excluded_ids = self.db.get_valuation_excluded_asset_ids(cursor)
+            Inquirer.valuation_excluded_ids = frozenset(
+                excluded_ids | self.db.get_tokens_of_nfts(cursor, excluded_ids),
+            )
 
     def modify_valuation_excluded_assets(
             self,
@@ -301,11 +304,15 @@ class DataHandler:
                         self.db.add_valuation_excluded_assets(write_cursor, changed)
                     else:
                         self.db.remove_valuation_excluded_assets(write_cursor, changed)
+                now_excluded = excluded_ids | changed if exclude else excluded_ids - changed
+                with self.db.conn.read_ctx() as cursor:  # the balances have the token of an NFT
+                    changed_tokens = self.db.get_tokens_of_nfts(cursor, changed)
+                    now_excluded_tokens = self.db.get_tokens_of_nfts(cursor, now_excluded)
                 if not exclude:
-                    Inquirer.remove_cache_prices_for_asset(assets_to_invalidate={Asset(x) for x in changed})  # noqa: E501
-                Inquirer.valuation_excluded_ids = frozenset(
-                    excluded_ids | changed if exclude else excluded_ids - changed,
-                )
+                    Inquirer.remove_cache_prices_for_asset(
+                        assets_to_invalidate={Asset(x) for x in changed | changed_tokens},
+                    )
+                Inquirer.valuation_excluded_ids = frozenset(now_excluded | now_excluded_tokens)
 
         return changed, requested - changed
 

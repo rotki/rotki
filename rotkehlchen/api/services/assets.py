@@ -60,6 +60,10 @@ from rotkehlchen.chain.evm.decoding.gearbox.gearbox_cache import (
 from rotkehlchen.chain.evm.decoding.velodrome.velodrome_cache import (
     query_velodrome_like_data,
 )
+from rotkehlchen.chain.evm.nft_prices import (
+    delete_nft_token_manual_price,
+    find_nft_token_prices,
+)
 from rotkehlchen.chain.evm.types import ChainID, RemoteDataQueryStatus
 from rotkehlchen.constants.location_details import LOCATION_DETAILS
 from rotkehlchen.constants.misc import AVATARIMAGESDIR_NAME, IMAGESDIR_NAME
@@ -583,6 +587,20 @@ class AssetsService:
                 asset: [price_and_oracle[0], price_and_oracle[1].value]
                 for asset, price_and_oracle in found_prices.items()
             })
+            # The same prices that the balance query uses for the NFTs that have none of their own
+            for identifier, nft_price in find_nft_token_prices(
+                db=self.rotkehlchen.data.db,
+                token_ids=[
+                    asset.identifier for asset in non_nft_assets
+                    if asset not in found_prices or found_prices[asset][0] == ZERO_PRICE
+                ],
+                to_asset=target_asset,
+                ignore_cache=ignore_cache,
+            ).items():
+                assets_price[Asset(identifier)] = [nft_price.price, (
+                    CurrentPriceOracle.MANUALCURRENT if nft_price.is_manual
+                    else CurrentPriceOracle.BLOCKCHAIN
+                ).value]
 
         result = {
             'assets': assets_price,
@@ -913,12 +931,16 @@ class AssetsService:
             ignore_cache: bool,
     ) -> ApiResult:
         if ignore_cache is True:
-            self._eth_module_query(
+            chains_aggregator = self.rotkehlchen.chains_aggregator
+            addresses = chains_aggregator.queried_addresses_for_module('nfts')
+            if isinstance(self._eth_module_query(
                 module_name='nfts',
                 method='query_balances',
                 query_specific_balances_before=None,
-                addresses=self.rotkehlchen.chains_aggregator.queried_addresses_for_module('nfts'),
-            )
+                addresses=addresses,
+            ), OkResult):  # the balances only have the new ones once their tokens are saved
+                with chains_aggregator.balance_operation_locks[SupportedBlockchain.ETHEREUM]:
+                    chains_aggregator.ethereum.tokens.save_held_nft_module_tokens(addresses)
 
         return self._eth_module_query(
             module_name='nfts',
@@ -1002,6 +1024,9 @@ class AssetsService:
         try:
             assets_to_invalidate = GlobalDBHandler.delete_manual_latest_price(asset=asset)
         except InputError as e:
+            # the price of an NFT's token can be the one that the user set for the NFT
+            if delete_nft_token_manual_price(self.rotkehlchen.data.db, asset.identifier):
+                return OkResult(True)
             return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
         Inquirer.remove_cache_prices_for_asset(assets_to_invalidate)
 

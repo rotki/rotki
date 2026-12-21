@@ -1428,6 +1428,7 @@ def test_erc1155_with_unreachable_nodes(
         assert tokens._detect_erc1155_tokens(
             addresses=[address],
             detected_tokens=defaultdict(list),
+            extra_candidates={},
         )[0] == {address: [cached]}
 
 

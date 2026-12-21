@@ -288,6 +288,13 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
                     ),
                     asset=payment_asset,
                 )
+                # total_price is for the whole sale, which can be of many units for ERC1155
+                if (quantity := deserialize_int(
+                    value=last_sale.get('quantity') or 1,
+                    location='opensea last sale quantity',
+                )) > 1:
+                    amount /= quantity
+
                 eth_price = deserialize_fval(
                     value=last_sale['payment_token']['eth_price'],
                     name='payment_token - eth_price',

@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :feature:`4911` NFTs in your balances, net worth and snapshots now always come from the chain instead of OpenSea, with ERC1155 tokens valued by the amount you hold. The NFT module only adds prices, names and images, and its NFT table lists the NFTs that you still hold. The NFTs that the module finds are checked on chain when you refresh them, and by token detection. Ignoring an NFT, or excluding it from valuation, also hides its token in the balances.
 * :bug:`-` Google Calendar sync now tracks each rotki entry across edits and automatically links matching events on the first sync after updating. If a match is ambiguous, shared or recurring, rotki creates a separate event and leaves the original untouched.
 
 * :bug:`-` rotki downloads the Balancer pool and gauge snapshot on first use and discovers new Beets pools and gauges on Sonic directly from the chain.
@@ -10,7 +11,7 @@ Changelog
 * :feature:`4911` Transfers of ERC1155 tokens are now decoded in transaction history, with one event per token. Transactions that rotki already has are decoded again after the upgrade. A token that a contract sends to more than 50 wallets in a transaction you did not send is marked as spam and ignored, unless you have used that contract before. You can undo this from the ignored assets. Polymarket positions are not decoded yet.
 * :feature:`11789` With scramble or a privacy mode on, the amounts and values in the edit forms of manual balances, history events and snapshots are now blurred until you focus the field. Prices stay visible.
 * :bug:`-` Withdrawals from Balancer and Beets gauges made through the Balancer relayer, as its website does, are now decoded as withdrawals. Before, the returned pool tokens were seen as a plain receive and could count as income. Redecode the affected transactions to correct them.
-* :feature:`5492` ERC1155 tokens that you hold are now shown in your balances, with the amount of each one. Token detection finds the ones that appear in your history. For those that the NFT module shows with a price, its entry is used, which counts each token once whatever the amount.
+* :feature:`5492` ERC1155 tokens that you hold are now shown in your balances, with the amount of each one. Token detection finds the ones that appear in your history.
 * :feature:`-` The names of ERC721 and ERC1155 tokens now include the token ID, so you can tell tokens of the same collection apart.
 * :feature:`-` You can now add ERC1155 tokens in the asset manager, by their contract address and collectible ID.
 * :feature:`13864` The Missing prices dialog can now exclude an asset from current valuation, such as a leftover balance of a retired protocol. rotki stops looking up its current price and leaves it out of the current balances and totals, while its history, past prices and profit and loss reports stay unchanged. A note under the dashboard assets says how many assets are excluded, and lets you include them again. Each row also offers to ignore the asset, explaining that ignoring changes accounting.
