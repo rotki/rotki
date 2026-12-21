@@ -92,6 +92,7 @@ from rotkehlchen.db.settings import (
     DEFAULT_MAIN_CURRENCY,
     DEFAULT_MCP_PRIVACY_MODE,
     DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD,
+    DEFAULT_NFT_MEDIA_POLICY,
     DEFAULT_ORACLE_PENALTY_DURATION,
     DEFAULT_ORACLE_PENALTY_THRESHOLD_COUNT,
     DEFAULT_PNL_CSV_HAVE_SUMMARY,
@@ -632,6 +633,8 @@ def test_writing_fetching_data(data_dir, username, sql_vm_instructions_cb):
         'internal_tx_conflict_repull_frequency': DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY,
         'mcp_privacy_mode': DEFAULT_MCP_PRIVACY_MODE,
         'ipfs_gateway': '',
+        'nft_media_policy': DEFAULT_NFT_MEDIA_POLICY,
+        'nft_media_whitelist': (),
     }
     assert len(expected_dict) == len(dataclasses.fields(DBSettings)), 'One or more settings are missing'  # noqa: E501
 

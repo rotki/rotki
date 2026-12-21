@@ -9,6 +9,7 @@ import { ModuleEnum } from '@/modules/core/common/modules';
 import { EvmIndexerEnum } from '@/modules/settings/types/evm-indexer';
 import { parseFrontendSettings } from '@/modules/settings/types/frontend-settings';
 import { McpPrivacyModeEnum } from '@/modules/settings/types/mcp';
+import { NftMediaPolicyEnum } from '@/modules/settings/types/nft-media';
 import { PriceOracleEnum } from '@/modules/settings/types/price-oracle';
 
 export const OtherSettings = z.object({
@@ -83,6 +84,8 @@ const GeneralSettings = z.object({
     return findCurrency(currency);
   }),
   mcpPrivacyMode: McpPrivacyModeEnum.default('balanced'),
+  nftMediaPolicy: NftMediaPolicyEnum,
+  nftMediaWhitelist: z.array(z.string()),
   /** The identifiers of the exchange connections that are not synced. */
   nonSyncingExchanges: z.array(z.string()),
   oraclePenaltyDuration: z.number().min(1),
@@ -224,6 +227,8 @@ function getGeneralSettings(settings: UserSettings): GeneralSettings {
     ksmRpcEndpoint: settings.ksmRpcEndpoint,
     mainCurrency: settings.mainCurrency,
     mcpPrivacyMode: settings.mcpPrivacyMode,
+    nftMediaPolicy: settings.nftMediaPolicy,
+    nftMediaWhitelist: settings.nftMediaWhitelist,
     nonSyncingExchanges: settings.nonSyncingExchanges,
     oraclePenaltyDuration: settings.oraclePenaltyDuration,
     oraclePenaltyThresholdCount: settings.oraclePenaltyThresholdCount,

@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from collections.abc import Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import MISSING, dataclass, field, fields
@@ -94,6 +95,9 @@ DEFAULT_USE_ASSET_COLLECTIONS_IN_COST_BASIS: Final = True
 DEFAULT_INTERNAL_TXS_TO_REPULL: Final = 100
 DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY: Final = 900  # every 15 mins
 DEFAULT_MCP_PRIVACY_MODE: Final = 'balanced'
+NFT_MEDIA_POLICIES: Final = ('whitelisted', 'all')  # whose https links to load for NFTs
+DEFAULT_NFT_MEDIA_POLICY: Final = 'whitelisted'
+NFT_MEDIA_DOMAIN_RE: Final = re.compile(r'(?=.{1,253}\Z)[a-z0-9_-]{1,63}(\.[a-z0-9_-]{1,63})+')
 DEFAULT_CHAINS_TO_SKIP_DETECTION: Final = (
     SupportedBlockchain.ETHEREUM,
     SupportedBlockchain.AVALANCHE,
@@ -163,6 +167,7 @@ STRING_KEYS: Final = (
     'mcp_privacy_mode',
     'csv_export_delimiter',
     'ipfs_gateway',
+    'nft_media_policy',
 )
 # String settings whose empty value means "not set". For these we delete the
 # row from the DB instead of storing an empty string and we treat any empty
@@ -242,6 +247,8 @@ CachedDBSettingsFieldNames = Literal[
     'disabled_chain_queries',
     'mcp_privacy_mode',
     'ipfs_gateway',
+    'nft_media_policy',
+    'nft_media_whitelist',
 ]
 
 DBSettingsFieldTypes = (
@@ -251,6 +258,7 @@ DBSettingsFieldTypes = (
     FVal |
     Asset |
     Sequence[ModuleName] |
+    Sequence[str] |
     Sequence[CurrentPriceOracle] |
     Sequence[HistoricalPriceOracle] |
     Mapping[ChainID, Sequence[EvmIndexer]] |
@@ -330,6 +338,8 @@ class DBSettings:
     internal_tx_conflict_repull_frequency: int = DEFAULT_INTERNAL_TX_CONFLICT_REPULL_FREQUENCY
     mcp_privacy_mode: str = DEFAULT_MCP_PRIVACY_MODE
     ipfs_gateway: str = ''
+    nft_media_policy: str = DEFAULT_NFT_MEDIA_POLICY
+    nft_media_whitelist: Sequence[str] = ()
 
     def serialize(self) -> dict[str, Any]:
         settings_dict = {}
@@ -419,6 +429,8 @@ class ModifiableDBSettings(NamedTuple):
     internal_tx_conflict_repull_frequency: int | None = None
     mcp_privacy_mode: str | None = None
     ipfs_gateway: str | None = None
+    nft_media_policy: str | None = None
+    nft_media_whitelist: Sequence[str] | None = None
 
     def serialize(self) -> dict[str, Any]:
         settings_dict = {}
@@ -537,7 +549,7 @@ def db_settings_from_dict(
             specified_args[key] = CostBasisMethod.deserialize(value)
         elif key == 'lp_profit_calculation_method':
             specified_args[key] = LiquidityPoolProfitCalculationMethod.deserialize(value)
-        elif key == 'address_name_priority':
+        elif key in {'address_name_priority', 'nft_media_whitelist'}:
             specified_args[key] = json.loads(value)
         elif key == 'suppress_missing_key_msg_services':
             specified_args[key] = [ExternalService.deserialize(x) for x in json.loads(value)]
@@ -576,7 +588,7 @@ def serialize_db_setting(
         if setting == 'taxfree_after_period' and value == -1:
             # taxfree_after_period of -1 by the user means disable the setting
             return None
-        if setting in {'active_modules', 'address_name_priority'}:
+        if setting in {'active_modules', 'address_name_priority', 'nft_media_whitelist'}:
             return json.dumps(value)
         if setting in LIST_KEYS:
             return json.dumps([x.serialize() for x in value])

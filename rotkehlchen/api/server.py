@@ -183,6 +183,7 @@ from rotkehlchen.api.v1.resources import (
     MoneriumOAuthResource,
     NamedEthereumModuleDataResource,
     NamedOracleCacheResource,
+    NftImagesResource,
     NFTSBalanceResource,
     NFTSPricesResource,
     NFTSResource,
@@ -460,6 +461,7 @@ URLS_V1: URLS = [
     ('/names/ens/reverse', ReverseEnsResource),
     ('/names/ens/resolve', ResolveEnsResource),
     ('/avatars/ens/<string:ens_name>', EnsAvatarsResource),
+    ('/nfts/images/<string:file_name>', NftImagesResource),
     ('/names/addressbook/<string:book_type>', AddressbookResource),
     ('/snapshots', DBSnapshotsResource),
     (

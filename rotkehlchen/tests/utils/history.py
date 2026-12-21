@@ -859,7 +859,13 @@ def assert_pnl_debug_import(filepath: Path, database: DBHandler) -> None:
 
     default_serialized = default_settings.serialize()
     # Older debug files do not contain settings introduced after they were created.
-    for key in ('mcp_privacy_mode', 'ipfs_gateway', 'lp_profit_calculation_method'):
+    for key in (
+        'mcp_privacy_mode',
+        'ipfs_gateway',
+        'lp_profit_calculation_method',
+        'nft_media_policy',
+        'nft_media_whitelist',
+    ):
         if key not in settings_from_file:
             settings_from_file[key] = default_serialized[key]
 

@@ -2,10 +2,10 @@ import { get, set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useNftDomainWhitelist } from './use-nft-domain-whitelist';
 
-const { updateFrontendSetting, whitelisted } = await vi.hoisted(async () => {
+const { write, whitelisted } = await vi.hoisted(async () => {
   const { ref } = await import('vue');
   return {
-    updateFrontendSetting: vi.fn<(payload: object) => Promise<{ success: boolean }>>(async () => Promise.resolve({ success: true })),
+    write: vi.fn<(key: string, value: string[]) => Promise<{ success: boolean }>>(async () => Promise.resolve({ success: true })),
     whitelisted: ref<string[]>(['existing.io']),
   };
 });
@@ -14,8 +14,8 @@ vi.mock('@/modules/settings/use-setting', () => ({
   useSetting: vi.fn(() => whitelisted),
 }));
 
-vi.mock('@/modules/settings/use-settings-operations', () => ({
-  useSettingsOperations: (): object => ({ updateFrontendSetting }),
+vi.mock('@/modules/settings/settings-writer', () => ({
+  useSettingsWriter: (): object => ({ write }),
 }));
 
 describe('useNftDomainWhitelist', () => {
@@ -38,20 +38,18 @@ describe('useNftDomainWhitelist', () => {
   it('should add the domain to the whitelist', () => {
     const { allowDomain } = useNftDomainWhitelist('https://cdn.example.com/1.png');
     allowDomain();
-    expect(updateFrontendSetting).toHaveBeenCalledWith({
-      whitelistedDomainsForNftImages: ['existing.io', 'example.com'],
-    });
+    expect(write).toHaveBeenCalledWith('nftMediaWhitelist', ['existing.io', 'example.com']);
   });
 
   it('should not list an already allowed domain twice', () => {
     const { allowDomain } = useNftDomainWhitelist('https://existing.io/1.png');
     allowDomain();
-    expect(updateFrontendSetting).toHaveBeenCalledWith({ whitelistedDomainsForNftImages: ['existing.io'] });
+    expect(write).toHaveBeenCalledWith('nftMediaWhitelist', ['existing.io']);
   });
 
   it('should leave the whitelist alone when there is no media URL', () => {
     const { allowDomain } = useNftDomainWhitelist(null);
     allowDomain();
-    expect(updateFrontendSetting).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
   });
 });

@@ -214,10 +214,11 @@ class ERC721OwnershipResult:
     reverted: set[tuple[ChecksumEvmAddress, EvmToken]]
 
 
-def _query_nft_calls(
+def query_nft_calls(
         evm_inquirer: EvmNodeInquirer,
         calls: Sequence[tuple[ChecksumEvmAddress, str]],
         call_order: Sequence[WeightedNode] | None,
+        chunk_size: int = NFT_CALLS_CHUNK_SIZE,
 ) -> list[tuple[bool, bytes] | None]:
     """Batch the given calls in multicalls and return a result for each of them, in order.
 
@@ -226,7 +227,7 @@ def _query_nft_calls(
     it fails also on its own it counts as a failed call, since no retry can change it.
     """
     results: list[tuple[bool, bytes] | None] = []
-    chunks = deque(get_chunks(calls, n=NFT_CALLS_CHUNK_SIZE))
+    chunks = deque(get_chunks(calls, n=chunk_size))
     while len(chunks) != 0:
         chunk = chunks.popleft()
         try:
@@ -282,7 +283,7 @@ def query_owned_erc721_tokens(
         if (raw_collectible_id := tokenid_to_collectible_id(token.identifier)) is not None
     ]
     result = ERC721OwnershipResult(owned=set(), failed=set(), reverted=set())
-    for (address, token, collectible_id), call_result in zip(checkable, _query_nft_calls(
+    for (address, token, collectible_id), call_result in zip(checkable, query_nft_calls(
         evm_inquirer=evm_inquirer,
         calls=[
             (nft.evm_address, contract.encode(method, arguments=[nft_id]))
@@ -365,7 +366,7 @@ def query_erc1155_balances(
         if (raw_collectible_id := tokenid_to_collectible_id(token.identifier)) is not None
     ]
     result = NftBalancesResult(balances={}, unknown=set())
-    for (address, token, arguments), call_result in zip(checkable, _query_nft_calls(
+    for (address, token, arguments), call_result in zip(checkable, query_nft_calls(
         evm_inquirer=evm_inquirer,
         calls=[
             (token.evm_address, contract.encode('balanceOf', arguments=arguments))

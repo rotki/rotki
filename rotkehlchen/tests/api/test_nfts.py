@@ -1,4 +1,3 @@
-import warnings as test_warnings
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
 from unittest.mock import Mock, patch
@@ -7,6 +6,7 @@ import pytest
 import requests
 
 from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.nft.constants import FREE_NFT_LIMIT
 from rotkehlchen.chain.evm.types import ChecksumEvmAddress, string_to_evm_address
 from rotkehlchen.constants import ZERO
@@ -25,6 +25,7 @@ from rotkehlchen.tests.utils.api import (
     assert_proper_sync_response_with_result,
     wait_for_async_task,
 )
+from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
 from rotkehlchen.types import ChainID, SupportedBlockchain, TokenKind
@@ -84,6 +85,13 @@ TEST_NFT_YABIR_ETH = NFT(
 )
 
 
+@pytest.fixture(name='metadata_updates', autouse=True)
+def fixture_metadata_updates():
+    """The metadata has its own tests. Without this each test would query the chain for it"""
+    with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.update_nft_metadata') as mock:
+        yield mock
+
+
 @pytest.mark.vcr(
     filter_query_parameters=['apikey'], filter_headers=['X-API-KEY'],
 )
@@ -91,6 +99,13 @@ TEST_NFT_YABIR_ETH = NFT(
 @pytest.mark.parametrize('start_with_valid_premium', [True, False])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
 def test_nft_query(rotkehlchen_api_server: APIServer, start_with_valid_premium: bool) -> None:
+    """Test that the NFTs held on chain are returned with the price of OpenSea, also the ones that
+    OpenSea doesn't know, and that without premium only some of them are"""
+    unknown_address = make_evm_address()
+    hold_nfts_on_chain(rotkehlchen_api_server.rest_api.rotkehlchen.data.db, dict.fromkeys((
+        moon_cat_id := '_nft_0xc3f733ca98E0daD0386979Eb96fb1722A1A05E69_129',
+        *(f'_nft_{unknown_address}_{idx}' for idx in range(FREE_NFT_LIMIT + 1)),
+    ), TEST_ACC1))
     response = requests.get(api_url_for(
         rotkehlchen_api_server,
         'nftsresource',
@@ -99,39 +114,33 @@ def test_nft_query(rotkehlchen_api_server: APIServer, start_with_valid_premium: 
     outcome = wait_for_async_task(rotkehlchen_api_server, task_id, timeout=60)
     assert outcome['message'] == ''
     result = outcome['result']
-
-    if len(result['addresses']) == 0:
-        test_warnings.warn(UserWarning(f'Test account {TEST_ACC1} has no NFTs'))
-        return
-
-    if start_with_valid_premium is False:
-        assert result['entries_found'] == result['entries_limit']
-    else:
-        assert result['entries_found'] > result['entries_limit']
+    assert result['entries_found'] == FREE_NFT_LIMIT + 2
     assert result['entries_limit'] == FREE_NFT_LIMIT
-    assert result['entries_found'] == len(result['addresses'][TEST_ACC1])
-
+    nfts = {x['token_identifier']: x for x in result['addresses'][TEST_ACC1]}
     if start_with_valid_premium is False:
+        assert len(nfts) == FREE_NFT_LIMIT
         return  # test nft may not fit in results without premium
 
-    # else find the one known nft in the nfts list
-    nfts = result['addresses'][TEST_ACC1]
-    nft_found = False
-    for entry in nfts:
-        if entry['token_identifier'] == '_nft_0xc3f733ca98E0daD0386979Eb96fb1722A1A05E69_129':
-            assert entry['name'] == 'MoonCat #129: 0x0082206dcb'
-            assert entry['external_link'] == 'https://api.mooncat.community/traits/129'
-            assert 'image_url' in entry
-            assert FVal(entry['price_in_asset']) > ZERO
-            assert FVal(entry['price']) > ZERO
-            assert entry['collection']['name'] == 'MoonCats'
-            assert entry['collection']['banner_image'].startswith('https://')
-            assert isinstance(entry['collection']['description'], str)
-            assert entry['collection']['large_image'].startswith('https://')
-            nft_found = True
-            break
-
-    assert nft_found, 'Could not find and verify the test NFT'
+    assert len(nfts) == FREE_NFT_LIMIT + 2
+    moon_cat = nfts[moon_cat_id]
+    assert FVal(moon_cat.pop('price_in_asset')) > ZERO
+    assert FVal(moon_cat.pop('price')) > ZERO
+    assert moon_cat.pop('image_url').startswith('https://')
+    assert moon_cat == {
+        'token_identifier': moon_cat_id,
+        'background_color': None,
+        'name': 'MoonCat #129: 0x0082206dcb',
+        'external_link': None,
+        'permalink': 'https://etherscan.io/nft/0xc3f733ca98E0daD0386979Eb96fb1722A1A05E69/129',
+        'price_asset': 'ETH',
+        'collection': {
+            'name': 'MoonCats',
+            'banner_image': None,
+            'description': None,
+            'large_image': None,
+        },
+        'blocked_domain': None,
+    }
 
 
 @requires_env([TestEnvironment.NIGHTLY, TestEnvironment.NFTS])
@@ -139,34 +148,38 @@ def test_nft_query(rotkehlchen_api_server: APIServer, start_with_valid_premium: 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('start_with_valid_premium', [True])
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
-def test_nft_query_after_account_add(rotkehlchen_api_server: APIServer) -> None:
+def test_nft_query_after_account_add(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Test for https://github.com/rotki/rotki/issues/3590"""
-    # add account 1
-    data = {'accounts': [{'address': TEST_ACC1}]}
-    response = requests.put(api_url_for(
-        rotkehlchen_api_server,
-        'blockchainsaccountsresource',
-        blockchain='ETH',
-    ), json=data)
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    db = rotki.data.db
+    monkeypatch.setattr(rotki.chains_aggregator.ethereum.tokens, 'save_held_nft_module_tokens', Mock())  # noqa: E501
+
+    def add_account(address: ChecksumEvmAddress) -> None:
+        with db.user_write() as write_cursor:
+            db.add_blockchain_accounts(
+                write_cursor=write_cursor,
+                account_data=[BlockchainAccountData(
+                    chain=SupportedBlockchain.ETHEREUM,
+                    address=address,
+                )],
+            )
+        rotki.chains_aggregator.accounts.add(SupportedBlockchain.ETHEREUM, address)
+
+    add_account(TEST_ACC1)
+    hold_nfts_on_chain(db, {f'_nft_{make_evm_address()}_1': TEST_ACC1})
     response = requests.get(api_url_for(
         rotkehlchen_api_server,
         'nftsresource',
     ))
     result = assert_proper_sync_response_with_result(response)
-
-    if len(result['addresses']) == 0:
-        test_warnings.warn(UserWarning(f'Test account {TEST_ACC1} has no NFTs'))
-        return
-
     assert TEST_ACC1 in result['addresses']
 
     # now add another account and refresh NFTs, ignoring cache
-    data = {'accounts': [{'address': TEST_ACC2}]}
-    response = requests.put(api_url_for(
-        rotkehlchen_api_server,
-        'blockchainsaccountsresource',
-        blockchain='ETH',
-    ), json=data)
+    add_account(TEST_ACC2)
+    hold_nfts_on_chain(db, {f'_nft_{make_evm_address()}_2': TEST_ACC2})
     response = requests.get(
         api_url_for(
             rotkehlchen_api_server,
@@ -185,6 +198,10 @@ def test_nft_query_after_account_add(rotkehlchen_api_server: APIServer) -> None:
 @pytest.mark.parametrize('ethereum_modules', [['nfts']])
 def test_nft_ids_are_unique(rotkehlchen_api_server: APIServer) -> None:
     """Check that if two accounts hold the same semi-fungible token we don't have duplicate ids"""
+    hold_nfts_on_chain(rotkehlchen_api_server.rest_api.rotkehlchen.data.db, {
+        f'_nft_0xFAFf15C6cDAca61a4F87D329689293E07c98f578_1_{owner}': owner
+        for owner in (TEST_ACC2, TEST_ACC3)
+    })
     response = requests.get(api_url_for(
         rotkehlchen_api_server,
         'nftsresource',
@@ -227,7 +244,9 @@ def test_nft_balances_and_prices(
     ), json={'async_query': False, 'ignore_cache': False})
     result = assert_proper_sync_response_with_result(response)
     save_tokens.assert_not_called()
-    assert result['entries'] == [], 'nothing should be returned with ignore_cache=False until nfts are queried'  # noqa: E501
+    assert {(x['name'], x['price']) for x in result['entries']} == {
+        (f'0x57f1...eA85 #{part}', '0') for part in ('266120...0041', '735527...4469')
+    } | {('0xfd9d...2A64 #1', '0')}, 'the ones held on chain are returned also before OpenSea is queried'  # noqa: E501
     response = requests.get(api_url_for(
         rotkehlchen_api_server,
         'nftsbalanceresource',
@@ -434,7 +453,7 @@ def test_edit_delete_nft(rotkehlchen_api_server: APIServer) -> None:
         # Change one of the NFTs' price and image_url in the response and make sure these changes
         # are reflected in the response and the db
         nft_map[TEST_ACC5][0] = NFT(
-            token_identifier='_nft_0x57f1887a8bf19b14fc0df6fd9b2acc9af147ea85_73552724610198397480670284492690114609730214421511097849210414928326607694469',
+            token_identifier='_nft_0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85_73552724610198397480670284492690114609730214421511097849210414928326607694469',
             background_color=None,
             image_url='https://openseauserdata.com/files/3f7c0c7d1ba51e61fe05ef53875f9f7e.svg',
             name='nebolax.eth',
@@ -474,9 +493,16 @@ def test_edit_delete_nft(rotkehlchen_api_server: APIServer) -> None:
             assert price_and_image_url_in_db[0][0] == '0.5'
             assert price_and_image_url_in_db[0][1] == 'https://openseauserdata.com/files/3f7c0c7d1ba51e61fe05ef53875f9f7e.svg'
 
-        # Remove one of the accounts with an NFT from the response
-        # and check that response and db are the expected ones.
+        # Remove one of the accounts with an NFT from the response. It is still held on chain, so
+        # it is only gone once that is not the case.
         del nft_map[TEST_ACC5]
+        response = requests.get(
+            api_url_for(rotkehlchen_api_server, 'nftsbalanceresource'),
+            json={'async_query': False, 'ignore_cache': True},
+        )
+        assert assert_proper_sync_response_with_result(response)['entries_found'] == 2
+        with db.user_write() as write_cursor:
+            write_cursor.execute('DELETE FROM blockchain_balances_cache WHERE address=?', (TEST_ACC5,))  # noqa: E501
 
         response = requests.get(
             api_url_for(
@@ -535,17 +561,18 @@ def test_nfts_ignoring_works(rotkehlchen_api_server: APIServer, endpoint: str):
                 rotkehlchen_api_server,
                 endpoint,
             ),
-            json={'async_query': False},
+            json=({'async_query': False} | (
+                {'ignored_assets_handling': 'exclude'} if endpoint == 'nftsbalanceresource' else {}
+            )),
         )
         result = assert_proper_sync_response_with_result(response)
         if endpoint == 'nftsresource':
-            all_nfts_ids = {nft['token_identifier'] for nft in result['addresses'][TEST_ACC4]}
-            assert NFT_ID_FOR_TEST_ACC4 not in all_nfts_ids
+            assert TEST_ACC4 not in result['addresses']
         else:
             assert result == {
                 'entries': [],
                 'entries_found': 0,
-                'entries_total': 0,
+                'entries_total': 1,
                 'total_value': '0',
             }
 
@@ -846,3 +873,32 @@ def test_excluded_token_follows_the_owners_of_its_nft(rotkehlchen_api_server: AP
     assert Inquirer.valuation_excluded_ids == {first_id}
     rotki.remove_single_blockchain_accounts(SupportedBlockchain.ETHEREUM, [TEST_ACC5])
     assert Inquirer.valuation_excluded_ids == with_token
+
+
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_nft_images(rotkehlchen_api_server: APIServer) -> None:
+    """Test that the images that NFTs have on chain are served in a way that a script in them can't
+    run, and that no other file can be read"""
+    images_dir = GlobalDBHandler.get_nft_images_dir()
+    images_dir.mkdir(parents=True, exist_ok=True)
+    (images_dir / (name := f'{"ab" * 32}.svg')).write_text(svg := '<svg><script/></svg>')
+    (images_dir / 'other.svg').write_text('other')
+    response = requests.get(url := api_url_for(
+        rotkehlchen_api_server,
+        'nftimagesresource',
+        file_name=name,
+    ))
+    assert response.text == svg
+    assert response.headers['content-type'] == 'image/svg+xml'
+    assert response.headers['x-content-type-options'] == 'nosniff'
+    assert "default-src 'none'" in response.headers['content-security-policy']
+    assert 'sandbox' in response.headers['content-security-policy']
+    assert requests.get(url, headers={'If-Match': response.headers['etag']}).status_code in {
+        HTTPStatus.OK, HTTPStatus.NOT_MODIFIED,
+    }
+    for file_name, status in (
+        (f'{"cd" * 32}.svg', HTTPStatus.NOT_FOUND),
+        ('other.svg', HTTPStatus.BAD_REQUEST),
+        ('..%2F..%2Fglobal%2Fglobal.db', HTTPStatus.NOT_FOUND),
+    ):
+        assert requests.get(url.replace(name, file_name)).status_code == status

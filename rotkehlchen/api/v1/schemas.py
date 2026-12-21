@@ -53,6 +53,7 @@ from rotkehlchen.chain.ethereum.modules.nft.structures import NftLpHandling
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.ens.utils import is_valid_ens_name
 from rotkehlchen.chain.evm.names import maybe_resolve_name
+from rotkehlchen.chain.evm.nft_metadata import STORED_IMAGE_RE
 from rotkehlchen.chain.evm.types import EvmIndexer, SerializableChainIndexerOrder
 from rotkehlchen.chain.solana.validation import is_valid_solana_address
 from rotkehlchen.chain.substrate.types import SubstrateAddress, SubstratePublicKey
@@ -96,7 +97,11 @@ from rotkehlchen.db.filtering import (
     is_valid_order_by_attribute,
     make_location_label_with_chain_address_filter,
 )
-from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.db.settings import (
+    NFT_MEDIA_DOMAIN_RE,
+    NFT_MEDIA_POLICIES,
+    ModifiableDBSettings,
+)
 from rotkehlchen.db.utils import DBAssetBalance, LocationData, get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import (
@@ -1772,6 +1777,11 @@ def _validate_ipfs_gateway(gateway: str) -> None:
         raise ValidationError(str(e)) from e
 
 
+def _validate_nft_media_domain(domain: str) -> None:
+    if NFT_MEDIA_DOMAIN_RE.fullmatch(domain) is None:
+        raise ValidationError(f'{domain} is not a lower case domain name')
+
+
 MAX_NEGATIVE_BALANCE_DUST_THRESHOLD: Final = 1
 MAX_NEGATIVE_BALANCE_DUST_THRESHOLD_DECIMAL_PLACES: Final = 78
 
@@ -2094,6 +2104,14 @@ class ModifiableSettingsSchema(Schema):
     )
     # empty string unsets the custom gateway
     ipfs_gateway = fields.String(load_default=None, validate=_validate_ipfs_gateway)
+    nft_media_policy = fields.String(
+        load_default=None,
+        validate=validate.OneOf(choices=NFT_MEDIA_POLICIES),
+    )
+    nft_media_whitelist = fields.List(
+        fields.String(validate=_validate_nft_media_domain),
+        load_default=None,
+    )
 
     @validates_schema
     def validate_settings_schema(
@@ -2172,6 +2190,8 @@ class ModifiableSettingsSchema(Schema):
             internal_tx_conflict_repull_frequency=data['internal_tx_conflict_repull_frequency'],
             mcp_privacy_mode=data['mcp_privacy_mode'],
             ipfs_gateway=data['ipfs_gateway'],
+            nft_media_policy=data['nft_media_policy'],
+            nft_media_whitelist=data['nft_media_whitelist'],
         )
 
 
@@ -4510,6 +4530,12 @@ class BinanceSavingsSchema(BaseStakingQuerySchema):
 
 class EnsAvatarsSchema(Schema):
     ens_name = NonEmptyStringField(required=True, validate=validate_predicate(is_valid_ens_name))
+
+
+class NftImagesSchema(Schema):
+    file_name = NonEmptyStringField(required=True, validate=validate_predicate(
+        lambda x: STORED_IMAGE_RE.fullmatch(x) is not None,
+    ))
 
 
 class ClearCacheSchema(Schema):

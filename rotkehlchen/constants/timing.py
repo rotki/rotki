@@ -29,6 +29,7 @@ ENS_AVATARS_REFRESH: Final = DAY_IN_SECONDS
 SPAM_ASSETS_DETECTION_REFRESH: Final = HOUR_IN_SECONDS * 6
 OWNED_ASSETS_UPDATE: Final = HOUR_IN_SECONDS
 TOKEN_DETAILS_RETRY: Final = HOUR_IN_SECONDS
+NFT_METADATA_UPDATE: Final = 600  # only some NFTs are updated each time
 # How long the token contract of an address is not queried again after its query failed to
 # reach the nodes. Shorter than TOKEN_QUERY_DEFERRAL_RETRY_AFTER, so that the periodic
 # decoding queries the token again when it retries a transaction deferred by that failure.

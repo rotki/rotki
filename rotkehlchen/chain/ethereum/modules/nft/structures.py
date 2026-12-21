@@ -4,7 +4,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from rotkehlchen.utils.mixins.enums import SerializableEnumNameMixin
 
 if TYPE_CHECKING:
-    from rotkehlchen.externalapis.opensea import NFT
+    from rotkehlchen.assets.asset import Asset
+    from rotkehlchen.fval import FVal
     from rotkehlchen.types import ChecksumEvmAddress
 
 
@@ -14,8 +15,40 @@ class NftLpHandling(SerializableEnumNameMixin):
     EXCLUDE_LPS = auto()
 
 
+class GalleryNft(NamedTuple):
+    token_identifier: str
+    name: str | None
+    image_url: str | None
+    permalink: str | None
+    collection_name: str | None
+    price_in_asset: FVal
+    price_asset: Asset
+    price: FVal  # of a single unit, in the main currency
+    blocked_domain: str | None  # has the metadata, but the user doesn't allow to contact it
+
+    def serialize(self) -> dict[str, Any]:
+        return {
+            'token_identifier': self.token_identifier,
+            'background_color': None,
+            'image_url': self.image_url,
+            'name': self.name,
+            'external_link': None,  # the creator of the NFT chooses it, so it can lead to a scam
+            'permalink': self.permalink,
+            'price_asset': self.price_asset.identifier,
+            'price_in_asset': str(self.price_in_asset),
+            'price': str(self.price),
+            'collection': {
+                'name': self.collection_name,
+                'banner_image': None,
+                'description': None,
+                'large_image': None,
+            } if self.collection_name is not None else None,
+            'blocked_domain': self.blocked_domain,
+        }
+
+
 class NFTResult(NamedTuple):
-    addresses: dict[ChecksumEvmAddress, list[NFT]]
+    addresses: dict[ChecksumEvmAddress, list[GalleryNft]]
     entries_found: int
     entries_limit: int
 

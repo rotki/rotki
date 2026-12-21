@@ -262,6 +262,10 @@ def test_set_settings(rotkehlchen_api_server: APIServer) -> None:
             value = 'strict'
         elif setting == 'ipfs_gateway':
             value = 'https://my.ipfs.node'
+        elif setting == 'nft_media_policy':
+            value = 'all'
+        elif setting == 'nft_media_whitelist':
+            value = ['example.com', 'opensea.io']
         else:
             raise AssertionError(f'Unexpected setting {setting} encountered')
 
@@ -1208,3 +1212,25 @@ def test_negative_balance_dust_threshold_setting(rotkehlchen_api_server: APIServ
             'SELECT value FROM key_value_cache WHERE name=?',
             ('stale_balances_from_ts',),
         ).fetchone() == ('0',)
+
+
+@pytest.mark.parametrize('setting', [
+    {'nft_media_policy': 'none'},
+    {'nft_media_whitelist': ['https://opensea.io']},
+    {'nft_media_whitelist': ['opensea.io/path']},
+    {'nft_media_whitelist': ['OpenSea.io']},
+    {'nft_media_whitelist': ['io']},
+    {'nft_media_whitelist': ['']},
+])
+def test_invalid_nft_media_settings(
+        rotkehlchen_api_server: APIServer,
+        setting: dict[str, Any],
+) -> None:
+    assert_error_response(
+        response=requests.put(
+            api_url_for(rotkehlchen_api_server, 'settingsresource'),
+            json={'settings': setting},
+        ),
+        contained_in_msg=next(iter(setting)),
+        status_code=HTTPStatus.BAD_REQUEST,
+    )

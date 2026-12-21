@@ -285,6 +285,22 @@ CREATE TABLE IF NOT EXISTS historical_price_misses (
 );
 """
 
+# The metadata that the contract of an NFT links to. It is only a cache, which is filled again.
+# The status is F: fetched, M: the NFT has no (valid) metadata, E: it could not be reached,
+# B: the user does not allow the host that has it, which is in blocked_host.
+DB_CREATE_NFT_METADATA = """
+CREATE TABLE IF NOT EXISTS nft_metadata (
+    identifier TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
+    status CHAR(1) NOT NULL CHECK (status IN ('F', 'M', 'E', 'B')),
+    name TEXT,
+    image_url TEXT,
+    blocked_host TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
+    last_try INTEGER NOT NULL,
+    FOREIGN KEY(identifier) REFERENCES assets(identifier) ON UPDATE CASCADE ON DELETE CASCADE
+);
+"""
+
 DB_CREATE_BINANCE_PAIRS = """
 CREATE TABLE IF NOT EXISTS binance_pairs (
     pair TEXT NOT NULL,
@@ -421,6 +437,7 @@ BEGIN TRANSACTION;
 {DB_CREATE_PRICE_HISTORY_SOURCE_TYPES}
 {DB_CREATE_PRICE_HISTORY}
 {DB_CREATE_HISTORICAL_PRICE_MISSES}
+{DB_CREATE_NFT_METADATA}
 {DB_CREATE_BINANCE_PAIRS}
 {DB_CREATE_ADDRESS_BOOK}
 {DB_CREATE_CUSTOM_ASSET}

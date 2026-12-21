@@ -1,5 +1,4 @@
 import tempfile
-from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -8,9 +7,9 @@ import pytest
 
 import rotkehlchen.chain.evm.names
 from rotkehlchen.chain.accounts import BlockchainAccountData
+from rotkehlchen.chain.ethereum.ens_avatars import try_download_ens_avatar
 from rotkehlchen.chain.ethereum.modules.gwei_names.constants import GWEI_NAMES_ADDRESS
 from rotkehlchen.chain.ethereum.modules.gwei_names.naming import gns_resolve, gns_reverse_lookup
-from rotkehlchen.chain.ethereum.utils import try_download_ens_avatar
 from rotkehlchen.chain.evm.names import (
     FetcherFunc,
     NamePrioritizer,
@@ -34,6 +33,7 @@ from rotkehlchen.types import (
     OptionalChainAddress,
     SupportedBlockchain,
 )
+from rotkehlchen.utils.guarded_http import GuardedResponse
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -257,7 +257,6 @@ def test_download_ens_avatar(ethereum_inquirer, ethereum_manager_connect_at_star
         assert dbens.get_last_avatar_update(ens_name) == 0
         try_download_ens_avatar(
             eth_inquirer=ethereum_inquirer,
-            opensea=None,
             avatars_dir=tmp_path,
             ens_name=ens_name,
         )
@@ -287,24 +286,58 @@ def test_download_gwei_name_avatar(ethereum_inquirer):
     with (
         patch.object(ethereum_inquirer, 'call_contract', side_effect=mock_call_contract),
         patch(
-            target='rotkehlchen.chain.ethereum.utils.requests.get',
-            return_value=Mock(
-                status_code=HTTPStatus.OK,
-                headers={'Content-Type': 'image/png'},
+            target='rotkehlchen.chain.evm.nft_links.guarded_get',
+            return_value=GuardedResponse(
                 content=(image_bytes := b'\x89PNG fake avatar image'),
+                content_type='image/png',
             ),
         ),
         tempfile.TemporaryDirectory() as tempdir_str,
     ):
         try_download_ens_avatar(
             eth_inquirer=ethereum_inquirer,
-            opensea=None,
             avatars_dir=(tempdir := Path(tempdir_str)),
             ens_name='skas.gwei',
         )
         assert (tempdir / 'skas.gwei.png').read_bytes() == image_bytes
 
     assert dbens.get_last_avatar_update('skas.gwei') <= ts_now(), 'Last update timestamp should have been set'  # noqa: E501
+
+
+@pytest.mark.parametrize(('kind', 'method', 'link', 'metadata'), [
+    ('erc721', 'tokenURI', 'https://example.com/7', b'{"image": "https://example.com/7.png"}'),
+    ('erc1155', 'uri', 'https://example.com/{id}', b'{"image": "data:image/png;base64,iVBORw=="}'),
+])
+def test_download_avatar_of_nft(ethereum_inquirer, tmp_path, kind, method, link, metadata):
+    """Test that when the avatar is an NFT its image is found with the contract of the NFT"""
+    requested = []
+
+    def mock_call_contract(contract_address, abi, method_name, arguments):
+        if method_name == 'text':
+            return f'eip155:1/{kind}:0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d/7'
+        assert contract_address == '0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D'
+        assert (method_name, arguments) == (method, [7])
+        return link
+
+    def mock_get(url, is_allowed, max_size, trusted_host=None):
+        assert is_allowed(url) is True
+        requested.append(url)
+        if url.endswith('.png'):
+            return GuardedResponse(content=b'\x89PNG', content_type='image/png')
+        return GuardedResponse(content=metadata, content_type='application/json')
+
+    with (
+        patch.object(ethereum_inquirer, 'call_contract', side_effect=mock_call_contract),
+        patch('rotkehlchen.chain.evm.nft_links.guarded_get', mock_get),
+    ):
+        try_download_ens_avatar(
+            eth_inquirer=ethereum_inquirer,
+            avatars_dir=tmp_path,
+            ens_name='skas.gwei',
+        )
+
+    assert (tmp_path / 'skas.gwei.png').read_bytes() == b'\x89PNG'
+    assert requested[0] == link.replace('{id}', f'{7:064x}')
 
 
 @pytest.mark.parametrize(('cause', 'raises'), [

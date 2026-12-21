@@ -8,19 +8,18 @@ import {
   mergeWhitelist,
   parseWhitelistInput,
 } from '@/modules/settings/general/nft/nft-whitelist';
+import { NftMediaPolicy } from '@/modules/settings/types/nft-media';
 import { useClearableMessages } from '@/modules/settings/use-clearable-messages';
 import { useSettingModel } from '@/modules/settings/use-setting-model';
 
-type RenderOption = 'all' | 'whitelisted';
-
 const { t } = useI18n({ useScope: 'global' });
 
-const { error: renderWriteError, model: renderAllModel, success: renderWriteSuccess } = useSettingModel('renderAllNftImages', { debounce: 0 });
-const { error: whitelistWriteError, model: whitelistModel, success: whitelistWriteSuccess } = useSettingModel('whitelistedDomainsForNftImages', { debounce: 0 });
+const { error: renderWriteError, model: policyModel, success: renderWriteSuccess } = useSettingModel('nftMediaPolicy', { debounce: 0 });
+const { error: whitelistWriteError, model: whitelistModel, success: whitelistWriteSuccess } = useSettingModel('nftMediaWhitelist', { debounce: 0 });
 const { clearAll: clearRenderMessages, error: renderError, setError: setRenderError, setSuccess: setRenderSuccess, success: renderSuccess } = useClearableMessages();
 const { error: whitelistError, success: whitelistSuccess, setError: setWhitelistError, setSuccess: setWhitelistSuccess } = useClearableMessages();
 
-const renderAllNftImages = ref<RenderOption>(get(renderAllModel) ? 'all' : 'whitelisted');
+const selectedPolicy = ref<NftMediaPolicy>(get(policyModel));
 const whitelistedDomains = ref<string>('');
 /** Allowing every domain waits on an inline confirmation; the radio shows the pick meanwhile. */
 const confirmingAllowAll = ref<boolean>(false);
@@ -29,25 +28,25 @@ const confirmingDomains = ref<boolean>(false);
 
 const decodedDomains = computed<string[]>(() => parseWhitelistInput(get(whitelistedDomains)));
 
-const whitelistedDomainsForNftImages = computed<string[]>(() =>
+const mergedWhitelist = computed<string[]>(() =>
   mergeWhitelist(get(whitelistModel), get(decodedDomains)),
 );
 
 /** What the confirmation names: only the domains that are not on the list already. */
 const domainsToAdd = computed<string[]>(() => {
   const saved = get(whitelistModel);
-  return get(whitelistedDomainsForNftImages).filter(domain => !saved.includes(domain));
+  return get(mergedWhitelist).filter(domain => !saved.includes(domain));
 });
 
 const changed = computed<boolean>(() =>
-  hasWhitelistChanges(get(whitelistModel), get(whitelistedDomainsForNftImages)),
+  hasWhitelistChanges(get(whitelistModel), get(mergedWhitelist)),
 );
 
-function updateRenderingSetting(value: RenderOption | undefined): void {
+function updateRenderingSetting(value: NftMediaPolicy | undefined): void {
   clearRenderMessages();
-  if (value === 'whitelisted') {
+  if (value === NftMediaPolicy.WHITELISTED) {
     set(confirmingAllowAll, false);
-    set(renderAllModel, false);
+    set(policyModel, NftMediaPolicy.WHITELISTED);
     return;
   }
   set(confirmingAllowAll, true);
@@ -55,13 +54,13 @@ function updateRenderingSetting(value: RenderOption | undefined): void {
 
 function confirmAllowAll(): void {
   set(confirmingAllowAll, false);
-  set(renderAllModel, true);
+  set(policyModel, NftMediaPolicy.ALL);
 }
 
 /** Leaving the radio on `all` after a refusal would misreport what is persisted. */
 function cancelAllowAll(): void {
   set(confirmingAllowAll, false);
-  set(renderAllNftImages, 'whitelisted');
+  set(selectedPolicy, NftMediaPolicy.WHITELISTED);
 }
 
 function requestDomainsAdd(): void {
@@ -69,9 +68,9 @@ function requestDomainsAdd(): void {
     set(confirmingDomains, true);
 }
 
-watch(renderAllModel, (value) => {
+watch(policyModel, (value) => {
   if (!get(confirmingAllowAll))
-    set(renderAllNftImages, value ? 'all' : 'whitelisted');
+    set(selectedPolicy, value);
 });
 
 watch(renderWriteSuccess, (saved) => {
@@ -89,7 +88,7 @@ function removeDomain(item: string): void {
 }
 
 function confirmWhitelistUpdate(): void {
-  set(whitelistModel, get(whitelistedDomainsForNftImages));
+  set(whitelistModel, get(mergedWhitelist));
   set(confirmingDomains, false);
 }
 
@@ -114,17 +113,17 @@ watch(whitelistedDomains, () => {
 <template>
   <div>
     <RuiRadioGroup
-      v-model="renderAllNftImages"
+      v-model="selectedPolicy"
       color="primary"
       :success-messages="renderSuccess"
       :error-messages="renderError"
       data-testid="nft-render-mode"
       @update:model-value="updateRenderingSetting($event)"
     >
-      <RuiRadio value="all">
+      <RuiRadio :value="NftMediaPolicy.ALL">
         {{ t('general_settings.nft_setting.label.render_setting.allow_all') }}
       </RuiRadio>
-      <RuiRadio value="whitelisted">
+      <RuiRadio :value="NftMediaPolicy.WHITELISTED">
         {{ t('general_settings.nft_setting.label.render_setting.only_allow_whitelisted') }}
       </RuiRadio>
     </RuiRadioGroup>
@@ -160,7 +159,7 @@ watch(whitelistedDomains, () => {
   </div>
 
   <div
-    v-if="renderAllNftImages === 'whitelisted'"
+    v-if="selectedPolicy === NftMediaPolicy.WHITELISTED"
     class="mt-2"
     data-testid="nft-whitelist"
   >

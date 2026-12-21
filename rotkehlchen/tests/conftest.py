@@ -24,6 +24,7 @@ import freezegun.config
 import py
 import pytest
 from eth_utils import to_checksum_address
+from vcr.stubs.urllib3_stubs import VCRRequestsHTTPConnection, VCRRequestsHTTPSConnection
 
 from rotkehlchen.assets import asset as asset_module
 from rotkehlchen.chain.ethereum.modules.eth2.beacon import BeaconNode
@@ -35,6 +36,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.coingecko import Coingecko
 from rotkehlchen.externalapis.cryptocompare import Cryptocompare
 from rotkehlchen.externalapis.defillama import Defillama
+from rotkehlchen.externalapis.ipfs import DEFAULT_IPFS_GATEWAYS
 from rotkehlchen.feature_flags import is_accounting_update_enabled
 from rotkehlchen.logging import TRACE, RotkehlchenLogsAdapter, add_logging_level, configure_logging
 from rotkehlchen.tests.fixtures.messages import MockRotkiNotifier
@@ -43,6 +45,10 @@ from rotkehlchen.tests.utils.database import (
     SQLCIPHER_DEFAULT_KDF_ITER,
     TEST_KDF_ITER,
     set_sqlcipher_default_kdf_iter,
+)
+from rotkehlchen.utils.guarded_http import (
+    _GuardedHTTPConnectionPool,
+    _GuardedHTTPSConnectionPool,
 )
 from rotkehlchen.utils.mixins.enums import SerializableEnumNameMixin
 from rotkehlchen.utils.network import create_session
@@ -538,6 +544,10 @@ def vcr_fixture(vcr: VCR) -> VCR:
 
     def before_record_request(request: Any) -> Any:
         last_request_uri[0] = request.uri
+        for gateway in DEFAULT_IPFS_GATEWAYS[1:]:
+            if request.uri.startswith(gateway):
+                # they serve the same files, so a recording doesn't depend on which one goes first
+                request.uri = f'{DEFAULT_IPFS_GATEWAYS[0]}{request.uri.removeprefix(gateway)}'
         return request
 
     def before_record_response(response: dict[str, Any]) -> dict[str, Any] | None:
@@ -755,6 +765,11 @@ def vcr_config() -> dict[str, Any]:
         # redact api key headers (e.g. Moralis' X-API-Key) so they never enter cassettes
         'filter_headers': [('X-API-Key', 'DUMMY')],
         'match_on': ['etherscan_matcher'],
+        # they have their own connections, which vcr doesn't know of
+        'custom_patches': (
+            (_GuardedHTTPConnectionPool, 'ConnectionCls', VCRRequestsHTTPConnection),
+            (_GuardedHTTPSConnectionPool, 'ConnectionCls', VCRRequestsHTTPSConnection),
+        ),
     }
 
 

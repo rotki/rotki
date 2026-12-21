@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { RuiSkeletonLoader } from '@rotki/ui-library';
 import { set } from '@vueuse/shared';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { toRem } from '@/modules/core/common/data/data';
 import { getPublicPlaceholderImagePath } from '@/modules/core/common/file/file';
 
@@ -37,6 +37,11 @@ const emit = defineEmits<{
 
 const error = ref<boolean>(false);
 const success = ref<boolean>(false);
+
+/** A failed address says nothing about the next one. */
+watch(() => src, () => {
+  set(error, false);
+});
 
 /**
  * Both class names must stay written out, and stay in this file: tailwind's `content` globs cover

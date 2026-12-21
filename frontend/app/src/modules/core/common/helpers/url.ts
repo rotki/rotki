@@ -3,11 +3,25 @@ import { blockscoutLink, etherscanLink, externalLinks } from '@shared/external-l
 import { logger } from '@/modules/core/common/logging/logging';
 import { pslSuffixes } from '@/modules/core/common/psl';
 
-export function getDomain(str: string): string {
-  const pattern = /^(?:https?:)?(?:\/\/)?(?:[^\n@]+@)?(?:www\.)?([^\n/:]+)/;
-  const exec = pattern.exec(str);
+/**
+ * The host a browser would connect to for a link, or an empty string if it has none.
+ *
+ * @remarks
+ * Uses the URL parser of the browser: with a pattern, `https://evil.example/x@opensea.io` reads as
+ * `opensea.io`. The scheme may be missing, as in what a user types.
+ */
+export function getHost(str: string): string {
+  const url = str.startsWith('//') ? `https:${str}` : str;
+  try {
+    return new URL(/^[a-z][\d+.a-z-]*:\/\/|^data:/i.test(url) ? url : `https://${url}`).hostname;
+  }
+  catch {
+    return '';
+  }
+}
 
-  const withSubdomain = exec?.[1];
+export function getDomain(str: string): string {
+  const withSubdomain = getHost(str).replace(/^www\./, '');
 
   if (!withSubdomain)
     return str;
@@ -17,7 +31,8 @@ export function getDomain(str: string): string {
   let i = length - 1;
   let domain = withSubdomain;
 
-  while (i > 0) {
+  // A top level domain is always a suffix, also one that the list does not know.
+  while (i > 1) {
     const used = parts.slice(-i).join('.');
     const found = pslSuffixes.has(used);
 

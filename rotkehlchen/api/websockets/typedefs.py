@@ -121,6 +121,7 @@ class UserMessageRecord(StrEnum):
     MARKET = auto()
     WALLET = auto()
     TRANSACTION = auto()
+    NFT_PRICE = auto()
     POSITION = auto()
     VALIDATOR = auto()
     NODE = auto()

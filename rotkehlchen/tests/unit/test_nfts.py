@@ -488,9 +488,11 @@ def test_only_held_nfts_are_in_nft_balances(
         held_erc721: (ONE, FVal(3)),
         moved_erc721: (ONE, FVal(4)),
         held_erc1155: (FVal(5), FVal(2)),
+        # not in the module before, with the price of its token
+        f'_nft_{OPENSEA_STOREFRONT}_2_{other_address}': (ONE, FVal(100)),
     }
-    assert result['entries_found'] == result['entries_total'] == 3
-    assert result['total_value'] == FVal(17)  # 3 + 4 + 5 * 2
+    assert result['entries_found'] == result['entries_total'] == 4
+    assert result['total_value'] == FVal(117)  # 3 + 4 + 5 * 2 + 100
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])

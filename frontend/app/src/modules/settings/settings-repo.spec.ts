@@ -106,8 +106,6 @@ describe('useSettingsRepo frontend channel', () => {
       showGraphRangeSelector: true,
       nftsInNetValue: true,
       persistTableSorting: false,
-      renderAllNftImages: false,
-      whitelistedDomainsForNftImages: [],
       dashboardTablesVisibleColumns: {
         [DashboardTableType.ASSETS]: [TableColumn.PERCENTAGE_OF_TOTAL_NET_VALUE],
         [DashboardTableType.LIABILITIES]: [TableColumn.PERCENTAGE_OF_TOTAL_NET_VALUE],
@@ -200,8 +198,6 @@ describe('useSettingsRepo frontend channel', () => {
     expect(store.frontend.showGraphRangeSelector).toBe(true);
     expect(store.frontend.nftsInNetValue).toBe(true);
     expect(store.frontend.persistTableSorting).toBe(false);
-    expect(store.frontend.renderAllNftImages).toBe(false);
-    expect(store.frontend.whitelistedDomainsForNftImages).toStrictEqual([]);
     expect(store.frontend.dashboardTablesVisibleColumns).toStrictEqual({
       [DashboardTableType.ASSETS]: [TableColumn.PERCENTAGE_OF_TOTAL_NET_VALUE],
       [DashboardTableType.LIABILITIES]: [TableColumn.PERCENTAGE_OF_TOTAL_NET_VALUE],

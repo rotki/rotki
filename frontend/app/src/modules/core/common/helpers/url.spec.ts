@@ -13,4 +13,13 @@ describe('url-utils', () => {
     expect(getDomain('not_an_url')).toBe('not_an_url');
     expect(getDomain('.co.id')).toBe('.co.id');
   });
+
+  it.each([
+    ['https://evil.example/x@opensea.io', 'evil.example'],
+    ['https://evil.example/a.png?u=@opensea.io', 'evil.example'],
+    ['https://user@images.opensea.io/a.png', 'opensea.io'],
+    ['https://OpenSea.io:8443/a.png', 'opensea.io'],
+  ])('should name the server a browser connects to for %s', (url, domain) => {
+    expect(getDomain(url)).toBe(domain);
+  });
 });

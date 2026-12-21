@@ -27,7 +27,7 @@ const { t } = useI18n({ useScope: 'global' });
       <NftsInNetValueSetting />
     </SettingsItem>
 
-    <SettingsItem setting-key="renderAllNftImages">
+    <SettingsItem setting-key="nftMediaPolicy">
       <template #title>
         {{ t('general_settings.nft_setting.subtitle.nft_images_rendering_setting') }}
       </template>

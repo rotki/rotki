@@ -11,6 +11,7 @@ import { useI18n } from 'vue-i18n';
 import AssetDetailsMenuContent from '@/modules/assets/AssetDetailsMenuContent.vue';
 import { useAssetInfoCache } from '@/modules/assets/use-asset-info-cache';
 import { useAssetPageNavigation } from '@/modules/assets/use-asset-page-navigation';
+import { useNftMediaSource } from '@/modules/balances/nft/use-nft-media';
 import { useSetting } from '@/modules/settings/use-setting';
 import AppImage from '@/modules/shell/components/AppImage.vue';
 import AssetIcon from '@/modules/shell/components/AssetIcon.vue';
@@ -88,6 +89,8 @@ const { isPending } = useAssetInfoCache();
 const shouldShowAmount = useSetting('shouldShowAmount');
 const loading = isPending(() => asset.identifier);
 
+const { onMediaError, source: image } = useNftMediaSource(() => asset.imageUrl);
+
 const dense = computed<boolean>(() => display?.dense ?? false);
 const inline = computed<boolean>(() => display?.inline ?? false);
 const iconOnly = computed<boolean>(() => display?.iconOnly ?? false);
@@ -142,10 +145,11 @@ watch(menuOpened, (menuOpened) => {
 <template>
   <DefineImage>
     <AppImage
-      v-if="asset.imageUrl"
+      v-if="image"
       fit="contain"
       :size="size"
-      :src="asset.imageUrl"
+      :src="image"
+      @error="onMediaError()"
     />
     <AssetIcon
       v-else
