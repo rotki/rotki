@@ -1,6 +1,8 @@
 import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import type { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
+import { BigNumber } from '@rotki/common';
 import { makePnlSummary, makePnlTotals } from '@test/fixtures/pnl-report';
+import { FiatDisplayStub } from '@test/stubs/FiatDisplay';
 import { RuiAlertStub } from '@test/stubs/RuiAlert';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
@@ -8,6 +10,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, h, nextTick, readonly, type VNodeChild } from 'vue';
 import { CustomRangeError } from '@/modules/history/pnl/pnl-period';
+import { usePnlReviewStore } from '@/modules/history/pnl/use-pnl-review-store';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import { ProcessingState } from '@/modules/statistics/historical-balances/use-historical-balances-processing';
 import PnlReportPage from '@/pages/history/pnl/index.vue';
@@ -129,7 +132,7 @@ const PnlBreakdownSectionStub = defineComponent({
 });
 
 const PnlHealthAlertsStub = defineComponent({
-  emits: ['process-now'],
+  emits: ['process-now', 'review-issues'],
   inheritAttrs: false,
   props: {
     filter: { default: undefined, type: Object },
@@ -138,7 +141,10 @@ const PnlHealthAlertsStub = defineComponent({
     unruledEventsCount: { default: 0, type: Number },
     updating: { default: false, type: Boolean },
   },
-  template: '<button data-testid="pnl-health-stub" @click="$emit(\'process-now\')" />',
+  template: `
+    <button data-testid="pnl-health-stub" @click="$emit('process-now')" />
+    <button data-testid="pnl-price-stub" @click="$emit('review-issues')" />
+  `,
 });
 
 const PnlInsightsRowStub = defineComponent({
@@ -203,6 +209,7 @@ const RuiMenuStub = defineComponent({
 const PAGE_STUBS = {
   PnlBreakdownSection: PnlBreakdownSectionStub,
   PnlExportAction: PnlExportActionStub,
+  FiatDisplay: FiatDisplayStub,
   PnlHealthAlerts: PnlHealthAlertsStub,
   PnlInsightsRow: PnlInsightsRowStub,
   PnlKpiCards: PnlKpiCardsStub,
@@ -285,6 +292,80 @@ describe('history pnl report page', () => {
 
     await wrapper.get('[data-testid="pnl-health-stub"]').trigger('click');
     expect(processNow).toHaveBeenCalledTimes(1);
+  });
+
+  it('should compare price issues and excluded events separately when returning to the same quarter', async () => {
+    const filter = { fromTimestamp: 1640995200, toTimestamp: 1648771199 };
+    set(loadedFilterRef, filter);
+    set(modelYear, '2022');
+    set(modelQuarter, Quarter.Q1);
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 14 }, total: 33 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numUnpricedEvents: 9 }),
+    }));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-price-stub"]').trigger('click');
+    const review = usePnlReviewStore();
+    expect(review.getReturnQuery(filter)).toEqual({ quarter: Quarter.Q1, year: '2022' });
+    expect(review.getReturnQuery({})).toBeUndefined();
+    wrapper.unmount();
+
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 13 }, total: 32 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numUnpricedEvents: 7, totalPnl: BigNumber('51.25') }),
+    }));
+    const returned = mountPage();
+    const changes = returned.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.open_issues::32, 33');
+    expect(changes.text()).toContain('history.pnl.review.unpriced::7, 9');
+    expect(changes.text()).toContain('history.pnl.review.issues_count::13, 14');
+    expect(changes.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['50', '51.25']);
+
+    set(loadedFilterRef, {});
+    await nextTick();
+    expect(returned.find('[data-testid="pnl-review-changes"]').exists()).toBe(false);
+    set(loadedFilterRef, filter);
+    set(summaryRef, makePnlSummary({ profitCurrency: 'EUR' }));
+    await nextTick();
+    expect(returned.text()).toContain('history.pnl.review.incompatible');
+    expect(returned.find('[data-testid="fiat-display"]').exists()).toBe(false);
+    await returned.get('[data-testid="pnl-review-dismiss"]').trigger('click');
+    expect(returned.find('[data-testid="pnl-review-changes"]').exists()).toBe(false);
+  });
+
+  it('should explain why fixing a related price can leave the excluded count unchanged', async () => {
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 13 }, total: 13 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numUnpricedEvents: 8 }),
+    }));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-price-stub"]').trigger('click');
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 12 }, total: 12 }, stale: false, unprocessedFromTs: null },
+      totals: makePnlTotals({ numUnpricedEvents: 8, totalPnl: BigNumber('-1950') }),
+    }));
+    await nextTick();
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.related');
+    expect(changes.text()).toContain('history.pnl.review.unpriced::8, 8');
+    expect(changes.text()).toContain('history.pnl.review.issues_count::12, 13');
+    expect(changes.findAll('[data-testid="fiat-display"]').map(el => el.text())).toEqual(['50', '-1950']);
+  });
+
+  it('should label a partial baseline and show other report issues when there were no price issues', async () => {
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_cost_basis: 3 }, total: 3 }, stale: true, unprocessedFromTs: 0 },
+      rulesAttributionComplete: false,
+    }));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-price-stub"]').trigger('click');
+    expect(wrapper.text()).toContain('history.pnl.review.pending');
+    set(summaryRef, makePnlSummary());
+    await nextTick();
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.open_issues::0, 3');
+    expect(changes.text()).toContain('history.pnl.review.partial');
+    expect(changes.text()).not.toContain('history.pnl.review.issues_count');
   });
 
   it('should confirm in a popover before recalculating and disable recalculate while processing', async () => {

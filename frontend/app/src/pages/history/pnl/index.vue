@@ -1,7 +1,5 @@
 <script setup lang="ts">
 import { RuiAlert, RuiButton, RuiProgress } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
-import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
@@ -14,10 +12,11 @@ import PnlKpiCards from '@/modules/history/pnl/components/PnlKpiCards.vue';
 import PnlPeriodBar from '@/modules/history/pnl/components/PnlPeriodBar.vue';
 import PnlReportActions from '@/modules/history/pnl/components/PnlReportActions.vue';
 import PnlReportSkeleton from '@/modules/history/pnl/components/PnlReportSkeleton.vue';
+import PnlReviewChanges from '@/modules/history/pnl/components/PnlReviewChanges.vue';
 import PnlRulesAndSettingsSection from '@/modules/history/pnl/components/PnlRulesAndSettingsSection.vue';
 import PnlTransfersNote from '@/modules/history/pnl/components/PnlTransfersNote.vue';
-import { isStaleAfterPeriod } from '@/modules/history/pnl/pnl-period';
 import { usePnlReport } from '@/modules/history/pnl/use-pnl-report';
+import { usePnlReportActions } from '@/modules/history/pnl/use-pnl-report-actions';
 import TablePageLayout from '@/modules/shell/layout/TablePageLayout.vue';
 
 definePage({
@@ -35,6 +34,8 @@ definePage({
 });
 
 const { t } = useI18n({ useScope: 'global' });
+
+const report = usePnlReport();
 
 const {
   customRangeError,
@@ -54,50 +55,22 @@ const {
   processingState,
   processNow,
   refresh,
-  reprocessCostBasis,
   selectYear,
   summary,
   utcRangeLabel,
-} = usePnlReport();
+} = report;
 
-const hideReportContent = computed<boolean>(() => Boolean(get(error)) || get(isInvalidCustomRange));
-
-const isStaleInPeriod = computed<boolean>(() => {
-  const current = get(summary);
-  return Boolean(current?.health.stale) && !isStaleAfterPeriod(current?.health.unprocessedFromTs, get(loadedFilter)?.toTimestamp);
-});
-
-const isEmptyPeriod = computed<boolean>(() => {
-  const current = get(summary);
-  return !!current && !get(isStaleInPeriod) && current.totals.numEvents === 0;
-});
-
-const isStaleEmptyPeriod = computed<boolean>(() => {
-  const current = get(summary);
-  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0 && !get(isProcessing) && !get(hasProcessedSinceLoad);
-});
-
-/** A running pass that has not reached this period yet, so nothing is known about it. */
-const isPendingEmptyPeriod = computed<boolean>(() => {
-  const current = get(summary);
-  return !!current && get(isStaleInPeriod) && current.totals.numEvents === 0 && get(isProcessing);
-});
-
-const showReportSections = computed<boolean>(() => {
-  const current = get(summary);
-  return !!current && current.totals.numEvents > 0;
-});
-
-const loadedPeriodKey = computed<string>(() => {
-  const filter = get(loadedFilter);
-  return `${filter?.fromTimestamp ?? ''}:${filter?.toTimestamp ?? ''}`;
-});
-
-async function confirmRecalculate(): Promise<void> {
-  if (get(isProcessing))
-    return;
-  await reprocessCostBasis();
-}
+const {
+  confirmRecalculate,
+  hideReportContent,
+  isEmptyPeriod,
+  isPendingEmptyPeriod,
+  isStaleEmptyPeriod,
+  isStaleInPeriod,
+  loadedPeriodKey,
+  showReportSections,
+  startReview,
+} = usePnlReportActions(report);
 </script>
 
 <template>
@@ -171,6 +144,13 @@ async function confirmRecalculate(): Promise<void> {
           />
         </div>
 
+        <PnlReviewChanges
+          v-if="summary && loadedFilter && !hideReportContent"
+          :filter="loadedFilter"
+          :summary="summary"
+          :pending="isSnapshotUpdating || isProcessing || isStaleInPeriod || hasProcessedSinceLoad"
+        />
+
         <PnlHealthAlerts
           :health="hideReportContent || hasProcessedSinceLoad ? undefined : summary?.health"
           :has-realized-events="!hideReportContent && showReportSections"
@@ -181,6 +161,7 @@ async function confirmRecalculate(): Promise<void> {
           :filter="loadedFilter"
           :updating="isSnapshotUpdating"
           @process-now="processNow()"
+          @review-issues="startReview(false)"
         />
 
         <div

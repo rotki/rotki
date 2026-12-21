@@ -231,6 +231,7 @@ class DataIssue:
     created_at: int
     resolved_at: int | None
     event_identifier: int | None = None
+    price_asset: str | None = None  # Manual price source when different from the bucket asset.
 
 
 @dataclass(frozen=True)

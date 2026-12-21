@@ -111,6 +111,35 @@ describe('useDataIssuesApi request shape', () => {
     expect(capturedQueries[1]?.get('kind')).toBe('missing_price');
   });
 
+  it('should preserve the report event count and affected events independently of issue pagination', async () => {
+    server.use(http.get(LIST_URL, () => HttpResponse.json({
+      message: '',
+      result: {
+        entries: [
+          wireIssue({
+            kind: 'missing_price',
+            missing_price_impact: { affected_event_ids: [5, 6], affected_events_count: 7, direct: true },
+          }),
+          wireIssue({ asset: 'GLM', id: 2, kind: 'missing_price', price_asset: 'GNT' }),
+        ],
+        entries_found: 14,
+        entries_limit: -1,
+        num_unpriced_events: 9,
+      },
+    })));
+
+    const result = await useDataIssuesApi().listIssues({ kind: 'missing_price', limit: 2, offset: 0, pnlReportScope: true });
+
+    assert(result.ok);
+    expect(result.value.found).toBe(14);
+    expect(result.value.numUnpricedEvents).toBe(9);
+    expect(result.value.data[1]).toMatchObject({ asset: 'GLM', priceAsset: 'GNT' });
+    expect(result.value.data.map(row => row.missingPriceImpact)).toStrictEqual([
+      { affectedEventIds: [5, 6], affectedEventsCount: 7, direct: true },
+      undefined,
+    ]);
+  });
+
   it('should forward manual_only query parameter when filtering confirmed issues', async () => {
     let sent: URLSearchParams | undefined;
     server.use(http.get(LIST_URL, ({ request }) => {
@@ -153,6 +182,7 @@ describe('useDataIssuesApi request shape', () => {
         pending_decoding: { total: 41, transactions_by_chain_id: { 1: 41 } },
         processing: {
           active: true,
+          cost_basis_pending: true,
           cost_basis_stalled_reason: 'rate_limited',
           has_unprocessed_events: true,
           last_current_balance_detection_ts_s: null,
@@ -174,6 +204,7 @@ describe('useDataIssuesApi request shape', () => {
       pendingDecoding: { total: 41 },
       processing: {
         active: true,
+        costBasisPending: true,
         costBasisStalledReason: 'rate_limited',
         hasUnprocessedEvents: true,
         lastProcessingTsS: null,

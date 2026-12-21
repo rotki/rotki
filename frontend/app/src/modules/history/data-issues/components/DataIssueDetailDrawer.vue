@@ -5,7 +5,9 @@ import type { RemediationTimelineItem } from '@/modules/history/data-issues/type
 import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { RuiNavigationDrawer } from '@rotki/ui-library';
+import { get, set } from '@vueuse/shared';
 import { ref } from 'vue';
+import { useI18n } from 'vue-i18n';
 import DataIssueDecodingReview from '@/modules/history/data-issues/components/DataIssueDecodingReview.vue';
 import DataIssueDetailContent from '@/modules/history/data-issues/components/DataIssueDetailContent.vue';
 
@@ -43,7 +45,16 @@ const emit = defineEmits<{
   'resolve': [id: number];
   'return-previous': [];
 }>();
+
+const { t } = useI18n({ useScope: 'global' });
 const review = ref<RemediationTimelineItem>();
+
+function onEscape(event: KeyboardEvent): void {
+  if (event.defaultPrevented || modalOpen || get(review))
+    return;
+  event.stopPropagation();
+  set(open, false);
+}
 </script>
 
 <template>
@@ -52,6 +63,7 @@ const review = ref<RemediationTimelineItem>();
     below-app-bar
     width="570px"
     temporary
+    :aria-label="t('data_issues.detail.title')"
     :stateless="!!review || modalOpen"
     position="right"
     class="flex flex-col"
@@ -60,6 +72,7 @@ const review = ref<RemediationTimelineItem>();
   >
     <DataIssueDetailContent
       :issue="issue"
+      :focus-on-open="open"
       :active-action="activeAction"
       :succeeded-action="succeededAction"
       :busy="busy"
@@ -67,6 +80,7 @@ const review = ref<RemediationTimelineItem>();
       :review-context="reviewContext"
       :spam-assessment="spamAssessment"
       @close="open = false"
+      @escape="onEscape($event)"
       @dismiss="emit('dismiss', $event)"
       @open-issue="emit('open-issue', $event)"
       @remediate="emit('remediate', $event)"

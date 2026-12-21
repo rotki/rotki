@@ -1,6 +1,5 @@
 import type { MaybeRef } from 'vue';
-import type { Collection } from '@/modules/core/common/collection';
-import type { DataIssue, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
+import type { DataIssue, DataIssuesCollection, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
 import type { DataIssueError } from '@/modules/history/data-issues/types';
 import { get } from '@vueuse/shared';
 import { pipe } from 'plainfp';
@@ -9,7 +8,7 @@ import { type RequestError, toRequestError } from '@/modules/core/api/request-re
 import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-issues-api';
 
 interface UseDataIssuesReturn {
-  fetchData: (payload: MaybeRef<DataIssuesRequestPayload>) => ResultAsync<Collection<DataIssue>, RequestError>;
+  fetchData: (payload: MaybeRef<DataIssuesRequestPayload>) => ResultAsync<DataIssuesCollection, RequestError>;
   fetchIssue: (id: number) => Promise<{ issue?: DataIssue; error?: string }>;
   /** The actions report nothing themselves: the surface that ran one names its failure. */
   dismiss: (id: number) => ResultAsync<DataIssue, DataIssueError>;
@@ -23,7 +22,7 @@ export function useDataIssues(): UseDataIssuesReturn {
 
   const fetchData = async (
     payload: MaybeRef<DataIssuesRequestPayload>,
-  ): ResultAsync<Collection<DataIssue>, RequestError> => pipe(
+  ): ResultAsync<DataIssuesCollection, RequestError> => pipe(
     listIssues(get(payload)),
     mapError((error): RequestError => toRequestError(error.cause)),
   );

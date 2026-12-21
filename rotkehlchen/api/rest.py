@@ -29,6 +29,7 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
     query_realized_pnl,
 )
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
     PnlExportFile,
     query_pnl_report_open_issue_ids,
@@ -337,6 +338,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
     from types import EllipsisType
 
+    from rotkehlchen.accounting.cost_basis.price_impact import MissingPriceImpact
     from rotkehlchen.assets.asset import CryptoAsset
     from rotkehlchen.balances.manual import ManuallyTrackedBalance
     from rotkehlchen.banks.manifest import BankConnectorType
@@ -4260,6 +4262,7 @@ class RestAPI:
     def _serialize_data_issue(
             issue: DataIssue,
             cost_basis_context: MissingCostBasisContext | None = None,
+            price_impact: MissingPriceImpact | None = None,
     ) -> dict[str, Any]:
         result: dict[str, Any] = {
             'id': issue.id,
@@ -4285,6 +4288,10 @@ class RestAPI:
         }
         if cost_basis_context is not None:
             result['missing_cost_basis_context'] = cost_basis_context
+        if issue.price_asset is not None:
+            result['price_asset'] = issue.price_asset
+        if price_impact is not None:
+            result['missing_price_impact'] = price_impact
         return result
 
     @accounting_update_required('Data issues are disabled', response=True)
@@ -4296,6 +4303,7 @@ class RestAPI:
         database = self.rotkehlchen.data.db
         manager = DataIssuesManager(database)
         result: dict[str, Any] = {'entries_limit': -1}
+        impacts: dict[int, MissingPriceImpact] = {}
         cost_basis_contexts: dict[int, MissingCostBasisContext] = {}
         cost_basis_summary: MissingCostBasisSummary | None = None
         wants_cost_basis_summary = (
@@ -4304,15 +4312,23 @@ class RestAPI:
         )
         with database.conn.read_snapshot_ctx() as cursor:
             if pnl_report_filter is not None:
+                dependencies = PnlPriceDependencies()
                 effective_query = filter_query.with_issue_ids(query_pnl_report_open_issue_ids(
                     database=database,
                     filter_query=pnl_report_filter,
                     cursor=cursor,
+                    price_dependencies=dependencies,
                 ))
+                entries, entries_found, impacts = manager.list_report_issues(
+                    dependencies=dependencies,
+                    cursor=cursor,
+                    query=effective_query,
+                )
+                result['num_unpriced_events'] = len(dependencies.unpriced_event_ids)
             else:
                 effective_query = filter_query
-            entries = manager.list_issues(effective_query, cursor=cursor)
-            entries_found = manager.count_issues(effective_query, cursor=cursor)
+                entries = manager.list_issues(effective_query, cursor=cursor)
+                entries_found = manager.count_issues(effective_query, cursor=cursor)
 
             precomputed_bucket_contexts = None
             if wants_cost_basis_summary:
@@ -4332,6 +4348,7 @@ class RestAPI:
         result['entries'] = [
             self._serialize_data_issue(
                 issue=issue,
+                price_impact=impacts.get(issue.id),
                 cost_basis_context=cost_basis_contexts.get(issue.id),
             ) for issue in entries
         ]

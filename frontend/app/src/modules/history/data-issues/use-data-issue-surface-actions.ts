@@ -154,6 +154,21 @@ export function useDataIssueSurfaceActions(
   }
 
   /**
+   * Keeps PnL-scoped price impact when a single-issue read or mutation returns the unscoped issue.
+   */
+  function withPreservedImpact(updated: DataIssue): DataIssue {
+    const current = get(modelSelectedIssue);
+    if (
+      current?.id === updated.id
+      && current.missingPriceImpact !== undefined
+      && updated.missingPriceImpact === undefined
+    ) {
+      return { ...updated, missingPriceImpact: current.missingPriceImpact };
+    }
+    return updated;
+  }
+
+  /**
    * Re-reads the selected issue and shows it, closing the drawer once it is resolved, dismissed or gone.
    *
    * @remarks
@@ -173,7 +188,7 @@ export function useDataIssueSurfaceActions(
         failureSlot.report(issueId, t('data_issues.detail.refresh_error'), result.error);
       return;
     }
-    set(modelSelectedIssue, result.value);
+    set(modelSelectedIssue, withPreservedImpact(result.value));
     if (!NON_TERMINAL_STATES.includes(result.value.state))
       set(modelDrawerOpen, false);
   }
@@ -193,11 +208,11 @@ export function useDataIssueSurfaceActions(
     failureSlot,
     onIssueChanged: refreshSelectedIssue,
     onIssueResolved: (updated) => {
-      set(modelSelectedIssue, updated);
+      set(modelSelectedIssue, withPreservedImpact(updated));
       set(modelDrawerOpen, false);
     },
     onIssueUpdated: (updated) => {
-      set(modelSelectedIssue, updated);
+      set(modelSelectedIssue, withPreservedImpact(updated));
     },
     onNavigate: async (target) => {
       set(modelDrawerOpen, false);

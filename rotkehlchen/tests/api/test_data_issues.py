@@ -7,11 +7,14 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import ONE
-from rotkehlchen.constants.assets import A_DAI, A_ETH
+from rotkehlchen.constants.assets import A_DAI, A_ETH, A_ETH2, A_GLM
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.data_issues.bucket_state import (
     BucketStop,
     make_bucket_key,
@@ -23,6 +26,8 @@ from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
+from rotkehlchen.history.price import HistoricalOracleState, PriceHistorian
+from rotkehlchen.history.types import HistoricalPriceOracle
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
     LOCATION_GNOSIS,
@@ -40,7 +45,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
-from rotkehlchen.types import Price, Timestamp, TimestampMS
+from rotkehlchen.types import CostBasisMethod, Price, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 pytestmark = pytest.mark.accounting_update
@@ -930,6 +935,160 @@ def test_data_issues_timestamp_overflow(rotkehlchen_api_server: APIServer) -> No
             )
 
 
+def _manual_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+    if (stored := GlobalDBHandler.get_historical_price(
+        from_asset=from_asset,
+        to_asset=to_asset,
+        timestamp=timestamp,
+        max_seconds_distance=0,
+        sources=(HistoricalPriceOracle.MANUAL,),
+    )) is None:
+        raise NoPriceForGivenTimestamp(from_asset=from_asset, to_asset=to_asset, time=timestamp)
+    return stored.price
+
+
+def test_price_review_reconciles_direct_and_related_fixes(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Reproduce the Q1 case. Nine excluded sales also depend on five earlier acquisitions."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    first_day = Timestamp(1_640_995_200)
+    last_day = Timestamp(1_648_771_199)
+    event_ids = run_cost_basis(
+        database=database,
+        price_map=_manual_price,
+        events=[
+            *(make_evm_event(
+                Timestamp(first_day - 86400 * (5 - index)),
+                HistoryEventType.RECEIVE,
+                amount='5' if index == 0 else '1',
+            ) for index in range(5)),
+            *(make_evm_event(
+                Timestamp(first_day + 86400 * index),
+                HistoryEventType.SPEND,
+            ) for index in range(9)),
+        ],
+    )
+    issues_url = api_url_for(rotkehlchen_api_server, 'dataissuesresource')
+    summary_url = api_url_for(rotkehlchen_api_server, 'pnlreportsummaryresource')
+    period = {'from_timestamp': first_day, 'to_timestamp': last_day}
+    params = {
+        'pnl_report_scope': 'true',
+        'kind': IssueKind.MISSING_PRICE.value,
+        'pnl_from_timestamp': str(first_day),
+        'pnl_to_timestamp': str(last_day),
+    }
+    for open_count, unpriced, pnl, to_fix, price in (
+        (14, 9, '0', event_ids[5], '2500'),
+        (13, 8, '2500', event_ids[0], '2000'),
+        (12, 8, '500', None, None),
+    ):
+        issues = assert_proper_sync_response_with_result(requests.get(issues_url, params=params))
+        report = assert_proper_sync_response_with_result(requests.post(summary_url, json=period))
+        assert issues['entries_found'] == report['health']['open_data_issues']['total'] == open_count  # noqa: E501
+        assert issues['num_unpriced_events'] == report['totals']['num_unpriced_events'] == unpriced
+        assert report['totals']['total_pnl'] == pnl
+        if to_fix is None:
+            break
+        assert issues['entries'][0]['event_identifier'] == event_ids[0]
+        assert issues['entries'][0]['missing_price_impact'] == {
+            'direct': False,
+            'affected_events_count': 5,
+            'affected_event_ids': event_ids[5:10],
+        }
+        issue = next(row for row in issues['entries'] if row['event_identifier'] == to_fix)
+        action = next(
+            item for item in issue['suggested_actions'] if item['action'] == 'set_manual_price'
+        )
+        assert_proper_sync_response_with_result(requests.put(
+            api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource'),
+            json=action['params'] | {'price': price},
+        ))
+        run_cost_basis(database, price_map=_manual_price)
+
+
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.ACB])
+def test_price_issues_prioritize_affected_pnl_events(
+        rotkehlchen_api_server: APIServer,
+        method: CostBasisMethod,
+) -> None:
+    """A missing income price excludes the income and can affect several later disposals."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    income, first_sale, second_sale, unrelated = run_cost_basis(
+        database=database,
+        method=method,
+        events=[
+            make_evm_event(Timestamp(1000), HistoryEventType.RECEIVE, amount='2'),
+            make_evm_event(Timestamp(2000), HistoryEventType.SPEND),
+            make_evm_event(Timestamp(3000), HistoryEventType.SPEND),
+            make_evm_event(Timestamp(4000), HistoryEventType.RECEIVE, asset=A_DAI),
+        ],
+        price_map={(A_ETH, Timestamp(2000)): 100},
+    )
+    url = api_url_for(rotkehlchen_api_server, 'dataissuesresource')
+    params = {'pnl_report_scope': 'true', 'kind': IssueKind.MISSING_PRICE.value}
+    page = assert_proper_sync_response_with_result(requests.get(
+        url, params={**params, 'limit': '1', 'offset': '0'},
+    ))
+    assert page['entries_found'] == 3
+    assert page['num_unpriced_events'] == 3
+    assert len(page['entries']) == 1
+    assert page['entries'][0]['event_identifier'] == income
+    assert page['entries'][0]['missing_price_impact'] == {
+        'direct': True,
+        'affected_event_ids': [income, first_sale, second_sale],
+        'affected_events_count': 3,
+    }
+
+    next_page = assert_proper_sync_response_with_result(requests.get(
+        url, params={**params, 'limit': '2', 'offset': '1'},
+    ))
+    assert [entry['event_identifier'] for entry in next_page['entries']] == [
+        unrelated, second_sale,
+    ]
+    for entry in next_page['entries']:
+        assert entry['missing_price_impact'] == {
+            'direct': True,
+            'affected_event_ids': [entry['event_identifier']],
+            'affected_events_count': 1,
+        }
+    remaining = assert_proper_sync_response_with_result(requests.get(
+        url, params={**params, 'limit': '-1', 'offset': '1'},
+    ))
+    assert remaining == next_page
+    past_end = assert_proper_sync_response_with_result(requests.get(
+        url, params={**params, 'limit': '1', 'offset': '3'},
+    ))
+    assert past_end['entries'] == []
+    assert past_end['entries_found'] == past_end['num_unpriced_events'] == 3
+
+    # Restricting the period changes which events depend on the older acquisition, while
+    # restricting the inbox to one asset must not change the report-wide unpriced count.
+    scoped = assert_proper_sync_response_with_result(requests.get(
+        url, params={**params, 'pnl_from_timestamp': '3000', 'asset': A_ETH.identifier},
+    ))
+    assert scoped['num_unpriced_events'] == 2
+    assert scoped['entries_found'] == 2
+    assert [entry['event_identifier'] for entry in scoped['entries']] == [second_sale, income]
+    assert scoped['entries'][1]['missing_price_impact'] == {
+        'direct': False,
+        'affected_event_ids': [second_sale],
+        'affected_events_count': 1,
+    }
+    unscoped = assert_proper_sync_response_with_result(requests.get(
+        url, params={'kind': IssueKind.MISSING_PRICE.value},
+    ))
+    assert [entry['event_identifier'] for entry in unscoped['entries']] == [
+        unrelated, second_sale, income,
+    ]
+    assert 'num_unpriced_events' not in unscoped
+    assert all('missing_price_impact' not in entry for entry in unscoped['entries'])
+
+
 def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_accounts(
         rotkehlchen_api_server: APIServer,
 ) -> None:
@@ -1063,6 +1222,13 @@ def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_ac
         in_period_issue_id,
         older_lineage_issue_id,
     ]
+    assert scoped['num_unpriced_events'] == 0
+    assert 'missing_price_impact' not in scoped['entries'][0]
+    assert scoped['entries'][1]['missing_price_impact'] == {
+        'direct': False,
+        'affected_event_ids': [in_period_event_id],
+        'affected_events_count': 1,
+    }
 
     # Composes with kind filter (Review missing prices) and pagination
     scoped_missing_prices = assert_proper_sync_response_with_result(requests.get(
@@ -1111,6 +1277,10 @@ def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_ac
         params={'pnl_report_scope': 'true'},
     ))
     assert all_time_scoped['entries_found'] == 4
+    # The unrelated price issue has no known PnL consequence yet.
+    assert 'missing_price_impact' not in next(
+        entry for entry in all_time_scoped['entries'] if entry['id'] == unrelated_issue_id
+    )
 
     # Empty PnL period returns zero rows cleanly
     empty_period = assert_proper_sync_response_with_result(requests.get(
@@ -1174,6 +1344,94 @@ def _write_missing_cost_basis(
         ts_end=ts_ms,
     )
     return event_id, issue_id
+
+
+@pytest.mark.parametrize(('event_asset', 'bucket_asset', 'fold_eth2'), [
+    pytest.param(
+        Asset('eip155:1/erc20:0xa74476443119A942dE498590Fe1f2454d7D4aC0d'), A_GLM, True,
+        id='gnt_migrated_to_glm',
+    ),
+    (A_ETH2, A_ETH2, False),
+    (A_ETH2, A_ETH, True),
+])
+def test_price_review_uses_historical_price_asset(
+        rotkehlchen_api_server: APIServer,
+        event_asset: Asset,
+        bucket_asset: Asset,
+        fold_eth2: bool,
+) -> None:
+    """Price the original token even after migration. ETH2 always uses ETH price history."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    run_cost_basis(
+        database=database,
+        events=[make_evm_event(
+            Timestamp(1736899200), HistoryEventType.RECEIVE, asset=event_asset, amount='2',
+        )],
+        treat_eth2_as_eth=fold_eth2,
+    )
+    issues = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesresource'),
+        params={'pnl_report_scope': 'true', 'kind': IssueKind.MISSING_PRICE.value},
+    ))
+    issue, = issues['entries']
+    assert issue['asset'] == bucket_asset.identifier
+    expected_asset = A_ETH.identifier if event_asset == A_ETH2 else event_asset.identifier
+    assert issue.get('price_asset', issue['asset']) == expected_asset
+    actions = {action['action']: action['params'] for action in issue['suggested_actions']}
+    assert actions['set_manual_price']['from_asset'] == expected_asset
+    assert ('ignore_asset' in actions) == (expected_asset == issue['asset'])
+    assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource'),
+        json=actions['set_manual_price'] | {'price': '100'},
+    ))
+
+    # Keep the real special-asset handling and price cache, with external oracles disabled.
+    with patch.object(PriceHistorian(), '_oracle_state', HistoricalOracleState((), [])):
+        run_cost_basis(database=database, price_map=PriceHistorian.query_historical_price)
+    after = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'pnlreportsummaryresource'),
+        json={},
+    ))
+    assert after['totals']['total_pnl'] == '200'
+    assert after['totals']['num_unpriced_events'] == 0
+    assert after['health']['open_data_issues']['total'] == 0
+
+
+def test_eth_price_as_quote_asset_invalidates_eth2_cost_basis(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """Updating a price with ETH as to_asset must also mark ETH2 cost basis stale."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    event_ts = Timestamp(1736899200)
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    run_cost_basis(
+        database=database,
+        events=[make_evm_event(event_ts, HistoryEventType.RECEIVE, asset=A_ETH2, amount='1')],
+        price_map={(A_ETH2, event_ts): 2000, (A_ETH, event_ts): 2000},
+        treat_eth2_as_eth=False,
+    )
+    before = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'pnlreportsummaryresource'),
+        json={},
+    ))
+    assert before['health']['stale'] is False
+
+    assert_proper_sync_response_with_result(requests.put(
+        api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource'),
+        json={
+            'from_asset': 'USD',
+            'to_asset': A_ETH.identifier,
+            'timestamp': event_ts,
+            'price': '0.0005',
+            'source_type': 'manual',
+        },
+    ))
+    after = assert_proper_sync_response_with_result(requests.post(
+        api_url_for(rotkehlchen_api_server, 'pnlreportsummaryresource'),
+        json={},
+    ))
+    assert after['health']['stale'] is True
 
 
 def test_data_issues_filter_by_event_identifiers(rotkehlchen_api_server: APIServer) -> None:

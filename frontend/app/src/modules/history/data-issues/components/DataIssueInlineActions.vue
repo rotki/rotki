@@ -57,12 +57,11 @@ function matchTransferButton(primary = false): ActionButtonSpec {
 }
 
 function missingPriceButtons(target: DataIssue): ActionButtonSpec[] {
-  const list: ActionButtonSpec[] = target.asset
-    ? [
-        { action: 'set_manual_price', icon: 'lu-dollar-sign', label: t('data_issues.inline_actions.set_price'), primary: true },
-        { action: 'ignore_asset', icon: 'lu-eye-off', label: t('data_issues.inline_actions.ignore_asset') },
-      ]
-    : [];
+  const list: ActionButtonSpec[] = [];
+  if (target.asset || target.priceAsset)
+    list.push({ action: 'set_manual_price', icon: 'lu-dollar-sign', label: t('data_issues.inline_actions.set_price'), primary: true });
+  if (target.asset && !target.priceAsset)
+    list.push({ action: 'ignore_asset', icon: 'lu-eye-off', label: t('data_issues.inline_actions.ignore_asset') });
   if (issueGroupIdentifier(target))
     list.push({ action: 'ignore_group', icon: 'lu-archive', label: t('data_issues.inline_actions.ignore_event') });
   return list;

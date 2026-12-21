@@ -36,10 +36,15 @@ const {
   updating?: boolean;
 }>();
 
+const emit = defineEmits<{
+  'review-issues': [];
+}>();
+
 interface InputRow {
   count: number;
   id: 'cost-basis' | 'data-issues' | 'missing-prices' | 'unpriced' | 'unruled';
   linkLabel: string;
+  reviewIssues: boolean;
   text: string;
   to: RouteLocationRaw;
 }
@@ -98,6 +103,7 @@ const rows = computed<InputRow[]>(() => {
       count: unpricedEventsCount,
       id: 'unpriced',
       linkLabel: t('history.pnl.health.inspect_unpriced'),
+      reviewIssues: false,
       text: t('history.pnl.health.unpriced_events', unpricedEventsCount),
       to: buildCostBasisEventsRoute(filter ?? {}),
     });
@@ -108,6 +114,7 @@ const rows = computed<InputRow[]>(() => {
       count: get(missingPriceCount),
       id: 'missing-prices',
       linkLabel: t('history.pnl.health.add_prices'),
+      reviewIssues: true,
       text: t('history.pnl.health.missing_prices', get(missingPriceCount)),
       to: get(missingPriceRoute),
     });
@@ -118,6 +125,7 @@ const rows = computed<InputRow[]>(() => {
       count: get(missingCostBasisCount),
       id: 'cost-basis',
       linkLabel: t('history.pnl.health.review_cost_basis'),
+      reviewIssues: true,
       text: t('history.pnl.health.missing_cost_basis', get(missingCostBasisCount)),
       to: dataIssuesRoute({ [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_COST_BASIS, ...get(pnlScopeQuery) }),
     });
@@ -128,6 +136,7 @@ const rows = computed<InputRow[]>(() => {
       count: unruledEventsCount,
       id: 'unruled',
       linkLabel: t('history.pnl.health.review_accounting_rules'),
+      reviewIssues: false,
       text: t('history.pnl.health.unruled_events', unruledEventsCount),
       to: { name: '/settings/accounting/' },
     });
@@ -138,6 +147,7 @@ const rows = computed<InputRow[]>(() => {
       count: get(otherIssuesCount),
       id: 'data-issues',
       linkLabel: t('history.pnl.health.inspect_data_issues'),
+      reviewIssues: true,
       text: items.length > 0
         ? t('history.pnl.health.other_data_issues', get(otherIssuesCount))
         : t('history.pnl.health.open_data_issues', get(otherIssuesCount)),
@@ -198,6 +208,7 @@ function toggle(): void {
               size="sm"
               class="shrink-0"
               :data-testid="`pnl-${row.id}-link`"
+              @navigate="row.reviewIssues && emit('review-issues')"
             >
               {{ row.linkLabel }}
             </PnlActionLink>

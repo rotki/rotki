@@ -71,6 +71,7 @@ from rotkehlchen.types import CostBasisMethod, TimestampMS
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
+    from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
     from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings
     from rotkehlchen.db.accounting_rules import RuleInformation
     from rotkehlchen.db.dbhandler import DBHandler
@@ -193,7 +194,8 @@ _ISSUE_SCOPE_COST_BASIS_COLUMNS: Final = (
     'cost_basis.id, cost_basis.event_identifier, cost_basis.location, '
     'cost_basis.location_label, cost_basis.protocol, cost_basis.asset, '
     'cost_basis.direction, cost_basis.lot_created_id, cost_basis.basis_source, '
-    'cost_basis.lots_consumed_json, history_events.entry_type'
+    'cost_basis.lots_consumed_json, history_events.entry_type, '
+    'cost_basis.is_taxable, cost_basis.realized_pnl IS NULL'
 )
 
 
@@ -1005,6 +1007,7 @@ class _IssueScope:
     acb_spends: defaultdict[Bucket, set[int]] = field(default_factory=lambda: defaultdict(set))
     acb_source_event_ids: set[int] = field(default_factory=set)
     pricing_dependency_event_ids: set[int] = field(default_factory=set)
+    price_dependencies: PnlPriceDependencies | None = None
 
     @property
     def has_lineage(self) -> bool:
@@ -1013,6 +1016,54 @@ class _IssueScope:
             self.acb_spends or
             self.acb_source_event_ids or
             self.pricing_dependency_event_ids,
+        )
+
+    def record_price_sources(self, event_id: int, sources: Sequence[int]) -> None:
+        self.pricing_dependency_event_ids.update(sources)
+        if self.price_dependencies is not None:
+            for source_id in sources:
+                self.price_dependencies.price_consumers[source_id].add(event_id)
+
+    def record_acb_sources(self, event_id: int, sources: Sequence[int]) -> None:
+        self.acb_source_event_ids.update(sources)
+        if self.price_dependencies is not None:
+            for source_id in sources:
+                self.price_dependencies.lot_consumers[source_id].add(event_id)
+
+    def record_receive_dependencies(
+            self,
+            event_id: int,
+            basis_source: str | None,
+            dependencies: Sequence[int],
+            acb_sources: Sequence[int] | None,
+            is_acb: bool,
+    ) -> None:
+        """Track the same lot and pricing inputs for in-period and upstream receipts."""
+        if basis_source == BasisSource.TRANSFER_IN.value:
+            self.consumed_lot_event_ids.update(dependencies)
+            if self.price_dependencies is not None:
+                self.price_dependencies.transferred_principal_ids.add(event_id)
+            if is_acb and acb_sources is None:
+                acb_sources = dependencies or (event_id,)
+        elif dependencies:
+            self.record_price_sources(event_id, dependencies)
+        if is_acb and acb_sources:
+            self.record_acb_sources(event_id, acb_sources)
+
+    def record_upstream_receipt(
+            self,
+            event_id: int,
+            lots_json: str | None,
+            basis_source: str | None,
+            is_acb: bool,
+    ) -> None:
+        metadata = _parse_receive_metadata(lots_json)
+        self.record_receive_dependencies(
+            event_id=event_id,
+            basis_source=basis_source,
+            dependencies=metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ()),
+            acb_sources=metadata.get(ACB_SOURCE_EVENT_IDS),
+            is_acb=is_acb,
         )
 
     def record_cost_basis_row(
@@ -1039,27 +1090,21 @@ class _IssueScope:
 
         if direction == CostBasisDirection.SPEND.value:
             if basis_dependency_event_ids:
-                self.pricing_dependency_event_ids.update(basis_dependency_event_ids)
+                self.record_price_sources(event_id, basis_dependency_event_ids)
             if is_acb and row_id > 0 and any('lot_id' in lot for lot in consumed_lots):
                 if entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT:
-                    self.acb_source_event_ids.update(
+                    self.record_acb_sources(
+                        event_id,
                         consumed_lots[0].get(ACB_SOURCE_EVENT_IDS, ()),
                     )
                 else:
                     bucket = Bucket(location, location_label, protocol, asset)
                     self.acb_spends[bucket].add(row_id)
         else:
-            if basis_dependency_event_ids:
-                if basis_source == BasisSource.TRANSFER_IN.value:
-                    self.consumed_lot_event_ids.update(basis_dependency_event_ids)
-                else:
-                    self.pricing_dependency_event_ids.update(basis_dependency_event_ids)
-            if is_acb:
-                if acb_source_event_ids is not None:
-                    self.acb_source_event_ids.update(acb_source_event_ids)
-                elif basis_source == BasisSource.TRANSFER_IN.value:
-                    self.acb_source_event_ids.update(basis_dependency_event_ids or (event_id,))
-            elif lot_created_id:
+            self.record_receive_dependencies(
+                event_id, basis_source, basis_dependency_event_ids, acb_source_event_ids, is_acb,
+            )
+            if not is_acb and lot_created_id:
                 self.consumed_lot_event_ids.update(
                     _iter_origin_lot_event_ids(lot_created_id, exclude_event_id=event_id),
                 )
@@ -1067,7 +1112,14 @@ class _IssueScope:
         for lot in consumed_lots:
             lot_id = lot.get('lot_id')
             if isinstance(lot_id, str) and lot_id.isascii() and lot_id.isdigit():
-                self.consumed_lot_event_ids.add(int(lot_id))
+                self.consumed_lot_event_ids.add(origin_id := int(lot_id))
+                if (
+                    self.price_dependencies is not None and
+                    event_id in self.price_dependencies.basis_spend_ids and
+                    (not is_acb or entry_type == HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT) and
+                    not lot.get('moved', False)
+                ):
+                    self.price_dependencies.lot_consumers[origin_id].add(event_id)
 
 
 def _iter_origin_lot_event_ids(
@@ -1362,6 +1414,7 @@ def _iter_acb_pool_receipts(
         read_cursor: DBCursor,
         bucket: Bucket,
         spend_row_ids: set[int],
+        price_dependencies: PnlPriceDependencies | None,
 ) -> Iterator[tuple[int, str | None, str | None]]:
     """Walk materialized rows backwards in pass order, including deferred transfers.
 
@@ -1369,7 +1422,7 @@ def _iter_acb_pool_receipts(
     A drain takes effect after its own spend, so that spend can still use the old pool.
     """
     remaining_spends = len(spend_row_ids)
-    in_pool = False
+    next_spend: int | None = None
     for row_id, direction, event_id, lots_json, basis_source, depleted in read_cursor.execute(
         'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, '
         f"CASE WHEN direction = 'spend' THEN json_extract(lots_consumed_json, '$[0].{ACB_POOL_DEPLETED}') END "  # noqa: E501
@@ -1380,13 +1433,22 @@ def _iter_acb_pool_receipts(
     ):
         if direction == CostBasisDirection.SPEND.value:
             if depleted:
-                in_pool = False
+                next_spend = None
             if row_id in spend_row_ids:
-                in_pool = True
+                # Chain pool snapshots instead of linking every receipt to every later spend.
+                # Negative row IDs keep snapshots distinct from positive history event IDs.
+                if price_dependencies is not None:
+                    consumers = price_dependencies.lot_consumers[-row_id]
+                    consumers.add(event_id)
+                    if next_spend is not None:
+                        consumers.add(next_spend)
+                next_spend = -row_id
                 remaining_spends -= 1
-            elif not in_pool and remaining_spends == 0:
+            elif next_spend is None and remaining_spends == 0:
                 break
-        elif in_pool:
+        elif next_spend is not None:
+            if price_dependencies is not None:
+                price_dependencies.lot_consumers[event_id].add(next_spend)
             yield event_id, lots_json, basis_source
 
 
@@ -1397,49 +1459,36 @@ def _load_lot_lineage(
         is_acb: bool,
 ) -> tuple[_BucketSet, set[int], set[int]]:
     """Load the events and buckets that contributed to consumed lots and ACB pools."""
-    pending_event_ids = set(scope.consumed_lot_event_ids)
+    pending = _IssueScope(
+        consumed_lot_event_ids=set(scope.consumed_lot_event_ids),
+        acb_source_event_ids=set(scope.acb_source_event_ids),
+        pricing_dependency_event_ids=set(scope.pricing_dependency_event_ids),
+        acb_spends=defaultdict(set, scope.acb_spends),
+        price_dependencies=scope.price_dependencies,
+    )
     visited_event_ids: set[int] = set()
-    pending_acb_out_ids = set(scope.acb_source_event_ids)
     visited_acb_out_ids: set[int] = set()
-    pending_acb_spends: defaultdict[Bucket, set[int]] = defaultdict(set, scope.acb_spends)
     visited_acb_spends: set[int] = set()
-    pricing_event_ids = set(scope.pricing_dependency_event_ids)
     buckets = _BucketSet()
 
-    def enqueue_receive_dependencies(
-            event_id: int,
-            lots_json: str | None,
-            basis_source: str | None,
-    ) -> None:
-        metadata = _parse_receive_metadata(lots_json)
-        deps = metadata.get(BASIS_DEPENDENCY_EVENT_IDS, ())
-        if basis_source == BasisSource.TRANSFER_IN.value:
-            pending_event_ids.update(deps)
-        else:
-            pricing_event_ids.update(deps)
-        if is_acb:
-            if (sources := metadata.get(ACB_SOURCE_EVENT_IDS)) is not None:
-                pending_acb_out_ids.update(sources)
-            elif basis_source == BasisSource.TRANSFER_IN.value:
-                pending_acb_out_ids.update(deps or (event_id,))
-
-    while pending_acb_spends or pending_event_ids or pending_acb_out_ids:
-        acb_batch = list(pending_acb_spends.items())
-        pending_acb_spends.clear()
+    while pending.acb_spends or pending.consumed_lot_event_ids or pending.acb_source_event_ids:
+        acb_batch = list(pending.acb_spends.items())
+        pending.acb_spends.clear()
         for bucket, spend_ids in acb_batch:
             visited_acb_spends.update(spend_ids)
             for event_id, lots_json, basis_source in _iter_acb_pool_receipts(
                 read_cursor=read_cursor,
                 bucket=bucket,
                 spend_row_ids=spend_ids,
+                price_dependencies=scope.price_dependencies,
             ):
-                pending_event_ids.add(event_id)
-                enqueue_receive_dependencies(event_id, lots_json, basis_source)
+                pending.consumed_lot_event_ids.add(event_id)
+                pending.record_upstream_receipt(event_id, lots_json, basis_source, is_acb)
 
-        event_batch = pending_event_ids - visited_event_ids
-        acb_out_batch = pending_acb_out_ids - visited_acb_out_ids
-        pending_event_ids.clear()
-        pending_acb_out_ids.clear()
+        event_batch = pending.consumed_lot_event_ids - visited_event_ids
+        acb_out_batch = pending.acb_source_event_ids - visited_acb_out_ids
+        pending.consumed_lot_event_ids.clear()
+        pending.acb_source_event_ids.clear()
         visited_event_ids.update(event_batch)
         visited_acb_out_ids.update(acb_out_batch)
         for chunk, placeholders in get_query_chunks(data=sorted(event_batch | acb_out_batch)):
@@ -1454,15 +1503,15 @@ def _load_lot_lineage(
             ):
                 buckets.add(location, label, protocol, asset)
                 if event_id in event_batch and direction == CostBasisDirection.RECEIVE.value:
-                    enqueue_receive_dependencies(event_id, lots_json, basis_source)
+                    pending.record_upstream_receipt(event_id, lots_json, basis_source, is_acb)
                 if (
                     event_id in acb_out_batch and
                     row_id not in visited_acb_spends and
                     direction == CostBasisDirection.SPEND.value
                 ):
-                    pending_acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
+                    pending.acb_spends[Bucket(location, label, protocol, asset)].add(row_id)
 
-    return buckets, visited_event_ids | visited_acb_out_ids, pricing_event_ids
+    return buckets, visited_event_ids | visited_acb_out_ids, pending.pricing_dependency_event_ids
 
 
 def _collect_open_data_issues(
@@ -1558,7 +1607,10 @@ def _collect_open_data_issues(
             [*OPEN_ISSUE_STATES, cutoff, IssueKind.INCOMPLETE_SWAP.value],
         ).fetchone() is not None
     )
-    if has_lineage and (unmatched or check_post_cutoff):
+    if has_lineage and (
+        unmatched or check_post_cutoff or
+        (scope.price_dependencies is not None and IssueKind.MISSING_PRICE in issues_by_kind)
+    ):
         lineage_buckets, lineage_event_ids, lineage_pricing_ids = _load_lot_lineage(
             read_cursor=read_cursor,
             scope=scope,
@@ -2437,8 +2489,10 @@ def query_pnl_report_open_issue_ids(
         database: DBHandler,
         filter_query: HistoryBaseEntryFilterQuery,
         cursor: DBCursor | None = None,
+        *,
+        price_dependencies: PnlPriceDependencies | None = None,
 ) -> set[int]:
-    """Return the exact open `data_issues.id` values counted by `query_pnl_report_summary`."""
+    """Return the open issues counted by the summary, optionally tracing price dependencies."""
     filter_query = with_pnl_timestamp_bounds(filter_query)
     prepared_conditions = filter_query.prepare_conditions()
     filters, bindings = filter_query.prepare(
@@ -2457,11 +2511,13 @@ def query_pnl_report_open_issue_ids(
     with cursor_ctx as read_cursor:
         resolved_settings = database.get_settings(read_cursor)
         is_acb = resolved_settings.cost_basis_method == CostBasisMethod.ACB
-        scope = _IssueScope()
+        scope = _IssueScope(price_dependencies=price_dependencies)
         for (
             row_id, event_id, location, location_label, protocol, asset, direction,
-            lot_created_id, basis_source, lots_consumed_json, entry_type_raw,
+            lot_created_id, basis_source, lots_consumed_json, entry_type_raw, is_taxable, unpriced,
         ) in read_cursor.execute(query_sql, bindings):
+            if price_dependencies is not None and is_pnl_event_row(is_taxable) and unpriced:
+                price_dependencies.unpriced_event_ids.add(event_id)
             consumed_lots: list[dict[str, Any]] = []
             basis_dependency_event_ids: tuple[int, ...] = ()
             acb_source_event_ids: tuple[int, ...] | None = None
@@ -2470,6 +2526,11 @@ def query_pnl_report_open_issue_ids(
                     spend_meta = _parse_spend_lots(lots_consumed_json)
                     consumed_lots = spend_meta.lots
                     basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
+                    if (
+                        price_dependencies is not None and is_pnl_event_row(is_taxable) and
+                        spend_meta.counts_cost_basis is not False
+                    ):
+                        price_dependencies.basis_spend_ids.add(event_id)
             elif isinstance(lots_consumed_json, str):
                 recv_meta = _parse_receive_fields(lots_consumed_json)
                 basis_dependency_event_ids = recv_meta.basis_dependency_event_ids

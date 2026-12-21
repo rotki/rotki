@@ -88,9 +88,15 @@ const showSpamEstimate = computed<boolean>(() =>
       </span>
       <span
         v-if="issue.asset"
-        class="inline-flex items-center"
+        class="inline-flex items-center gap-1"
       >
-        <span class="sr-only">{{ t('common.asset') }}</span>
+        <span v-if="issue.priceAsset">{{ t('data_issues.price_impact.grouped_as') }}</span>
+        <span
+          v-else
+          class="sr-only"
+        >
+          {{ t('common.asset') }}
+        </span>
         <AssetDetails
           :asset="issue.asset"
           :display="{ dense: true, inline: true, size: '20px', ring: marker?.ring }"

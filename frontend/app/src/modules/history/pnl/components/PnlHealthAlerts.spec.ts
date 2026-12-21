@@ -469,6 +469,17 @@ describe('pnl health alerts', () => {
     expect(getLink(wrapper, 'pnl-missing-prices-link').props('to')).toMatchObject({ query: { kind: IssueKind.MISSING_PRICE } });
   });
 
+  it('should link upstream price issues even when no events were directly excluded', async () => {
+    const wrapper = mountAlerts({
+      health: makeHealth({ openDataIssues: { byKind: { missing_price: 14 }, total: 14 } }),
+    });
+    expect(wrapper.find('[data-testid="pnl-unpriced-row"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="pnl-missing-prices-row"]').text()).toMatch(/^14.*missing_prices/);
+    await getLink(wrapper, 'pnl-missing-prices-link').trigger('click');
+    expect(wrapper.emitted('review-issues')).toHaveLength(1);
+    expect(wrapper.find('[data-testid="pnl-data-issues-link"]').exists()).toBe(false);
+  });
+
   it('should surface unruled events inside incomplete inputs alert only on non-empty periods', () => {
     const nonEmpty = mountAlerts({ hasRealizedEvents: true, unruledEventsCount: 4 });
     expect(nonEmpty.find('[data-testid="pnl-incomplete-alert"]').exists()).toBe(true);

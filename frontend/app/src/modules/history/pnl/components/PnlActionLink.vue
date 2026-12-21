@@ -12,6 +12,10 @@ const {
   to: RouteLocationRaw;
 }>();
 
+const emit = defineEmits<{
+  navigate: [];
+}>();
+
 defineSlots<{
   default: () => unknown;
 }>();
@@ -36,6 +40,7 @@ defineSlots<{
     :to="to"
     class="inline-flex min-h-6 items-center gap-1 rounded-sm font-medium text-rui-link hover:underline focus-visible:focus-ring whitespace-nowrap"
     :class="size === 'sm' ? 'text-sm' : 'text-xs'"
+    @click="emit('navigate')"
   >
     <slot />
     <RuiIcon

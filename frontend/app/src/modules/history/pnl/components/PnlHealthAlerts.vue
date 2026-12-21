@@ -33,6 +33,7 @@ const {
 
 const emit = defineEmits<{
   'process-now': [];
+  'review-issues': [];
 }>();
 
 const { locale, t } = useI18n({ useScope: 'global' });
@@ -202,5 +203,6 @@ function onProcessNow(): void {
     :unpriced-events-count="numUnpricedEvents"
     :unruled-events-count="hasRealizedEvents ? unruledEventsCount : 0"
     :updating="updating"
+    @review-issues="emit('review-issues')"
   />
 </template>
