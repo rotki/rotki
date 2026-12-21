@@ -51,6 +51,13 @@ ERC20_PROPERTIES: Final = ('decimals', 'symbol', 'name')
 ERC20_PROPERTIES_NUM: Final = len(ERC20_PROPERTIES)
 ERC721_PROPERTIES: Final = ('symbol', 'name')
 ERC1155_ABI: Final[ABI] = [{'inputs': [{'name': 'account', 'type': 'address'}, {'name': 'id', 'type': 'uint256'}], 'name': 'balanceOf', 'outputs': [{'name': '', 'type': 'uint256'}], 'stateMutability': 'view', 'type': 'function'}]  # noqa: E501
+NFT_METADATA_ABI: Final[ABI] = [
+    {'inputs': [{'name': 'tokenId', 'type': 'uint256'}], 'name': 'tokenURI', 'outputs': [{'name': '', 'type': 'string'}], 'stateMutability': 'view', 'type': 'function'},  # noqa: E501
+    {'inputs': [{'name': 'id', 'type': 'uint256'}], 'name': 'uri', 'outputs': [{'name': '', 'type': 'string'}], 'stateMutability': 'view', 'type': 'function'},  # noqa: E501
+]
+# CryptoPunks also has no tokenURI. Its images were stored on chain later, in another contract
+CRYPTOPUNKS_DATA_ADDRESS: Final = string_to_evm_address('0x16F5A35647D6F03D5D3da7b35409D65ba03aF3B2')  # noqa: E501
+CRYPTOPUNKS_DATA_ABI: Final[ABI] = [{'inputs': [{'name': 'index', 'type': 'uint16'}], 'name': 'punkImageSvg', 'outputs': [{'name': 'svg', 'type': 'string'}], 'stateMutability': 'view', 'type': 'function'}]  # noqa: E501
 # CryptoPunks predates ERC721, so it has no ownerOf
 CRYPTOPUNKS_ADDRESS: Final = string_to_evm_address('0xb47e3cd837dDF8e4c57F05d70Ab865de6e193BBB')
 CRYPTOPUNKS_ABI: Final[ABI] = [{'inputs': [{'name': '', 'type': 'uint256'}], 'name': 'punkIndexToAddress', 'outputs': [{'name': '', 'type': 'address'}], 'stateMutability': 'view', 'type': 'function'}]  # noqa: E501

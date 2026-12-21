@@ -4,7 +4,7 @@ import binascii
 import json
 import re
 from http import HTTPStatus
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote, unquote, unquote_to_bytes, urlsplit
 
 from rotkehlchen.db.settings import CachedSettings
@@ -13,7 +13,11 @@ from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.externalapis.ipfs import IPFSGateway
 from rotkehlchen.utils.guarded_http import guarded_get, link_host
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 MAX_METADATA_SIZE: Final = 4 * 1024 * 1024  # some collections keep 1.6 MB for each NFT on chain
+MAX_IMAGE_SIZE: Final = 10 * 1024 * 1024
 MAX_LINK_LENGTH: Final = 2048
 IPFS_PREFIX: Final = 'ipfs://'
 DATA_PREFIX: Final = 'data:'
@@ -136,7 +140,10 @@ def _parse_metadata(content: str | bytes) -> dict[str, Any]:
     return metadata
 
 
-def fetch_nft_metadata(link: str) -> dict[str, Any]:
+def fetch_nft_metadata(
+        link: str,
+        is_allowed: Callable[[str], bool] = is_https_link_allowed,
+) -> dict[str, Any]:
     """Get the metadata of an NFT from its normalized link.
 
     May raise:
@@ -162,11 +169,40 @@ def fetch_nft_metadata(link: str) -> dict[str, Any]:
 
         return _parse_metadata(guarded_get(
             url=link,
-            is_allowed=is_https_link_allowed,
+            is_allowed=is_allowed,
             max_size=MAX_METADATA_SIZE,
         ).content)
     except ValueError as e:  # json and unicode errors are too
         raise RemoteError(f'Invalid NFT metadata: {type(e).__name__}', cause=FailureCause.BAD_DATA) from e  # noqa: E501
+
+
+def fetch_image(link: str) -> bytes:
+    """Get the image of a normalized link, from any server. Not for the NFTs that the user holds,
+    since everybody can send one, but for what the user asked to see.
+
+    May raise RemoteError
+    """
+    if link[:len(DATA_PREFIX)].lower() == DATA_PREFIX:
+        try:
+            mime_type, content = decode_data_link(link)
+        except ValueError as e:
+            raise RemoteError(f'Invalid image: {e!s}', cause=FailureCause.BAD_DATA) from e
+    elif link.startswith(IPFS_PREFIX):
+        return IPFSGateway(
+            custom_gateway=CachedSettings().get_settings().ipfs_gateway,
+        ).query_untrusted_file(path=link[len(IPFS_PREFIX):], max_size=MAX_IMAGE_SIZE)
+    else:
+        content, mime_type = guarded_get(
+            url=link,
+            is_allowed=lambda _: True,
+            max_size=MAX_IMAGE_SIZE,
+        )
+
+    # cloudflare removes the content type and sets it to null
+    if mime_type != 'null' and not mime_type.startswith('image/'):
+        raise RemoteError(f'Got content of type {mime_type} instead of an image', cause=FailureCause.BAD_DATA)  # noqa: E501
+
+    return content
 
 
 def is_missing_metadata_error(error: RemoteError) -> bool:

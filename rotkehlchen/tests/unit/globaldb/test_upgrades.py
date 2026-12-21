@@ -1934,6 +1934,7 @@ def test_upgrade_v18_v19(
             "SELECT COUNT(*) FROM price_history_source_types WHERE type='L'",
         ).fetchone()[0] == 0
         assert not table_exists(write_cursor, 'historical_price_misses')
+        assert not table_exists(write_cursor, 'nft_metadata')
         assert write_cursor.execute(
             "SELECT COUNT(*) FROM token_kinds WHERE token_kind='F'",
         ).fetchone()[0] == 0
@@ -1985,6 +1986,7 @@ def test_upgrade_v18_v19(
         }
         assert not table_exists(cursor, 'location_asset_mappings')
         assert table_exists(cursor, 'historical_price_misses')
+        assert table_exists(cursor, 'nft_metadata')
         assert {row[0] for row in cursor.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='connector_asset_mappings'",  # noqa: E501
         )} >= {'idx_connector_mappings_identifier'}

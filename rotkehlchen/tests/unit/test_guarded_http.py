@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import socket
 import threading
 import time
@@ -30,6 +31,8 @@ class _Handler(BaseHTTPRequestHandler):
 
         self.send_response(404 if self.path.startswith('/missing') else 200)
         self.send_header('content-type', 'application/json; charset=utf-8')
+        if self.path == '/gzip':
+            self.send_header('content-encoding', 'gzip')
         self.end_headers()
         if self.path == '/slow':
             with contextlib.suppress(OSError):  # the client does not wait for all of it
@@ -37,6 +40,8 @@ class _Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b'a')
                     self.wfile.flush()
                     time.sleep(0.05)
+        elif self.path == '/gzip':
+            self.wfile.write(gzip.compress(b'a' * 5000))
         elif self.path == '/large':
             self.wfile.write(b'a' * 5000)
         else:
@@ -176,8 +181,10 @@ def test_dns_is_resolved_once(server):
 
 def test_limits(public_server):
     base = f'http://a.example:{public_server}'
-    with pytest.raises(RemoteError, match='larger than'):
-        guarded_get(f'{base}/large', is_allowed=lambda _: True, max_size=1000)
+    for path in ('large', 'gzip'):  # the limit is of the uncompressed data
+        assert guarded_get(f'{base}/{path}', is_allowed=lambda _: True, max_size=5000).content == b'a' * 5000  # noqa: E501
+        with pytest.raises(RemoteError, match='larger than'):
+            guarded_get(f'{base}/{path}', is_allowed=lambda _: True, max_size=1000)
 
     with (
         patch('rotkehlchen.utils.guarded_http.MAX_TOTAL_SECONDS', 0.1),

@@ -157,8 +157,9 @@ def _is_local_name(host: str) -> bool:
 def _read_body(response: requests.Response, max_size: int, deadline: float) -> bytes:
     """May raise RemoteError if there is too much data or it takes too long to arrive"""
     body = bytearray()
+    response.raw.decode_content = True  # some servers compress it also when not asked to
     # read1 returns what has arrived. Waiting for a full chunk would let a slow server hold it
-    while len(chunk := response.raw.read1(READ_CHUNK_SIZE, decode_content=True)) != 0:  # type: ignore[union-attr]  # old stubs
+    while len(chunk := response.raw.read1(READ_CHUNK_SIZE)) != 0:  # type: ignore[union-attr]  # old stubs
         body += chunk
         if len(body) > max_size:
             raise RemoteError(f'Response is larger than {max_size} bytes', cause=FailureCause.BAD_DATA)  # noqa: E501
