@@ -39,6 +39,31 @@ def test_main_loop_keeps_scheduling_after_indexer_analytics_error() -> None:
     log.exception.assert_called_once_with('Failed to flush indexer usage analytics')
 
 
+def test_logout_closes_substrate_connections() -> None:
+    """An open WebSocket connection keeps its threads and socket alive on its own, so
+    logging out has to close the Substrate managers and not just drop them."""
+    rotki = object.__new__(Rotkehlchen)
+    rotki.user_is_logged_in = True
+    for attribute in (
+        'data', 'exchange_manager', 'bank_manager', 'task_manager', 'task_supervisor',
+        'cryptocompare', 'defillama', 'coingecko', 'alchemy', 'moralis', 'birdeye',
+        'msg_aggregator', 'accountant', 'history_querying_manager', 'data_importer',
+    ):
+        setattr(rotki, attribute, mock.MagicMock())
+    rotki.indexer_stats = None
+    rotki.chains_aggregator = chains_aggregator = mock.MagicMock()
+
+    with (
+        mock.patch.object(Rotkehlchen, 'deactivate_premium_status'),
+        mock.patch('rotkehlchen.rotkehlchen.Inquirer'),
+        mock.patch('rotkehlchen.rotkehlchen.CachedSettings'),
+    ):
+        rotki._logout()
+
+    chains_aggregator.kusama.close.assert_called_once_with()
+    chains_aggregator.polkadot.close.assert_called_once_with()
+
+
 def test_logout_does_not_wait_for_indexer_analytics() -> None:
     rotki = object.__new__(Rotkehlchen)
     rotki.user_is_logged_in = True

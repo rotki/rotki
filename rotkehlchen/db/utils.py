@@ -9,7 +9,6 @@ from rotkehlchen.api.websockets.typedefs import UserMessageEntry
 from rotkehlchen.assets.asset import Asset, AssetWithOracles
 from rotkehlchen.chain.accounts import BlockchainAccountData, SingleBlockchainAccountData
 from rotkehlchen.chain.dogecoin.validation import is_valid_dogecoin_address
-from rotkehlchen.chain.substrate.utils import is_valid_substrate_address
 from rotkehlchen.db.checks import db_script_normalizer
 from rotkehlchen.db.constants import KDF_ITER, SQL_VARIABLE_CHUNK_SIZE
 from rotkehlchen.fval import FVal
@@ -278,8 +277,11 @@ def is_valid_db_blockchain_account(
     if blockchain.is_evm_or_evmlike():
         return is_checksum_address(account)
 
-    if blockchain.is_substrate():  # mypy does not understand the type narrowing here
-        return is_valid_substrate_address(blockchain, account)  # type: ignore[arg-type]
+    if blockchain.is_substrate():
+        # Stored accounts may use SS58 forms that new input no longer accepts (account
+        # indices, 33-byte keys). They stay loaded so they can be listed and removed, and
+        # the balance query skips the ones it can not read.
+        return len(account) != 0
 
     if blockchain == SupportedBlockchain.DOGECOIN:
         return is_valid_dogecoin_address(account)

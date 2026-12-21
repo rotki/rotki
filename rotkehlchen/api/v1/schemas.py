@@ -2783,8 +2783,14 @@ class BlockchainAccountsGetSchema(Schema):
 def _validate_blockchain_account_schemas(
         data: dict[str, Any],
         address_getter: Callable,
+        for_removal: bool = False,
 ) -> None:
-    """Validates schema input for the PUT/PATCH/DELETE on blockchain account data"""
+    """Validates schema input for the PUT/PATCH/DELETE on blockchain account data.
+
+    With `for_removal` a substrate address is not checked for its form, since a stored
+    account may use an SS58 form new input no longer accepts. Removing an address that is
+    not tracked still fails later, as an unknown account.
+    """
     # Make sure no duplicates addresses are given
     given_addresses = set()
     chain = data['blockchain']
@@ -2874,7 +2880,11 @@ def _validate_blockchain_account_schemas(
         for account_data in data['accounts']:
             address = address_getter(account_data)
             # ENS domain will be checked in the transformation step
-            if not is_valid_ens_name(address) and not is_valid_substrate_address(chain, address):
+            if (
+                not for_removal and
+                not is_valid_ens_name(address) and
+                not is_valid_substrate_address(chain, address)
+            ):
                 raise ValidationError(
                     f'Given value {address} is not a valid {chain} address',
                     field_name='address',
@@ -3156,7 +3166,7 @@ class BlockchainAccountsDeleteSchema(StringAccountSchema, AsyncQueryArgumentSche
             data: dict[str, Any],
             **_kwargs: Any,
     ) -> None:
-        _validate_blockchain_account_schemas(data, lambda x: x)
+        _validate_blockchain_account_schemas(data, lambda x: x, for_removal=True)
 
     @post_load
     def transform_data(

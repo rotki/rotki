@@ -44,8 +44,10 @@ const CASHADDR_GENERATOR: readonly bigint[] = [0x98F2BC8E61n, 0x79B76D99E2n, 0xF
 
 const SS58_CHECKSUM_PREFIX = utf8.decode('SS58PRE');
 
-/** Network formats ss58 reserves, which no address may carry. */
-const SS58_RESERVED_FORMATS: ReadonlySet<number> = new Set([46, 47]);
+const SS58_CHECKSUM_LENGTH = 2;
+
+/** One network byte, a 32-byte account id and the checksum: the only ss58 form the backend reads. */
+const SS58_ACCOUNT_ADDRESS_LENGTH = 1 + 32 + SS58_CHECKSUM_LENGTH;
 
 const POLKADOT_SS58_FORMAT = 0;
 
@@ -189,55 +191,23 @@ function isSolanaAddress(value: string): boolean {
   return decodeBase58(value)?.length === 32;
 }
 
-/** How many checksum bytes an ss58 address of this decoded length carries, as scalecodec's `ss58_decode`. */
-function ss58ChecksumLength(length: number, formatLength: number): number | undefined {
-  if ([3, 4, 6, 10].includes(length))
-    return 1;
-  if ([5, 7, 11, 34 + formatLength, 35 + formatLength].includes(length))
-    return 2;
-  if ([8, 12].includes(length))
-    return 3;
-  if ([9, 13].includes(length))
-    return 4;
-  if (length >= 14 && length <= 17)
-    return length - 9;
-  return undefined;
-}
-
-/** The network an ss58 address names, in one byte or two, and how many bytes it takes. */
-function ss58Format(bytes: Uint8Array): { network: number; length: number } | undefined {
-  if ((bytes[0] & 0x40) === 0)
-    return { length: 1, network: bytes[0] };
-
-  if (bytes.length < 2)
-    return undefined;
-
-  return { length: 2, network: ((bytes[0] & 0x3F) << 2) | (bytes[1] >> 6) | ((bytes[1] & 0x3F) << 8) };
-}
-
 /**
- * An ss58 address of the given network, as scalecodec's `is_valid_ss58_address`.
+ * An ss58 address of a 32-byte account on the given network, as the backend's `is_valid_ss58_address`
+ * in `rotkehlchen/chain/substrate/ss58.py`.
  *
  * @remarks
- * A `0x` public key is refused there, and so here. The checksum is the head of a 64-byte blake2b
- * digest of `SS58PRE` and the address bytes before it.
+ * The backend reads one form only: a one-byte network, the account id and a 2-byte checksum. Account
+ * indices, 33-byte keys and two-byte networks are valid ss58 but refused there, and so here. The
+ * checksum is the head of a 64-byte blake2b digest of `SS58PRE` and the address bytes before it.
  */
 function isSs58Address(value: string, network: number): boolean {
-  if (value.startsWith('0x'))
-    return false;
-
   const bytes = decodeBase58(value);
-  const format = bytes && ss58Format(bytes);
-  if (!bytes || !format || SS58_RESERVED_FORMATS.has(format.network) || format.network !== network)
+  if (bytes?.length !== SS58_ACCOUNT_ADDRESS_LENGTH || bytes[0] !== network)
     return false;
 
-  const checksumLength = ss58ChecksumLength(bytes.length, format.length);
-  if (checksumLength === undefined)
-    return false;
-
-  const body = bytes.subarray(0, -checksumLength);
+  const body = bytes.subarray(0, -SS58_CHECKSUM_LENGTH);
   const digest = blake2b(new Uint8Array([...SS58_CHECKSUM_PREFIX, ...body]), { dkLen: 64 });
-  return equalBytes(digest.subarray(0, checksumLength), bytes.subarray(-checksumLength));
+  return equalBytes(digest.subarray(0, SS58_CHECKSUM_LENGTH), bytes.subarray(-SS58_CHECKSUM_LENGTH));
 }
 
 /**
