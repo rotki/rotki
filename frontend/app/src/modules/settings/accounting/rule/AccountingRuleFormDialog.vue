@@ -3,7 +3,7 @@ import type { AccountingRuleEntry } from '@/modules/settings/types/accounting';
 import { isDefined } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { omit } from 'es-toolkit';
-import { computed, ref, useTemplateRef } from 'vue';
+import { computed, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useSaveFailure } from '@/modules/core/form/use-save-failure';
 import AccountingRuleForm from '@/modules/settings/accounting/rule/AccountingRuleForm.vue';
@@ -22,11 +22,17 @@ const emit = defineEmits<{
   refresh: [];
 }>();
 
+defineSlots<{
+  subtitle?: () => unknown;
+}>();
+
 const { t } = useI18n({ useScope: 'global' });
 
 const submitting = ref<boolean>(false);
 const form = useTemplateRef<InstanceType<typeof AccountingRuleForm>>('form');
 const stateUpdated = ref<boolean>(false);
+/** Closing an editor cannot cancel a submitted write, but its result belongs to that opening. */
+let opening = 0;
 
 const failureTitle = computed<string>(() => editMode
   ? t('accounting_settings.rule.edit_error')
@@ -52,7 +58,7 @@ async function persistRule(data: AccountingRuleEntry): Promise<boolean> {
 }
 
 async function save(): Promise<boolean> {
-  if (!isDefined(modelValue))
+  if (loading || get(submitting) || !isDefined(modelValue))
     return false;
 
   const formRef = get(form);
@@ -61,6 +67,7 @@ async function save(): Promise<boolean> {
     return false;
 
   const data = get(modelValue);
+  const submittedFrom = opening;
   let success = true;
 
   set(submitting, true);
@@ -70,17 +77,26 @@ async function save(): Promise<boolean> {
   }
   catch (error: unknown) {
     success = false;
-    capture(error, data);
+    if (submittedFrom === opening)
+      capture(error, data);
   }
   set(submitting, false);
 
   if (success) {
-    set(modelValue, undefined);
+    if (submittedFrom === opening)
+      set(modelValue, undefined);
     emit('refresh');
   }
 
   return success;
 }
+
+watch(() => isDefined(modelValue), (shown) => {
+  if (!shown) {
+    opening++;
+    clear();
+  }
+});
 </script>
 
 <template>
@@ -97,10 +113,12 @@ async function save(): Promise<boolean> {
     @cancel="modelValue = undefined"
   >
     <template
-      v-if="eventIds && eventIds.length > 0"
+      v-if="$slots.subtitle || eventIds?.length"
       #subtitle
     >
-      {{ t('accounting_settings.rule.custom_events_info', { count: eventIds.length }) }}
+      <slot name="subtitle">
+        {{ t('accounting_settings.rule.custom_events_info', { count: eventIds?.length }) }}
+      </slot>
     </template>
     <AccountingRuleForm
       v-if="modelValue"

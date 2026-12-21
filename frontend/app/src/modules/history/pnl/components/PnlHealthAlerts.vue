@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import type { HistoricalBalanceProcessingProgress } from '@/modules/history/balances/use-historical-balance-processing-store';
-import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
+import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { RuiAlert, RuiButton } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
-import { computed } from 'vue';
+import { get, set } from '@vueuse/shared';
+import { computed, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import PnlIncompleteInputsAlert from '@/modules/history/pnl/components/PnlIncompleteInputsAlert.vue';
@@ -12,45 +12,43 @@ import { ProcessingState } from '@/modules/statistics/historical-balances/use-hi
 
 const {
   filter,
-  hasRealizedEvents = true,
-  health,
-  numUnpricedEvents = 0,
   processingDetails,
   processingState,
-  unruledEventsCount = 0,
+  summary,
   updating = false,
 } = defineProps<{
   filter?: PnlSummaryFilter;
-  hasRealizedEvents?: boolean;
-  health?: PnlHealth;
-  numUnpricedEvents?: number;
   /** Why the last pass failed and how far a running one got. */
   processingDetails?: { failure?: string; progress?: HistoricalBalanceProcessingProgress };
   processingState: ProcessingState;
-  unruledEventsCount?: number;
+  summary?: PnlReportSummary;
   updating?: boolean;
 }>();
 
 const emit = defineEmits<{
   'process-now': [];
   'review-issues': [];
+  'rule-saved': [];
 }>();
 
 const { locale, t } = useI18n({ useScope: 'global' });
 const { formatCount } = useCountFormatter();
+const incompleteAlert = useTemplateRef<InstanceType<typeof PnlIncompleteInputsAlert>>('incompleteAlert');
+const unruledDialogOpen = ref<boolean>(false);
 
-const isStale = computed<boolean>(() => Boolean(health?.stale));
+const hasRealizedEvents = computed<boolean>(() => (summary?.totals.numEvents ?? 0) > 0);
+const isStale = computed<boolean>(() => Boolean(summary?.health.stale));
 const isProcessing = computed<boolean>(() => processingState === ProcessingState.RUNNING);
 
 const unprocessedFromDate = computed<string | null>(() => {
-  const ts = health?.unprocessedFromTs;
+  const ts = summary?.health.unprocessedFromTs;
   if (ts === null || ts === undefined || !Number.isFinite(ts) || ts <= 0)
     return null;
   return `${formatUtcDate(new Date(ts), get(locale))} · UTC`;
 });
 
 const staleAfterPeriod = computed<boolean>(() =>
-  get(isStale) && isStaleAfterPeriod(health?.unprocessedFromTs, filter?.toTimestamp));
+  get(isStale) && isStaleAfterPeriod(summary?.health.unprocessedFromTs, filter?.toTimestamp));
 
 const staleAlertType = computed<'info' | 'warning'>(() => (get(staleAfterPeriod) ? 'info' : 'warning'));
 
@@ -62,11 +60,11 @@ const staleTitle = computed<string>(() =>
 const staleDescription = computed<string>(() => {
   const date = get(unprocessedFromDate);
   if (get(staleAfterPeriod) && date) {
-    return hasRealizedEvents
+    return get(hasRealizedEvents)
       ? t('history.pnl.health.stale_after_period_description', { date })
       : t('history.pnl.health.stale_after_period_description_empty', { date });
   }
-  if (!hasRealizedEvents) {
+  if (!get(hasRealizedEvents)) {
     return date
       ? t('history.pnl.health.stale_description_empty_from', { date })
       : t('history.pnl.health.stale_description_empty');
@@ -77,7 +75,7 @@ const staleDescription = computed<string>(() => {
 });
 
 const runningMessage = computed<string>(() => {
-  const message = get(isStale) && !get(staleAfterPeriod) && hasRealizedEvents
+  const message = get(isStale) && !get(staleAfterPeriod) && get(hasRealizedEvents)
     ? t('history.pnl.health.process_running_partial')
     : t('history.pnl.health.process_running');
   if (!processingDetails?.progress)
@@ -139,6 +137,16 @@ function onProcessNow(): void {
     return;
   emit('process-now');
 }
+
+function reviewUnruled(): void {
+  get(incompleteAlert)?.reviewUnruled();
+}
+
+watch(() => `${filter?.fromTimestamp}:${filter?.toTimestamp}`, () => {
+  set(unruledDialogOpen, false);
+});
+
+defineExpose({ reviewUnruled });
 </script>
 
 <template>
@@ -197,12 +205,17 @@ function onProcessNow(): void {
   </RuiAlert>
 
   <PnlIncompleteInputsAlert
-    v-if="health"
+    v-if="summary || unruledDialogOpen"
+    ref="incompleteAlert"
     :filter="filter"
-    :open-data-issues="health.openDataIssues"
-    :unpriced-events-count="numUnpricedEvents"
-    :unruled-events-count="hasRealizedEvents ? unruledEventsCount : 0"
+    :open-data-issues="summary?.health.openDataIssues"
+    :processing="isProcessing"
+    :unpriced-events-count="summary?.totals.numUnpricedEvents ?? 0"
+    :unruled-event-groups="summary?.unruledEventGroups ?? []"
+    :unruled-events-count="hasRealizedEvents || (summary?.unruledEventGroups.length ?? 0) > 0 ? (summary?.unruledEventsCount ?? 0) : 0"
     :updating="updating"
+    @dialog-open="unruledDialogOpen = $event"
     @review-issues="emit('review-issues')"
+    @rule-saved="emit('rule-saved')"
   />
 </template>

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import type { RouteLocationRaw } from 'vue-router';
-import type { PnlHealth, PnlSummaryFilter } from '@/modules/history/pnl/types';
+import type { PnlHealth, PnlSummaryFilter, PnlUnruledEventGroup } from '@/modules/history/pnl/types';
 import { RuiAlert, RuiIcon } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
-import { computed, ref, useId } from 'vue';
+import { computed, ref, useId, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { isKnownIssueKind, IssueKind } from '@/modules/history/data-issues/constants';
@@ -12,6 +12,7 @@ import { dataIssuesRoute } from '@/modules/history/data-issues/transforms';
 import { useDataIssuesFormat } from '@/modules/history/data-issues/use-data-issues-format';
 import { buildCostBasisEventsRoute } from '@/modules/history/pnl/components/pnl-breakdown-helpers';
 import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
+import PnlUnruledEvents from '@/modules/history/pnl/components/PnlUnruledEvents.vue';
 
 /**
  * Lists what is missing from the report, one row per problem with its effect on the totals and
@@ -24,20 +25,26 @@ import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
  */
 const {
   filter,
-  openDataIssues,
+  openDataIssues = { byKind: {}, total: 0 },
+  processing = false,
   unpricedEventsCount = 0,
+  unruledEventGroups = [],
   unruledEventsCount = 0,
   updating = false,
 } = defineProps<{
   filter?: PnlSummaryFilter;
-  openDataIssues: PnlHealth['openDataIssues'];
+  openDataIssues?: PnlHealth['openDataIssues'];
+  processing?: boolean;
   unpricedEventsCount?: number;
+  unruledEventGroups?: PnlUnruledEventGroup[];
   unruledEventsCount?: number;
   updating?: boolean;
 }>();
 
 const emit = defineEmits<{
+  'dialog-open': [open: boolean];
   'review-issues': [];
+  'rule-saved': [];
 }>();
 
 interface InputRow {
@@ -55,6 +62,8 @@ const { kindLabel } = useDataIssuesFormat();
 
 const detailsId = useId();
 const expanded = ref<boolean>(false);
+const unruledRef = useTemplateRef<InstanceType<typeof PnlUnruledEvents>>('unruledRef');
+const unruledDialogOpen = ref<boolean>(false);
 
 const pnlScopeQuery = computed<Record<string, string>>(() => {
   const { fromTimestamp, toTimestamp } = filter ?? {};
@@ -95,6 +104,8 @@ const otherIssuesRoute = computed<RouteLocationRaw>(() => {
 const missingPriceRoute = computed<RouteLocationRaw>(() =>
   dataIssuesRoute({ [DataIssuesFilterKeys.KIND]: IssueKind.MISSING_PRICE, ...get(pnlScopeQuery) }));
 
+const showInlineUnruled = computed<boolean>(() => unruledEventGroups.length > 0 || get(unruledDialogOpen));
+
 const rows = computed<InputRow[]>(() => {
   const items: InputRow[] = [];
 
@@ -131,7 +142,7 @@ const rows = computed<InputRow[]>(() => {
     });
   }
 
-  if (unruledEventsCount > 0) {
+  if (!get(showInlineUnruled) && unruledEventsCount > 0) {
     items.push({
       count: unruledEventsCount,
       id: 'unruled',
@@ -148,7 +159,7 @@ const rows = computed<InputRow[]>(() => {
       id: 'data-issues',
       linkLabel: t('history.pnl.health.inspect_data_issues'),
       reviewIssues: true,
-      text: items.length > 0
+      text: items.length > 0 || get(showInlineUnruled)
         ? t('history.pnl.health.other_data_issues', get(otherIssuesCount))
         : t('history.pnl.health.open_data_issues', get(otherIssuesCount)),
       to: get(otherIssuesRoute),
@@ -161,11 +172,26 @@ const rows = computed<InputRow[]>(() => {
 function toggle(): void {
   set(expanded, !get(expanded));
 }
+
+function onDialogOpen(open: boolean): void {
+  set(unruledDialogOpen, open);
+  emit('dialog-open', open);
+}
+
+function reviewUnruled(): void {
+  get(unruledRef)?.review();
+}
+
+watch(() => `${filter?.fromTimestamp}:${filter?.toTimestamp}`, () => {
+  set(unruledDialogOpen, false);
+});
+
+defineExpose({ reviewUnruled });
 </script>
 
 <template>
   <RuiAlert
-    v-if="rows.length > 0"
+    v-if="rows.length > 0 || showInlineUnruled"
     type="warning"
     class="transition-opacity"
     :class="{ 'opacity-60 pointer-events-none select-none': updating }"
@@ -222,6 +248,16 @@ function toggle(): void {
             {{ otherIssuesBreakdown }}
           </p>
         </li>
+        <PnlUnruledEvents
+          v-if="showInlineUnruled"
+          :key="`${filter?.fromTimestamp}:${filter?.toTimestamp}`"
+          ref="unruledRef"
+          :groups="unruledEventGroups"
+          :total-count="unruledEventsCount"
+          :disabled="updating || processing"
+          @dialog-open="onDialogOpen($event)"
+          @saved="emit('rule-saved')"
+        />
       </ul>
     </div>
   </RuiAlert>

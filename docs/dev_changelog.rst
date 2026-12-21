@@ -187,7 +187,7 @@ Realized PnL and Historical Balances
 These endpoints are only available when the experimental accounting update is enabled.
 
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl`` returns the realized PnL of the events matching a filter.
-* **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report.
+* **New Endpoint**: ``POST /api/(version)/history/events/pnl/summary`` returns the totals, breakdowns, settings, rules and readiness shown in the PnL report. The ``unruled_event_groups`` list groups the events behind ``unruled_events_count`` by type, subtype and counterparty (up to 100 largest groups with up to 20 newest events each) and includes ``default_rule_count`` for the full type and subtype across counterparties before truncation.
 * **New Endpoint**: ``POST /api/(version)/history/events/pnl/export`` exports the PnL report.
 * **New Endpoint**: ``POST /api/(version)/history/events/cost_basis`` returns the cost basis saved for the given events.
 * **New Endpoint**: ``POST /api/(version)/balances/historical/assets`` lists every asset an account ever had a positive balance in.

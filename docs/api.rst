@@ -14981,6 +14981,7 @@ PnL report summary of history events
               }],
               "rules_attribution_complete": true,
               "unruled_events_count": 0,
+              "unruled_event_groups": [],
               "health": {
                   "stale": false,
                   "unprocessed_from_ts": null,
@@ -15004,8 +15005,9 @@ PnL report summary of history events
    :resjson object breakdowns: The totals split ``by_category``, ``by_asset``, ``by_location`` and ``by_month``. ``key`` is one of ``"disposal"``, ``"staking_reward"``, ``"income"`` and ``"fee"``, an asset identifier, a location, or a UTC month such as ``"2023-05"``. ``realized_pnl`` is the taxable PnL. Assets and locations are ordered by the size of their total PnL, whether profit or loss, and months by date.
    :resjson object settings: The current value of each setting that the cost basis depends on. ``taxfree_after_period`` is in seconds, or null if disabled.
    :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
-   :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules`` and ``unruled_events_count`` only cover the events before it.
+   :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules``, ``unruled_event_groups`` and ``unruled_events_count`` only cover the events before it.
    :resjson int unruled_events_count: The number of matching events that affect lots and have no accounting rule.
+   :resjson list unruled_event_groups: Up to 100 largest ``(event_type, event_subtype, counterparty)`` groups behind ``unruled_events_count``, largest first. Each group has ``event_type``, ``event_subtype``, nullable ``counterparty``, exact ``count``, ``default_rule_count`` (the total for the type and subtype across all unmatched counterparties before truncation), and up to 20 newest ``events`` with ``event_identifier``, ``timestamp`` in milliseconds, ``location``, original ``asset``, and ``amount`` as a decimal string. These events affect lots without realizing PnL. A rule for a type and subtype without a counterparty also applies to other counterparties without more specific rules, including events outside the report.
    :resjson object health: ``stale`` is true if any of the cost basis is waiting to be processed, even if that is outside the requested period. ``unprocessed_from_ts`` is the timestamp in milliseconds from which it has to be processed, or null if it is up to date. ``open_data_issues`` counts the open data issues that affect the report, in total and by kind.
    :resjson object export_counts: The number of rows, without the header, that each file of the export endpoint would have for the same filter.
 
