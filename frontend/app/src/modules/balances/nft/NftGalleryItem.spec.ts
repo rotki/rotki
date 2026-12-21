@@ -5,10 +5,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
 import NftGalleryItem from '@/modules/balances/nft/NftGalleryItem.vue';
 
-const { updateFrontendSetting, whitelisted } = await vi.hoisted(async () => {
+const { write, whitelisted } = await vi.hoisted(async () => {
   const { ref } = await import('vue');
   return {
-    updateFrontendSetting: vi.fn<(payload: object) => Promise<{ success: boolean }>>(async () => Promise.resolve({ success: true })),
+    write: vi.fn<(key: string, value: string[]) => Promise<{ success: boolean }>>(async () => Promise.resolve({ success: true })),
     whitelisted: ref<string[]>([]),
   };
 });
@@ -28,8 +28,8 @@ vi.mock('@/modules/settings/use-setting', () => ({
   useSetting: (): object => whitelisted,
 }));
 
-vi.mock('@/modules/settings/use-settings-operations', () => ({
-  useSettingsOperations: (): object => ({ updateFrontendSetting }),
+vi.mock('@/modules/settings/settings-writer', () => ({
+  useSettingsWriter: (): object => ({ write }),
 }));
 
 /** Opens through its activator and renders its content only while open, as the real menu does. */
@@ -83,7 +83,7 @@ describe('modules/balances/nft/NftGalleryItem', () => {
     await wrapper.find('[data-testid=nft-allow-domain]').trigger('click');
 
     expect(wrapper.find('[data-testid=inline-confirm]').text()).toContain('general_settings.nft_setting.update_whitelist_confirmation.message');
-    expect(updateFrontendSetting).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
   });
 
   it('should allow the media domain once the question is accepted', async () => {
@@ -92,7 +92,7 @@ describe('modules/balances/nft/NftGalleryItem', () => {
     await wrapper.find('[data-testid=nft-allow-domain]').trigger('click');
     await wrapper.find('[data-testid=inline-confirm-accept]').trigger('click');
 
-    expect(updateFrontendSetting).toHaveBeenCalledExactlyOnceWith({ whitelistedDomainsForNftImages: ['example.com'] });
+    expect(write).toHaveBeenCalledExactlyOnceWith('nftMediaWhitelist', ['example.com']);
   });
 
   it('should leave the whitelist alone when the question is cancelled', async () => {
@@ -101,7 +101,7 @@ describe('modules/balances/nft/NftGalleryItem', () => {
     await wrapper.find('[data-testid=nft-allow-domain]').trigger('click');
     await wrapper.find('[data-testid=inline-confirm-cancel]').trigger('click');
 
-    expect(updateFrontendSetting).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
     expect(wrapper.find('[data-testid=inline-confirm]').exists()).toBe(false);
   });
 });

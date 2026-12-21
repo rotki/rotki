@@ -278,7 +278,6 @@ export const FrontendSettings = z.object({
     .record(z.string(), z.array(RecentFilterValue))
     .default({})
     .catch({}),
-  renderAllNftImages: z.boolean().default(true),
   savedFilters: z
     .partialRecord(SavedFilterLocationEnum, LegacySavedFilters)
     .default({})
@@ -312,7 +311,6 @@ export const FrontendSettings = z.object({
     VersionUpdateCheckFrequency.default(Defaults.DEFAULT_VERSION_UPDATE_CHECK_FREQUENCY),
   ),
   visibleTimeframes: z.array(TimeFrameSetting).default(Defaults.DEFAULT_VISIBLE_TIMEFRAMES),
-  whitelistedDomainsForNftImages: z.array(z.string()).default([]),
 });
 
 export type FrontendSettings = z.infer<typeof FrontendSettings>;

@@ -1,6 +1,7 @@
 import type { Currency } from '@/modules/assets/amount-display/currencies';
 import { Defaults } from '@/modules/core/common/defaults';
 import { McpPrivacyMode } from '@/modules/settings/types/mcp';
+import { NftMediaPolicy } from '@/modules/settings/types/nft-media';
 import {
   type AccountingSettings,
   CostBasisMethod,
@@ -43,6 +44,8 @@ export function defaultGeneralSettings(mainCurrency: Currency): GeneralSettings 
     ksmRpcEndpoint: Defaults.KSM_RPC_ENDPOINT,
     mainCurrency,
     mcpPrivacyMode: McpPrivacyMode.BALANCED,
+    nftMediaPolicy: NftMediaPolicy.WHITELISTED,
+    nftMediaWhitelist: [],
     nonSyncingExchanges: [],
     oraclePenaltyDuration: Defaults.DEFAULT_ORACLE_PENALTY_DURATION,
     oraclePenaltyThresholdCount: Defaults.DEFAULT_ORACLE_PENALTY_THRESHOLD_COUNT,

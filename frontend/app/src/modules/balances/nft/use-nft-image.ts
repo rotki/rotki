@@ -1,17 +1,19 @@
 import { get, set } from '@vueuse/shared';
 import { ofetch } from 'ofetch';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, shallowRef, toValue, watch } from 'vue';
-import { useNfts } from '@/modules/assets/use-asset-nft';
+import { useNftMediaSource } from '@/modules/balances/nft/use-nft-media';
 import { getPublicPlaceholderImagePath } from '@/modules/core/common/file/file';
 
 interface UseNftImageReturnType {
   shouldRender: ComputedRef<boolean>;
   isVideo: Readonly<Ref<boolean>>;
   renderedMedia: ComputedRef<string>;
+  /** Moves on to the next address of the media, such as another IPFS gateway. */
+  onMediaError: () => void;
 }
 
 export function useNftImage(mediaUrl: MaybeRefOrGetter<string | null>): UseNftImageReturnType {
-  const { shouldRenderImage } = useNfts();
+  const { onMediaError, source } = useNftMediaSource(mediaUrl);
 
   const isMediaVideo = async (url: string): Promise<boolean> => {
     try {
@@ -26,43 +28,36 @@ export function useNftImage(mediaUrl: MaybeRefOrGetter<string | null>): UseNftIm
 
   const placeholder = getPublicPlaceholderImagePath('image.svg');
 
-  const shouldRender = computed<boolean>(() => {
-    const media = toValue(mediaUrl);
-
-    if (!media)
-      return true;
-
-    return shouldRenderImage(media);
-  });
+  const shouldRender = computed<boolean>(() => !toValue(mediaUrl) || !!get(source));
 
   const checkingType = shallowRef<boolean>(false);
 
   const isVideo = shallowRef<boolean>(false);
 
-  watch([(): string | null => toValue(mediaUrl), shouldRender], async ([media, shouldRender], [prevMedia, prevShouldRender]) => {
-    if (media === prevMedia && shouldRender === prevShouldRender)
-      return;
-
-    if (!media || !shouldRender) {
+  watch(source, async (media) => {
+    if (!media) {
       set(isVideo, false);
+      set(checkingType, false);
       return;
     }
 
     set(checkingType, true);
-    set(isVideo, await isMediaVideo(media));
+    const video = await isMediaVideo(media);
+    if (media !== get(source))
+      return;
+
+    set(isVideo, video);
     set(checkingType, false);
   });
 
-  const renderedMedia = computed(() => {
-    const media = toValue(mediaUrl);
-    if (get(checkingType) || !media || !get(shouldRender))
-      return placeholder;
-
-    return media;
+  const renderedMedia = computed<string>(() => {
+    const media = get(source);
+    return get(checkingType) || !media ? placeholder : media;
   });
 
   return {
     isVideo: readonly(isVideo),
+    onMediaError,
     renderedMedia,
     shouldRender,
   };

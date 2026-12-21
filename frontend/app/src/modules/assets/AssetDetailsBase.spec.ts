@@ -261,14 +261,21 @@ describe('assetDetailsBase', () => {
     });
 
     it('should draw the image url when the asset has one', () => {
-      const wrapper = createWrapper({ asset: { ...ASSET, imageUrl: 'https://example.com/dai.png' } });
+      const wrapper = createWrapper({ asset: { ...ASSET, imageUrl: 'data:image/png;base64,AAAA' } });
 
-      expect(wrapper.find('[data-testid="app-image"]').attributes('src')).toBe('https://example.com/dai.png');
+      expect(wrapper.find('[data-testid="app-image"]').attributes('src')).toBe('data:image/png;base64,AAAA');
       expect(icon(wrapper).exists()).toBe(false);
     });
 
+    it('should draw the icon while the server of the image is not allowed', () => {
+      const wrapper = createWrapper({ asset: { ...ASSET, imageUrl: 'https://example.com/nft.png' } });
+
+      expect(wrapper.find('[data-testid="app-image"]').exists()).toBe(false);
+      expect(icon(wrapper).exists()).toBe(true);
+    });
+
     it('should size the image url with the same display size', () => {
-      const wrapper = createWrapper({ asset: { ...ASSET, imageUrl: 'https://example.com/dai.png' }, display: { size: '48px' } });
+      const wrapper = createWrapper({ asset: { ...ASSET, imageUrl: 'data:image/png;base64,AAAA' }, display: { size: '48px' } });
 
       expect(appImage(wrapper).props('size')).toBe('48px');
     });

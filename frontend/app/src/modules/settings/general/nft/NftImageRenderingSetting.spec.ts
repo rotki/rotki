@@ -1,3 +1,4 @@
+import type { NftMediaPolicy } from '@/modules/settings/types/nft-media';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,7 +7,7 @@ import NftImageRenderingSetting from '@/modules/settings/general/nft/NftImageRen
 import { createRuiPlugin } from '@/plugins/rui';
 
 const {
-  renderAllModel,
+  policyModel,
   renderWriteError,
   renderWriteSuccess,
   whitelistModel,
@@ -16,7 +17,7 @@ const {
   const { ref } = await import('vue');
 
   return {
-    renderAllModel: ref<boolean>(false),
+    policyModel: ref<NftMediaPolicy>('whitelisted'),
     renderWriteError: ref<string>(''),
     renderWriteSuccess: ref<boolean>(false),
     whitelistModel: ref<string[]>([]),
@@ -27,8 +28,8 @@ const {
 
 vi.mock('@/modules/settings/use-setting-model', () => ({
   useSettingModel: (key: string): Record<string, unknown> =>
-    key === 'renderAllNftImages'
-      ? { error: renderWriteError, model: renderAllModel, success: renderWriteSuccess }
+    key === 'nftMediaPolicy'
+      ? { error: renderWriteError, model: policyModel, success: renderWriteSuccess }
       : { error: whitelistWriteError, model: whitelistModel, success: whitelistWriteSuccess },
 }));
 
@@ -53,7 +54,7 @@ async function chooseMode(wrapper: VueWrapper<any>, mode: 'all' | 'whitelisted')
 describe('nftImageRenderingSetting', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    set(renderAllModel, false);
+    set(policyModel, 'whitelisted');
     set(renderWriteError, '');
     set(renderWriteSuccess, false);
     set(whitelistModel, []);
@@ -63,7 +64,7 @@ describe('nftImageRenderingSetting', () => {
 
   describe('the rendering mode', () => {
     it('should open on the persisted setting', () => {
-      set(renderAllModel, true);
+      set(policyModel, 'all');
 
       expect(radio(createWrapper()).props('modelValue')).toBe('all');
     });
@@ -71,19 +72,19 @@ describe('nftImageRenderingSetting', () => {
     it('should follow the setting changing elsewhere', async () => {
       const wrapper = createWrapper();
 
-      set(renderAllModel, true);
+      set(policyModel, 'all');
       await nextTick();
 
       expect(radio(wrapper).props('modelValue')).toBe('all');
     });
 
     it('should restrict to the whitelist without asking', async () => {
-      set(renderAllModel, true);
+      set(policyModel, 'all');
       const wrapper = createWrapper();
 
       await chooseMode(wrapper, 'whitelisted');
 
-      expect(get(renderAllModel)).toBe(false);
+      expect(get(policyModel)).toBe('whitelisted');
       expect(wrapper.find('[data-testid=nft-allow-all-confirmation]').exists()).toBe(false);
     });
   });
@@ -98,7 +99,7 @@ describe('nftImageRenderingSetting', () => {
 
       await chooseMode(wrapper, 'all');
 
-      expect(get(renderAllModel)).toBe(false);
+      expect(get(policyModel)).toBe('whitelisted');
       expect(wrapper.find('[data-testid=nft-allow-all-confirmation]').exists()).toBe(true);
     });
 
@@ -108,7 +109,7 @@ describe('nftImageRenderingSetting', () => {
 
       await wrapper.find('[data-testid=nft-allow-all-confirm]').trigger('click');
 
-      expect(get(renderAllModel)).toBe(true);
+      expect(get(policyModel)).toBe('all');
       expect(wrapper.find('[data-testid=nft-allow-all-confirmation]').exists()).toBe(false);
     });
 
@@ -120,7 +121,7 @@ describe('nftImageRenderingSetting', () => {
       await wrapper.find('[data-testid=nft-allow-all-cancel]').trigger('click');
 
       expect(radio(wrapper).props('modelValue')).toBe('whitelisted');
-      expect(get(renderAllModel)).toBe(false);
+      expect(get(policyModel)).toBe('whitelisted');
     });
   });
 
@@ -201,7 +202,7 @@ describe('nftImageRenderingSetting', () => {
     /** The whitelist has no effect while every domain is allowed, so it is not shown. */
     it('should be hidden while every domain is allowed', async () => {
       set(whitelistModel, ['keep.com']);
-      set(renderAllModel, true);
+      set(policyModel, 'all');
       const wrapper = createWrapper();
       await nextTick();
 

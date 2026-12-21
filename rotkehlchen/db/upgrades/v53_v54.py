@@ -316,6 +316,7 @@ _V53_CONNECTOR_CACHE_TAILS: Final = {
 }
 _V53_CONNECTION_RANGE_KINDS: Final = ('history_events', 'history_events_futures', 'margins', 'lending_history')  # noqa: E501
 _V53_BANK_CONNECTORS: Final = ('qonto', 'fints')
+_NFT_MEDIA_DOMAIN_RE: Final = re.compile(r'(?=.{1,253}\Z)[a-z0-9_-]{1,63}(\.[a-z0-9_-]{1,63})+')
 
 
 def _key_suppressed_binance_accounts_by_connection(
@@ -1283,6 +1284,47 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
         )
         write_cursor.execute(
             'CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_sync_id ON calendar(sync_id)',
+        )
+
+    @progress_step(description='Move the NFT image setting to the backend.')
+    def _move_nft_image_settings(write_cursor: DBCursor) -> None:
+        """The setting now also decides from which servers rotki loads NFT metadata.
+
+        Showing all images was the default and was stored like an explicit choice, or not at all,
+        so everyone who did not turn it off keeps it. Only new users start with the whitelist.
+        """
+        render_all, domains = True, []
+        if (row := write_cursor.execute(
+            "SELECT value FROM settings WHERE name='frontend_settings'",
+        ).fetchone()) is not None:
+            try:
+                frontend_settings = json.loads(row[0])
+            except (TypeError, json.JSONDecodeError):  # already logged by the connections step
+                frontend_settings = None
+
+            if isinstance(frontend_settings, dict):
+                render_all = frontend_settings.pop('render_all_nft_images', True) is not False
+                stored = frontend_settings.pop('whitelisted_domains_for_nft_images', None)
+                for entry in stored if isinstance(stored, list) else []:
+                    try:
+                        domain = str(entry).strip().lower().encode('idna').decode()
+                    except UnicodeError:
+                        domain = ''
+                    # An entry that is not a domain never matched any image
+                    if _NFT_MEDIA_DOMAIN_RE.fullmatch(domain) is not None and domain not in domains:  # noqa: E501
+                        domains.append(domain)
+
+                write_cursor.execute(
+                    "UPDATE settings SET value=? WHERE name='frontend_settings'",
+                    (json.dumps(frontend_settings),),
+                )
+
+        write_cursor.executemany(
+            'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
+            [
+                ('nft_media_policy', 'all' if render_all else 'whitelisted'),
+                ('nft_media_whitelist', json.dumps(domains)),
+            ],
         )
 
     perform_userdb_upgrade_steps(db=db, progress_handler=progress_handler, should_vacuum=True)

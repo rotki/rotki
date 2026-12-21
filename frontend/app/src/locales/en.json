@@ -4707,20 +4707,20 @@
       "add": "Add",
       "allow_all_confirmation": {
         "cancel": "Keep the whitelist",
-        "confirm": "Allow all images",
-        "message": "Every NFT image will load from whichever server hosts it, and that server can see your IP address."
+        "confirm": "Allow all domains",
+        "message": "The images and details of your NFTs will load from whichever server hosts them, and that server can see your IP address."
       },
       "label": {
         "include_nfts": "Include NFTs in graphs and total net worth",
         "include_nfts_hint": "By default graphs and dashboard include the value of all the NFTs",
         "include_nfts_subtitle": "Graphs and total net worths",
         "render_setting": {
-          "allow_all": "Allow all images",
-          "only_allow_whitelisted": "Only allow images from whitelisted domains"
+          "allow_all": "Allow all domains",
+          "only_allow_whitelisted": "Only allow whitelisted domains"
         },
         "whitelist_domains": "Domains",
         "whitelist_domains_placeholder": "rarible.com, opensea.com",
-        "whitelist_empty": "No domains yet, so NFT images stay hidden until you add one.",
+        "whitelist_empty": "No domains yet, so only images and details stored on chain, on IPFS or on Arweave load.",
         "whitelisted_domains": "Whitelisted domains",
         "whitelisted_domains_hint": "Separate several domains with commas"
       },
@@ -4729,13 +4729,13 @@
         "success": "Allowed domains for image rendering of NFTs saved successfully"
       },
       "subtitle": {
-        "nft_images_rendering_setting": "NFT images rendering setting",
-        "nft_images_rendering_setting_hint": "Loading NFT images from a malicious server can leak private information about you. Read more {link}."
+        "nft_images_rendering_setting": "NFT images and details",
+        "nft_images_rendering_setting_hint": "The images and details of an NFT load from the server that its creator chose, which can see your IP address. Those stored on chain, on IPFS or on Arweave always load, and the IPFS or Arweave gateway can see your IP address. Nothing loads for spam or ignored NFTs. Read more {link}."
       },
       "title": "NFTs",
       "update_whitelist_confirmation": {
         "confirm": "Allow",
-        "message": "Are you sure you want to allow images for NFT from these domains? | Are you sure you want to allow images for NFT from domain: {domain} ?",
+        "message": "Allow images and details of NFTs from these domains? | Allow images and details of NFTs from {domain}?",
         "title": "Update whitelisted domains"
       }
     },

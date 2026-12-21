@@ -160,14 +160,6 @@ export const frontendRegistry = {
     anchor: SettingsHighlightIds.REFRESH_BALANCE,
     search: { category: SettingsCategoryIds.REFRESH, titleKey: msg.$t('frontend_settings.refresh_balance.title') },
   }),
-  renderAllNftImages: frontend('renderAllNftImages', {
-    anchor: SettingsHighlightIds.NFT_IMAGE_RENDERING,
-    search: {
-      category: SettingsCategoryIds.NFT,
-      keywords: [msg.$t('general_settings.nft_setting.subtitle.nft_images_rendering_setting_hint')],
-      titleKey: msg.$t('general_settings.nft_setting.subtitle.nft_images_rendering_setting'),
-    },
-  }),
   recentFilterValues: frontend('recentFilterValues', { userFacing: false }),
   savedFilters: frontend('savedFilters', { userFacing: false }),
   savedViews: frontend('savedViews', { userFacing: false }),
@@ -214,5 +206,4 @@ export const frontendRegistry = {
     search: { category: SettingsCategoryIds.GENERAL, titleKey: msg.$t('general_settings.version_update_check.title') },
   }),
   visibleTimeframes: frontend('visibleTimeframes', { anchor: SettingsHighlightIds.TIMEFRAME }),
-  whitelistedDomainsForNftImages: frontend('whitelistedDomainsForNftImages', { anchor: SettingsHighlightIds.NFT_IMAGE_RENDERING }),
 } satisfies Record<string, RegistryEntry>;

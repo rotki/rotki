@@ -18,7 +18,7 @@ const { item } = defineProps<{
 
 const imageUrlSource = computed<string | null>(() => item.imageUrl);
 
-const { isVideo, renderedMedia, shouldRender } = useNftImage(imageUrlSource);
+const { isVideo, onMediaError, renderedMedia, shouldRender } = useNftImage(imageUrlSource);
 const { allowDomain, domain, question } = useNftDomainWhitelist(imageUrlSource);
 
 const name = computed(() => (item.name ? item.name : item.collection?.name));
@@ -60,6 +60,7 @@ const mediaStyle = computed<StyleValue>(() => {
               :src="renderedMedia"
               :style="mediaStyle"
               class="w-full max-w-full h-auto object-contain aspect-square"
+              @error="onMediaError()"
             />
             <AppImage
               v-else
@@ -68,6 +69,7 @@ const mediaStyle = computed<StyleValue>(() => {
               :style="mediaStyle"
               width="100%"
               class="object-contain aspect-square"
+              @error="onMediaError()"
             />
           </ExternalLink>
         </template>

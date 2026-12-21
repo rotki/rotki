@@ -5,8 +5,8 @@ import { computed, type ComputedRef, type MaybeRefOrGetter, toValue } from 'vue'
 import { useI18n } from 'vue-i18n';
 import { uniqueStrings } from '@/modules/core/common/data/data';
 import { getDomain } from '@/modules/core/common/helpers/url';
+import { useSettingsWriter } from '@/modules/settings/settings-writer';
 import { useSetting } from '@/modules/settings/use-setting';
-import { useSettingsOperations } from '@/modules/settings/use-settings-operations';
 
 interface UseNftDomainWhitelistReturn {
   /** The registrable domain the NFT media is served from; empty when there is no media URL. */
@@ -24,8 +24,8 @@ interface UseNftDomainWhitelistReturn {
  */
 export function useNftDomainWhitelist(mediaUrl: MaybeRefOrGetter<string | null>): UseNftDomainWhitelistReturn {
   const { t } = useI18n({ useScope: 'global' });
-  const whitelistedDomainsForNftImages = useSetting('whitelistedDomainsForNftImages');
-  const { updateFrontendSetting } = useSettingsOperations();
+  const mediaWhitelist = useSetting('nftMediaWhitelist');
+  const { write } = useSettingsWriter();
 
   const domain = computed<string>(() => getDomain(toValue(mediaUrl) ?? ''));
 
@@ -40,8 +40,8 @@ export function useNftDomainWhitelist(mediaUrl: MaybeRefOrGetter<string | null>)
     if (!domainVal)
       return;
 
-    const whitelisted = [...get(whitelistedDomainsForNftImages), domainVal].filter(uniqueStrings);
-    startPromise(updateFrontendSetting({ whitelistedDomainsForNftImages: whitelisted }));
+    const whitelisted = [...get(mediaWhitelist), domainVal].filter(uniqueStrings);
+    startPromise(write('nftMediaWhitelist', whitelisted));
   }
 
   return {
