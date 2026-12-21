@@ -3,6 +3,7 @@ import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { get, set } from '@vueuse/shared';
 import { defineStore } from 'pinia';
 import { shallowRef } from 'vue';
+import { costBasisDivergenceTimestamp } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
 
 /**
  * Divergence searches started from a data issue, keyed by {@link dataIssueDivergenceKey}.
@@ -47,7 +48,15 @@ export const useDataIssueDivergenceStore = defineStore('history/data-issue-diver
   return { errors, results, running, setError, setResult, setRunning };
 });
 
-/** A search is bounded by the issue's end time, so a moved end time is a different search. */
-export function dataIssueDivergenceKey(issue: Pick<DataIssue, 'id' | 'tsEnd'>): string {
-  return `${issue.id}:${issue.tsEnd}`;
+/**
+ * Keys divergence searches by the effective bucket and upper-bound second so cascading cost-basis
+ * issues and their upstream negative-balance issue reuse one archive search result.
+ */
+export function dataIssueDivergenceKey(
+  issue: Pick<DataIssue, 'asset' | 'id' | 'kind' | 'location' | 'locationLabel' | 'missingCostBasisContext' | 'tsEnd'>,
+): string {
+  const effectiveTs = costBasisDivergenceTimestamp(issue);
+  if (issue.locationLabel && issue.asset)
+    return JSON.stringify([issue.location, issue.locationLabel, issue.asset, Math.floor(effectiveTs / 1000)]);
+  return `${issue.id}:${effectiveTs}`;
 }

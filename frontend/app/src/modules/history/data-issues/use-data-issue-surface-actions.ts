@@ -6,7 +6,7 @@ import type { GroupEventData, StandaloneEventData } from '@/modules/history/mana
 import type { NamedFailure } from '@/modules/shell/components/named-failure';
 import { startPromise } from '@shared/utils';
 import { get, set } from '@vueuse/shared';
-import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, toValue, watch } from 'vue';
+import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, shallowRef, toValue, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
 import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-issues-api';
@@ -37,8 +37,13 @@ export interface UseDataIssueSurfaceActionsReturn {
   onResolveRequest: () => void;
   onRetry: (id: number) => Promise<void>;
   openDetail: (issue: DataIssue) => void;
+  /** Opens another issue (such as an upstream negative balance or first shortfall) in the drawer. */
+  openRelatedIssue: (issueId: number) => Promise<void>;
+  /** The downstream issue the user navigated from inside the drawer, if any. */
+  previousIssue: ComputedRef<DataIssue | undefined>;
   remediationModalOpen: ComputedRef<boolean>;
   resolveFailure: Readonly<Ref<DataIssueError | undefined>>;
+  returnToPreviousIssue: () => void;
   runRemediation: (request: RemediationRequest) => Promise<void>;
   /** Which inline remediation action last succeeded on the open selected issue. */
   succeededRemediationAction: ComputedRef<InlineRemediationAction | undefined>;
@@ -73,9 +78,50 @@ export function useDataIssueSurfaceActions(
     selectedIssueFailure,
   } = useDataIssueDetailActions(reload, issues);
 
+  const previousIssue = shallowRef<DataIssue>();
+  const openingRelated = shallowRef<boolean>(false);
+
   function closeDetail(): void {
     set(modelDrawerOpen, false);
     set(modelSelectedIssue, undefined);
+    set(previousIssue, undefined);
+  }
+
+  function openDetailFresh(issue: DataIssue): void {
+    set(previousIssue, undefined);
+    openDetail(issue);
+  }
+
+  async function openRelatedIssue(issueId: number): Promise<void> {
+    const current = get(modelDrawerOpen) ? get(modelSelectedIssue) : undefined;
+    if (current?.id === issueId)
+      return;
+
+    const existing = toValue(issues).find(item => item.id === issueId);
+    if (existing) {
+      set(previousIssue, current);
+      openDetail(existing);
+      return;
+    }
+
+    set(openingRelated, true);
+    const result = await getIssue(issueId);
+    set(openingRelated, false);
+    if (!result.ok) {
+      if (!isRequestCancellation(result.error.cause))
+        failureSlot.report(current?.id ?? issueId, t('data_issues.detail.refresh_error'), result.error);
+      return;
+    }
+    set(previousIssue, current);
+    openDetail(result.value);
+  }
+
+  function returnToPreviousIssue(): void {
+    const target = get(previousIssue);
+    if (!target)
+      return;
+    set(previousIssue, undefined);
+    openDetail(target);
   }
 
   /**
@@ -146,7 +192,7 @@ export function useDataIssueSurfaceActions(
       : undefined;
   });
 
-  const detailBusy = computed<boolean>(() => get(modelActionBusy) || get(remediationBusy));
+  const detailBusy = computed<boolean>(() => get(modelActionBusy) || get(remediationBusy) || get(openingRelated));
 
   /**
    * Reads the open issue on its own when a reloaded list no longer carries it.
@@ -173,6 +219,8 @@ export function useDataIssueSurfaceActions(
         failureSlot.clear();
         clearSucceeded();
       }
+      if (wasOpen && !open)
+        set(previousIssue, undefined);
     },
   );
 
@@ -194,9 +242,12 @@ export function useDataIssueSurfaceActions(
     onResolveConfirm,
     onResolveRequest,
     onRetry,
-    openDetail,
+    openDetail: openDetailFresh,
+    openRelatedIssue,
+    previousIssue: computed<DataIssue | undefined>(() => get(previousIssue)),
     remediationModalOpen,
     resolveFailure,
+    returnToPreviousIssue,
     runRemediation,
     succeededRemediationAction,
   };

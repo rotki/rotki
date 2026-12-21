@@ -18,7 +18,7 @@ import DataIssueDetailContent from '@/modules/history/data-issues/components/Dat
  */
 const open = defineModel<boolean>({ required: true });
 
-const { activeAction, busy = false, failure, issue, modalOpen = false, spamAssessment, succeededAction } = defineProps<{
+const { activeAction, busy = false, failure, issue, modalOpen = false, reviewContext, spamAssessment, succeededAction } = defineProps<{
   activeAction?: InlineRemediationAction;
   /** The inline action that last succeeded on this issue, said beside its buttons. */
   succeededAction?: InlineRemediationAction;
@@ -28,16 +28,20 @@ const { activeAction, busy = false, failure, issue, modalOpen = false, spamAsses
   modalOpen?: boolean;
   /** The last failed dismiss or retry on this issue, named in its detail. */
   failure?: NamedFailure;
+  /** Related-issue return target and PnL period start carried by the enclosing review surface. */
+  reviewContext?: { previousIssue?: DataIssue; reportFromTimestamp?: number };
   /** Local spam model estimate for the issue's ERC-20 asset. */
   spamAssessment?: SpamAssessment;
 }>();
 
 const emit = defineEmits<{
-  dismiss: [id: number];
-  remediate: [request: RemediationRequest];
-  reopen: [id: number];
-  retry: [id: number];
-  resolve: [id: number];
+  'dismiss': [id: number];
+  'open-issue': [issueId: number];
+  'remediate': [request: RemediationRequest];
+  'reopen': [id: number];
+  'retry': [id: number];
+  'resolve': [id: number];
+  'return-previous': [];
 }>();
 const review = ref<RemediationTimelineItem>();
 </script>
@@ -60,13 +64,16 @@ const review = ref<RemediationTimelineItem>();
       :succeeded-action="succeededAction"
       :busy="busy"
       :failure="failure"
+      :review-context="reviewContext"
       :spam-assessment="spamAssessment"
       @close="open = false"
       @dismiss="emit('dismiss', $event)"
+      @open-issue="emit('open-issue', $event)"
       @remediate="emit('remediate', $event)"
       @reopen="emit('reopen', $event)"
       @retry="emit('retry', $event)"
       @resolve="emit('resolve', $event)"
+      @return-previous="emit('return-previous')"
       @review="review = $event"
     />
   </RuiNavigationDrawer>

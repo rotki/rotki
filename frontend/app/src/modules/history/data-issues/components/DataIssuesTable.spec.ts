@@ -94,6 +94,21 @@ describe('data-issues table', () => {
     markedAssets.clear();
   });
 
+  it('should open the earliest shortfall from a downstream cost basis row', async () => {
+    const wrapper = createWrapper([createIssue({
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: {
+        balanceMismatch: null,
+        balanceStop: null,
+        firstShortfall: { eventIdentifier: 45, issueId: 7, timestamp: 1710000000000, uncoveredAmount: null },
+        openIssuesCount: 2,
+      },
+    })]);
+
+    await wrapper.get('[data-testid="data-issue-cost-basis-context-link"]').trigger('click');
+    expect(wrapper.emitted('open-issue')).toEqual([[7]]);
+  });
+
   it('should name the protocol under the account of a row that has one', () => {
     const wrapper = createWrapper([createIssue({ id: 1, protocol: 'uniswap-v3' })]);
     const counterparty = wrapper.findComponent(CounterpartyDisplay);

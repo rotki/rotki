@@ -3,6 +3,7 @@ import type { useHistoricalBalancesApi } from '@/modules/balances/api/use-histor
 import type { HistoricalBalanceDivergenceResponse } from '@/modules/history/balances/types';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { PinnedNames, PinnedPanelProps } from '@/modules/session/types';
+import { bigNumberify } from '@rotki/common';
 import { createMock } from '@test/utils/create-mock';
 import { mockUseTaskHandler } from '@test/utils/mocks/task-runner';
 import { flushPromises } from '@vue/test-utils';
@@ -283,5 +284,55 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     set(issue, makeIssue({ asset: 'other-token', tsEnd: 1700000000000 }));
     await diagnostic.search();
     expect(findDivergence).toHaveBeenCalledWith(expect.objectContaining({ asset: 'other-token', toTimestamp: 1700000000 }));
+  });
+
+  it('should search missing_cost_basis through its upstream balance stop and share the result across sibling issues', async () => {
+    const context = {
+      balanceMismatch: null,
+      balanceStop: {
+        eventIdentifier: 50,
+        groupIdentifier: '10xstop',
+        issueId: 40,
+        negativeAmount: bigNumberify('-1.47'),
+        timestamp: 1_700_000_000_000,
+      },
+      firstShortfall: {
+        eventIdentifier: 51,
+        issueId: 41,
+        timestamp: 1_700_000_001_000,
+        uncoveredAmount: bigNumberify('1.47'),
+      },
+      openIssuesCount: 10,
+    };
+    const fee1 = makeIssue({
+      id: 101,
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: context,
+      tsEnd: 1_785_000_000_000,
+    });
+    const fee2 = makeIssue({
+      id: 102,
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: context,
+      tsEnd: 1_786_000_000_000,
+    });
+    const stopIssue = makeIssue({
+      id: 40,
+      kind: IssueKind.NEGATIVE_BALANCE,
+      tsEnd: 1_700_000_000_000,
+    });
+
+    const first = useDiagnostic(fee1);
+    await flushPromises();
+    expect(get(first.available)).toBe(true);
+    expect(get(first.searchTimestamp)).toBe(1_700_000_000_000);
+    await first.search();
+    expect(findDivergence).toHaveBeenCalledWith(expect.objectContaining({ toTimestamp: 1_700_000_000 }));
+
+    const sibling = useDiagnostic(fee2);
+    const upstream = useDiagnostic(stopIssue);
+    expect(get(sibling.status)).toBe('diverged_from_start');
+    expect(get(upstream.status)).toBe('diverged_from_start');
+    expect(findDivergence).toHaveBeenCalledOnce();
   });
 });

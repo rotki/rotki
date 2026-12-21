@@ -74,6 +74,57 @@ export const AutoRemediationAttempt = z.looseObject({
 
 export type AutoRemediationAttempt = z.infer<typeof AutoRemediationAttempt>;
 
+const CostBasisShortfallSummary = z.object({
+  eventIdentifier: z.number().nullable(),
+  issueId: z.number(),
+  timestamp: z.number(),
+  uncoveredAmount: NumericString.nullable(),
+});
+
+export const CostBasisBalanceStop = z.object({
+  eventIdentifier: z.number(),
+  groupIdentifier: z.string().nullable(),
+  issueId: z.number().nullable(),
+  negativeAmount: NumericString,
+  timestamp: z.number(),
+});
+
+export type CostBasisBalanceStop = z.infer<typeof CostBasisBalanceStop>;
+
+const CostBasisBalanceMismatch = z.object({
+  issueId: z.number(),
+  observedAt: z.number(),
+});
+
+export const MissingCostBasisContext = z.object({
+  balanceMismatch: CostBasisBalanceMismatch.nullable(),
+  balanceStop: CostBasisBalanceStop.nullable(),
+  firstShortfall: CostBasisShortfallSummary,
+  openIssuesCount: z.number(),
+});
+
+export type MissingCostBasisContext = z.infer<typeof MissingCostBasisContext>;
+
+export const MissingCostBasisGroup = z.object({
+  asset: z.string(),
+  balanceMismatch: CostBasisBalanceMismatch.nullable(),
+  balanceStop: CostBasisBalanceStop.nullable(),
+  firstShortfall: CostBasisShortfallSummary,
+  location: z.string(),
+  locationLabel: z.string().nullable(),
+  matchingIssuesCount: z.number(),
+  protocol: z.string().nullable(),
+});
+
+export type MissingCostBasisGroup = z.infer<typeof MissingCostBasisGroup>;
+
+export const MissingCostBasisSummary = z.object({
+  groups: z.array(MissingCostBasisGroup),
+  groupsCount: z.number(),
+});
+
+export type MissingCostBasisSummary = z.infer<typeof MissingCostBasisSummary>;
+
 /**
  * A persisted data quality issue, as served by `GET /data_issues`.
  *
@@ -84,6 +135,7 @@ export type AutoRemediationAttempt = z.infer<typeof AutoRemediationAttempt>;
  * unknown kinds fall back to humanized labels and the generic description in `transforms.ts`.
  */
 export const DataIssue = z.object({
+  missingCostBasisContext: MissingCostBasisContext.optional(),
   asset: z.string().nullable(),
   autoRemediationAttempts: z.array(AutoRemediationAttempt).default([]),
   createdAt: z.number(),
@@ -112,6 +164,7 @@ export type DataIssue = z.infer<typeof DataIssue>;
 export const DataIssuesCollectionResponse = z
   .object({
     entries: z.array(DataIssue),
+    missingCostBasisSummary: MissingCostBasisSummary.optional(),
     entriesFound: z.number(),
     entriesLimit: z.number().default(-1),
   })

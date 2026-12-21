@@ -17013,6 +17013,8 @@ Data Issues
     :resjson int entries.ts_start: Start of the issue time range as a Unix timestamp in milliseconds.
     :resjson int entries.ts_end: End of the issue time range as a Unix timestamp in milliseconds.
     :resjson list entries.suggested_actions: Ordered list of machine-readable remediation hints (``action``, ``params``, ``endpoint``, ``requires_input``). Empty for ``resolved`` and ``dismissed`` issues.
+    :resjson object entries.missing_cost_basis_context: Only for active ``missing_cost_basis`` issues. Summarizes bucket-level root-cause context across the full history of the same ``(location, location_label, protocol, asset)`` bucket: ``first_shortfall`` (earliest active shortfall issue), ``open_issues_count`` (profile-wide active count in that bucket), optional authoritative ``balance_stop`` from ``bucket_processing_stops`` (with nullable ``issue_id`` if its issue was dismissed or deleted), and optional active ``balance_mismatch``.
+    :resjson object missing_cost_basis_summary: Only when filtering exclusively to active ``missing_cost_basis`` issues. Contains ``groups_count`` (distinct matching buckets before pagination) and up to 100 ``groups`` ordered by ``matching_issues_count`` descending, then ``first_shortfall.timestamp``.
     :resjson int entries_found: Total matching entries before pagination.
     :resjson int entries_limit: The number of entries the user is allowed to query. Always ``-1`` because this endpoint is unlimited.
     :statuscode 200: Query was successful.
@@ -17022,7 +17024,7 @@ Data Issues
   .. http:get:: /api/(version)/data_issues/(issue_id)
 
     Returns a single data issue with parsed ``payload``, expanded ``auto_remediation_attempts``,
-    and computed ``suggested_actions``.
+    and computed ``suggested_actions``. Active ``missing_cost_basis`` issues also include ``missing_cost_basis_context``.
 
     Deleting a history event or replacing it during transaction redecoding removes all issues
     whose ``event_identifier`` points to that event, including dismissed and resolved issues.
