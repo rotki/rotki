@@ -798,6 +798,8 @@ class Rotkehlchen:
         log.info('Logging out user', user=user)
 
         self.deactivate_premium_status()
+        self.chains_aggregator.kusama.close()
+        self.chains_aggregator.polkadot.close()
         del self.chains_aggregator
         self.exchange_manager.delete_all_exchanges()
         self.bank_manager.delete_all_banks()

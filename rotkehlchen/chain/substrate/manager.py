@@ -160,6 +160,7 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         self.own_rpc_endpoint = own_rpc_endpoint
         self.available_node_attributes_map: DictNodeNameNodeAttributes = {}
         self.available_nodes_call_order: NodesCallOrder = []
+        self.closed = False
         self.chain_properties: SubstrateChainProperties
         if connect_on_startup and len(connect_at_start) != 0:
             self.attempt_connections()
@@ -260,10 +261,22 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         )
         self.available_node_attributes_map[node] = node_attributes
         self._set_available_nodes_call_order()
+        if self.closed:  # close() ran while connecting and may have missed this node
+            node_interface.close()
+
+    def close(self) -> None:
+        """Close the connections to all nodes. To be called when logging out, since an
+        open WebSocket connection keeps its threads and socket alive on its own."""
+        self.closed = True
+        for node_attributes in self.available_node_attributes_map.copy().values():
+            node_attributes.node_interface.close()
 
     @staticmethod
     def _format_own_rpc_endpoint(endpoint: str) -> str:
-        parsed = urlparse(endpoint)
+        try:
+            parsed = urlparse(endpoint)
+        except ValueError:  # malformed, which connecting to it reports
+            return endpoint
         if not parsed.scheme or parsed.path.isnumeric():
             return f'http://{endpoint}'
         return endpoint
@@ -428,7 +441,7 @@ class SubstrateManager(ChainManager[SubstrateAddress]):
         until its first request.
 
         May raise:
-        - RemoteError: the endpoint is not an http(s) or ws(s) url.
+        - RemoteError: the endpoint is not a valid http(s) or ws(s) url.
         """
         try:
             return SubstrateRpcClient(url=endpoint, timeout=SUBSTRATE_NODE_CONNECTION_TIMEOUT)

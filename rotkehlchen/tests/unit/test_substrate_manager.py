@@ -289,6 +289,45 @@ def test_invalid_endpoint_scheme(polkadot_manager: SubstrateManager) -> None:
     assert e.value.cause == FailureCause.INVALID_INPUT
 
 
+@pytest.mark.parametrize('endpoint', [
+    'ws://localhost:99999',
+    'ws://example.com:abc',
+    'ws://[::1',
+])
+def test_set_malformed_websocket_endpoint(
+        polkadot_manager: SubstrateManager,
+        endpoint: str,
+) -> None:
+    """A typo in the endpoint of the own node is reported as invalid input"""
+    with pytest.raises(RemoteError, match='can not connect to node at endpoint') as e:
+        polkadot_manager.set_rpc_endpoint(endpoint)
+
+    assert e.value.cause == FailureCause.INVALID_INPUT
+    assert polkadot_manager.own_rpc_endpoint != endpoint
+
+
+def test_close_closes_all_nodes(polkadot_manager: SubstrateManager) -> None:
+    """Closing the manager closes every connected node, and also one whose connection
+    was still being made at that time"""
+    clients = [MagicMock(), MagicMock()]
+    manager = _make_manager(polkadot_manager, SupportedBlockchain.KUSAMA, clients)
+
+    def close_while_connecting() -> int:
+        manager.close()
+        return 100
+
+    connecting = MagicMock(
+        url='https://late.node',
+        system_chain=MagicMock(return_value='Kusama Asset Hub'),
+        block_number=MagicMock(side_effect=close_while_connecting),
+    )
+    with patch.object(manager, '_get_node_interface', return_value=connecting):
+        manager._connect_node_or_raise(KusamaNodeName.OWN, 'https://late.node')
+
+    for client in (*clients, connecting):
+        client.close.assert_called_once_with()
+
+
 def test_set_available_nodes_call_order(kusama_manager):
     """Test `_set_available_nodes_call_order()` sets the available nodes sorted
     by preference; currently own node first and then by the highest 'weight_block'.

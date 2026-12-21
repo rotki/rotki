@@ -14,8 +14,10 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import requests
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, InvalidURI, WebSocketException
+from websockets.protocol import State
 from websockets.sync.client import ClientConnection, connect
+from websockets.uri import parse_uri
 
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.utils.network import create_session
@@ -27,6 +29,9 @@ if TYPE_CHECKING:
 # balance refresh rarely has more accounts than this.
 STORAGE_QUERY_BATCH_SIZE: Final = 100
 WS_MAX_MESSAGE_SIZE: Final = 16 * 1024 * 1024
+# Seconds to wait for the closing handshake. A node that stopped answering never
+# completes it, and that wait delays the failover to the next node.
+WS_CLOSE_TIMEOUT: Final = 1
 BLOCK_HASH_RE: Final = re.compile(r'^0x[0-9a-fA-F]{64}$')
 
 
@@ -78,26 +83,37 @@ class _HttpTransport:
 
 
 class _WebSocketTransport:
-    """One lazily opened connection, reopened on the next request after any failure.
+    """One lazily opened connection, reopened on the next request after it closes or fails.
 
     Requests on the same connection are serialized, which only affects callers of
     this one node.
     """
 
     def __init__(self, url: str, timeout: float) -> None:
+        """May raise:
+        - ValueError: the url is malformed
+        """
+        try:
+            parse_uri(url)  # raises a plain ValueError for a bad port or IPv6 address
+        except InvalidURI as e:
+            raise ValueError(str(e)) from e
+
         self.url = url
         self.timeout = timeout
         self.lock = Lock()
         self.connection: ClientConnection | None = None
+        self.closed = False
 
-    def _connect(self) -> ClientConnection:
-        if self.connection is None:
-            self.connection = connect(
-                self.url,
-                open_timeout=self.timeout,
-                close_timeout=self.timeout,
-                max_size=WS_MAX_MESSAGE_SIZE,
-            )
+    def _connect(self, timeout: float) -> ClientConnection:
+        self.connection = connect(
+            self.url,
+            open_timeout=timeout,
+            close_timeout=min(self.timeout, WS_CLOSE_TIMEOUT),
+            max_size=WS_MAX_MESSAGE_SIZE,
+            legacy=True,  # kept open across requests, so not used as a context manager
+        )
+        if self.closed:  # close() ran while connecting, so it did not see this connection
+            raise ConnectionError('the client is closed')
 
         return self.connection
 
@@ -106,20 +122,45 @@ class _WebSocketTransport:
             self.connection.close()
             self.connection = None
 
+    @staticmethod
+    def _exchange(connection: ClientConnection, payload: dict[str, Any], deadline: float) -> Any:
+        connection.send(json.dumps(payload))
+        while True:
+            if (remaining := deadline - monotonic()) <= 0:
+                raise TimeoutError('WebSocket response timed out')
+            message = json.loads(connection.recv(timeout=remaining))
+            # skip anything that is not the answer to this request, such as
+            # a late answer to a request that timed out earlier
+            if isinstance(message, dict) and message.get('id') == payload['id']:
+                return message
+
+    def _send(self, payload: dict[str, Any]) -> Any:
+        if self.closed:
+            raise ConnectionError('the client is closed')
+
+        # nodes and proxies close idle connections between balance refreshes
+        if self.connection is not None and self.connection.state is not State.OPEN:
+            self._drop_connection()
+
+        if (connection := self.connection) is None:
+            connection = self._connect(self.timeout)
+            return self._exchange(connection, payload, deadline=monotonic() + self.timeout)
+
+        deadline = monotonic() + self.timeout
+        try:
+            return self._exchange(connection, payload, deadline)
+        except ConnectionClosed:
+            # The idle connection closed just as it was reused. Every request is a read,
+            # so it is safe to send again, once and within the same deadline.
+            if self.closed or (remaining := deadline - monotonic()) <= 0:
+                raise
+            self._drop_connection()
+            return self._exchange(self._connect(remaining), payload, deadline)
+
     def send(self, payload: dict[str, Any]) -> Any:
         with self.lock:
             try:
-                connection = self._connect()
-                connection.send(json.dumps(payload))
-                deadline = monotonic() + self.timeout
-                while True:
-                    if (remaining := deadline - monotonic()) <= 0:
-                        raise TimeoutError('WebSocket response timed out')
-                    message = json.loads(connection.recv(timeout=remaining))
-                    # skip anything that is not the answer to this request, such as
-                    # a late answer to a request that timed out earlier
-                    if isinstance(message, dict) and message.get('id') == payload['id']:
-                        return message
+                return self._send(payload)
             except (WebSocketException, OSError, TimeoutError) as e:
                 self._drop_connection()
                 raise SubstrateRpcError(str(e) or type(e).__name__, cause=FailureCause.NETWORK) from e  # noqa: E501
@@ -131,14 +172,17 @@ class _WebSocketTransport:
                 ) from e
 
     def close(self) -> None:
-        with self.lock:
-            self._drop_connection()
+        """Close for good. It does not take the lock, so it interrupts a request in
+        progress instead of waiting for it."""
+        self.closed = True
+        if (connection := self.connection) is not None:
+            connection.close()
 
 
 class SubstrateRpcClient:
     def __init__(self, url: str, timeout: float) -> None:
         """May raise:
-        - ValueError: the url scheme is not http(s) or ws(s)
+        - ValueError: the url scheme is not http(s) or ws(s), or a ws(s) url is malformed
         """
         self.url = url
         self.transport: _Transport
@@ -275,10 +319,10 @@ class SubstrateRpcClient:
             except (TypeError, KeyError, ValueError) as e:
                 raise self._bad_data('state_queryStorageAt', result) from e
 
-        if len(missing := set(keys) - values.keys()) != 0:
-            raise SubstrateRpcError(
-                f'state_queryStorageAt left out {len(missing)} of {len(keys)} keys',
-                cause=FailureCause.BAD_DATA,
-            )
+            if len(pending) != 0:
+                raise SubstrateRpcError(
+                    f'state_queryStorageAt left out {len(pending)} of {len(batch)} keys',
+                    cause=FailureCause.BAD_DATA,
+                )
 
         return {key: values[key] for key in keys}
