@@ -575,7 +575,10 @@ def test_history_debug_export(rotkehlchen_api_server: APIServer, tmp_path: Path)
 
 @pytest.mark.parametrize('ethereum_accounts', [[]])
 @pytest.mark.parametrize('have_decoders', [[True]])
-@pytest.mark.skipif(os.geteuid() == 0, reason='root can write to read-only directories')
+@pytest.mark.skipif(
+    os.name == 'nt' or os.geteuid() == 0,
+    reason='Requires non-root POSIX directory permissions',
+)
 def test_history_debug_export_to_read_only_directory(
         rotkehlchen_api_server: APIServer,
         tmp_path: Path,

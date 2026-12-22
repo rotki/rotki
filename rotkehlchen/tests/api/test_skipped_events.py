@@ -53,7 +53,10 @@ def test_empty_skipped_export_replaces_stale_data(
     assert path.read_bytes() == b''
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason='root can write to read-only directories')
+@pytest.mark.skipif(
+    os.name == 'nt' or os.geteuid() == 0,
+    reason='Requires non-root POSIX directory permissions',
+)
 def test_skipped_export_to_read_only_directory(
         rotkehlchen_api_server: APIServer,
         tmp_path: Path,
