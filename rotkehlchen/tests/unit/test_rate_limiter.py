@@ -364,3 +364,32 @@ def test_coingecko_invalid_json_does_not_recover(clock: MagicMock) -> None:
         assert oracle._rate_limiter.rps == COINGECKO_PUBLIC_RATE_LIMIT_RPS / 2
         oracle._query('simple/price')
         assert oracle._rate_limiter.rps == COINGECKO_PUBLIC_RATE_LIMIT_RPS * 0.75
+
+
+@pytest.mark.parametrize('oracle_cls', [Defillama, Birdeye, Coingecko, Cryptocompare])
+def test_oracle_key_change_resets_recovery(
+        clock: MagicMock,
+        oracle_cls: type[Defillama | Birdeye | Coingecko | Cryptocompare],
+) -> None:
+    database = MagicMock()
+    credentials = database.get_external_service_credentials
+    credentials.return_value.api_key = ApiKey('old')
+    oracle = oracle_cls(database=database)
+    bucket = oracle._rate_limiter
+    defaults = bucket.rps, bucket.capacity, bucket.minimum_rps
+    assert oracle._get_api_key() == 'old'
+    for key in (ApiKey('new'), None):
+        bucket.widen(observed_rps=30, observed_capacity=100)
+        bucket.shrink_after_429()
+        oracle.last_rate_limit = 123
+        credentials.return_value = MagicMock(api_key=key) if key else None
+        oracle.on_api_key_changed()
+        assert oracle._get_api_key() == key
+        assert oracle.last_rate_limit == 0
+        assert (bucket.rps, bucket.capacity, bucket.minimum_rps) == defaults
+        assert bucket._last_429_at is None
+        bucket.shrink_after_429()
+        for _ in range(3):
+            clock.return_value += 60
+            bucket.note_success()
+        assert bucket.rps == defaults[0]

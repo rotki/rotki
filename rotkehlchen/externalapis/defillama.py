@@ -107,6 +107,8 @@ class Defillama(
             )
 
     def on_api_key_changed(self) -> None:
+        self.api_key = None
+        self.last_rate_limit = 0
         self._rate_limiter.reset(
             rps=DEFILLAMA_RATE_LIMIT_RPS,
             capacity=DEFILLAMA_RATE_LIMIT_BURST,

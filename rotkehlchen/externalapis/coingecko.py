@@ -603,6 +603,8 @@ class Coingecko(
 
     def on_api_key_changed(self) -> None:
         """Called from the External Services save/delete hook on key change."""
+        self.api_key = None
+        self.last_rate_limit = 0
         self._rate_limiter.reset(
             rps=COINGECKO_PUBLIC_RATE_LIMIT_RPS,
             capacity=COINGECKO_PUBLIC_RATE_LIMIT_BURST,

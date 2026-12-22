@@ -292,6 +292,8 @@ class Cryptocompare(
             log.debug('Cryptocompare tier probe widened rate to %s/s', second_budget)
 
     def on_api_key_changed(self) -> None:
+        self.api_key = None
+        self.last_rate_limit = 0
         self._rate_limiter.reset(
             rps=CRYPTOCOMPARE_RATE_LIMIT_RPS,
             capacity=CRYPTOCOMPARE_RATE_LIMIT_BURST,
