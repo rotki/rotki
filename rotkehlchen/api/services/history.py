@@ -250,8 +250,11 @@ class HistoryService:
             },
         }
         if directory_path is not None:
-            with atomic_text_export(directory_path / 'pnl_debug.json') as f:
-                json.dump(debug_info, f, indent=2)
+            try:
+                with atomic_text_export(directory_path / 'pnl_debug.json') as f:
+                    json.dump(debug_info, f, indent=2)
+            except PermissionError as e:
+                return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.LOCAL_DB)
             return OkResult(True)
         return OkResult(debug_info)
 

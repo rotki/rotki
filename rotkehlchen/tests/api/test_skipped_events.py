@@ -1,6 +1,8 @@
 import csv
 import json
+import os
 import string
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
@@ -12,6 +14,7 @@ from rotkehlchen.accounting.export.csv import FILENAME_SKIPPED_EXTERNAL_EVENTS_C
 from rotkehlchen.assets.asset import CryptoAsset
 from rotkehlchen.assets.types import AssetType
 from rotkehlchen.constants import ONE
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.exchanges.kraken import Kraken
 from rotkehlchen.history.skipped import reprocess_skipped_external_events
 from rotkehlchen.locations.constants import (
@@ -19,6 +22,7 @@ from rotkehlchen.locations.constants import (
 )
 from rotkehlchen.tests.utils.api import (
     api_url_for,
+    assert_error_response,
     assert_proper_sync_response_with_result,
     assert_simple_ok_response,
 )
@@ -47,6 +51,29 @@ def test_empty_skipped_export_replaces_stale_data(
         json={'directory_path': str(tmp_path)},
     ))
     assert path.read_bytes() == b''
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root can write to read-only directories')
+def test_skipped_export_to_read_only_directory(
+        rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
+) -> None:
+    """Check that an export that can't replace the file fails cleanly and keeps the old one"""
+    path = tmp_path / FILENAME_SKIPPED_EXTERNAL_EVENTS_CSV
+    path.write_bytes(b'previous')
+    tmp_path.chmod(0o500)  # the file can be written, but not replaced
+    try:
+        response = requests.put(
+            api_url_for(rotkehlchen_api_server, 'historyskippedexternaleventresource'),
+            json={'directory_path': str(tmp_path)},
+        )
+    finally:
+        tmp_path.chmod(0o700)
+
+    assert_error_response(response, 'Permission denied', status_code=HTTPStatus.CONFLICT)
+    assert response.json()['cause'] == FailureCause.LOCAL_DB
+    assert path.read_bytes() == b'previous'
+    assert list(tmp_path.iterdir()) == [path]
 
 
 @pytest.mark.parametrize('added_exchanges', [(LOCATION_KRAKEN,)])

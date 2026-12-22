@@ -1,4 +1,5 @@
 import json
+import os
 import random
 import time
 from contextlib import ExitStack
@@ -19,6 +20,7 @@ from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV
 from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants.assets import A_BTC, A_DAI, A_EUR
 from rotkehlchen.db.history_events import DBHistoryEvents
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import AccountingError
 from rotkehlchen.externalapis.coingecko import Coingecko
 from rotkehlchen.externalapis.cryptocompare import Cryptocompare
@@ -569,6 +571,31 @@ def test_history_debug_export(rotkehlchen_api_server: APIServer, tmp_path: Path)
     exported = json.loads(path.read_text(encoding='utf-8'))
     assert exported['settings']['ipfs_gateway'] == 'https://my.node/ipfs'
     assert exported['ignored_events_ids'] == [tx_id]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[]])
+@pytest.mark.parametrize('have_decoders', [[True]])
+@pytest.mark.skipif(os.geteuid() == 0, reason='root can write to read-only directories')
+def test_history_debug_export_to_read_only_directory(
+        rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
+) -> None:
+    """Check that an export that can't replace the file fails cleanly and keeps the old one"""
+    path = tmp_path / 'pnl_debug.json'
+    path.write_text('previous', encoding='utf-8')
+    tmp_path.chmod(0o500)  # the file can be written, but not replaced
+    try:
+        response = requests.post(
+            api_url_for(rotkehlchen_api_server, 'historyprocessingdebugresource'),
+            json={'from_timestamp': 0, 'to_timestamp': ts_now(), 'directory_path': str(tmp_path)},
+        )
+    finally:
+        tmp_path.chmod(0o700)
+
+    assert_error_response(response, 'Permission denied', status_code=HTTPStatus.CONFLICT)
+    assert response.json()['cause'] == FailureCause.LOCAL_DB
+    assert path.read_text(encoding='utf-8') == 'previous'
+    assert list(tmp_path.iterdir()) == [path]
 
 
 @pytest.mark.parametrize('mocked_price_queries', [prices])
