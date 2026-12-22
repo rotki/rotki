@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from eth_abi import encode as abi_encode
@@ -18,7 +18,11 @@ from rotkehlchen.chain.ethereum.modules.ens.constants import (
     ENS_V2_HCA_FACTORY,
     ENS_V2_UNLOCKED_MIGRATION_CONTROLLER,
     EXPIRY_EXTENDED,
+    FUSES_SET,
+    NAME_REGISTERED_BASE_COST_AND_PREMIUM,
     NAME_RENEWED,
+    NAME_UNWRAPPED,
+    NAME_WRAPPED,
 )
 from rotkehlchen.chain.ethereum.modules.ens.decoder import (
     ENS_GOVERNOR,
@@ -27,10 +31,17 @@ from rotkehlchen.chain.ethereum.modules.ens.decoder import (
     ENS_REGISTRAR_CONTROLLER_2,
     EnsDecoder,
     _decode_dns_name,
+    _eth_name_node,
     _save_hash_mappings_get_fullname,
+    _wrapped_name_identifier,
 )
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.base import BaseEvmDecoderTools
+from rotkehlchen.chain.evm.decoding.constants import (
+    ERC20_OR_ERC721_TRANSFER,
+    ERC1155_TRANSFER_BATCH,
+)
+from rotkehlchen.chain.evm.decoding.ens.constants import NEW_OWNER
 from rotkehlchen.chain.evm.decoding.ens.content_hash import decode_content_hash
 from rotkehlchen.chain.evm.decoding.structures import DecoderContext
 from rotkehlchen.chain.evm.structures import EvmTxReceiptLog
@@ -61,6 +72,8 @@ from rotkehlchen.types import (
 from rotkehlchen.user_messages import MessagesAggregator
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.globaldb.handler import GlobalDBHandler
     from rotkehlchen.types import ChecksumEvmAddress
@@ -2170,3 +2183,291 @@ def test_extend_expiry_to_max_uint64(
         HistoryEventType.INFORMATIONAL,
         'Extend expiry of ENS name sub.example.com so that it never expires',
     )]
+
+
+ALICE_LABELHASH = keccak(text='alice')
+ALICE_NODE = _eth_name_node(ALICE_LABELHASH)
+ALICE_DNS_NAME = b'\x05alice\x03eth\x00'
+OTHER_ADDRESS = string_to_evm_address('0x9531C059098e3d194fF87FebB587aB07B30B1306')
+THIRD_ADDRESS = string_to_evm_address('0x4bbeEB066eD09B7AEd07bF39EEe0460DFa261520')
+
+
+def _address_topic(address: ChecksumEvmAddress) -> bytes:
+    return bytes(12) + bytes.fromhex(address[2:])
+
+
+def _name_wrapper_log(
+        log_index: int,
+        topic: bytes,
+        node: bytes,
+        data: bytes,
+        address: ChecksumEvmAddress = ENS_NAME_WRAPPER,
+) -> EvmTxReceiptLog:
+    return EvmTxReceiptLog(log_index=log_index, address=address, topics=[topic, node], data=data)
+
+
+def _name_wrapped_log(
+        log_index: int,
+        node: bytes = ALICE_NODE,
+        dns_name: bytes = ALICE_DNS_NAME,
+        owner: ChecksumEvmAddress = OTHER_ADDRESS,
+) -> EvmTxReceiptLog:
+    return _name_wrapper_log(
+        log_index=log_index,
+        topic=NAME_WRAPPED,
+        node=node,
+        data=abi_encode(
+            ['bytes', 'address', 'uint32', 'uint64'], [dns_name, owner, 0, 1900000000],
+        ),
+    )
+
+
+def _event(
+        tx: EvmTransaction,
+        sequence_index: int,
+        event_type: HistoryEventType,
+        asset_identifier: str,
+        location_label: ChecksumEvmAddress,
+        address: ChecksumEvmAddress,
+        notes: str | None = None,
+) -> EvmEvent:
+    return EvmEvent(
+        tx_ref=tx.tx_hash,
+        sequence_index=sequence_index,
+        timestamp=TimestampMS(1700000000000),
+        location=LOCATION_ETHEREUM,
+        event_type=event_type,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=Asset(asset_identifier),
+        amount=ONE,
+        location_label=location_label,
+        notes=notes,
+        address=address,
+    )
+
+
+def _decode_with(
+        method: Callable[[DecoderContext], Any],
+        tx: EvmTransaction,
+        tx_log: EvmTxReceiptLog,
+        all_logs: list[EvmTxReceiptLog],
+        decoded_events: list[EvmEvent],
+) -> Any:
+    return method(DecoderContext(
+        tx_log=tx_log,
+        transaction=tx,
+        action_items=[],
+        all_logs=all_logs,
+        decoded_events=decoded_events,
+    ))
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+@pytest.mark.parametrize(('registered_again', 'expected_notes'), [
+    (True, 'Burn wrapped ENS name alice.eth, replaced by a new registration'),
+    (False, 'Remove wrapped ENS name alice.eth'),
+])
+def test_burn_without_unwrap(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        globaldb: GlobalDBHandler,
+        registered_again: bool,
+        expected_notes: str,
+) -> None:
+    """Registering an expired wrapped name again burns the token of the old holder, and a parent
+    owner can remove a subname. Both log NameUnwrapped with a zero owner and return no ERC721."""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_unique_cache_value(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.ENS_NAMEHASH, '0x' + ALICE_NODE.hex()),
+            value='alice.eth',
+        )
+    tx = _make_renewal_tx(user_address=OTHER_ADDRESS, to_address=ENS_REGISTRAR_CONTROLLER_2, value=0, timestamp=Timestamp(1700000000))  # noqa: E501
+    unwrapped_log = _name_wrapper_log(log_index=2, topic=NAME_UNWRAPPED, node=ALICE_NODE, data=abi_encode(['address'], [ZERO_ADDRESS]))  # noqa: E501
+    burn = _event(tx, 1, HistoryEventType.SPEND, _wrapped_name_identifier(ALICE_NODE), ethereum_accounts[0], ZERO_ADDRESS)  # noqa: E501
+    _decode_with(
+        method=decoder._decode_name_wrapper_event,
+        tx=tx,
+        tx_log=unwrapped_log,
+        all_logs=[unwrapped_log, _name_wrapped_log(log_index=4)] if registered_again else [unwrapped_log],  # noqa: E501
+        decoded_events=[burn],
+    )
+
+    assert (burn.event_type, burn.event_subtype, burn.notes) == (
+        HistoryEventType.SPEND, HistoryEventSubType.NONE, expected_notes,
+    )
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+def test_unwrap_eth_name_to_other_registrant(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        globaldb: GlobalDBHandler,
+) -> None:
+    """unwrapETH2LD sends the ERC721 to the registrant and logs the registry controller"""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_unique_cache_value(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.ENS_NAMEHASH, '0x' + ALICE_NODE.hex()),
+            value='alice.eth',
+        )
+    tx = _make_renewal_tx(user_address=ethereum_accounts[0], to_address=ENS_NAME_WRAPPER, value=0, timestamp=Timestamp(1700000000))  # noqa: E501
+    unwrapped_log = _name_wrapper_log(log_index=2, topic=NAME_UNWRAPPED, node=ALICE_NODE, data=abi_encode(['address'], [THIRD_ADDRESS]))  # noqa: E501
+    erc721_log = EvmTxReceiptLog(
+        log_index=3,
+        address=ENS_BASE_REGISTRAR_IMPLEMENTATION,
+        topics=[
+            ERC20_OR_ERC721_TRANSFER,
+            _address_topic(ENS_NAME_WRAPPER),
+            _address_topic(OTHER_ADDRESS),
+            ALICE_LABELHASH,
+        ],
+        data=b'',
+    )
+    burn = _event(tx, 1, HistoryEventType.SPEND, _wrapped_name_identifier(ALICE_NODE), ethereum_accounts[0], ZERO_ADDRESS)  # noqa: E501
+    _decode_with(
+        method=decoder._decode_name_wrapper_event,
+        tx=tx,
+        tx_log=unwrapped_log,
+        all_logs=[unwrapped_log, erc721_log],
+        decoded_events=[burn],
+    )
+
+    assert (burn.event_subtype, burn.notes) == (
+        HistoryEventSubType.RETURN_WRAPPED,
+        f'Unwrap ENS name alice.eth to {OTHER_ADDRESS} with {THIRD_ADDRESS} as controller',
+    )
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+def test_name_sent_to_intermediary_that_wraps_it(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """The ERC721 that a tracked holder sends to another contract which wraps the name later in
+    the transaction is a transfer, not a wrap by the holder"""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    tx = _make_renewal_tx(user_address=ethereum_accounts[0], to_address=OTHER_ADDRESS, value=0, timestamp=Timestamp(1700000000))  # noqa: E501
+    wrapped_log = _name_wrapped_log(log_index=4)
+    spend = _event(
+        tx, 1, HistoryEventType.SPEND,
+        f'eip155:1/erc721:{ENS_BASE_REGISTRAR_IMPLEMENTATION}/{int.from_bytes(ALICE_LABELHASH)}',
+        ethereum_accounts[0], OTHER_ADDRESS, notes='Transfer ENS name alice.eth',
+    )
+    _decode_with(decoder._decode_name_wrapper_event, tx, wrapped_log, [wrapped_log], [spend])
+
+    assert (spend.event_type, spend.event_subtype, spend.notes) == (
+        HistoryEventType.SPEND, HistoryEventSubType.NONE, 'Transfer ENS name alice.eth',
+    )
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+def test_register_with_unrelated_ens_receive(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Only the receive of the registered name is the other leg of the registration swap"""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    user = ethereum_accounts[0]
+    tx = _make_renewal_tx(user_address=user, to_address=ENS_REGISTRAR_CONTROLLER_2, value=10**16, timestamp=Timestamp(1700000000))  # noqa: E501
+    registered_log = EvmTxReceiptLog(
+        log_index=9,
+        address=ENS_REGISTRAR_CONTROLLER_2,
+        topics=[NAME_REGISTERED_BASE_COST_AND_PREMIUM, ALICE_LABELHASH, _address_topic(user)],
+        data=abi_encode(['string', 'uint256', 'uint256', 'uint256'], ['alice', 10**16, 0, 1900000000]),  # noqa: E501
+    )
+    spend = _event(tx, 0, HistoryEventType.SPEND, A_ETH.identifier, user, ENS_REGISTRAR_CONTROLLER_2)  # noqa: E501
+    spend.amount = FVal('0.01')
+    unrelated = _event(
+        tx, 1, HistoryEventType.RECEIVE,
+        f'eip155:1/erc721:{ENS_BASE_REGISTRAR_IMPLEMENTATION}/{int.from_bytes(keccak(text="bob"))}',
+        user, OTHER_ADDRESS,
+    )
+    wrapped = _event(tx, 2, HistoryEventType.RECEIVE, _wrapped_name_identifier(ALICE_NODE), user, ZERO_ADDRESS)  # noqa: E501
+    _decode_with(decoder._decode_ens_registrar_event, tx, registered_log, [registered_log], [spend, unrelated, wrapped])  # noqa: E501
+
+    assert (unrelated.event_type, unrelated.event_subtype) == (HistoryEventType.RECEIVE, HistoryEventSubType.NONE)  # noqa: E501
+    assert (wrapped.event_type, wrapped.event_subtype) == (HistoryEventType.TRADE, HistoryEventSubType.RECEIVE)  # noqa: E501
+    assert (spend.event_type, spend.event_subtype) == (HistoryEventType.TRADE, HistoryEventSubType.SPEND)  # noqa: E501
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+def test_wrap_and_set_fuses_in_one_transaction(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """Wrapping logs the initial fuses in NameWrapped, so a FusesSet in the same transaction is
+    a later change, e.g. from a multicall"""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    tx = _make_renewal_tx(user_address=ethereum_accounts[0], to_address=ENS_NAME_WRAPPER, value=0, timestamp=Timestamp(1700000000))  # noqa: E501
+    fuses_log = _name_wrapper_log(log_index=6, topic=FUSES_SET, node=ALICE_NODE, data=abi_encode(['uint32'], [1 | 1 << 16 | 1 << 17]))  # noqa: E501
+    output = _decode_with(decoder._decode_name_wrapper_event, tx, fuses_log, [_name_wrapped_log(log_index=4), fuses_log], [])  # noqa: E501
+
+    assert [event.notes for event in output.events] == [
+        'Set fuses of ENS name alice.eth to CANNOT_UNWRAP, PARENT_CANNOT_CONTROL, IS_DOT_ETH',
+    ]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+def test_create_subname_for_untracked_owner(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+) -> None:
+    """The tracked parent owner that creates a wrapped subname for another address sees it"""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    tx = _make_renewal_tx(user_address=ethereum_accounts[0], to_address=ENS_NAME_WRAPPER, value=0, timestamp=Timestamp(1700000000))  # noqa: E501
+    sub_node = keccak(ALICE_NODE + (sub_labelhash := keccak(text='sub')))
+    new_owner_log = EvmTxReceiptLog(
+        log_index=1,
+        address=ENS_REGISTRY_WITH_FALLBACK,
+        topics=[NEW_OWNER, ALICE_NODE, sub_labelhash],
+        data=abi_encode(['address'], [ENS_NAME_WRAPPER]),
+    )
+    wrapped_log = _name_wrapped_log(log_index=3, node=sub_node, dns_name=b'\x03sub' + ALICE_DNS_NAME)  # noqa: E501
+    output = _decode_with(decoder._decode_name_wrapper_event, tx, wrapped_log, [new_owner_log, wrapped_log], [])  # noqa: E501
+
+    assert [(event.event_type, event.notes) for event in output.events] == [(
+        HistoryEventType.INFORMATIONAL, f'Create ENS subname sub.alice.eth for {OTHER_ADDRESS}',
+    )]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+def test_batch_transfer_of_wrapped_names(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Each name of a TransferBatch is its own event, and a zero amount is skipped"""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    bob_node = _eth_name_node(keccak(text='bob'))
+    with globaldb.conn.write_ctx() as write_cursor:
+        for node, name in ((ALICE_NODE, 'alice.eth'), (bob_node, 'bob.eth')):
+            globaldb_set_unique_cache_value(
+                write_cursor=write_cursor,
+                key_parts=(CacheType.ENS_NAMEHASH, '0x' + node.hex()),
+                value=name,
+            )
+    user = ethereum_accounts[0]
+    tx = _make_renewal_tx(user_address=user, to_address=ENS_NAME_WRAPPER, value=0, timestamp=Timestamp(1700000000))  # noqa: E501
+    batch_log = EvmTxReceiptLog(
+        log_index=5,
+        address=ENS_NAME_WRAPPER,
+        topics=[
+            ERC1155_TRANSFER_BATCH,
+            _address_topic(user),
+            _address_topic(user),
+            _address_topic(OTHER_ADDRESS),
+        ],
+        data=abi_encode(
+            ['uint256[]', 'uint256[]'],
+            [[int.from_bytes(ALICE_NODE), 1, int.from_bytes(bob_node)], [1, 0, 1]],
+        ),
+    )
+    output = _decode_with(decoder._decode_name_wrapper_event, tx, batch_log, [batch_log], [])
+
+    assert [(event.event_type, event.asset.identifier, event.notes) for event in output.events] == [  # noqa: E501
+        (HistoryEventType.SPEND, _wrapped_name_identifier(ALICE_NODE), f'Send wrapped ENS name alice.eth from {user} to {OTHER_ADDRESS}'),  # noqa: E501
+        (HistoryEventType.SPEND, _wrapped_name_identifier(bob_node), f'Send wrapped ENS name bob.eth from {user} to {OTHER_ADDRESS}'),  # noqa: E501
+    ]

@@ -4,13 +4,14 @@ from typing import TYPE_CHECKING, Any, Final
 import ens
 from eth_abi import decode as decode_abi
 from eth_abi.exceptions import DecodingError
-from eth_utils import keccak
+from eth_utils import keccak, to_checksum_address
 
 from rotkehlchen.assets.utils import TokenEncounterInfo, get_or_create_evm_token
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.ethereum.abi import decode_event_data_abi_str
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.constants import (
+    ERC20_OR_ERC721_TRANSFER,
     ERC1155_TRANSFER_BATCH,
     ERC1155_TRANSFER_SINGLE,
 )
@@ -311,16 +312,17 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
 
         # The registrar controller from 2023 wraps every name it registers, so the user gets the
         # NameWrapper token of the name instead of its ERC721
-        wrapped_identifier = _wrapped_name_identifier(_eth_name_node(context.tx_log.topics[1]))
+        name_identifiers = {
+            f'eip155:1/erc721:{ENS_BASE_REGISTRAR_IMPLEMENTATION}/{int.from_bytes(context.tx_log.topics[1])}',
+            _wrapped_name_identifier(_eth_name_node(context.tx_log.topics[1])),
+        }
         for event in context.decoded_events:
-            # Find the ENS token receive event which should be before the registered event
-            if event.event_type == HistoryEventType.RECEIVE and (tokenid_belongs_to_collection(
-                token_identifier=event.asset.identifier,
-                collection_identifier='eip155:1/erc721:0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85',
-            ) or event.asset.identifier == wrapped_identifier):
+            # Find the receive of the registered name, which should be before the registered event
+            if event.event_type == HistoryEventType.RECEIVE and event.asset.identifier in name_identifiers:  # noqa: E501
                 event.event_type = HistoryEventType.TRADE
                 event.event_subtype = HistoryEventSubType.RECEIVE
                 receive_event = event
+                break
 
         for index in reversed(to_remove_indices):
             del context.decoded_events[index]
@@ -713,7 +715,7 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
         """
         node = context.tx_log.topics[1]
         try:
-            owner = decode_abi(NAME_WRAPPED_DATA_TYPES, context.tx_log.data)[1]
+            owner = to_checksum_address(decode_abi(NAME_WRAPPED_DATA_TYPES, context.tx_log.data)[1])  # noqa: E501
         except DecodingError as e:
             log.error('Failed to decode ENS NameWrapped log', tx_hash=str(context.transaction.tx_hash), error=str(e))  # noqa: E501
             return DEFAULT_EVM_DECODING_OUTPUT
@@ -731,6 +733,7 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
                 receive_event = event
             elif (
                 event.event_type == HistoryEventType.SPEND and
+                event.address == ENS_NAME_WRAPPER and
                 tokenid_belongs_to_collection(
                     token_identifier=event.asset.identifier,
                     collection_identifier=f'eip155:1/erc721:{ENS_BASE_REGISTRAR_IMPLEMENTATION}',
@@ -787,7 +790,11 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
 
     def _decode_name_unwrapped(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode the unwrapping of a name, where its NameWrapper token is burned. For a .eth
-        name its ERC721 is sent to the new owner afterwards, see _decode_name_transfer."""
+        name its ERC721 is sent to the registrant afterwards, see _decode_name_transfer, and the
+        owner in the log is the controller of the name in the registry.
+
+        A zero owner means the token is only burned: the name is registered again and a new token
+        is minted later in the transaction, or the parent owner removes the subname."""
         node = context.tx_log.topics[1]
         wrapped_identifier = _wrapped_name_identifier(node)
         if (burn_event := next((
@@ -801,10 +808,37 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         name = self._wrapped_name(node=node, context=context)
+        name_str = name if name is not None else f'with namehash 0x{node.hex()}'
+        if (owner := bytes_to_address(context.tx_log.data[:32])) == ZERO_ADDRESS:
+            if (
+                (wrapped_log := self._find_name_wrapped_log(node=node, context=context)) is not None and  # noqa: E501
+                wrapped_log.log_index > context.tx_log.log_index
+            ):
+                burn_event.notes = f'Burn wrapped ENS name {name_str}, replaced by a new registration'  # noqa: E501
+            else:
+                burn_event.notes = f'Remove wrapped ENS name {name_str}'
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         burn_event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
-        burn_event.notes = f'Unwrap ENS name {name if name is not None else f"with namehash 0x{node.hex()}"}'  # noqa: E501
-        if (new_owner := bytes_to_address(context.tx_log.data[:32])) != burn_event.location_label:
-            burn_event.notes += f' with new owner {new_owner}'
+        burn_event.notes = f'Unwrap ENS name {name_str}'
+        if (registrant := next((
+            bytes_to_address(log_entry.topics[2]) for log_entry in context.all_logs
+            if (
+                log_entry.address == ENS_BASE_REGISTRAR_IMPLEMENTATION and
+                len(log_entry.topics) == 4 and
+                log_entry.topics[0] == ERC20_OR_ERC721_TRANSFER and
+                bytes_to_address(log_entry.topics[1]) == ENS_NAME_WRAPPER and
+                _eth_name_node(log_entry.topics[3]) == node
+            )
+        ), None)) is None:  # not a .eth name, so the owner in the registry owns it
+            if owner != burn_event.location_label:
+                burn_event.notes += f' with new owner {owner}'
+            return DEFAULT_EVM_DECODING_OUTPUT
+
+        if registrant != burn_event.location_label:
+            burn_event.notes += f' to {registrant}'
+        if owner != registrant:
+            burn_event.notes += f' with {owner} as controller'
         return DEFAULT_EVM_DECODING_OUTPUT
 
     def _decode_name_transfer(self, context: DecoderContext) -> EvmDecodingOutput:
@@ -839,13 +873,15 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
 
     def _decode_name_wrapper_fuses_or_expiry(self, context: DecoderContext) -> EvmDecodingOutput:
         """Decode the fuses or expiry that the owner or the parent owner of a wrapped name sets.
-        The ones set while wrapping a name are part of the wrapping."""
+        Wrapping a name logs its fuses and expiry in NameWrapped only, so these logs are always
+        a separate change."""
         if (
             len(context.tx_log.topics) != 2 or
-            not self.base.is_tracked(context.transaction.from_address) or
-            self._find_name_wrapped_log(node=(node := context.tx_log.topics[1]), context=context) is not None  # noqa: E501
+            not self.base.is_tracked(context.transaction.from_address)
         ):
             return DEFAULT_EVM_DECODING_OUTPUT
+
+        node = context.tx_log.topics[1]
 
         name = self._wrapped_name(node=node, context=context)
         name_str = name if name is not None else f'with namehash 0x{node.hex()}'
