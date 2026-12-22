@@ -110,21 +110,29 @@ describe('useDataIssueSurfaceActions', () => {
     const resolved = createIssue({ state: IssueState.RESOLVED });
     const issues = ref<DataIssue[]>(cached ? [original, first, mismatch] : []);
     const surface = useDataIssueSurfaceActions(vi.fn(), issues, vi.fn());
-    spies.getIssue
-      .mockResolvedValueOnce(ok(first))
-      .mockResolvedValueOnce(ok(mismatch))
-      .mockResolvedValueOnce(ok(first))
-      .mockResolvedValueOnce(ok(resolved));
+    spies.getIssue.mockImplementation(async id => ok(id === 20 ? first : mismatch));
     surface.openDetail(original);
     await surface.openRelatedIssue(20);
     await surface.openRelatedIssue(30);
     expect(get(surface.modelSelectedIssue)?.id).toBe(30);
-    set(issues, cached ? [resolved, first, mismatch] : []);
+    spies.getIssue.mockResolvedValueOnce(ok(first)).mockResolvedValueOnce(ok(resolved));
     await surface.returnToPreviousIssue();
     expect(get(surface.modelSelectedIssue)?.id).toBe(20);
     await surface.returnToPreviousIssue();
     expect(get(surface.modelSelectedIssue)).toEqual(resolved);
-    expect(spies.getIssue).toHaveBeenCalledTimes(cached ? 0 : 4);
+    expect(spies.getIssue).toHaveBeenCalledTimes(cached ? 2 : 4);
+  });
+
+  it('should return to the source of a table link using its latest server state', async () => {
+    const surface = useDataIssueSurfaceActions(vi.fn(), [createIssue(), createIssue({ id: 20 })], vi.fn());
+    await surface.openRelatedIssue(20, 10);
+    expect(get(surface.previousIssueId)).toBe(10);
+    const dismissed = createIssue({ state: IssueState.DISMISSED });
+    spies.getIssue.mockResolvedValueOnce(ok(dismissed));
+    await surface.returnToPreviousIssue();
+    expect(spies.getIssue).toHaveBeenCalledWith(10);
+    expect(get(surface.modelSelectedIssue)).toEqual(dismissed);
+    expect(get(surface.previousIssueId)).toBeUndefined();
   });
 
   it.each(['close', 'select', 'back'] as const)('should discard a late lookup after %s', async (action) => {
@@ -132,6 +140,7 @@ describe('useDataIssueSurfaceActions', () => {
     surface.openDetail(createIssue());
     await surface.openRelatedIssue(15);
     spies.getIssue.mockResolvedValueOnce(ok(createIssue({ id: 20 })));
+    spies.getIssue.mockResolvedValueOnce(ok(createIssue()));
     const pending = surface.openRelatedIssue(20);
     expect(get(surface.detailBusy)).toBe(true);
     const actions = {
@@ -189,7 +198,8 @@ describe('useDataIssueSurfaceActions', () => {
   it('should report deletion on Back and skip the missing ID on the next Back', async () => {
     const surface = useDataIssueSurfaceActions(vi.fn(), [createIssue(), createIssue({ id: 30 })], vi.fn());
     spies.getIssue.mockResolvedValueOnce(ok(createIssue({ id: 20 })))
-      .mockResolvedValueOnce(err({ cause: new Error('gone'), message: 'gone', type: 'not-found' }));
+      .mockResolvedValueOnce(err({ cause: new Error('gone'), message: 'gone', type: 'not-found' }))
+      .mockResolvedValueOnce(ok(createIssue()));
     surface.openDetail(createIssue());
     await surface.openRelatedIssue(20);
     await surface.openRelatedIssue(30);

@@ -64,6 +64,12 @@ function isOutsideReport(timestampMs: number): boolean {
 
 <template>
   <template v-if="context">
+    <p
+      v-if="stop && stop.issueId === null && !stop.groupIdentifier"
+      class="text-xs text-rui-text-secondary"
+    >
+      {{ t('data_issues.cost_basis.balance_stop_deleted') }}
+    </p>
     <RuiAlert
       v-if="lead === 'balance_stop' && stop"
       type="warning"
@@ -124,12 +130,6 @@ function isOutsideReport(timestampMs: number): boolean {
           >
             {{ t('data_issues.detail.open_event', { id: stop.eventIdentifier }) }}
           </RuiButton>
-          <span
-            v-else
-            class="text-rui-text-secondary"
-          >
-            {{ t('data_issues.cost_basis.balance_stop_deleted') }}
-          </span>
         </div>
       </div>
     </RuiAlert>

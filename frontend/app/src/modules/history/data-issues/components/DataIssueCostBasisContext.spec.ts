@@ -91,6 +91,28 @@ describe('dataIssueCostBasisContext', () => {
     expect(wrapper.emitted('open-issue')).toEqual([[401]]);
   });
 
+  it('should explain a deleted stop and still link to the earlier shortfall', async () => {
+    const wrapper = mountContext(makeIssue({
+      missingCostBasisContext: {
+        balanceMismatch: null,
+        balanceStop: {
+          appliesToFirstShortfall: true,
+          eventIdentifier: 99,
+          groupIdentifier: null,
+          issueId: null,
+          negativeAmount: bigNumberify('-1'),
+          timestamp: 1_700_000_000_000,
+        },
+        firstShortfall: { eventIdentifier: 100, issueId: 401, timestamp: 1_750_000_000_000, uncoveredAmount: null },
+        openIssuesCount: 2,
+      },
+    }));
+
+    expect(wrapper.text()).toContain('data_issues.cost_basis.balance_stop_deleted');
+    await wrapper.get('[data-testid="data-issue-cost-basis-review-first"]').trigger('click');
+    expect(wrapper.emitted('open-issue')).toEqual([[401]]);
+  });
+
   it('should render a self note when viewing the earliest shortfall of a multi-issue bucket', () => {
     const issue = makeIssue({
       id: 401,

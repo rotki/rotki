@@ -28,7 +28,8 @@ export function effectiveBalanceStop(context: ContextEvidence): CostBasisBalance
  * @param currentIssueId - when inspecting a single issue, its ID so self-references resolve to `'self'`
  */
 export function costBasisLeadKind(context: ContextEvidence, currentIssueId?: number): CostBasisLeadKind {
-  if (effectiveBalanceStop(context))
+  const stop = effectiveBalanceStop(context);
+  if (stop && (stop.issueId !== null || stop.groupIdentifier))
     return 'balance_stop';
   if (context.firstShortfall.issueId !== currentIssueId)
     return 'first_shortfall';

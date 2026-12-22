@@ -10,6 +10,7 @@ import { useCountFormatter } from '@/modules/assets/amount-display/use-count-for
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import {
+  costBasisLeadKind,
   costBasisTargetIssueId,
   effectiveBalanceStop,
 } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
@@ -32,7 +33,7 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' });
 const { formatCount } = useCountFormatter();
 
-const stop = computed(() => effectiveBalanceStop(group));
+const stop = computed(() => costBasisLeadKind(group) === 'balance_stop' ? effectiveBalanceStop(group) : undefined);
 
 const stopEventRoute = computed<RouteLocationRaw | undefined>(() => {
   const activeStop = get(stop);

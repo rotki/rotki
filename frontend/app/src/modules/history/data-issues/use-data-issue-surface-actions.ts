@@ -38,8 +38,8 @@ export interface UseDataIssueSurfaceActionsReturn {
   onRetry: (id: number) => Promise<void>;
   openDetail: (issue: DataIssue) => void;
   /** Opens another issue (such as an upstream negative balance or first shortfall) in the drawer. */
-  openRelatedIssue: (issueId: number) => Promise<void>;
-  /** The downstream issue the user navigated from inside the drawer, if any. */
+  openRelatedIssue: (issueId: number, sourceId?: number) => Promise<void>;
+  /** The source row or previous drawer issue, if any. */
   previousIssueId: ComputedRef<number | undefined>;
   remediationModalOpen: ComputedRef<boolean>;
   resolveFailure: Readonly<Ref<DataIssueError | undefined>>;
@@ -105,6 +105,12 @@ export function useDataIssueSurfaceActions(
   }
 
   async function fetchTarget(issueId: number, source: DataIssue | undefined, back: boolean, request: number): Promise<DataIssue | undefined> {
+    if (!back) {
+      const cached = toValue(issues).find(item => item.id === issueId);
+      if (cached)
+        return cached;
+    }
+
     set(openingRelated, true);
     const result = await getIssue(issueId);
     if (request !== generation)
@@ -112,7 +118,7 @@ export function useDataIssueSurfaceActions(
 
     set(openingRelated, false);
     if (result.ok)
-      return toValue(issues).find(item => item.id === issueId) ?? result.value;
+      return result.value;
 
     if (back && result.error.type === 'not-found')
       set(history, get(history).slice(0, -1));
@@ -121,20 +127,21 @@ export function useDataIssueSurfaceActions(
     return undefined;
   }
 
-  async function navigateIssue(issueId: number, back: boolean): Promise<void> {
+  async function navigateIssue(issueId: number, back: boolean, sourceId?: number): Promise<void> {
     const current = get(modelDrawerOpen) ? get(modelSelectedIssue) : undefined;
     const request = ++generation;
     set(openingRelated, false);
     if (current?.id === issueId)
       return;
 
-    const target = toValue(issues).find(item => item.id === issueId)
-      ?? await fetchTarget(issueId, current, back, request);
+    const target = await fetchTarget(issueId, current, back, request);
     if (!target || request !== generation)
       return;
 
     if (back)
       set(history, get(history).slice(0, -1));
+    else if (sourceId !== undefined)
+      set(history, [sourceId]);
     else if (current)
       set(history, [...get(history), current.id]);
     openDetail(target);
@@ -263,7 +270,7 @@ export function useDataIssueSurfaceActions(
     onResolveRequest,
     onRetry,
     openDetail: openDetailFresh,
-    openRelatedIssue: async issueId => navigateIssue(issueId, false),
+    openRelatedIssue: async (issueId, sourceId) => navigateIssue(issueId, false, sourceId),
     previousIssueId,
     remediationModalOpen,
     resolveFailure,

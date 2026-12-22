@@ -77,7 +77,7 @@ describe('dataIssueCostBasisGroups', () => {
 
     expect(wrapper.find('[data-testid="data-issue-cost-basis-outside-report"]').exists()).toBe(true);
     await wrapper.get('[data-testid="data-issue-cost-basis-group-action"]').trigger('click');
-    expect(wrapper.emitted('open-issue')).toEqual([[99]]);
+    expect(wrapper.emitted('open-issue')).toEqual([[{ issueId: 99, sourceId: group.firstShortfall.issueId }]]);
   });
 
   it('should show an earlier shortfall and its report warning before the mismatch evidence', async () => {
@@ -94,7 +94,7 @@ describe('dataIssueCostBasisGroups', () => {
     expect(row.get('[data-testid="data-issue-cost-basis-outside-report"]').text()).toBe('data_issues.cost_basis.outside_report');
     expect(row.text()).toContain('1780000000000');
     await row.get('[data-testid="data-issue-cost-basis-group-action"]').trigger('click');
-    expect(wrapper.emitted('open-issue')).toEqual([[group.firstShortfall.issueId]]);
+    expect(wrapper.emitted('open-issue')).toEqual([[{ issueId: group.firstShortfall.issueId }]]);
   });
 
   it('should fall back to open-event when the balance stop issue was dismissed', async () => {
@@ -117,6 +117,24 @@ describe('dataIssueCostBasisGroups', () => {
       name: '/history/events/',
       query: { targetGroupIdentifier: '1000xstop' },
     });
+  });
+
+  it('should open the first shortfall when both the stop issue and its event are gone', async () => {
+    const group = makeGroup(1, {
+      balanceStop: {
+        appliesToFirstShortfall: true,
+        eventIdentifier: 260543,
+        groupIdentifier: null,
+        issueId: null,
+        negativeAmount: bigNumberify('-1.47'),
+        timestamp: 1_726_921_510_000,
+      },
+    });
+    const wrapper = mountGroups({ groups: [group], groupsCount: 1 });
+    const action = wrapper.get('[data-testid="data-issue-cost-basis-group-action"]');
+    expect(action.text()).toBe('data_issues.cost_basis.review_first_shortfall');
+    await action.trigger('click');
+    expect(wrapper.emitted('open-issue')).toEqual([[{ issueId: group.firstShortfall.issueId }]]);
   });
 
   it('should collapse and expand the queue via the toggle button', async () => {

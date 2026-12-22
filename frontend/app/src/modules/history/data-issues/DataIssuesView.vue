@@ -42,6 +42,7 @@ const {
   combinedActionFailure,
   confirmedActive,
   confirmedCount,
+  costBasisOnly,
   costBasisSummary,
   counts,
   detect,
@@ -338,12 +339,13 @@ onMounted(async () => {
         :default-expanded="expandCostBasisGroupsByDefault"
         :report-from-timestamp="pnlScope?.fromTimestamp"
         :disabled="drawerBusy"
-        @open-issue="openRelatedIssue($event)"
+        @open-issue="openRelatedIssue($event.issueId, $event.sourceId)"
         @open-event="navigateTo($event)"
       />
 
       <DataIssuesTable
         v-model:pagination="modelPagination"
+        :cost-basis-only="costBasisOnly"
         :rows="state.data"
         :spam-assessments="spamAssessments"
         :spam-unavailable="spamStatus === 'unavailable'"
@@ -351,7 +353,7 @@ onMounted(async () => {
         :empty-description="emptyDescription"
         :show-clear-filters="isEmpty && hasActiveFilters"
         @open="openDetail($event)"
-        @open-issue="openRelatedIssue($event)"
+        @open-issue="openRelatedIssue($event.issueId, $event.sourceId)"
         @goto="navigateTo($event)"
         @dismiss="onDismiss($event.id)"
         @reopen="onReopen($event.id)"

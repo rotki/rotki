@@ -3,7 +3,6 @@ import type { RouteLocationRaw } from 'vue-router';
 import type { SpamAssessment } from '@/modules/assets/spam/use-spam-assessments';
 import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import { type DataTableColumn, RuiButton, RuiDataTable, RuiIcon, RuiTooltip, type TablePaginationData } from '@rotki/ui-library';
-import { get } from '@vueuse/shared';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
@@ -23,6 +22,7 @@ import TimeAgoDisplay from '@/modules/shell/components/display/TimeAgoDisplay.vu
 const pagination = defineModel<TablePaginationData>('pagination', { required: true });
 
 const {
+  costBasisOnly = false,
   emptyDescription,
   loading = false,
   rows,
@@ -30,6 +30,7 @@ const {
   spamAssessments,
   spamUnavailable = false,
 } = defineProps<{
+  costBasisOnly?: boolean;
   rows: DataIssue[];
   loading?: boolean;
   emptyDescription: string;
@@ -40,7 +41,7 @@ const {
 
 const emit = defineEmits<{
   'open': [issue: DataIssue];
-  'open-issue': [issueId: number];
+  'open-issue': [target: { issueId: number; sourceId: number }];
   'goto': [route: RouteLocationRaw];
   'dismiss': [issue: DataIssue];
   'reopen': [issue: DataIssue];
@@ -66,9 +67,6 @@ function eventRouteFor(issue: DataIssue): RouteLocationRaw | undefined {
 
 const { spamMarker } = useSpamMarker();
 
-const costBasisOnly = computed<boolean>(() =>
-  rows.length > 0 && rows.every(row => row.missingCostBasisContext !== undefined));
-
 function costBasisContextBadge(issue: DataIssue): { label: string; targetIssueId?: number; warning?: boolean } | undefined {
   if (!issue.missingCostBasisContext)
     return undefined;
@@ -81,13 +79,13 @@ function costBasisContextBadge(issue: DataIssue): { label: string; targetIssueId
     return { label: t('data_issues.cost_basis.earlier_shortfall_badge'), targetIssueId };
   if (lead === 'balance_mismatch')
     return { label: t('data_issues.cost_basis.balance_mismatch_badge'), targetIssueId };
-  if (get(costBasisOnly))
+  if (costBasisOnly)
     return { label: t('data_issues.cost_basis.first_shortfall_badge') };
   return undefined;
 }
 
 const headers = computed<DataTableColumn<DataIssue>[]>(() => [
-  { key: 'kind', label: get(costBasisOnly) ? t('data_issues.headers.context') : t('data_issues.headers.kind') },
+  { key: 'kind', label: costBasisOnly ? t('data_issues.headers.context') : t('data_issues.headers.kind') },
   { cellClass: 'max-w-50', key: 'asset', label: t('common.asset') },
   { key: 'account', label: t('common.account') },
   { key: 'state', label: t('data_issues.headers.state') },
@@ -136,7 +134,7 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => [
           class="inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-sm text-caption hover:underline focus-visible:focus-ring"
           :class="costBasisContextBadge(row)!.warning ? 'text-rui-warning' : 'text-rui-link'"
           data-testid="data-issue-cost-basis-context-link"
-          @click.stop="emit('open-issue', costBasisContextBadge(row)!.targetIssueId!)"
+          @click.stop="emit('open-issue', { issueId: costBasisContextBadge(row)!.targetIssueId!, sourceId: row.id })"
         >
           <RuiIcon
             v-if="costBasisContextBadge(row)!.warning"

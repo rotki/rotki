@@ -24,7 +24,7 @@ const {
 
 const emit = defineEmits<{
   'open-event': [route: RouteLocationRaw];
-  'open-issue': [issueId: number];
+  'open-issue': [target: { issueId: number; sourceId?: number }];
 }>();
 
 const GROUPS_PER_PAGE = 5;
@@ -36,6 +36,16 @@ const contentId = useId();
 const expanded = ref<boolean>(defaultExpanded);
 const visibleGroups = ref<number>(GROUPS_PER_PAGE);
 
+const displayedGroups = computed<MissingCostBasisGroup[]>(() =>
+  summary.groups.slice(0, get(visibleGroups)));
+
+function openIssue(issueId: number, firstShortfallId: number): void {
+  if (issueId === firstShortfallId)
+    emit('open-issue', { issueId });
+  else
+    emit('open-issue', { issueId, sourceId: firstShortfallId });
+}
+
 watch(() => defaultExpanded, (next) => {
   set(expanded, next);
 });
@@ -43,9 +53,6 @@ watch(() => defaultExpanded, (next) => {
 watch(() => summary.groupsCount, () => {
   set(visibleGroups, GROUPS_PER_PAGE);
 });
-
-const displayedGroups = computed<MissingCostBasisGroup[]>(() =>
-  summary.groups.slice(0, get(visibleGroups)));
 </script>
 
 <template>
@@ -91,7 +98,7 @@ const displayedGroups = computed<MissingCostBasisGroup[]>(() =>
           :group="group"
           :disabled="disabled"
           :report-from-timestamp="reportFromTimestamp"
-          @open-issue="emit('open-issue', $event)"
+          @open-issue="openIssue($event, group.firstShortfall.issueId)"
           @open-event="emit('open-event', $event)"
         />
       </ul>
