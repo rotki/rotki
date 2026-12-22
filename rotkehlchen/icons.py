@@ -188,18 +188,19 @@ class IconManager:
                 os.replace(staged.name, destination)
                 for extension in ALLOWED_ICON_EXTENSIONS:
                     if extension != icon_path.suffix:
-                        destination.with_suffix(extension).unlink(missing_ok=True)
+                        stale = self.custom_icons_dir / f'{quoted_identifier}{extension}'
+                        stale.unlink(missing_ok=True)
 
     def delete_icon(self, asset: AssetWithNameAndType) -> None:
         """
         Tries to find and delete the cache of an icon in both the custom icons
         and default icons directory.
         """
+        asset_id_quoted = urllib.parse.quote_plus(asset.identifier)
         with self._custom_icon_lock:
-            if (icon_path := self.custom_iconfile_path(asset)) is not None:
-                icon_path.unlink(missing_ok=True)
+            for extension in ALLOWED_ICON_EXTENSIONS:
+                (self.custom_icons_dir / f'{asset_id_quoted}{extension}').unlink(missing_ok=True)
 
         # colibri may have saved it with any extension, or left a not found marker
-        asset_id_quoted = urllib.parse.quote_plus(asset.identifier)
         for suffix in (*ALLOWED_ICON_EXTENSIONS, NOT_FOUND_ICON_MARKER_SUFFIX):
             (self.icons_dir / f'{asset_id_quoted}_small{suffix}').unlink(missing_ok=True)
