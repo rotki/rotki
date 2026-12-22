@@ -31,15 +31,18 @@ pnpm run live-check start --mode web        # or --mode electron
 It prints JSON: `session`, `urls` (`app`, `core`, `starling`, `colibri`, and `cdp` for Electron),
 `logs`, and the `stop` command. Use those values; never assume ports. The first run compiles Rust
 services and can take minutes. On failure it prints `{ "error" }` with the launcher log's tail and
-has already cleaned up: see [references/troubleshooting.md](references/troubleshooting.md).
+has already cleaned up: see [references/troubleshooting.md](references/troubleshooting.md). If
+`start` itself is interrupted, the stack keeps running: find it with `pnpm run live-check list` and
+stop it.
 
 Never start the app any other way for a check, and never stop, reuse or log into a stack you did
 not start: other agents and the developer run their own on this machine.
 
 ## 3. Profile
 
-The instance is empty. Create a throwaway user and log in **through the app**. A real or copied
-profile is for when the user asks for one, with premium sync turned off first:
+The instance is empty. Create a throwaway user and log in **through the app**. For data to work
+with, use the repo's e2e fixtures or a test fixture DB. A real or copied profile is for when the
+user asks for one, with premium sync turned off first. All three are in
 [references/profiles.md](references/profiles.md).
 
 ## 4. Verify

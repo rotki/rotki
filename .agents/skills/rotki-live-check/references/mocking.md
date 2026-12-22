@@ -75,6 +75,11 @@ unrelated backend tasks vanish from the app:
 
 - Read `window.__hits` before trusting what the screen shows. An empty table with no hit means
   the stub never ran.
+- A failed task or refresh shows as a failed row in the background-work dock (bottom right), not
+  as a toast or an inline message, and the data already on screen stays. Look there before
+  reporting that a failure is swallowed.
+- To switch fakes on and off without a reload, have the wrapper read a `window.__fail` set of
+  `METHOD /path` routes and change it with `evaluate_script`.
 - Shape the fixture to the cases under review: an added and a removed item, a count of 1, an
   empty list, a missing optional field. A happy-path fixture reviews nothing.
 - In the report, say which results came from fakes and which from the real backend.

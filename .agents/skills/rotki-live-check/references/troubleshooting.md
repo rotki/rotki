@@ -54,6 +54,9 @@ machine. Never delete `.starling.lock` in a data dir.
   setter plus a bubbling `input` event.
 - A browser pane that is not visible runs no animation frames: transitions freeze and screenshots
   crop. Judge motion and layout only with the page on screen.
+- The a11y snapshot lists nav links inside collapsed sidebar groups, and clicking one times out.
+  Expand the group first, or set `location.hash = '#/route'` from `evaluate_script` (same
+  document, so a fetch wrapper stays installed).
 - A resize can no-op: read `window.innerWidth` back. A narrow window turns the nav rail into a
   drawer that closes on any outside click.
 - A quiet console is not evidence that a request happened. Assert it in the network list or the

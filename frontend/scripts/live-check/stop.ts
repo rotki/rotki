@@ -97,10 +97,6 @@ async function stopProcesses(record: SessionRecord, slot: number | undefined, ma
   );
 }
 
-/**
- * Stops a session this checkout started, then removes what that session created: the instance,
- * its port slot, the session's env block and its record. The launcher log is kept as evidence.
- */
 /** The session's record, once it is clear this checkout may stop it. */
 function ownedSession(session: string, checkout: string): SessionRecord {
   if (!isSessionName(session))
@@ -123,11 +119,14 @@ function plannedRemovals(record: SessionRecord, instanceDir: string, keepInstanc
 
 async function removeCreated(record: SessionRecord, instanceDir: string, keepInstance: boolean): Promise<string[]> {
   const removed: string[] = [];
-  if (!keepInstance && fs.existsSync(instanceDir)) {
+  if (!keepInstance) {
+    // Called even when the dir is gone, so the port slot is still released.
+    const existed = fs.existsSync(instanceDir);
     await cleanInstance(record.session, { yes: true, envFile: managedEnvFile(record.session) });
     if (fs.existsSync(instanceDir))
       throw new Error(`could not remove ${instanceDir}; the session files were kept`);
-    removed.push(instanceDir);
+    if (existed)
+      removed.push(instanceDir);
   }
   if (record.isolatedUserData && fs.existsSync(record.isolatedUserData)) {
     fs.rmSync(record.isolatedUserData, { recursive: true, force: true });
@@ -136,6 +135,10 @@ async function removeCreated(record: SessionRecord, instanceDir: string, keepIns
   return [...removed, ...removeSessionFiles(record.session)];
 }
 
+/**
+ * Stops a session this checkout started, then removes what that session created: the instance,
+ * its port slot, the session's env block and its record. The launcher log is kept as evidence.
+ */
 export async function stopSession(session: string, checkout: string, opts: StopOptions = {}): Promise<StopResult> {
   const record = ownedSession(session, checkout);
   const instanceDir = resolveInstanceDir(session);
