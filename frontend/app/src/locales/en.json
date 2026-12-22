@@ -6417,6 +6417,10 @@
       "shown": "{shown} of {total} shown"
     },
     "each": "each",
+    "empty_actions": {
+      "accounts": "Go to EVM accounts",
+      "history": "Go to history"
+    },
     "empty_filter": "No NFTs matching the filter parameters",
     "empty_subtitle": "rotki finds NFTs in the transaction history of your EVM accounts, so load the history first. For NFTs that others sent you, such as airdrops, use Re-detect tokens on the EVM accounts page.",
     "empty_title": "No NFTs detected",
