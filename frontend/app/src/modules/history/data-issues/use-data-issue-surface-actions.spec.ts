@@ -170,6 +170,22 @@ describe('useDataIssueSurfaceActions', () => {
     expect(get(surface.detailBusy)).toBe(false);
   });
 
+  it('should name the missing related issue and keep the current issue open', async () => {
+    const surface = useDataIssueSurfaceActions(vi.fn(), [], vi.fn());
+    surface.openDetail(createIssue());
+    spies.getIssue.mockResolvedValueOnce(err({ cause: new Error('gone'), message: 'Issue removed', type: 'not-found' }));
+
+    await surface.openRelatedIssue(42);
+
+    expect(get(surface.detailFailure)).toMatchObject({
+      failure: { message: 'Issue removed' },
+      title: 'data_issues.detail.open_related_error::42',
+    });
+    expect(get(surface.modelDrawerOpen)).toBe(true);
+    expect(get(surface.modelSelectedIssue)?.id).toBe(10);
+    expect(get(surface.previousIssueId)).toBeUndefined();
+  });
+
   it('should report deletion on Back and skip the missing ID on the next Back', async () => {
     const surface = useDataIssueSurfaceActions(vi.fn(), [createIssue(), createIssue({ id: 30 })], vi.fn());
     spies.getIssue.mockResolvedValueOnce(ok(createIssue({ id: 20 })))
@@ -178,7 +194,7 @@ describe('useDataIssueSurfaceActions', () => {
     await surface.openRelatedIssue(20);
     await surface.openRelatedIssue(30);
     await surface.returnToPreviousIssue();
-    expect(get(surface.detailFailure)).toMatchObject({ failure: { message: 'gone' }, title: 'data_issues.detail.refresh_error' });
+    expect(get(surface.detailFailure)).toMatchObject({ failure: { message: 'gone' }, title: 'data_issues.detail.open_related_error::20' });
     expect(get(surface.modelSelectedIssue)?.id).toBe(30);
     await surface.returnToPreviousIssue();
     expect(get(surface.modelSelectedIssue)?.id).toBe(10);

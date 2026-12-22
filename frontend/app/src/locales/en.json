@@ -3358,6 +3358,7 @@
       "negative_balance_cause": "An earlier {asset} transaction is probably missing or recorded incorrectly.",
       "no_attempts": "No automatic checks or fixes have been attempted yet.",
       "open_event": "Open event #{id}",
+      "open_related_error": "Could not open related issue #{id}",
       "redecoding_failed": "rotki could not compare the customized transactions with the current decoder. Your saved events were left unchanged.",
       "redecoding_would_change_balance": "Current decoding differs from your saved events for this account and asset. Your saved events are unchanged. Whether these differences resolve the negative balance has not been verified.",
       "redecoding_would_not_change_balance": "Current decoding has the same effect on this account and asset balance as your saved events. Your saved events are unchanged.",

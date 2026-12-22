@@ -117,7 +117,7 @@ export function useDataIssueSurfaceActions(
     if (back && result.error.type === 'not-found')
       set(history, get(history).slice(0, -1));
     if (!isRequestCancellation(result.error.cause))
-      failureSlot.report(source?.id ?? issueId, t('data_issues.detail.refresh_error'), result.error);
+      failureSlot.report(source?.id ?? issueId, t('data_issues.detail.open_related_error', { id: issueId }), result.error);
     return undefined;
   }
 
