@@ -22,6 +22,31 @@ NAME_REGISTERED_SINGLE_COST_ABI: Final = '{"anonymous":false,"inputs":[{"indexed
 NAME_REGISTERED_BASE_COST_AND_PREMIUM: Final = b"i\xe3\x7f\x15\x1e\xb9\x8a\ta\x8d\xda\xa8\x0c\x8c\xfa\xf1\xceY\x96\x86|H\x9fE\xb5U\xb4\x12'\x1e\xbf'"  # noqa: E501
 NAME_REGISTERED_BASE_COST_AND_PREMIUM_ABI: Final = '{"anonymous":false,"inputs":[{"indexed":false,"internalType":"string","name":"name","type":"string"},{"indexed":true,"internalType":"bytes32","name":"label","type":"bytes32"},{"indexed":true,"internalType":"address","name":"owner","type":"address"},{"indexed":false,"internalType":"uint256","name":"baseCost","type":"uint256"},{"indexed":false,"internalType":"uint256","name":"premium","type":"uint256"},{"indexed":false,"internalType":"uint256","name":"expires","type":"uint256"}],"name":"NameRegistered","type":"event"}'  # noqa: E501
 
+# The NameWrapper holds wrapped names and gives their owners an ERC1155 token whose id is the
+# namehash of the name. See https://docs.ens.domains/wrapper/overview
+ENS_NAME_WRAPPER: Final = string_to_evm_address('0xD4416b13d2b3a9aBae7AcD5D6C2BbDBE25686401')
+# NameWrapped(bytes32 indexed node, bytes name, address owner, uint32 fuses, uint64 expiry)
+NAME_WRAPPED: Final = b'\x8c\xe7\x01>\x8a\xbe\xbcU\xc3\x89\nh\xf5\xa2|g\xc3\xf7\xef\xa6NXM\xe5\xfb"6<`o\xd3@'  # noqa: E501
+# NameUnwrapped(bytes32 indexed node, address owner)
+NAME_UNWRAPPED: Final = b'\xee+\xa1\x19\\e\xbc\xf2\x18\xa8=\x87C5\xc6\xbf\x9d\x90g\xb4\xc6r\xf3\xc3\xbf\x16\xcf@\xdeu\x86\xc4'  # noqa: E501
+# FusesSet(bytes32 indexed node, uint32 fuses)
+FUSES_SET: Final = b'9\x87?\x00\xc8\x0fO\x94\xb7\xbd\x15\x94\xae\xbc\xf6P\xf0\x03T[t\x82MW\xdd\xf4\x93\x9e?\xf3\xa3K'  # noqa: E501
+# ExpiryExtended(bytes32 indexed node, uint64 expiry)
+EXPIRY_EXTENDED: Final = b'\xf6u\x81Z\x08\x173\x8f\x93\xa7\xdaC?k\xd5\xf5T/\x10)\xb1\x1bEQ\x91\xac\x96\xc7\xf6\xa9\xb12'  # noqa: E501
+# The fuses that can be burned on a wrapped name, from the NameWrapper contract
+NAME_WRAPPER_FUSES: Final = (
+    (1, 'CANNOT_UNWRAP'),
+    (2, 'CANNOT_BURN_FUSES'),
+    (4, 'CANNOT_TRANSFER'),
+    (8, 'CANNOT_SET_RESOLVER'),
+    (16, 'CANNOT_SET_TTL'),
+    (32, 'CANNOT_CREATE_SUBDOMAIN'),
+    (64, 'CANNOT_APPROVE'),
+    (1 << 16, 'PARENT_CANNOT_CONTROL'),
+    (1 << 17, 'IS_DOT_ETH'),
+    (1 << 18, 'CAN_EXTEND_EXPIRY'),
+)
+
 # ENS v2 (https://docs.ens.domains/learn/deployments)
 ENS_V2_ETH_REGISTRY: Final = string_to_evm_address('0xf60aba43E1f7F3DAB1186Ff03B561401C9Df85E2')
 ENS_V2_UNLOCKED_MIGRATION_CONTROLLER: Final = string_to_evm_address('0xaB821Ca676CF2e0790Fa273526a165CFa86aEB64')  # noqa: E501
