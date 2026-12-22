@@ -41,6 +41,9 @@ from rotkehlchen.history.data_issues.bucket_state import (
     wallet_bucket_assets,
 )
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.cost_basis_context import (
+    get_missing_cost_basis_contexts_for_issues,
+)
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.reconciliation import get_reconciliation_report
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -1069,6 +1072,7 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
             'detail': f'{pending} transactions of the account are not decoded yet',
         })
 
+    cost_basis_context = None
     if issue.kind in (IssueKind.NEGATIVE_BALANCE, IssueKind.REBASING_TOKEN):
         _explain_negative_balance(
             database=database,
@@ -1147,6 +1151,11 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
             'direction': payload.get('direction'),
         }
     elif issue.kind == IssueKind.MISSING_COST_BASIS:
+        with database.conn.read_ctx() as cursor:
+            cost_basis_context = get_missing_cost_basis_contexts_for_issues(
+                cursor=cursor,
+                issues=(issue,),
+            ).get(issue.id)
         payload = issue.payload
         explanation['facts'] |= {
             'requested_amount': payload.get('requested_amount'),
@@ -1154,6 +1163,8 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
             'uncovered_amount': payload.get('uncovered_amount'),
             'fallback_basis': payload.get('fallback_basis'),
         }
+        if cost_basis_context is not None:
+            explanation['facts']['missing_cost_basis_context'] = cost_basis_context
     elif issue.kind == IssueKind.INCOMPLETE_SWAP:
         payload = issue.payload
         explanation['facts'] |= {
@@ -1177,7 +1188,10 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
                 event_identifier=event_identifier,
             ))
 
-    explanation['suggested_actions'] = build_suggested_actions(issue)
+    explanation['suggested_actions'] = build_suggested_actions(
+        issue=issue,
+        cost_basis_context=cost_basis_context,
+    )
 
     if issue.state in (IssueState.DISMISSED, IssueState.RESOLVED) and issue.payload.get(
         'resolution',

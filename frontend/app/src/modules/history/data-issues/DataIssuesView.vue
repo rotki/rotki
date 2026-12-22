@@ -3,9 +3,9 @@ import { RuiAlert, RuiButton, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui
 import { get, set } from '@vueuse/shared';
 import { computed, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useRouter } from 'vue-router';
 import { usePillBarLabels } from '@/modules/core/table/pill/composables/use-pill-bar-labels';
 import PillFilterBar from '@/modules/core/table/pill/PillFilterBar.vue';
+import DataIssueCostBasisGroups from '@/modules/history/data-issues/components/DataIssueCostBasisGroups.vue';
 import DataIssueDetailDrawer from '@/modules/history/data-issues/components/DataIssueDetailDrawer.vue';
 import DataIssueRemediationModals from '@/modules/history/data-issues/components/DataIssueRemediationModals.vue';
 import DataIssuesProcessingState from '@/modules/history/data-issues/components/DataIssuesProcessingState.vue';
@@ -29,7 +29,7 @@ const { mainPage = false } = defineProps<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
-const router = useRouter();
+
 const pillLabels = usePillBarLabels();
 
 const {
@@ -42,6 +42,8 @@ const {
   combinedActionFailure,
   confirmedActive,
   confirmedCount,
+  costBasisOnly,
+  costBasisSummary,
   counts,
   detect,
   detectFailure,
@@ -69,6 +71,9 @@ const {
   modelResolveOpen,
   modelSelectedIssue,
   modelSubModalOpen,
+  navigateTo,
+  openRelatedIssue,
+  previousIssueId,
   onDismiss,
   onReopen,
   onResolveConfirm,
@@ -82,6 +87,7 @@ const {
   reloadAll,
   remediationModalOpen,
   resolveFailure,
+  returnToPreviousIssue,
   runRemediation,
   selectConfirmed,
   selectState,
@@ -109,6 +115,13 @@ const assessedIssues = computed<ListedDataIssue[]>(() => {
 });
 
 const { assessments: spamAssessments, getSpamAssessment, status: spamStatus } = useDataIssuesSpamAssessments(assessedIssues);
+
+const expandCostBasisGroupsByDefault = computed<boolean>(() => {
+  const summary = get(costBasisSummary);
+  if (!get(pnlScope) || !summary)
+    return false;
+  return summary.groups.some(group => group.matchingIssuesCount > 1 || group.balanceStop?.appliesToFirstShortfall);
+});
 
 const emptyDescription = computed<string>(() =>
   get(hasActiveFilters)
@@ -299,6 +312,15 @@ onMounted(async () => {
                   : t('data_issues.pnl_scope.description_all_time')
               }}
             </span>
+            <template v-if="costBasisSummary">
+              <span>
+                {{ t('data_issues.pnl_scope.cost_basis', { count: state.found }, state.found) }}
+                {{ t('data_issues.pnl_scope.cost_basis_across', { count: costBasisSummary.groupsCount }, costBasisSummary.groupsCount) }}
+              </span>
+              <span v-if="state.found > costBasisSummary.groupsCount">
+                {{ t('data_issues.pnl_scope.cost_basis_relationship') }}
+              </span>
+            </template>
           </div>
           <RuiButton
             size="sm"
@@ -311,8 +333,19 @@ onMounted(async () => {
         </div>
       </RuiAlert>
 
+      <DataIssueCostBasisGroups
+        v-if="costBasisSummary && costBasisSummary.groups.length > 0"
+        :summary="costBasisSummary"
+        :default-expanded="expandCostBasisGroupsByDefault"
+        :report-from-timestamp="pnlScope?.fromTimestamp"
+        :disabled="drawerBusy"
+        @open-issue="openRelatedIssue($event.issueId, $event.sourceId)"
+        @open-event="navigateTo($event)"
+      />
+
       <DataIssuesTable
         v-model:pagination="modelPagination"
+        :cost-basis-only="costBasisOnly"
         :rows="state.data"
         :spam-assessments="spamAssessments"
         :spam-unavailable="spamStatus === 'unavailable'"
@@ -320,7 +353,8 @@ onMounted(async () => {
         :empty-description="emptyDescription"
         :show-clear-filters="isEmpty && hasActiveFilters"
         @open="openDetail($event)"
-        @goto="router.push($event)"
+        @open-issue="openRelatedIssue($event.issueId, $event.sourceId)"
+        @goto="navigateTo($event)"
         @dismiss="onDismiss($event.id)"
         @reopen="onReopen($event.id)"
         @retry="onRetry($event.id)"
@@ -347,11 +381,14 @@ onMounted(async () => {
       :busy="drawerBusy"
       :modal-open="remediationModalOpen || modelResolveOpen"
       :failure="drawerFailure"
+      :review-context="{ previousIssueId, reportFromTimestamp: pnlScope?.fromTimestamp }"
       @dismiss="onDismiss($event)"
+      @open-issue="openRelatedIssue($event)"
       @remediate="runRemediation($event)"
       @reopen="onReopen($event)"
       @retry="onRetry($event)"
       @resolve="onResolveRequest()"
+      @return-previous="returnToPreviousIssue()"
     />
 
     <ResolveManuallyDialog

@@ -10,6 +10,7 @@ import { useI18n } from 'vue-i18n';
 import { type RouteLocationRaw, useRouter } from 'vue-router';
 import { msg } from '@/message-key';
 import DataIssueBalanceMismatchSummary from '@/modules/history/data-issues/components/DataIssueBalanceMismatchSummary.vue';
+import DataIssueCostBasisContext from '@/modules/history/data-issues/components/DataIssueCostBasisContext.vue';
 import DataIssueDescription from '@/modules/history/data-issues/components/DataIssueDescription.vue';
 import DataIssueInlineActions from '@/modules/history/data-issues/components/DataIssueInlineActions.vue';
 import DataIssueNegativeBalanceSummary from '@/modules/history/data-issues/components/DataIssueNegativeBalanceSummary.vue';
@@ -17,16 +18,18 @@ import { IssueKind } from '@/modules/history/data-issues/constants';
 import { describeIssue, type NegativeBalanceValues, negativeBalanceValues, relatedEventRoute } from '@/modules/history/data-issues/transforms';
 import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 
-const { activeAction, busy = false, issue, succeededAction } = defineProps<{
+const { activeAction, busy = false, issue, reportFromTimestamp, succeededAction } = defineProps<{
   issue: DataIssue;
   activeAction?: InlineRemediationAction;
   succeededAction?: InlineRemediationAction;
   busy?: boolean;
+  reportFromTimestamp?: number;
 }>();
 
 const emit = defineEmits<{
-  close: [];
-  remediate: [request: RemediationRequest];
+  'close': [];
+  'open-issue': [issueId: number];
+  'remediate': [request: RemediationRequest];
 }>();
 
 type Amount = IssueDescription['amounts'][string];
@@ -94,6 +97,11 @@ async function goToRelatedEvent(): Promise<void> {
   emit('close');
   await router.push(link);
 }
+
+async function openEventRoute(route: RouteLocationRaw): Promise<void> {
+  emit('close');
+  await router.push(route);
+}
 </script>
 
 <template>
@@ -134,6 +142,13 @@ async function goToRelatedEvent(): Promise<void> {
         </dd>
       </template>
     </dl>
+    <DataIssueCostBasisContext
+      :issue="issue"
+      :busy="busy"
+      :report-from-timestamp="reportFromTimestamp"
+      @open-issue="emit('open-issue', $event)"
+      @open-event="openEventRoute($event)"
+    />
     <DataIssueInlineActions
       :issue="issue"
       :active-action="activeAction"

@@ -94,6 +94,39 @@ describe('data-issues table', () => {
     markedAssets.clear();
   });
 
+  it('should open the earliest shortfall from a downstream cost basis row', async () => {
+    const wrapper = createWrapper([createIssue({
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: {
+        balanceMismatch: null,
+        balanceStop: null,
+        firstShortfall: { eventIdentifier: 45, issueId: 7, timestamp: 1710000000000, uncoveredAmount: null },
+        openIssuesCount: 2,
+      },
+    })]);
+
+    await wrapper.get('[data-testid="data-issue-cost-basis-context-link"]').trigger('click');
+    expect(wrapper.emitted('open-issue')).toEqual([[{ issueId: 7, sourceId: 1 }]]);
+  });
+
+  it('should use the kind filter for the header and chips even when every row has context', async () => {
+    const wrapper = createWrapper([createIssue({
+      kind: IssueKind.MISSING_COST_BASIS,
+      missingCostBasisContext: {
+        balanceMismatch: null,
+        balanceStop: null,
+        firstShortfall: { eventIdentifier: 45, issueId: 1, timestamp: 1710000000000, uncoveredAmount: null },
+        openIssuesCount: 1,
+      },
+    })]);
+
+    expect(wrapper.text()).toContain('data_issues.headers.kind');
+    expect(wrapper.findComponent({ name: 'DataIssueKindChip' }).exists()).toBe(true);
+    await wrapper.setProps({ costBasisOnly: true });
+    expect(wrapper.text()).toContain('data_issues.headers.context');
+    expect(wrapper.findComponent({ name: 'DataIssueKindChip' }).exists()).toBe(false);
+  });
+
   it('should name the protocol under the account of a row that has one', () => {
     const wrapper = createWrapper([createIssue({ id: 1, protocol: 'uniswap-v3' })]);
     const counterparty = wrapper.findComponent(CounterpartyDisplay);

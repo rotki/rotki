@@ -8,6 +8,7 @@ import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
 import { useArchiveNodes } from '@/modules/history/balances/use-archive-nodes';
 import { type DivergenceBoundaryEvent, useBalanceDivergence } from '@/modules/history/balances/use-balance-divergence';
 import { IssueKind } from '@/modules/history/data-issues/constants';
+import { costBasisDivergenceTimestamp } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
 import { dataIssueDivergenceKey, useDataIssueDivergenceStore } from '@/modules/history/data-issues/use-data-issue-divergence-store';
 import { PinnedNames } from '@/modules/session/types';
 import { usePinnedPanel } from '@/modules/shell/pinned/use-pinned-panel';
@@ -23,6 +24,8 @@ interface UseDataIssueDivergenceReturn {
   loading: ComputedRef<boolean>;
   missingArchive: ComputedRef<boolean>;
   search: () => Promise<void>;
+  /** Effective inclusive upper bound (ms) queried on-chain and shown in the scope tooltip. */
+  searchTimestamp: ComputedRef<number>;
   status: ComputedRef<HistoricalBalanceDivergenceResponse['status'] | undefined>;
   summary: ComputedRef<string | undefined>;
   summaryInFooter: ComputedRef<boolean>;
@@ -49,13 +52,16 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     const selectedChain = get(chain);
     return selectedChain ? getChainName(selectedChain) : '';
   });
+  const searchTimestamp = computed<number>(() => costBasisDivergenceTimestamp(toValue(issue)));
+
   const payload = computed<HistoricalBalanceDivergencePayload | undefined>(() => {
     const current = toValue(issue);
     const selectedChain = get(chain);
     const evmChain = selectedChain ? getEvmChainName(selectedChain) : undefined;
-    const balanceIssue = current.kind === IssueKind.NEGATIVE_BALANCE
-      || current.kind === IssueKind.CURRENT_BALANCE_MISMATCH;
-    if (!isAccountingUpdateEnabled() || !balanceIssue || current.protocol
+    const searchableKind = current.kind === IssueKind.NEGATIVE_BALANCE
+      || current.kind === IssueKind.CURRENT_BALANCE_MISMATCH
+      || current.kind === IssueKind.MISSING_COST_BASIS;
+    if (!isAccountingUpdateEnabled() || !searchableKind || current.protocol
       || !evmChain || !current.asset || !current.locationLabel) {
       return undefined;
     }
@@ -64,7 +70,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
       address: current.locationLabel,
       asset: current.asset,
       evmChain,
-      toTimestamp: Math.floor(current.tsEnd / 1000),
+      toTimestamp: Math.floor(get(searchTimestamp) / 1000),
     };
   });
 
@@ -117,6 +123,7 @@ export function useDataIssueDivergence(issue: MaybeRefOrGetter<DataIssue>): UseD
     loading,
     missingArchive,
     search,
+    searchTimestamp,
     status,
     summary: divergence.summary,
     summaryInFooter: divergence.summaryInFooter,

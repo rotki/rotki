@@ -74,13 +74,16 @@ const {
   onResolveRequest,
   onRetry,
   openDetail,
+  openRelatedIssue,
   panelFields,
+  previousIssueId,
   processingStatus,
   processNow,
   refreshList,
   reloadAll,
   remediationModalOpen,
   resolveFailure,
+  returnToPreviousIssue,
   runRemediation,
   selectedSpamAssessment,
   visibleRows,
@@ -364,12 +367,15 @@ onMounted(() => {
         :spam-assessment="selectedSpamAssessment"
         :busy="detailBusy"
         :failure="detailFailure"
+        :review-context="{ previousIssueId }"
         @close="modelDrawerOpen = false"
         @dismiss="onDismiss($event)"
+        @open-issue="openRelatedIssue($event)"
         @remediate="runRemediation($event)"
         @reopen="onReopen($event)"
         @retry="onRetry($event)"
         @resolve="onResolveRequest()"
+        @return-previous="returnToPreviousIssue()"
         @review="review = $event; modelDrawerOpen = false"
       />
     </PinnedDetailSheet>

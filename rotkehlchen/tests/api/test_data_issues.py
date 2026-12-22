@@ -12,13 +12,20 @@ from rotkehlchen.constants.assets import A_DAI, A_ETH
 from rotkehlchen.db.filtering import DataIssuesFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.bucket_state import (
+    BucketStop,
+    make_bucket_key,
+    replace_bucket_stops,
+)
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.cost_basis_context import get_missing_cost_basis_summary
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
     LOCATION_ETHEREUM,
+    LOCATION_GNOSIS,
     LOCATION_OPTIMISM,
 )
 from rotkehlchen.tests.utils.api import (
@@ -1465,3 +1472,413 @@ def test_deleted_issue_id_is_never_reused_and_api_returns_404(
     assert fetched_new['state'] == 'open'
     assert 'resolution' not in fetched_new['payload']
     assert fetched_new['auto_remediation_attempts'] == []
+
+
+def test_missing_cost_basis_context_and_summary(rotkehlchen_api_server: APIServer) -> None:
+    """Active missing_cost_basis issues expose bucket context and pre-pagination summaries."""
+    server = rotkehlchen_api_server
+    database = server.rest_api.rotkehlchen.data.db
+    manager = DataIssuesManager(database)
+    url = api_url_for(server, 'dataissuesresource')
+
+    # Bucket 1: gnosis / TEST_ADDR1 / XDAI — 3 open shortfalls + authoritative 2024 stop
+    stop_ts = 1_726_921_510_000
+    xdai_stop_event = _add_history_event(
+        server,
+        group_identifier='1000xstop',
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        ts_start=stop_ts,
+    )
+    xdai_first_event = _add_history_event(
+        server,
+        group_identifier='1000xfirst',
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        ts_start=stop_ts + 1_000,
+    )
+    xdai_later_1 = _add_history_event(
+        server,
+        group_identifier='1000xlater1',
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        ts_start=1_785_000_000_000,
+    )
+    xdai_later_2 = _add_history_event(
+        server,
+        group_identifier='1000xlater2',
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        ts_start=1_786_000_000_000,
+    )
+    xdai_resolved_event = _add_history_event(
+        server,
+        group_identifier='1000xresolved',
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        ts_start=1_787_000_000_000,
+    )
+
+    neg_issue_id = manager.write_issue(
+        IssueKind.NEGATIVE_BALANCE,
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset='XDAI',
+        ts_start=stop_ts,
+        ts_end=stop_ts,
+        payload={
+            'event_identifier': xdai_stop_event,
+            'in_memory_negative_amount': '-1.47',
+            'derived_balance_before_event': '88.53',
+        },
+    )
+    with database.user_write() as write_cursor:
+        replace_bucket_stops(
+            write_cursor=write_cursor,
+            stops={
+                make_bucket_key(LOCATION_GNOSIS, TEST_ADDR1, '', 'XDAI'): BucketStop(
+                    event_identifier=xdai_stop_event,
+                    event_timestamp=TimestampMS(stop_ts),
+                    derived_balance_before_event=FVal('88.53'),
+                    negative_amount=FVal('-1.47'),
+                    group_identifier='1000xstop',
+                    issue_kind=IssueKind.NEGATIVE_BALANCE,
+                ),
+            },
+            from_ts=None,
+        )
+
+    xdai_first_id = manager.write_issue(
+        IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset='XDAI',
+        ts_start=stop_ts + 1_000,
+        ts_end=stop_ts + 1_000,
+        payload={
+            'event_identifier': xdai_first_event,
+            'group_identifier': '1000xfirst',
+            'requested_amount': '1.47',
+            'covered_amount': '0',
+            'uncovered_amount': '1.47',
+            'fallback_basis': '0',
+        },
+    )
+    manager.write_issue(
+        IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset='XDAI',
+        ts_start=1_785_000_000_000,
+        ts_end=1_785_000_000_000,
+        payload={
+            'event_identifier': xdai_later_1,
+            'group_identifier': '1000xlater1',
+            'requested_amount': '0.0001',
+            'covered_amount': '0',
+            'uncovered_amount': '0.0001',
+            'fallback_basis': '0',
+        },
+    )
+    xdai_latest_id = manager.write_issue(
+        IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset='XDAI',
+        ts_start=1_786_000_000_000,
+        ts_end=1_786_000_000_000,
+        payload={
+            'event_identifier': xdai_later_2,
+            'group_identifier': '1000xlater2',
+            'requested_amount': '0.0002',
+            'covered_amount': '0',
+            'uncovered_amount': '0.0002',
+            'fallback_basis': '0',
+        },
+    )
+    xdai_resolved_id = manager.write_issue(
+        IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_GNOSIS,
+        location_label=TEST_ADDR1,
+        protocol=None,
+        asset='XDAI',
+        ts_start=1_787_000_000_000,
+        ts_end=1_787_000_000_000,
+        payload={
+            'event_identifier': xdai_resolved_event,
+            'group_identifier': '1000xresolved',
+            'requested_amount': '0.0003',
+            'covered_amount': '0',
+            'uncovered_amount': '0.0003',
+            'fallback_basis': '0',
+        },
+    )
+    manager.resolve_manually(xdai_resolved_id, disposition='confirm_zero_basis')
+
+    # Bucket 2: ethereum / TEST_ADDR2 / ETH — 2 open shortfalls + active balance mismatch
+    eth_first_event = _add_history_event(
+        server,
+        group_identifier='10xeth1',
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR2,
+        ts_start=1_750_000_000_000,
+    )
+    eth_second_event = _add_history_event(
+        server,
+        group_identifier='10xeth2',
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR2,
+        ts_start=1_760_000_000_000,
+    )
+    eth_first_id = manager.write_issue(
+        IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR2,
+        protocol=None,
+        asset='ETH',
+        ts_start=1_750_000_000_000,
+        ts_end=1_750_000_000_000,
+        payload={
+            'event_identifier': eth_first_event,
+            'group_identifier': '10xeth1',
+            'requested_amount': '1.2',
+            'covered_amount': '0.2',
+            'uncovered_amount': '1.0',
+            'fallback_basis': '0',
+        },
+    )
+    eth_second_id = manager.write_issue(
+        IssueKind.MISSING_COST_BASIS,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR2,
+        protocol=None,
+        asset='ETH',
+        ts_start=1_760_000_000_000,
+        ts_end=1_760_000_000_000,
+        payload={
+            'event_identifier': eth_second_event,
+            'group_identifier': '10xeth2',
+            'requested_amount': '0.5',
+            'covered_amount': '0',
+            'uncovered_amount': '0.5',
+            'fallback_basis': '0',
+        },
+    )
+    eth_mismatch_id = manager.write_issue(
+        IssueKind.CURRENT_BALANCE_MISMATCH,
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR2,
+        protocol=None,
+        asset='ETH',
+        ts_start=1_770_000_000_000,
+        ts_end=1_770_000_000_000,
+        payload={
+            'derived_balance': '1.0',
+            'observed_balance': '2.0',
+            'delta': '1.0',
+            'queried_at_ts': 1_770_000_000,
+            'latest_event_identifier': eth_second_event,
+        },
+    )
+
+    # 1) Paginated active missing_cost_basis query returns full pre-pagination summary
+    paged = assert_proper_sync_response_with_result(requests.get(
+        url,
+        params={'kind': IssueKind.MISSING_COST_BASIS.value, 'limit': '1', 'offset': '0'},
+    ))
+    assert paged['entries_found'] == 5
+    assert len(paged['entries']) == 1
+    assert paged['entries'][0]['id'] == xdai_latest_id
+
+    summary = paged['missing_cost_basis_summary']
+    assert summary['groups_count'] == 2
+    assert [(g['asset'], g['matching_issues_count']) for g in summary['groups']] == [
+        ('XDAI', 3),
+        ('ETH', 2),
+    ]
+    xdai_group, eth_group = summary['groups']
+    assert xdai_group['first_shortfall'] == {
+        'issue_id': xdai_first_id,
+        'event_identifier': xdai_first_event,
+        'timestamp': stop_ts + 1_000,
+        'uncovered_amount': '1.47',
+    }
+    assert xdai_group['balance_stop'] == {
+        'applies_to_first_shortfall': True,
+        'issue_id': neg_issue_id,
+        'event_identifier': xdai_stop_event,
+        'group_identifier': '1000xstop',
+        'timestamp': stop_ts,
+        'negative_amount': '-1.47',
+    }
+    assert xdai_group['balance_mismatch'] is None
+    assert eth_group['first_shortfall']['issue_id'] == eth_first_id
+    assert eth_group['balance_stop'] is None
+    assert eth_group['balance_mismatch'] == {
+        'issue_id': eth_mismatch_id,
+        'observed_at': 1_770_000_000_000,
+    }
+
+    # Entry carries bucket context and prioritizes review_negative_balance in suggested_actions
+    latest_entry = paged['entries'][0]
+    assert latest_entry['missing_cost_basis_context']['open_issues_count'] == 3
+    assert latest_entry['missing_cost_basis_context']['balance_stop']['issue_id'] == neg_issue_id
+    assert latest_entry['suggested_actions'][0] == {
+        'action': 'review_negative_balance',
+        'params': {'issue_id': neg_issue_id},
+        'endpoint': f'GET /api/1/data_issues/{neg_issue_id}',
+        'requires_input': [],
+    }
+
+    # 2) Dismissing the negative_balance issue preserves authoritative stop with issue_id=None
+    manager.dismiss(neg_issue_id)
+    single = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(server, 'dataissueresource', issue_id=xdai_latest_id),
+    ))
+    assert single['missing_cost_basis_context']['balance_stop'] == {
+        'applies_to_first_shortfall': True,
+        'issue_id': None,
+        'event_identifier': xdai_stop_event,
+        'group_identifier': '1000xstop',
+        'timestamp': stop_ts,
+        'negative_amount': '-1.47',
+    }
+    assert single['suggested_actions'][0]['action'] == 'review_first_shortfall'
+
+    # 3) First ETH shortfall has review_balance_mismatch; second has review_first_shortfall
+    eth_first = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(server, 'dataissueresource', issue_id=eth_first_id),
+    ))
+    assert eth_first['suggested_actions'][0]['action'] == 'review_balance_mismatch'
+    eth_second = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(server, 'dataissueresource', issue_id=eth_second_id),
+    ))
+    assert eth_second['suggested_actions'][0]['action'] == 'review_first_shortfall'
+
+    # 4) Terminal resolved issue omits missing_cost_basis_context and summary
+    resolved_single = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(server, 'dataissueresource', issue_id=xdai_resolved_id),
+    ))
+    assert 'missing_cost_basis_context' not in resolved_single
+
+    resolved_list = assert_proper_sync_response_with_result(requests.get(
+        url,
+        params={'kind': IssueKind.MISSING_COST_BASIS.value, 'state': IssueState.RESOLVED.value},
+    ))
+    assert 'missing_cost_basis_summary' not in resolved_list
+
+    # 5) Mixed inbox omits missing_cost_basis_summary but still enriches active basis rows
+    mixed = assert_proper_sync_response_with_result(requests.get(url))
+    assert 'missing_cost_basis_summary' not in mixed
+    mixed_by_id = {entry['id']: entry for entry in mixed['entries']}
+    assert 'missing_cost_basis_context' in mixed_by_id[xdai_latest_id]
+    assert 'missing_cost_basis_context' not in mixed_by_id[eth_mismatch_id]
+
+    # 6) Explanation endpoint includes missing_cost_basis_context in facts
+    explanation = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(server, 'dataissueexplanationresource', issue_id=xdai_latest_id),
+    ))
+    assert explanation['facts']['missing_cost_basis_context']['first_shortfall']['issue_id'] == (
+        xdai_first_id
+    )
+
+
+def test_cost_basis_group_limit(rotkehlchen_api_server: APIServer) -> None:
+    """Rank by full-history shortfall, but only load contexts for top groups and page rows."""
+    server = rotkehlchen_api_server
+    write = partial(_write_issue, server, kind=IssueKind.MISSING_COST_BASIS)
+    first = write(location_label=TEST_ADDR1, ts_start=1000)
+    write(location_label=TEST_ADDR2, ts_start=2000)
+    page_issue = write(location_label=TEST_ADDR2, ts_start=3000)
+    write(location_label=TEST_ADDR1, ts_start=4000)
+    query = DataIssuesFilterQuery.make(
+        from_ts=Timestamp(2), kinds=[IssueKind.MISSING_COST_BASIS], states=[IssueState.OPEN],
+    )
+    with patch('rotkehlchen.history.data_issues.cost_basis_context.MAX_COST_BASIS_GROUPS', 1):
+        with server.rest_api.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            summary, contexts = get_missing_cost_basis_summary(cursor, query)
+        assert summary['groups_count'] == 2
+        assert len(contexts) == len(summary['groups']) == 1
+        assert summary['groups'][0]['matching_issues_count'] == 2
+        assert summary['groups'][0]['location_label'] == TEST_ADDR2
+
+        paged = assert_proper_sync_response_with_result(requests.get(
+            api_url_for(server, 'dataissuesresource'),
+            params={
+                'kind': IssueKind.MISSING_COST_BASIS.value, 'limit': '1', 'offset': '1',
+                'from_timestamp': '3',
+            },
+        ))
+    assert paged['missing_cost_basis_summary']['groups'][0]['first_shortfall']['issue_id'] == first
+    assert paged['entries'][0]['id'] == page_issue
+    assert paged['entries'][0]['missing_cost_basis_context']['open_issues_count'] == 2
+
+
+def test_same_timestamp_shortfall_order(rotkehlchen_api_server: APIServer) -> None:
+    """Historical balances process lower sequence indices first, regardless of group name."""
+    server = rotkehlchen_api_server
+    later, first = [
+        _write_issue(
+            server,
+            event_identifier=_add_history_event(
+                server, group_identifier=group, sequence_index=seq,
+            ),
+            kind=IssueKind.MISSING_COST_BASIS,
+        )
+        for group, seq in (('a', 5), ('b', 0))
+    ]
+    issue = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(server, 'dataissueresource', issue_id=later),
+    ))
+    assert issue['missing_cost_basis_context']['first_shortfall']['issue_id'] == first
+    assert issue['suggested_actions'][0]['params'] == {'issue_id': first}
+
+
+def test_cost_basis_stop_event_order(rotkehlchen_api_server: APIServer) -> None:
+    """A later event in the same millisecond cannot explain the first shortfall."""
+    server = rotkehlchen_api_server
+    database = server.rest_api.rotkehlchen.data.db
+    manager = DataIssuesManager(database)
+    ts = TimestampMS(1_000_000)
+    first = _add_history_event(server, 'order', location_label=TEST_ADDR1, sequence_index=1)
+    issue_id = manager.write_issue(
+        IssueKind.MISSING_COST_BASIS, location=LOCATION_ETHEREUM, location_label=TEST_ADDR1,
+        protocol=None, asset='ETH', ts_start=ts, ts_end=ts,
+        payload={'event_identifier': first, 'group_identifier': 'order', 'requested_amount': '1',
+                 'covered_amount': '0', 'uncovered_amount': '1', 'fallback_basis': '0'},
+    )
+    for group, sequence, applies in (
+        ('order', 0, True), ('order', 1, True), ('order', 2, False),
+        ('before', 2, False), ('past', 0, True), ('another', 1, False),
+    ):
+        event = first if group == 'order' and sequence == 1 else _add_history_event(
+            server, group, location_label=TEST_ADDR1, sequence_index=sequence,
+        )
+        manager.write_issue(
+            IssueKind.NEGATIVE_BALANCE, location=LOCATION_ETHEREUM, location_label=TEST_ADDR1,
+            protocol=None, asset='ETH', ts_start=ts, ts_end=ts,
+            payload={'event_identifier': event, 'in_memory_negative_amount': '-1',
+                     'derived_balance_before_event': '0'},
+        )
+        with database.user_write() as cursor:
+            replace_bucket_stops(
+                write_cursor=cursor,
+                stops={make_bucket_key(LOCATION_ETHEREUM, TEST_ADDR1, '', 'ETH'): BucketStop(
+                    event_identifier=event, event_timestamp=ts,
+                    derived_balance_before_event=FVal(0),
+                    negative_amount=FVal(-1), group_identifier=group,
+                    issue_kind=IssueKind.NEGATIVE_BALANCE,
+                )},
+                from_ts=None,
+            )
+        entry = assert_proper_sync_response_with_result(requests.get(
+            api_url_for(server, 'dataissueresource', issue_id=issue_id),
+        ))
+        assert entry['suggested_actions'][0]['action'] == (
+            'review_negative_balance' if applies else 'add_acquisition'
+        )
+        assert entry['missing_cost_basis_context']['balance_stop']['applies_to_first_shortfall'] is applies  # noqa: E501

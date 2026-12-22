@@ -3236,6 +3236,37 @@
         "label": "Retry auto-remediation"
       }
     },
+    "cost_basis": {
+      "back_to_issue": "Back to issue #{id}",
+      "balance_mismatch_badge": "Balance mismatch",
+      "balance_mismatch_callout": "The recorded balance differs from the on-chain balance for this account and asset. Reviewing the discrepancy may help explain the missing cost basis.",
+      "balance_mismatch_group": "Balance mismatch detected · {date}",
+      "balance_stop_badge": "Earlier balance stop",
+      "balance_stop_callout": "Balance processing stopped on {date} at {amount}.",
+      "balance_stop_deleted": "The stopping event is no longer in history. Process history again to refresh this balance.",
+      "balance_stop_group": "Balance processing stopped · {date} · {amount}",
+      "balance_stop_title": "Review an earlier balance problem",
+      "earlier_shortfall_badge": "Earlier shortfall",
+      "earlier_shortfall_callout": "The earliest open shortfall for this account and asset was on {date}. Review incoming transfers, acquisitions, and accounting rules before this event.",
+      "earlier_shortfall_title": "Earlier cost basis shortfall",
+      "earliest_self": "This is the earliest open cost basis shortfall for this account and asset ({count} open issue total). Check how the asset entered this account before this spend. | This is the earliest open cost basis shortfall for this account and asset ({count} open issues total). Check how the asset entered this account before this spend.",
+      "first_shortfall_badge": "First shortfall",
+      "first_shortfall_group": "First uncovered spend · {date}",
+      "groups_capped": "Showing the {shown} largest accounts and assets out of {total}.",
+      "groups_hide": "Hide",
+      "groups_more": "Show more ({shown} of {total})",
+      "groups_show": "Show ({count})",
+      "groups_subtitle": "Review the earliest problem in each account and asset first.",
+      "groups_title": "Start here",
+      "issues_count": "{count} issue | {count} issues",
+      "no_divergence_hint": "Recorded balances matched through the last available checkpoint. Check incoming transfers between that checkpoint and the uncovered spend, as well as acquisitions and accounting rules.",
+      "other_corrections": "Other corrections for this event",
+      "outside_report": "Outside report period",
+      "review_balance_mismatch": "Review balance mismatch",
+      "review_first_shortfall": "Review first shortfall",
+      "review_negative_balance": "Review negative balance",
+      "shared_count": "{count} open missing cost basis issue affects this account and asset. Correcting earlier history may resolve it. | {count} open missing cost basis issues affect this account and asset. Correcting earlier history may resolve several of them."
+    },
     "deep_link": {
       "invalid": "\"{id}\" is not a valid issue id.",
       "missing": "Issue #{id} could not be opened. {error}"
@@ -3327,6 +3358,7 @@
       "negative_balance_cause": "An earlier {asset} transaction is probably missing or recorded incorrectly.",
       "no_attempts": "No automatic checks or fixes have been attempted yet.",
       "open_event": "Open event #{id}",
+      "open_related_error": "Could not open related issue #{id}",
       "redecoding_failed": "rotki could not compare the customized transactions with the current decoder. Your saved events were left unchanged.",
       "redecoding_would_change_balance": "Current decoding differs from your saved events for this account and asset. Your saved events are unchanged. Whether these differences resolve the negative balance has not been verified.",
       "redecoding_would_not_change_balance": "Current decoding has the same effect on this account and asset balance as your saved events. Your saved events are unchanged.",
@@ -3363,6 +3395,7 @@
       "state": "State"
     },
     "headers": {
+      "context": "Context",
       "detected": "Detected",
       "kind": "Kind",
       "state": "State"
@@ -3422,6 +3455,9 @@
     },
     "pnl_scope": {
       "clear": "Show all issues",
+      "cost_basis": "{count} matching cost basis issue | {count} matching cost basis issues",
+      "cost_basis_across": "across {count} account and asset | across {count} accounts and assets",
+      "cost_basis_relationship": "Several issues in the same account and asset may share the same missing history.",
       "description_all_time": "Showing open issues affecting your all-time Realized PnL report, including earlier acquisitions tied to its lots.",
       "description_range": "Showing open issues affecting the Realized PnL report for {range}, including earlier acquisitions tied to its lots.",
       "title": "Scoped to Realized PnL report"

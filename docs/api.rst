@@ -17053,16 +17053,81 @@ Data Issues
     :resjson int entries.ts_start: Start of the issue time range as a Unix timestamp in milliseconds.
     :resjson int entries.ts_end: End of the issue time range as a Unix timestamp in milliseconds.
     :resjson list entries.suggested_actions: Ordered list of machine-readable remediation hints (``action``, ``params``, ``endpoint``, ``requires_input``). Empty for ``resolved`` and ``dismissed`` issues.
+    :resjson object entries.missing_cost_basis_context: Present only on active ``missing_cost_basis`` issues. Covers the full history of the same account, protocol and asset at this location, even when the query restricts the report period or events.
+    :resjson int entries.missing_cost_basis_context.open_issues_count: Number of active shortfalls in the bucket across all history.
+    :resjson object entries.missing_cost_basis_context.first_shortfall: Earliest active shortfall, with integer ``issue_id``, nullable integer ``event_identifier``, Unix ``timestamp`` in milliseconds and nullable decimal string ``uncovered_amount``.
+    :resjson object entries.missing_cost_basis_context.balance_stop: The bucket's negative-balance processing stop, or ``null``. Contains integer ``event_identifier``, Unix ``timestamp`` in milliseconds, decimal string ``negative_amount``, nullable integer ``issue_id`` (no active issue), nullable string ``group_identifier`` (event deleted) and boolean ``applies_to_first_shortfall``. The flag is true when the stop occurred at or before the first shortfall in historical balance order (timestamp, sequence index, event identifier). A deleted event at the same timestamp cannot establish that order.
+    :resjson object entries.missing_cost_basis_context.balance_mismatch: The active current balance mismatch, or ``null``. Contains integer ``issue_id`` and ``observed_at`` (Unix milliseconds).
+    :resjson object missing_cost_basis_summary: Present only when the kind filter selects just ``missing_cost_basis`` and all requested states are active.
+    :resjson int missing_cost_basis_summary.groups_count: Number of distinct matching buckets before pagination and the group limit.
+    :resjson list missing_cost_basis_summary.groups: Up to 100 buckets ordered by descending ``matching_issues_count``, then earliest ``first_shortfall.timestamp``, then bucket key. Each group has string fields ``location`` and ``asset``, nullable strings ``location_label`` and ``protocol``, and an integer ``matching_issues_count`` counting issues that pass the filters before pagination. It also has the same full-history ``first_shortfall``, ``balance_stop`` and ``balance_mismatch`` fields as the issue context.
     :resjson int entries_found: Total matching entries before pagination.
     :resjson int entries_limit: The number of entries the user is allowed to query. Always ``-1`` because this endpoint is unlimited.
     :statuscode 200: Query was successful.
     :statuscode 400: Validation error.
     :statuscode 401: No user is currently logged in.
 
+    For an active shortfall, ``suggested_actions`` starts with at most one related issue
+    to review, in this priority order. Each uses ``params.issue_id``, an empty
+    ``requires_input`` list and the endpoint ``GET /api/1/data_issues/{issue_id}``.
+
+    * ``review_negative_balance`` when the stop applies and has an active issue.
+    * ``review_first_shortfall`` when an earlier shortfall exists.
+    * ``review_balance_mismatch`` when viewing the first shortfall with an active mismatch.
+
+    **Example cost-basis response** for
+    ``GET /api/1/data_issues?kind=missing_cost_basis&asset=ETH&limit=1&offset=0``
+    (only the first action and relevant entry fields are shown). The stop event was deleted,
+    so issue 2 points to the first shortfall on another page.
+
+    .. sourcecode:: json
+
+      {
+        "result": {
+          "entries": [{
+            "id": 2,
+            "kind": "missing_cost_basis",
+            "missing_cost_basis_context": {
+              "open_issues_count": 2,
+              "first_shortfall": {
+                "issue_id": 1, "event_identifier": 1, "timestamp": 1700000000000, "uncovered_amount": "1"
+              },
+              "balance_stop": {
+                "issue_id": null, "event_identifier": 99, "group_identifier": null,
+                "timestamp": 1690000000000, "negative_amount": "-1", "applies_to_first_shortfall": true
+              },
+              "balance_mismatch": null
+            },
+            "suggested_actions": [{
+              "action": "review_first_shortfall", "params": {"issue_id": 1},
+              "endpoint": "GET /api/1/data_issues/1", "requires_input": []
+            }]
+          }],
+          "entries_found": 2,
+          "entries_limit": -1,
+          "missing_cost_basis_summary": {
+            "groups_count": 1,
+            "groups": [{
+              "location": "ethereum", "location_label": "0x0000000000000000000000000000000000000001",
+              "protocol": null, "asset": "ETH", "matching_issues_count": 2,
+              "first_shortfall": {
+                "issue_id": 1, "event_identifier": 1, "timestamp": 1700000000000, "uncovered_amount": "1"
+              },
+              "balance_stop": {
+                "issue_id": null, "event_identifier": 99, "group_identifier": null,
+                "timestamp": 1690000000000, "negative_amount": "-1", "applies_to_first_shortfall": true
+              },
+              "balance_mismatch": null
+            }]
+          }
+        },
+        "message": ""
+      }
+
   .. http:get:: /api/(version)/data_issues/(issue_id)
 
     Returns a single data issue with parsed ``payload``, expanded ``auto_remediation_attempts``,
-    and computed ``suggested_actions``.
+    and computed ``suggested_actions``. Active ``missing_cost_basis`` issues also include ``missing_cost_basis_context``.
 
     Deleting a history event or replacing it during transaction redecoding removes all issues
     whose ``event_identifier`` points to that event, including dismissed and resolved issues.
@@ -17235,6 +17300,8 @@ Data Issues
     ``open``, clearing ``payload.resolution``, and resetting ``resolved_at`` to ``null``. Marks
     cost basis stale from ``ts_start`` when reopening an auto-resolved or dismissed cost-basis
     issue or an ``incomplete_swap`` issue resolved with ``dismiss_as_standalone``.
+    A reopened ``missing_cost_basis`` issue includes the same ``missing_cost_basis_context``
+    and suggested review action, when applicable, as the single-issue GET response.
 
     **Example Request**:
 
@@ -17496,6 +17563,9 @@ All of them require the accounting update feature and return 404 when it is disa
     example ``closed_issue_but_bucket_still_stopped``), plus ``trigger_event``,
     ``same_transaction_effects_on_bucket``, ``affected_later_history``,
     ``missing_prerequisites``, ``remediation_history``, ``suggested_actions`` and ``next_actions``.
+
+    For active ``missing_cost_basis`` issues, ``facts.missing_cost_basis_context`` has the
+    same fields as ``entries.missing_cost_basis_context`` in the list response.
 
     :statuscode 200: Explanation returned.
     :statuscode 401: No user is currently logged in.

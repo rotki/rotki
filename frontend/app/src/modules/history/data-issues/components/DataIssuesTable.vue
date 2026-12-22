@@ -12,6 +12,7 @@ import { useTableEmptyState } from '@/modules/core/table/use-table-empty-state';
 import DataIssueCardActions from '@/modules/history/data-issues/components/DataIssueCardActions.vue';
 import DataIssueKindChip from '@/modules/history/data-issues/components/DataIssueKindChip.vue';
 import DataIssueStateChip from '@/modules/history/data-issues/components/DataIssueStateChip.vue';
+import { costBasisLeadKind, costBasisTargetIssueId } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
 import { useIssueEventRoute } from '@/modules/history/data-issues/use-issue-retry-state';
 import HistoryEventAccount from '@/modules/history/events/HistoryEventAccount.vue';
 import LocationDisplay from '@/modules/history/LocationDisplay.vue';
@@ -21,6 +22,7 @@ import TimeAgoDisplay from '@/modules/shell/components/display/TimeAgoDisplay.vu
 const pagination = defineModel<TablePaginationData>('pagination', { required: true });
 
 const {
+  costBasisOnly = false,
   emptyDescription,
   loading = false,
   rows,
@@ -28,6 +30,7 @@ const {
   spamAssessments,
   spamUnavailable = false,
 } = defineProps<{
+  costBasisOnly?: boolean;
   rows: DataIssue[];
   loading?: boolean;
   emptyDescription: string;
@@ -38,6 +41,7 @@ const {
 
 const emit = defineEmits<{
   'open': [issue: DataIssue];
+  'open-issue': [target: { issueId: number; sourceId: number }];
   'goto': [route: RouteLocationRaw];
   'dismiss': [issue: DataIssue];
   'reopen': [issue: DataIssue];
@@ -63,8 +67,25 @@ function eventRouteFor(issue: DataIssue): RouteLocationRaw | undefined {
 
 const { spamMarker } = useSpamMarker();
 
+function costBasisContextBadge(issue: DataIssue): { label: string; targetIssueId?: number; warning?: boolean } | undefined {
+  if (!issue.missingCostBasisContext)
+    return undefined;
+  const ctx = issue.missingCostBasisContext;
+  const lead = costBasisLeadKind(ctx, issue.id);
+  const targetIssueId = costBasisTargetIssueId(ctx, issue.id);
+  if (lead === 'balance_stop')
+    return { label: t('data_issues.cost_basis.balance_stop_badge'), targetIssueId, warning: true };
+  if (lead === 'first_shortfall')
+    return { label: t('data_issues.cost_basis.earlier_shortfall_badge'), targetIssueId };
+  if (lead === 'balance_mismatch')
+    return { label: t('data_issues.cost_basis.balance_mismatch_badge'), targetIssueId };
+  if (costBasisOnly)
+    return { label: t('data_issues.cost_basis.first_shortfall_badge') };
+  return undefined;
+}
+
 const headers = computed<DataTableColumn<DataIssue>[]>(() => [
-  { key: 'kind', label: t('data_issues.headers.kind') },
+  { key: 'kind', label: costBasisOnly ? t('data_issues.headers.context') : t('data_issues.headers.kind') },
   { cellClass: 'max-w-50', key: 'asset', label: t('common.asset') },
   { key: 'account', label: t('common.account') },
   { key: 'state', label: t('data_issues.headers.state') },
@@ -98,7 +119,38 @@ const headers = computed<DataTableColumn<DataIssue>[]>(() => [
       </div>
     </template>
     <template #item.kind="{ row }">
-      <DataIssueKindChip :kind="row.kind" />
+      <DataIssueKindChip
+        v-if="!costBasisOnly"
+        :kind="row.kind"
+      />
+      <div
+        v-if="costBasisContextBadge(row)"
+        class="flex flex-col items-start"
+        data-testid="data-issue-cost-basis-context-cell"
+      >
+        <button
+          v-if="costBasisContextBadge(row)!.targetIssueId !== undefined"
+          type="button"
+          class="inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-sm text-caption hover:underline focus-visible:focus-ring"
+          :class="costBasisContextBadge(row)!.warning ? 'text-rui-warning' : 'text-rui-link'"
+          data-testid="data-issue-cost-basis-context-link"
+          @click.stop="emit('open-issue', { issueId: costBasisContextBadge(row)!.targetIssueId!, sourceId: row.id })"
+        >
+          <RuiIcon
+            v-if="costBasisContextBadge(row)!.warning"
+            name="lu-triangle-alert"
+            size="13"
+          />
+          {{ costBasisContextBadge(row)!.label }}
+        </button>
+        <span
+          v-else
+          class="text-caption"
+          :class="costBasisContextBadge(row)!.warning ? 'text-rui-warning' : 'text-rui-text-secondary'"
+        >
+          {{ costBasisContextBadge(row)!.label }}
+        </span>
+      </div>
     </template>
     <template #item.asset="{ row }">
       <div

@@ -1,14 +1,14 @@
 import type { TablePaginationData } from '@rotki/ui-library';
 import type { Collection } from '@/modules/core/common/collection';
 import type { Filters } from '@/modules/history/data-issues/data-issue-filter-keys';
-import type { DataIssue, DataIssuesRequestPayload } from '@/modules/history/data-issues/schemas';
+import type { DataIssue, DataIssuesRequestPayload, MissingCostBasisSummary } from '@/modules/history/data-issues/schemas';
 import { startPromise } from '@shared/utils';
 import { useIntervalFn, useTimeoutFn } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, readonly, type Ref, ref, shallowRef, toValue, watch, type WritableComputedRef } from 'vue';
-import { useRouter } from 'vue-router';
+import { type RouteLocationRaw, useRouter } from 'vue-router';
 import { useServerTable } from '@/modules/core/table/use-server-table';
-import { DEFAULT_LIST_STATES, IssueState, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
+import { DEFAULT_LIST_STATES, IssueKind, IssueState, NON_TERMINAL_STATES } from '@/modules/history/data-issues/constants';
 import { isManualOnlyFilter } from '@/modules/history/data-issues/data-issues-panel-utils';
 import { useDataIssueFields } from '@/modules/history/data-issues/use-data-issue-fields';
 import { useDataIssueSurfaceActions, type UseDataIssueSurfaceActionsReturn } from '@/modules/history/data-issues/use-data-issue-surface-actions';
@@ -24,6 +24,8 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   collection: Ref<Collection<DataIssue>>;
   confirmedActive: ComputedRef<boolean>;
   confirmedCount: Ref<number>;
+  costBasisOnly: ComputedRef<boolean>;
+  costBasisSummary: ComputedRef<MissingCostBasisSummary | undefined>;
   counts: ReturnType<typeof useDataIssuesSummary>['counts'];
   detect: () => Promise<DetectionResult>;
   detectFailure: ReturnType<typeof useDataIssuesDetection>['detectFailure'];
@@ -44,6 +46,7 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   modelFilters: WritableComputedRef<Filters>;
   /** The table's paging, bound two-way to the table. */
   modelPagination: WritableComputedRef<TablePaginationData>;
+  navigateTo: (target: RouteLocationRaw) => Promise<void>;
   /** Whether the loading indicator shows, held up for a minimum time. */
   showLoading: Readonly<Ref<boolean>>;
   /** All clear only when table, summary, and health reads succeeded and history processing is current. */
@@ -72,6 +75,10 @@ interface UseDataIssuesPageListReturn extends Omit<UseDataIssueSurfaceActionsRet
   selectConfirmed: () => void;
   selectState: (issueState: IssueState) => void;
   clearFilters: () => void;
+}
+
+function isSingleKind(kind: Filters['kind'], expected: IssueKind): boolean {
+  return Array.isArray(kind) ? kind.length === 1 && kind[0] === expected : kind === expected;
 }
 
 /**
@@ -142,6 +149,13 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
   });
 
   const confirmedActive = computed<boolean>(() => isManualOnlyFilter(get(modelFilters).manualOnly));
+  const costBasisOnly = computed<boolean>(() => isSingleKind(get(modelFilters).kind, IssueKind.MISSING_COST_BASIS));
+  const costBasisSummary = computed<MissingCostBasisSummary | undefined>(() => {
+    if (!get(costBasisOnly) || get(confirmedActive) || get(fetchError))
+      return undefined;
+    const page: Collection<DataIssue> & { missingCostBasisSummary?: MissingCostBasisSummary } = get(state);
+    return page.missingCostBasisSummary;
+  });
   const hasActiveFilters = computed<boolean>(() => Object.keys(get(modelFilters)).length > 0 || Boolean(get(pnlScope)));
   const isEmpty = computed<boolean>(() => get(state).data.length === 0);
   const hasRemediatingRows = computed<boolean>(() =>
@@ -241,12 +255,14 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
 
   const { detect, detectFailure, detecting } = useDataIssuesDetection(reloadAll);
 
+  async function navigateTo(target: RouteLocationRaw): Promise<void> {
+    await router.push(target);
+  }
+
   const { detailBusy: drawerBusy, detailFailure: drawerFailure, ...surfaceActions } = useDataIssueSurfaceActions(
     reloadAll,
     () => get(state).data,
-    async (target) => {
-      await router.push(target);
-    },
+    navigateTo,
   );
 
   return {
@@ -255,8 +271,11 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     clearFilters,
     clearPnlScope,
     collection: state,
+    navigateTo,
     confirmedActive,
     confirmedCount,
+    costBasisOnly,
+    costBasisSummary,
     counts,
     detect,
     detectFailure,
