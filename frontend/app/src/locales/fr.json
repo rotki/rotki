@@ -1988,8 +1988,7 @@
     "error_title": "Erreur lors du chargement des NFT",
     "loading": "Chargement des NFT",
     "refresh_tooltip": "Recharger les NFT",
-    "select_account": "Sélectionner le compte",
-    "select_collection": "Sélectionner la collection"
+    "select_account": "Sélectionner le compte"
   },
   "non_fungible_balances": {
     "column": {

@@ -47,7 +47,8 @@ const colorClass = computed<string>(() => {
   const map: Record<ContextColorsType, string> = {
     error: 'text-rui-error hover:text-rui-error-darker',
     info: 'text-rui-info hover:text-rui-info-darker',
-    primary: 'text-rui-primary hover:text-rui-primary-darker',
+    // The plain token is below 4.5:1 as text on dark surfaces, as the library's own links know.
+    primary: 'text-rui-primary hover:text-rui-primary-darker dark:text-rui-primary-lighter dark:hover:text-rui-primary-light',
     secondary: 'text-rui-secondary hover:text-rui-secondary-darker',
     success: 'text-rui-success hover:text-rui-success-darker',
     warning: 'text-rui-warning hover:text-rui-warning-darker',

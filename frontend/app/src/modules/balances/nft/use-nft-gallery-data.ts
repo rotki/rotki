@@ -1,4 +1,4 @@
-import type { GalleryNft, Nft, Nfts } from '@/modules/assets/nfts';
+import type { GalleryNft, Nft, NftCollectionHolding, Nfts } from '@/modules/assets/nfts';
 import type { NftPrice } from '@/modules/assets/prices/price-types';
 import { get, set } from '@vueuse/shared';
 import { keyBy } from 'es-toolkit';
@@ -8,6 +8,8 @@ import { useNfts } from '@/modules/assets/use-asset-nft';
 import { useSetting } from '@/modules/settings/use-setting';
 
 interface UseNftGalleryDataReturn {
+  /** What each account holds of each collection, also past the plan limit. */
+  collections: Readonly<Ref<NftCollectionHolding[]>>;
   error: Readonly<Ref<string>>;
   fetchNfts: (ignoreCache?: boolean) => Promise<void>;
   fetchPrices: () => Promise<void>;
@@ -28,6 +30,7 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
   const error = shallowRef<string>('');
   const loading = shallowRef<boolean>(true);
   const perAccount = shallowRef<Nfts | null>(null);
+  const collections = shallowRef<NftCollectionHolding[]>([]);
 
   /** Whether the user changed what may load during a fetch, which may have missed the change. */
   let changedWhileLoading = false;
@@ -49,10 +52,10 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
 
         if (price?.manuallyInput) {
           const { priceAsset, priceInAsset, price: priceVal } = price;
-          allNfts.push({ ...nft, address, priceAsset, priceInAsset, price: priceVal });
+          allNfts.push({ ...nft, address, priceAsset, priceInAsset, price: priceVal, value: priceVal.multipliedBy(nft.amount) });
         }
         else {
-          allNfts.push({ ...nft, address });
+          allNfts.push({ ...nft, address, value: nft.price.multipliedBy(nft.amount) });
         }
       }
     }
@@ -67,6 +70,7 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
       set(total, result.entriesFound);
       set(limit, result.entriesLimit);
       set(perAccount, result.addresses);
+      set(collections, result.collections);
       set(error, '');
     }
     else {
@@ -101,6 +105,7 @@ export function useNftGalleryData(): UseNftGalleryDataReturn {
   });
 
   return {
+    collections: shallowReadonly(collections),
     error: readonly(error),
     fetchNfts,
     fetchPrices,

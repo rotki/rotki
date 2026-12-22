@@ -45,6 +45,7 @@ describe('useNftStore', () => {
         addresses: {
           '0x443E1f9b1c866E54e914822B7d3d7165EdB6e9Ea': [],
         },
+        collections: [],
         entriesFound: 0,
         entriesLimit: 0,
       };

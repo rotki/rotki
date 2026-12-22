@@ -1,45 +1,51 @@
 import type { AddressAccount } from '@/modules/accounts/blockchain-accounts';
 import type { GalleryNft, Nfts } from '@/modules/assets/nfts';
-import { assert, BigNumber } from '@rotki/common';
+import { assert, type BigNumber } from '@rotki/common';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, type Ref, ref, shallowRef, toValue } from 'vue';
-import { uniqueStrings } from '@/modules/core/common/data/data';
 
-const NFT_SORT_KEYS = ['name', 'price', 'collection'] as const;
+const NFT_SORT_KEYS = ['value', 'name', 'collection'] as const;
 
 export type NftSortKey = (typeof NFT_SORT_KEYS)[number];
 
-type NftSortValue = string | BigNumber | null;
+/** Numeric, so that #2 comes before #10. */
+const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
-function getSortValue(nft: GalleryNft, sortProp: NftSortKey): NftSortValue {
-  return sortProp === 'collection' ? nft.collection?.name ?? null : nft[sortProp];
+/** Compares two names, keeping the missing ones last whatever the direction. */
+export function compareNames(a: string | null | undefined, b: string | null | undefined, desc: boolean): number {
+  if (!a || !b)
+    return Number(!a) - Number(!b);
+  return desc ? collator.compare(b, a) : collator.compare(a, b);
 }
 
-function compareNullableNft(a: NftSortValue, b: NftSortValue, desc: boolean): number {
-  if (a && !b)
-    return desc ? 1 : -1;
-  if (!a && b)
-    return desc ? -1 : 1;
-  return 0;
+interface Valued {
+  name: string | null;
+  value: BigNumber;
 }
 
-function compareNftValues(a: NftSortValue, b: NftSortValue, desc: boolean): number {
-  if (typeof a === 'string' && typeof b === 'string') {
-    return desc
-      ? b.localeCompare(a, 'en', { sensitivity: 'base' })
-      : a.localeCompare(b, 'en', { sensitivity: 'base' });
+/** Compares by value, and the ones of equal value by name. */
+export function compareValues(a: Valued, b: Valued, desc: boolean): number {
+  const byValue = (desc ? b.value.comparedTo(a.value) : a.value.comparedTo(b.value)) ?? 0;
+  return byValue === 0 ? compareNames(a.name, b.name, false) : byValue;
+}
+
+function compareNfts(a: GalleryNft, b: GalleryNft, sortBy: NftSortKey, desc: boolean): number {
+  if (sortBy === 'value')
+    return compareValues(a, b, desc);
+  if (sortBy === 'collection') {
+    return compareNames(a.collection.name, b.collection.name, desc)
+      || compareNames(a.name, b.name, false);
   }
-  if (a instanceof BigNumber && b instanceof BigNumber)
-    return (desc ? b.minus(a) : a.minus(b)).toNumber();
-  return compareNullableNft(a, b, desc);
+  return compareNames(a.name, b.name, desc);
 }
 
 interface UseNftGalleryFiltersReturn {
+  /** The shown NFTs of the selected accounts, in no order. */
+  accountItems: ComputedRef<GalleryNft[]>;
   availableAddresses: ComputedRef<string[]>;
-  collections: ComputedRef<string[]>;
+  /** The same NFTs, sorted. */
   items: ComputedRef<GalleryNft[]>;
   modelSelectedAccounts: Ref<AddressAccount[]>;
-  modelSelectedCollection: Ref<string | undefined>;
   modelSortBy: Ref<NftSortKey>;
   modelSortDescending: Ref<boolean>;
   updateSortBy: (value: string) => void;
@@ -50,41 +56,24 @@ export function useNftGalleryFilters(
   perAccount: MaybeRefOrGetter<Nfts | null>,
 ): UseNftGalleryFiltersReturn {
   const modelSelectedAccounts = ref<AddressAccount[]>([]);
-  const modelSelectedCollection = ref<string | undefined>();
-  const modelSortBy = shallowRef<NftSortKey>('name');
-  const modelSortDescending = shallowRef<boolean>(false);
+  const modelSortBy = shallowRef<NftSortKey>('value');
+  const modelSortDescending = shallowRef<boolean>(true);
 
   const availableAddresses = computed<string[]>(() => {
     const accounts = toValue(perAccount);
     return accounts ? Object.keys(accounts) : [];
   });
 
-  const collections = computed<string[]>(() => {
-    if (!get(nfts))
-      return [];
-
-    return get(nfts)
-      .map(({ collection }) => collection?.name ?? '')
-      .filter(uniqueStrings);
+  /** Kept apart from the sorting, so that what only needs the NFTs is not redone on a new order. */
+  const accountItems = computed<GalleryNft[]>(() => {
+    const accounts = new Set(get(modelSelectedAccounts).map(({ address }) => address));
+    return accounts.size === 0 ? get(nfts) : get(nfts).filter(({ address }) => accounts.has(address));
   });
 
   const items = computed<GalleryNft[]>(() => {
-    const accounts = get(modelSelectedAccounts);
-    const selection = get(modelSelectedCollection);
-    const hasAccounts = accounts.length > 0;
-    const allNfts = [...get(nfts)];
-
-    if (hasAccounts || selection) {
-      return allNfts
-        .filter(({ address, collection }) => {
-          const sameAccount = hasAccounts ? accounts.find(account => account.address === address) : true;
-          const sameCollection = selection ? selection === collection?.name : true;
-          return sameAccount && sameCollection;
-        })
-        .sort((a, b) => sortNfts(modelSortBy, modelSortDescending, a, b));
-    }
-
-    return allNfts.sort((a, b) => sortNfts(modelSortBy, modelSortDescending, a, b));
+    const sortBy = get(modelSortBy);
+    const desc = get(modelSortDescending);
+    return [...get(accountItems)].sort((a, b) => compareNfts(a, b, sortBy, desc));
   });
 
   function updateSortBy(value: string): void {
@@ -93,23 +82,11 @@ export function useNftGalleryFilters(
     set(modelSortBy, sortKey);
   }
 
-  function sortNfts(
-    sortProperty: Ref<NftSortKey>,
-    sortDesc: Ref<boolean>,
-    a: GalleryNft,
-    b: GalleryNft,
-  ): number {
-    const sortProp = get(sortProperty);
-    const desc = get(sortDesc);
-    return compareNftValues(getSortValue(a, sortProp), getSortValue(b, sortProp), desc);
-  }
-
   return {
+    accountItems,
     availableAddresses,
-    collections,
     items,
     modelSelectedAccounts,
-    modelSelectedCollection,
     modelSortBy,
     modelSortDescending,
     updateSortBy,

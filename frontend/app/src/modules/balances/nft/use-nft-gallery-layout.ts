@@ -19,16 +19,11 @@ export function useNftGalleryLayout(
   const page = shallowRef<number>(1);
   const itemsPerPage = shallowRef<number>(8);
 
-  const { is2xl, isMd, isSm, isSmAndDown } = useBreakpoint();
+  const { is2xl, isLgAndDown } = useBreakpoint();
 
+  /** Whole rows of the grid: 3 rows of 2 on a phone, 2 rows of 3, 4 or 5 above. */
   const firstLimit = computed<number>(() => {
-    if (get(isSmAndDown))
-      return 1;
-
-    if (get(isSm))
-      return 2;
-
-    if (get(isMd))
+    if (get(isLgAndDown))
       return 6;
 
     if (get(is2xl))
