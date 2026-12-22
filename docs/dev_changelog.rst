@@ -21,6 +21,7 @@ File exports
 * Snapshot CSV exports require an absolute directory path without ``..`` components. Invalid paths return ``400``.
 * Asset ZIPs, accounting rules, history debug JSON and CSV exports now replace each file only after writing it successfully.
 * ``PUT /api/(version)/history/skipped_external_events`` now replaces a previous export with an empty file when there are no skipped events.
+* ``POST /api/(version)/history/debug`` with ``directory_path`` and ``PUT /api/(version)/history/skipped_external_events`` return ``409`` when the file can't be replaced, for example if the directory is read-only. The previous file is kept.
 
 Asset icons
 -----------

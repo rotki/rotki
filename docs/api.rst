@@ -8798,7 +8798,7 @@ Export PnL report debug data
 
    :statuscode 200: Debugging history data returned successfully
    :statuscode 400: Provided JSON is in some way malformed.
-   :statuscode 409: No user is currently logged in. Error occurred when creating history events for pnl debug data. A PnL report is already being generated.
+   :statuscode 409: No user is currently logged in. Error occurred when creating history events for pnl debug data. A PnL report is already being generated. The export file could not be written or replaced in the given directory.
    :statuscode 500: Internal rotki error.
 
 
@@ -15798,6 +15798,7 @@ Dealing with skipped external events
    :statuscode 200: File were exported successfully
    :statuscode 400: Provided JSON is in some way malformed or given string is not a directory.
    :statuscode 404: No file was found when trying to export the events in CSV.
+   :statuscode 409: The CSV could not be written or replaced in the given directory.
    :statuscode 401: No user is currently logged in.
    :statuscode 409: No permissions to write in the given directory. Check error message.
    :statuscode 500: Internal rotki error.
