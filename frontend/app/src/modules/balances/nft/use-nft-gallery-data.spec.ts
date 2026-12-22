@@ -2,15 +2,21 @@ import type { Nft } from '@/modules/assets/nfts';
 import type { NftPrice } from '@/modules/assets/prices/price-types';
 import { bigNumberify } from '@rotki/common';
 import { createMock } from '@test/utils/create-mock';
-import { get } from '@vueuse/shared';
+import { flushPromises } from '@vue/test-utils';
+import { get, set } from '@vueuse/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useNftGalleryData } from './use-nft-gallery-data';
 
-const { spies } = vi.hoisted(() => ({
+const { spies, whitelist } = await vi.hoisted(async () => ({
   spies: {
     fetchNfts: vi.fn(),
     fetchNftsPrices: vi.fn(),
   },
+  whitelist: (await import('vue')).ref<string[]>([]),
+}));
+
+vi.mock('@/modules/settings/use-setting', () => ({
+  useSetting: (): object => whitelist,
 }));
 
 vi.mock('@/modules/assets/use-asset-nft', () => ({
@@ -27,9 +33,10 @@ vi.mock('@/modules/assets/api/use-asset-prices-api', () => ({
  * A real object rather than a stub: the composable copies each entry with `{ ...nft }`, and a
  * proxy-backed stand-in answers properties without owning any keys, so spreading one yields `{}`.
  */
-function nft(tokenIdentifier: string): Nft {
+function nft(tokenIdentifier: string, blockedDomain: string | null = null): Nft {
   return {
     backgroundColor: null,
+    blockedDomain,
     collection: { bannerImage: null, description: null, largeImage: null, name: 'Collection' },
     externalLink: undefined,
     imageUrl: null,
@@ -62,7 +69,10 @@ describe('useNftGalleryData', () => {
     const data = useNftGalleryData();
     await data.fetchNfts();
     expect(get(data.error)).toBe('entries limit reached');
-    expect(get(data.nftLimited)).toBe(true);
+
+    spies.fetchNfts.mockResolvedValue({ result: { addresses: {}, entriesFound: 0, entriesLimit: 10 } });
+    await data.fetchNfts();
+    expect(get(data.error)).toBe('');
   });
 
   it('should flatten per-account nfts and attach the address', async () => {
@@ -74,6 +84,47 @@ describe('useNftGalleryData', () => {
     const nfts = get(data.nfts);
     expect(nfts).toHaveLength(2);
     expect(nfts[0]).toMatchObject({ address: '0xabc', tokenIdentifier: 't1' });
+  });
+
+  it('should fetch again once the user allows a domain, but only if an nft is blocked', async () => {
+    spies.fetchNfts.mockResolvedValue({
+      result: { addresses: { '0xabc': [nft('t1', 'apes.example')] }, entriesFound: 1, entriesLimit: 10 },
+    });
+    const data = useNftGalleryData();
+    await data.fetchNfts();
+
+    spies.fetchNfts.mockResolvedValue({
+      result: { addresses: { '0xabc': [nft('t1')] }, entriesFound: 1, entriesLimit: 10 },
+    });
+    set(whitelist, ['apes.example']);
+    await flushPromises();
+    expect(spies.fetchNfts).toHaveBeenCalledTimes(2);
+    expect(get(data.nfts)[0].blockedDomain).toBeNull();
+
+    set(whitelist, ['apes.example', 'other.example']);
+    await flushPromises();
+    expect(spies.fetchNfts).toHaveBeenCalledTimes(2);
+  });
+
+  it('should fetch again after a fetch during which the user allowed a domain', async () => {
+    let finish: (value: object) => void = () => {};
+    spies.fetchNfts.mockReturnValueOnce(new Promise((resolve) => {
+      finish = resolve;
+    }));
+    spies.fetchNfts.mockResolvedValue({
+      result: { addresses: { '0xabc': [nft('t1')] }, entriesFound: 1, entriesLimit: 10 },
+    });
+    const data = useNftGalleryData();
+    const fetching = data.fetchNfts();
+    set(whitelist, ['late.example']);
+    await flushPromises();
+    expect(spies.fetchNfts).toHaveBeenCalledTimes(1);
+
+    finish({ result: { addresses: { '0xabc': [nft('t1', 'late.example')] }, entriesFound: 1, entriesLimit: 10 } });
+    await fetching;
+    expect(spies.fetchNfts).toHaveBeenCalledTimes(2);
+    expect(get(data.nfts)[0].blockedDomain).toBeNull();
+    expect(get(data.loading)).toBe(false);
   });
 
   it('should apply a manually-entered price to the matching nft', async () => {

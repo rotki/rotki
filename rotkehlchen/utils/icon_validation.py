@@ -10,7 +10,8 @@ MAX_ICON_BYTES: Final = 2 * 1024 * 1024
 MAX_ICON_DIMENSION: Final = 2048
 ICON_SIZE_ERROR: Final = 'Icon file exceeds the 2 MiB limit'
 _ACTIVE_SVG_ELEMENTS: Final = frozenset({
-    'script', 'foreignobject', 'animate', 'animatemotion', 'animatetransform', 'set',
+    'script', 'foreignobject', 'animate', 'animatecolor', 'animatemotion', 'animatetransform',
+    'discard', 'set',
 })
 
 

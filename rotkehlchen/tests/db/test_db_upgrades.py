@@ -5726,7 +5726,55 @@ def test_upgrade_db_53_to_54_unparsable_frontend_settings(user_data_dir, message
     )
     with db.conn.read_ctx() as cursor:
         assert cursor.execute("SELECT value FROM settings WHERE name='frontend_settings'").fetchone() == (frontend_settings,)  # noqa: E501
+        settings = db.get_settings(cursor)
+        assert settings.nft_media_policy == 'all'  # what the frontend fell back to
+        assert settings.nft_media_whitelist == []
 
+    db.logout()
+
+
+@pytest.mark.parametrize(('stored', 'policy', 'whitelist'), [
+    ({}, 'all', []),  # never touched, the images were shown by default
+    ({'render_all_nft_images': True}, 'all', []),
+    ({'render_all_nft_images': False}, 'whitelisted', []),
+    (
+        {
+            'render_all_nft_images': False,
+            'whitelisted_domains_for_nft_images': ['OpenSea.io', 'opensea.io', 'not_an_url', 'münchen.de', 1],  # noqa: E501
+        },
+        'whitelisted',
+        ['opensea.io', 'xn--mnchen-3ya.de'],
+    ),
+    ({'render_all_nft_images': True, 'whitelisted_domains_for_nft_images': ['a.com']}, 'all', ['a.com']),  # noqa: E501
+])
+def test_upgrade_db_53_to_54_nft_image_settings(user_data_dir, messages_aggregator, stored, policy, whitelist):  # noqa: E501
+    """Existing users keep their choice of NFT images, which is now a backend setting"""
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db_v53 = _init_db_with_target_version(
+        target_version=53,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    with db_v53.conn.write_ctx() as write_cursor:
+        write_cursor.execute(
+            "INSERT OR REPLACE INTO settings(name, value) VALUES ('frontend_settings', ?)",
+            (json.dumps(stored | {'other': 1}),),
+        )
+    db_v53.logout()
+
+    db = _init_db_with_target_version(
+        target_version=54,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    with db.conn.read_ctx() as cursor:
+        settings = db.get_settings(cursor)
+
+    assert settings.nft_media_policy == policy
+    assert settings.nft_media_whitelist == whitelist
+    assert json.loads(settings.frontend_settings) == {'other': 1}
     db.logout()
 
 

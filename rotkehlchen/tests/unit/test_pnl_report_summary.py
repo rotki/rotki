@@ -724,6 +724,44 @@ def test_summary_rule_attribution(database: DBHandler) -> None:
     }
 
 
+def test_unruled_event_override_preserves_linked_setting(database: DBHandler) -> None:
+    """A fixed non-taxable override cannot absorb another event's linked taxable setting."""
+    prices = {(A_ETH, TS_2025_JAN): 100}
+    fixed, first, second = run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(TS_2025_JAN, HistoryEventType.RECEIVE, amount=amount)
+            for amount in ('1', '2', '3')
+        ],
+        price_map=prices,
+        include_crypto2crypto=True,
+    )
+    fixed_rule = add_accounting_rule(
+        database, HistoryEventType.RECEIVE, taxable=False, count_cost_basis_pnl=False,
+        event_ids=[fixed],
+    )
+    rules = DBAccountingRules(database)
+    first_rule, second_rule = [
+        rules.add_accounting_rule(
+            event_type=HistoryEventType.RECEIVE,
+            event_subtype=HistoryEventSubType.NONE,
+            counterparty=None,
+            event_ids=[event_id],
+            rule=_NON_TAXABLE_RULE,
+            links={'taxable': 'include_crypto2crypto'},
+        ) for event_id in (first, second)
+    ]
+
+    run_cost_basis(database=database, price_map=prices)
+    summary = query_pnl_report_summary(database, HistoryEventFilterQuery.make())
+    assert summary['totals']['total_pnl'] == '500'
+    assert first_rule == second_rule != fixed_rule
+    assert {rule['identifier']: rule['event_ids'] for rule in summary['applied_rules']} == {
+        fixed_rule: [fixed],
+        first_rule: [first, second],
+    }
+
+
 def test_summary_data_health(database: DBHandler) -> None:
     """Verify staleness, unprocessed_from_ts, unpriced counts, and scoped open data issues."""
     initial = query_pnl_report_summary(database, HistoryEventFilterQuery.make())

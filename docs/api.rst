@@ -1714,6 +1714,8 @@ Getting or modifying settings
               "disabled_chain_queries": {},
               "mcp_privacy_mode": "balanced",
               "ipfs_gateway": "",
+              "nft_media_policy": "whitelisted",
+              "nft_media_whitelist": [],
               "last_data_migration": 30,
               "cost_basis_method": "fifo",
               "lp_profit_calculation_method": "value",
@@ -1781,6 +1783,8 @@ Getting or modifying settings
    :resjson object disabled_chain_queries: Maps blockchains that should not be queried to a list of addresses. An empty list disables the whole chain.
    :resjson string mcp_privacy_mode: How much detail the MCP server exposes. One of ``"balanced"``, ``"strict"`` or ``"raw"``. Default is ``"balanced"``.
    :resjson string ipfs_gateway: URL of a custom IPFS gateway. Empty uses the default ones.
+   :resjson string nft_media_policy: From which servers the metadata and images of NFTs are loaded. One of ``"whitelisted"`` or ``"all"``. Default is ``"whitelisted"``. What is stored on chain, on IPFS or on Arweave always loads. Plain ``http`` links are never loaded.
+   :resjson list[string] nft_media_whitelist: Domains whose NFT metadata and images are loaded if the policy is ``"whitelisted"``. Includes their subdomains.
    :resjson string address_name_priority: Defines the priority to search for address names. From first to last location in this array, the first name found will be displayed.
    :resjson bool infer_zero_timed_balances: A boolean denoting whether to infer zero timed balances for assets that have no balance at a specific time. This is useful for showing zero balance periods in graphs.
    :resjson int query_retry_limit: The number of times to retry a query to external services before giving up. Default is 5.
@@ -1859,6 +1863,8 @@ Getting or modifying settings
    :reqjson object[optional] disabled_chain_queries: Maps blockchains that should not be queried to a list of addresses. An empty list disables the whole chain.
    :reqjson string[optional] mcp_privacy_mode: How much detail the MCP server exposes. One of ``"balanced"``, ``"strict"`` or ``"raw"``. Default is ``"balanced"``.
    :reqjson string[optional] ipfs_gateway: URL of a custom IPFS gateway. Empty uses the default ones.
+   :reqjson string[optional] nft_media_policy: From which servers the metadata and images of NFTs are loaded. One of ``"whitelisted"`` or ``"all"``. Default is ``"whitelisted"``. What is stored on chain, on IPFS or on Arweave always loads. Plain ``http`` links are never loaded.
+   :reqjson list[string][optional] nft_media_whitelist: Domains whose NFT metadata and images are loaded if the policy is ``"whitelisted"``. Includes their subdomains.
    :resjson bool infer_zero_timed_balances: A boolean denoting whether to infer zero timed balances for assets that have no balance at a specific time. This is useful for showing zero balance periods in graphs.
    :resjson int query_retry_limit: The number of times to retry a query to external services before giving up. Default is 5.
    :resjson int connect_timeout: The number of seconds to wait before giving up on establishing a connection to an external service. Default is 30.
@@ -12691,7 +12697,7 @@ Querying  NFTs
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
 
-   Doing a GET on the NFTs endpoint will query all NFTs for all user tracked addresses.
+   Doing a GET on the NFTs endpoint returns the NFTs that the tracked addresses held on chain in the last balance query. Names and images come from the metadata that the contract of each NFT links to, which is fetched if it is not known yet. It is not fetched for spam and ignored NFTs, nor from the domains that the settings ``nft_media_policy`` and ``nft_media_whitelist`` don't allow. If there is an API key for OpenSea, prices come from there, as well as the names and images that are still missing.
 
    **Example Request**:
 
@@ -12719,20 +12725,22 @@ Querying  NFTs
           "addresses": {
             "0xeE3766e4F996DC0e0F8c929954EAAFef3441de87": [
               {
-                "token_identifier": "8636",
+                "token_identifier": "_nft_0x31385d3520bCED94f77AaE104b406994D8F2168C_8636",
                 "name": "BASTARD GAN PUNK V2 #8636",
                 "background_color": null,
-                "image_url": "https://lh3.googleusercontent.com/kwF-39qZlluEalQnNv-yMxbntzNdc3g00pK2xALkpoir9ooWttVUO2hVFWOgPtOkJOHufYRajfn-nNFdjruRQ4YaMgOYHEB8E4CdjBk",
-                "external_link": "https://www.bastardganpunks.club/v2/8636",
+                "image_url": "ipfs://QmPbxeGcXhYQQNgsC6a36dDyYUcHgMLnGKnF8pVFmGsvqi/8636.png",
+                "external_link": null,
+                "permalink": "https://etherscan.io/nft/0x31385d3520bCED94f77AaE104b406994D8F2168C/8636",
                 "price_in_asset": "0.025",
                 "price_asset": "ETH",
                 "price": "250",
                 "collection": {
                   "name": "BASTARD GAN PUNKS V2",
-                  "banner_image": "https://lh3.googleusercontent.com/InX38GA4YmuR2ukDhN0hjf8-Qj2U3Tdw3wD24IsbjuXNtrTZXNwWiIeWR9bJ_-rEUOnQgkpLbj71TDKrzNzHLHkOSRdLo8Yd2tE3_jg=s2500",
-                  "description": "VERSION 2 OF BASTARD GAN PUNKS ARE COOLER, BETTER AND GOOFIER THAN BOTH BOOMER CRYPTOPUNKS & VERSION 1 BASTARD GAN PUNKS. THIS TIME, ALL CRYPTOPUNK ATTRIBUTES ARE EXTRACTED AND A NEW DATASET OF ALL COMBINATIONS OF THEM ARE TRAINED WITH GAN TO GIVE BIRTH TO EVEN MORE BADASS ONES. ALSO EACH ONE HAS A UNIQUE STORY GENERATED FROM MORE THAN 10K PUNK & EMO SONG LYRICS VIA GPT-2 LANGUAGE PROCESSING ALGORITHM. \r\n\r\nBASTARDS ARE SLOWLY DEGENERATING THE WORLD. ADOPT ONE TO KICK EVERYONE'S ASSES!\r\n\r\nDISCLAIMER: THIS PROJECT IS NOT AFFILIATED WITH LARVA LABS",
-                  "large_image": "https://lh3.googleusercontent.com/vF8johTucYy6yycIOJTM94LH-wcDQIPTn9-eKLMbxajrm7GZfJJWqxdX6uX59pA4n4n0QNEn3bh1RXcAFLeLzJmq79aZmIXVoazmVw=s300"
-                }
+                  "banner_image": null,
+                  "description": null,
+                  "large_image": null
+                },
+                "blocked_domain": null
               }
             ]
           },
@@ -12744,14 +12752,15 @@ Querying  NFTs
 
 
    :resjson object addresses: A mapping of ethereum addresses to list of owned NFTs.
-   :resjson int entries_found: The number of NFT entries found. If non-premium and the free limit has been hit this will be equal to the limit, since we stop searching after the limit.
+   :resjson int entries_found: The number of NFTs that the addresses hold. Without premium it can be more than the ones in ``addresses``, which are up to ``entries_limit``.
    :resjson int entries_limit: The free limit for NFTs.
-   :resjson string token_identifier: The identifier of the specific NFT token for the given contract type. This is not a unique id across all NFTs.
-   :resjson string background_color: [Optional]. A color for the background of the image of the NFT. Can be Null.
-   :resjson string image_url: [Optional]. Link to the image of the NFT. Can be Null.
+   :resjson string token_identifier: The identifier of the NFT, which for an ERC1155 token also has its owner.
+   :resjson string background_color: Always null.
+   :resjson string image_url: [Optional]. Link to the image of the NFT. Can be Null. It can be an ``ipfs://`` link, and for an image that is stored on chain it is ``stored:<file_name>``, which is at ``/nfts/images/<file_name>``.
    :resjson string name: [ Optional] The name of the NFT. Can be Null.
-   :resjson string external_link: [Optional]. A link to the page of the creator of the NFT. Can be Null.
-   :resjson string permalink: [Optional]. A link to the NFT in opensea.
+   :resjson string external_link: Always null, since the creator of the NFT chooses it and it can lead to a scam.
+   :resjson string permalink: A link to the NFT in etherscan.
+   :resjson string blocked_domain: [Optional]. The domain that has the metadata of the NFT, if the settings don't allow to contact it. Null otherwise.
    :resjson string price_in_asset: The last known price of the NFT in `price_asset`. Can be zero.
    :resjson string price_asset: The identifier of the asset used for `price_in_asset`.
    :resjson string price: The last known price of the NFT in the user's preferred currency. Can be zero.
@@ -12760,7 +12769,37 @@ Querying  NFTs
    :statuscode 401: User is not logged in.
    :statuscode 409: nft module is not activated.
    :statuscode 500: Internal rotki error
-   :statuscode 502: An external service used in the query such as opensea could not be reached or returned unexpected response.
+
+
+Get the image of an NFT that is stored on chain
+===============================================
+
+.. http:get:: /api/(version)/nfts/images/<file_name>
+
+   Doing a GET on this endpoint returns the image of an NFT whose metadata has the image itself instead of a link to it. The file name is the one after ``stored:`` in the ``image_url`` of the NFT. If successful, responses include an `ETag` header for caching.
+
+   **Example Request**
+
+    .. http:example:: curl wget httpie python-requests
+
+      GET /api/1/nfts/images/4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945.svg HTTP/1.1
+      Host: localhost:5042
+
+   :param str file_name: The name of the file.
+
+   **Example Response**:
+
+   .. sourcecode:: http
+
+      HTTP/1.1 200 OK
+      Content-Type: image/svg+xml
+      Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox
+
+   :statuscode 200: The image was successfully found and returned.
+   :statuscode 304: The image has not changed. This is returned if the given `If-Match` or `If-None-Match` header match the `ETag` of the previous response.
+   :statuscode 400: Invalid file name.
+   :statuscode 401: User is not logged in.
+   :statuscode 404: There is no such image.
 
 
 Show NFT Balances
@@ -12774,7 +12813,7 @@ Show NFT Balances
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``
 
-   Doing a GET on the NFTs balances endpoint will query all NFTs for all user tracked addresses and return those that were held on chain in the last balance query. With ``ignore_cache`` the NFTs that are new are also checked on chain. The price of each NFT is the one that the balances use for its token.
+   Doing a GET on the NFTs balances endpoint returns the NFTs that the tracked addresses held on chain in the last balance query. With ``ignore_cache`` the prices of OpenSea are updated if there is an API key for it, any NFTs it knows that are new are checked on chain, and missing names and images are fetched. The price of each NFT is the one that the balances use for its token.
 
    **Example Request**:
 
@@ -12850,7 +12889,6 @@ Show NFT Balances
    :statuscode 401: User is not logged in.
    :statuscode 409: nft module is not activated.
    :statuscode 500: Internal rotki error
-   :statuscode 502: An external service used in the query such as opensea could not be reached or returned unexpected response.
 
 
 Querying database information
@@ -15970,7 +16008,7 @@ Managing custom accounting rules
   Doing a PUT request on this endpoint will allow to create a new accounting rule.
 
   .. note::
-     If ``event_ids`` id provided, those event IDs are first removed from any existing rules. They are then either added to an existing event-specific rule with matching settings or a new event-specific rule is created.
+     When you provide ``event_ids``, rotki first removes those events from any existing rules. It reuses an event-specific rule only if the type, subtype, counterparty, rule properties and linked settings match. Otherwise, it creates a new rule.
 
   **Example Request**
 

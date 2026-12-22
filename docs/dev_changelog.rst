@@ -162,6 +162,11 @@ Bank Connections
 * **New Endpoint**: ``POST /api/(version)/banks/sync`` pulls new transactions into the history events.
 * **New Endpoint**: ``GET /api/(version)/banks/balances`` returns the balances of all bank connections, or of one connector with ``/banks/balances/(connector)``.
 
+Accounting Rules
+----------------
+
+* **Fixed Endpoint**: ``PUT /api/(version)/accounting/rules`` keeps event-specific overrides with different linked settings separate even when their stored flags match.
+
 Realized PnL and Historical Balances
 ------------------------------------
 

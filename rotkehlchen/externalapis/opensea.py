@@ -1,6 +1,5 @@
 import dataclasses
 import logging
-import re
 from http import HTTPStatus
 from json.decoder import JSONDecodeError
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
@@ -40,8 +39,6 @@ if TYPE_CHECKING:
 
 ASSETS_MAX_LIMIT: Final = 50  # according to opensea docs
 
-
-ERC721_RE: Final = re.compile(r'eip155:1/erc721:(.*?)/(.*)')
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -158,7 +155,7 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
 
     def _query(
             self,
-            endpoint: Literal['assets', 'collectionstats', 'asset', 'collection'],
+            endpoint: Literal['assets', 'collectionstats', 'collection'],
             options: dict[str, Any] | None = None,
             timeout: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
@@ -179,9 +176,6 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
             query_str = f'https://api.opensea.io/api/v2/collections/{options["name"]}/stats'  # type: ignore
         elif endpoint == 'collection':
             query_str = f'https://api.opensea.io/api/v2/collections/{options["collection_slug"]}'  # type: ignore
-        elif endpoint == 'asset':
-            query_str = f'https://api.opensea.io/api/v2/chain/ethereum/contract/{options["address"]}/nfts/{options["item_id"]}'  # type: ignore
-            options = None
         else:
             query_str = f'https://api.opensea.io/api/v2/chain/ethereum/account/{options["address"]}/nfts'  # type: ignore
 
@@ -473,30 +467,3 @@ class Opensea(ExternalServiceWithRecommendedApiKey):
                 )
 
         return nfts
-
-    def get_nft_image(
-            self,
-            nft_address: str,
-    ) -> str | None:
-        """Returns the url of the image of an nft or None in error"""
-        match = ERC721_RE.search(nft_address)
-        if match is None:
-            return None
-
-        address = match.group(1)
-        item_id = match.group(2)
-        try:
-            result = self._query(
-                endpoint='asset',
-                options={
-                    'address': address,
-                    'item_id': item_id,
-                },
-            )
-            return result['nft']['image_url']
-        except (RemoteError, KeyError) as e:
-            msg = str(e)
-            if isinstance(e, KeyError):
-                msg = f'Failed to find key {msg} in opensea result'
-            log.error(f'Could not query {nft_address} opensea nft image due to {msg}')
-            return None

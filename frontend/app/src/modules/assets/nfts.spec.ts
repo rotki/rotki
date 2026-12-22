@@ -6,6 +6,7 @@ function response(collection: unknown): unknown {
     addresses: {
       '0xabc': [{
         backgroundColor: null,
+        blockedDomain: null,
         collection,
         externalLink: null,
         imageUrl: null,

@@ -1,0 +1,572 @@
+"""Tests for the metadata of NFTs: what is fetched, when, and how it ends up in the NFTs"""
+import json
+from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock, patch
+
+import pytest
+
+from rotkehlchen.assets.asset import Asset, EvmToken
+from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.chain.ethereum.modules.ens.constants import ENS_BASE_REGISTRAR_IMPLEMENTATION
+from rotkehlchen.chain.ethereum.modules.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER
+from rotkehlchen.chain.evm.constants import CRYPTOPUNKS_ADDRESS, CRYPTOPUNKS_DATA_ADDRESS
+from rotkehlchen.chain.evm.nft_metadata import (
+    MAX_FAILURES_OF_HOST,
+    NftMetadata,
+    NftMetadataStatus,
+    get_nft_metadata,
+    update_nft_metadata,
+)
+from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.concurrency import wait
+from rotkehlchen.constants import ONE
+from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.constants.resolver import tokenid_to_collectible_id
+from rotkehlchen.db.filtering import NFTFilterQuery
+from rotkehlchen.db.queried_addresses import QueriedAddresses
+from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import APIKeyNotAvailable, ContractReverted, RemoteError
+from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
+from rotkehlchen.types import SPAM_PROTOCOL, ChainID, Price, TokenKind
+from rotkehlchen.utils.guarded_http import GuardedResponse, LinkNotAllowedError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from rotkehlchen.chain.aggregator import ChainsAggregator
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.tasks.manager import TaskManager
+
+CID = 'QmPbxeGcXhYQQNgsC6a36dDyYUcHgMLnGKnF8pVFmGsvqi'
+TEST_ACC1 = string_to_evm_address('0xc37b40ABdB939635068d3c5f13E7faF686F03B65')
+TEST_ACC2 = string_to_evm_address('0x2B888954421b424C5D3D9Ce9bB67c9bD47537d12')
+
+
+def _create_token(
+        database: DBHandler,
+        collectible_id: str = '1',
+        token_kind: Any = TokenKind.ERC721,
+        **kwargs: Any,
+) -> EvmToken:
+    kwargs.setdefault('evm_address', make_evm_address())
+    return get_or_create_evm_token(
+        userdb=database,
+        chain_id=ChainID.ETHEREUM,
+        token_kind=token_kind,
+        collectible_id=collectible_id,
+        symbol='APE',
+        name=kwargs.pop('name', 'Apes'),
+        decimals=0,
+        **kwargs,
+    )
+
+
+class FakeChain:
+    """Answers the calls for the metadata links with the ones in `links`. A value that is an
+    exception is raised, and None is a call that reverts."""
+
+    def __init__(self, links: dict[EvmToken, Any]) -> None:
+        self.links = {
+            (
+                # the images of CryptoPunks are in another contract
+                CRYPTOPUNKS_DATA_ADDRESS if token.evm_address == CRYPTOPUNKS_ADDRESS else token.evm_address,  # noqa: E501
+                int(tokenid_to_collectible_id(token.identifier) or 0),
+            ): link
+            for token, link in links.items()
+        }
+        self.calls = 0
+
+    def call_contract(self, contract_address: Any, arguments: list[int], **_: Any) -> Any:
+        link = self.links.get((contract_address, arguments[0]))
+        if isinstance(link, Exception):
+            raise link
+        if link is None:
+            raise ContractReverted('reverted')
+        return link
+
+    def multicall_2(self, calls: list[tuple[Any, str]], **_: Any) -> list[tuple[bool, bytes]]:
+        self.calls += len(calls)
+        outputs = []
+        for address, data in calls:
+            link = self.links.get((address, int(data[-64:], 16)))
+            if isinstance(link, str):
+                encoded = link.encode()
+                padded = encoded + b'\0' * (-len(encoded) % 32)
+                outputs.append((True, (32).to_bytes(32) + len(encoded).to_bytes(32) + padded))
+            else:
+                outputs.append((False, b''))
+        return outputs
+
+
+@pytest.fixture(name='files')
+def fixture_files():
+    """What the servers have. The requests that were made to them are in files['requested']"""
+    files: dict[str, Any] = {'requested': []}
+
+    def mock_get(
+            url: str,
+            is_allowed: Callable[[str], bool],
+            max_size: int,  # pylint: disable=unused-argument
+            trusted_host: str | None = None,  # pylint: disable=unused-argument
+    ) -> GuardedResponse:
+        if not is_allowed(url):
+            raise LinkNotAllowedError(url)
+
+        files['requested'].append(url)
+        if isinstance(content := files.get(url.rsplit('/ipfs/', maxsplit=1)[-1]), Exception):
+            raise content
+        if content is None:
+            raise RemoteError('not found', cause=FailureCause.NOT_FOUND, error_code=404)
+        return GuardedResponse(json.dumps(content).encode(), 'application/json')
+
+    with (
+        patch('rotkehlchen.chain.evm.nft_links.guarded_get', mock_get),
+        patch('rotkehlchen.externalapis.ipfs.guarded_get', mock_get),
+    ):
+        yield files
+
+
+def _update(
+        links: dict[EvmToken, Any],
+        images_dir: Path,
+        limit: int = 50,
+        **kwargs: Any,
+) -> dict[EvmToken, NftMetadata]:
+    update_nft_metadata(
+        evm_inquirer=FakeChain(links),  # type: ignore[arg-type]
+        tokens=links,
+        images_dir=images_dir,
+        limit=limit,
+        **kwargs,
+    )
+    saved = get_nft_metadata([x.identifier for x in links])
+    return {token: saved[token.identifier] for token in links if token.identifier in saved}
+
+
+def _statuses(result: dict[EvmToken, NftMetadata]) -> list[str]:
+    return [x.status.name for x in result.values()]
+
+
+def test_metadata_is_read(database: DBHandler, files: dict[str, Any], tmp_path: Path) -> None:
+    """Test each of the places in which NFTs have their metadata and image"""
+    files[f'{CID}/1'] = {'name': 'Ape\u202e\n  #1 ', 'image': f'ipfs://{CID}/1.png'}
+    files[f'{CID}/{5:064x}.json'] = {'name': 'Five', 'image': f'ipfs://{CID}/{{id}}.png'}
+    files[f'{CID}/3'] = {'name': 'Claim $5000 at free-ape.com', 'image': {'not': 'a link'}}
+    svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>50% #1</text></svg>'
+    on_chain = json.dumps({'name': 'Loot', 'image_data': svg})
+    result = _update(links={
+        (ipfs := _create_token(database)): f'ipfs://{CID}/1',
+        (erc1155 := _create_token(database, '5', TokenKind.ERC1155)): f'ipfs://{CID}/{{id}}.json',
+        (spam_name := _create_token(database)): f'https://some.gateway/ipfs/{CID}/3',
+        (loot := _create_token(database)): f'data:application/json,{on_chain}',
+        (no_link := _create_token(database)): None,
+        (not_found := _create_token(database)): f'ipfs://{CID}/nothing',
+        (local_file := _create_token(database)): 'file:///etc/passwd',
+        (unreachable := _create_token(database)): RemoteError('down', cause=FailureCause.NETWORK),
+    }, images_dir=tmp_path)
+
+    assert (result[ipfs].name, result[ipfs].image_url) == ('Ape #1', f'ipfs://{CID}/1.png')
+    assert (result[erc1155].name, result[erc1155].image_url) == ('Five', f'ipfs://{CID}/{5:064x}.png')
+    assert (result[spam_name].name, result[spam_name].image_url) == (None, None)
+    assert result[spam_name].status == NftMetadataStatus.FETCHED
+    assert result[loot].name == 'Loot'
+    assert (stored := result[loot].image_url) is not None
+    assert stored.startswith('stored:') and stored.endswith('.svg')
+    assert (tmp_path / stored.removeprefix('stored:')).read_text() == svg
+    assert all(result[x].status == NftMetadataStatus.MISSING for x in (no_link, not_found, local_file))  # noqa: E501
+    assert (result[unreachable].status, result[unreachable].failures) == (NftMetadataStatus.FAILED, 1)  # noqa: E501
+    assert not any('some.gateway' in x for x in files['requested'])
+
+
+def test_contracts_without_metadata_links(database: DBHandler, tmp_path: Path) -> None:
+    """Test that CryptoPunks and ENS names, which are older than the standard, have metadata"""
+    CachedSettings().update_entry('nft_media_policy', 'whitelisted')
+    punk = _create_token(database, '7804', evm_address=CRYPTOPUNKS_ADDRESS)
+    ens_name = _create_token(database, '7', evm_address=ENS_BASE_REGISTRAR_IMPLEMENTATION)
+    result = _update(
+        links={punk: 'data:image/svg+xml;utf8,<svg/>', ens_name: None},
+        images_dir=tmp_path,
+    )
+    assert result[punk].name == 'CryptoPunk #7804'
+    assert (tmp_path / str(result[punk].image_url).removeprefix('stored:')).read_text() == '<svg/>'
+    assert result[ens_name].blocked_host == 'metadata.ens.domains'
+
+
+def test_blocked_domain(database: DBHandler, files: dict[str, Any], tmp_path: Path) -> None:
+    """Test that nothing is sent to a domain until the user allows it, and then it is at once"""
+    CachedSettings().update_entry('nft_media_policy', 'whitelisted')
+    CachedSettings().update_entry('nft_media_whitelist', ())
+    files[url := 'https://api.apes.example/1'] = {'name': 'Ape', 'image': 'https://i.example/1'}
+    links = {(token := _create_token(database)): url}
+    for _ in range(2):
+        result = _update(links, tmp_path)
+        assert result[token].status == NftMetadataStatus.BLOCKED
+        assert result[token].blocked_host == 'api.apes.example'
+        assert files['requested'] == []
+
+    CachedSettings().update_entry('nft_media_whitelist', ('apes.example',))
+    result = _update(links, tmp_path)
+    assert result[token][:4] == (NftMetadataStatus.FETCHED, 'Ape', 'https://i.example/1', None)
+
+
+def test_unsupported_scheme(database: DBHandler, files: dict[str, Any], tmp_path: Path) -> None:
+    """Test that a link that is never followed does not wait for its domain to be allowed, since
+    then it would take the place of others in each run. A https link can still be allowed."""
+    files['https://apes.example/2'] = LinkNotAllowedError('https://other.example/2')
+    links = {
+        (http := _create_token(database)): 'http://apes.example/1',
+        (redirected := _create_token(database)): 'https://apes.example/2',
+    }
+    for policy in ('whitelisted', 'all'):
+        CachedSettings().update_entry('nft_media_policy', policy)
+        result = _update(links, tmp_path)
+        assert result[http][:4] == (NftMetadataStatus.MISSING, None, None, None)
+
+    assert result[redirected].blocked_host == 'other.example', 'https ones can be allowed'
+    chain = FakeChain({http: links[http]})
+    update_nft_metadata(chain, [http], tmp_path, limit=50)  # type: ignore[arg-type]
+    assert chain.calls == 0, 'it is not due again'
+    CachedSettings().update_entry('nft_media_policy', 'whitelisted')
+
+
+def test_when_metadata_is_updated(
+        database: DBHandler,
+        files: dict[str, Any],
+        tmp_path: Path,
+        freezer: Any,
+) -> None:
+    """Test that a failed query is repeated later each time, and what is saved after a month"""
+    freezer.move_to('2026-01-01 00:00:00')
+    files[f'{CID}/1'] = RemoteError('timeout', cause=FailureCause.NETWORK)
+    links: dict[EvmToken, Any] = {(token := _create_token(database)): f'ipfs://{CID}/1'}
+
+    def requests_at(time: str, **kwargs: Any) -> int:
+        freezer.move_to(time)
+        files['requested'].clear()
+        _update(links, tmp_path, **kwargs)
+        return len({x.rsplit('/ipfs/', maxsplit=1)[1] for x in files['requested']})
+
+    assert requests_at('2026-01-01 00:00:00') == 1
+    assert requests_at('2026-01-01 00:59:00') == 0
+    assert requests_at('2026-01-01 01:01:00') == 1
+    assert requests_at('2026-01-01 02:10:00') == 0, 'the second wait is of two hours'
+    assert requests_at('2026-01-01 02:10:00', retry_now=True) == 1
+    assert get_nft_metadata([token.identifier])[token.identifier].failures == 3
+
+    files[f'{CID}/1'] = {'name': 'Ape', 'image': f'ipfs://{CID}/1.png'}
+    assert requests_at('2026-01-02 00:00:00') == 1
+    assert requests_at('2026-01-03 00:00:00', retry_now=True) == 0
+    files[f'{CID}/1'] = RemoteError('timeout', cause=FailureCause.NETWORK)
+    assert requests_at('2026-02-05 00:00:00') == 1
+    metadata = get_nft_metadata([token.identifier])[token.identifier]
+    assert metadata[:3] == (NftMetadataStatus.FAILED, 'Ape', f'ipfs://{CID}/1.png'), 'what was known is kept'  # noqa: E501
+    assert metadata.failures == 1
+
+
+def test_limits(database: DBHandler, files: dict[str, Any], tmp_path: Path) -> None:
+    """Test that few NFTs are updated in a run, the new ones first, and that a server that is down
+    does not hold back the ones of others"""
+    CachedSettings().update_entry('nft_media_policy', 'all')
+    files[f'{CID}/1'] = {'name': 'Ape'}
+    links: dict[EvmToken, Any] = {_create_token(database): f'ipfs://{CID}/1' for _ in range(5)}
+    assert len(_update(links, tmp_path, limit=3)) == 3
+    assert len(_update(links, tmp_path, limit=3)) == 5
+
+    files['requested'].clear()
+    links = {}
+    for idx in range(MAX_FAILURES_OF_HOST + 2):
+        links[_create_token(database)] = (url := f'https://down.example/{idx}')
+        files[url] = RemoteError('down', cause=FailureCause.NETWORK)
+    links[working := _create_token(database)] = f'ipfs://{CID}/1'
+    result = _update(links, tmp_path)
+    assert result[working].name == 'Ape'
+    assert _statuses(result).count('FAILED') == MAX_FAILURES_OF_HOST
+    CachedSettings().update_entry('nft_media_policy', 'whitelisted')
+
+
+def test_chain_without_answer(
+        database: DBHandler,
+        files: dict[str, Any],
+        tmp_path: Path,
+        freezer: Any,
+) -> None:
+    """Test that NFTs whose link can't be read from the chain wait like for any other failure, so
+    that the rest have their turn"""
+    freezer.move_to('2026-01-01 00:00:00')
+    files[f'{CID}/1'] = {'name': 'Ape'}
+    down = RemoteError('down', cause=FailureCause.NETWORK)
+    links: dict[EvmToken, Any] = {_create_token(database): f'ipfs://{CID}/1' for _ in range(2)}
+    links[punk := _create_token(database, '1', evm_address=CRYPTOPUNKS_ADDRESS)] = down
+    with patch.object(FakeChain, 'multicall_2', side_effect=down):
+        seen = [set(_update(links, tmp_path, limit=1)) for _ in range(3)]
+        assert [len(x) for x in seen] == [1, 2, 3]
+        assert _statuses(result := _update(links, tmp_path)) == ['FAILED'] * 3
+        assert {x.failures for x in result.values()} == {1}, 'none is tried again before an hour'
+
+    freezer.move_to('2026-01-01 01:01:00')
+    result = _update(links, tmp_path)
+    assert result.pop(punk).failures == 2
+    assert _statuses(result) == ['FETCHED'] * 2
+
+
+def test_metadata_is_deleted_with_the_asset(database: DBHandler, tmp_path: Path) -> None:
+    links = {(token := _create_token(database)): None}
+    assert len(_update(links, tmp_path)) == 1
+    with GlobalDBHandler().conn.write_ctx() as write_cursor:
+        write_cursor.execute('DELETE FROM assets WHERE identifier=?', (token.identifier,))
+    assert get_nft_metadata([token.identifier]) == {}
+
+
+def _nft_id(token: EvmToken, owner: str | None = None) -> str:
+    parts = [f'_nft_{token.evm_address}', tokenid_to_collectible_id(token.identifier)]
+    return '_'.join(str(x) for x in [*parts, *([owner] if owner is not None else [])])
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_nfts_without_opensea(
+        blockchain: ChainsAggregator,
+        files: dict[str, Any],
+        inquirer: Any,  # pylint: disable=unused-argument
+) -> None:
+    """Test that without a key for OpenSea the NFTs held on chain are in the gallery and balances,
+    that nothing is fetched for spam and ignored ones, and that manual prices are kept"""
+    database = blockchain.database
+    ape = _create_token(database, '7')
+    unnamed = _create_token(database, '123456789012345')
+    shared = _create_token(database, '3', TokenKind.ERC1155)
+    ignored = _create_token(database, '4')
+    ignored_as_nft = _create_token(database, '5')
+    spam = _create_token(database, '6', protocol=SPAM_PROTOCOL)
+    position = _create_token(database, '8', evm_address=UNISWAP_V3_NFT_MANAGER)
+    hold_nfts_on_chain(database, {
+        _nft_id(ape): TEST_ACC1,
+        _nft_id(unnamed): TEST_ACC1,
+        _nft_id(shared, TEST_ACC1): TEST_ACC1,
+        _nft_id(shared, TEST_ACC2): TEST_ACC2,
+        _nft_id(ignored): TEST_ACC1,
+        _nft_id(ignored_as_nft): TEST_ACC1,
+        _nft_id(spam): TEST_ACC1,
+        _nft_id(position): TEST_ACC1,
+    })
+    with database.user_write() as write_cursor:
+        database.add_asset_identifiers(write_cursor, [_nft_id(ignored_as_nft)])
+        database.add_to_ignored_assets(write_cursor, ignored)
+        database.add_to_ignored_assets(write_cursor, Asset(_nft_id(ignored_as_nft)))
+
+    CachedSettings().update_entry('nft_media_policy', 'whitelisted')
+    files[f'{CID}/7'] = {'name': 'Bored Ape', 'image': f'ipfs://{CID}/7.png'}
+    chain = FakeChain({
+        ape: f'ipfs://{CID}/7',
+        unnamed: 'https://apes.example/1',
+        **{x: f'ipfs://{CID}/{x.evm_address}' for x in (ignored, ignored_as_nft, spam, position)},
+    })
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    with (
+        patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2),
+        patch.object(nfts.ethereum, 'call_contract', chain.call_contract),
+        patch.object(nfts, '_get_all_nft_data', side_effect=APIKeyNotAvailable('no key')),
+    ):
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+        result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        assert chain.calls == 3, 'only for the ape, the unnamed and the shared one'
+        assert [x.rsplit('/', maxsplit=1)[1] for x in files['requested']] == ['7']
+        assert result.entries_found == 4
+        shown = {x.token_identifier: x for entries in result.addresses.values() for x in entries}
+        assert {x: (y.name, y.image_url, y.blocked_domain) for x, y in shown.items()} == {
+            _nft_id(ape): ('Bored Ape', f'ipfs://{CID}/7.png', None),
+            _nft_id(unnamed): ('Apes #123456...2345', None, 'apes.example'),
+            _nft_id(shared, TEST_ACC1): ('Apes #3', None, None),
+            _nft_id(shared, TEST_ACC2): ('Apes #3', None, None),
+        }
+        assert shown[_nft_id(ape)].collection_name == 'Apes'
+
+        nfts.add_nft_with_price(
+            from_asset=Asset(_nft_id(ape)),
+            to_asset=A_ETH,
+            price=Price(FVal(2)),
+        )
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+        balances = {x['id']: x for x in nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']}
+        assert balances[_nft_id(ape)]['price_in_asset'] == FVal(2)
+        assert balances[_nft_id(ape)]['manually_input'] is True
+        assert balances[_nft_id(ape)]['amount'] == ONE
+        assert set(shown) <= set(balances)
+
+        nfts.premium = None
+        with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 2):
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        assert sum(len(x) for x in result.addresses.values()) == 2
+        assert (result.entries_found, result.entries_limit) == (4, 2)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_accounts_left_out_of_the_module(
+        blockchain: ChainsAggregator,
+        files: dict[str, Any],
+) -> None:
+    """Test that nothing is fetched for the NFTs of accounts that the module does not query, also
+    if they were saved before the user left the account out"""
+    database = blockchain.database
+    kept, left_out = _create_token(database, '7'), _create_token(database, '8')
+    shared = _create_token(database, '3', TokenKind.ERC1155)
+    left_out_erc1155 = _create_token(database, '4', TokenKind.ERC1155)
+    hold_nfts_on_chain(database, {
+        _nft_id(kept): TEST_ACC1,
+        _nft_id(left_out): TEST_ACC2,
+        _nft_id(shared, TEST_ACC1): TEST_ACC1,
+        _nft_id(shared, TEST_ACC2): TEST_ACC2,
+        _nft_id(left_out_erc1155, TEST_ACC2): TEST_ACC2,
+    })
+    links = {
+        token: f'ipfs://{CID}/{tokenid_to_collectible_id(token.identifier)}'
+        for token in (kept, left_out, shared, left_out_erc1155)
+    }
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    assert nfts.get_db_nft_balances(NFTFilterQuery.make())['entries_total'] == 5  # saves them all
+    QueriedAddresses(database).add_queried_address_for_module('nfts', TEST_ACC1)
+    chain = FakeChain(links)
+    with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
+        nfts.update_metadata()
+
+    assert chain.calls == 2
+    assert {x.rsplit('/', maxsplit=1)[1] for x in files['requested']} == {'7', '3'}
+    assert set(get_nft_metadata([x.identifier for x in links])) == {kept.identifier, shared.identifier}  # noqa: E501
+    balances = nfts.get_db_nft_balances(NFTFilterQuery.make())
+    assert {x['id'] for x in balances['entries']} == {_nft_id(kept), _nft_id(shared, TEST_ACC1)}
+    assert (balances['entries_found'], balances['entries_total']) == (2, 2)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_removed_from_metadata(
+        blockchain: ChainsAggregator,
+        files: dict[str, Any],
+        freezer: Any,
+) -> None:
+    """Test that a name and image that the metadata no longer has are not shown for ever, while
+    those that only OpenSea has are kept"""
+    freezer.move_to('2026-01-01 00:00:00')
+    database = blockchain.database
+    renamed, emptied, of_opensea = (_create_token(database, x) for x in '789')
+    hold_nfts_on_chain(database, {_nft_id(x): TEST_ACC1 for x in (renamed, emptied, of_opensea)})
+    for idx in '78':
+        files[f'{CID}/{idx}'] = {'name': f'Ape {idx}', 'image': f'ipfs://{CID}/{idx}.png'}
+    files[f'{CID}/9'] = {}
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts._save_held_nfts()
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            'UPDATE nfts SET name=?, image_url=? WHERE identifier=?',
+            ('Sea Ape', 'https://opensea.example/9.png', _nft_id(of_opensea)),
+        )
+
+    def shown() -> dict[str, tuple[str | None, str | None]]:
+        with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
+            nfts.update_metadata()
+        entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+        return {x['id']: (x['name'], x['image_url']) for x in entries}
+
+    chain = FakeChain({
+        x: f'ipfs://{CID}/{tokenid_to_collectible_id(x.identifier)}'
+        for x in (renamed, emptied, of_opensea)
+    })
+    opensea_entry = {_nft_id(of_opensea): ('Sea Ape', 'https://opensea.example/9.png')}
+    assert shown() == opensea_entry | {
+        _nft_id(renamed): ('Ape 7', f'ipfs://{CID}/7.png'),
+        _nft_id(emptied): ('Ape 8', f'ipfs://{CID}/8.png'),
+    }
+    freezer.move_to('2026-02-05 00:00:00')
+    files[f'{CID}/7'], files[f'{CID}/8'] = {'name': 'New Ape'}, {}
+    assert shown() == opensea_entry | {
+        _nft_id(renamed): ('New Ape', None),
+        _nft_id(emptied): ('Apes #8', None),
+    }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_manual_price_if_opensea_knows_some_owners(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+) -> None:
+    """Test that if OpenSea only has one of the owners of an ERC1155 token, the NFT of the other
+    one and its manual price stay"""
+    database = blockchain.database
+    shared = _create_token(database, '3', TokenKind.ERC1155)
+    first, second = _nft_id(shared, TEST_ACC1), _nft_id(shared, TEST_ACC2)
+    hold_nfts_on_chain(database, {first: TEST_ACC1})
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts._save_held_nfts()
+    nfts.add_nft_with_price(from_asset=Asset(first), to_asset=A_ETH, price=Price(FVal(2)))
+
+    hold_nfts_on_chain(database, {first: TEST_ACC1, second: TEST_ACC2})
+    known_to_opensea = Mock(
+        token_identifier=second,
+        collection=None,
+        price_in_asset=ONE,
+        price_asset=A_ETH,
+        image_url=None,
+    )
+    known_to_opensea.name = 'Ape'
+    with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC2: [known_to_opensea]}, 1)):  # noqa: E501
+        nfts.query_balances([TEST_ACC1, TEST_ACC2])
+
+    with database.conn.read_ctx() as cursor:
+        assert dict(cursor.execute('SELECT identifier, manual_price FROM nfts')) == {first: 1, second: 0}  # noqa: E501
+        assert cursor.execute(
+            'SELECT last_price FROM nfts WHERE identifier=?', (first,),
+        ).fetchone() == ('2',)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_failure_of_opensea(blockchain: ChainsAggregator) -> None:
+    """Test that the user is told that the prices are old, and that no NFT is lost"""
+    hold_nfts_on_chain(blockchain.database, {
+        _nft_id(_create_token(blockchain.database, '7')): TEST_ACC1,
+    })
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts.msg_aggregator = Mock()
+    with patch.object(nfts, '_get_all_nft_data', side_effect=RemoteError(
+        'too many requests',
+        cause=FailureCause.RATE_LIMITED,
+    )):
+        nfts.query_balances([TEST_ACC1])
+    nfts.msg_aggregator.add_warning.assert_called_once()
+    assert nfts.get_db_nft_balances(NFTFilterQuery.make())['entries_found'] == 1
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts'], []])
+@pytest.mark.parametrize('max_tasks_num', [5])
+def test_metadata_task(task_manager: TaskManager, ethereum_modules: list[str]) -> None:
+    """Test that the metadata is updated periodically if the module of the NFTs is active, but not
+    while history is queried"""
+    get_task = task_manager._maybe_update_nft_metadata
+    with task_manager.history_processing_coordinator.history_fetch():
+        assert get_task() is None
+
+    if len(ethereum_modules) == 0:
+        assert get_task() is None
+        return
+
+    with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.Nfts.update_metadata') as update:
+        assert (tasks := get_task()) is not None
+        wait(tasks)
+    update.assert_called_once()
+    assert get_task() is None, 'it just ran'

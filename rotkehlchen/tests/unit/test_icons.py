@@ -1,11 +1,15 @@
+import os
+from contextlib import suppress
 from pathlib import Path
 from struct import pack
-from typing import Final
+from threading import Barrier, BrokenBarrierError, Thread
+from typing import Any, Final
 from unittest.mock import Mock, patch
 from zlib import crc32
 
 import pytest
 
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants.assets import A_DOGE
 from rotkehlchen.errors.misc import InputError
 from rotkehlchen.icons import IconManager
@@ -80,6 +84,8 @@ def test_valid_raster_icons(filename: str) -> None:
     (b'\xff\xd8\xff\xe0\xff\xff\xff\xd9', '.jpg', 'Invalid JPEG'),
     (b'RIFF\x04\x00\x00\x00WEBP', '.webp', 'Invalid WebP'),
     (b'<svg><set/></svg>', '.svg', 'Active content'),
+    (b'<svg><animateColor attributeName="fill" to="red"/></svg>', '.svg', 'Active content'),
+    (b'<svg><discard begin="0s"/></svg>', '.svg', 'Active content'),
     (b'<svg><script/></svg>', '.svg', 'Active content'),
     (b'<svg onload="init()"/>', '.svg', 'Active content'),
     (b'<svg><use href="https://example.org/a"/></svg>', '.svg', 'Active content'),
@@ -173,3 +179,56 @@ def test_svg_allows_local_references_only() -> None:
     validate_icon(b'<svg><use href="#shape"/></svg>', '.svg')
     with pytest.raises(InputError, match='Active content'):
         validate_icon(b'<svg xml:base="https://example.org/"><use href="#shape"/></svg>', '.svg')
+
+
+def test_concurrent_icon_changes(icon_manager: IconManager, tmp_path: Path) -> None:
+    """Test that uploads in two formats at once leave one icon, since each removes the other
+    formats, and that a deletion waits while an upload holds the lock"""
+    barrier, real_replace = Barrier(2, timeout=1), os.replace
+
+    def replace_together(*args: Any) -> None:
+        # without the lock both uploads get here before either removes the other formats
+        with suppress(BrokenBarrierError):
+            barrier.wait()
+        real_replace(*args)
+
+    sources = []
+    for suffix in ('.png', '.svg'):
+        (source := tmp_path / f'new{suffix}').write_bytes(PNG if suffix == '.png' else b'<svg/>')
+        sources.append(source)
+    with patch('rotkehlchen.icons.os.replace', replace_together):
+        threads = [Thread(target=icon_manager.add_icon, args=(A_DOGE, x)) for x in sources]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    assert len(icons := list(icon_manager.custom_icons_dir.iterdir())) == 1
+    assert icons[0].read_bytes() == (PNG if icons[0].suffix == '.png' else b'<svg/>')
+
+    doge = A_DOGE.resolve_to_asset_with_name_and_type()
+    with icon_manager._custom_icon_lock:
+        (deletion := Thread(target=icon_manager.delete_icon, args=(doge,))).start()
+        deletion.join(timeout=0.2)
+        assert list(icon_manager.custom_icons_dir.iterdir()) == icons
+    deletion.join()
+    assert list(icon_manager.custom_icons_dir.iterdir()) == []
+
+
+def test_icons_of_identifiers_with_dots(icon_manager: IconManager, tmp_path: Path) -> None:
+    """Test that the icons of an asset are not mixed up with the ones of an asset whose
+    identifier is the same up to a dot"""
+    other = icon_manager.custom_icons_dir / 'USDC.png'
+    other.write_bytes(b'usdc')
+    (source := tmp_path / 'no_extension').write_bytes(b'icon')
+    with pytest.raises(InputError):
+        icon_manager.add_icon(Asset('USDC.e'), source)
+    with patch('rotkehlchen.icons.validate_icon'):  # the paths must not depend on it
+        icon_manager.add_icon(Asset('USDC.e'), source)
+    assert other.read_bytes() == b'usdc'
+
+    (icon_manager.custom_icons_dir / 'DOGE.png').write_bytes(b'png')
+    (icon_manager.custom_icons_dir / 'DOGE.svg').write_bytes(b'svg')
+    # both are left if a removal failed after an upload
+    icon_manager.delete_icon(A_DOGE.resolve_to_asset_with_name_and_type())
+    left = sorted(x.name for x in icon_manager.custom_icons_dir.iterdir())
+    assert left == ['USDC.e', 'USDC.png']

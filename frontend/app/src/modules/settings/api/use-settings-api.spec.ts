@@ -36,6 +36,8 @@ function createSettingsResponse(overrides: Record<string, unknown> = {}): Action
       beacon_rpc_endpoint: '',
       btc_mempool_api: '',
       ipfs_gateway: '',
+      nft_media_policy: 'whitelisted',
+      nft_media_whitelist: [],
       main_currency: 'EUR',
       date_display_format: '%d/%m/%Y %H:%M:%S %Z',
       submit_usage_analytics: true,

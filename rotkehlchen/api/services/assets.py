@@ -38,12 +38,12 @@ from rotkehlchen.assets.types import ASSET_TYPES_EXCLUDED_FOR_USERS, AssetFlag, 
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
 from rotkehlchen.chain.ethereum.airdrops import fetch_airdrops_metadata
 from rotkehlchen.chain.ethereum.defi.protocols import DEFI_PROTOCOLS
+from rotkehlchen.chain.ethereum.ens_avatars import try_download_ens_avatar
 from rotkehlchen.chain.ethereum.modules.convex.convex_cache import query_convex_data
 from rotkehlchen.chain.ethereum.modules.makerdao.cache import (
     query_ilk_registry_and_maybe_update_cache,
 )
 from rotkehlchen.chain.ethereum.modules.yearn.utils import query_yearn_vaults
-from rotkehlchen.chain.ethereum.utils import try_download_ens_avatar
 from rotkehlchen.chain.evm.constants import (
     LAST_SPAM_ERC1155_TXS_CACHE,
     LAST_SPAM_NFT_TXS_CACHE,
@@ -480,10 +480,8 @@ class AssetsService:
 
         if ts_now() - last_update > ENS_AVATARS_REFRESH:
             try:
-                nft_module = self.rotkehlchen.chains_aggregator.get_module('nfts')
                 try_download_ens_avatar(
                     eth_inquirer=self.rotkehlchen.chains_aggregator.ethereum.node_inquirer,
-                    opensea=nft_module.opensea if nft_module is not None else None,
                     avatars_dir=avatars_dir,
                     ens_name=ens_name,
                 )
@@ -497,6 +495,20 @@ class AssetsService:
                 )
 
         return maybe_create_image_response(image_path=avatar_path)
+
+    def get_nft_image(self, file_name: str, match_header: str | None) -> Response:
+        """Returns an image that an NFT has on chain. Everybody can create an NFT, and an SVG can
+        have scripts, so these can't run nor load anything also if the image is opened directly."""
+        image_path = GlobalDBHandler.get_nft_images_dir() / file_name
+        response = None
+        if image_path.is_file():
+            response = check_if_image_is_cached(image_path=image_path, match_header=match_header)
+        if response is None:
+            response = maybe_create_image_response(image_path=image_path)
+
+        response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox"  # noqa: E501
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        return response
 
     def clear_icons_cache(self, icons: list[AssetWithNameAndType] | None) -> ApiResult:
         icons_dir = self.rotkehlchen.icon_manager.icons_dir
@@ -920,7 +932,28 @@ class AssetsService:
             result=False,
         )
 
+    def _refresh_nfts(self, ignore_cache: bool) -> None:
+        """Query OpenSea for the prices of the NFTs, and the chain for the NFTs that it reports"""
+        chains_aggregator = self.rotkehlchen.chains_aggregator
+        addresses = chains_aggregator.queried_addresses_for_module('nfts')
+        if not isinstance(self._eth_module_query(
+            module_name='nfts',
+            method='query_balances',
+            query_specific_balances_before=None,
+            addresses=addresses,
+            ignore_cache=ignore_cache,
+        ), OkResult):
+            return
+
+        # which token an excluded NFT excludes depends on the owners that the module has
+        self.rotkehlchen.data.load_valuation_excluded_assets()
+        if ignore_cache:
+            # the balances only have the new ones once their tokens are saved
+            with chains_aggregator.balance_operation_locks[SupportedBlockchain.ETHEREUM]:
+                chains_aggregator.ethereum.tokens.save_held_nft_module_tokens(addresses)
+
     def get_nfts(self, ignore_cache: bool) -> ApiResult:
+        self._refresh_nfts(ignore_cache=ignore_cache)
         return self._eth_module_query(
             module_name='nfts',
             method='get_all_info',
@@ -935,19 +968,13 @@ class AssetsService:
             ignore_cache: bool,
     ) -> ApiResult:
         if ignore_cache is True:
-            chains_aggregator = self.rotkehlchen.chains_aggregator
-            addresses = chains_aggregator.queried_addresses_for_module('nfts')
-            if isinstance(self._eth_module_query(
+            self._refresh_nfts(ignore_cache=True)
+            self._eth_module_query(
                 module_name='nfts',
-                method='query_balances',
+                method='update_metadata',
                 query_specific_balances_before=None,
-                addresses=addresses,
-            ), OkResult):
-                # which token an excluded NFT excludes depends on the owners that the module has
-                self.rotkehlchen.data.load_valuation_excluded_assets()
-                # the balances only have the new ones once their tokens are saved
-                with chains_aggregator.balance_operation_locks[SupportedBlockchain.ETHEREUM]:
-                    chains_aggregator.ethereum.tokens.save_held_nft_module_tokens(addresses)
+                retry_now=True,
+            )
 
         return self._eth_module_query(
             module_name='nfts',

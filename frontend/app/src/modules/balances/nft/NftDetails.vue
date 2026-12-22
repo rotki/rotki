@@ -30,7 +30,7 @@ const { t } = useI18n({ useScope: 'global' });
 
 const imageUrlSource = computed<string | null>(() => get(balanceData)?.imageUrl || null);
 
-const { isVideo, renderedMedia, shouldRender } = useNftImage(imageUrlSource);
+const { isVideo, onMediaError, renderedMedia, shouldRender } = useNftImage(imageUrlSource);
 const { allowDomain, domain, question } = useNftDomainWhitelist(imageUrlSource);
 
 /** The media, which opens the question to allow its domain only while that domain hides it. */
@@ -104,6 +104,7 @@ const fallbackData = computed(() => {
               width="100%"
               height="100%"
               :src="renderedMedia"
+              @error="onMediaError()"
             />
             <AppImage
               v-else
@@ -111,6 +112,7 @@ const fallbackData = computed(() => {
               :src="renderedMedia"
               :size="size"
               fit="contain"
+              @error="onMediaError()"
             />
           </div>
         </template>

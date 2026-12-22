@@ -103,6 +103,15 @@ export const generalRegistry = {
   }),
   ksmRpcEndpoint: general('ksmRpcEndpoint'),
   mcpPrivacyMode: general('mcpPrivacyMode'),
+  nftMediaPolicy: general('nftMediaPolicy', {
+    anchor: SettingsHighlightIds.NFT_IMAGE_RENDERING,
+    search: {
+      category: SettingsCategoryIds.NFT,
+      keywords: [msg.$t('general_settings.nft_setting.subtitle.nft_images_rendering_setting_hint')],
+      titleKey: msg.$t('general_settings.nft_setting.subtitle.nft_images_rendering_setting'),
+    },
+  }),
+  nftMediaWhitelist: general('nftMediaWhitelist', { anchor: SettingsHighlightIds.NFT_IMAGE_RENDERING }),
   nonSyncingExchanges: general('nonSyncingExchanges'),
   oraclePenaltyDuration: general('oraclePenaltyDuration', {
     anchor: SettingsHighlightIds.ORACLE_PENALTY_DURATION,

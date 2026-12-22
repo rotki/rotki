@@ -2,7 +2,8 @@
 Changelog
 =========
 
-* :feature:`4911` NFTs in your balances, net worth and snapshots now always come from the chain instead of OpenSea, with ERC1155 tokens valued by the amount you hold. The NFT module only adds prices, names and images, and its NFT table lists the NFTs that you still hold. The NFTs that the module finds are checked on chain when you refresh them, and by token detection. Ignoring an NFT, or excluding it from valuation, also hides its token in the balances.
+* :feature:`4911` The NFT gallery and NFT balances no longer need an OpenSea API key. They show the NFTs you hold on chain, and rotki reads names and images from the metadata that each NFT links to. Data stored on chain, on IPFS or on Arweave always loads. Plain http links are never loaded. For any other https link, new users have to allow the domain first, and the setting for NFT images now also covers this metadata. Existing users keep their choice. Nothing is loaded for spam or ignored NFTs. With an OpenSea key, rotki still uses it for prices and for names and images it can't find otherwise. ENS avatars that are NFTs also work without a key.
+* :feature:`4911` NFTs in your balances, net worth and snapshots now always come from the chain instead of OpenSea, with ERC1155 tokens valued by the amount you hold. The NFTs that OpenSea reports are checked on chain when you refresh them, and by token detection. Ignoring an NFT, or excluding it from valuation, also hides its token in the balances.
 * :bug:`-` Google Calendar sync now tracks each rotki entry across edits and automatically links matching events on the first sync after updating. If a match is ambiguous, shared or recurring, rotki creates a separate event and leaves the original untouched.
 
 * :bug:`-` rotki downloads the Balancer pool and gauge snapshot on first use and discovers new Beets pools and gauges on Sonic directly from the chain.

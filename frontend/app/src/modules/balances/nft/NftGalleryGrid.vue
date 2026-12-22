@@ -30,7 +30,7 @@ const { t } = useI18n({ useScope: 'global' });
     <div
       v-for="item in items"
       :key="item.tokenIdentifier"
-      v-memo="[item.tokenIdentifier, item.name, item.price]"
+      v-memo="[item.tokenIdentifier, item.name, item.price, item.imageUrl, item.blockedDomain]"
       class="overflow-hidden"
       role="gridcell"
     >

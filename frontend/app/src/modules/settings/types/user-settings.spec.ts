@@ -69,8 +69,6 @@ describe('user-types', () => {
       notifyNewNfts: false,
       nftsInNetValue: true,
       persistTableSorting: false,
-      renderAllNftImages: true,
-      whitelistedDomainsForNftImages: [],
       dashboardTablesVisibleColumns: {
         [DashboardTableType.ASSETS]: [TableColumn.PERCENTAGE_OF_TOTAL_NET_VALUE],
         [DashboardTableType.LIABILITIES]: [TableColumn.PERCENTAGE_OF_TOTAL_NET_VALUE],

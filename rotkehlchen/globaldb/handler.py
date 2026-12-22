@@ -37,7 +37,9 @@ from rotkehlchen.constants.misc import (
     DEFAULT_SQL_VM_INSTRUCTIONS_CB,
     GLOBALDB_NAME,
     GLOBALDIR_NAME,
+    IMAGESDIR_NAME,
     NFT_DIRECTIVE,
+    NFTIMAGESDIR_NAME,
 )
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.constants.timing import DAY_IN_MILLISECONDS, DAY_IN_SECONDS, MONTH_IN_SECONDS
@@ -2216,6 +2218,13 @@ class GlobalDBHandler:
             min_checked_at=min_checked_at,
         )
         return misses, guard
+
+    @staticmethod
+    def get_nft_images_dir() -> Path:
+        """Where the images that NFTs have on chain are saved. nft_metadata has their names"""
+        data_directory = GlobalDBHandler()._data_directory
+        assert data_directory is not None, 'always set with the instance'
+        return data_directory / IMAGESDIR_NAME / NFTIMAGESDIR_NAME
 
     @staticmethod
     def add_historical_price_misses(
