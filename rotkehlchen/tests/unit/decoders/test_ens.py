@@ -1,4 +1,5 @@
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 from eth_abi import encode as abi_encode
@@ -72,7 +73,7 @@ from rotkehlchen.types import (
 from rotkehlchen.user_messages import MessagesAggregator
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
     from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -2262,6 +2263,17 @@ def _decode_with(
     ))
 
 
+@pytest.fixture(name='offline_nft_info')
+def fixture_offline_nft_info(ethereum_inquirer: EthereumInquirer) -> Generator[None]:
+    """Creating the NFT of a name queries its contract for a name and symbol"""
+    with patch.object(
+        ethereum_inquirer,
+        'get_erc721_contract_info',
+        return_value={'name': 'ENS', 'symbol': 'ENS'},
+    ):
+        yield
+
+
 @pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
 @pytest.mark.parametrize(('registered_again', 'expected_notes'), [
     (True, 'Burn wrapped ENS name alice.eth, replaced by a new registration'),
@@ -2433,6 +2445,7 @@ def test_create_subname_for_untracked_owner(
     )]
 
 
+@pytest.mark.usefixtures('offline_nft_info')
 @pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
 def test_batch_transfer_of_wrapped_names(
         ethereum_inquirer: EthereumInquirer,
@@ -2473,6 +2486,7 @@ def test_batch_transfer_of_wrapped_names(
     ]
 
 
+@pytest.mark.usefixtures('offline_nft_info')
 @pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
 def test_unwrap_eth_name_without_controller(
         ethereum_inquirer: EthereumInquirer,
@@ -2516,3 +2530,54 @@ def test_unwrap_eth_name_without_controller(
         HistoryEventSubType.REDEEM_WRAPPED,
         'Receive ENS name alice.eth from unwrapping',
     )]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY, OTHER_ADDRESS]])
+def test_register_again_and_unwrap_in_one_transaction(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Registering an expired wrapped name again burns the token of the old holder and mints a
+    new one. When the new holder unwraps it in the same transaction, only that second burn is an
+    unwrap, and the ERC721 sent after the new mint is not returned to the old holder."""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    old_holder, new_holder = ethereum_accounts
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_unique_cache_value(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.ENS_NAMEHASH, '0x' + ALICE_NODE.hex()),
+            value='alice.eth',
+        )
+    tx = _make_renewal_tx(user_address=new_holder, to_address=OTHER_ADDRESS, value=0, timestamp=Timestamp(1700000000))  # noqa: E501
+    wrapped_identifier = _wrapped_name_identifier(ALICE_NODE)
+    old_unwrapped_log = _name_wrapper_log(log_index=2, topic=NAME_UNWRAPPED, node=ALICE_NODE, data=abi_encode(['address'], [ZERO_ADDRESS]))  # noqa: E501
+    new_unwrapped_log = _name_wrapper_log(log_index=6, topic=NAME_UNWRAPPED, node=ALICE_NODE, data=abi_encode(['address'], [new_holder]))  # noqa: E501
+    all_logs = [
+        old_unwrapped_log,
+        _name_wrapped_log(log_index=4, owner=new_holder),
+        new_unwrapped_log,
+        EvmTxReceiptLog(
+            log_index=7,
+            address=ENS_BASE_REGISTRAR_IMPLEMENTATION,
+            topics=[ERC20_OR_ERC721_TRANSFER, _address_topic(ENS_NAME_WRAPPER), _address_topic(new_holder), ALICE_LABELHASH],  # noqa: E501
+            data=b'',
+        ),
+    ]
+    old_burn = _event(tx, 1, HistoryEventType.SPEND, wrapped_identifier, old_holder, ZERO_ADDRESS)
+    decoded_events = [old_burn]
+    _decode_with(decoder._decode_name_wrapper_event, tx, old_unwrapped_log, all_logs, decoded_events)  # noqa: E501
+    new_burn = _event(tx, 5, HistoryEventType.SPEND, wrapped_identifier, new_holder, ZERO_ADDRESS)
+    decoded_events += [
+        _event(tx, 3, HistoryEventType.RECEIVE, wrapped_identifier, new_holder, ZERO_ADDRESS),
+        new_burn,
+    ]
+    _decode_with(decoder._decode_name_wrapper_event, tx, new_unwrapped_log, all_logs, decoded_events)  # noqa: E501
+
+    assert (old_burn.event_subtype, old_burn.notes) == (
+        HistoryEventSubType.NONE,
+        'Burn wrapped ENS name alice.eth, replaced by a new registration',
+    )
+    assert (new_burn.event_subtype, new_burn.notes) == (
+        HistoryEventSubType.RETURN_WRAPPED, 'Unwrap ENS name alice.eth',
+    )

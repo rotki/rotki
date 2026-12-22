@@ -798,10 +798,11 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
         subname. With it, the registrant unwrapped the name and left it without a controller."""
         node = context.tx_log.topics[1]
         wrapped_identifier = _wrapped_name_identifier(node)
-        if (burn_event := next((
-            event for event in context.decoded_events
+        if (burn_event := next((  # the burn logged right before, as a name can be burned twice
+            event for event in reversed(context.decoded_events)
             if (
                 event.event_type == HistoryEventType.SPEND and
+                event.event_subtype == HistoryEventSubType.NONE and
                 event.asset.identifier == wrapped_identifier and
                 event.address == ZERO_ADDRESS
             )
@@ -811,10 +812,21 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
         name = self._wrapped_name(node=node, context=context)
         name_str = name if name is not None else f'with namehash 0x{node.hex()}'
         owner = bytes_to_address(context.tx_log.data[:32])
+        next_wrapped_log = next((  # a new token of the name is minted from here on
+            log_entry for log_entry in context.all_logs
+            if (
+                log_entry.log_index > context.tx_log.log_index and
+                log_entry.address == ENS_NAME_WRAPPER and
+                len(log_entry.topics) == 2 and
+                log_entry.topics[0] == NAME_WRAPPED and
+                log_entry.topics[1] == node
+            )
+        ), None)
         registrant = next((
             bytes_to_address(log_entry.topics[2]) for log_entry in context.all_logs
             if (
-                log_entry.log_index > context.tx_log.log_index and
+                context.tx_log.log_index < log_entry.log_index and
+                (next_wrapped_log is None or log_entry.log_index < next_wrapped_log.log_index) and
                 log_entry.address == ENS_BASE_REGISTRAR_IMPLEMENTATION and
                 len(log_entry.topics) == 4 and
                 log_entry.topics[0] == ERC20_OR_ERC721_TRANSFER and
@@ -823,10 +835,7 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
             )
         ), None)
         if registrant is None and owner == ZERO_ADDRESS:
-            if (
-                (wrapped_log := self._find_name_wrapped_log(node=node, context=context)) is not None and  # noqa: E501
-                wrapped_log.log_index > context.tx_log.log_index
-            ):
+            if next_wrapped_log is not None:
                 burn_event.notes = f'Burn wrapped ENS name {name_str}, replaced by a new registration'  # noqa: E501
             else:
                 burn_event.notes = f'Remove wrapped ENS name {name_str}'
