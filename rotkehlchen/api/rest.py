@@ -4010,7 +4010,7 @@ class RestAPI:
                 rotki=self.rotkehlchen,
                 directory=directory_path,
             )
-        except CSVWriteError as e:
+        except (CSVWriteError, PermissionError) as e:
             return api_response(FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.LOCAL_DB))
 
         if directory_path is None:

@@ -13,6 +13,7 @@ from rotkehlchen.db.constants import (
 from rotkehlchen.db.unresolved_conflicts import DBRemoteConflicts
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError
+from rotkehlchen.utils.atomic_export import atomic_text_export
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,11 +37,7 @@ class AccountingService:
 
         directory_path.mkdir(parents=True, exist_ok=True)
         try:
-            with open(
-                directory_path / 'accounting_rules.json',
-                mode='w',
-                encoding='utf-8',
-            ) as file:
+            with atomic_text_export(directory_path / 'accounting_rules.json') as file:
                 json.dump(rules_and_properties, file)
         except (PermissionError, json.JSONDecodeError) as e:
             return FailResult(

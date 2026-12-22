@@ -430,6 +430,23 @@ def assert_csv_export_response(
         assert count == 3
 
 
+def test_snapshot_export_requires_absolute_directory(
+        rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
+) -> None:
+    for path in ('.', str(tmp_path / '..')):
+        assert_error_response(
+            requests.get(api_url_for(
+                rotkehlchen_api_server,
+                'per_timestamp_db_snapshots_resource',
+                timestamp=ts_now(),
+                action='export',
+                path=path,
+            )),
+            contained_in_msg='absolute directory without parent references',
+        )
+
+
 @pytest.mark.parametrize('default_mock_price_value', [ONE])
 @pytest.mark.parametrize('db_settings', [
     {'display_date_in_localtime': True},

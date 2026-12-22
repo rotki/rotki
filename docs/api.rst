@@ -8805,7 +8805,7 @@ Export PnL report debug data
 
    :statuscode 200: Debugging history data returned successfully
    :statuscode 400: Provided JSON is in some way malformed.
-   :statuscode 409: No user is currently logged in. Error occurred when creating history events for pnl debug data. A PnL report is already being generated.
+   :statuscode 409: No user is currently logged in. Error occurred when creating history events for pnl debug data. A PnL report is already being generated. The export file could not be written or replaced in the given directory.
    :statuscode 500: Internal rotki error.
 
 
@@ -13788,7 +13788,7 @@ Handling snapshot manipulation
       Host: localhost:5042
       Content-Type: application/json;charset=UTF-8
 
-   :reqquery str path: The directory in which to write the exported CSV files.
+   :reqquery str path: An existing absolute directory without ``..`` components for the exported CSV files.
    :reqquery str action: The action to be performed by the endpoint. Can be one of ``'export'``, ``'download'``.
 
    **Example Response**:
@@ -15807,8 +15807,8 @@ Dealing with skipped external events
 .. http:put:: /api/(version)/history/skipped_external_events
 .. http:patch:: /api/(version)/history/skipped_external_events
 
-   Doing a PUT on this endpoint with a filepath path as argument will export all skipped external events in a csv to that directory.
-   Doing a PATCH on this endpoint will download all skipped external events in a csv file.
+   PUT writes ``skipped_external_events.csv`` to the specified directory. PATCH downloads the CSV.
+   When there are no skipped events, the CSV is empty and PUT replaces any previous export.
 
    **Example Request**:
 
@@ -15837,6 +15837,7 @@ Dealing with skipped external events
    :statuscode 200: File were exported successfully
    :statuscode 400: Provided JSON is in some way malformed or given string is not a directory.
    :statuscode 404: No file was found when trying to export the events in CSV.
+   :statuscode 409: The CSV could not be written or replaced in the given directory.
    :statuscode 401: No user is currently logged in.
    :statuscode 409: No permissions to write in the given directory. Check error message.
    :statuscode 500: Internal rotki error.

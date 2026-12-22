@@ -3370,11 +3370,23 @@ class DBSnapshotsResource(BaseMethodView):
         for editing the snapshot.
         """
         if action == 'export':
-            # path cannot be `None` here because it is caught during schema validation.
-            return self.rest_api.export_user_db_snapshot(
-                timestamp=timestamp,
-                path=path,  # type: ignore
-            )
+            if path is None or not path.is_absolute() or '..' in path.parts:
+                return api_response(FailResult(
+                    'Snapshot export requires an absolute directory without parent references',
+                    HTTPStatus.BAD_REQUEST,
+                    FailureCause.INVALID_INPUT,
+                ))
+
+            try:
+                directory = path.resolve(strict=True)
+            except OSError:
+                return api_response(FailResult(
+                    'Could not resolve the snapshot export directory',
+                    HTTPStatus.BAD_REQUEST,
+                    FailureCause.INVALID_INPUT,
+                ))
+
+            return self.rest_api.export_user_db_snapshot(timestamp=timestamp, path=directory)
         if action == 'download':
             return self.rest_api.download_user_db_snapshot(timestamp=timestamp)
 
