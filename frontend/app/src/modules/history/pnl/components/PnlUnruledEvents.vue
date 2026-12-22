@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { PnlUnruledEventGroup } from '@/modules/history/pnl/types';
 import type { AccountingRuleEntry, AccountingRuleIdentifier } from '@/modules/settings/types/accounting';
-import { RuiButton, RuiIcon } from '@rotki/ui-library';
+import { RuiButton, RuiCheckbox, RuiIcon } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, defineAsyncComponent, nextTick, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -33,10 +33,17 @@ const { formatCount } = useCountFormatter();
 const toggle = useTemplateRef<HTMLButtonElement>('toggle');
 const visibleGroups = ref<number>(GROUPS_PER_PAGE);
 const rule = ref<AccountingRuleEntry>();
+const confirmUntaxed = ref<boolean>(false);
 const inspectId = ref<number>();
 let opener: HTMLElement | undefined;
 
 const unruledTotal = computed<number>(() => totalCount ?? groups.reduce((sum, group) => sum + group.count, 0));
+
+const needsConfirmation = computed<boolean>(() => {
+  const draft = get(rule);
+  return !!draft && !draft.accountingTreatment
+    && [draft.taxable, draft.countEntireAmountSpend, draft.countCostBasisPnl].every(option => !option.value && !option.linkedSetting);
+});
 
 /** A blank counterparty is the fallback for every unmatched event with this type and subtype. */
 const matches = computed<number>(() => {
@@ -90,6 +97,10 @@ function createRule(identifier: AccountingRuleIdentifier): void {
   if (!disabled)
     set(rule, { ...getPlaceholderRule(), ...identifier });
 }
+
+watch(rule, () => {
+  set(confirmUntaxed, false);
+});
 
 watch(() => !!get(rule) || get(inspectId) !== undefined, async (open) => {
   emit('dialog-open', open);
@@ -165,13 +176,14 @@ defineExpose({ review });
     <AccountingRuleEventsDialog
       v-if="inspectId !== undefined"
       :event-ids="[inspectId]"
+      :title="t('history.pnl.unruled.event_details')"
       @close="inspectId = undefined"
     />
 
     <AccountingRuleFormDialog
       v-model="rule"
       :event-ids="rule?.eventIds ?? undefined"
-      :loading="disabled || matches === 0"
+      :loading="disabled || matches === 0 || (needsConfirmation && !confirmUntaxed)"
       @refresh="emit('saved')"
     >
       <template
@@ -193,6 +205,16 @@ defineExpose({ review });
             {{ rule.counterparty ? t('history.pnl.unruled.scope_protocol') : t('history.pnl.unruled.scope_default') }}
           </template>
         </div>
+        <RuiCheckbox
+          v-if="matches > 0 && needsConfirmation"
+          v-model="confirmUntaxed"
+          size="sm"
+          color="primary"
+          details="hidden"
+          data-testid="pnl-unruled-confirm-untaxed"
+        >
+          {{ t('history.pnl.unruled.confirm_untaxed') }}
+        </RuiCheckbox>
       </template>
     </AccountingRuleFormDialog>
   </li>

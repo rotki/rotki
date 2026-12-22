@@ -19,7 +19,7 @@ vi.mock('@/modules/settings/api/use-accounting-api', () => ({
 const EventsDialog = defineComponent({
   emits: ['close'],
   name: 'AccountingRuleEventsDialog',
-  props: ['eventIds'],
+  props: ['eventIds', 'title'],
   template: '<button data-testid="close-events" @click="$emit(\'close\')">{{ eventIds.join() }}</button>',
 });
 
@@ -35,8 +35,8 @@ const stubs = {
     template: '<button :data-testid="identifier" @click="$emit(\'update:modelValue\', { value: true })" />',
   },
   AssetAmountDisplay: {
-    props: ['amount', 'asset'],
-    template: '<span>{{ amount.toFixed() }} {{ asset }}</span>',
+    props: ['amount', 'asset', 'decimals'],
+    template: '<span>{{ amount.toFixed(decimals ?? 2) }} {{ asset }}</span>',
   },
   BigDialog: {
     emits: ['confirm', 'cancel'],
@@ -59,10 +59,7 @@ const stubs = {
       <button data-testid="counterparty" :disabled="disabled" @click="$emit('update:modelValue', '')">{{ modelValue }}</button>
     `,
   },
-  DateDisplay: {
-    props: { milliseconds: Boolean, timestamp: Number },
-    template: '<span>{{ timestamp }}{{ milliseconds ? "ms" : "s" }}</span>',
-  },
+  CopyTooltip: { template: '<span><slot /></span>' },
   ExternalLink: true,
   HistoryEventTypeForm: {
     emits: ['update:eventSubtype'],
@@ -185,7 +182,7 @@ describe('pnlUnruledEvents', () => {
     expect(groups[1].text()).toContain('history.pnl.unruled.no_counterparty');
     expect(groups[0].findAll('[data-testid="pnl-unruled-event"]')).toHaveLength(1);
     expect(groups[0].text()).toContain('history.pnl.rules.event_id_single::2');
-    expect(groups[0].text()).toContain('1652745600000ms');
+    expect(groups[0].text()).toContain('May 17, 2022 00:00:00 · UTC');
     expect(groups[0].text()).toContain('ethereum');
     expect(groups[0].text()).toContain('0.775 ETH');
 
@@ -196,6 +193,7 @@ describe('pnlUnruledEvents', () => {
     expect(revealed[1].text()).toContain('base');
     await revealed[1].get('[data-testid="pnl-unruled-inspect"]').trigger('click');
     expect(wrapper.getComponent(EventsDialog).props('eventIds')).toEqual([3]);
+    expect(wrapper.getComponent(EventsDialog).props('title')).toBe('history.pnl.unruled.event_details');
     await wrapper.get('[data-testid="close-events"]').trigger('click');
     expect(wrapper.findComponent(EventsDialog).exists()).toBe(false);
     expect(groups[0].findAll('[data-testid="pnl-unruled-event"]')).toHaveLength(2);
@@ -211,6 +209,36 @@ describe('pnlUnruledEvents', () => {
     expect(toggle.attributes('aria-expanded')).toBe('false');
   });
 
+  it.each(['general', 'specific'])('should require a deliberate treatment for each new %s airdrop rule', async (scope) => {
+    const wrapper = mountReview([makePnlUnruledEventGroup({ counterparty: 'aave', eventSubtype: 'airdrop' })]);
+    await wrapper.get('[data-testid="pnl-unruled-toggle"]').trigger('click');
+    const open = wrapper.get(`[data-testid="pnl-unruled-${scope}"]`);
+    await open.trigger('click');
+    const save = wrapper.get('[data-testid="confirm"]');
+    expect(save.attributes('disabled')).toBeDefined();
+    await wrapper.get('[data-testid="pnl-unruled-confirm-untaxed"] input').setValue(true);
+    expect(save.attributes('disabled')).toBeUndefined();
+    await save.trigger('click');
+    await flushPromises();
+    expect(addAccountingRule).toHaveBeenCalledWith(expect.objectContaining({ taxable: { value: false } }));
+
+    await open.trigger('click');
+    expect(wrapper.get('[data-testid="confirm"]').attributes('disabled')).toBeDefined();
+    await wrapper.get('[data-testid="taxable"]').trigger('click');
+    await wrapper.get('[data-testid="confirm"]').trigger('click');
+    await flushPromises();
+    expect(addAccountingRule).toHaveBeenLastCalledWith(expect.objectContaining({ taxable: { value: true } }));
+  });
+
+  it('should require a new confirmation when broadening a non-taxable rule to all counterparties', async () => {
+    const wrapper = await openGeneralRule();
+    const save = wrapper.get('[data-testid="confirm"]');
+    await wrapper.get('[data-testid="pnl-unruled-confirm-untaxed"] input').setValue(true);
+    expect(save.attributes('disabled')).toBeUndefined();
+    await wrapper.get('[data-testid="counterparty"]').trigger('click');
+    expect(save.attributes('disabled')).toBeDefined();
+  });
+
   it('should include every matching counterparty in a default rule preview even when the source event has none', async () => {
     const wrapper = mountReview();
     await wrapper.get('[data-testid="pnl-unruled-toggle"]').trigger('click');
@@ -218,6 +246,7 @@ describe('pnlUnruledEvents', () => {
     expect(wrapper.get('[data-testid="counterparty"]').text()).toBe('');
     expect(wrapper.get('[data-testid="pnl-unruled-preview"]').text())
       .toBe('history.pnl.unruled.preview::3 history.pnl.unruled.scope_default');
+    await wrapper.get('[data-testid="pnl-unruled-confirm-untaxed"] input').setValue(true);
     await wrapper.get('[data-testid="confirm"]').trigger('click');
     await flushPromises();
     expect(addAccountingRule).toHaveBeenCalledWith(expect.objectContaining({
@@ -259,6 +288,8 @@ describe('pnlUnruledEvents', () => {
 
     await counterparty.trigger('click');
     expect(preview.text()).toBe('history.pnl.unruled.preview::5 history.pnl.unruled.scope_default');
+    await wrapper.get('[data-testid="taxable"]').trigger('click');
+    expect(wrapper.get('[data-testid="confirm"]').attributes('disabled')).toBeUndefined();
     await wrapper.get('[data-testid="match"]').trigger('click');
     expect(preview.text()).toBe('history.pnl.unruled.no_matches');
     expect(wrapper.get('[data-testid="confirm"]').attributes('disabled')).toBeDefined();
@@ -298,6 +329,7 @@ describe('pnlUnruledEvents', () => {
       finish = (): void => success ? resolve(true) : reject(new Error('Late failure'));
     }));
     const wrapper = await openGeneralRule();
+    await wrapper.get('[data-testid="taxable"]').trigger('click');
     await wrapper.get('[data-testid="confirm"]').trigger('click');
     await wrapper.get('[data-testid="cancel"]').trigger('click');
     expect(wrapper.find('[data-testid="pnl-unruled-preview"]').exists()).toBe(false);
@@ -310,6 +342,7 @@ describe('pnlUnruledEvents', () => {
     expect(wrapper.emitted('saved')).toEqual(success ? [[]] : undefined);
     expect(wrapper.get('[data-testid="pnl-unruled-preview"]').text()).toBe('history.pnl.unruled.only_event::2');
     expect(wrapper.find('[data-testid="save-failure"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="taxable"]').trigger('click');
     await wrapper.get('[data-testid="confirm"]').trigger('click');
     await flushPromises();
     expect(addAccountingRule).toHaveBeenLastCalledWith(expect.objectContaining({ eventIds: [2] }));
@@ -353,6 +386,8 @@ describe('pnlUnruledEvents', () => {
     expect(wrapper.get('[data-testid="pnl-unruled-preview"]').text()).toBe('history.pnl.unruled.only_event::3');
     expect(wrapper.get('[data-testid="match"]').attributes('disabled')).toBeDefined();
     expect(wrapper.get('[data-testid="counterparty"]').attributes('disabled')).toBeDefined();
+    await wrapper.get('[data-testid="taxable"]').trigger('click');
+    expect(wrapper.get('[data-testid="confirm"]').attributes('disabled')).toBeUndefined();
     await wrapper.setProps({ disabled: true });
     expect(wrapper.get('[data-testid="confirm"]').attributes('disabled')).toBeDefined();
     expect(wrapper.get('[data-testid="pnl-unruled-general"]').attributes('disabled')).toBeDefined();

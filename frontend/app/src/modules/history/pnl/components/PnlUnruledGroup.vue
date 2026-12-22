@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import type { PnlUnruledEventGroup } from '@/modules/history/pnl/types';
+import type { PnlUnruledEvent, PnlUnruledEventGroup } from '@/modules/history/pnl/types';
 import type { AccountingRuleIdentifier } from '@/modules/settings/types/accounting';
 import { RuiButton } from '@rotki/ui-library';
-import { ref, useId } from 'vue';
+import { get } from '@vueuse/shared';
+import { computed, ref, useId } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { AssetAmountDisplay } from '@/modules/assets/amount-display/components';
+import { formatUtcDate } from '@/modules/history/pnl/pnl-period';
 import AccountingRuleEventCell from '@/modules/settings/accounting/rule/AccountingRuleEventCell.vue';
+import { useScramble } from '@/modules/settings/use-scramble';
+import CopyTooltip from '@/modules/shell/components/CopyTooltip.vue';
 import CounterpartyDisplay from '@/modules/shell/components/display/CounterpartyDisplay.vue';
-import DateDisplay from '@/modules/shell/components/display/DateDisplay.vue';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
 const { disabled, group } = defineProps<{
@@ -20,10 +23,18 @@ const emit = defineEmits<{
   'inspect': [eventId: number];
 }>();
 
-const { t } = useI18n({ useScope: 'global' });
+const { locale, t } = useI18n({ useScope: 'global' });
+const { scrambleTimestamp, shouldShowAmount } = useScramble();
 
 const groupId = useId();
 const visibleEvents = ref<number>(1);
+
+const events = computed<(PnlUnruledEvent & { time: string })[]>(() =>
+  group.events.slice(0, get(visibleEvents)).map((event) => {
+    const date = new Date(scrambleTimestamp(event.timestamp, true));
+    const time = date.toISOString().slice(11, date.getUTCMilliseconds() ? 23 : 19);
+    return { ...event, time: `${formatUtcDate(date, get(locale))} ${time} · UTC` };
+  }));
 
 function createRule(eventId?: number): void {
   const { eventType, eventSubtype, counterparty } = group;
@@ -80,7 +91,7 @@ function createRule(eventId?: number): void {
 
     <ul class="flex flex-col gap-1">
       <li
-        v-for="event in group.events.slice(0, visibleEvents)"
+        v-for="event in events"
         :key="event.eventIdentifier"
         class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm tabular-nums"
         data-testid="pnl-unruled-event"
@@ -94,11 +105,12 @@ function createRule(eventId?: number): void {
         >
           {{ t('history.pnl.rules.event_id_single', { id: event.eventIdentifier }) }}
         </button>
-        <DateDisplay
-          :timestamp="event.timestamp"
-          milliseconds
-          show-timezone
-        />
+        <CopyTooltip
+          :value="event.time"
+          :class="{ blur: !shouldShowAmount }"
+        >
+          {{ event.time }}
+        </CopyTooltip>
         <LocationIcon
           :item="event.location"
           horizontal
@@ -107,6 +119,7 @@ function createRule(eventId?: number): void {
         <AssetAmountDisplay
           :asset="event.asset"
           :amount="event.amount"
+          :decimals="event.amount.decimalPlaces() ?? 0"
           no-collection-parent
         />
         <RuiButton
