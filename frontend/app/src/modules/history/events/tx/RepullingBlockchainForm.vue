@@ -125,11 +125,11 @@ defineExpose({
         v-model:start="form.state.fromTimestamp"
         v-model:end="form.state.toTimestamp"
         allow-empty
-        max-end-date="now"
+        :constrain-range="false"
         :start-error-messages="form.errors('fromTimestamp')"
         :end-error-messages="form.errors('toTimestamp')"
-        @update:start="form.touch('fromTimestamp')"
-        @update:end="form.touch('toTimestamp')"
+        @update:start="form.validate()"
+        @update:end="form.validate()"
       />
     </template>
   </div>

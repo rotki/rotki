@@ -75,7 +75,16 @@ function mountRepull(start?: number, busy = false): ReturnType<typeof mount> {
   return mount(DataIssueDivergenceRepull, {
     global: {
       stubs: {
-        DateTimeRangePicker: { emits: ['update:start', 'update:end'], template: '<button data-testid="edit-start" @click="$emit(\'update:start\', 1699900000)" />' },
+        RuiDateTimePicker: {
+          emits: ['update:modelValue'],
+          props: ['label', 'minDate', 'maxDate', 'errorMessages'],
+          template: `<div>
+            <input type="number" :data-testid="label === 'generate.labels.start_date' ? 'repull-start' : 'repull-end'"
+              :min="minDate instanceof Date ? minDate.getTime() / 1000 : (minDate ?? 0)" :max="maxDate"
+              @change="$event.target.checkValidity() && $emit('update:modelValue', $event.target.value ? Number($event.target.value) : undefined)">
+            {{ errorMessages.join(' ') }}
+          </div>`,
+        },
         RuiAlert: { props: ['description'], template: '<div>{{ description }}</div>' },
         RuiButton: { props: ['disabled', 'loading'], template: '<button :disabled="disabled"><slot /></button>' },
       },
@@ -111,13 +120,34 @@ describe('divergence transaction re-pull', () => {
   it('should apply an edited start and restore the suggested window on reset', async () => {
     const wrapper = mountRepull(1699999954);
     await wrapper.get(adjust).trigger('click');
-    await wrapper.get('[data-testid="edit-start"]').trigger('click');
+    await wrapper.get('[data-testid="repull-start"]').setValue('1699900000');
     await wrapper.get(submit).trigger('click');
     await flushPromises();
     expect(refetch).toHaveBeenLastCalledWith({ address, chain: 'optimism', fromTimestamp: 1699900000, toTimestamp: 1700000000 });
     await wrapper.get(adjust).trigger('click');
     await wrapper.get(submit).trigger('click');
     expect(refetch).toHaveBeenLastCalledWith({ address, chain: 'optimism', fromTimestamp: 1699999954, toTimestamp: 1700000000 });
+  });
+
+  it.each([
+    ['start', '1700000001', 'generate.validation.end_after_start'],
+    ['start', '1700000000', 'generate.validation.end_after_start'],
+    ['end', '1699999953', 'generate.validation.end_after_start'],
+    ['end', '4102444800', 'rui.date_time_picker.date_in_future'],
+    ['start', '-1', 'transactions.repulling.validation.before_epoch'],
+    ['start', '', 'transactions.repulling.validation.date_non_empty'],
+  ])('should block an invalid %s date "%s" until corrected', async (field, value, message) => {
+    const wrapper = mountRepull(1699999954);
+    await wrapper.get(adjust).trigger('click');
+    const input = wrapper.get(`[data-testid="repull-${field}"]`);
+    await input.setValue(value);
+    expect(wrapper.text()).toContain(message);
+    expect(wrapper.get(submit).attributes('disabled')).toBeDefined();
+    await wrapper.get(submit).trigger('click');
+    expect(refetch).not.toHaveBeenCalled();
+    await input.setValue(field === 'start' ? '1699999900' : '1700000100');
+    expect(wrapper.get(submit).attributes('disabled')).toBeUndefined();
+    expect(wrapper.text()).not.toContain(message);
   });
 
   it('should keep the comparison when the local status check fails', async () => {

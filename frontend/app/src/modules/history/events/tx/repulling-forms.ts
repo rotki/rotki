@@ -1,6 +1,7 @@
 import type { Eth2ValidatorEntry } from '@rotki/common';
 import type { RepullingEthStakingPayload } from '@/modules/history/events/event-payloads';
 import { z, type ZodType } from 'zod';
+import { msg } from '@/message-key';
 import { Exchange } from '@/modules/balances/types/exchanges';
 import { requiredField } from '@/modules/core/form/fields';
 
@@ -47,6 +48,7 @@ export interface RepullingEthStakingFormState {
 }
 
 export function repullingBlockchainSchema(rangeRequired: string): ZodType {
+  const timestamp = z.number({ error: rangeRequired }).nonnegative(msg.$t('transactions.repulling.validation.before_epoch'));
   return z.object({
     /*
      * Neither carries a rule. The address is here so an error the api reports against it has
@@ -54,7 +56,13 @@ export function repullingBlockchainSchema(rangeRequired: string): ZodType {
      */
     address: z.string().optional(),
     chain: z.string().optional(),
-    ...timeRange(true, rangeRequired),
+    fromTimestamp: timestamp,
+    toTimestamp: timestamp.refine(value => value <= Date.now() / 1000, {
+      error: msg.$t('rui.date_time_picker.date_in_future'),
+    }),
+  }).refine(({ fromTimestamp, toTimestamp }) => fromTimestamp < toTimestamp, {
+    error: msg.$t('generate.validation.end_after_start'),
+    path: ['toTimestamp'],
   });
 }
 

@@ -15,8 +15,10 @@ interface QuickOption {
 const start = defineModel<number | undefined>('start', { required: true });
 const end = defineModel<number | undefined>('end', { required: true });
 
-const { allowEmpty = false, dense = false, disabled = false, endErrorMessages = [], endLabel = '', maxEndDate, startErrorMessages = [], startLabel = '' } = defineProps<{
+const { allowEmpty = false, constrainRange = true, dense = false, disabled = false, endErrorMessages = [], endLabel = '', maxEndDate, startErrorMessages = [], startLabel = '' } = defineProps<{
   allowEmpty?: boolean;
+  /** Disable when the form validates the range so the model receives out-of-order edits. */
+  constrainRange?: boolean;
   dense?: boolean;
   disabled?: boolean;
   endErrorMessages?: string[];
@@ -40,13 +42,16 @@ const quickOptions: QuickOption[] = [
   { label: t('date_time_range_picker.last_1_year'), unit: 'year', value: 1 },
 ];
 
+/** Let forms validate every four-digit year, including dates before the picker's default epoch. */
+const firstYear = new Date('0000-01-01T00:00:00Z');
+
 const startLabelComputed = computed<string>(() => startLabel || t('generate.labels.start_date'));
 const endLabelComputed = computed<string>(() => endLabel || t('generate.labels.end_date'));
 
 const invalidRange = computed<boolean>(() => {
   const startVal = get(start);
   const endVal = get(end);
-  return isDefined(startVal) && isDefined(endVal) && startVal > endVal;
+  return constrainRange && isDefined(startVal) && isDefined(endVal) && startVal > endVal;
 });
 
 const startErrorMessagesComputed = computed<string[]>(() => {
@@ -98,7 +103,8 @@ function applyQuickOption(option: QuickOption): void {
     <RuiDateTimePicker
       v-model="start"
       :label="startLabelComputed"
-      :max-date="end || undefined"
+      :min-date="constrainRange ? undefined : firstYear"
+      :max-date="constrainRange ? end || undefined : undefined"
       :disabled="disabled"
       :dense="dense"
       :allow-empty="allowEmpty"
@@ -112,7 +118,7 @@ function applyQuickOption(option: QuickOption): void {
     <RuiDateTimePicker
       v-model="end"
       :label="endLabelComputed"
-      :min-date="start || undefined"
+      :min-date="constrainRange ? start || undefined : firstYear"
       :max-date="maxEndDate"
       :disabled="disabled"
       :dense="dense"

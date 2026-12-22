@@ -48,6 +48,8 @@ const form = useForm<RepullingBlockchainFormState, RepullingBlockchainFormState>
   transform: state => ({ ...state }),
 });
 
+const { valid } = form;
+
 const feedback = computed<string | undefined>(() => {
   switch (get(state)) {
     case 'empty': return t('data_issues.detail.divergence_repull.empty');
@@ -66,7 +68,7 @@ function toggleRange(): void {
 
 function repullPayload(): Required<RepullingTransactionPayload> | undefined {
   const { fromTimestamp, toTimestamp } = form.state;
-  if (!issue.locationLabel || !form.validate() || fromTimestamp === undefined || toTimestamp === undefined || fromTimestamp >= toTimestamp)
+  if (!issue.locationLabel || !form.validate() || fromTimestamp === undefined || toTimestamp === undefined)
     return undefined;
   return { address: issue.locationLabel, chain, fromTimestamp, toTimestamp };
 }
@@ -126,10 +128,13 @@ watch(() => store.results.get(get(key)), () => {
         v-model:start="form.state.fromTimestamp"
         v-model:end="form.state.toTimestamp"
         dense
-        max-end-date="now"
+        allow-empty
+        :constrain-range="false"
         :disabled="disabled"
         :start-error-messages="form.errors('fromTimestamp')"
-        :end-error-messages="form.state.fromTimestamp === form.state.toTimestamp ? [t('generate.validation.end_after_start')] : form.errors('toTimestamp')"
+        :end-error-messages="form.errors('toTimestamp')"
+        @update:start="form.validate()"
+        @update:end="form.validate()"
       />
       <p
         v-else-if="suggested.fromTimestamp === 0"
@@ -142,7 +147,7 @@ watch(() => store.results.get(get(key)), () => {
           color="primary"
           variant="outlined"
           size="sm"
-          :disabled="disabled || form.state.fromTimestamp === form.state.toTimestamp"
+          :disabled="disabled || !valid"
           :loading="state === 'repulling'"
           data-testid="divergence-repull"
           @click="repull()"
