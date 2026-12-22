@@ -406,6 +406,84 @@ describe('history pnl report page', () => {
     expect(changes.text()).toContain('history.pnl.review.unruled::0, 1');
   });
 
+  it('should compare successive saves with the first report until dismissal or a save in a different period', async () => {
+    function report(unruledEventsCount: number, total: string): PnlReportSummary {
+      return makePnlSummary({ totals: makePnlTotals({ totalPnl: BigNumber(total) }), unruledEventsCount });
+    }
+
+    set(summaryRef, report(44, '5000'));
+    const wrapper = mountPage();
+    const save = wrapper.get('[data-testid="pnl-rule-stub"]');
+    await save.trigger('click');
+    set(summaryRef, report(38, '5550.75'));
+    await nextTick();
+    await save.trigger('click');
+    set(summaryRef, report(37, '5630'));
+    await nextTick();
+
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.text()).toContain('history.pnl.review.unruled::37, 44');
+    expect(changes.findAll('[data-testid="fiat-display"]').map(item => item.text())).toEqual(['5000', '5630']);
+    expect(processNow).toHaveBeenCalledTimes(2);
+
+    await wrapper.get('[data-testid="pnl-review-dismiss"]').trigger('click');
+    await save.trigger('click');
+    expect(wrapper.get('[data-testid="pnl-review-changes"]').text()).toContain('history.pnl.review.unruled::37, 37');
+
+    set(modelYear, '2023');
+    set(loadedFilterRef, { fromTimestamp: 1672531200, toTimestamp: 1704067199 });
+    set(summaryRef, report(8, '730'));
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-review-changes"]').exists()).toBe(false);
+    await save.trigger('click');
+    expect(wrapper.get('[data-testid="pnl-review-changes"]').text()).toContain('history.pnl.review.unruled::8, 8');
+  });
+
+  it('should include earlier price fixes when saving a rule during the same review', async () => {
+    set(summaryRef, makePnlSummary({
+      health: { openDataIssues: { byKind: { missing_price: 1 }, total: 1 }, stale: false, unprocessedFromTs: null },
+      unruledEventsCount: 2,
+    }));
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid="pnl-price-stub"]').trigger('click');
+    set(summaryRef, makePnlSummary());
+    await nextTick();
+    const changes = wrapper.get('[data-testid="pnl-review-changes"]');
+    expect(changes.get('h2').text()).toBe('history.pnl.review.issues');
+    await wrapper.get('[data-testid="pnl-rule-stub"]').trigger('click');
+    expect(changes.text()).toContain('history.pnl.review.rule_saved');
+    expect(changes.text()).toContain('history.pnl.review.issues_count::0, 1');
+    expect(changes.text()).toContain('history.pnl.review.related');
+    expect(changes.text()).toContain('history.pnl.review.unruled::0, 2');
+  });
+
+  it.each([
+    { processed: true, reason: 'the summary is refreshing' },
+    { processed: false, reason: 'attribution is incomplete' },
+  ])('should keep the review expanded for the same period when $reason', async ({ processed }) => {
+    const group = makePnlUnruledEventGroup();
+    const initial = makePnlSummary({ unruledEventGroups: [group], unruledEventsCount: 2 });
+    set(summaryRef, initial);
+    const wrapper = mount(PnlReportPage, {
+      global: { stubs: { ...PAGE_STUBS, AccountingRuleFormDialog: true, PnlHealthAlerts: false, PnlUnruledGroup: true } },
+    });
+    await wrapper.get('[data-testid="pnl-unruled-toggle"]').trigger('click');
+    set(hasProcessedSinceLoadRef, processed);
+    set(loadingRef, processed);
+    set(summaryRef, processed ? initial : makePnlSummary({ rulesAttributionComplete: false }));
+    await nextTick();
+    expect(wrapper.find('[data-testid="pnl-unruled-toggle"]').exists()).toBe(false);
+
+    set(hasProcessedSinceLoadRef, false);
+    set(loadingRef, false);
+    set(summaryRef, makePnlSummary({ unruledEventGroups: [group], unruledEventsCount: 1 }));
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-unruled-toggle"]').attributes('aria-expanded')).toBe('true');
+    set(loadedFilterRef, { fromTimestamp: 1672531200, toTimestamp: 1704067199 });
+    await nextTick();
+    expect(wrapper.get('[data-testid="pnl-unruled-toggle"]').attributes('aria-expanded')).toBe('false');
+  });
+
   it('should confirm in a popover before recalculating and disable recalculate while processing', async () => {
     const wrapper = mountPage();
     const recalculateBtn = wrapper.get('[data-testid="pnl-recalculate-button"]');

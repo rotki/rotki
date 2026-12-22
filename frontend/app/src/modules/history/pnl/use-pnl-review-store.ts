@@ -25,9 +25,17 @@ export const usePnlReviewStore = defineStore('history/pnl-review', () => {
 
   function startReview(summary: PnlReportSummary, period: PnlPeriodState, ruleSaved: boolean): void {
     const { customEnd, customStart, quarter, year } = period;
+    const filter = resolvePeriodFilter(year, quarter, customStart, customEnd);
+    const current = reviewForPeriod(filter);
+    if (ruleSaved && current) {
+      if (!current.ruleSaved)
+        set(review, { ...current, ruleSaved: true });
+      return;
+    }
+
     set(review, {
       currency: summary.profitCurrency,
-      filter: resolvePeriodFilter(year, quarter, customStart, customEnd),
+      filter,
       incomplete: !summary.rulesAttributionComplete,
       method: summary.method,
       openIssues: summary.health.openDataIssues.total,
@@ -40,11 +48,16 @@ export const usePnlReviewStore = defineStore('history/pnl-review', () => {
     });
   }
 
-  function getReturnQuery(filter: PnlSummaryFilter): Record<string, string> | undefined {
+  function reviewForPeriod(filter: PnlSummaryFilter): PnlReview | undefined {
     const current = get(review);
-    if (current && current.filter.fromTimestamp === filter.fromTimestamp && current.filter.toTimestamp === filter.toTimestamp)
-      return serializePeriodQuery(current.period);
-    return undefined;
+    return current?.filter.fromTimestamp === filter.fromTimestamp && current?.filter.toTimestamp === filter.toTimestamp
+      ? current
+      : undefined;
+  }
+
+  function getReturnQuery(filter: PnlSummaryFilter): Record<string, string> | undefined {
+    const current = reviewForPeriod(filter);
+    return current && serializePeriodQuery(current.period);
   }
 
   function dismiss(): void {

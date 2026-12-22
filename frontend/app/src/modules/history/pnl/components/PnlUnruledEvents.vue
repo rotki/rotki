@@ -10,6 +10,8 @@ import PnlUnruledGroup from '@/modules/history/pnl/components/PnlUnruledGroup.vu
 import AccountingRuleFormDialog from '@/modules/settings/accounting/rule/AccountingRuleFormDialog.vue';
 import { getPlaceholderRule } from '@/modules/settings/settings-utils';
 
+const expanded = defineModel<boolean>('expanded', { default: false });
+
 const { disabled = false, groups, totalCount } = defineProps<{
   disabled?: boolean;
   groups: PnlUnruledEventGroup[];
@@ -29,7 +31,6 @@ const { t } = useI18n({ useScope: 'global' });
 const { formatCount } = useCountFormatter();
 
 const toggle = useTemplateRef<HTMLButtonElement>('toggle');
-const expanded = ref<boolean>(false);
 const visibleGroups = ref<number>(GROUPS_PER_PAGE);
 const rule = ref<AccountingRuleEntry>();
 const inspectId = ref<number>();

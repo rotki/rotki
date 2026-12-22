@@ -2,8 +2,8 @@
 import type { HistoricalBalanceProcessingProgress } from '@/modules/history/balances/use-historical-balance-processing-store';
 import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/types';
 import { RuiAlert, RuiButton } from '@rotki/ui-library';
-import { get, set } from '@vueuse/shared';
-import { computed, ref, useTemplateRef, watch } from 'vue';
+import { get } from '@vueuse/shared';
+import { computed, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import PnlIncompleteInputsAlert from '@/modules/history/pnl/components/PnlIncompleteInputsAlert.vue';
@@ -34,7 +34,6 @@ const emit = defineEmits<{
 const { locale, t } = useI18n({ useScope: 'global' });
 const { formatCount } = useCountFormatter();
 const incompleteAlert = useTemplateRef<InstanceType<typeof PnlIncompleteInputsAlert>>('incompleteAlert');
-const unruledDialogOpen = ref<boolean>(false);
 
 const hasRealizedEvents = computed<boolean>(() => (summary?.totals.numEvents ?? 0) > 0);
 const isStale = computed<boolean>(() => Boolean(summary?.health.stale));
@@ -142,10 +141,6 @@ function reviewUnruled(): void {
   get(incompleteAlert)?.reviewUnruled();
 }
 
-watch(() => `${filter?.fromTimestamp}:${filter?.toTimestamp}`, () => {
-  set(unruledDialogOpen, false);
-});
-
 defineExpose({ reviewUnruled });
 </script>
 
@@ -205,7 +200,7 @@ defineExpose({ reviewUnruled });
   </RuiAlert>
 
   <PnlIncompleteInputsAlert
-    v-if="summary || unruledDialogOpen"
+    :key="`${filter?.fromTimestamp}:${filter?.toTimestamp}`"
     ref="incompleteAlert"
     :filter="filter"
     :open-data-issues="summary?.health.openDataIssues"
@@ -214,7 +209,6 @@ defineExpose({ reviewUnruled });
     :unruled-event-groups="summary?.unruledEventGroups ?? []"
     :unruled-events-count="hasRealizedEvents || (summary?.unruledEventGroups.length ?? 0) > 0 ? (summary?.unruledEventsCount ?? 0) : 0"
     :updating="updating"
-    @dialog-open="unruledDialogOpen = $event"
     @review-issues="emit('review-issues')"
     @rule-saved="emit('rule-saved')"
   />

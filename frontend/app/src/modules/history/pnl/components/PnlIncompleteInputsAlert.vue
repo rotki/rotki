@@ -3,7 +3,7 @@ import type { RouteLocationRaw } from 'vue-router';
 import type { PnlHealth, PnlSummaryFilter, PnlUnruledEventGroup } from '@/modules/history/pnl/types';
 import { RuiAlert, RuiIcon } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
-import { computed, ref, useId, useTemplateRef, watch } from 'vue';
+import { computed, ref, useId, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useCountFormatter } from '@/modules/assets/amount-display/use-count-formatter';
 import { isKnownIssueKind, IssueKind } from '@/modules/history/data-issues/constants';
@@ -42,7 +42,6 @@ const {
 }>();
 
 const emit = defineEmits<{
-  'dialog-open': [open: boolean];
   'review-issues': [];
   'rule-saved': [];
 }>();
@@ -63,6 +62,7 @@ const { kindLabel } = useDataIssuesFormat();
 const detailsId = useId();
 const expanded = ref<boolean>(false);
 const unruledRef = useTemplateRef<InstanceType<typeof PnlUnruledEvents>>('unruledRef');
+const unruledExpanded = ref<boolean>(false);
 const unruledDialogOpen = ref<boolean>(false);
 
 const pnlScopeQuery = computed<Record<string, string>>(() => {
@@ -173,18 +173,9 @@ function toggle(): void {
   set(expanded, !get(expanded));
 }
 
-function onDialogOpen(open: boolean): void {
-  set(unruledDialogOpen, open);
-  emit('dialog-open', open);
-}
-
 function reviewUnruled(): void {
   get(unruledRef)?.review();
 }
-
-watch(() => `${filter?.fromTimestamp}:${filter?.toTimestamp}`, () => {
-  set(unruledDialogOpen, false);
-});
 
 defineExpose({ reviewUnruled });
 </script>
@@ -250,12 +241,12 @@ defineExpose({ reviewUnruled });
         </li>
         <PnlUnruledEvents
           v-if="showInlineUnruled"
-          :key="`${filter?.fromTimestamp}:${filter?.toTimestamp}`"
           ref="unruledRef"
+          v-model:expanded="unruledExpanded"
           :groups="unruledEventGroups"
           :total-count="unruledEventsCount"
           :disabled="updating || processing"
-          @dialog-open="onDialogOpen($event)"
+          @dialog-open="unruledDialogOpen = $event"
           @saved="emit('rule-saved')"
         />
       </ul>
