@@ -17,7 +17,6 @@ from rotkehlchen.chain.zksync_lite.constants import ZKL_IDENTIFIER
 from rotkehlchen.concurrency import exception_of, spawn, wait
 from rotkehlchen.db.bitcointx import DBBitcoinTx
 from rotkehlchen.db.cache import DBCacheDynamic, DBCacheStatic
-from rotkehlchen.db.constants import TX_DECODED
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
@@ -911,6 +910,22 @@ class TransactionsService:
             'failed': failed,
         })
 
+    def get_refetch_status(
+            self,
+            chain: SupportedBlockchain,
+            address: ChecksumEvmAddress,
+            from_timestamp: Timestamp,
+            to_timestamp: Timestamp,
+    ) -> ApiResult:
+        return OkResult({
+            'needs_decoding': DBEvmTx(self.rotkehlchen.data.db).has_pending_transactions(
+                chain_id=chain.to_chain_id(),
+                address=address,
+                from_timestamp=from_timestamp,
+                to_timestamp=to_timestamp,
+            ),
+        })
+
     def force_refetch_transactions(
             self,
             from_timestamp: Timestamp,
@@ -1009,21 +1024,15 @@ class TransactionsService:
         }
         if (
             new_transactions_count == 0 and chain is not None and
-            chain != SupportedBlockchain.SOLANA and address is not None
+            chain != SupportedBlockchain.SOLANA and address is not None and
+            DBEvmTx(self.rotkehlchen.data.db).has_pending_transactions(
+                chain_id=chain.to_chain_id(),
+                address=cast('ChecksumEvmAddress', address),
+                from_timestamp=from_timestamp,
+                to_timestamp=to_timestamp,
+            )
         ):
-            # A new address mapping can invalidate an existing decode. A failed earlier
-            # attempt may also have saved the transaction without fetching its receipt.
-            with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
-                if cursor.execute(
-                    'SELECT 1 FROM evm_transactions t '
-                    'JOIN evmtx_address_mappings m ON m.tx_id=t.identifier '
-                    'WHERE t.chain_id=? AND m.address=? AND t.timestamp BETWEEN ? AND ? '
-                    'AND NOT EXISTS (SELECT 1 FROM evm_tx_mappings d '
-                    'WHERE d.tx_id=t.identifier AND d.value=?) LIMIT 1',
-                    (chain.to_chain_id().serialize_for_db(), address, from_timestamp,
-                     to_timestamp, TX_DECODED),
-                ).fetchone() is not None:
-                    result['needs_decoding'] = True
+            result['needs_decoding'] = True
 
         return OkResult(result)
 

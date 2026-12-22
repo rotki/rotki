@@ -699,13 +699,13 @@ def test_targeted_refetch(rotkehlchen_api_server: APIServer) -> None:
     """Retrying an interrupted refetch must pick up unprocessed hashes, even without receipts."""
     database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     url = api_url_for(rotkehlchen_api_server, 'refetchtransactionsresource')
-    payload = {
+    window: dict[str, str | int] = {
         'chain': SupportedBlockchain.ETHEREUM.serialize(),
         'address': TEST_ADDR1,
         'from_timestamp': 100,
         'to_timestamp': 200,
-        'async_query': False,
     }
+    payload = {**window, 'async_query': False}
     with database.user_write() as cursor:
         DBEvmTx(database).add_transactions(
             write_cursor=cursor,
@@ -720,6 +720,26 @@ def test_targeted_refetch(rotkehlchen_api_server: APIServer) -> None:
         result = assert_proper_sync_response_with_result(requests.post(url, json=payload))
         assert result['new_transactions_count'] == 0
         assert result['needs_decoding'] is True
+
+        # A completed pass can leave the receipt missing and the same transaction pending.
+        with patch(
+            'rotkehlchen.chain.evm.transactions.EvmTransactions.get_receipts_for_transactions_missing_them',
+        ) as fetch_receipts:
+            assert_proper_sync_response_with_result(requests.post(
+                api_url_for(rotkehlchen_api_server, 'transactionsdecodingresource'),
+                json={'chain': window['chain']},
+            ))
+            fetch_receipts.assert_called_once_with()
+
+        assert assert_proper_sync_response_with_result(requests.get(url, params=window)) == {
+            'needs_decoding': True,
+        }
+        assert assert_proper_sync_response_with_result(requests.get(
+            url, params={**window, 'to_timestamp': 199},
+        )) == {'needs_decoding': False}
+        assert assert_proper_sync_response_with_result(requests.get(
+            url, params={**window, 'address': TEST_ADDR2},
+        )) == {'needs_decoding': False}
         outside = assert_proper_sync_response_with_result(requests.post(
             url, json={**payload, 'to_timestamp': 199},
         ))
@@ -735,6 +755,9 @@ def test_targeted_refetch(rotkehlchen_api_server: APIServer) -> None:
                 'INSERT INTO evm_tx_mappings(tx_id, value) VALUES(?, ?)',
                 (tx.get_or_query_db_id(cursor), TX_DECODED),
             )
+        assert assert_proper_sync_response_with_result(requests.get(url, params=window)) == {
+            'needs_decoding': False,
+        }
         decoded = assert_proper_sync_response_with_result(requests.post(url, json=payload))
         assert not decoded.get('needs_decoding')
 

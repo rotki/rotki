@@ -32,6 +32,7 @@ Asset icons
 Transaction refetch
 -------------------
 
+* **New Endpoint**: ``GET /api/(version)/blockchains/transactions/refetch`` checks whether an EVM account still has pending transactions in the requested interval after decoding.
 * **Changed Endpoint**: ``POST /api/(version)/blockchains/transactions/refetch`` reports indexer failures for a specific chain and address. The optional ``needs_decoding`` flag signals pending EVM transactions in that window even when no new hashes were inserted.
 
 Google Calendar

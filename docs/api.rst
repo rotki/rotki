@@ -18711,6 +18711,20 @@ Historical Balance Queries
 Refetch transactions for a specific time period
 ===================================================
 
+.. http:get:: /api/(version)/blockchains/transactions/refetch
+
+   Check the local database after decoding a refetched EVM account window. This does not query indexers.
+   A successful decode task can leave transactions pending, for example when a receipt is still unavailable.
+
+   :query string chain: Required EVM chain identifier.
+   :query string address: Required EVM account.
+   :query int from_timestamp: Inclusive start in seconds, defaulting to zero.
+   :query int to_timestamp: Inclusive end in seconds, defaulting to the current time.
+   :resjson bool needs_decoding: True if any transaction in this window still lacks a decoded marker.
+   :statuscode 200: The local check completed.
+   :statuscode 400: Invalid chain, address or interval.
+   :statuscode 401: User is not logged in.
+
 .. http:post:: /api/(version)/blockchains/transactions/refetch
 
    Doing a POST on the transactions refetch endpoint will force a re-query of transactions for the

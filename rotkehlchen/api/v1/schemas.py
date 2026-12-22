@@ -5621,6 +5621,11 @@ class RefreshProtocolDataSchema(AsyncQueryArgumentSchema):
     )
 
 
+class RefetchStatusSchema(TimestampRangeSchema):
+    address = EvmAddressField(required=True)
+    chain = BlockchainField(required=True, allow_only=EVM_CHAINS_WITH_TRANSACTIONS)
+
+
 class RefetchTransactionsSchema(AsyncQueryArgumentSchema, TimestampRangeSchema):
     address = EmptyAsNoneStringField(load_default=None)
     chain = BlockchainField(
