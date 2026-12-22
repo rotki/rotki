@@ -286,7 +286,7 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
     expect(findDivergence).toHaveBeenCalledWith(expect.objectContaining({ asset: 'other-token', toTimestamp: 1700000000 }));
   });
 
-  it('should search missing_cost_basis through its upstream balance stop and share the result across sibling issues', async () => {
+  it('should search missing_cost_basis through its upstream balance stop without leaking results to other issues', async () => {
     const context = {
       balanceMismatch: null,
       balanceStop: {
@@ -332,8 +332,9 @@ describe('useDataIssueDivergence bounded wallet search with independent view ins
 
     const sibling = useDiagnostic(fee2);
     const upstream = useDiagnostic(stopIssue);
-    expect(get(sibling.status)).toBe('diverged_from_start');
-    expect(get(upstream.status)).toBe('diverged_from_start');
+    expect(get(first.status)).toBe('diverged_from_start');
+    expect(get(sibling.status)).toBeUndefined();
+    expect(get(upstream.status)).toBeUndefined();
     expect(findDivergence).toHaveBeenCalledOnce();
   });
 });

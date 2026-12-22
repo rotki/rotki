@@ -49,14 +49,14 @@ export const useDataIssueDivergenceStore = defineStore('history/data-issue-diver
 });
 
 /**
- * Keys divergence searches by the effective bucket and upper-bound second so cascading cost-basis
- * issues and their upstream negative-balance issue reuse one archive search result.
+ * Keep the search and its mounted component specific to this issue, even when reprocessing
+ * creates a new issue for the same wallet, asset and time bound.
  */
 export function dataIssueDivergenceKey(
   issue: Pick<DataIssue, 'asset' | 'id' | 'kind' | 'location' | 'locationLabel' | 'missingCostBasisContext' | 'tsEnd'>,
 ): string {
   const effectiveTs = costBasisDivergenceTimestamp(issue);
   if (issue.locationLabel && issue.asset)
-    return JSON.stringify([issue.location, issue.locationLabel, issue.asset, Math.floor(effectiveTs / 1000)]);
+    return JSON.stringify([issue.id, issue.location, issue.locationLabel, issue.asset, Math.floor(effectiveTs / 1000)]);
   return `${issue.id}:${effectiveTs}`;
 }
