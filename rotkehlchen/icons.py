@@ -1,8 +1,11 @@
 import hashlib
 import logging
+import os
 import shutil
 import urllib.parse
 from http import HTTPStatus
+from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import TYPE_CHECKING, Final
 
 import requests
@@ -16,7 +19,7 @@ from rotkehlchen.constants.misc import (
 )
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnsupportedAsset
-from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.externalapis.coingecko import DELISTED_ASSETS, Coingecko
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.data_structures import LRUSetCache
@@ -113,6 +116,7 @@ class IconManager:
         asset_images_dir = data_dir / IMAGESDIR_NAME / ASSETIMAGESDIR_NAME
         self.icons_dir = asset_images_dir / ALLASSETIMAGESDIR_NAME
         self.custom_icons_dir = asset_images_dir / CUSTOMASSETIMAGESDIR_NAME
+        self._custom_icon_lock = Lock()
         self.coingecko = coingecko
         self.icons_dir.mkdir(parents=True, exist_ok=True)
         self.custom_icons_dir.mkdir(parents=True, exist_ok=True)
@@ -166,31 +170,37 @@ class IconManager:
         return True
 
     def add_icon(self, asset: Asset, icon_path: Path) -> None:
-        """Adds the icon in the custom icons directory for the asset
+        """Publish the complete icon before removing older formats.
 
-        Completely replaces what was there before
+        Serialize replacement and cleanup so concurrent uploads of different formats
+        cannot each remove the other upload.
         """
         quoted_identifier = urllib.parse.quote_plus(asset.identifier)
+        destination = self.custom_icons_dir / f'{quoted_identifier}{icon_path.suffix}'
+        with NamedTemporaryFile(dir=self.custom_icons_dir, delete_on_close=False) as staged:
+            with icon_path.open('rb') as source:
+                shutil.copyfileobj(source, staged)
+            if staged.tell() == 0:
+                raise InputError('Icon file is empty')
 
-        # delete possible old uploads
-        for extension in ALLOWED_ICON_EXTENSIONS:
-            (self.custom_icons_dir / f'{quoted_identifier}{extension}').unlink(missing_ok=True)
-
-        shutil.copyfile(
-            icon_path,
-            self.custom_icons_dir / f'{quoted_identifier}{icon_path.suffix}',
-        )
+            staged.close()
+            with self._custom_icon_lock:
+                os.replace(staged.name, destination)
+                for extension in ALLOWED_ICON_EXTENSIONS:
+                    if extension != icon_path.suffix:
+                        stale = self.custom_icons_dir / f'{quoted_identifier}{extension}'
+                        stale.unlink(missing_ok=True)
 
     def delete_icon(self, asset: AssetWithNameAndType) -> None:
         """
         Tries to find and delete the cache of an icon in both the custom icons
         and default icons directory.
         """
-        icon_path = self.custom_iconfile_path(asset)
-        if icon_path is not None:
-            icon_path.unlink()
+        asset_id_quoted = urllib.parse.quote_plus(asset.identifier)
+        with self._custom_icon_lock:
+            for extension in ALLOWED_ICON_EXTENSIONS:
+                (self.custom_icons_dir / f'{asset_id_quoted}{extension}').unlink(missing_ok=True)
 
         # colibri may have saved it with any extension, or left a not found marker
-        asset_id_quoted = urllib.parse.quote_plus(asset.identifier)
         for suffix in (*ALLOWED_ICON_EXTENSIONS, NOT_FOUND_ICON_MARKER_SUFFIX):
             (self.icons_dir / f'{asset_id_quoted}_small{suffix}').unlink(missing_ok=True)

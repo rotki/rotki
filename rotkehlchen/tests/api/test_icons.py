@@ -167,3 +167,26 @@ def test_upload_custom_icon_ignores_the_client_path(
         assert_proper_sync_response_with_result(response)
         assert not (tmp_path / 'planted.png').exists()
         assert custom_icon.read_bytes() == b'\x89PNG\r\n\x1a\nicon'
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('file_upload', [True, False])
+def test_empty_icon_preserves_previous_upload(
+        file_upload: bool,
+        rotkehlchen_api_server: APIServer,
+        tmp_path: Path,
+) -> None:
+    icons = rotkehlchen_api_server.rest_api.rotkehlchen.icon_manager.custom_icons_dir
+    original = icons / 'DOGE.png'
+    original.write_bytes(b'original')
+    url = api_url_for(rotkehlchen_api_server, 'asseticonsresource')
+    if file_upload:
+        response = requests.post(url, data={'asset': 'DOGE'}, files={'file': ('empty.png', b'')})
+    else:
+        empty = tmp_path / 'empty.svg'
+        empty.touch()
+        response = requests.put(url, json={'asset': 'DOGE', 'file': str(empty)})
+
+    assert_error_response(response, contained_in_msg='Icon file is empty')
+    assert original.read_bytes() == b'original'
+    assert list(icons.iterdir()) == [original]
