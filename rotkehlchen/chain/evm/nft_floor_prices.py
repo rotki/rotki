@@ -70,7 +70,7 @@ def _deserialize_from_db(value: str, last_try: int) -> SavedFloorPrice | None:
             last_try=last_try,
         )
     except (json.JSONDecodeError, KeyError, TypeError, ValueError, DeserializationError, UnknownAsset) as e:  # noqa: E501
-        log.error(f'Ignoring the saved NFT floor price {value} due to {e!s}')
+        log.error('Ignoring the saved NFT floor price %s due to %s', value, e)
         return None
 
 
@@ -139,7 +139,7 @@ def update_floor_prices(
         try:
             floor_price = coingecko.nft_floor_price(contract)
         except RemoteError as e:
-            log.warning(f'Failed to query the NFT floor price of {contract} due to {e!s}')
+            log.warning('Failed to query the NFT floor price of %s due to %s', contract, e)
             previous = saved.get(contract)
             _save(contract, SavedFloorPrice(
                 status=FloorStatus.FAILED,
