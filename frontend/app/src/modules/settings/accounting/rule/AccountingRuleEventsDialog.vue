@@ -13,9 +13,10 @@ import { useHistoryEvents } from '@/modules/history/events/use-history-events';
 
 interface Props {
   eventIds: number[];
+  title?: string;
 }
 
-const { eventIds } = defineProps<Props>();
+const { eventIds, title } = defineProps<Props>();
 
 const emit = defineEmits<{
   close: [];
@@ -79,7 +80,7 @@ watch(display, (value) => {
   >
     <RuiCard>
       <template #header>
-        {{ t('accounting_settings.rule.events_dialog.title', { count: eventIds.length }) }}
+        {{ title ?? t('accounting_settings.rule.events_dialog.title', { count: eventIds.length }) }}
       </template>
 
       <HistoryEventsVirtualTable

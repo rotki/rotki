@@ -1,4 +1,5 @@
 """History-based PnL report summary queries and shared classification/rule helpers."""
+import heapq
 import json
 from collections import defaultdict
 from contextlib import nullcontext
@@ -152,6 +153,8 @@ RULES_AND_SETTINGS_STATIC_ROWS: Final = (
     len(RULES_AND_SETTINGS_HEALTH_KEYS)
 )
 UNKNOWN_MONTH_KEY: Final = 'unknown'
+MAX_UNRULED_EVENT_GROUPS: Final = 100
+MAX_UNRULED_EVENTS_PER_GROUP: Final = 20
 
 _UNSET: Final = 'unset'
 _MAX_INLINE_FILTER_VALUES: Final = 500
@@ -188,7 +191,7 @@ _SUMMARY_COST_BASIS_COLUMNS: Final = (
     'cost_basis.lots_consumed_json, cost_basis.proceeds, cost_basis.realized_pnl, '
     'cost_basis.taxfree_pnl, cost_basis.basis_removed, cost_basis.is_taxable, '
     'history_events.entry_type, history_events.type, history_events.subtype, '
-    'history_events.amount, chain_events_info.counterparty, cost_basis.id'
+    'history_events.amount, chain_events_info.counterparty, history_events.asset, cost_basis.id'
 )
 _ISSUE_SCOPE_COST_BASIS_COLUMNS: Final = (
     'cost_basis.id, cost_basis.event_identifier, cost_basis.location, '
@@ -882,6 +885,7 @@ class _SummaryRow(NamedTuple):
     event_subtype: HistoryEventSubType
     amount_or_raw: FVal | str
     counterparty: str | None
+    event_asset: str
     basis_dependency_event_ids: tuple[int, ...] = ()
     row_id: int = 0
     swap_out_event_id: int | None = None
@@ -1151,7 +1155,8 @@ def _iter_summary_rows(
                 r.asset_id, r.timestamp_ms, r.direction, r.lot_created_id, r.basis_source,
                 r.lots_consumed, r.proceeds, r.realized_pnl, r.taxfree_pnl, r.basis_removed,
                 r.is_taxable, r.entry_type, r.event_type, r.event_subtype, r.amount,
-                r.counterparty, r.basis_dependency_event_ids, r.row_id, r.swap_out_event_id,
+                r.counterparty, r.event_asset_id or r.asset_id, r.basis_dependency_event_ids,
+                r.row_id, r.swap_out_event_id,
                 r.counts_cost_basis, r.counts_entire_amount_spend, r.acb_source_event_ids,
                 r.basis_transfer_in_event_id,
                 r.eth2_receive_breakdown is not None,
@@ -1174,7 +1179,7 @@ def _iter_summary_rows(
             HistoryBaseEntryType.deserialize_from_db(raw[15]),
             HistoryEventType.deserialize(raw[16]),
             HistoryEventSubType.deserialize(raw[17]),
-            raw[18], raw[19], row_id=raw[20],
+            raw[18], raw[19], raw[20], row_id=raw[21],
         )
 
 
@@ -1803,6 +1808,33 @@ def _collect_open_data_issues(
 
 
 @dataclass
+class _UnruledGroupAccumulator:
+    """Bounded accumulator for one `(event_type, event_subtype, counterparty)` unruled group."""
+    event_ids: set[int] = field(default_factory=set)
+    # Min-heap of `(timestamp_ms, event_id, asset, amount, location)` bounded to
+    # `MAX_UNRULED_EVENTS_PER_GROUP` newest events.
+    top_events: list[tuple[int, int, str, str, str]] = field(default_factory=list)
+
+    def add(
+            self,
+            *,
+            event_id: int,
+            timestamp_ms: int,
+            asset: str,
+            amount: str,
+            location: str,
+    ) -> None:
+        if event_id in self.event_ids:
+            return
+        self.event_ids.add(event_id)
+        entry = (timestamp_ms, event_id, asset, amount, location)
+        if len(self.top_events) < MAX_UNRULED_EVENTS_PER_GROUP:
+            heapq.heappush(self.top_events, entry)
+        elif entry[:2] > self.top_events[0][:2]:
+            heapq.heapreplace(self.top_events, entry)
+
+
+@dataclass
 class _SummaryAggregator:
     """Streaming accumulator for `query_pnl_report_summary`."""
     unprocessed_from_ts: TimestampMS | None
@@ -1831,6 +1863,9 @@ class _SummaryAggregator:
         default_factory=lambda: defaultdict(lambda: ZERO),
     )
     unruled_event_ids: set[int] = field(default_factory=set)
+    unruled_groups: defaultdict[tuple[str, str, str | None], _UnruledGroupAccumulator] = field(
+        default_factory=lambda: defaultdict(_UnruledGroupAccumulator),
+    )
     issue_scope: _IssueScope = field(default_factory=_IssueScope)
     fiat_cache: dict[str, bool] = field(default_factory=dict)
 
@@ -2000,8 +2035,23 @@ class _SummaryAggregator:
 
         if rule_info is not None:
             self.record_rule(rule_info, row.event_id)
-        elif not _is_builtin_cost_basis_event(row):
+        elif (
+            not _is_builtin_cost_basis_event(row) and
+            row.event_id not in self.unruled_event_ids
+        ):
             self.unruled_event_ids.add(row.event_id)
+            group_key = (
+                row.event_type.serialize(),
+                row.event_subtype.serialize(),
+                row.counterparty,
+            )
+            self.unruled_groups[group_key].add(
+                event_id=row.event_id,
+                timestamp_ms=row.timestamp_ms,
+                asset=row.event_asset,
+                amount=str(row.amount_or_raw),
+                location=row.location,
+            )
 
     def _count_event_disposal_rows(
             self,
@@ -2330,6 +2380,44 @@ def _build_summary_response(
         )
     ]
 
+    default_rule_counts: defaultdict[tuple[str, str], int] = defaultdict(int)
+    for (event_type, event_subtype, _), group in agg.unruled_groups.items():
+        default_rule_counts[event_type, event_subtype] += len(group.event_ids)
+
+    unruled_event_groups = [
+        {
+            'event_type': event_type,
+            'event_subtype': event_subtype,
+            'counterparty': counterparty,
+            'count': len(acc.event_ids),
+            'default_rule_count': default_rule_counts[event_type, event_subtype],
+            'events': [
+                {
+                    'event_identifier': event_id,
+                    'asset': asset,
+                    'amount': amount,
+                    'timestamp': timestamp_ms,
+                    'location': location,
+                }
+                for timestamp_ms, event_id, asset, amount, location in sorted(
+                    acc.top_events,
+                    key=itemgetter(0, 1),
+                    reverse=True,
+                )
+            ],
+        }
+        for (event_type, event_subtype, counterparty), acc in sorted(
+            agg.unruled_groups.items(),
+            key=lambda item: (
+                -len(item[1].event_ids),
+                item[0][0],
+                item[0][1],
+                item[0][2] is not None,
+                item[0][2] or '',
+            ),
+        )[:MAX_UNRULED_EVENT_GROUPS]
+    ]
+
     summary_rows_count = (
         len(by_category_rows) +
         len(by_asset_rows) +
@@ -2373,6 +2461,7 @@ def _build_summary_response(
         'applied_rules': applied_rules,
         'rules_attribution_complete': rules_attribution_complete,
         'unruled_events_count': len(agg.unruled_event_ids),
+        'unruled_event_groups': unruled_event_groups,
         'health': {
             'stale': resolved_unprocessed_from_ts is not None,
             'unprocessed_from_ts': resolved_unprocessed_from_ts,

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { RuiAlert, RuiButton, RuiProgress } from '@rotki/ui-library';
+import { useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { definePage } from 'vue-router/experimental';
 import { msg } from '@/message-key';
@@ -35,6 +36,7 @@ definePage({
 
 const { t } = useI18n({ useScope: 'global' });
 
+const healthAlerts = useTemplateRef<InstanceType<typeof PnlHealthAlerts>>('healthAlerts');
 const report = usePnlReport();
 
 const {
@@ -68,6 +70,7 @@ const {
   isStaleEmptyPeriod,
   isStaleInPeriod,
   loadedPeriodKey,
+  onRuleSaved,
   showReportSections,
   startReview,
 } = usePnlReportActions(report);
@@ -152,16 +155,15 @@ const {
         />
 
         <PnlHealthAlerts
-          :health="hideReportContent || hasProcessedSinceLoad ? undefined : summary?.health"
-          :has-realized-events="!hideReportContent && showReportSections"
-          :num-unpriced-events="hideReportContent ? 0 : (summary?.totals.numUnpricedEvents ?? 0)"
-          :unruled-events-count="hideReportContent ? 0 : (summary?.unruledEventsCount ?? 0)"
+          ref="healthAlerts"
+          :summary="hideReportContent || hasProcessedSinceLoad ? undefined : summary"
           :processing-state="processingState"
           :processing-details="{ failure: processingFailure, progress: processingProgress }"
           :filter="loadedFilter"
           :updating="isSnapshotUpdating"
           @process-now="processNow()"
           @review-issues="startReview(false)"
+          @rule-saved="onRuleSaved()"
         />
 
         <div
@@ -177,7 +179,7 @@ const {
             :stale="isStaleEmptyPeriod"
             :processing="isPendingEmptyPeriod"
             :filter="loadedFilter"
-            :unruled-events-count="summary.unruledEventsCount"
+            :unruled-events-count="summary.unruledEventGroups.length > 0 ? 0 : summary.unruledEventsCount"
             :disabled="isSnapshotUpdating"
           />
 
@@ -224,8 +226,9 @@ const {
             :has-realized-events="showReportSections"
             :rules-attribution-complete="summary.rulesAttributionComplete"
             :unruled-events-count="summary.unruledEventsCount"
-            :profit-currency="summary.profitCurrency"
+            :can-review-unruled="summary.unruledEventGroups.length > 0 && !isProcessing && !hasProcessedSinceLoad"
             :period-key="loadedPeriodKey"
+            @review-unruled="healthAlerts?.reviewUnruled()"
           />
         </div>
       </div>
