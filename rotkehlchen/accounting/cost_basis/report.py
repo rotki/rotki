@@ -2491,8 +2491,13 @@ def query_pnl_report_open_issue_ids(
         cursor: DBCursor | None = None,
         *,
         price_dependencies: PnlPriceDependencies | None = None,
+        trace_price_impact: bool = True,
 ) -> set[int]:
-    """Return the open issues counted by the summary, optionally tracing price dependencies."""
+    """Return the open issues counted by the summary.
+
+    The unpriced event count covers the whole report. Only pages that can show missing
+    prices need reverse dependencies and the additional lineage walk for their impact.
+    """
     filter_query = with_pnl_timestamp_bounds(filter_query)
     prepared_conditions = filter_query.prepare_conditions()
     filters, bindings = filter_query.prepare(
@@ -2511,7 +2516,7 @@ def query_pnl_report_open_issue_ids(
     with cursor_ctx as read_cursor:
         resolved_settings = database.get_settings(read_cursor)
         is_acb = resolved_settings.cost_basis_method == CostBasisMethod.ACB
-        scope = _IssueScope(price_dependencies=price_dependencies)
+        scope = _IssueScope(price_dependencies=price_dependencies if trace_price_impact else None)
         for (
             row_id, event_id, location, location_label, protocol, asset, direction,
             lot_created_id, basis_source, lots_consumed_json, entry_type_raw, is_taxable, unpriced,
@@ -2527,10 +2532,10 @@ def query_pnl_report_open_issue_ids(
                     consumed_lots = spend_meta.lots
                     basis_dependency_event_ids = spend_meta.basis_dependency_event_ids
                     if (
-                        price_dependencies is not None and is_pnl_event_row(is_taxable) and
+                        scope.price_dependencies is not None and is_pnl_event_row(is_taxable) and
                         spend_meta.counts_cost_basis is not False
                     ):
-                        price_dependencies.basis_spend_ids.add(event_id)
+                        scope.price_dependencies.basis_spend_ids.add(event_id)
             elif isinstance(lots_consumed_json, str):
                 recv_meta = _parse_receive_fields(lots_consumed_json)
                 basis_dependency_event_ids = recv_meta.basis_dependency_event_ids

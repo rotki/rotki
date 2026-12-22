@@ -2654,6 +2654,14 @@ class DBJsonIntSetFilter(DBFilter):
 class DataIssuesFilterQuery(DBFilterQuery):
     """Filter query for data issues inbox rows."""
 
+    def allows_kind(self, kind: str) -> bool:
+        """Without a restrictive kind filter, any issue kind may appear on the page."""
+        return not self.and_op or all(
+            kind in fil.values if fil.operator == 'IN' else kind not in fil.values
+            for fil in self.filters
+            if isinstance(fil, DBMultiStringFilter) and fil.column == 'kind'
+        )
+
     def filters_only_kind(self, kind: str) -> bool:
         return any(
             isinstance(fil, DBMultiStringFilter) and fil.column == 'kind' and

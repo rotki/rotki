@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from rotkehlchen.accounting.cost_basis import report as cost_basis_report
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_ETH2, A_GLM
@@ -1087,6 +1088,50 @@ def test_price_issues_prioritize_affected_pnl_events(
     ]
     assert 'num_unpriced_events' not in unscoped
     assert all('missing_price_impact' not in entry for entry in unscoped['entries'])
+
+
+def test_pnl_issue_kind_filter_skips_unneeded_price_lineage(
+        rotkehlchen_api_server: APIServer,
+) -> None:
+    """All issues match in-period events. Only price impact needs a lot lineage walk."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    add_accounting_rule(database, HistoryEventType.RECEIVE)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    income, sale = run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(Timestamp(1000), HistoryEventType.RECEIVE),
+            make_evm_event(Timestamp(2000), HistoryEventType.SPEND, amount='2'),
+        ],
+        price_map={(A_ETH, Timestamp(2000)): 100},
+    )
+    url = api_url_for(rotkehlchen_api_server, 'dataissuesresource')
+    params = {'pnl_report_scope': 'true', 'kind': IssueKind.MISSING_COST_BASIS.value}
+    with patch.object(
+        cost_basis_report, '_load_lot_lineage', wraps=cost_basis_report._load_lot_lineage,
+    ) as lineage:
+        basis = assert_proper_sync_response_with_result(requests.get(url, params=params))
+        assert basis['num_unpriced_events'] == 1
+        assert basis['missing_cost_basis_summary']['groups_count'] == 1
+        group, = basis['missing_cost_basis_summary']['groups']
+        assert group['first_shortfall']['event_identifier'] == sale
+        assert group['matching_issues_count'] == 1
+
+        params['kind'] = 'missing_cost_basis,negative_balance'
+        mixed = assert_proper_sync_response_with_result(requests.get(url, params=params))
+        assert mixed['entries'] == basis['entries']
+        assert mixed['num_unpriced_events'] == 1
+        lineage.assert_not_called()
+
+        params['kind'] = 'missing_cost_basis,missing_price'
+        prices = assert_proper_sync_response_with_result(requests.get(url, params=params))
+        assert prices['num_unpriced_events'] == 1
+        assert prices['entries'][1]['missing_price_impact'] == {
+            'direct': True,
+            'affected_event_ids': [income, sale],
+            'affected_events_count': 2,
+        }
+        lineage.assert_called_once()
 
 
 def test_data_issues_pnl_report_scope_includes_lineage_and_excludes_unrelated_accounts(

@@ -4318,6 +4318,7 @@ class RestAPI:
                     filter_query=pnl_report_filter,
                     cursor=cursor,
                     price_dependencies=dependencies,
+                    trace_price_impact=filter_query.allows_kind(IssueKind.MISSING_PRICE),
                 ))
                 entries, entries_found, impacts = manager.list_report_issues(
                     dependencies=dependencies,
