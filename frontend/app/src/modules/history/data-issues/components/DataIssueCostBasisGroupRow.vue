@@ -10,7 +10,6 @@ import { useCountFormatter } from '@/modules/assets/amount-display/use-count-for
 import AssetDetails from '@/modules/assets/AssetDetails.vue';
 import { IssueKind } from '@/modules/history/data-issues/constants';
 import {
-  costBasisLeadKind,
   costBasisTargetIssueId,
   effectiveBalanceStop,
 } from '@/modules/history/data-issues/use-data-issue-cost-basis-context';
@@ -53,15 +52,12 @@ const targetIssueId = computed<number | undefined>(() => costBasisTargetIssueId(
 const hasAction = computed<boolean>(() => get(targetIssueId) !== undefined || get(stopEventRoute) !== undefined);
 
 const actionLabel = computed<string>(() => {
-  const lead = costBasisLeadKind(group);
-  if (lead === 'balance_stop') {
-    const activeStop = get(stop);
-    if (activeStop && activeStop.issueId === null)
+  const activeStop = get(stop);
+  if (activeStop) {
+    if (activeStop.issueId === null)
       return t('data_issues.detail.open_event', { id: activeStop.eventIdentifier });
     return t('data_issues.cost_basis.review_negative_balance');
   }
-  if (lead === 'balance_mismatch')
-    return t('data_issues.cost_basis.review_balance_mismatch');
   return t('data_issues.cost_basis.review_first_shortfall');
 });
 
@@ -138,20 +134,6 @@ function openTarget(): void {
           </i18n-t>
         </span>
         <i18n-t
-          v-else-if="group.balanceMismatch"
-          keypath="data_issues.cost_basis.balance_mismatch_group"
-          tag="span"
-          scope="global"
-        >
-          <template #date>
-            <DateDisplay
-              :timestamp="group.balanceMismatch.observedAt"
-              milliseconds
-              no-time
-            />
-          </template>
-        </i18n-t>
-        <i18n-t
           v-else
           keypath="data_issues.cost_basis.first_shortfall_group"
           tag="span"
@@ -166,13 +148,27 @@ function openTarget(): void {
           </template>
         </i18n-t>
         <RuiChip
-          v-if="outsideReport && (stop || !group.balanceMismatch)"
+          v-if="outsideReport"
           size="sm"
           variant="tonal"
           data-testid="data-issue-cost-basis-outside-report"
         >
           {{ t('data_issues.cost_basis.outside_report') }}
         </RuiChip>
+        <i18n-t
+          v-if="!stop && group.balanceMismatch"
+          keypath="data_issues.cost_basis.balance_mismatch_group"
+          tag="span"
+          scope="global"
+        >
+          <template #date>
+            <DateDisplay
+              :timestamp="group.balanceMismatch.observedAt"
+              milliseconds
+              no-time
+            />
+          </template>
+        </i18n-t>
       </div>
     </div>
 

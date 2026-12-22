@@ -30,12 +30,10 @@ export function effectiveBalanceStop(context: ContextEvidence): CostBasisBalance
 export function costBasisLeadKind(context: ContextEvidence, currentIssueId?: number): CostBasisLeadKind {
   if (effectiveBalanceStop(context))
     return 'balance_stop';
-  if (currentIssueId !== undefined && context.firstShortfall.issueId !== currentIssueId)
+  if (context.firstShortfall.issueId !== currentIssueId)
     return 'first_shortfall';
   if (context.balanceMismatch)
     return 'balance_mismatch';
-  if (currentIssueId === undefined)
-    return 'first_shortfall';
   return 'self';
 }
 

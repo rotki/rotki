@@ -1,6 +1,7 @@
 import type { MissingCostBasisGroup, MissingCostBasisSummary } from '@/modules/history/data-issues/schemas';
 import { createTestingPinia } from '@pinia/testing';
 import { bigNumberify } from '@rotki/common';
+import { I18nTStub } from '@test/stubs/I18nT';
 import { mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import DataIssueCostBasisGroups from '@/modules/history/data-issues/components/DataIssueCostBasisGroups.vue';
@@ -33,6 +34,7 @@ function mountGroups(summary: MissingCostBasisSummary, props: Record<string, unk
         CounterpartyDisplay: { props: ['counterparty'], template: '<span>{{ counterparty }}</span>' },
         DateDisplay: { props: ['timestamp'], template: '<span>{{ timestamp }}</span>' },
         HistoryEventAccount: { props: ['locationLabel'], template: '<span>{{ locationLabel }}</span>' },
+        I18nT: I18nTStub,
         LocationDisplay: { props: ['identifier'], template: '<span>{{ identifier }}</span>' },
         ValueDisplay: { props: ['value'], template: '<span>{{ value }}</span>' },
       },
@@ -76,6 +78,23 @@ describe('dataIssueCostBasisGroups', () => {
     expect(wrapper.find('[data-testid="data-issue-cost-basis-outside-report"]').exists()).toBe(true);
     await wrapper.get('[data-testid="data-issue-cost-basis-group-action"]').trigger('click');
     expect(wrapper.emitted('open-issue')).toEqual([[99]]);
+  });
+
+  it('should show an earlier shortfall and its report warning before the mismatch evidence', async () => {
+    const group = makeGroup(1, {
+      balanceMismatch: { issueId: 55, observedAt: 1_780_000_000_000 },
+    });
+    const wrapper = mountGroups(
+      { groups: [group], groupsCount: 1 },
+      { reportFromTimestamp: 1_767_225_600 },
+    );
+
+    const row = wrapper.get('[data-testid="data-issue-cost-basis-group"]');
+    expect(row.text()).toContain(String(group.firstShortfall.timestamp));
+    expect(row.get('[data-testid="data-issue-cost-basis-outside-report"]').text()).toBe('data_issues.cost_basis.outside_report');
+    expect(row.text()).toContain('1780000000000');
+    await row.get('[data-testid="data-issue-cost-basis-group-action"]').trigger('click');
+    expect(wrapper.emitted('open-issue')).toEqual([[group.firstShortfall.issueId]]);
   });
 
   it('should fall back to open-event when the balance stop issue was dismissed', async () => {
