@@ -1245,6 +1245,7 @@ class CacheType(Enum):
     MANUAL_PRICE_CHANGES = auto()
     # the greatest id of the MANUAL_PRICE_CHANGES entries removed for being too old
     MANUAL_PRICE_CHANGES_PRUNED_THROUGH = auto()
+    NFT_FLOOR_PRICE = auto()  # floor price of an NFT collection by contract. See nft_floor_prices
 
     def serialize(self) -> str:
         # Using custom serialize method instead of SerializableEnumMixin since mixin replaces
@@ -1314,6 +1315,7 @@ UniqueCacheType = Literal[
     CacheType.MERKL_REWARD_PROTOCOLS,
     CacheType.SUPERFLUID_TOKEN_LIST_VERSION,
     CacheType.MANUAL_PRICE_CHANGES_PRUNED_THROUGH,
+    CacheType.NFT_FLOOR_PRICE,
 ]
 
 UNIQUE_CACHE_KEYS: tuple[UniqueCacheType, ...] = typing.get_args(UniqueCacheType)

@@ -43,6 +43,7 @@ def fixture_task_manager(
         task_supervisor,
         api_tasks,
         cryptocompare,
+        coingecko,
         exchange_manager,
         messages_aggregator,
         use_function_scope_msg_aggregator,
@@ -57,6 +58,7 @@ def fixture_task_manager(
         api_tasks=api_tasks,
         database=database,
         cryptocompare=cryptocompare,
+        coingecko=coingecko,
         premium_sync_manager=MockPremiumSyncManager(),  # type: ignore
         chains_aggregator=blockchain,
         exchange_manager=exchange_manager,

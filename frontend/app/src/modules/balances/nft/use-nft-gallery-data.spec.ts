@@ -40,6 +40,7 @@ function nft(tokenIdentifier: string, blockedDomain: string | null = null): Nft 
     collection: { bannerImage: null, description: null, largeImage: null, name: 'Collection' },
     externalLink: undefined,
     imageUrl: null,
+    isFloorPrice: false,
     name: tokenIdentifier,
     permalink: null,
     price: bigNumberify(1),

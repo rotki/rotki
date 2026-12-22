@@ -133,6 +133,7 @@ def test_nft_query(rotkehlchen_api_server: APIServer, start_with_valid_premium: 
         'external_link': None,
         'permalink': 'https://etherscan.io/nft/0xc3f733ca98E0daD0386979Eb96fb1722A1A05E69/129',
         'price_asset': 'ETH',
+        'is_floor_price': False,
         'collection': {
             'name': 'MoonCats',
             'banner_image': None,
@@ -681,6 +682,7 @@ def test_nft_no_price(rotkehlchen_api_server: APIServer) -> None:
                 'price_in_asset': '0',
                 'price_asset': 'ETH',
                 'manually_input': False,
+                'is_floor_price': False,
                 'is_lp': False,
                 'image_url': 'https://resources.smarttokenlabs.com/devcon6/ETH.webp',
                 'price': '0',

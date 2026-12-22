@@ -43,7 +43,7 @@ const RuiMenu = defineComponent({
   </div>`,
 });
 
-function createWrapper(blockedDomain: string | null = null): VueWrapper {
+function createWrapper(blockedDomain: string | null = null, isFloorPrice: boolean = false): VueWrapper {
   return mount(NftGalleryItem, {
     global: {
       stubs: {
@@ -63,6 +63,7 @@ function createWrapper(blockedDomain: string | null = null): VueWrapper {
         collection: null,
         externalLink: undefined,
         imageUrl: 'https://cdn.example.com/nft/1.png',
+        isFloorPrice,
         name: 'Punk',
         permalink: null,
         price: bigNumberify(1500),
@@ -110,6 +111,11 @@ describe('modules/balances/nft/NftGalleryItem', () => {
     await wrapper.find('[data-testid=nft-allow-domain]').trigger('click');
     await wrapper.find('[data-testid=inline-confirm-accept]').trigger('click');
     expect(write).toHaveBeenLastCalledWith('nftMediaWhitelist', ['apes.example', 'example.com']);
+  });
+
+  it('should say when the price is the floor price of the collection', () => {
+    expect(createWrapper().text()).not.toContain('nft_balance_table.floor_price');
+    expect(createWrapper(null, true).text()).toContain('nft_balance_table.floor_price');
   });
 
   it('should leave the whitelist alone when the question is cancelled', async () => {

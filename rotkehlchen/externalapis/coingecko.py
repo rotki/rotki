@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, overload
 
 import requests
 
+from rotkehlchen.constants import ZERO
+from rotkehlchen.constants.assets import A_ETH, A_USD
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.resolver import evm_address_to_identifier, strethaddress_to_identifier
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, YEAR_IN_SECONDS
@@ -13,12 +15,21 @@ from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, cause_for_status
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
+from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.interface import ExternalServiceWithApiKeyOptionalDB
 from rotkehlchen.fval import FVal
 from rotkehlchen.interfaces import HistoricalPriceOracleWithCoinListInterface
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.serialization.deserialize import deserialize_fval
-from rotkehlchen.types import ApiKey, ChainID, ExternalService, Price, Timestamp, TokenKind
+from rotkehlchen.types import (
+    ApiKey,
+    ChainID,
+    ChecksumEvmAddress,
+    ExternalService,
+    Price,
+    Timestamp,
+    TokenKind,
+)
 from rotkehlchen.utils.misc import set_user_agent, timestamp_to_date, ts_now
 from rotkehlchen.utils.mixins.penalizable_oracle import (
     ORACLE_PROBE_TIMEOUT,
@@ -44,6 +55,11 @@ COINGECKO_MIN_RATE_LIMIT_RPS: Final = 0.05
 # CoinGecko Demo (free API key) tier: 30 calls/minute = 0.5 rps.
 COINGECKO_RATE_LIMIT_RPS: Final = 0.45
 COINGECKO_RATE_LIMIT_BURST: Final = 5
+
+
+class NftFloorPrice(NamedTuple):
+    price: FVal
+    asset: Asset
 
 
 class CoingeckoAssetData(NamedTuple):
@@ -641,7 +657,7 @@ class Coingecko(
     @overload
     def _query(
             self,
-            module: Literal['coins', 'simple/price'],
+            module: Literal['coins', 'simple/price', 'nfts'],
             subpath: str | None = None,
             options: dict[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -698,7 +714,11 @@ class Coingecko(
                 f'Coingecko API request {response.url} failed with HTTP status '
                 f'code: {response.status_code}'
             )
-            raise RemoteError(msg, cause=cause_for_status(response.status_code))
+            raise RemoteError(
+                msg,
+                error_code=response.status_code,
+                cause=cause_for_status(response.status_code),
+            )
 
         self._rate_limiter.note_success()
 
@@ -709,6 +729,39 @@ class Coingecko(
             raise RemoteError(msg, cause=FailureCause.BAD_DATA) from e
 
         return decoded_json
+
+    def nft_floor_price(self, contract_address: ChecksumEvmAddress) -> NftFloorPrice | None:
+        """The floor price of the Ethereum NFT collection of the given contract, in its own
+        currency if that is ETH, else in USD. None if CoinGecko does not list the collection or
+        knows no floor price for it.
+
+        May raise:
+        - RemoteError if there is a problem querying coingecko
+        """
+        try:
+            data = self._query(module='nfts', subpath=f'ethereum/contract/{contract_address}')
+        except RemoteError as e:
+            if e.error_code == HTTPStatus.NOT_FOUND:
+                return None
+            raise
+
+        if not isinstance(data, dict) or not isinstance(floor := data.get('floor_price'), dict):
+            return None
+
+        try:
+            if data.get('native_currency') == 'ethereum' and floor.get('native_currency') is not None:  # noqa: E501
+                price, asset = deserialize_fval(floor['native_currency']), A_ETH
+            elif floor.get('usd') is not None:
+                price, asset = deserialize_fval(floor['usd']), A_USD
+            else:
+                return None
+        except DeserializationError as e:
+            raise RemoteError(
+                f'Invalid floor price of NFT collection {contract_address} from coingecko: {e}',
+                cause=FailureCause.BAD_DATA,
+            ) from e
+
+        return NftFloorPrice(price=price, asset=asset) if price > ZERO else None
 
     def asset_data(self, asset_coingecko_id: str) -> CoingeckoAssetData:
         """

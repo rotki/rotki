@@ -48,6 +48,7 @@ class DBCacheStatic(Enum):
     LAST_DB_UPGRADE: Final = 'last_db_upgrade'
     LAST_TOKEN_DETAILS_RETRY_TS: Final = 'last_token_details_retry_ts'
     LAST_NFT_METADATA_UPDATE_TS: Final = 'last_nft_metadata_update_ts'
+    LAST_NFT_FLOOR_PRICE_UPDATE_TS: Final = 'last_nft_floor_price_update_ts'
     DOCKER_DEVICE_INFO: Final = 'docker_device_info'
     MONERIUM_OAUTH_CREDENTIALS: Final = 'monerium_oauth_credentials'
     # Earliest timestamp from which balance caches are stale due to event modifications.

@@ -51,7 +51,7 @@ def delete_nft_token_manual_price(db: DBHandler, token_id: str) -> bool:
 
     with db.user_write() as write_cursor:
         write_cursor.execute(
-            'UPDATE nfts SET last_price=?, last_price_asset=?, manual_price=0 '
+            'UPDATE nfts SET last_price=?, last_price_asset=?, manual_price=0, price_source=NULL '
             f'WHERE manual_price=1 AND {condition[0]}',
             ('0', A_ETH.identifier, condition[1]),
         )

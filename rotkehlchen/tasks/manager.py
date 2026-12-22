@@ -29,6 +29,7 @@ from rotkehlchen.constants.timing import (
     DAY_IN_SECONDS,
     EVMLIKE_ACCOUNTS_DETECTION_REFRESH,
     HOUR_IN_SECONDS,
+    NFT_FLOOR_PRICE_UPDATE,
     NFT_METADATA_UPDATE,
     OWNED_ASSETS_UPDATE,
     SPAM_ASSETS_DETECTION_REFRESH,
@@ -61,6 +62,7 @@ from rotkehlchen.tasks.assets import (
     maybe_detect_new_tokens,
     retry_missing_token_details,
     update_aave_v3_underlying_assets,
+    update_nft_floor_prices_of_user,
     update_nft_metadata_of_user,
     update_owned_assets,
     update_spark_underlying_assets,
@@ -133,6 +135,7 @@ if TYPE_CHECKING:
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.db.updates import RotkiDataUpdater
     from rotkehlchen.exchanges.manager import ExchangeManager
+    from rotkehlchen.externalapis.coingecko import Coingecko
     from rotkehlchen.externalapis.cryptocompare import Cryptocompare
     from rotkehlchen.history.processing import HistoryProcessingCoordinator
     from rotkehlchen.premium.sync import PremiumSyncManager
@@ -205,6 +208,7 @@ class TaskManager:
             api_tasks: list[Task],
             database: DBHandler,
             cryptocompare: Cryptocompare,
+            coingecko: Coingecko,
             premium_sync_manager: PremiumSyncManager | None,
             chains_aggregator: ChainsAggregator,
             exchange_manager: ExchangeManager,
@@ -223,6 +227,7 @@ class TaskManager:
         self.api_tasks = api_tasks
         self.database = database
         self.cryptocompare = cryptocompare
+        self.coingecko = coingecko
         self.exchange_manager = exchange_manager
         self.bank_manager = bank_manager
         self.cryptocompare_queries: set[CCHistoQuery] = set()
@@ -290,6 +295,7 @@ class TaskManager:
             self._maybe_update_spark_underlying_assets,
             self._maybe_retry_missing_token_details,
             self._maybe_update_nft_metadata,
+            self._maybe_update_nft_floor_prices,
             self._maybe_create_calendar_reminder,
             self._maybe_trigger_calendar_reminder,
             self._maybe_delete_past_calendar_events,
@@ -1473,6 +1479,25 @@ class TaskManager:
             exception_is_error=True,
             method=update_nft_metadata_of_user,
             chains_aggregator=self.chains_aggregator,
+        )]
+
+    def _maybe_update_nft_floor_prices(self) -> list[Task] | None:
+        """Ask CoinGecko for the floor prices of the collections of the NFTs that the user holds.
+        Not while history is fetched, since that queries CoinGecko for prices too."""
+        if (
+            self.chains_aggregator.get_module('nfts') is None or
+            self.history_processing_coordinator.is_history_fetching() or
+            should_run_periodic_task(self.database, DBCacheStatic.LAST_NFT_FLOOR_PRICE_UPDATE_TS, NFT_FLOOR_PRICE_UPDATE, cached_timestamps=self._scheduler_task_timestamps) is False  # noqa: E501
+        ):
+            return None
+
+        return [self.task_supervisor.spawn_and_track(
+            after_seconds=None,
+            task_name='Update NFT floor prices',
+            exception_is_error=True,
+            method=update_nft_floor_prices_of_user,
+            chains_aggregator=self.chains_aggregator,
+            coingecko=self.coingecko,
         )]
 
     def _maybe_create_calendar_reminder(self) -> list[Task] | None:

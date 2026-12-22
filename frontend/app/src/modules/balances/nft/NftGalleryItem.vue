@@ -5,6 +5,7 @@ import { get } from '@vueuse/shared';
 import { computed, type StyleValue } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { AssetAmountDisplay, FiatDisplay } from '@/modules/assets/amount-display/components';
+import NftFloorPriceLabel from '@/modules/balances/nft/NftFloorPriceLabel.vue';
 import { useNftDomainWhitelist } from '@/modules/balances/nft/use-nft-domain-whitelist';
 import { useNftImage } from '@/modules/balances/nft/use-nft-image';
 import { useNftMediaSource } from '@/modules/balances/nft/use-nft-media';
@@ -156,6 +157,7 @@ const mediaStyle = computed<StyleValue>(() => {
             no-scramble
             symbol="ticker"
           />
+          <NftFloorPriceLabel v-if="item.isFloorPrice" />
         </div>
         <IconLink
           v-if="item.permalink"

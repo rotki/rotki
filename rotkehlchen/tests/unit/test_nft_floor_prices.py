@@ -1,0 +1,247 @@
+"""Tests for the floor prices of NFT collections: what CoinGecko is asked, when, and how they end
+up as the prices of the NFTs"""
+import json
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock, patch
+
+import pytest
+
+from rotkehlchen.assets.asset import Asset, EvmToken
+from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.chain.evm.nft_floor_prices import (
+    FloorStatus,
+    get_floor_prices,
+    update_floor_prices,
+)
+from rotkehlchen.chain.evm.types import string_to_evm_address
+from rotkehlchen.constants import ONE, ZERO
+from rotkehlchen.constants.assets import A_ETH, A_USD
+from rotkehlchen.constants.resolver import tokenid_to_collectible_id
+from rotkehlchen.constants.timing import DAY_IN_SECONDS, HOUR_IN_SECONDS, WEEK_IN_SECONDS
+from rotkehlchen.db.filtering import NFTFilterQuery
+from rotkehlchen.db.settings import ModifiableDBSettings
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.externalapis.coingecko import NftFloorPrice
+from rotkehlchen.fval import FVal
+from rotkehlchen.oracles.structures import CurrentPriceOracle
+from rotkehlchen.tests.utils.factories import make_evm_address
+from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
+from rotkehlchen.types import SPAM_PROTOCOL, ChainID, ChecksumEvmAddress, Price, TokenKind
+
+if TYPE_CHECKING:
+    from rotkehlchen.chain.aggregator import ChainsAggregator
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.externalapis.coingecko import Coingecko
+
+TEST_ACC1 = string_to_evm_address('0xc37b40ABdB939635068d3c5f13E7faF686F03B65')
+
+
+class FakeCoingecko:
+    """Answers the floor prices of `prices`. A value that is an exception is raised, and a
+    contract that is not in it is not listed."""
+
+    def __init__(self, prices: dict[ChecksumEvmAddress, Any]) -> None:
+        self.prices = prices
+        self.asked: list[ChecksumEvmAddress] = []
+
+    def nft_floor_price(self, contract_address: ChecksumEvmAddress) -> NftFloorPrice | None:
+        self.asked.append(contract_address)
+        if isinstance(price := self.prices.get(contract_address), Exception):
+            raise price
+        return price
+
+
+def _create_token(
+        database: DBHandler,
+        token_kind: Any = TokenKind.ERC721,
+        **kwargs: Any,
+) -> EvmToken:
+    return get_or_create_evm_token(
+        userdb=database,
+        evm_address=make_evm_address(),
+        chain_id=ChainID.ETHEREUM,
+        token_kind=token_kind,
+        collectible_id='1',
+        symbol='APE',
+        name='Apes',
+        decimals=0,
+        **kwargs,
+    )
+
+
+def _nft_id(token: EvmToken, owner: str | None = None) -> str:
+    parts = [f'_nft_{token.evm_address}', tokenid_to_collectible_id(token.identifier)]
+    return '_'.join(str(x) for x in [*parts, *([owner] if owner is not None else [])])
+
+
+def test_coingecko_floor_price(coingecko: Coingecko) -> None:
+    """Test that the floor price is in ETH if that is the currency of the collection, else in USD,
+    and that a collection that CoinGecko does not know or that has no floor has none"""
+    eth, usd, unknown, no_floor, zero, broken = (make_evm_address() for _ in range(6))
+    answers: dict[str, tuple[int, Any]] = {
+        eth: (200, {'native_currency': 'ethereum', 'floor_price': {'native_currency': 5.97, 'usd': 8745.06}}),  # noqa: E501
+        usd: (200, {'native_currency': 'apecoin', 'floor_price': {'native_currency': 1000, 'usd': 300}}),  # noqa: E501
+        unknown: (HTTPStatus.NOT_FOUND, {'error': 'nft collection not found'}),
+        no_floor: (200, {'native_currency': 'ethereum', 'floor_price': None}),
+        zero: (200, {'native_currency': 'ethereum', 'floor_price': {'native_currency': 0, 'usd': 0}}),  # noqa: E501
+        broken: (200, {'native_currency': 'ethereum', 'floor_price': {'native_currency': 'a lot'}}),  # noqa: E501
+    }
+
+    def get(url: str, **_: Any) -> Mock:
+        assert url.startswith('https://api.coingecko.com/api/v3/nfts/ethereum/contract/')
+        status, data = answers[url.rsplit('/', maxsplit=1)[1]]
+        return Mock(status_code=status, text=json.dumps(data), url=url)
+
+    with (
+        patch.object(coingecko, '_rate_limiter'),
+        patch.object(coingecko.session, 'get', side_effect=get),
+    ):
+        assert coingecko.nft_floor_price(eth) == NftFloorPrice(price=FVal('5.97'), asset=A_ETH)
+        assert coingecko.nft_floor_price(usd) == NftFloorPrice(price=FVal(300), asset=A_USD)
+        for contract in (unknown, no_floor, zero):
+            assert coingecko.nft_floor_price(contract) is None
+        with pytest.raises(RemoteError) as error:
+            coingecko.nft_floor_price(broken)
+        assert error.value.cause == FailureCause.BAD_DATA
+
+
+def test_when_floor_prices_are_asked(globaldb: Any, freezer: Any) -> None:  # pylint: disable=unused-argument
+    """Test that listed collections are asked again after a day, unlisted ones after a week and
+    failed ones after a wait that doubles, that a failure keeps the known price, that the limit
+    is kept, and that a rate limit ends the run"""
+    freezer.move_to('2026-01-01 00:00:00')
+    listed, unlisted, failing = (make_evm_address() for _ in range(3))
+    # of contracts asked about at the same time, the one first in order is asked first
+    rate_limited, waiting = sorted(make_evm_address() for _ in range(2))
+    floor = NftFloorPrice(price=FVal(2), asset=A_ETH)
+    coingecko = FakeCoingecko({listed: floor, failing: floor})
+    contracts = {listed, unlisted, failing}
+    assert update_floor_prices(coingecko, contracts, limit=2) == 2  # type: ignore[arg-type]
+    assert update_floor_prices(coingecko, contracts, limit=2) == 1  # type: ignore[arg-type]
+    assert sorted(coingecko.asked) == sorted(contracts)
+    saved = get_floor_prices(contracts)
+    assert {x: y.status for x, y in saved.items()} == {
+        listed: FloorStatus.LISTED, unlisted: FloorStatus.UNLISTED, failing: FloorStatus.LISTED,
+    }
+    assert (saved[listed].price, saved[listed].asset) == (FVal(2), A_ETH)
+
+    coingecko.prices[failing] = RemoteError('down', cause=FailureCause.NETWORK)
+    freezer.tick(DAY_IN_SECONDS)
+    coingecko.asked.clear()
+    update_floor_prices(coingecko, contracts, limit=10)  # type: ignore[arg-type]
+    assert sorted(coingecko.asked) == sorted({listed, failing})
+    saved = get_floor_prices(contracts)
+    assert (saved[failing].status, saved[failing].failures) == (FloorStatus.FAILED, 1)
+    assert (saved[failing].price, saved[failing].asset) == (FVal(2), A_ETH)
+
+    for wait, failures in ((HOUR_IN_SECONDS, 2), (2 * HOUR_IN_SECONDS, 3)):
+        freezer.tick(wait - 1)
+        coingecko.asked.clear()
+        update_floor_prices(coingecko, {failing}, limit=10)  # type: ignore[arg-type]
+        assert coingecko.asked == []
+        freezer.tick(1)
+        update_floor_prices(coingecko, {failing}, limit=10)  # type: ignore[arg-type]
+        assert coingecko.asked == [failing]
+        assert get_floor_prices({failing})[failing].failures == failures
+
+    freezer.tick(WEEK_IN_SECONDS)
+    coingecko.asked.clear()
+    update_floor_prices(coingecko, {unlisted}, limit=10)  # type: ignore[arg-type]
+    assert coingecko.asked == [unlisted]
+
+    coingecko.prices[rate_limited] = RemoteError('slow down', cause=FailureCause.RATE_LIMITED)
+    coingecko.asked.clear()
+    update_floor_prices(coingecko, {rate_limited, waiting}, limit=10)  # type: ignore[arg-type]
+    assert coingecko.asked == [rate_limited]
+    assert waiting not in get_floor_prices({waiting})
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_floor_prices_of_held_nfts(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+        freezer: Any,
+) -> None:
+    """Test that only the held ERC721 NFTs that have no other price get the floor price of their
+    collection, that CoinGecko is not asked for the others, that OpenSea replaces a floor price
+    and nothing replaces a manual one, and that the floor price goes when the collection does"""
+    freezer.move_to('2026-01-01 00:00:00')
+    database = blockchain.database
+    ape, unlisted, of_opensea, manual = (_create_token(database) for _ in range(4))
+    shared = _create_token(database, TokenKind.ERC1155)
+    spam, ignored, excluded = _create_token(database, protocol=SPAM_PROTOCOL), _create_token(database), _create_token(database)  # noqa: E501
+    tokens = (ape, unlisted, of_opensea, manual, shared, spam, ignored, excluded)
+    held = {_nft_id(x, TEST_ACC1 if x == shared else None): TEST_ACC1 for x in tokens}
+    hold_nfts_on_chain(database, held)
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    nfts._save_held_nfts()
+    with database.user_write() as write_cursor:
+        database.add_to_ignored_assets(write_cursor, ignored)
+        database.add_asset_identifiers(write_cursor, [_nft_id(excluded)])
+        database.add_valuation_excluded_assets(write_cursor, [_nft_id(excluded)])
+        write_cursor.execute(
+            "UPDATE nfts SET last_price='3', price_source='O' WHERE identifier=?",
+            (_nft_id(of_opensea),),
+        )
+    nfts.add_nft_with_price(from_asset=Asset(_nft_id(manual)), to_asset=A_ETH, price=Price(ONE))
+
+    coingecko = FakeCoingecko({
+        x.evm_address: NftFloorPrice(price=FVal('5.97'), asset=A_ETH)
+        for x in tokens if x != unlisted
+    })
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert set(coingecko.asked) == {ape.evm_address, unlisted.evm_address}
+
+    def prices() -> dict[str, tuple[FVal, bool]]:
+        return {
+            x['id']: (x['price_in_asset'], x['is_floor_price'])
+            for x in nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+        }
+
+    assert prices() == {  # the balances leave out the excluded ones
+        _nft_id(ape): (FVal('5.97'), True),
+        _nft_id(unlisted): (ZERO, False),
+        _nft_id(of_opensea): (FVal(3), False),
+        _nft_id(manual): (ONE, False),
+        _nft_id(shared, TEST_ACC1): (ZERO, False),
+        _nft_id(ignored): (ZERO, False),
+    }
+    gallery = nfts.get_all_info([TEST_ACC1], ignore_cache=True)
+    assert {x.token_identifier for x in gallery.addresses[TEST_ACC1] if x.is_floor_price} == {_nft_id(ape)}  # noqa: E501
+
+    # OpenSea without a price keeps the floor price, and with one replaces it
+    for opensea_price, expected in ((ZERO, (FVal('5.97'), True)), (FVal(4), (FVal(4), False))):
+        of_ape = Mock(token_identifier=_nft_id(ape), collection=None, price_in_asset=opensea_price, price_asset=A_ETH, image_url=None)  # noqa: E501
+        of_ape.name = 'Ape'
+        with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC1: [of_ape]}, 1)):
+            nfts.query_balances([TEST_ACC1])
+        assert prices()[_nft_id(ape)] == expected
+
+    # a floor price goes when the collection is no longer listed
+    with database.user_write() as write_cursor:
+        write_cursor.execute(
+            "UPDATE nfts SET last_price='0', price_source=NULL WHERE identifier=?",
+            (_nft_id(ape),),
+        )
+    freezer.tick(DAY_IN_SECONDS)
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert prices()[_nft_id(ape)] == (FVal('5.97'), True)
+    del coingecko.prices[ape.evm_address]
+    freezer.tick(DAY_IN_SECONDS)
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert prices()[_nft_id(ape)] == (ZERO, False)
+
+    # without CoinGecko as an oracle it is not asked
+    coingecko.asked.clear()
+    freezer.tick(WEEK_IN_SECONDS)
+    with database.user_write() as write_cursor:
+        database.set_settings(write_cursor, ModifiableDBSettings(
+            current_price_oracles=[CurrentPriceOracle.DEFILLAMA],
+        ))
+    nfts.update_floor_prices(coingecko)  # type: ignore[arg-type]
+    assert coingecko.asked == []

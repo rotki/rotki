@@ -24,6 +24,7 @@ class GalleryNft(NamedTuple):
     price_in_asset: FVal
     price_asset: Asset
     price: FVal  # of a single unit, in the main currency
+    is_floor_price: bool  # the floor price of its collection, from CoinGecko
     blocked_domain: str | None  # has the metadata, but the user doesn't allow to contact it
 
     def serialize(self) -> dict[str, Any]:
@@ -37,6 +38,7 @@ class GalleryNft(NamedTuple):
             'price_asset': self.price_asset.identifier,
             'price_in_asset': str(self.price_in_asset),
             'price': str(self.price),
+            'is_floor_price': self.is_floor_price,
             'collection': {
                 'name': self.collection_name,
                 'banner_image': None,

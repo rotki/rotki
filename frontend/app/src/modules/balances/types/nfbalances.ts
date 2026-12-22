@@ -12,6 +12,8 @@ export const NonFungibleBalance = z.object({
   collectionName: z.string().nullable(),
   id: z.string().min(1),
   imageUrl: z.string().nullable(),
+  /** The price is the floor price of the NFT's collection, from CoinGecko. */
+  isFloorPrice: z.boolean(),
   isLp: z.boolean().nullish(),
   name: z.string().nullable(),
 });

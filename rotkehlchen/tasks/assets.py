@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
+    from rotkehlchen.externalapis.coingecko import Coingecko
     from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash
 
 
@@ -612,6 +613,23 @@ def update_nft_metadata_of_user(chains_aggregator: ChainsAggregator) -> None:
 
     if (nft_module := chains_aggregator.get_module('nfts')) is not None:
         nft_module.update_metadata()
+
+
+def update_nft_floor_prices_of_user(
+        chains_aggregator: ChainsAggregator,
+        coingecko: Coingecko,
+) -> None:
+    """Update some of the floor prices of the collections of the NFTs that the user holds.
+    See Nfts.update_floor_prices"""
+    with chains_aggregator.database.conn.write_ctx() as write_cursor:
+        chains_aggregator.database.set_static_cache(  # remember last task ran
+            write_cursor=write_cursor,
+            name=DBCacheStatic.LAST_NFT_FLOOR_PRICE_UPDATE_TS,
+            value=ts_now(),
+        )
+
+    if (nft_module := chains_aggregator.get_module('nfts')) is not None:
+        nft_module.update_floor_prices(coingecko)
 
 
 def _update_lending_protocol_underlying_assets(
