@@ -78,7 +78,7 @@ async function waitForSlot(record: SessionRecord, deadline: number): Promise<num
 }
 
 async function waitForServices(record: SessionRecord, urls: LiveCheckUrls, deadline: number): Promise<void> {
-  const checks = [`${urls.core}/api/1/ping`, `${urls.starling}/api/1/ping`, urls.app];
+  const checks = [`${urls.core}/api/1/ping`, `${urls.starling}/api/1/ping`, `${urls.colibri}/health`, urls.app];
   if (urls.cdp)
     checks.push(`${urls.cdp}/json/version`);
   let pending = checks;
@@ -120,7 +120,7 @@ async function pickDebuggerPort(requested: number | undefined): Promise<number> 
 function isolatedUserDataDir(session: string, wanted: boolean): string | undefined {
   if (!wanted || os.platform() !== 'linux')
     return undefined;
-  const dir = path.join(os.tmpdir(), 'rotki-live-check', session, 'config');
+  const dir = path.join(os.tmpdir(), 'rotki-live-check', session);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }

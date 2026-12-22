@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isSessionName, ownershipProblem } from '../../app/shared/live-check';
 import { cleanInstance } from '../dev-instance/lifecycle';
@@ -34,11 +35,17 @@ export interface StopResult {
   forced: boolean;
 }
 
-async function heldPorts(slot: number | undefined): Promise<number[]> {
-  if (slot === undefined)
-    return [];
+/** The instance slot's ports, plus Electron's CDP port, which sits outside the slot. */
+function sessionPorts(record: SessionRecord, slot: number | undefined): number[] {
+  return [
+    ...(slot === undefined ? [] : Object.values(portsForSlot(slot))),
+    ...(record.debuggerPort === undefined ? [] : [record.debuggerPort]),
+  ];
+}
+
+async function heldPorts(ports: number[]): Promise<number[]> {
   const held: number[] = [];
-  for (const port of Object.values(portsForSlot(slot))) {
+  for (const port of ports) {
     if (!(await isPortFree(port)))
       held.push(port);
   }
@@ -70,15 +77,15 @@ function ownListeners(ports: number[], markers: string[]): number[] {
   return [...pids];
 }
 
-async function stopProcesses(record: SessionRecord, slot: number | undefined, markers: string[]): Promise<boolean> {
-  const stopped = async (): Promise<boolean> => !isAlive(record.pid) && (await heldPorts(slot)).length === 0;
+async function stopProcesses(record: SessionRecord, ports: number[], markers: string[]): Promise<boolean> {
+  const stopped = async (): Promise<boolean> => !isAlive(record.pid) && (await heldPorts(ports)).length === 0;
   if (isAlive(record.pid))
     signalTree(record.pid, 'SIGINT');
   if (await waitUntil(stopped, GRACEFUL_MS))
     return false;
 
   // Electron, starling and vite can run in sessions of their own, out of the launcher's reach.
-  const listeners = ownListeners(await heldPorts(slot), markers);
+  const listeners = ownListeners(await heldPorts(ports), markers);
   for (const pid of listeners)
     signalTree(pid, 'SIGINT');
   if (await waitUntil(stopped, LISTENER_MS))
@@ -90,7 +97,7 @@ async function stopProcesses(record: SessionRecord, slot: number | undefined, ma
   }
   if (await waitUntil(stopped, KILL_MS))
     return true;
-  const held = await heldPorts(slot);
+  const held = await heldPorts(ports);
   throw new Error(
     `ports ${held.join(', ')} are still held after SIGKILL; left the session files in place. `
     + 'Find their owners (see the platform table in the live-check skill) before removing anything.',
@@ -108,6 +115,16 @@ function ownedSession(session: string, checkout: string): SessionRecord {
   if (problem)
     throw new Error(`refusing to stop "${session}": ${problem}`);
   return record;
+}
+
+/** Removes the shared parent of the throwaway userData dirs once the last session is gone. */
+function removeIfEmpty(dir: string): void {
+  try {
+    fs.rmdirSync(dir);
+  }
+  catch {
+    // Another session still has its dir there, or it is already gone.
+  }
 }
 
 function plannedRemovals(record: SessionRecord, instanceDir: string, keepInstance: boolean): string[] {
@@ -131,6 +148,7 @@ async function removeCreated(record: SessionRecord, instanceDir: string, keepIns
   if (record.isolatedUserData && fs.existsSync(record.isolatedUserData)) {
     fs.rmSync(record.isolatedUserData, { recursive: true, force: true });
     removed.push(record.isolatedUserData);
+    removeIfEmpty(path.dirname(record.isolatedUserData));
   }
   return [...removed, ...removeSessionFiles(record.session)];
 }
@@ -144,11 +162,11 @@ export async function stopSession(session: string, checkout: string, opts: StopO
   const instanceDir = resolveInstanceDir(session);
   const keepInstance = opts.keepInstance === true;
   const slot = record.slot ?? readMetadata(instanceDir)?.portSlot;
-  const ports = await heldPorts(slot);
-  const result = { session, launcherPid: record.pid, ports };
+  const owned = sessionPorts(record, slot);
+  const result = { session, launcherPid: record.pid, ports: await heldPorts(owned) };
   if (opts.dryRun)
     return { ...result, dryRun: true, removed: plannedRemovals(record, instanceDir, keepInstance), forced: false };
 
-  const forced = await stopProcesses(record, slot, [checkout, instanceDir]);
+  const forced = await stopProcesses(record, owned, [checkout, instanceDir]);
   return { ...result, dryRun: false, removed: await removeCreated(record, instanceDir, keepInstance), forced };
 }
