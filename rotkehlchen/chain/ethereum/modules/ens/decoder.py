@@ -793,8 +793,9 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
         name its ERC721 is sent to the registrant afterwards, see _decode_name_transfer, and the
         owner in the log is the controller of the name in the registry.
 
-        A zero owner means the token is only burned: the name is registered again and a new token
-        is minted later in the transaction, or the parent owner removes the subname."""
+        Without that ERC721, a zero owner means the token is only burned: the name is registered
+        again and a new token is minted later in the transaction, or the parent owner removes the
+        subname. With it, the registrant unwrapped the name and left it without a controller."""
         node = context.tx_log.topics[1]
         wrapped_identifier = _wrapped_name_identifier(node)
         if (burn_event := next((
@@ -809,7 +810,19 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
 
         name = self._wrapped_name(node=node, context=context)
         name_str = name if name is not None else f'with namehash 0x{node.hex()}'
-        if (owner := bytes_to_address(context.tx_log.data[:32])) == ZERO_ADDRESS:
+        owner = bytes_to_address(context.tx_log.data[:32])
+        registrant = next((
+            bytes_to_address(log_entry.topics[2]) for log_entry in context.all_logs
+            if (
+                log_entry.log_index > context.tx_log.log_index and
+                log_entry.address == ENS_BASE_REGISTRAR_IMPLEMENTATION and
+                len(log_entry.topics) == 4 and
+                log_entry.topics[0] == ERC20_OR_ERC721_TRANSFER and
+                bytes_to_address(log_entry.topics[1]) == ENS_NAME_WRAPPER and
+                _eth_name_node(log_entry.topics[3]) == node
+            )
+        ), None)
+        if registrant is None and owner == ZERO_ADDRESS:
             if (
                 (wrapped_log := self._find_name_wrapped_log(node=node, context=context)) is not None and  # noqa: E501
                 wrapped_log.log_index > context.tx_log.log_index
@@ -821,23 +834,16 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
 
         burn_event.event_subtype = HistoryEventSubType.RETURN_WRAPPED
         burn_event.notes = f'Unwrap ENS name {name_str}'
-        if (registrant := next((
-            bytes_to_address(log_entry.topics[2]) for log_entry in context.all_logs
-            if (
-                log_entry.address == ENS_BASE_REGISTRAR_IMPLEMENTATION and
-                len(log_entry.topics) == 4 and
-                log_entry.topics[0] == ERC20_OR_ERC721_TRANSFER and
-                bytes_to_address(log_entry.topics[1]) == ENS_NAME_WRAPPER and
-                _eth_name_node(log_entry.topics[3]) == node
-            )
-        ), None)) is None:  # not a .eth name, so the owner in the registry owns it
+        if registrant is None:  # not a .eth name, so the owner in the registry owns it
             if owner != burn_event.location_label:
                 burn_event.notes += f' with new owner {owner}'
             return DEFAULT_EVM_DECODING_OUTPUT
 
         if registrant != burn_event.location_label:
             burn_event.notes += f' to {registrant}'
-        if owner != registrant:
+        if owner == ZERO_ADDRESS:
+            burn_event.notes += ' with no controller'
+        elif owner != registrant:
             burn_event.notes += f' with {owner} as controller'
         return DEFAULT_EVM_DECODING_OUTPUT
 

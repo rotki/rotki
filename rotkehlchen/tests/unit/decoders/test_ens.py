@@ -2471,3 +2471,48 @@ def test_batch_transfer_of_wrapped_names(
         (HistoryEventType.SPEND, _wrapped_name_identifier(ALICE_NODE), f'Send wrapped ENS name alice.eth from {user} to {OTHER_ADDRESS}'),  # noqa: E501
         (HistoryEventType.SPEND, _wrapped_name_identifier(bob_node), f'Send wrapped ENS name bob.eth from {user} to {OTHER_ADDRESS}'),  # noqa: E501
     ]
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+def test_unwrap_eth_name_without_controller(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        globaldb: GlobalDBHandler,
+) -> None:
+    """unwrapETH2LD(labelhash, holder, address(0)) logs a zero owner like a burn, but the holder
+    still gets the ERC721 back, so it is an unwrap"""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    user = ethereum_accounts[0]
+    with globaldb.conn.write_ctx() as write_cursor:
+        globaldb_set_unique_cache_value(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.ENS_NAMEHASH, '0x' + ALICE_NODE.hex()),
+            value='alice.eth',
+        )
+        globaldb_set_unique_cache_value(
+            write_cursor=write_cursor,
+            key_parts=(CacheType.ENS_LABELHASH, '0x' + ALICE_LABELHASH.hex()),
+            value='alice',
+        )
+    tx = _make_renewal_tx(user_address=user, to_address=ENS_NAME_WRAPPER, value=0, timestamp=Timestamp(1700000000))  # noqa: E501
+    unwrapped_log = _name_wrapper_log(log_index=2, topic=NAME_UNWRAPPED, node=ALICE_NODE, data=abi_encode(['address'], [ZERO_ADDRESS]))  # noqa: E501
+    erc721_log = EvmTxReceiptLog(
+        log_index=3,
+        address=ENS_BASE_REGISTRAR_IMPLEMENTATION,
+        topics=[ERC20_OR_ERC721_TRANSFER, _address_topic(ENS_NAME_WRAPPER), _address_topic(user), ALICE_LABELHASH],  # noqa: E501
+        data=b'',
+    )
+    burn = _event(tx, 1, HistoryEventType.SPEND, _wrapped_name_identifier(ALICE_NODE), user, ZERO_ADDRESS)  # noqa: E501
+    decoded_events = [burn]
+    all_logs = [unwrapped_log, erc721_log]
+    _decode_with(decoder._decode_name_wrapper_event, tx, unwrapped_log, all_logs, decoded_events)
+    output = _decode_with(decoder._decode_name_transfer, tx, erc721_log, all_logs, decoded_events)
+
+    assert (burn.event_subtype, burn.notes) == (
+        HistoryEventSubType.RETURN_WRAPPED, 'Unwrap ENS name alice.eth with no controller',
+    )
+    assert [(event.event_type, event.event_subtype, event.notes) for event in output.events] == [(
+        HistoryEventType.WITHDRAWAL,
+        HistoryEventSubType.REDEEM_WRAPPED,
+        'Receive ENS name alice.eth from unwrapping',
+    )]
