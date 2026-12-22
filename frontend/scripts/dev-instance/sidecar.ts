@@ -14,6 +14,7 @@ const logger = createDevLogger('dev-instance:sidecar');
 const InstanceMetaSchema = z.object({
   version: z.number(),
   name: z.string(),
+  seeded: z.boolean().optional(),
   portSlot: z.number(),
   branch: z.string().optional(),
   worktreePath: z.string().optional(),
@@ -29,6 +30,7 @@ export interface InstanceMeta {
   name: string;
   branch?: string;
   worktreePath?: string;
+  seeded?: boolean;
   portSlot: number;
   acceptedManagedEnv?: boolean;
   createdAt: string;
@@ -44,6 +46,7 @@ function applyMetaDefaults(parsed: ParsedSidecar): InstanceMeta {
   return {
     version: SIDECAR_VERSION,
     name: parsed.name,
+    seeded: parsed.seeded,
     portSlot: parsed.portSlot,
     branch: parsed.branch,
     worktreePath: parsed.worktreePath,

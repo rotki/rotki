@@ -63,21 +63,21 @@ async function waitUntil(condition: () => Promise<boolean>, timeoutMs: number): 
 }
 
 /**
- * The pids holding `ports` whose command line names this checkout or the session's instance dir
+ * The pids holding `ports` whose command line names the session's instance dir
  * (core, colibri and starling get it as their data directory). Anything else is left alone.
  */
-function ownListeners(ports: number[], markers: string[]): number[] {
+function ownListeners(ports: number[], instanceDir: string): number[] {
   const pids = new Set<number>();
   for (const port of ports) {
     const pid = pidForPort(port);
     const args = pid === undefined ? undefined : processArgs(pid);
-    if (pid !== undefined && args && markers.some(marker => args.includes(marker)))
+    if (pid !== undefined && args?.includes(instanceDir))
       pids.add(pid);
   }
   return [...pids];
 }
 
-async function stopProcesses(record: SessionRecord, ports: number[], markers: string[]): Promise<boolean> {
+async function stopProcesses(record: SessionRecord, ports: number[], instanceDir: string): Promise<boolean> {
   const stopped = async (): Promise<boolean> => !isAlive(record.pid) && (await heldPorts(ports)).length === 0;
   if (isAlive(record.pid))
     signalTree(record.pid, 'SIGINT');
@@ -85,7 +85,7 @@ async function stopProcesses(record: SessionRecord, ports: number[], markers: st
     return false;
 
   // Electron, starling and vite can run in sessions of their own, out of the launcher's reach.
-  const listeners = ownListeners(await heldPorts(ports), markers);
+  const listeners = ownListeners(await heldPorts(ports), instanceDir);
   for (const pid of listeners)
     signalTree(pid, 'SIGINT');
   if (await waitUntil(stopped, LISTENER_MS))
@@ -158,7 +158,12 @@ async function removeCreated(record: SessionRecord, instanceDir: string, keepIns
  * its port slot, the session's env block and its record. The launcher log is kept as evidence.
  */
 export async function stopSession(session: string, checkout: string, opts: StopOptions = {}): Promise<StopResult> {
-  const record = ownedSession(session, checkout);
+  return stopRecordedSession(ownedSession(session, checkout), opts);
+}
+
+/** Also used when the launcher started but its first record could not be persisted. */
+export async function stopRecordedSession(record: SessionRecord, opts: StopOptions = {}): Promise<StopResult> {
+  const { session } = record;
   const instanceDir = resolveInstanceDir(session);
   const keepInstance = opts.keepInstance === true;
   const slot = record.slot ?? readMetadata(instanceDir)?.portSlot;
@@ -167,6 +172,6 @@ export async function stopSession(session: string, checkout: string, opts: StopO
   if (opts.dryRun)
     return { ...result, dryRun: true, removed: plannedRemovals(record, instanceDir, keepInstance), forced: false };
 
-  const forced = await stopProcesses(record, owned, [checkout, instanceDir]);
+  const forced = await stopProcesses(record, owned, instanceDir);
   return { ...result, dryRun: false, removed: await removeCreated(record, instanceDir, keepInstance), forced };
 }

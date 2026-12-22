@@ -14,10 +14,10 @@ import {
 } from '../../app/shared/live-check';
 import { errorMessage } from '../dev-instance/format';
 import { resolveInstanceDir } from '../dev-instance/paths';
-import { portsForSlot } from '../dev-instance/port-registry';
+import { MAX_PORT, portsForSlot } from '../dev-instance/port-registry';
 import { readMetadata } from '../dev-instance/sidecar';
-import { findFreePort, isAlive, spawnLauncher } from './processes';
-import { stopSession } from './stop';
+import { findFreePort, isAlive, isPortFree, spawnLauncher } from './processes';
+import { stopRecordedSession, stopSession } from './stop';
 import { managedEnvFile, sessionFile, type SessionRecord, writeSession } from './store';
 
 /** Electron's CDP port is picked here: below the instance block at 13000 and away from 9229. */
@@ -105,8 +105,13 @@ function freshSessionName(): string {
 }
 
 async function pickDebuggerPort(requested: number | undefined): Promise<number> {
-  if (requested !== undefined)
+  if (requested !== undefined) {
+    if (!Number.isInteger(requested) || requested < 1 || requested > MAX_PORT)
+      throw new Error(`--debugger-port must be between 1 and ${MAX_PORT}`);
+    if (!(await isPortFree(requested)))
+      throw new Error(`debugger port ${requested} is already in use`);
     return requested;
+  }
   const port = await findFreePort(...DEBUGGER_PORT_RANGE);
   if (port === undefined)
     throw new Error(`no free debugger port in ${DEBUGGER_PORT_RANGE.join('-')}; pass --debugger-port`);
@@ -178,19 +183,22 @@ export async function startSession(frontendDir: string, checkout: string, opts: 
     debuggerPort,
     isolatedUserData: userData,
   };
-  writeSession(record);
 
+  let recorded = false;
   const deadline = Date.now() + opts.timeoutMinutes * 60_000;
   try {
+    writeSession(record);
+    recorded = true;
     const slot = await waitForSlot(record, deadline);
     writeSession({ ...record, slot });
     const urls = serviceUrls(portsForSlot(slot), debuggerPort);
     await waitForServices(record, urls, deadline);
+    const dir = resolveInstanceDir(session);
     return {
       session,
       mode: opts.mode,
       pid,
-      instance: { name: session, slot, dir: resolveInstanceDir(session), seeded: opts.seed },
+      instance: { name: session, slot, dir, seeded: readMetadata(dir)?.seeded === true },
       urls,
       logs: { launcher: launcherLog, services: path.join(frontendDir, 'logs') },
       userData: userData ?? (opts.mode === 'electron' ? 'shared with every dev instance' : 'not used in web mode'),
@@ -199,7 +207,10 @@ export async function startSession(frontendDir: string, checkout: string, opts: 
   }
   catch (error) {
     try {
-      await stopSession(session, checkout);
+      if (recorded)
+        await stopSession(session, checkout);
+      else
+        await stopRecordedSession(record);
     }
     catch (cleanupError) {
       throw new Error(`${errorMessage(error)}\ncleanup also failed: ${errorMessage(cleanupError)}`);
