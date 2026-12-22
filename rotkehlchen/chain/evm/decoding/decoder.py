@@ -1256,6 +1256,11 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             )
             return DEFAULT_EVM_DECODING_OUTPUT
 
+        # Checked before the token is created, since many ERC721 contracts log an Approval for
+        # each id they mint, which would create an asset per id sent to someone else.
+        if not self.base.any_tracked([owner_address, spender_address]):
+            return DEFAULT_EVM_DECODING_OUTPUT
+
         if token is None:
             try:
                 token = get_or_create_evm_token(
@@ -1269,9 +1274,6 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 )
             except (NotERC20Conformant, NotERC721Conformant):
                 return DEFAULT_EVM_DECODING_OUTPUT  # ignore non token transfers for now
-
-        if not self.base.any_tracked([owner_address, spender_address]):
-            return DEFAULT_EVM_DECODING_OUTPUT
 
         event = self.base.make_event_from_transaction(  # notes are generated, see EvmEvent.auto_notes  # noqa: E501
             transaction=transaction,

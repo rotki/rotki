@@ -11,7 +11,10 @@ from rotkehlchen.chain.ethereum.constants import CPT_KRAKEN
 from rotkehlchen.chain.ethereum.decoding.decoder import EthereumTransactionDecoder
 from rotkehlchen.chain.ethereum.transactions import EthereumTransactions
 from rotkehlchen.chain.evm.constants import GENESIS_HASH, ZERO_ADDRESS
-from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
+from rotkehlchen.chain.evm.decoding.constants import (
+    ERC20_OR_ERC721_APPROVE,
+    ERC20_OR_ERC721_TRANSFER,
+)
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -551,13 +554,19 @@ def test_decode_skips_db_query_for_known_tx_id(
 
 @pytest.mark.parametrize('gnosis_accounts', [[make_evm_address()]])
 @pytest.mark.parametrize('event_type', [HistoryEventType.RECEIVE, HistoryEventType.SPEND])
+@pytest.mark.parametrize('with_approvals', [False, True])
 def test_erc721_batch_only_detects_tracked_transfers(
         database: DBHandler,
         gnosis_accounts: list[ChecksumEvmAddress],
         gnosis_manager: GnosisManager,
         event_type: HistoryEventType,
+        with_approvals: bool,
 ) -> None:
-    """A distributor's batch should only create the collectible sent to or from our account."""
+    """A distributor's batch should only create the collectible sent to or from our account.
+
+    Many ERC721 contracts also log an Approval for each id they mint, as the smartdiving.game mints
+    to 150 accounts at once on Polygon do. Those of untracked owners must not create tokens either.
+    """
     user = gnosis_accounts[0]
     decoder = gnosis_manager.transactions_decoder
     transaction = EvmTransaction(
@@ -596,6 +605,16 @@ def test_erc721_batch_only_detects_tracked_transfers(
     tracked_id = 2876
     user_topic = 2 if event_type == HistoryEventType.RECEIVE else 1
     receipt.logs[tracked_id].topics[user_topic] = address_to_bytes32(user)
+    if with_approvals:
+        operator = address_to_bytes32(make_evm_address())
+        receipt.logs.extend(
+            EvmTxReceiptLog(
+                log_index=3000 + i,
+                data=b'',
+                address=collection,
+                topics=[ERC20_OR_ERC721_APPROVE, (i + 1).to_bytes(32), operator, i.to_bytes(32)],
+            ) for i in range(3000) if i != tracked_id
+        )
     identifier = f'eip155:100/erc721:{collection}/{tracked_id}'
     database.msg_aggregator.add_message(WSMessageType.DATA_ISSUES_REMOVED, {'assets': ['ETH']})
     with patch.object(
