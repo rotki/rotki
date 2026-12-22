@@ -5779,7 +5779,8 @@ def test_upgrade_db_53_to_54_nft_image_settings(user_data_dir, messages_aggregat
 
 
 def test_upgrade_db_53_to_54_nft_price_source(user_data_dir, messages_aggregator):
-    """The prices of NFTs that are not manual and not zero were all of OpenSea"""
+    """The prices of NFTs that are not manual and not zero were all of OpenSea, and so were all
+    the names and images"""
     _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
     db_v53 = _init_db_with_target_version(
         target_version=53,
@@ -5797,6 +5798,10 @@ def test_upgrade_db_53_to_54_nft_price_source(user_data_dir, messages_aggregator
             "VALUES(?, ?, 'ETH', ?, 0)",
             [(x, *y) for x, y in rows.items()],
         )
+        write_cursor.execute(
+            "UPDATE nfts SET name='Ape', image_url='https://opensea.example/1.png' "
+            "WHERE identifier='_nft_0x1_1'",
+        )
     db_v53.logout()
 
     db = _init_db_with_target_version(
@@ -5809,6 +5814,13 @@ def test_upgrade_db_53_to_54_nft_price_source(user_data_dir, messages_aggregator
         assert dict(cursor.execute('SELECT identifier, price_source FROM nfts')) == {
             '_nft_0x1_1': 'O', '_nft_0x2_1': None, '_nft_0x3_1': None, '_nft_0x4_1': None,
         }
+        assert cursor.execute(
+            'SELECT identifier, name, image_url, opensea_name, opensea_image_url FROM nfts '
+            'WHERE name IS NOT NULL OR opensea_name IS NOT NULL',
+        ).fetchall() == [(
+            '_nft_0x1_1', 'Ape', 'https://opensea.example/1.png',
+            'Ape', 'https://opensea.example/1.png',
+        )]
     db.logout()
 
 

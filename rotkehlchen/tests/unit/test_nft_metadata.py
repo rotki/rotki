@@ -582,7 +582,7 @@ def test_removed_from_metadata(
     nfts._save_held_nfts()
     with database.user_write() as write_cursor:
         write_cursor.execute(
-            'UPDATE nfts SET name=?, image_url=? WHERE identifier=?',
+            'UPDATE nfts SET opensea_name=?, opensea_image_url=? WHERE identifier=?',
             ('Sea Ape', 'https://opensea.example/9.png', _nft_id(of_opensea)),
         )
 
@@ -607,6 +607,54 @@ def test_removed_from_metadata(
         _nft_id(renamed): ('New Ape', None),
         _nft_id(emptied): ('Apes #8', None),
     }
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_opensea_values_kept_apart(
+        blockchain: ChainsAggregator,
+        files: dict[str, Any],
+        freezer: Any,
+) -> None:
+    """Test that the metadata wins over OpenSea while it has a name and image, and that those of
+    OpenSea are shown as soon as the metadata no longer has them, without asking OpenSea again"""
+    freezer.move_to('2026-01-01 00:00:00')
+    database = blockchain.database
+    token = _create_token(database, '7')
+    hold_nfts_on_chain(database, {_nft_id(token): TEST_ACC1})
+    files[f'{CID}/7'] = {'name': 'Ape 7', 'image': f'ipfs://{CID}/7.png'}
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    chain = FakeChain({token: f'ipfs://{CID}/7'})
+
+    def shown() -> tuple[str | None, str | None]:
+        entries = nfts.get_db_nft_balances(NFTFilterQuery.make())['entries']
+        return next((x['name'], x['image_url']) for x in entries if x['id'] == _nft_id(token))
+
+    of_opensea = Mock(
+        token_identifier=_nft_id(token),
+        collection=None,
+        price_in_asset=ONE,
+        price_asset=A_ETH,
+        image_url='https://opensea.example/7.png',
+    )
+    of_opensea.name = 'Sea Ape'
+    with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC1: [of_opensea]}, 1)):
+        nfts.query_balances([TEST_ACC1])
+    assert shown() == ('Sea Ape', 'https://opensea.example/7.png')  # no metadata yet
+
+    with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
+        nfts.update_metadata()
+    assert shown() == ('Ape 7', f'ipfs://{CID}/7.png')
+    with patch.object(nfts, '_get_all_nft_data', return_value=({TEST_ACC1: [of_opensea]}, 1)):
+        nfts.query_balances([TEST_ACC1])
+    assert shown() == ('Ape 7', f'ipfs://{CID}/7.png')  # a new query of OpenSea doesn't win
+
+    freezer.move_to('2026-02-05 00:00:00')
+    files[f'{CID}/7'] = {}
+    with patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2):
+        nfts.update_metadata()
+    assert shown() == ('Sea Ape', 'https://opensea.example/7.png')
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])

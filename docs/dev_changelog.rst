@@ -7,6 +7,13 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+NFT price sources
+-----------------
+
+The NFT gallery and balances return ``price_source`` in place of the unreleased ``is_floor_price`` flag.
+Values are ``opensea_last_sale``, ``opensea_floor``, ``opensea`` for older quotes, or ``floor`` for CoinGecko.
+Manual prices, cached oracle prices and missing prices have a null source.
+
 Failing premium backups
 -----------------------
 

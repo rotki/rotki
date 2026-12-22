@@ -1339,4 +1339,12 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
             'WHERE manual_price=0 AND CAST(last_price AS REAL) != 0',
         )
 
+    @progress_step(description='Keep the names and images of OpenSea apart from the metadata.')
+    def _add_nft_opensea_columns(write_cursor: DBCursor) -> None:
+        """The name and image of an NFT come from its metadata, else from OpenSea. Before there
+        was metadata, all of them were of OpenSea."""
+        write_cursor.execute('ALTER TABLE nfts ADD COLUMN opensea_name TEXT')
+        write_cursor.execute('ALTER TABLE nfts ADD COLUMN opensea_image_url TEXT')
+        write_cursor.execute('UPDATE nfts SET opensea_name=name, opensea_image_url=image_url')
+
     perform_userdb_upgrade_steps(db=db, progress_handler=progress_handler, should_vacuum=True)

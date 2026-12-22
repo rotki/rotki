@@ -75,7 +75,7 @@ function createWrapper(blockedDomain: string | null = null, overrides: Partial<G
         collection: { address: '0x0000000000000000000000000000000000000002', name: 'Punks' },
         externalLink: undefined,
         imageUrl: 'https://cdn.example.com/nft/1.png',
-        isFloorPrice: false,
+        priceSource: null,
         name: 'Punk',
         permalink: null,
         price: bigNumberify(1500),
@@ -129,9 +129,10 @@ describe('modules/balances/nft/NftGalleryItem', () => {
     expect(write).toHaveBeenLastCalledWith('nftMediaWhitelist', ['apes.example', 'example.com']);
   });
 
-  it('should say when the price is the floor price of the collection', () => {
-    expect(createWrapper().text()).not.toContain('nft_balance_table.floor_price');
-    expect(createWrapper(null, { isFloorPrice: true }).text()).toContain('nft_balance_table.floor_price');
+  it('should say where a price that the user did not set comes from', () => {
+    expect(createWrapper().text()).not.toContain('nft_balance_table.price_source');
+    expect(createWrapper(null, { priceSource: 'floor' }).text()).toContain('nft_balance_table.price_source.floor');
+    expect(createWrapper(null, { priceSource: 'opensea' }).text()).toContain('nft_balance_table.price_source.opensea');
   });
 
   it('should leave the whitelist alone when the question is cancelled', async () => {
