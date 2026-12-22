@@ -20,10 +20,12 @@ class GalleryNft(NamedTuple):
     name: str | None
     image_url: str | None
     permalink: str | None
+    collection_address: ChecksumEvmAddress  # the contract, which is what makes a collection
     collection_name: str | None
     price_in_asset: FVal
     price_asset: Asset
     price: FVal  # of a single unit, in the main currency
+    amount: FVal  # more than one only for ERC1155 tokens
     blocked_domain: str | None  # has the metadata, but the user doesn't allow to contact it
 
     def serialize(self) -> dict[str, Any]:
@@ -37,24 +39,42 @@ class GalleryNft(NamedTuple):
             'price_asset': self.price_asset.identifier,
             'price_in_asset': str(self.price_in_asset),
             'price': str(self.price),
-            'collection': {
-                'name': self.collection_name,
-                'banner_image': None,
-                'description': None,
-                'large_image': None,
-            } if self.collection_name is not None else None,
+            'amount': str(self.amount),
+            'collection': {'address': self.collection_address, 'name': self.collection_name},
             'blocked_domain': self.blocked_domain,
+        }
+
+
+class NftCollectionHolding(NamedTuple):
+    """What one account holds of a collection, counting the NFTs that the plan doesn't show"""
+    address: ChecksumEvmAddress  # of the contract
+    name: str | None
+    owner: ChecksumEvmAddress
+    nfts: int
+    shown: int  # how many of the nfts are in the result
+    value: FVal  # the price times the amount of all its nfts, in the main currency
+
+    def serialize(self) -> dict[str, Any]:
+        return {
+            'address': self.address,
+            'name': self.name,
+            'owner': self.owner,
+            'nfts': self.nfts,
+            'shown': self.shown,
+            'value': str(self.value),
         }
 
 
 class NFTResult(NamedTuple):
     addresses: dict[ChecksumEvmAddress, list[GalleryNft]]
+    collections: list[NftCollectionHolding]
     entries_found: int
     entries_limit: int
 
     def serialize(self) -> dict[str, Any]:
         return {
             'addresses': {address: [x.serialize() for x in nfts] for address, nfts in self.addresses.items()},  # noqa: E501
+            'collections': [x.serialize() for x in self.collections],
             'entries_found': self.entries_found,
             'entries_limit': self.entries_limit,
         }

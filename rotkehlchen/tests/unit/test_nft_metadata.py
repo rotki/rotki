@@ -8,6 +8,7 @@ import pytest
 from rotkehlchen.assets.asset import Asset, EvmToken
 from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.ethereum.modules.ens.constants import ENS_BASE_REGISTRAR_IMPLEMENTATION
+from rotkehlchen.chain.ethereum.modules.nft.structures import NftCollectionHolding
 from rotkehlchen.chain.ethereum.modules.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER
 from rotkehlchen.chain.evm.constants import CRYPTOPUNKS_ADDRESS, CRYPTOPUNKS_DATA_ADDRESS
 from rotkehlchen.chain.evm.nft_metadata import (
@@ -29,6 +30,7 @@ from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import APIKeyNotAvailable, ContractReverted, RemoteError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.tests.utils.factories import make_evm_address
 from rotkehlchen.tests.utils.nfts import hold_nfts_on_chain
 from rotkehlchen.types import SPAM_PROTOCOL, ChainID, Price, TokenKind
@@ -406,6 +408,107 @@ def test_nfts_without_opensea(
             result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
         assert sum(len(x) for x in result.addresses.values()) == 2
         assert (result.entries_found, result.entries_limit) == (4, 2)
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('mocked_current_prices', [{A_ETH: 2000}])
+def test_gallery_collections_and_free_limit(
+        blockchain: ChainsAggregator,
+        inquirer: Any,  # pylint: disable=unused-argument
+) -> None:
+    """Test that with premium the gallery has every NFT, valued with its amount, that without it
+    has the most valuable ones, and that the collections count and value all of them either way"""
+    database = blockchain.database
+    apes = make_evm_address()
+    cheap, unpriced, best, other_owner = (_create_token(database, x, evm_address=apes) for x in '1234')  # noqa: E501
+    items = _create_token(database, '5', TokenKind.ERC1155, name='Items')
+    hold_nfts_on_chain(database, {
+        _nft_id(cheap): TEST_ACC1,
+        _nft_id(unpriced): TEST_ACC1,
+        _nft_id(best): TEST_ACC1,
+        _nft_id(other_owner): TEST_ACC2,
+    })
+    hold_nfts_on_chain(database, {_nft_id(items, TEST_ACC1): TEST_ACC1}, amount=FVal(3))
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+    chain = FakeChain({})
+    with (
+        patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2),
+        patch.object(nfts.ethereum, 'call_contract', chain.call_contract),
+    ):
+        nfts._save_held_nfts()
+        for token, owner, price in (
+                (cheap, None, '1'),
+                (best, None, '5'),
+                (other_owner, None, '2'),
+                (items, TEST_ACC1, '0.5'),  # 3 of them, so worth more than the cheap one
+        ):
+            nfts.add_nft_with_price(
+                from_asset=Asset(_nft_id(token, owner)),
+                to_asset=A_ETH,
+                price=Price(FVal(price)),
+            )
+
+        with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 3):
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+        shown = {x.token_identifier: x for entries in result.addresses.values() for x in entries}
+        assert shown[_nft_id(items, TEST_ACC1)].amount == FVal(3)
+        assert shown[_nft_id(items, TEST_ACC1)].collection_address == items.evm_address
+        assert shown[_nft_id(best)].collection_address == apes
+        # premium has no limit, so every NFT is shown and the collections hide none
+        assert (len(shown), result.entries_found) == (5, 5)
+        premium_collections = result.collections
+
+        nfts.premium = None
+        with patch('rotkehlchen.chain.ethereum.modules.nft.nfts.FREE_NFT_LIMIT', 3):
+            result = nfts.get_all_info([TEST_ACC1, TEST_ACC2], ignore_cache=False)
+
+    assert (result.entries_found, result.entries_limit) == (5, 3)
+    assert [x.token_identifier for x in result.addresses[TEST_ACC1]] == [
+        _nft_id(best),
+        _nft_id(items, TEST_ACC1),
+    ]
+    assert [x.token_identifier for x in result.addresses[TEST_ACC2]] == [_nft_id(other_owner)]
+    rate = Inquirer.find_price(A_ETH, CachedSettings().main_currency)
+    assert sorted(result.collections) == sorted([
+        NftCollectionHolding(apes, 'Apes', TEST_ACC1, nfts=3, shown=1, value=6 * rate),
+        NftCollectionHolding(apes, 'Apes', TEST_ACC2, nfts=1, shown=1, value=2 * rate),
+        NftCollectionHolding(items.evm_address, 'Items', TEST_ACC1, nfts=1, shown=1, value=FVal('1.5') * rate),  # noqa: E501
+    ])
+    # the plan changes only what is shown, never what the collections count and value
+    assert sorted(premium_collections) == sorted(x._replace(shown=x.nfts) for x in result.collections)  # noqa: E501
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1]])
+@pytest.mark.parametrize('ethereum_modules', [['nfts']])
+def test_gallery_skips_a_row_deleted_while_it_loads(blockchain: ChainsAggregator) -> None:
+    """Test that an NFT whose row is deleted between the two reads of the gallery is left out,
+    instead of failing the whole query"""
+    database = blockchain.database
+    kept, deleted = (_create_token(database, x) for x in '12')
+    hold_nfts_on_chain(database, {_nft_id(kept): TEST_ACC1, _nft_id(deleted): TEST_ACC1})
+    nfts = blockchain.get_module('nfts')
+    assert nfts is not None
+
+    def delete_row(**_: Any) -> None:
+        with database.user_write() as write_cursor:
+            write_cursor.execute('DELETE FROM nfts WHERE identifier=?', (_nft_id(deleted),))
+
+    chain = FakeChain({})
+    with (
+        patch.object(nfts.ethereum, 'multicall_2', chain.multicall_2),
+        patch.object(nfts.ethereum, 'call_contract', chain.call_contract),
+    ):
+        nfts._save_held_nfts()
+        with (
+            patch.object(nfts, 'update_metadata', side_effect=delete_row),
+            patch.object(nfts, '_save_held_nfts'),
+        ):
+            result = nfts.get_all_info([TEST_ACC1], ignore_cache=False)
+
+    assert [x.token_identifier for x in result.addresses[TEST_ACC1]] == [_nft_id(kept)]
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ACC1, TEST_ACC2]])

@@ -119,7 +119,8 @@ def test_nft_query(rotkehlchen_api_server: APIServer, start_with_valid_premium: 
     nfts = {x['token_identifier']: x for x in result['addresses'][TEST_ACC1]}
     if start_with_valid_premium is False:
         assert len(nfts) == FREE_NFT_LIMIT
-        return  # test nft may not fit in results without premium
+        assert sum(x['shown'] for x in result['collections']) == FREE_NFT_LIMIT
+        return
 
     assert len(nfts) == FREE_NFT_LIMIT + 2
     moon_cat = nfts[moon_cat_id]
@@ -133,13 +134,13 @@ def test_nft_query(rotkehlchen_api_server: APIServer, start_with_valid_premium: 
         'external_link': None,
         'permalink': 'https://etherscan.io/nft/0xc3f733ca98E0daD0386979Eb96fb1722A1A05E69/129',
         'price_asset': 'ETH',
-        'collection': {
-            'name': 'MoonCats',
-            'banner_image': None,
-            'description': None,
-            'large_image': None,
-        },
+        'amount': '1',
+        'collection': {'address': moon_cat_id.split('_')[2], 'name': 'MoonCats'},
         'blocked_domain': None,
+    }
+    assert {x['address']: x['nfts'] for x in result['collections']} == {
+        '0xc3f733ca98E0daD0386979Eb96fb1722A1A05E69': 1,
+        unknown_address: FREE_NFT_LIMIT + 1,
     }
 
 
