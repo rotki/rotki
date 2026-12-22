@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol
 
 from eth_abi import decode as decode_abi
 from eth_abi.exceptions import DecodingError
@@ -151,7 +151,7 @@ from rotkehlchen.types import (
     TokenKind,
 )
 from rotkehlchen.user_messages import Internal, NetworkFailure
-from rotkehlchen.utils.misc import bytes_to_address, from_wei, ts_now
+from rotkehlchen.utils.misc import address_to_bytes32, bytes_to_address, from_wei, ts_now
 
 from .constants import (
     CPT_ACCOUNT_DELEGATION,
@@ -192,6 +192,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
+ZERO_ADDRESS_TOPIC: Final = address_to_bytes32(ZERO_ADDRESS)
 
 
 class EventDecoderFunction(Protocol):
@@ -294,7 +295,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         self.dbevents = DBHistoryEvents(database)
         self.addresses_exceptions = addresses_exceptions or {}
         # Result of _is_spam_nft_transfer per contract, for the transaction being decoded
-        self._nft_spam_verdicts: dict[ChecksumEvmAddress, bool | None] = {}
+        self._nft_spam_verdicts: dict[tuple[ChecksumEvmAddress, TokenKind], bool | None] = {}
         TransactionDecoder.__init__(
             self=self,
             database=database,
@@ -1231,7 +1232,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             transaction: EvmTransaction,
             decoded_events: list[EvmEvent],  # pylint: disable=unused-argument
             action_items: list[ActionItem],  # pylint: disable=unused-argument
-            all_logs: list[EvmTxReceiptLog],  # pylint: disable=unused-argument
+            all_logs: list[EvmTxReceiptLog],
             strict: bool = False,  # pylint: disable=unused-argument
     ) -> EvmDecodingOutput:
         if (
@@ -1261,7 +1262,17 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         if not self.base.any_tracked([owner_address, spender_address]):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        if token is None:
+        if token_kind == TokenKind.ERC721:
+            try:
+                token = self._get_or_create_erc721_token(
+                    tx_log=tx_log,
+                    collectible_id=collectible_id,
+                    transaction=transaction,
+                    all_logs=all_logs,
+                )
+            except NotERC721Conformant:
+                return DEFAULT_EVM_DECODING_OUTPUT
+        elif token is None:
             try:
                 token = get_or_create_evm_token(
                     userdb=self.database,
@@ -1427,14 +1438,17 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         )):
             return DEFAULT_EVM_DECODING_OUTPUT
 
-        if token is None:
-            # the name check of the token creation still applies when this is not True
-            is_spam = token_kind == TokenKind.ERC721 and self._nft_spam_verdict(
-                address=tx_log.address,
-                token_kind=TokenKind.ERC721,
-                transaction=transaction,
-                all_logs=all_logs,
-            ) is True
+        if token_kind == TokenKind.ERC721:
+            try:
+                found_token = self._get_or_create_erc721_token(
+                    tx_log=tx_log,
+                    collectible_id=collectible_id,
+                    transaction=transaction,
+                    all_logs=all_logs,
+                )
+            except NotERC721Conformant:
+                return DEFAULT_EVM_DECODING_OUTPUT
+        elif token is None:
             try:
                 found_token = get_or_create_evm_token(
                     userdb=self.database,
@@ -1442,7 +1456,6 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                     chain_id=self.evm_inquirer.chain_id,
                     token_kind=token_kind,
                     collectible_id=collectible_id,
-                    protocol=SPAM_PROTOCOL if is_spam else None,
                     evm_inquirer=self.evm_inquirer,
                     encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
                 )
@@ -1589,7 +1602,8 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             return is_spam
 
         # the recipient is the third indexed argument of an ERC1155 transfer and the second of
-        # an ERC721 one, which also indexes the id and so has four topics like ERC1155
+        # an ERC721 one, which also indexes the id and so has four topics like ERC1155. Burns
+        # send to the zero address, which is not a recipient.
         recipient_topic, transfer_topics = (
             (2, (ERC20_OR_ERC721_TRANSFER,)) if token_kind == TokenKind.ERC721 else
             (3, (ERC1155_TRANSFER_SINGLE, ERC1155_TRANSFER_BATCH))
@@ -1599,7 +1613,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             if tx_log.address == address and
             len(tx_log.topics) == 4 and
             tx_log.topics[0] in transfer_topics
-        }) <= MULTISEND_SPAM_THRESHOLD:
+        } - {ZERO_ADDRESS_TOPIC}) <= MULTISEND_SPAM_THRESHOLD:
             return None
 
         with self.database.conn.read_ctx() as cursor:
@@ -1617,14 +1631,57 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             all_logs: list[EvmTxReceiptLog],
     ) -> bool | None:
         """Return _is_spam_nft_transfer for the contract, computed once per transaction"""
-        if address not in self._nft_spam_verdicts:
-            self._nft_spam_verdicts[address] = self._is_spam_nft_transfer(
+        if (key := (address, token_kind)) not in self._nft_spam_verdicts:
+            self._nft_spam_verdicts[key] = self._is_spam_nft_transfer(
                 address=address,
                 token_kind=token_kind,
                 transaction=transaction,
                 all_logs=all_logs,
             )
-        return self._nft_spam_verdicts[address]
+        return self._nft_spam_verdicts[key]
+
+    def _get_or_create_erc721_token(
+            self,
+            tx_log: EvmTxReceiptLog,
+            collectible_id: str | None,
+            transaction: EvmTransaction,
+            all_logs: list[EvmTxReceiptLog],
+    ) -> EvmToken:
+        """Return the ERC721 token of a transfer or approval log, creating it if it is new.
+
+        The decoding loop looks the log's token up as an ERC20, so it can't tell whether this id
+        is known. A known id is returned as it is, since giving get_or_create_evm_token a
+        protocol edits an existing token without ignoring it. A new one is marked as spam when
+        _is_spam_nft_transfer says so, whichever of its logs comes first in the transaction.
+
+        May raise:
+        - NotERC721Conformant if the contract is not an ERC721 one
+        """
+        if (token := get_evm_token(
+            evm_address=tx_log.address,
+            chain_id=self.evm_inquirer.chain_id,
+            token_kind=TokenKind.ERC721,
+            collectible_id=collectible_id,
+        )) is not None:
+            return token
+
+        is_spam = self._nft_spam_verdict(
+            address=tx_log.address,
+            token_kind=TokenKind.ERC721,
+            transaction=transaction,
+            all_logs=all_logs,
+        )
+        return get_or_create_evm_token(
+            userdb=self.database,
+            evm_address=tx_log.address,
+            chain_id=self.evm_inquirer.chain_id,
+            token_kind=TokenKind.ERC721,
+            collectible_id=collectible_id,
+            # the name check of the token creation still applies when this is not True
+            protocol=SPAM_PROTOCOL if is_spam is True else None,
+            evm_inquirer=self.evm_inquirer,
+            encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
+        )
 
     def _maybe_decode_erc1155_transfer(
             self,
