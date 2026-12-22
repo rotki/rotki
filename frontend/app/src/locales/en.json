@@ -6347,7 +6347,7 @@
   "nft_gallery": {
     "allow_domain": "Click this button to trust images and details from domain: ",
     "empty_filter": "No NFTs matching the filter parameters",
-    "empty_subtitle": "No NFTs have been detected",
+    "empty_subtitle": "rotki finds NFTs in the transaction history of your EVM accounts, so load the history first. For NFTs that others sent you, such as airdrops, use Re-detect tokens on the EVM accounts page.",
     "empty_title": "No NFTs detected",
     "error_title": "Error while loading NFTs",
     "loading": "Loading NFTs",
@@ -6377,7 +6377,7 @@
       "price_in_asset": "Price in asset"
     },
     "empty": {
-      "description": "rotki lists the NFTs your EVM accounts hold. Refresh after adding an account to look for them.",
+      "description": "rotki finds NFTs in the transaction history of your EVM accounts, so load the history first. For NFTs that others sent you, such as airdrops, use Re-detect tokens on the EVM accounts page.",
       "filtered_description": "No NFT has that ignored status. Show all to see the rest.",
       "filtered_title": "Nothing matches this filter",
       "show_all": "Show all",
