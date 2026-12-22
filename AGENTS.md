@@ -82,12 +82,8 @@ rules resolve paths relative to the workspace. Add a workspace script if one is 
 - Report the exact validation commands and their pass/fail counts. Do not infer a passing test from
   source inspection, lint, or manually inspected transaction data.
 
-### Electron debugging and E2E
+### E2E
 
-- To enable local CDP for Electron, set `DEBUGGER_PORT=9222` in the ignored
-  `frontend/app/.env.development.local` (not the tracked `.env`), run `pnpm dev`, and attach at
-  `http://127.0.0.1:9222`. Pick a free port per instance, below the instance block at 13000 and away
-  from 9229. Keep MCP client configuration outside the repo.
 - The backend is single-user, so unsharded E2E uses one Playwright worker. The sharded runner starts
   isolated stacks and defaults to four shards. Use `pnpm run test:e2e:shards -n 2 <spec-path>` for a
   subset; use `-- --grep <pattern>` to forward Playwright flags. Logs are in
@@ -98,30 +94,17 @@ rules resolve paths relative to the workspace. Add a workspace script if one is 
 
 ### Checking frontend work in the running app
 
-Unit tests and gates do not prove a UI change. Check behavior, layout and failure paths in the app.
-For a polish or UI review pass, follow `.agents/skills/rotki-ui-polish/SKILL.md` (linked from
-`.claude/skills/`; on a Windows checkout without symlinks, read it from `.agents/` directly).
+Unit tests and gates do not prove a UI change. Check behavior, layout and failure paths in the app,
+in the browser or in Electron, by following `.agents/skills/rotki-live-check/SKILL.md`. For a polish
+or UI review pass, follow `.agents/skills/rotki-ui-polish/SKILL.md`. Both are linked from
+`.claude/skills/`; on a Windows checkout without symlinks, read them from `.agents/` directly.
 
-- Start with `pnpm run dev:web --instance <name> --no-seed` and read the ports from its log.
-  Without `--instance` it uses the shared default data dir, which holds real profiles. Tear down
-  with `pnpm run dev:web --clean <name> --yes`. Dev startup runs `uv sync --locked`, which drops the
-  `lint` group; restore it with `uv sync --python 3.14t --group lint`.
-- Develop builds write one log per session, named `<YYYYMMDD_HHMMSS>_<name>.log`. `dev:web` puts them
-  in `frontend/logs/`: `rotkehlchen.log`, `colibri.log`, and `rotki_web.log` for the renderer and
-  starling. `pnpm dev` uses `develop_logs` next to a release's `logs` folder, with `rotki_electron.log`
-  in place of `rotki_web.log`; a non-empty `VITE_DEV_LOGS` sends those to `frontend/logs/` too.
-- After creating a test user, log in through the app, not only on the backend port, or Colibri has
-  no user DB and asset lookups fail. Accounting-update features need `ROTKI_ACCOUNTING_UPDATE=True`
-  in the environment: it gates the backend endpoints, the Vite flag, and the backend tests
-  (skipped without it).
-- Fake responses by patching `window.fetch` in the page, never by writing Pinia stores: that skips
-  login, task polling, schema parsing and the failure path. An async query needs three fakes: the
-  call returns `{task_id}`, `GET /tasks` lists it, and `GET /tasks/<id>` returns the outcome.
-- Before blaming the code: dev builds persist Pinia stores to `sessionStorage` (clear
-  `pinia.store.<id>`), only one tab can be active, and Vite can serve a stale module after rapid
-  edits (fetch the module URL to check).
-- Changes to accounts, balances or the task orchestrator are accepted only after a log out and log
-  in. Measure layout at desktop width with `getBoundingClientRect`; happy-dom cannot.
+- Always start the app with `--instance <name>` (`pnpm run dev:web --instance <name> --no-seed`).
+  Without it the stack uses the shared default data dir, which holds real profiles.
+- Stop only the stack you started, by its pid. Never `pkill` a script or process name: other
+  agents run their own stacks on the same machine.
+- `ROTKI_ACCOUNTING_UPDATE=True` gates the accounting-update backend endpoints, the Vite flag, and
+  the backend tests (skipped without it).
 
 ## Frontend development
 

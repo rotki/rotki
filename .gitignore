@@ -36,6 +36,7 @@ frontend/logs
 # them one by one so skills a contributor installs locally stay untracked.
 !/.claude/skills/
 /.claude/skills/*
+!/.claude/skills/rotki-live-check
 !/.claude/skills/rotki-ui-polish
 out
 .codexbox-out/
